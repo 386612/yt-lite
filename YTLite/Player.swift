@@ -360,12 +360,24 @@ final class PlayerController: ObservableObject {
 final class PlaybackSession: NSObject, ObservableObject,
                              AVPictureInPictureControllerDelegate {
     let player = PlayerController()
+    /// 弾幕（インライン/全画面で共有するためセッション側に置く）
+    let danmaku = DanmakuController()
+    @Published var danmakuOn = Settings.danmakuEnabled
     /// 現在再生中（ミニプレーヤー含む）の動画
     @Published var currentVideo: VideoItem?
     /// 全面表示中の動画ページ（nil ならミニプレーヤー表示）
     @Published var presentedVideo: VideoItem?
     /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）
     @Published var pageDragProgress: CGFloat = 0
+    /// 全画面表示中か（fullScreenCoverは使わず、同一階層のオーバーレイで
+    /// プレーヤー自体を回転・拡大させる。公式の「そのまま回転して全画面」方式）
+    @Published var isFullscreen = false
+    /// 全画面遷移の進行度 0=インライン位置 1=横全画面。
+    /// 回転角・倍率・位置はこの値で補間する（ドラッグでも直接駆動する）
+    @Published var fullscreenProgress: CGFloat = 0
+    /// 上プルから入る時のプル量（開始位置を指の位置に合わせ、跳びを無くす）
+    @Published var fullscreenStartPull: CGFloat = 0
+    private var fullscreenExitTask: Task<Void, Never>? = nil
 
     private var pipController: AVPictureInPictureController?
     private weak var pipPlayerLayer: AVPlayerLayer?
@@ -417,6 +429,63 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     var showsMiniPlayer: Bool {
         currentVideo != nil && presentedVideo == nil
+    }
+
+    // MARK: 全画面（回転遷移）
+
+    /// インラインのプレーヤーがそのまま回転・拡大して横全画面になる。
+    /// インターフェース自体は縦のまま、プレーヤーだけを90度回す方式
+    /// （回転ロック中でも公式同様に横全画面になる）。
+    func enterFullscreen(fromPull pull: CGFloat = 0) {
+        guard !isFullscreen else { return }
+        fullscreenExitTask?.cancel()
+        fullscreenStartPull = pull
+        fullscreenProgress = 0
+        isFullscreen = true
+        // 挿入直後（progress 0の姿）が描かれてからアニメーション開始。
+        // 同一トランザクションだと最終状態で挿入されて跳んでしまう
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isFullscreen,
+                  self.fullscreenProgress == 0 else { return }
+            withAnimation(.easeInOut(duration: 0.42)) {
+                self.fullscreenProgress = 1
+            }
+        }
+    }
+
+    /// 回転しながらインライン位置へ戻る
+    func exitFullscreen() {
+        guard isFullscreen else { return }
+        withAnimation(.easeInOut(duration: 0.42)) {
+            fullscreenProgress = 0
+        }
+        fullscreenExitTask?.cancel()
+        fullscreenExitTask = Task {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, fullscreenProgress == 0 else { return }
+            isFullscreen = false
+            fullscreenStartPull = 0
+        }
+    }
+
+    /// 全画面で下プル中：指に追従して回転・縮小を戻していく
+    func updateFullscreenDrag(downAmount: CGFloat) {
+        guard isFullscreen else { return }
+        fullscreenExitTask?.cancel()
+        fullscreenProgress = 1 - min(max(downAmount, 0) / 320, 1) * 0.55
+    }
+
+    /// 全画面下プルの終了：勢い・距離で解除かキャンセルか判定
+    func finishFullscreenDrag(downAmount: CGFloat, predicted: CGFloat) {
+        guard isFullscreen else { return }
+        if downAmount > 90 || predicted > 320 {
+            exitFullscreen()
+        } else {
+            fullscreenExitTask?.cancel()
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
+                fullscreenProgress = 1
+            }
+        }
     }
 
     // MARK: PiP
@@ -510,26 +579,42 @@ struct PlayerGestureLayer: View {
     @Binding var seekIndicatorRight: Bool
     @Binding var isBoosting: Bool
     var onToggleControls: () -> Void
-    /// 縦ドラッグ追従（translation.height をそのまま渡す）
+    /// 縦ドラッグ追従（下方向を正として渡す）
     var onVerticalDragChanged: ((CGFloat) -> Void)? = nil
-    /// 縦ドラッグ終了（最終translationと予測translation）
+    /// 縦ドラッグ終了（最終値と予測値、下方向が正）
     var onVerticalDragEnded: ((CGFloat, CGFloat) -> Void)? = nil
+    /// プレーヤー自体を90度回して横全画面にしている状態。
+    /// この時「下」は画面座標では左方向になるため変換する
+    var landscapeRotated: Bool = false
 
     @State private var accumulatedSeek: Double = 0
     @State private var seekResetTask: Task<Void, Never>? = nil
     @State private var boostTask: Task<Void, Never>? = nil
     @State private var pinchBaseZoomed = false
-    /// 横スライドシーク開始時の再生位置（公式のスライドスクラブ用）
-    @State private var slideScrubStart: Double? = nil
+
+    /// ドラッグ量を「プレーヤーにとっての下方向」へ変換する。
+    /// 座標はglobalで取る：プレーヤー自体が指に追従して動くため、
+    /// local座標だと自分の移動がtranslationに混ざって追従が崩れる
+    private func downAmount(_ translation: CGSize) -> CGFloat {
+        landscapeRotated ? -translation.width : translation.height
+    }
+    private func sideAmount(_ translation: CGSize) -> CGFloat {
+        landscapeRotated ? translation.height : translation.width
+    }
 
     var body: some View {
+        GeometryReader { geo in
+            gestureContent(width: geo.size.width)
+        }
+    }
+
+    private func gestureContent(width: CGFloat) -> some View {
         Color.clear
             .contentShape(Rectangle())
             // ダブルタップ ±10秒（連続で累積、公式方式）/ シングルで表示切替
             .gesture(
                 SpatialTapGesture(count: 2)
                     .onEnded { value in
-                        let width = UIScreen.main.bounds.width
                         let delta: Double = value.location.x < width / 2 ? -10 : 10
                         if (accumulatedSeek > 0) != (delta > 0) {
                             accumulatedSeek = 0
@@ -552,7 +637,7 @@ struct PlayerGestureLayer: View {
             )
             // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効
             .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
                         if abs(value.translation.width) > 12
                             || abs(value.translation.height) > 12 {
@@ -581,45 +666,17 @@ struct PlayerGestureLayer: View {
             )
             // 縦ドラッグで指追従遷移（上=全画面 / 下=最小化・全画面解除、公式方式）
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24)
+                DragGesture(minimumDistance: 24, coordinateSpace: .global)
                     .onChanged { value in
-                        guard abs(value.translation.height)
-                                > abs(value.translation.width) else { return }
-                        onVerticalDragChanged?(value.translation.height)
+                        guard abs(downAmount(value.translation))
+                                > abs(sideAmount(value.translation))
+                        else { return }
+                        onVerticalDragChanged?(downAmount(value.translation))
                     }
                     .onEnded { value in
                         onVerticalDragEnded?(
-                            value.translation.height,
-                            value.predictedEndTranslation.height)
-                    }
-            )
-            // 横スライドでシーク（公式方式: 指を滑らせて再生位置を移動）
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 32)
-                    .onChanged { value in
-                        guard abs(value.translation.width)
-                                > abs(value.translation.height) * 1.5,
-                              controller.duration > 0 else { return }
-                        if slideScrubStart == nil {
-                            slideScrubStart = controller.currentTime
-                        }
-                        guard let start = slideScrubStart else { return }
-                        let width = max(UIScreen.main.bounds.width, 1)
-                        let target = min(max(
-                            start + Double(value.translation.width / width)
-                                * controller.duration, 0), controller.duration)
-                        controller.seek(to: target)
-                        seekIndicatorRight = value.translation.width > 0
-                        seekIndicator = Format.timeLabel(target)
-                    }
-                    .onEnded { _ in
-                        slideScrubStart = nil
-                        seekResetTask?.cancel()
-                        seekResetTask = Task {
-                            try? await Task.sleep(nanoseconds: 600_000_000)
-                            guard !Task.isCancelled else { return }
-                            seekIndicator = nil
-                        }
+                            downAmount(value.translation),
+                            downAmount(value.predictedEndTranslation))
                     }
             )
             // ピンチでズーム（画面いっぱいに拡大 / 戻す、公式方式）
@@ -772,7 +829,6 @@ struct PlayerView: View {
     @State private var controlsHideTask: Task<Void, Never>? = nil
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
-    @State private var showFullscreen = false
     /// 全画面プルの進行度 0〜1（指追従）
     @State private var fullscreenPull: CGFloat = 0
     @State private var showSettings = false
@@ -825,8 +881,9 @@ struct PlayerView: View {
                         }
                     } else if height < 0 {
                         if height < -80 || predicted < -300 {
+                            // プル位置からそのまま回転・拡大して横全画面へ
+                            session.enterFullscreen(fromPull: fullscreenPull)
                             fullscreenPull = 0
-                            showFullscreen = true
                         } else {
                             withAnimation(.spring(response: 0.38,
                                                   dampingFraction: 0.86)) {
@@ -836,6 +893,9 @@ struct PlayerView: View {
                     }
                 }
             )
+            // コントロール表示中は下部のシークバー帯をジェスチャー層から外し、
+            // 右下の全画面ボタン等が確実に押せるようにする（ボタン優先）
+            .padding(.bottom, showControls ? 52 : 0)
 
             if let danmakuOverlay {
                 danmakuOverlay
@@ -986,9 +1046,6 @@ struct PlayerView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: seekIndicator)
-        .fullScreenCover(isPresented: $showFullscreen) {
-            FullscreenPlayerView(controller: controller)
-        }
         .sheet(isPresented: $showSettings) {
             PlayerSettingsSheet(controller: controller,
                                 danmakuEnabled: danmakuEnabled)
@@ -1047,11 +1104,13 @@ struct PlayerView: View {
             }
 
             VStack {
-                HStack(spacing: 18) {
+                HStack(spacing: 4) {
                     if let onMinimize {
                         Button(action: onMinimize) {
                             Image(systemName: "chevron.down")
                                 .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                     }
                     Spacer()
@@ -1063,13 +1122,15 @@ struct PlayerView: View {
                         } label: {
                             Image(systemName: "pip.enter")
                                 .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                     }
                     settingsMenu
                 }
                 .font(.title3)
-                .padding(.horizontal, 14)
-                .padding(.top, 10)
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
 
                 Spacer()
 
@@ -1099,15 +1160,18 @@ struct PlayerView: View {
                         scheduleControlsHide()
                     }
                     Button {
-                        showFullscreen = true
+                        session.enterFullscreen()
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .foregroundColor(.white)
                             .font(.footnote)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 4)
+                .padding(.leading, 12)
+                .padding(.trailing, 2)
+                .padding(.bottom, 2)
             }
         }
     }
@@ -1120,6 +1184,8 @@ struct PlayerView: View {
         } label: {
             Image(systemName: "gearshape")
                 .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
     }
 
@@ -1128,14 +1194,15 @@ struct PlayerView: View {
     }
 }
 
-/// 横向き全画面プレーヤー
+/// 横向き全画面プレーヤー。
+/// RootViewのオーバーレイとして置かれ、コンテナ自体が回転・拡大して
+/// インライン位置と行き来する（fullScreenCoverのジャンプは使わない）。
+/// このビュー自体は横向きの寸法でレイアウトされる前提。
 struct FullscreenPlayerView: View {
     @ObservedObject var controller: PlayerController
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var session: PlaybackSession
     @State private var showControls = false
     @State private var controlsHideTask: Task<Void, Never>? = nil
-    /// 下プル解除の進行度 0〜1（指追従）
-    @State private var dismissPull: CGFloat = 0
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var seekIndicator: String? = nil
@@ -1146,9 +1213,8 @@ struct FullscreenPlayerView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black
             PlayerLayerView(player: controller.player, zoomed: zoomed)
-                .ignoresSafeArea()
 
             PlayerGestureLayer(
                 controller: controller,
@@ -1163,21 +1229,25 @@ struct FullscreenPlayerView: View {
                     }
                     scheduleControlsHide()
                 },
-                onVerticalDragChanged: { height in
-                    dismissPull = min(max(height, 0) / 260, 1)
+                onVerticalDragChanged: { down in
+                    // 下プルで指に追従して回転・縮小を戻していく
+                    session.updateFullscreenDrag(downAmount: down)
                 },
-                onVerticalDragEnded: { height, predicted in
-                    if height > 90 || predicted > 320 {
-                        dismiss()
-                    } else {
-                        withAnimation(.spring(response: 0.38,
-                                              dampingFraction: 0.86)) {
-                            dismissPull = 0
-                        }
-                    }
-                }
+                onVerticalDragEnded: { down, predicted in
+                    session.finishFullscreenDrag(downAmount: down,
+                                                 predicted: predicted)
+                },
+                landscapeRotated: true
             )
-            .ignoresSafeArea()
+            // コントロール表示中は下部のシークバー帯をジェスチャー層から
+            // 外し、右下の解除ボタン等が確実に押せるようにする
+            .padding(.bottom, showControls ? 56 : 0)
+
+            if session.danmakuOn {
+                DanmakuOverlayView(danmaku: session.danmaku,
+                                   player: controller)
+                    .allowsHitTesting(false)
+            }
 
             if isBoosting {
                 VStack {
@@ -1245,21 +1315,29 @@ struct FullscreenPlayerView: View {
                             .contentShape(Rectangle())
                     }
                     VStack {
-                        HStack {
-                            Button { dismiss() } label: {
+                        HStack(spacing: 4) {
+                            Button { session.exitFullscreen() } label: {
                                 Image(systemName: "chevron.down")
                                     .foregroundColor(.white)
                                     .font(.title3)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
                             }
                             Spacer()
-                            Button { showSettings = true } label: {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showSettings = true
+                                }
+                            } label: {
                                 Image(systemName: "gearshape")
                                     .foregroundColor(.white)
                                     .font(.title3)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
                         Spacer()
                         HStack(spacing: 8) {
                             Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
@@ -1275,31 +1353,48 @@ struct FullscreenPlayerView: View {
                                 controller.seek(to: target)
                                 scheduleControlsHide()
                             }
-                            Button { dismiss() } label: {
+                            Button { session.exitFullscreen() } label: {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 12)
+                        .padding(.leading, 16)
+                        .padding(.trailing, 6)
+                        .padding(.bottom, 8)
                     }
                 }
                 .transition(.opacity)
+                // 回転遷移中はコントロールをフェードさせる（公式方式）
+                .opacity(Double(min(max(
+                    (session.fullscreenProgress - 0.7) / 0.3, 0), 1)))
+            }
+
+            // 設定はシートではなく右側パネル（回転したコンテナ内なので
+            // 横向きのまま表示される。公式の全画面設定に寄せた形）
+            if showSettings {
+                HStack(spacing: 0) {
+                    Color.black.opacity(0.35)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSettings = false
+                            }
+                        }
+                    PlayerSettingsSheet(controller: controller,
+                                        danmakuEnabled: $session.danmakuOn) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showSettings = false
+                        }
+                    }
+                    .frame(width: 380)
+                    .background(YTColor.background)
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
-        // 下プルで指に追従して縮小・下降（離すと解除、戻すとキャンセル）
-        .scaleEffect(CGFloat(1.0 - dismissPull * 0.18))
-        .offset(y: dismissPull * 220)
-        .opacity(1.0 - dismissPull * 0.25)
-        .sheet(isPresented: $showSettings) {
-            PlayerSettingsSheet(controller: controller)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .onAppear { requestOrientation(.landscape) }
-        .onDisappear { requestOrientation(.portrait) }
-        .statusBarHidden(true)
     }
 
     private func scheduleControlsHide() {
@@ -1308,18 +1403,11 @@ struct FullscreenPlayerView: View {
         controlsHideTask = Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
-                  !isScrubbing else { return }
+                  !isScrubbing, !showSettings else { return }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showControls = false
             }
         }
-    }
-
-    private func requestOrientation(_ orientations: UIInterfaceOrientationMask) {
-        guard let scene = UIApplication.shared.connectedScenes
-            .first(where: { $0.activationState == .foregroundActive })
-            as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientations)) { _ in }
     }
 }
 
@@ -1421,7 +1509,7 @@ struct MiniPlayerView: View {
             // ドラッグで移動（四隅スナップ）/ 勢いよく払うと閉じる /
             // 上へフリックで拡大（公式方式）
             .gesture(
-                DragGesture(minimumDistance: 12)
+                DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
                         dragOffset = value.translation
                     }
@@ -1633,7 +1721,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 struct PlayerSettingsSheet: View {
     @ObservedObject var controller: PlayerController
     var danmakuEnabled: Binding<Bool>? = nil
+    /// シートではなくパネルとして埋め込む時の閉じ方（nilならdismiss）
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+
+    private func close() {
+        if let onClose { onClose() } else { dismiss() }
+    }
     @State private var page: Page = .main
 
     private enum Page { case main, quality, speed, captions, chapters }
@@ -1748,13 +1842,13 @@ struct PlayerSettingsSheet: View {
         List {
             row(label: "自動", selected: controller.selectedQualityHeight == nil) {
                 controller.setQuality(height: nil)
-                dismiss()
+                close()
             }
             ForEach(controller.qualities) { quality in
                 row(label: quality.label,
                     selected: controller.selectedQualityHeight == quality.height) {
                     controller.setQuality(height: quality.height)
-                    dismiss()
+                    close()
                 }
             }
         }
@@ -1767,7 +1861,7 @@ struct PlayerSettingsSheet: View {
                 row(label: speedLabel(speed),
                     selected: controller.rate == speed) {
                     controller.setRate(speed)
-                    dismiss()
+                    close()
                 }
             }
         }
@@ -1778,13 +1872,13 @@ struct PlayerSettingsSheet: View {
         List {
             row(label: "オフ", selected: controller.selectedCaptionID == nil) {
                 controller.selectCaption(nil)
-                dismiss()
+                close()
             }
             ForEach(controller.captionTracks) { track in
                 row(label: track.label,
                     selected: controller.selectedCaptionID == track.id) {
                     controller.selectCaption(track)
-                    dismiss()
+                    close()
                 }
             }
         }
@@ -1796,7 +1890,7 @@ struct PlayerSettingsSheet: View {
             ForEach(controller.chapters) { chapter in
                 Button {
                     controller.seek(to: chapter.start)
-                    dismiss()
+                    close()
                 } label: {
                     HStack(spacing: 12) {
                         Text(Format.timeLabel(chapter.start))

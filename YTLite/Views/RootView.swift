@@ -73,7 +73,21 @@ struct RootView: View {
                     .transition(.opacity)
                     .zIndex(10)
             }
+
         }
+        // 全画面は同一階層のオーバーレイ。インラインのプレーヤー位置から
+        // そのまま回転・拡大して横全画面になり、解除時も回転して戻る
+        // （公式方式。fullScreenCoverのジャンプは使わない）
+        .overlay {
+            if session.isFullscreen {
+                GeometryReader { geo in
+                    fullscreenOverlay(size: geo.size,
+                                      safeTop: geo.safeAreaInsets.top)
+                }
+                .ignoresSafeArea()
+            }
+        }
+        .statusBarHidden(session.isFullscreen)
         .background(YTColor.background)
         .environmentObject(session)
         .animation(.spring(response: 0.45, dampingFraction: 0.86),
@@ -98,6 +112,46 @@ struct RootView: View {
                 .presentationDetents([.height(280)])
                 .presentationDragIndicator(.visible)
         }
+    }
+}
+
+extension RootView {
+    /// 回転遷移する全画面プレーヤー。
+    /// progress 0: インラインのプレーヤー枠（画面上部・16:9）に重なる位置・倍率・回転0
+    /// progress 1: 90度回転して画面いっぱいの横全画面
+    /// 間の値は線形補間し、指ドラッグでも直接駆動できる。
+    @ViewBuilder
+    func fullscreenOverlay(size: CGSize, safeTop: CGFloat) -> some View {
+        let screenW = size.width
+        let screenH = size.height
+        let portrait = screenH >= screenW
+        let progress = session.fullscreenProgress
+        // 横向きコンテナの寸法（縦画面では縦横を入れ替えた大きさで置き、回して使う）
+        let containerW = portrait ? screenH : screenW
+        let containerH = portrait ? screenW : screenH
+        // インライン枠に合わせる開始倍率。コンテナ高さ×倍率＝インライン映像高さ
+        // にすると、映像自体の大きさが開始時点でインラインと一致する
+        // （上プル分だけ大きく・上から始める）
+        let pull = session.fullscreenStartPull
+        let inlineHeight = screenW * 9.0 / 16.0
+        let startScale = (inlineHeight / containerH) * (1 + pull * 0.12)
+        let scale = startScale + (1 - startScale) * progress
+        let inlineCenterY = safeTop + inlineHeight / 2 - pull * 60
+        let centerY = inlineCenterY + (screenH / 2 - inlineCenterY) * progress
+        let rotation = portrait ? 90.0 * Double(progress) : 0
+
+        ZStack {
+            // 背景は進行に応じて黒へ（インライン側はこの下に隠れる）
+            Color.black
+                .opacity(Double(min(progress * 1.6, 1)))
+            FullscreenPlayerView(controller: session.player)
+                .environmentObject(session)
+                .frame(width: containerW, height: containerH)
+                .rotationEffect(.degrees(rotation))
+                .scaleEffect(scale)
+                .position(x: screenW / 2, y: centerY)
+        }
+        .frame(width: screenW, height: screenH)
     }
 }
 

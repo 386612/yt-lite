@@ -19,8 +19,6 @@ struct VideoView: View {
     @State private var actionBusy = false
     @State private var alertMessage: String?
 
-    @StateObject private var danmaku = DanmakuController()
-    @State private var danmakuOn = Settings.danmakuEnabled
     @State private var timedToken: String?
     @State private var commentsToken: String?
     @State private var createCommentParams: String?
@@ -40,13 +38,16 @@ struct VideoView: View {
                 onMinimize: { session.minimize() },
                 nextVideo: upNext.first,
                 onOpenNext: { session.open($0) },
-                danmakuEnabled: $danmakuOn,
-                danmakuOverlay: danmakuOn
-                    ? AnyView(DanmakuOverlayView(danmaku: danmaku,
+                danmakuEnabled: $session.danmakuOn,
+                danmakuOverlay: session.danmakuOn
+                    ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
                                                  player: session.player))
                     : nil
             )
             .modifier(PlayerMatchedGeometry(namespace: namespace))
+            // 下プルでプレーヤーが下部コンテンツの上へ滑り降りるため、
+            // スクロール側より手前に置く（途中で下に隠れないように）
+            .zIndex(1)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     titleBlock
@@ -58,20 +59,21 @@ struct VideoView: View {
                 }
                 .padding(.bottom, 24)
             }
-            // 最小化ドラッグに連動して下部コンテンツがフェード/下降
-            .opacity(1.0 - min(session.pageDragProgress * 1.8, 1.0))
-            .offset(y: session.pageDragProgress * 80)
+            // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
+            // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
+            .opacity(1.0 - min(session.pageDragProgress * 1.05, 1.0))
+            .offset(y: session.pageDragProgress * 60)
         }
         .background(YTColor.background.opacity(1.0 - session.pageDragProgress * 0.85))
         .navigationBarHidden(true)
         .task {
             await loadDetails()
         }
-        .onChange(of: danmakuOn) { _, on in
+        .onChange(of: session.danmakuOn) { _, on in
             Settings.danmakuEnabled = on
             if on {
                 Task {
-                    await danmaku.load(videoID: video.id,
+                    await session.danmaku.load(videoID: video.id,
                                        timedToken: timedToken,
                                        fallbackToken: commentsToken)
                 }
@@ -421,8 +423,8 @@ struct VideoView: View {
            let fetched = try? await api.comments(continuation: token) {
             comments = fetched
         }
-        if danmakuOn {
-            await danmaku.load(videoID: video.id,
+        if session.danmakuOn {
+            await session.danmaku.load(videoID: video.id,
                                timedToken: timedToken,
                                fallbackToken: commentsToken)
         }
