@@ -87,7 +87,7 @@ enum InnerTube {
         var diags: [AttemptDiag] = []
 
         func runWave(_ wave: [(Client, Bool)],
-                     collectInfo: Bool) async {
+                     collectInfo: Bool, poToken: String? = nil) async {
             var results: [Int: (json: [String: Any], url: URL)] = [:]
             var waveDiags: [Int: AttemptDiag] = [:]
             await withTaskGroup(
@@ -97,7 +97,8 @@ enum InnerTube {
                     group.addTask {
                         do {
                             let (json, diag) = try await fetchPlayerJSON(
-                                videoID: videoID, client: pair.0, useAuth: pair.1)
+                                videoID: videoID, client: pair.0, useAuth: pair.1,
+                                poToken: poToken)
                             let url = try streamURL(from: json, diag: diag)
                             var okDiag = diag
                             okDiag.detail = "ストリーム取得OK"
@@ -106,7 +107,8 @@ enum InnerTube {
                             return (index, .failure(failure))
                         } catch {
                             let diag = AttemptDiag(
-                                label: label(client: pair.0, useAuth: pair.1),
+                                label: label(client: pair.0, useAuth: pair.1,
+                                             poToken: poToken != nil),
                                 detail: error.localizedDescription)
                             return (index, .failure(AttemptFailure(
                                 diag: diag, resolveError: .noStream)))
@@ -162,6 +164,36 @@ enum InnerTube {
                            (.androidVR, false)],
                           collectInfo: resolution.info == nil)
         }
+        // 最終手段: PO Token（BotGuard attestation）を付けてゲスト経路を再試行。
+        // セッション束縛（visitorData）→コンテンツ束縛（videoId）の順。
+        // VM実測（2026-12-14）: 生成成功、VISIONOS/IOS/VRゲスト+POでOK応答。
+        if resolution.candidates.isEmpty,
+           diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
+            if Settings.visitorData.isEmpty {
+                _ = await rotateVisitorData()
+            }
+            let sessionID = Settings.visitorData
+            if !sessionID.isEmpty,
+               let token = await PoTokenGenerator.shared.mint(identifier: sessionID) {
+                diags.append(AttemptDiag(label: "PO Token",
+                                         detail: "セッション束縛で再試行"))
+                await runWave([(.visionOS, false), (.ios, false),
+                               (.androidVR, false)],
+                              collectInfo: resolution.info == nil,
+                              poToken: token)
+            } else {
+                diags.append(AttemptDiag(label: "PO Token",
+                                         detail: "生成失敗"))
+            }
+            if resolution.candidates.isEmpty,
+               let token = await PoTokenGenerator.shared.mint(identifier: videoID) {
+                diags.append(AttemptDiag(label: "PO Token",
+                                         detail: "コンテンツ束縛で再試行"))
+                await runWave([(.visionOS, false), (.ios, false)],
+                              collectInfo: resolution.info == nil,
+                              poToken: token)
+            }
+        }
         if resolution.candidates.isEmpty {
             var lines = ["再生できません", "診断: \(OAuth.diagnostic)"]
             lines.append(contentsOf: diags.map(\.line))
@@ -181,8 +213,9 @@ enum InnerTube {
         return resolution
     }
 
-    private static func label(client: Client, useAuth: Bool) -> String {
-        "\(client.clientName)(\(useAuth ? "認証" : "ゲスト"))"
+    private static func label(client: Client, useAuth: Bool,
+                              poToken: Bool = false) -> String {
+        "\(client.clientName)(\(useAuth ? "認証" : "ゲスト")\(poToken ? "+PO" : ""))"
     }
 
     static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
@@ -345,9 +378,10 @@ enum InnerTube {
 
     private static func fetchPlayerJSON(
         videoID: String, client: Client, useAuth: Bool,
-        retriedAfterRefresh: Bool = false
+        retriedAfterRefresh: Bool = false, poToken: String? = nil
     ) async throws -> (json: [String: Any], diag: AttemptDiag) {
-        var diag = AttemptDiag(label: label(client: client, useAuth: useAuth))
+        var diag = AttemptDiag(label: label(client: client, useAuth: useAuth,
+                                            poToken: poToken != nil))
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
@@ -377,7 +411,7 @@ enum InnerTube {
         if !visitorData.isEmpty {
             contextClient["visitorData"] = visitorData
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "context": ["client": contextClient,
                         "user": ["lockedSafetyMode": false]],
             "videoId": videoID,
@@ -387,6 +421,9 @@ enum InnerTube {
             "racyCheckOk": true,
             "contentCheckOk": true,
         ]
+        if let poToken {
+            body["serviceIntegrityDimensions"] = ["poToken": poToken]
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let data: Data
@@ -415,7 +452,7 @@ enum InnerTube {
                httpStatus == 401 || httpStatus == 403 {
                 return try await fetchPlayerJSON(
                     videoID: videoID, client: client, useAuth: useAuth,
-                    retriedAfterRefresh: true)
+                    retriedAfterRefresh: true, poToken: poToken)
             }
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
                 ?? "HTTP \(httpStatus)"

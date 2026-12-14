@@ -3,6 +3,7 @@ import AVFoundation
 import AVKit
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
@@ -1207,16 +1208,24 @@ struct PlayerView: View {
             }
 
             if let error = controller.errorMessage {
-                VStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.title2)
-                    Text(error)
-                        .font(.caption2)
-                        .multilineTextAlignment(.leading)
-                        .textSelection(.enabled)
+                // ストリーム解決に全滅したら公式埋め込みプレーヤーで再生する
+                // （bot判定時の最終フォールバック。診断文は下部に小さく残す）
+                ZStack(alignment: .bottom) {
+                    if let videoID = controller.currentVideoID {
+                        EmbedPlayerView(videoID: videoID)
+                    }
+                    ScrollView {
+                        Text(error)
+                            .font(.caption2)
+                            .multilineTextAlignment(.leading)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 72)
+                    .padding(6)
+                    .background(Color.black.opacity(0.65))
+                    .foregroundColor(.white)
                 }
-                .foregroundColor(.white)
-                .padding()
             }
 
             if isScrubbing {
@@ -2152,5 +2161,50 @@ struct PlayerSettingsSheet: View {
 
     private func speedLabel(_ speed: Float) -> String {
         speed == 1.0 ? "標準" : String(format: "%g倍", speed)
+    }
+}
+
+
+/// 公式埋め込みプレーヤー（youtube-nocookie）。ストリーム解決が
+/// bot判定等で全滅した時のみ使うフォールバック。
+struct EmbedPlayerView: UIViewRepresentable {
+    let videoID: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.isOpaque = false
+        view.backgroundColor = .black
+        view.scrollView.isScrollEnabled = false
+        load(view)
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        if context.coordinator.videoID != videoID {
+            context.coordinator.videoID = videoID
+            load(view)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(videoID: videoID) }
+
+    final class Coordinator {
+        var videoID: String
+        init(videoID: String) { self.videoID = videoID }
+    }
+
+    private func load(_ view: WKWebView) {
+        let html = """
+        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0;background:#000}iframe{width:100%;height:100%;border:0}</style>
+        </head><body>
+        <iframe src="https://www.youtube-nocookie.com/embed/\(videoID)?autoplay=1&playsinline=1&rel=0"
+          allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+        </body></html>
+        """
+        view.loadHTMLString(html, baseURL: URL(string: "https://www.youtube-nocookie.com/"))
     }
 }
