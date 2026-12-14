@@ -357,6 +357,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var currentVideo: VideoItem?
     /// 全面表示中の動画ページ（nil ならミニプレーヤー表示）
     @Published var presentedVideo: VideoItem?
+    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）
+    @Published var pageDragProgress: CGFloat = 0
 
     private var pipController: AVPictureInPictureController?
     private weak var pipPlayerLayer: AVPlayerLayer?
@@ -393,6 +395,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     func minimize() {
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             presentedVideo = nil
+            pageDragProgress = 0
         }
     }
 
@@ -498,8 +501,10 @@ struct PlayerGestureLayer: View {
     @Binding var seekIndicator: String?
     @Binding var isBoosting: Bool
     var onToggleControls: () -> Void
-    var onSwipeDown: (() -> Void)? = nil
-    var onSwipeUp: (() -> Void)? = nil
+    /// 縦ドラッグ追従（translation.height をそのまま渡す）
+    var onVerticalDragChanged: ((CGFloat) -> Void)? = nil
+    /// 縦ドラッグ終了（最終translationと予測translation）
+    var onVerticalDragEnded: ((CGFloat, CGFloat) -> Void)? = nil
 
     @State private var accumulatedSeek: Double = 0
     @State private var seekResetTask: Task<Void, Never>? = nil
@@ -564,17 +569,18 @@ struct PlayerGestureLayer: View {
                         }
                     }
             )
-            // 上スワイプで全画面 / 下スワイプで最小化・全画面解除（公式方式）
+            // 縦ドラッグで指追従遷移（上=全画面 / 下=最小化・全画面解除、公式方式）
             .simultaneousGesture(
-                DragGesture(minimumDistance: 40)
-                    .onEnded { value in
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
                         guard abs(value.translation.height)
-                                > abs(value.translation.width) * 1.5 else { return }
-                        if value.translation.height < -70 {
-                            onSwipeUp?()
-                        } else if value.translation.height > 70 {
-                            onSwipeDown?()
-                        }
+                                > abs(value.translation.width) else { return }
+                        onVerticalDragChanged?(value.translation.height)
+                    }
+                    .onEnded { value in
+                        onVerticalDragEnded?(
+                            value.translation.height,
+                            value.predictedEndTranslation.height)
                     }
             )
             // ピンチでズーム（画面いっぱいに拡大 / 戻す、公式方式）
@@ -657,10 +663,14 @@ struct PlayerView: View {
     var danmakuEnabled: Binding<Bool>? = nil
     var danmakuOverlay: AnyView? = nil
 
-    @State private var showControls = true
+    // 再生開始時はコントロールを出さない（公式方式。タップで表示）
+    @State private var showControls = false
+    @State private var controlsHideTask: Task<Void, Never>? = nil
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showFullscreen = false
+    /// 全画面プルの進行度 0〜1（指追従）
+    @State private var fullscreenPull: CGFloat = 0
     @State private var showSettings = false
     @State private var seekIndicator: String? = nil
     @State private var isBoosting = false
@@ -685,13 +695,40 @@ struct PlayerView: View {
                 zoomed: $zoomed,
                 seekIndicator: $seekIndicator,
                 isBoosting: $isBoosting,
-                onToggleControls: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
+                onToggleControls: { toggleControls() },
+                onVerticalDragChanged: { height in
+                    if height > 0 {
+                        // 下ドラッグ: ミニプレーヤーへ指追従で縮小
+                        fullscreenPull = 0
+                        session.pageDragProgress = min(height / 320, 1)
+                    } else {
+                        // 上プル: 全画面へ指追従で拡大
+                        session.pageDragProgress = 0
+                        fullscreenPull = min(-height / 220, 1)
                     }
                 },
-                onSwipeDown: { onMinimize?() },
-                onSwipeUp: { showFullscreen = true }
+                onVerticalDragEnded: { height, predicted in
+                    if height > 0 {
+                        if height > 110 || predicted > 320 {
+                            onMinimize?()
+                        } else {
+                            withAnimation(.spring(response: 0.38,
+                                                  dampingFraction: 0.86)) {
+                                session.pageDragProgress = 0
+                            }
+                        }
+                    } else if height < 0 {
+                        if height < -80 || predicted < -300 {
+                            fullscreenPull = 0
+                            showFullscreen = true
+                        } else {
+                            withAnimation(.spring(response: 0.38,
+                                                  dampingFraction: 0.86)) {
+                                fullscreenPull = 0
+                            }
+                        }
+                    }
+                }
             )
 
             if let danmakuOverlay {
@@ -819,6 +856,10 @@ struct PlayerView: View {
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .contentShape(Rectangle())
+        // 指追従遷移: 下ドラッグで縮小して下がり、上プルで拡大して上がる
+        .scaleEffect(playerScale, anchor: .top)
+        .offset(y: playerOffsetY)
+        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
         .overlay(alignment: .top) {
             if isBoosting {
                 Text("2倍速")
@@ -854,6 +895,37 @@ struct PlayerView: View {
                                 danmakuEnabled: danmakuEnabled)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+    }
+
+    private var playerScale: CGFloat {
+        let minimize = 1 - session.pageDragProgress * 0.38
+        let fullscreen = 1 + fullscreenPull * 0.12
+        return minimize * fullscreen
+    }
+
+    private var playerOffsetY: CGFloat {
+        session.pageDragProgress * 300 - fullscreenPull * 60
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showControls.toggle()
+        }
+        scheduleControlsHide()
+    }
+
+    /// 表示中コントロールは再生中なら3秒で自動非表示（公式方式）
+    private func scheduleControlsHide() {
+        controlsHideTask?.cancel()
+        guard showControls else { return }
+        controlsHideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, controller.isPlaying,
+                  !isScrubbing, !showSettings else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = false
+            }
         }
     }
 
@@ -967,7 +1039,10 @@ struct PlayerView: View {
 struct FullscreenPlayerView: View {
     @ObservedObject var controller: PlayerController
     @Environment(\.dismiss) private var dismiss
-    @State private var showControls = true
+    @State private var showControls = false
+    @State private var controlsHideTask: Task<Void, Never>? = nil
+    /// 下プル解除の進行度 0〜1（指追従）
+    @State private var dismissPull: CGFloat = 0
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var seekIndicator: String? = nil
@@ -990,8 +1065,21 @@ struct FullscreenPlayerView: View {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         showControls.toggle()
                     }
+                    scheduleControlsHide()
                 },
-                onSwipeDown: { dismiss() }
+                onVerticalDragChanged: { height in
+                    dismissPull = min(max(height, 0) / 260, 1)
+                },
+                onVerticalDragEnded: { height, predicted in
+                    if height > 90 || predicted > 320 {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.38,
+                                              dampingFraction: 0.86)) {
+                            dismissPull = 0
+                        }
+                    }
+                }
             )
             .ignoresSafeArea()
 
@@ -1113,9 +1201,26 @@ struct FullscreenPlayerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
+        // 下プルで指に追従して縮小・下降（離すと解除、戻すとキャンセル）
+        .scaleEffect(1 - dismissPull * 0.18)
+        .offset(y: dismissPull * 220)
+        .opacity(1 - dismissPull * 0.25)
         .onAppear { requestOrientation(.landscape) }
         .onDisappear { requestOrientation(.portrait) }
         .statusBarHidden(true)
+    }
+
+    private func scheduleControlsHide() {
+        controlsHideTask?.cancel()
+        guard showControls else { return }
+        controlsHideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, controller.isPlaying,
+                  !isScrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showControls = false
+            }
+        }
     }
 
     private func requestOrientation(_ orientations: UIInterfaceOrientationMask) {
@@ -1212,6 +1317,9 @@ struct MiniPlayerView: View {
             .clipped()
             .offset(CGSize(width: baseOffset.width + dragOffset.width,
                            height: baseOffset.height + dragOffset.height))
+            // 指追従: 上へドラッグで拡大（動画ページへ）、下/横で薄れて閉じる予告
+            .scaleEffect(miniDragScale, anchor: .bottomTrailing)
+            .opacity(miniDragOpacity)
             // ドラッグで移動（四隅スナップ）/ 勢いよく払うと閉じる /
             // 上へフリックで拡大（公式方式）
             .gesture(
@@ -1260,6 +1368,17 @@ struct MiniPlayerView: View {
     private var progress: CGFloat {
         guard controller.duration > 0 else { return 0 }
         return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
+    }
+
+    private var miniDragScale: CGFloat {
+        let up = min(max(-dragOffset.height, 0) / 260, 1)
+        return 1 + up * 0.55
+    }
+
+    private var miniDragOpacity: Double {
+        let down = min(max(dragOffset.height, 0) / 240, 1)
+        let side = min(max(abs(dragOffset.width) - 40, 0) / 240, 1)
+        return 1 - max(down, side) * 0.6
     }
 }
 
