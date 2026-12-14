@@ -2183,28 +2183,36 @@ struct MiniPlayerView: View {
                 }
             }
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
-            // タップでのみ拡大する。閉じるのは下方向だけ。
-            // 消えるゾーン（下へ90pt）まで運んで離すと閉じる。
-            // 速さは関係ない（本家方式）
+            // タップでのみ拡大する。閉じるのは公式同様、画面下部
+            // （タブバー付近）まで運んだ時だけ。上の方に置いた状態で
+            // 少し下げても閉じない
             .gesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
                         // 画面外へ飛ばないようクランプ（ジェスチャーが
-                        // キャンセルされてonEndedが来なくても消えない）
+                        // キャンセルされてonEndedが来なくても消えない）。
+                        // 下方向は定位置（タブバー上）から160pt下まで
+                        // 運べるよう、現在位置基準で上限を決める
+                        let minY = topSnapY - session.miniBaseOffset.height - 80
+                        let maxY = -session.miniBaseOffset.height + 160
                         dragOffset = CGSize(
                             width: min(max(value.translation.width, -220), 60),
-                            height: min(max(value.translation.height, -700), 160))
+                            height: min(max(value.translation.height, minY), maxY))
                     }
                     .onEnded { value in
-                        // 消えるゾーン（下へ90pt）まで「運んで」離したら閉じる。
+                        // 画面下部の消えるゾーン（定位置＝タブバー上より
+                        // 90pt下）まで「運んで」離したら閉じる。上の隅から
+                        // 少し下げただけでは届かない（公式方式）。
                         // 下方向が支配的で、かつ離した時の速度が小さい時だけ。
-                        // 素早いスワイプ（上・横・下フリック含む）では閉じない
-                        // （本家方式）。予測到達点との差が速度の代理
+                        // 素早いスワイプ（上・横・下フリック含む）では閉じない。
+                        // 予測到達点との差が速度の代理
                         let flingX = value.predictedEndTranslation.width
                             - value.translation.width
                         let flingY = value.predictedEndTranslation.height
                             - value.translation.height
-                        if value.translation.height > 90,
+                        let totalY = session.miniBaseOffset.height
+                            + value.translation.height
+                        if totalY > 90,
                            value.translation.height
                                > abs(value.translation.width),
                            abs(flingX) < 80, abs(flingY) < 80 {
@@ -2215,16 +2223,13 @@ struct MiniPlayerView: View {
                         }
                         // 四隅スナップ（右下が原点）
                         let screen = UIScreen.main.bounds
-                        let miniWidth: CGFloat = 240
-                        let miniHeight: CGFloat = 240 * 9 / 16 + 2.5
-                        let leftX = -(screen.width - miniWidth - 20)
-                        let topY = -(screen.height - miniHeight - 58 - 70)
+                        let leftX = -(screen.width - 240 - 20)
                         let targetX = session.miniBaseOffset.width + value.translation.width
                         let targetY = session.miniBaseOffset.height + value.translation.height
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
                             session.miniBaseOffset = CGSize(
                                 width: targetX < leftX / 2 ? leftX : 0,
-                                height: targetY < topY / 2 ? topY : 0)
+                                height: targetY < topSnapY / 2 ? topSnapY : 0)
                             dragOffset = .zero
                         }
                     }
@@ -2237,9 +2242,20 @@ struct MiniPlayerView: View {
         return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
     }
 
+    /// ミニプレーヤーの高さ（幅240の16:9＋プログレス線）
+    private var miniHeight: CGFloat { 240 * 9 / 16 + 2.5 }
+
+    /// 上隅スナップ時のYオフセット（右下の定位置が原点）
+    private var topSnapY: CGFloat {
+        -(UIScreen.main.bounds.height - miniHeight - 58 - 70)
+    }
+
     private var miniDragOpacity: Double {
-        // 下へ30ptから薄れ始め、消えるゾーン（90pt）でかなり薄くなる
-        let down = min(max(dragOffset.height - 30, 0) / 60, 1)
+        // 定位置（タブバー上）より30pt下から薄れ始め、
+        // 消えるゾーン（90pt下）でかなり薄くなる。上の方で
+        // 下げても薄れない（公式方式）
+        let totalY = session.miniBaseOffset.height + dragOffset.height
+        let down = min(max(totalY - 30, 0) / 60, 1)
         return 1 - down * 0.75
     }
 }
