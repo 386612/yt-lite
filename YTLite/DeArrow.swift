@@ -24,8 +24,11 @@ final class DeArrowStore: ObservableObject {
 
     @Published private(set) var entries: [String: Entry] = [:]
     private var requested = Set<String>()
+    private var pending = Set<String>()
+    private var waiters: [String: [CheckedContinuation<Entry?, Never>]] = [:]
     private var queue: [String] = []
     private var activeCount = 0
+    private var persistTask: Task<Void, Never>?
     private let maxConcurrent = 4
     private static let defaultsKey = "ytlite.dearrow"
     /// キャッシュ有効期間（候補は後から増えるので1週間で再取得）
@@ -66,8 +69,23 @@ final class DeArrowStore: ObservableObject {
             return
         }
         requested.insert(videoID)
+        pending.insert(videoID)
         queue.append(videoID)
         pump()
+    }
+
+    /// カードが個別に待てる取得API（ストア全体の購読による
+    /// 全カード再描画を避ける。AvatarStore.resolveChannel と同じ方式）。
+    func entry(for videoID: String) async -> Entry? {
+        if let entry = entries[videoID],
+           Date().timeIntervalSince(entry.fetchedAt) < Self.ttl {
+            return entry
+        }
+        request(videoID)
+        guard pending.contains(videoID) else { return entries[videoID] }
+        return await withCheckedContinuation { continuation in
+            waiters[videoID, default: []].append(continuation)
+        }
     }
 
     private func pump() {
@@ -77,16 +95,32 @@ final class DeArrowStore: ObservableObject {
             Task {
                 let entry = await Self.fetch(videoID)
                 activeCount -= 1
+                pending.remove(videoID)
                 if let entry {
                     entries[videoID] = entry
-                    persist()
+                    schedulePersist()
+                }
+                let pendingWaiters = waiters.removeValue(forKey: videoID) ?? []
+                for waiter in pendingWaiters {
+                    waiter.resume(returning: entry ?? entries[videoID])
+                }
+                if entry != nil, let url = thumbnailURL(for: videoID) {
                     // サムネイル画像も先読みして差し替え時のちらつきを減らす
-                    if let url = thumbnailURL(for: videoID) {
-                        _ = await ImageCache.shared.image(for: url)
-                    }
+                    _ = await ImageCache.shared.image(for: url)
                 }
                 pump()
             }
+        }
+    }
+
+    /// 永続化はまとめて遅延実行（1件ごとに最大1000件をJSON化して
+    /// 書いていたのを避ける）
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            persist()
         }
     }
 

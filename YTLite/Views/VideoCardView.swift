@@ -5,15 +5,45 @@ struct VideoCardView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
     var onChannelTap: ((String) -> Void)? = nil
-    @ObservedObject private var avatarStore = AvatarStore.shared
-    @ObservedObject private var dearrow = DeArrowStore.shared
+    // ストア全体を購読すると1件届くたび全カードが再描画されるため、
+    // 自分の分だけを個別に待って @State に持つ
+    @State private var dearrowTitle: String?
+    @State private var dearrowThumbnail: URL?
+    @State private var resolvedChannelID: String
+    @State private var avatarURL: URL?
+
+    init(video: VideoItem, onChannelTap: ((String) -> Void)? = nil) {
+        self.video = video
+        self.onChannelTap = onChannelTap
+        _dearrowTitle = State(initialValue: DeArrowStore.shared.title(for: video.id))
+        _dearrowThumbnail = State(
+            initialValue: DeArrowStore.shared.thumbnailURL(for: video.id))
+        let resolved = AvatarStore.shared.resolvedChannelID(
+            videoID: video.id, channelID: video.channelID)
+        _resolvedChannelID = State(initialValue: resolved)
+        _avatarURL = State(initialValue: video.channelAvatarURL
+                           ?? AvatarStore.shared.avatarURL(for: resolved))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             thumbnail
             infoRow
         }
-        .onAppear { dearrow.request(video.id) }
+        .task(id: video.id) {
+            async let dearrowEntry = DeArrowStore.shared.entry(for: video.id)
+            // アバターもIDも揃っているカードは解決取得をしない
+            if avatarURL == nil || !ITParse.isValidChannelID(resolvedChannelID),
+               let channel = await AvatarStore.shared.resolveChannel(
+                   videoID: video.id, channelID: video.channelID) {
+                resolvedChannelID = channel.channelID
+                if avatarURL == nil { avatarURL = channel.avatarURL }
+            }
+            if await dearrowEntry != nil {
+                dearrowTitle = DeArrowStore.shared.title(for: video.id)
+                dearrowThumbnail = DeArrowStore.shared.thumbnailURL(for: video.id)
+            }
+        }
     }
 
     private var thumbnail: some View {
@@ -22,8 +52,7 @@ struct VideoCardView: View {
                 .fill(YTColor.placeholder)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
-                    CachedImage(url: dearrow.thumbnailURL(for: video.id)
-                                ?? video.thumbnailURL)
+                    CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
                 }
                 .clipped()
                 .background(ThumbnailFrameReporter(videoID: video.id))
@@ -53,33 +82,22 @@ struct VideoCardView: View {
     private var infoRow: some View {
         HStack(alignment: .top, spacing: 12) {
             Button {
-                let resolved = avatarStore.resolvedChannelID(
-                    videoID: video.id, channelID: video.channelID)
                 // 不正なIDで遷移すると400になるため、有効な場合のみ
-                if ITParse.isValidChannelID(resolved) {
-                    onChannelTap?(resolved)
+                if ITParse.isValidChannelID(resolvedChannelID) {
+                    onChannelTap?(resolvedChannelID)
                 }
             } label: {
                 AvatarView(
-                    url: video.channelAvatarURL
-                        ?? avatarStore.avatarURL(
-                            for: avatarStore.resolvedChannelID(
-                                videoID: video.id, channelID: video.channelID)),
+                    url: avatarURL,
                     size: 36,
                     initial: video.channelTitle
                 )
-                .onAppear {
-                    if video.channelAvatarURL == nil {
-                        avatarStore.request(videoID: video.id,
-                                            channelID: video.channelID)
-                    }
-                }
             }
             .buttonStyle(.plain)
             .disabled(onChannelTap == nil)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(dearrow.title(for: video.id) ?? video.title)
+                Text(dearrowTitle ?? video.title)
                     .font(.subheadline)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
@@ -128,15 +146,22 @@ struct VideoCardView: View {
 struct VideoRowView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
-    @ObservedObject private var dearrow = DeArrowStore.shared
+    @State private var dearrowTitle: String?
+    @State private var dearrowThumbnail: URL?
+
+    init(video: VideoItem) {
+        self.video = video
+        _dearrowTitle = State(initialValue: DeArrowStore.shared.title(for: video.id))
+        _dearrowThumbnail = State(
+            initialValue: DeArrowStore.shared.thumbnailURL(for: video.id))
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
                 Rectangle().fill(YTColor.placeholder)
                     .overlay {
-                        CachedImage(url: dearrow.thumbnailURL(for: video.id)
-                                    ?? video.thumbnailURL)
+                        CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
                     }
                     .frame(width: 160, height: 90)
                 .clipped()
@@ -165,7 +190,7 @@ struct VideoRowView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(dearrow.title(for: video.id) ?? video.title)
+                Text(dearrowTitle ?? video.title)
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
@@ -178,7 +203,12 @@ struct VideoRowView: View {
 
             Spacer(minLength: 0)
         }
-        .onAppear { dearrow.request(video.id) }
+        .task(id: video.id) {
+            if await DeArrowStore.shared.entry(for: video.id) != nil {
+                dearrowTitle = DeArrowStore.shared.title(for: video.id)
+                dearrowThumbnail = DeArrowStore.shared.thumbnailURL(for: video.id)
+            }
+        }
     }
 
     private var metaLine: String {

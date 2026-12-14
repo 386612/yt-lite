@@ -420,15 +420,19 @@ struct VideoView: View {
         timedToken = page.commentsTimedContinuation
         createCommentParams = page.createCommentParams
         liveChatContinuation = page.liveChatContinuation
+        // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
+        let danmakuTask: Task<Void, Never>? = session.danmakuOn
+            ? Task {
+                await session.danmaku.load(videoID: video.id,
+                                           timedToken: timedToken,
+                                           fallbackToken: commentsToken)
+            }
+            : nil
         if let token = page.commentsContinuation,
            let fetched = try? await api.comments(continuation: token) {
             comments = fetched
         }
-        if session.danmakuOn {
-            await session.danmaku.load(videoID: video.id,
-                               timedToken: timedToken,
-                               fallbackToken: commentsToken)
-        }
+        await danmakuTask?.value
     }
 }
 

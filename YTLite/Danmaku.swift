@@ -88,7 +88,9 @@ struct DanmakuOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+            // 一時停止中は60fpsで回し続けない（電池対策）
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0,
+                                    paused: !player.isPlaying)) { context in
                 let now = interpolatedTime(at: context.date)
                 ZStack(alignment: .topLeading) {
                     ForEach(activeComments(at: now), id: \.comment.id) { item in

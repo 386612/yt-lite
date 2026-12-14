@@ -9,8 +9,9 @@ struct YTLiteApp: App {
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024,
                                    diskCapacity: 256 * 1024 * 1024)
         // バックグラウンド再生用。Info.plist の UIBackgroundModes=audio と対。
+        // 有効化（setActive）は再生開始時まで遅らせる。起動時に有効化すると
+        // 他アプリで再生中の音楽を止めてしまうため。
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
     }
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"

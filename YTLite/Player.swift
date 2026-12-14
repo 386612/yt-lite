@@ -38,24 +38,24 @@ final class PlayerController: ObservableObject {
     @Published private(set) var currentVideoID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
-    /// 先読み済みストリーム候補（ショートの次動画用）
-    private var prefetchedCandidates: [String: [InnerTube.StreamCandidate]] = [:]
+    /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
+    private var prefetched: [String: InnerTube.PlaybackResolution] = [:]
     private var prefetching = Set<String>()
 
     /// 次に再生する動画のストリーム候補を事前解決しておく
     func prefetch(videoID: String) {
-        guard prefetchedCandidates[videoID] == nil,
+        guard prefetched[videoID] == nil,
               !prefetching.contains(videoID),
               currentVideoID != videoID else { return }
         prefetching.insert(videoID)
         Task {
-            let urls = try? await InnerTube.resolveStreamURLs(videoID: videoID)
+            let resolution = await InnerTube.resolvePlayback(videoID: videoID)
             prefetching.remove(videoID)
-            if let urls, !urls.isEmpty {
-                if prefetchedCandidates.count > 8 {
-                    prefetchedCandidates.removeAll()
+            if !resolution.candidates.isEmpty {
+                if prefetched.count > 8 {
+                    prefetched.removeAll()
                 }
-                prefetchedCandidates[videoID] = urls
+                prefetched[videoID] = resolution
             }
         }
     }
@@ -67,19 +67,34 @@ final class PlayerController: ObservableObject {
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
-            Task { @MainActor [weak self] in
+            // queue=.main なので MainActor 上。Task へのホップを挟まない。
+            // @Published は同値代入でも通知が飛ぶため、変化したものだけ書く
+            // （0.25秒ごとの再描画を最小化する）。
+            MainActor.assumeIsolated {
                 guard let self else { return }
-                self.currentTime = time.seconds.isFinite ? time.seconds : 0
+                let now = time.seconds.isFinite ? time.seconds : 0
+                if abs(now - self.currentTime) > 0.01 {
+                    self.currentTime = now
+                }
                 if let item = self.player.currentItem {
                     let d = item.duration.seconds
-                    self.duration = d.isFinite ? d : 0
+                    let newDuration = d.isFinite ? d : 0
+                    if newDuration != self.duration {
+                        self.duration = newDuration
+                    }
                     if self.duration > 0,
                        let range = item.loadedTimeRanges.last?.timeRangeValue {
                         let bufferedEnd = range.start.seconds + range.duration.seconds
-                        self.bufferedFraction = min(max(bufferedEnd / self.duration, 0), 1)
+                        let fraction = min(max(bufferedEnd / self.duration, 0), 1)
+                        if abs(fraction - self.bufferedFraction) > 0.001 {
+                            self.bufferedFraction = fraction
+                        }
                     }
                 }
-                self.isPlaying = self.player.rate > 0
+                let playing = self.player.rate > 0
+                if playing != self.isPlaying {
+                    self.isPlaying = playing
+                }
                 self.updateCaption(at: self.currentTime)
             }
         }
@@ -121,38 +136,37 @@ final class PlayerController: ObservableObject {
         currentCaption = nil
         premiereDate = nil
         isUpcoming = false
-        Task {
-            if let info = await InnerTube.playbackInfo(videoID: videoID),
-               currentVideoID == videoID {
-                qualities = info.qualities
-                captionTracks = info.captionTracks
-                premiereDate = info.premiereDate
-                isUpcoming = info.isUpcoming
-            }
-        }
         candidates = []
         candidateIndex = 0
         loadGeneration += 1
         let generation = loadGeneration
         Task {
-            do {
-                let urls: [InnerTube.StreamCandidate]
-                if let cached = prefetchedCandidates.removeValue(forKey: videoID) {
-                    urls = cached
-                } else {
-                    urls = try await InnerTube.resolveStreamURLs(videoID: videoID)
-                }
-                guard generation == loadGeneration, currentVideoID == videoID else { return }
-                candidates = urls
-                // プロキシ経由を全部試してから、直fetchも試す
-                attempts = urls.map { ($0, true) } + urls.map { ($0, false) }
-                startCandidate(autoplay: autoplay, generation: generation)
-            } catch {
-                guard generation == loadGeneration, currentVideoID == videoID else { return }
+            // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
+            let resolution: InnerTube.PlaybackResolution
+            if let cached = prefetched.removeValue(forKey: videoID) {
+                resolution = cached
+            } else {
+                resolution = await InnerTube.resolvePlayback(videoID: videoID)
+            }
+            guard generation == loadGeneration, currentVideoID == videoID else { return }
+            if let info = resolution.info {
+                qualities = info.qualities
+                captionTracks = info.captionTracks
+                premiereDate = info.premiereDate
+                isUpcoming = info.isUpcoming
+            }
+            let urls = resolution.candidates
+            guard !urls.isEmpty else {
                 isLoading = false
+                let error = resolution.error ?? InnerTube.ResolveError.noStream
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
+                return
             }
+            candidates = urls
+            // プロキシ経由を全部試してから、直fetchも試す
+            attempts = urls.map { ($0, true) } + urls.map { ($0, false) }
+            startCandidate(autoplay: autoplay, generation: generation)
         }
     }
 
@@ -273,14 +287,44 @@ final class PlayerController: ObservableObject {
             if currentCaption != nil { currentCaption = nil }
             return
         }
-        let cue = captionCues.last { $0.start <= time && time < $0.end }
-        if cue?.text != currentCaption {
-            currentCaption = cue?.text
+        // 開始時刻順なので二分探索（以前は0.25秒ごとに全件走査していた）
+        var lo = 0
+        var hi = captionCues.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if captionCues[mid].start <= time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        // 重なりがある場合に備え、少しだけ遡って有効なものを探す
+        var index = lo - 1
+        var steps = 0
+        while index > 0, time >= captionCues[index].end, steps < 8 {
+            index -= 1
+            steps += 1
+        }
+        let cue = index >= 0 ? captionCues[index] : nil
+        let text = (cue != nil && cue!.start <= time && time < cue!.end)
+            ? cue!.text : nil
+        if text != currentCaption {
+            currentCaption = text
         }
     }
 
     var currentChapter: Chapter? {
-        chapters.last { $0.start <= currentTime }
+        var lo = 0
+        var hi = chapters.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if chapters[mid].start <= currentTime {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo > 0 ? chapters[lo - 1] : nil
     }
 
     /// ダウンロード済みファイルのオフライン再生
@@ -299,6 +343,9 @@ final class PlayerController: ObservableObject {
     }
 
     func play() {
+        // 音声セッションは再生開始時に有効化する（起動時に有効化すると
+        // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）
+        try? AVAudioSession.sharedInstance().setActive(true)
         if ended {
             ended = false
             player.seek(to: .zero)

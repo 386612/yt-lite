@@ -39,15 +39,50 @@ enum InnerTube {
         let userAgent: String
     }
 
-    static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
+    /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
+    /// 以前は候補解決と playbackInfo が VISIONOS player を別々に取得しており、
+    /// 動画を開くたび同じ応答（VM実測 約0.5秒・wire 18KB/展開123KB）を
+    /// 2回取っていた。1回の応答から両方抜く。
+    struct PlaybackResolution {
+        var candidates: [StreamCandidate] = []
+        var info: PlaybackInfo? = nil
+        var error: Error? = nil
+    }
+
+    static func resolvePlayback(videoID: String) async -> PlaybackResolution {
+        var resolution = PlaybackResolution()
         // VISIONOS が第一候補: PO Token 無しで GVS が配信する（Flow/yt-dlp 方式、2026-12-14 実測）。
         // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
         // VISIONOS単独を最速経路にする（両方待つと遅い方に引きずられる。
         // 失敗時のみ他クライアントへフォールバック）
-        if let url = try? await fetchPlayer(videoID: videoID, client: .visionOS,
-                                            useAuth: false) {
-            return [StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)]
+        if let json = try? await fetchPlayerJSON(videoID: videoID,
+                                                 client: .visionOS,
+                                                 useAuth: false) {
+            resolution.info = parsePlaybackInfo(json)
+            if let url = try? streamURL(from: json) {
+                resolution.candidates = [
+                    StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)
+                ]
+                return resolution
+            }
         }
+        do {
+            resolution.candidates = try await fallbackCandidates(videoID: videoID)
+        } catch {
+            resolution.error = error
+        }
+        return resolution
+    }
+
+    static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
+        let resolution = await resolvePlayback(videoID: videoID)
+        if resolution.candidates.isEmpty {
+            throw resolution.error ?? ResolveError.noStream
+        }
+        return resolution.candidates
+    }
+
+    private static func fallbackCandidates(videoID: String) async throws -> [StreamCandidate] {
         let firstClients: [Client] = [.ios, .androidVR]
         var byClient: [Int: StreamCandidate] = [:]
         var lastError: Error = ResolveError.noStream
@@ -323,6 +358,10 @@ enum InnerTube {
         guard let json = try? await fetchPlayerJSON(videoID: videoID,
                                                     client: .visionOS,
                                                     useAuth: false) else { return nil }
+        return parsePlaybackInfo(json)
+    }
+
+    private static func parsePlaybackInfo(_ json: [String: Any]) -> PlaybackInfo {
         var info = PlaybackInfo()
         if let details = json["videoDetails"] as? [String: Any] {
             info.isLive = (details["isLive"] as? Bool) ?? false

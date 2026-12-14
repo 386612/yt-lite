@@ -89,7 +89,9 @@ struct ShortsView: View {
         }
         .task {
             player.loopEnabled = true
-            if shorts.isEmpty { await load() }
+            // タブが選択されるまで取得しない（起動直後にホームと
+            // 帯域を取り合わないため）
+            if isActive, shorts.isEmpty { await load() }
         }
         .onChange(of: currentID) { _, id in
             guard isActive, let id else { return }
@@ -103,7 +105,9 @@ struct ShortsView: View {
         .onChange(of: isActive) { _, active in
             if active {
                 session.player.pause()
-                if let id = currentID ?? shorts.first?.id {
+                if shorts.isEmpty {
+                    Task { await load() }
+                } else if let id = currentID ?? shorts.first?.id {
                     currentID = id
                     player.load(videoID: id)
                 }
@@ -463,15 +467,20 @@ enum SeenShorts {
     private static let key = "ytlite.seenShorts"
     private static let cap = 600
     private static var cached: [String]?
+    private static var cachedSet: Set<String>?
 
     private static var ids: [String] {
         if let cached { return cached }
         let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
         cached = saved
+        cachedSet = Set(saved)
         return saved
     }
 
-    static func contains(_ id: String) -> Bool { ids.contains(id) }
+    static func contains(_ id: String) -> Bool {
+        _ = ids
+        return cachedSet?.contains(id) ?? false
+    }
 
     static func record(_ id: String) {
         var list = ids
@@ -479,6 +488,7 @@ enum SeenShorts {
         list.append(id)
         if list.count > cap { list.removeFirst(list.count - cap) }
         cached = list
+        cachedSet = Set(list)
         UserDefaults.standard.set(list, forKey: key)
     }
 }

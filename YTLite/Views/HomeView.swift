@@ -49,9 +49,12 @@ struct HomeView: View {
                 SearchView(path: $path)
             }
             .task {
+                // フィードとアカウントは並行取得（直列だとアイコン表示が遅れる）
+                let accountTask: Task<AccountInfo?, Never>? =
+                    account == nil ? Task { await api.account() } : nil
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
                 await load()
-                if account == nil { account = await api.account() }
+                if account == nil { account = await accountTask?.value }
             }
         }
     }

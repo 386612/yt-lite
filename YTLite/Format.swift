@@ -71,11 +71,15 @@ enum Format {
 
     /// 表示用（テキスト優先、無ければ数値から）
     /// 「3 年前」のような空白入り相対表記を本家表記「3年前」に寄せる
+    private static let publishedRegex = try? NSRegularExpression(
+        pattern: #"([0-9])\s+(秒|分|時間|日|週間|か月|ヶ月|年)前"#)
+
     static func normalizePublishedText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
-        return text.replacingOccurrences(
-            of: #"([0-9])\s+(秒|分|時間|日|週間|か月|ヶ月|年)前"#,
-            with: "$1$2前", options: .regularExpression)
+        guard let regex = publishedRegex else { return text }
+        return regex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text),
+            withTemplate: "$1$2前")
     }
 
     static func viewCountDisplay(text: String?, value: Int64?) -> String? {
@@ -150,13 +154,21 @@ enum Format {
         return total
     }
 
+    // Formatter生成は重いので使い回す
+    private static let isoFraction: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     static func parseDate(_ text: String?) -> Date? {
         guard let text else { return nil }
-        let withFraction = ISO8601DateFormatter()
-        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFraction.date(from: text) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: text)
+        if let d = isoFraction.date(from: text) { return d }
+        return isoPlain.date(from: text)
     }
 }

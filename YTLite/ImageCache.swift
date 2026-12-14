@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 
 /// 画像キャッシュ（AsyncImage はキャッシュが弱く再取得が多いため自前で持つ）
 final class ImageCache {
@@ -28,8 +29,13 @@ final class ImageCache {
             var request = URLRequest(url: url)
             request.cachePolicy = .returnCacheDataElseLoad
             guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  let image = UIImage(data: data) else { return nil }
-            cache.setObject(image, forKey: url as NSURL, cost: data.count)
+                  let image = Self.decode(data) else { return nil }
+            // cost は圧縮後ではなくデコード後の実メモリ量で数える。
+            // 以前は data.count（約20KB）で数えていたため上限64MBが
+            // ほぼ効かず、デコード済み画像が際限なく溜まっていた
+            let cost = (image.cgImage?.bytesPerRow ?? 0)
+                * (image.cgImage?.height ?? 0)
+            cache.setObject(image, forKey: url as NSURL, cost: max(cost, 1))
             return image
         }
         inFlight[url] = task
@@ -39,6 +45,28 @@ final class ImageCache {
         inFlight[url] = nil
         lock.unlock()
         return result
+    }
+}
+
+extension ImageCache {
+    /// 表示に必要な大きさ（長辺1280px）へ落としてデコードする。
+    /// DeArrowサムネイル1280x720やチャンネルバナー等の大きい画像を
+    /// 原寸デコードするとメモリとデコード時間を浪費するため。
+    /// デコード自体もここ（バックグラウンド）で済ませ、描画時の
+    /// メインスレッドデコードによるカクつきを避ける。
+    private static func decode(_ data: Data) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cgImage = CGImageSourceCreateThumbnailAtIndex(
+               source, 0, options as CFDictionary) {
+            return UIImage(cgImage: cgImage)
+        }
+        return UIImage(data: data)
     }
 }
 
@@ -80,9 +108,15 @@ final class AvatarStore: ObservableObject {
     @Published private(set) var channelTitleByVideo: [String: String] = [:]
     private var requested = Set<String>()
     private var requestedVideos = Set<String>()
+    /// 取得中（キュー待ち含む）。完了待ちのカードを個別に起こすため
+    private var pending = Set<String>()
+    private var pendingVideos = Set<String>()
+    private var avatarWaiters: [String: [CheckedContinuation<URL?, Never>]] = [:]
+    private var videoWaiters: [String: [CheckedContinuation<String?, Never>]] = [:]
     private var queue: [String] = []
     private var activeCount = 0
     private let maxConcurrent = 4
+    private var persistTask: Task<Void, Never>?
     private let api = InnerTubeData()
     private static let defaultsKey = "ytlite.avatarURLs"
 
@@ -106,28 +140,67 @@ final class AvatarStore: ObservableObject {
 
     /// カード用: channelIDが空なら動画IDから解決してアバターまで取る
     func request(videoID: String, channelID: String) {
+        Task { _ = await resolveChannel(videoID: videoID, channelID: channelID) }
+    }
+
+    struct ResolvedChannel {
+        var channelID: String
+        var avatarURL: URL?
+    }
+
+    /// カードが個別に待てる解決API。
+    /// 以前はカードがストア全体（@Published辞書）を購読していたため、
+    /// アバターが1件届くたび表示中の全カードが再描画されていた。
+    /// ここで待てば、届いたカードだけが更新される。
+    func resolveChannel(videoID: String, channelID: String) async -> ResolvedChannel? {
+        let resolvedID: String?
         if ITParse.isValidChannelID(channelID) {
-            request(channelID)
-            return
+            resolvedID = channelID
+        } else if let known = channelIDByVideo[videoID] {
+            resolvedID = known
+        } else {
+            resolvedID = await channelIDAwait(videoID: videoID)
         }
-        if let resolved = channelIDByVideo[videoID] {
-            request(resolved)
-            return
+        guard let resolvedID else { return nil }
+        let url = await avatarURLAwait(resolvedID)
+        return ResolvedChannel(channelID: resolvedID, avatarURL: url)
+    }
+
+    private func channelIDAwait(videoID: String) async -> String? {
+        if let known = channelIDByVideo[videoID] { return known }
+        if requestedVideos.contains(videoID) {
+            // 取得中でなければ前回失敗（セッション内では再試行しない）
+            guard pendingVideos.contains(videoID) else { return nil }
+            return await withCheckedContinuation { continuation in
+                videoWaiters[videoID, default: []].append(continuation)
+            }
         }
-        guard !requestedVideos.contains(videoID) else { return }
         requestedVideos.insert(videoID)
+        pendingVideos.insert(videoID)
         Task {
-            if let info = await api.channelInfo(forVideo: videoID) {
+            let info = await api.channelInfo(forVideo: videoID)
+            pendingVideos.remove(videoID)
+            if let info {
                 channelIDByVideo[videoID] = info.channelID
-                UserDefaults.standard.set(channelIDByVideo,
-                                          forKey: Self.videoChannelKey)
                 if !info.channelTitle.isEmpty {
                     channelTitleByVideo[videoID] = info.channelTitle
-                    UserDefaults.standard.set(channelTitleByVideo,
-                                              forKey: Self.videoChannelTitleKey)
                 }
-                request(info.channelID)
+                schedulePersist()
             }
+            let waiters = videoWaiters.removeValue(forKey: videoID) ?? []
+            for waiter in waiters { waiter.resume(returning: info?.channelID) }
+        }
+        return await withCheckedContinuation { continuation in
+            videoWaiters[videoID, default: []].append(continuation)
+        }
+    }
+
+    private func avatarURLAwait(_ channelID: String) async -> URL? {
+        if let url = urls[channelID] { return url }
+        request(channelID)
+        guard pending.contains(channelID) else { return nil }
+        return await withCheckedContinuation { continuation in
+            avatarWaiters[channelID, default: []].append(continuation)
         }
     }
 
@@ -148,6 +221,7 @@ final class AvatarStore: ObservableObject {
         guard ITParse.isValidChannelID(channelID), urls[channelID] == nil,
               !requested.contains(channelID) else { return }
         requested.insert(channelID)
+        pending.insert(channelID)
         queue.append(channelID)
         pump()
     }
@@ -165,9 +239,14 @@ final class AvatarStore: ObservableObject {
             Task {
                 let url = await api.channelAvatar(id: channelID)
                 activeCount -= 1
+                pending.remove(channelID)
                 if let url {
                     urls[channelID] = url
-                    persist()
+                    schedulePersist()
+                }
+                let waiters = avatarWaiters.removeValue(forKey: channelID) ?? []
+                for waiter in waiters { waiter.resume(returning: url) }
+                if let url {
                     // 画像自体も先読みして表示を速くする
                     _ = await ImageCache.shared.image(for: url)
                 }
@@ -176,9 +255,32 @@ final class AvatarStore: ObservableObject {
         }
     }
 
-    private func persist() {
-        let dict = urls.mapValues { $0.absoluteString }
-        UserDefaults.standard.set(dict, forKey: Self.defaultsKey)
+    /// 永続化はまとめて遅延実行する。以前は1件届くたび辞書全体を
+    /// UserDefaultsへ書いており、フィード表示直後に書き込みが集中していた。
+    /// 件数にも上限を付け、際限なく膨らまないようにする。
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            if urls.count > 1000 {
+                urls = Dictionary(uniqueKeysWithValues: Array(urls.prefix(1000)))
+            }
+            if channelIDByVideo.count > 1000 {
+                channelIDByVideo = Dictionary(
+                    uniqueKeysWithValues: Array(channelIDByVideo.prefix(1000)))
+            }
+            if channelTitleByVideo.count > 1000 {
+                channelTitleByVideo = Dictionary(
+                    uniqueKeysWithValues: Array(channelTitleByVideo.prefix(1000)))
+            }
+            UserDefaults.standard.set(urls.mapValues { $0.absoluteString },
+                                      forKey: Self.defaultsKey)
+            UserDefaults.standard.set(channelIDByVideo,
+                                      forKey: Self.videoChannelKey)
+            UserDefaults.standard.set(channelTitleByVideo,
+                                      forKey: Self.videoChannelTitleKey)
+        }
     }
 }
 
@@ -186,10 +288,13 @@ final class AvatarStore: ObservableObject {
 func smallAvatarURL(_ url: URL?) -> URL? {
     guard let url else { return nil }
     var text = url.absoluteString
-    // ...=s176-c-k-... / ...=s176 形式
-    if let range = text.range(of: "=s[0-9]+", options: .regularExpression) {
-        text.replaceSubrange(range, with: "=s88")
-        return URL(string: text) ?? url
+    // ...=s176-c-k-... / ...=s176 形式（正規表現コンパイルを避けて手で探す）
+    guard let marker = text.range(of: "=s") else { return url }
+    var end = marker.upperBound
+    while end < text.endIndex, text[end].isNumber {
+        end = text.index(after: end)
     }
-    return url
+    guard end > marker.upperBound else { return url }
+    text.replaceSubrange(marker.lowerBound..<end, with: "=s88")
+    return URL(string: text) ?? url
 }
