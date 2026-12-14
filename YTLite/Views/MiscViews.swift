@@ -1247,6 +1247,22 @@ struct SettingsSheetView: View {
                     }
                 }
 
+                Section("DeArrow") {
+                    Toggle("釣りサムネイルを置き換える",
+                           isOn: Binding(
+                               get: { Settings.dearrowThumbnailEnabled },
+                               set: { Settings.dearrowThumbnailEnabled = $0 }
+                           ))
+                    Toggle("釣りタイトルを置き換える",
+                           isOn: Binding(
+                               get: { Settings.dearrowTitleEnabled },
+                               set: { Settings.dearrowTitleEnabled = $0 }
+                           ))
+                    Text("DeArrow（SponsorBlock）の候補がある動画で、サムネイルを動画フレームに、タイトルを内容に合ったものに差し替えます。")
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                }
+
                 Section("再生") {
                     Toggle("弾幕コメントをデフォルトで表示",
                            isOn: Binding(

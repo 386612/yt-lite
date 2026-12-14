@@ -1,0 +1,172 @@
+import Foundation
+import SwiftUI
+
+/// DeArrow（SponsorBlockのブランディングAPI）による
+/// 釣りサムネイル／釣りタイトルの置き換え。
+///
+/// - 取得: https://sponsor.ajay.app/api/branding?videoID=<id>
+///   （候補が無い動画は404）
+/// - サムネイル画像: https://dearrow-thumb.ajay.app/api/v1/getThumbnail
+///   ?videoID=<id>&time=<秒>（動画フレーム、WebP 1280x720）
+///
+/// 一覧表示をブロックしないよう非同期で取り、結果は永続キャッシュ。
+/// 404（候補なし）も記録して再取得を抑える。失敗時は通常表示に
+/// フォールバックする。
+@MainActor
+final class DeArrowStore: ObservableObject {
+    static let shared = DeArrowStore()
+
+    struct Entry: Codable {
+        var title: String?
+        var thumbnailTime: Double?
+        var fetchedAt: Date
+    }
+
+    @Published private(set) var entries: [String: Entry] = [:]
+    private var requested = Set<String>()
+    private var queue: [String] = []
+    private var activeCount = 0
+    private let maxConcurrent = 4
+    private static let defaultsKey = "ytlite.dearrow"
+    /// キャッシュ有効期間（候補は後から増えるので1週間で再取得）
+    private static let ttl: TimeInterval = 7 * 24 * 3600
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
+           let decoded = try? JSONDecoder().decode([String: Entry].self,
+                                                   from: data) {
+            entries = decoded
+        }
+    }
+
+    // MARK: - 表示用
+
+    /// DeArrowタイトル（設定ONで候補がある場合のみ）
+    func title(for videoID: String) -> String? {
+        guard Settings.dearrowTitleEnabled else { return nil }
+        return entries[videoID]?.title
+    }
+
+    /// DeArrowサムネイルURL（設定ONで候補がある場合のみ）
+    func thumbnailURL(for videoID: String) -> URL? {
+        guard Settings.dearrowThumbnailEnabled,
+              let time = entries[videoID]?.thumbnailTime else { return nil }
+        return URL(string: "https://dearrow-thumb.ajay.app/api/v1/getThumbnail"
+                   + "?videoID=\(videoID)&time=\(time)")
+    }
+
+    // MARK: - 取得
+
+    func request(_ videoID: String) {
+        guard Settings.dearrowThumbnailEnabled
+                || Settings.dearrowTitleEnabled else { return }
+        guard videoID.count == 11, !requested.contains(videoID) else { return }
+        if let entry = entries[videoID],
+           Date().timeIntervalSince(entry.fetchedAt) < Self.ttl {
+            return
+        }
+        requested.insert(videoID)
+        queue.append(videoID)
+        pump()
+    }
+
+    private func pump() {
+        while activeCount < maxConcurrent, !queue.isEmpty {
+            let videoID = queue.removeFirst()
+            activeCount += 1
+            Task {
+                let entry = await Self.fetch(videoID)
+                activeCount -= 1
+                if let entry {
+                    entries[videoID] = entry
+                    persist()
+                    // サムネイル画像も先読みして差し替え時のちらつきを減らす
+                    if let url = thumbnailURL(for: videoID) {
+                        _ = await ImageCache.shared.image(for: url)
+                    }
+                }
+                pump()
+            }
+        }
+    }
+
+    private func persist() {
+        // 古いものから落として最大1000件
+        if entries.count > 1000 {
+            let sorted = entries.sorted { $0.value.fetchedAt > $1.value.fetchedAt }
+            entries = Dictionary(uniqueKeysWithValues: Array(sorted.prefix(1000)))
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        }
+    }
+
+    // MARK: - API
+
+    private struct Branding: Decodable {
+        struct Title: Decodable {
+            var title: String
+            var original: Bool
+            var votes: Int
+            var locked: Bool
+        }
+        struct Thumbnail: Decodable {
+            var timestamp: Double?
+            var original: Bool
+            var votes: Int
+            var locked: Bool
+        }
+        var titles: [Title]
+        var thumbnails: [Thumbnail]
+    }
+
+    /// 404は「候補なし」として空エントリを返す。通信失敗はnil（次回再試行）。
+    private static func fetch(_ videoID: String) async -> Entry? {
+        guard let url = URL(string:
+            "https://sponsor.ajay.app/api/branding?videoID=\(videoID)")
+        else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode == 404 {
+            return Entry(title: nil, thumbnailTime: nil, fetchedAt: Date())
+        }
+        guard http.statusCode == 200,
+              let branding = try? JSONDecoder().decode(Branding.self, from: data)
+        else { return nil }
+        return Entry(title: pickTitle(branding.titles),
+                     thumbnailTime: pickThumbnail(branding.thumbnails),
+                     fetchedAt: Date())
+    }
+
+    /// locked優先、次に票数。マイナス票の候補は使わない。
+    private static func pickTitle(_ titles: [Branding.Title]) -> String? {
+        let candidates = titles.filter { !$0.original && $0.votes >= 0 }
+        guard let best = candidates.max(by: {
+            ($0.locked ? 1 : 0, $0.votes) < ($1.locked ? 1 : 0, $1.votes)
+        }) else { return nil }
+        // DeArrowのタイトル形式では ">" が大文字化マーカー。表示用に除去する
+        let cleaned = best.title
+            .replacingOccurrences(of: ">", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    /// locked優先、次に票数。オリジナルが圧倒的に支持されている場合は
+    /// 置き換えない（locked候補がある場合を除く）。
+    private static func pickThumbnail(
+        _ thumbnails: [Branding.Thumbnail]) -> Double? {
+        let candidates = thumbnails.filter {
+            !$0.original && $0.timestamp != nil && $0.votes >= 0
+        }
+        guard let best = candidates.max(by: {
+            ($0.locked ? 1 : 0, $0.votes) < ($1.locked ? 1 : 0, $1.votes)
+        }), let time = best.timestamp else { return nil }
+        if !best.locked {
+            let originalVotes = thumbnails.first { $0.original }?.votes ?? 0
+            if best.votes < 1 || originalVotes > best.votes { return nil }
+        }
+        return time
+    }
+}

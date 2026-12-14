@@ -28,6 +28,7 @@ struct VideoView: View {
     @State private var showSaveSheet = false
     @State private var showLiveChat = false
     @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var dearrow = DeArrowStore.shared
 
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
@@ -111,7 +112,7 @@ struct VideoView: View {
 
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(current.title)
+            Text(dearrow.title(for: current.id) ?? current.title)
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
                 .lineLimit(2)

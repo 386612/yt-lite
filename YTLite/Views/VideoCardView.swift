@@ -5,12 +5,14 @@ struct VideoCardView: View {
     let video: VideoItem
     var onChannelTap: ((String) -> Void)? = nil
     @ObservedObject private var avatarStore = AvatarStore.shared
+    @ObservedObject private var dearrow = DeArrowStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             thumbnail
             infoRow
         }
+        .onAppear { dearrow.request(video.id) }
     }
 
     private var thumbnail: some View {
@@ -19,7 +21,8 @@ struct VideoCardView: View {
                 .fill(YTColor.placeholder)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
-                    CachedImage(url: video.thumbnailURL)
+                    CachedImage(url: dearrow.thumbnailURL(for: video.id)
+                                ?? video.thumbnailURL)
                 }
                 .clipped()
 
@@ -74,7 +77,7 @@ struct VideoCardView: View {
             .disabled(onChannelTap == nil)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(video.title)
+                Text(dearrow.title(for: video.id) ?? video.title)
                     .font(.subheadline)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
@@ -122,19 +125,17 @@ struct VideoCardView: View {
 /// 一覧の横型カード（検索結果・関連動画用）
 struct VideoRowView: View {
     let video: VideoItem
+    @ObservedObject private var dearrow = DeArrowStore.shared
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             ZStack(alignment: .bottomTrailing) {
-                AsyncImage(url: video.thumbnailURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().aspectRatio(contentMode: .fill)
-                    default:
-                        Rectangle().fill(YTColor.placeholder)
+                Rectangle().fill(YTColor.placeholder)
+                    .overlay {
+                        CachedImage(url: dearrow.thumbnailURL(for: video.id)
+                                    ?? video.thumbnailURL)
                     }
-                }
-                .frame(width: 160, height: 90)
+                    .frame(width: 160, height: 90)
                 .clipped()
                 .cornerRadius(8)
 
@@ -160,7 +161,7 @@ struct VideoRowView: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(video.title)
+                Text(dearrow.title(for: video.id) ?? video.title)
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
@@ -173,6 +174,7 @@ struct VideoRowView: View {
 
             Spacer(minLength: 0)
         }
+        .onAppear { dearrow.request(video.id) }
     }
 
     private var metaLine: String {

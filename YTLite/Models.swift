@@ -120,6 +120,27 @@ enum Settings {
         get { UserDefaults.standard.bool(forKey: danmakuKey) }
         set { UserDefaults.standard.set(newValue, forKey: danmakuKey) }
     }
+
+    // MARK: DeArrow（釣りサムネ／タイトル置き換え、デフォルトON）
+
+    private static let dearrowThumbnailKey = "ytlite.dearrowThumbnail"
+    private static let dearrowTitleKey = "ytlite.dearrowTitle"
+
+    static var dearrowThumbnailEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: dearrowThumbnailKey) == nil
+                || UserDefaults.standard.bool(forKey: dearrowThumbnailKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: dearrowThumbnailKey) }
+    }
+
+    static var dearrowTitleEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: dearrowTitleKey) == nil
+                || UserDefaults.standard.bool(forKey: dearrowTitleKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: dearrowTitleKey) }
+    }
 }
 
 // MARK: - ドメインモデル
