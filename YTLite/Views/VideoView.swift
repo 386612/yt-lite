@@ -59,12 +59,13 @@ struct VideoView: View {
                 }
                 .padding(.bottom, 24)
             }
+            .scrollContentBackground(.hidden)
             // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
             // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
-            .opacity(1.0 - min(session.pageDragProgress * 1.7, 1.0))
+            .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
             .offset(y: session.pageDragProgress * 60)
         }
-        .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 1.2, 1.0)))
+        .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
         .navigationBarHidden(true)
         .task {
             await loadDetails()

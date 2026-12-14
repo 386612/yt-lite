@@ -69,10 +69,9 @@ struct RootView: View {
             if let video = session.presentedVideo {
                 VideoPageContainer(video: video, namespace: playerNamespace)
                     .environmentObject(session)
-                    .background(YTColor.background
-                        .opacity(1.0 - min(session.pageDragProgress * 1.2, 1.0)))
-                    // ページ全体はスケールしない。映像は matched geometry で
-                    // ミニプレーヤーと連続し、タイトル等はフェードで出入りする
+                    // 背景はVideoView側の1枚だけ（ここにも重ねると
+                    // フェードしても黒が残り、裏のフィードが透けない）
+                    .modifier(OpenFromThumbnail(session: session))
                     .transition(.opacity)
                     .zIndex(10)
             }
@@ -194,6 +193,42 @@ struct RouteDestination: View {
             DownloadsView()
         case .subscribedChannels:
             SubscribedChannelsView(path: $path)
+        }
+    }
+}
+
+/// カードのサムネイル位置・大きさから動画ページへ拡大する遷移（公式方式）。
+/// ページ上端のプレーヤーがサムネイルに重なる姿から始め、
+/// 下部コンテンツはVideoView側でフェードインする。
+struct OpenFromThumbnail: ViewModifier {
+    @ObservedObject var session: PlaybackSession
+
+    func body(content: Content) -> some View {
+        if let frame = session.openSourceFrame, session.openProgress < 1 {
+            let screen = UIScreen.main.bounds
+            let progress = session.openProgress
+            // サムネイル幅＝ページ幅×倍率になる倍率から1へ
+            let startScale = frame.width / screen.width
+            let scale = startScale + (1 - startScale) * progress
+            // 縮小したページ上端がサムネイル上端に来るオフセットから0へ
+            let startOffsetX = frame.midX - screen.width / 2
+            let startOffsetY = frame.minY - (screen.height - screen.height * startScale) / 2
+            content
+                // 拡大中はサムネイル画像をプレーヤー位置に重ね、
+                // 進行に応じて映像へ溶け込ませる（公式のモーフィング）
+                .overlay(alignment: .top) {
+                    CachedImage(url: session.currentVideo?.thumbnailURL)
+                        .frame(width: screen.width,
+                               height: screen.width * 9.0 / 16.0)
+                        .clipped()
+                        .opacity(Double(1.0 - progress))
+                        .allowsHitTesting(false)
+                }
+                .scaleEffect(scale)
+                .offset(x: startOffsetX * (1 - progress),
+                        y: startOffsetY * (1 - progress))
+        } else {
+            content
         }
     }
 }

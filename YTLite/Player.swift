@@ -369,6 +369,13 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var presentedVideo: VideoItem?
     /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）
     @Published var pageDragProgress: CGFloat = 0
+    /// カードのサムネイル位置（画面座標）。タップ時にそこから
+    /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
+    var thumbnailFrames: [String: CGRect] = [:]
+    /// サムネイル起点の拡大遷移の進行度 0=サムネ位置 1=動画ページ
+    @Published var openProgress: CGFloat = 1
+    /// 拡大遷移の起点フレーム（nilなら遷移なし）
+    @Published var openSourceFrame: CGRect?
     /// 全画面表示中か（fullScreenCoverは使わず、同一階層のオーバーレイで
     /// プレーヤー自体を回転・拡大させる。公式の「そのまま回転して全画面」方式）
     @Published var isFullscreen = false
@@ -388,8 +395,13 @@ final class PlaybackSession: NSObject, ObservableObject,
         super.init()
     }
 
-    func open(_ video: VideoItem) {
+    /// fromMini=true はミニプレーヤーのタップ拡大（matched geometry）。
+    /// それ以外はカードのサムネイル位置から拡大する（公式方式）。
+    /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
+    /// 右下から画面が現れていた。
+    func open(_ video: VideoItem, fromMini: Bool = false) {
         LocalWatchHistory.record(video)
+        let wasPresented = presentedVideo != nil
         if currentVideo?.id != video.id {
             currentVideo = video
             player.load(videoID: video.id)
@@ -397,8 +409,25 @@ final class PlaybackSession: NSObject, ObservableObject,
             player.load(videoID: video.id)
         }
         pageDragProgress = 0
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+        if !fromMini, !wasPresented,
+           let frame = thumbnailFrames[video.id],
+           frame.width > 40, frame.height > 20 {
+            // サムネイルの位置・大きさからプレーヤーへ拡大
+            openSourceFrame = frame
+            openProgress = 0
             presentedVideo = video
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.presentedVideo?.id == video.id else { return }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                    self.openProgress = 1
+                }
+            }
+        } else {
+            openSourceFrame = nil
+            openProgress = 1
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                presentedVideo = video
+            }
         }
     }
 
@@ -416,6 +445,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// フェードが巻き戻って、遷移中にタイトル等が再び見えてしまう）。
     /// 遷移完了後に次回表示用に0へ戻す。
     func minimize() {
+        openSourceFrame = nil
+        openProgress = 1
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             presentedVideo = nil
             pageDragProgress = 1
@@ -1491,7 +1522,7 @@ struct MiniPlayerView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .onTapGesture { session.open(video) }
+                .onTapGesture { session.open(video, fromMini: true) }
                 .modifier(PlayerMatchedGeometry(namespace: namespace,
                                               isSource: session.showsMiniPlayer))
 

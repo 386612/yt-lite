@@ -3,6 +3,7 @@ import SwiftUI
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
+    @EnvironmentObject private var session: PlaybackSession
     var onChannelTap: ((String) -> Void)? = nil
     @ObservedObject private var avatarStore = AvatarStore.shared
     @ObservedObject private var dearrow = DeArrowStore.shared
@@ -25,6 +26,7 @@ struct VideoCardView: View {
                                 ?? video.thumbnailURL)
                 }
                 .clipped()
+                .background(ThumbnailFrameReporter(videoID: video.id))
 
             if video.isLive {
                 Text("ライブ")
@@ -125,6 +127,7 @@ struct VideoCardView: View {
 /// 一覧の横型カード（検索結果・関連動画用）
 struct VideoRowView: View {
     let video: VideoItem
+    @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var dearrow = DeArrowStore.shared
 
     var body: some View {
@@ -138,6 +141,7 @@ struct VideoRowView: View {
                     .frame(width: 160, height: 90)
                 .clipped()
                 .cornerRadius(8)
+                .background(ThumbnailFrameReporter(videoID: video.id))
 
                 if video.isLive {
                     Text("ライブ")
@@ -182,5 +186,23 @@ struct VideoRowView: View {
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
+    }
+}
+
+
+/// サムネイルの画面上の位置をセッションへ記録する。
+/// タップ時にその位置から動画ページのプレーヤーへ拡大するため。
+struct ThumbnailFrameReporter: View {
+    let videoID: String
+    @EnvironmentObject private var session: PlaybackSession
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear { session.thumbnailFrames[videoID] = geo.frame(in: .global) }
+                .onChange(of: geo.frame(in: .global)) { _, frame in
+                    session.thumbnailFrames[videoID] = frame
+                }
+        }
     }
 }
