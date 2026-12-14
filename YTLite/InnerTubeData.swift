@@ -148,7 +148,7 @@ struct InnerTubeData {
             body["query"] = query
             if let params { body["params"] = params }
         }
-        let json = try await post("search", body: body)
+        let json = try await post("search", body: body, lightweight: true)
         return FeedPage(videos: ITParse.videos(in: json),
                         continuation: ITParse.feedContinuation(in: json),
                         continuationSource: "search:\(query)")
@@ -184,11 +184,11 @@ struct InnerTubeData {
             // 「動画」タブの params
             body["params"] = "EgZ2aWRlb3PyBgQKAjoA"
         }
-        var json = try await post("browse", body: body)
+        var json = try await post("browse", body: body, lightweight: true)
         var page = ITParse.channelPage(in: json, channelID: id)
         // 動画タブで取れなければトップ（ホームタブ）で再試行
         if continuation == nil && page.videos.isEmpty {
-            json = try await post("browse", body: ["browseId": id])
+            json = try await post("browse", body: ["browseId": id], lightweight: true)
             let retry = ITParse.channelPage(in: json, channelID: id)
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
@@ -203,23 +203,80 @@ struct InnerTubeData {
     private static let tvClientVersion = "7.20260213.00.00"
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+    private static let mwebUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     /// authenticated=true の取得（登録チャンネル/履歴/通知/書き込み等）。
     /// OAuth トークン（TVクライアント発行）は WEB 文脈と組み合わせると
     /// 400 "request contain an invalid argument" になるため、
     /// 認証が要る取得は TVHTML5 文脈、公開フィードはゲスト WEB 文脈で送る。
     /// Cookie ログイン時は従来通り WEB 文脈＋Cookie。
+    /// 読み取り系エンドポイントは短時間キャッシュ＋同時重複リクエスト合流。
+    /// 再訪・タブ切替・先読みと表示の重なりで同じ1MB級応答を何度も取らないため。
+    /// 鮮度トレードオフ: 最大TTL分だけ古い一覧/関連動画が出る（再生自体は別経路）。
     private func post(_ endpoint: String, body: [String: Any],
-                      authenticated: Bool = false) async throws -> [String: Any] {
+                      authenticated: Bool = false,
+                      lightweight: Bool = false) async throws -> [String: Any] {
+        let ttl: TimeInterval
+        switch endpoint {
+        case "search", "browse": ttl = 120
+        case "next": ttl = 180
+        case "guide", "account/account_menu": ttl = 600
+        default: ttl = 0 // 書き込み系はキャッシュも合流もしない
+        }
+        guard ttl > 0 else {
+            return try await performPost(endpoint, body: body,
+                                         authenticated: authenticated,
+                                         lightweight: lightweight)
+        }
+        let bodyData = (try? JSONSerialization.data(
+            withJSONObject: body, options: [.sortedKeys])) ?? Data()
+        let key = "\(endpoint)|\(authenticated)|\(lightweight)|"
+            + String(data: bodyData, encoding: .utf8)!
+        if let hit = ResponseCache.shared.get(key) { return hit }
+        if let task = ResponseCache.shared.inFlight(key) {
+            return try await task.value
+        }
+        let task = Task<[String: Any], Error> {
+            try await performPost(endpoint, body: body,
+                                  authenticated: authenticated,
+                                  lightweight: lightweight)
+        }
+        ResponseCache.shared.setInFlight(key, task)
+        do {
+            let json = try await task.value
+            ResponseCache.shared.set(key, json, ttl: ttl)
+            return json
+        } catch {
+            ResponseCache.shared.clearInFlight(key)
+            throw error
+        }
+    }
+
+    private func performPost(_ endpoint: String, body: [String: Any],
+                             authenticated: Bool = false,
+                             lightweight: Bool = false) async throws -> [String: Any] {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
         }
         let hasOAuth = !Settings.oauthAccessToken.isEmpty
         let useTV = hasOAuth && authenticated
+        // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
+        // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
+        // Cookieログイン時はログイン効果を保つためWEBのまま。
+        let useMWEB = lightweight && !authenticated && !Settings.hasCookies
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if useTV {
+        // gzip圧縮を明示（URLSessionは通常自動付与するが、応答が1MB級なので保証する。
+        // 実測: 検索応答 wire 85KB vs 無圧縮1.35MB）
+        request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        if useMWEB {
+            request.setValue(Self.mwebUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("2", forHTTPHeaderField: "X-Youtube-Client-Name")
+            request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
+            request.setValue("https://m.youtube.com/", forHTTPHeaderField: "Referer")
+        } else if useTV {
             request.setValue("Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
                              forHTTPHeaderField: "User-Agent")
             request.setValue("7", forHTTPHeaderField: "X-Youtube-Client-Name")
@@ -230,12 +287,22 @@ struct InnerTubeData {
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         }
-        if !hasOAuth || authenticated {
+        if !useMWEB && (!hasOAuth || authenticated) {
             await Auth.applyAsync(to: &request)
         }
 
         var client: [String: Any]
-        if useTV {
+        if useMWEB {
+            client = [
+                "clientName": "MWEB",
+                "clientVersion": Self.clientVersion,
+                "hl": "ja",
+                "gl": "JP",
+            ]
+            if !Settings.visitorData.isEmpty {
+                client["visitorData"] = Settings.visitorData
+            }
+        } else if useTV {
             client = [
                 "clientName": "TVHTML5",
                 "clientVersion": Self.tvClientVersion,
@@ -355,11 +422,12 @@ enum ITParse {
         } else if let a = node as? [Any] {
             candidates = a.compactMap { dict($0) }
         }
-        // 最大サイズは重いので幅720以下で最大のものを選ぶ（無ければ最小の上位）
+        // 最大サイズは重いので幅480以下で最大のものを選ぶ（カード幅約390pt。
+        // 実測 hqdefault(480)約20KB vs maxresdefault約63KB）
         let sorted = candidates.sorted {
             (($0["width"] as? Int) ?? 0) < (($1["width"] as? Int) ?? 0)
         }
-        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 720 }
+        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 480 }
             ?? sorted.first
         guard var urlText = string(best?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }
@@ -399,7 +467,8 @@ enum ITParse {
                                       seen: inout Set<String>) {
         if let d = dict(node) {
             for key in ["videoRenderer", "compactVideoRenderer",
-                        "gridVideoRenderer", "playlistVideoRenderer"] {
+                        "gridVideoRenderer", "playlistVideoRenderer",
+                        "videoWithContextRenderer"] {
                 if let renderer = dict(d[key]) {
                     if let video = parseVideoRenderer(renderer), !seen.contains(video.id) {
                         seen.insert(video.id)
@@ -434,12 +503,15 @@ enum ITParse {
 
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
-        let title = text(r["title"]) ?? ""
+        // MWEB形式は title ではなく headline
+        let title = text(r["title"]) ?? text(r["headline"]) ?? ""
         let ownerNode = r["ownerText"] ?? r["shortBylineText"] ?? r["longBylineText"]
         let channelTitle = text(ownerNode) ?? ""
         let channelID = channelID(in: ownerNode) ?? ""
+        // MWEB形式は channelThumbnail にアバターが直接入る（別途取得が不要になる）
         let avatarNode = findValue(in: r["channelThumbnailSupportedRenderers"],
                                    key: "thumbnail")
+            ?? findValue(in: r["channelThumbnail"], key: "thumbnail")
         let durationText = text(r["lengthText"])
         let viewText = text(r["viewCountText"]) ?? text(r["shortViewCountText"])
 
@@ -900,8 +972,21 @@ enum ITParse {
         }
 
         let hasChannel = !channel.title.isEmpty || metadata != nil
+        // MWEBのチャンネル動画一覧は各動画にチャンネル情報が無いのでヘッダーから補う
+        var pageVideos = videos(in: json)
+        for index in pageVideos.indices {
+            if pageVideos[index].channelID.isEmpty {
+                pageVideos[index].channelID = channel.id
+            }
+            if pageVideos[index].channelTitle.isEmpty {
+                pageVideos[index].channelTitle = channel.title
+            }
+            if pageVideos[index].channelAvatarURL == nil {
+                pageVideos[index].channelAvatarURL = smallAvatarURL(channel.avatarURL)
+            }
+        }
         return ChannelPage(channel: hasChannel ? channel : nil,
-                           videos: videos(in: json),
+                           videos: pageVideos,
                            continuation: feedContinuation(in: json))
     }
 }
@@ -931,28 +1016,17 @@ extension InnerTubeData {
 
     /// ショートフィード。FEshorts → ホームのショート棚 → 検索フィルタの順に試す。
     func shorts(continuation: String? = nil) async throws -> FeedPage {
+        // 実測(2026-12-14 VM): FEshortsは400、ゲストFEwhat_to_watchはショート0件。
+        // 空振り2段（約1秒）を省き、最初からショート絞り込み検索へ。
+        let json: [String: Any]
         if let continuation {
-            let json = try await post("browse", body: ["continuation": continuation])
-            return FeedPage(videos: ITParse.shorts(in: json),
-                            continuation: ITParse.feedContinuation(in: json))
+            json = try await post("browse", body: ["continuation": continuation],
+                                  lightweight: true)
+        } else {
+            json = try await post("search",
+                                  body: ["query": "ショート", "params": "EgIYAQ=="],
+                                  lightweight: true)
         }
-        if let json = try? await post("browse", body: ["browseId": "FEshorts"]) {
-            let items = ITParse.shorts(in: json)
-            if !items.isEmpty {
-                return FeedPage(videos: items,
-                                continuation: ITParse.feedContinuation(in: json))
-            }
-        }
-        if let json = try? await post("browse", body: ["browseId": "FEwhat_to_watch"]) {
-            let items = ITParse.shorts(in: json)
-            if !items.isEmpty {
-                return FeedPage(videos: items, continuation: nil)
-            }
-        }
-        // 最終手段: ショート絞り込み検索（params はタイプ=ショートのフィルタ）。
-        // 結果は shortsLockupViewModel 形式なのでショート用パーサーで読む。
-        let json = try await post("search",
-                                  body: ["query": "ショート", "params": "EgIYAQ=="])
         return FeedPage(videos: ITParse.shorts(in: json),
                         continuation: ITParse.feedContinuation(in: json))
     }
@@ -997,7 +1071,7 @@ extension InnerTubeData {
             body["browseId"] = id
             if let params = tab.params { body["params"] = params }
         }
-        let json = try await post("browse", body: body)
+        let json = try await post("browse", body: body, lightweight: true)
         var page = ITParse.channelPage(in: json, channelID: id)
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
@@ -1047,9 +1121,10 @@ extension InnerTubeData {
     /// チャンネルアバターだけ取得（登録チャンネルの上部行用）
     func channelAvatar(id: String) async -> URL? {
         // トップ取得は実測5.5MB/2.3sと重い。動画タブ指定で1.4MB/1.3sに抑える
+        // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
         guard let json = try? await post("browse", body: [
             "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
-        ]) else { return nil }
+        ], lightweight: true) else { return nil }
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }
@@ -1498,5 +1573,50 @@ extension ITParse {
             handle: text(header["channelHandle"]) ?? findText(in: header, key: "channelHandle"),
             avatarURL: avatar
         )
+    }
+}
+
+
+/// InnerTube読み取り応答の短時間メモリキャッシュ＋同時重複リクエスト合流。
+/// 応答は展開後1MB級あるため件数を絞る（最大24件、古いものから破棄）。
+final class ResponseCache {
+    static let shared = ResponseCache()
+    private let lock = NSLock()
+    private var entries: [String: (expires: Date, json: [String: Any])] = [:]
+    private var order: [String] = []
+    private var tasks: [String: Task<[String: Any], Error>] = [:]
+
+    func get(_ key: String) -> [String: Any]? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries[key], entry.expires > Date() else {
+            entries[key] = nil
+            return nil
+        }
+        return entry.json
+    }
+
+    func set(_ key: String, _ json: [String: Any], ttl: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        tasks[key] = nil
+        if entries[key] == nil { order.append(key) }
+        entries[key] = (Date().addingTimeInterval(ttl), json)
+        while order.count > 24 {
+            entries[order.removeFirst()] = nil
+        }
+    }
+
+    func inFlight(_ key: String) -> Task<[String: Any], Error>? {
+        lock.lock(); defer { lock.unlock() }
+        return tasks[key]
+    }
+
+    func setInFlight(_ key: String, _ task: Task<[String: Any], Error>) {
+        lock.lock(); defer { lock.unlock() }
+        tasks[key] = task
+    }
+
+    func clearInFlight(_ key: String) {
+        lock.lock(); defer { lock.unlock() }
+        tasks[key] = nil
     }
 }

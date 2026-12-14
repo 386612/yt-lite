@@ -1155,12 +1155,28 @@ struct MiniPlayerView: View {
 /// googlevideo のメディア取得を URLSession 経由に差し替えるローダー。
 /// AVPlayer の直fetchは IP/UA の不一致で 403 になることがあるため、
 /// API と同じ経路・同じ UA で取得して AVPlayer に渡す。
-final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
+final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
+                               URLSessionDataDelegate {
     static let queue = DispatchQueue(label: "ytlite.stream-proxy")
     static let scheme = "ytproxy"
-    private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
     var onStatus: ((String) -> Void)?
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
+
+    /// 進行中リクエスト。プレイリストだけ書き換えのため全体を溜め、
+    /// セグメント/プログレッシブは受け取りながら渡す（メモリピークと開始遅延を削減）。
+    private struct Pending {
+        let loadingRequest: AVAssetResourceLoadingRequest
+        let url: URL
+        var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
+    }
+    private var pending: [Int: Pending] = [:]
+    private lazy var session: URLSession = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        queue.underlyingQueue = Self.queue
+        return URLSession(configuration: .default, delegate: self,
+                          delegateQueue: queue)
+    }()
 
     static func proxied(_ url: URL) -> URL {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -1189,67 +1205,100 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
                 request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
             }
         }
-        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async {
-                self?.tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))
-                if let error {
-                    self?.onStatus?("通信エラー \(error.localizedDescription)")
-                    loadingRequest.finishLoading(with: error)
-                    return
-                }
-                guard let data, let http = response as? HTTPURLResponse else {
-                    loadingRequest.finishLoading(with: URLError(.badServerResponse))
-                    return
-                }
-                self?.onStatus?("HTTP \(http.statusCode) \(url.host ?? "")")
-                if http.statusCode >= 400 {
-                    loadingRequest.finishLoading(
-                        with: NSError(domain: "YTLiteStream", code: http.statusCode,
-                                      userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
-                    return
-                }
-                if let info = loadingRequest.contentInformationRequest {
-                    if let mime = http.mimeType,
-                       let uti = UTType(mimeType: mime)?.identifier {
-                        info.contentType = uti
-                    }
-                    info.isByteRangeAccessSupported = true
-                    if let range = http.value(forHTTPHeaderField: "Content-Range"),
-                       let total = range.split(separator: "/").last,
-                       let length = Int64(total) {
-                        info.contentLength = length
-                    } else if http.expectedContentLength > 0 {
-                        info.contentLength = http.expectedContentLength
-                    }
-                }
-                var payload = data
-                // HLS プレイリスト内の URL もプロキシ経由に書き換える
-                if url.path.contains("manifest") || (http.mimeType?.contains("mpegurl") ?? false),
-                   let text = String(data: data, encoding: .utf8) {
-                    let rewritten = text
-                        .replacingOccurrences(of: "https://manifest.googlevideo.com",
-                                              with: "\(Self.scheme)://manifest.googlevideo.com")
-                        .replacingOccurrences(of: "https://rr", with: "\(Self.scheme)://rr")
-                    if let rewrittenData = rewritten.data(using: .utf8) {
-                        payload = rewrittenData
-                        loadingRequest.contentInformationRequest?.contentLength = Int64(payload.count)
-                    }
-                }
-                loadingRequest.dataRequest?.respond(with: payload)
-                loadingRequest.finishLoading()
-            }
-        }
-        tasks[ObjectIdentifier(loadingRequest)] = task
+        let task = session.dataTask(with: request)
+        pending[task.taskIdentifier] = Pending(loadingRequest: loadingRequest,
+                                               url: url, playlistData: nil)
         task.resume()
         return true
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         didCancel loadingRequest: AVAssetResourceLoadingRequest) {
-        tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))?.cancel()
+        for (id, entry) in pending where entry.loadingRequest === loadingRequest {
+            pending[id] = nil
+            session.getAllTasks { tasks in
+                tasks.first { $0.taskIdentifier == id }?.cancel()
+            }
+        }
+    }
+
+    // MARK: URLSessionDataDelegate（逐次方式）
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard var entry = pending[dataTask.taskIdentifier],
+              let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        onStatus?("HTTP \(http.statusCode) \(entry.url.host ?? "")")
+        if http.statusCode >= 400 {
+            pending[dataTask.taskIdentifier] = nil
+            entry.loadingRequest.finishLoading(
+                with: NSError(domain: "YTLiteStream", code: http.statusCode,
+                              userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
+            completionHandler(.cancel)
+            return
+        }
+        let isPlaylist = entry.url.path.contains("manifest")
+            || (http.mimeType?.contains("mpegurl") ?? false)
+        if isPlaylist { entry.playlistData = Data() }
+        pending[dataTask.taskIdentifier] = entry
+        if let info = entry.loadingRequest.contentInformationRequest {
+            if let mime = http.mimeType,
+               let uti = UTType(mimeType: mime)?.identifier {
+                info.contentType = uti
+            }
+            info.isByteRangeAccessSupported = true
+            if let range = http.value(forHTTPHeaderField: "Content-Range"),
+               let total = range.split(separator: "/").last,
+               let length = Int64(total) {
+                info.contentLength = length
+            } else if http.expectedContentLength > 0, !isPlaylist {
+                info.contentLength = http.expectedContentLength
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        guard var entry = pending[dataTask.taskIdentifier] else { return }
+        if entry.playlistData != nil {
+            entry.playlistData?.append(data)
+            pending[dataTask.taskIdentifier] = entry
+        } else {
+            entry.loadingRequest.dataRequest?.respond(with: data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let entry = pending.removeValue(forKey: task.taskIdentifier) else { return }
+        if let error {
+            onStatus?("通信エラー \(error.localizedDescription)")
+            entry.loadingRequest.finishLoading(with: error)
+            return
+        }
+        if let playlist = entry.playlistData {
+            // HLS プレイリスト内の URL もプロキシ経由に書き換える
+            var payload = playlist
+            if let text = String(data: playlist, encoding: .utf8) {
+                let rewritten = text
+                    .replacingOccurrences(of: "https://manifest.googlevideo.com",
+                                          with: "\(Self.scheme)://manifest.googlevideo.com")
+                    .replacingOccurrences(of: "https://rr", with: "\(Self.scheme)://rr")
+                if let rewrittenData = rewritten.data(using: .utf8) {
+                    payload = rewrittenData
+                }
+            }
+            entry.loadingRequest.contentInformationRequest?.contentLength = Int64(payload.count)
+            entry.loadingRequest.dataRequest?.respond(with: payload)
+        }
+        entry.loadingRequest.finishLoading()
     }
 }
-
 
 /// プレーヤー設定シート（公式のボトムシート方式）
 struct PlayerSettingsSheet: View {
