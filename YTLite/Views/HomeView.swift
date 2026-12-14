@@ -63,10 +63,18 @@ struct HomeView: View {
 
     private var topBar: some View {
         HStack(spacing: 18) {
-            HStack(spacing: 4) {
-                Image(systemName: "play.rectangle.fill")
-                    .foregroundColor(.red)
-                    .font(.title2)
+            HStack(spacing: 5) {
+                // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
+                // 中央やや右の白い三角。SFシンボルだと比率が違う
+                ZStack {
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
+                        .frame(width: 30, height: 21)
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white)
+                        .offset(x: 1)
+                }
                 Text("YTLite")
                     .font(.title3.bold())
                     .foregroundColor(YTColor.primaryText)

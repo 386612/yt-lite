@@ -14,8 +14,14 @@ final class ImageCache {
         cache.totalCostLimit = 64 * 1024 * 1024
     }
 
+    /// デコード済み画像の概算メモリ量（設定画面の容量表示用）
+    private(set) var currentBytes = 0
+
     func clear() {
         cache.removeAllObjects()
+        lock.lock()
+        currentBytes = 0
+        lock.unlock()
     }
 
     func cached(_ url: URL) -> UIImage? {
@@ -30,16 +36,42 @@ final class ImageCache {
             return await task.value
         }
         let task = Task<UIImage?, Never> {
-            var request = URLRequest(url: url)
-            request.cachePolicy = .returnCacheDataElseLoad
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  let image = Self.decode(data) else { return nil }
+            // maxresdefault が無い動画（404や120x90の代替画像）では
+            // sddefault→hqdefault へ順に落とす
+            var urls = [url]
+            if url.absoluteString.contains("maxresdefault") {
+                for name in ["sddefault", "hqdefault"] {
+                    if let fallback = URL(string: url.absoluteString
+                        .replacingOccurrences(of: "maxresdefault", with: name)) {
+                        urls.append(fallback)
+                    }
+                }
+            }
+            var image: UIImage? = nil
+            for candidate in urls {
+                var request = URLRequest(url: candidate)
+                request.cachePolicy = .returnCacheDataElseLoad
+                guard let (data, response) = try? await URLSession.shared
+                        .data(for: request),
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let decoded = Self.decode(data) else { continue }
+                // 代替の小さい画像（120x90）は失敗扱いにして次を試す
+                if candidate.absoluteString.contains("maxresdefault"),
+                   decoded.size.width < 320 { continue }
+                image = decoded
+                break
+            }
+            guard let image else { return nil }
             // cost は圧縮後ではなくデコード後の実メモリ量で数える。
             // 以前は data.count（約20KB）で数えていたため上限64MBが
             // ほぼ効かず、デコード済み画像が際限なく溜まっていた
             let cost = (image.cgImage?.bytesPerRow ?? 0)
                 * (image.cgImage?.height ?? 0)
             cache.setObject(image, forKey: url as NSURL, cost: max(cost, 1))
+            lock.lock()
+            currentBytes = min(currentBytes + max(cost, 1),
+                               64 * 1024 * 1024)
+            lock.unlock()
             return image
         }
         inFlight[url] = task

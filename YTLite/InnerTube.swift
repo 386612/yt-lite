@@ -55,21 +55,31 @@ enum InnerTube {
         // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
         // VISIONOS単独を最速経路にする（両方待つと遅い方に引きずられる。
         // 失敗時のみ他クライアントへフォールバック）
-        if let json = try? await fetchPlayerJSON(videoID: videoID,
+        var visionError: Error? = nil
+        do {
+            let json = try await fetchPlayerJSON(videoID: videoID,
                                                  client: .visionOS,
-                                                 useAuth: false) {
+                                                 useAuth: false)
             resolution.info = parsePlaybackInfo(json)
-            if let url = try? streamURL(from: json) {
-                resolution.candidates = [
-                    StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)
-                ]
-                return resolution
-            }
+            let url = try streamURL(from: json)
+            resolution.candidates = [
+                StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)
+            ]
+            return resolution
+        } catch {
+            visionError = error
         }
         do {
             resolution.candidates = try await fallbackCandidates(videoID: videoID)
         } catch {
-            resolution.error = error
+            // VISIONOS側に具体的な理由（bot判定等）があればそちらを出す。
+            // フォールバック側の汎用エラーで上書きすると原因が見えなくなる
+            if let visionError,
+               case ResolveError.notPlayable = visionError {
+                resolution.error = visionError
+            } else {
+                resolution.error = error
+            }
         }
         return resolution
     }
@@ -83,16 +93,20 @@ enum InnerTube {
     }
 
     private static func fallbackCandidates(videoID: String) async throws -> [StreamCandidate] {
-        let firstClients: [Client] = [.ios, .androidVR]
+        // 認証（TV発行OAuthトークン）をIOS/ANDROID文脈に付けると
+        // 400/401のエラーJSONが返り、streamingDataが無く
+        // 「ストリームが見つかりませんでした」に化ける（2026-12-14実測で
+        // 不正Bearer→401 error JSONを確認）。まず全クライアントを
+        // ゲストで試し、認証付きは最後の手段にする。
+        let guestClients: [Client] = [.ios, .androidVR, .android]
         var byClient: [Int: StreamCandidate] = [:]
         var lastError: Error = ResolveError.noStream
         await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in
-            for (index, client) in firstClients.enumerated() {
+            for (index, client) in guestClients.enumerated() {
                 group.addTask {
                     do {
                         let url = try await fetchPlayer(
-                            videoID: videoID, client: client,
-                            useAuth: client != .visionOS)
+                            videoID: videoID, client: client, useAuth: false)
                         return (index, .success(
                             StreamCandidate(url: url, userAgent: client.userAgent)))
                     } catch {
@@ -108,15 +122,15 @@ enum InnerTube {
             }
         }
         var candidates: [StreamCandidate] = []
-        for index in firstClients.indices {
+        for index in guestClients.indices {
             if let candidate = byClient[index],
                !candidates.contains(where: { $0.url == candidate.url }) {
                 candidates.append(candidate)
             }
         }
-        if candidates.count < 2 {
-            for client in [Client.androidVR, .android] {
-                if candidates.count >= 2 { break }
+        if candidates.isEmpty {
+            // ゲスト全滅時のみ認証付き（年齢制限等で効く場合がある）
+            for client in [Client.ios, .androidVR] {
                 do {
                     let url = try await fetchPlayer(videoID: videoID, client: client,
                                                     useAuth: true)
@@ -124,6 +138,7 @@ enum InnerTube {
                         candidates.append(StreamCandidate(url: url,
                                                           userAgent: client.userAgent))
                     }
+                    if candidates.count >= 2 { break }
                 } catch {
                     lastError = error
                 }
@@ -136,9 +151,10 @@ enum InnerTube {
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
     static func progressiveCandidate(videoID: String,
                                      preferHigh: Bool = true) async -> StreamCandidate? {
-        for client in [Client.ios, .androidVR, .android] {
+        for (client, useAuth) in [(Client.ios, false), (.androidVR, false),
+                                  (.android, false), (.ios, true)] {
             guard let json = try? await fetchPlayerJSON(
-                videoID: videoID, client: client, useAuth: true),
+                videoID: videoID, client: client, useAuth: useAuth),
                   let streaming = json["streamingData"] as? [String: Any],
                   let formats = streaming["formats"] as? [[String: Any]]
             else { continue }
@@ -274,13 +290,23 @@ enum InnerTube {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         let data: Data
+        let response: URLResponse
         do {
-            (data, _) = try await URLSession.shared.data(for: request)
+            (data, response) = try await URLSession.shared.data(for: request)
         } catch {
             throw ResolveError.network(error.localizedDescription)
         }
 
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            // エラーJSON（error.message）をそのまま理由にする。
+            // 以前はステータスを見ず、streamingData不在で
+            // 「ストリームが見つかりませんでした」に化けていた
+            let message = ((json?["error"] as? [String: Any])?["message"] as? String)
+                ?? "HTTP \(http.statusCode)"
+            throw ResolveError.network(message)
+        }
+        guard let json else {
             throw ResolveError.noStream
         }
         return json

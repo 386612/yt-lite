@@ -27,6 +27,9 @@ enum YTColor {
     static let placeholder = dynamic(light: UIColor(white: 0.9, alpha: 1),
                                      dark: UIColor(white: 0.18, alpha: 1))
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)
+    /// 公式のリンク・トグルON色（#3ea6ff）。RootViewのtintが
+    /// primaryText（ダークで白）のため、トグルONが真っ白になっていた
+    static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
 }
 
 /// 円形アバター（読み込み中はグレー円）

@@ -437,16 +437,25 @@ enum ITParse {
         } else if let a = node as? [Any] {
             candidates = a.compactMap { dict($0) }
         }
-        // 幅720以下で最大のものを選ぶ（カード幅約390pt×Retinaで480は
-        // ぼやける。実測 hqdefault(480)約20KB、720級は約35〜45KB、
-        // maxresdefault(1280)約63KB。画質と通信量のバランスで720）
+        // 最大幅のものを選ぶ。MWEB応答のサムネイル候補は最大でも
+        // 686幅しか無く（2026-12-14 VM実測）、カード幅約390pt×3倍
+        // Retinaではぼやけるため、i.ytimg.com/vi/ 形式は
+        // maxresdefault(1280x720、約63KB)へ書き換える。
+        // 存在しない動画では取得側が sddefault→hqdefault へ落とす。
         let sorted = candidates.sorted {
             (($0["width"] as? Int) ?? 0) < (($1["width"] as? Int) ?? 0)
         }
-        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 720 }
+        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 1280 }
             ?? sorted.first
         guard var urlText = string(best?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }
+        if urlText.contains("i.ytimg.com/vi/") {
+            for name in ["hqdefault", "mqdefault", "sddefault",
+                         "hq720", "default"] {
+                urlText = urlText.replacingOccurrences(
+                    of: "/\(name).jpg", with: "/maxresdefault.jpg")
+            }
+        }
         return URL(string: urlText)
     }
 
@@ -637,7 +646,7 @@ enum ITParse {
             channelID: channelID(in: r) ?? "",
             channelTitle: channelTitle,
             thumbnailURL: imageURL(findValue(in: header, key: "thumbnail"))
-                ?? URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"),
+                ?? URL(string: "https://i.ytimg.com/vi/\(videoID)/maxresdefault.jpg"),
             channelAvatarURL: nil,
             publishedText: tilePublishedText
                 ?? (metaLine.isEmpty || tileViewText != nil ? nil : metaLine),

@@ -1225,6 +1225,7 @@ struct SettingsSheetView: View {
     @State private var recordHistory = !Settings.historyPaused
     @State private var confirmClearHistory = false
     @State private var confirmClearCache = false
+    @State private var cacheSizeText = ""
     @State private var doneMessage: String?
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
@@ -1244,6 +1245,7 @@ struct SettingsSheetView: View {
             }
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
+            .tint(YTColor.blue)
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -1275,6 +1277,7 @@ struct SettingsSheetView: View {
                     ResponseCache.shared.clearAll()
                     FeedCache.clear()
                     doneMessage = "キャッシュをクリアしました。"
+                    cacheSizeText = Self.currentCacheSizeText()
                 }
                 Button("キャンセル", role: .cancel) {}
             }
@@ -1440,11 +1443,29 @@ struct SettingsSheetView: View {
 
     // MARK: その他
 
+    /// 現在のキャッシュ容量（HTTPディスク＋メモリ＋画像メモリの概算）
+    private static func currentCacheSizeText() -> String {
+        let bytes = URLCache.shared.currentDiskUsage
+            + URLCache.shared.currentMemoryUsage
+            + ImageCache.shared.currentBytes
+        let mb = Double(bytes) / 1024 / 1024
+        if mb < 0.1 { return "0 MB" }
+        return String(format: "%.1f MB", mb)
+    }
+
     private var otherSection: some View {
         Section("その他") {
-            Button("キャッシュをクリア") {
+            Button {
                 confirmClearCache = true
+            } label: {
+                HStack {
+                    Text("キャッシュをクリア")
+                    Spacer()
+                    Text(cacheSizeText)
+                        .foregroundColor(.gray)
+                }
             }
+            .onAppear { cacheSizeText = Self.currentCacheSizeText() }
             if let doneMessage {
                 Text(doneMessage)
                     .font(.caption)
