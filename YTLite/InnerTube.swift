@@ -41,6 +41,9 @@ enum InnerTube {
     struct StreamCandidate {
         let url: URL
         let userAgent: String
+        /// GVS（googlevideo取得）用セッション束縛PO Token。
+        /// 取得できた候補ではストリームURLへ &pot= で付与する。
+        var gvsPoToken: String? = nil
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -87,7 +90,8 @@ enum InnerTube {
         var diags: [AttemptDiag] = []
 
         func runWave(_ wave: [(Client, Bool)],
-                     collectInfo: Bool, poToken: String? = nil) async {
+                     collectInfo: Bool, poToken: String? = nil,
+                     gvsPoToken: String? = nil) async {
             var results: [Int: (json: [String: Any], url: URL)] = [:]
             var waveDiags: [Int: AttemptDiag] = [:]
             await withTaskGroup(
@@ -137,7 +141,8 @@ enum InnerTube {
                     as? [String: Any])?["status"] as? String
                 guard state == nil || state == "OK" else { continue }
                 let candidate = StreamCandidate(
-                    url: result.url, userAgent: wave[index].0.userAgent)
+                    url: result.url, userAgent: wave[index].0.userAgent,
+                    gvsPoToken: gvsPoToken)
                 if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
                     resolution.candidates.append(candidate)
                 }
@@ -164,34 +169,62 @@ enum InnerTube {
                            (.androidVR, false)],
                           collectInfo: resolution.info == nil)
         }
-        // 最終手段: PO Token（BotGuard attestation）を付けてゲスト経路を再試行。
-        // セッション束縛（visitorData）→コンテンツ束縛（videoId）の順。
-        // VM実測（2026-12-14）: 生成成功、VISIONOS/IOS/VRゲスト+POでOK応答。
+        // 最終手段: PO Token（BotGuard attestation）を付けて再試行。
+        // playerリクエスト用はコンテンツ束縛（videoId）が正で、
+        // GVS（ストリームURLの &pot=）用はセッション束縛（visitorData）。
+        // 以前はセッション束縛をplayerへ先に付けていたため、
+        // 生成できていても効かない組み合わせだった可能性がある。
         if resolution.candidates.isEmpty,
            diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
             if Settings.visitorData.isEmpty {
                 _ = await rotateVisitorData()
             }
             let sessionID = Settings.visitorData
-            if !sessionID.isEmpty,
-               let token = await PoTokenGenerator.shared.mint(identifier: sessionID) {
+            // GVS用セッション束縛トークンは先に発行しておく
+            // （playerが通った候補のストリームURLへ付与するため）。
+            var sessionToken: String? = nil
+            if !sessionID.isEmpty {
+                let minted = await PoTokenGenerator.shared.mintDetailed(
+                    identifier: sessionID, kind: "セッション束縛")
+                sessionToken = minted.token
                 diags.append(AttemptDiag(label: "PO Token",
-                                         detail: "セッション束縛で再試行"))
-                await runWave([(.visionOS, false), (.ios, false),
-                               (.androidVR, false)],
-                              collectInfo: resolution.info == nil,
-                              poToken: token)
+                                         detail: minted.diagnostic))
             } else {
-                diags.append(AttemptDiag(label: "PO Token",
-                                         detail: "生成失敗"))
+                diags.append(AttemptDiag(
+                    label: "PO Token",
+                    detail: "セッション束縛生成失敗（visitorData無し）"))
             }
-            if resolution.candidates.isEmpty,
-               let token = await PoTokenGenerator.shared.mint(identifier: videoID) {
-                diags.append(AttemptDiag(label: "PO Token",
-                                         detail: "コンテンツ束縛で再試行"))
-                await runWave([(.visionOS, false), (.ios, false)],
+            // 1) コンテンツ束縛をplayerへ（WEB系文脈も含める。
+            //    PO Tokenの正規の使い方はWEB player+コンテンツ束縛）
+            let contentMint = await PoTokenGenerator.shared.mintDetailed(
+                identifier: videoID, kind: "コンテンツ束縛")
+            diags.append(AttemptDiag(label: "PO Token",
+                                     detail: contentMint.diagnostic))
+            if let token = contentMint.token {
+                await runWave([(.visionOS, false), (.ios, false),
+                               (.androidVR, false), (.web, false),
+                               (.webCreator, false), (.tv, true)],
                               collectInfo: resolution.info == nil,
-                              poToken: token)
+                              poToken: token, gvsPoToken: sessionToken)
+            }
+            // 2) セッション束縛をplayerへ（念のため従来経路も残す）
+            if resolution.candidates.isEmpty, let token = sessionToken {
+                await runWave([(.visionOS, false), (.ios, false),
+                               (.androidVR, false), (.web, false)],
+                              collectInfo: resolution.info == nil,
+                              poToken: token, gvsPoToken: sessionToken)
+            }
+            // playerが通ったがGVS用トークンが無い場合はここで発行して付ける
+            if !resolution.candidates.isEmpty,
+               resolution.candidates.allSatisfy({ $0.gvsPoToken == nil }),
+               !sessionID.isEmpty {
+                let minted = await PoTokenGenerator.shared.mintDetailed(
+                    identifier: sessionID, kind: "セッション束縛(GVS)")
+                if let token = minted.token {
+                    for index in resolution.candidates.indices {
+                        resolution.candidates[index].gvsPoToken = token
+                    }
+                }
             }
         }
         if resolution.candidates.isEmpty {

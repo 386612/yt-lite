@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import WebKit
 
 /// PO Token（Proof of Origin Token）生成。
@@ -13,15 +14,26 @@ import WebKit
 final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     static let shared = PoTokenGenerator()
 
+    struct MintResult {
+        var token: String? = nil
+        var diagnostic: String = ""
+    }
+
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Bool, Never>?
     private var minting = false
+    private var lastLoadError = ""
 
     private override init() { super.init() }
 
     /// identifier（visitorDataまたはvideoId）に束縛したPO Tokenを発行する。
-    /// 失敗時はnil（呼び出し側は埋め込みフォールバックへ）。
     func mint(identifier: String) async -> String? {
+        await mintDetailed(identifier: identifier, kind: "束縛").token
+    }
+
+    /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
+    /// 解けない」を切り分ける必要があるため、理由を診断文へ出す。
+    func mintDetailed(identifier: String, kind: String) async -> MintResult {
         // 同時発行は直列化（WebViewは1つ）
         while minting {
             try? await Task.sleep(nanoseconds: 200_000_000)
@@ -29,8 +41,32 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         minting = true
         defer { minting = false }
 
-        guard await ensureWebView() else { return nil }
-        guard let webView else { return nil }
+        var failures: [String] = []
+        // 初回失敗時はWebViewを作り直して1回だけ再試行する
+        // （隠しWebViewの初期化失敗・BotGuard側の一時失敗対策）。
+        for attempt in 1...2 {
+            let result = await mintOnce(identifier: identifier, kind: kind)
+            if let token = result.token, !token.isEmpty {
+                let retry = attempt > 1 ? "（再試行で成功）" : ""
+                return MintResult(
+                    token: token,
+                    diagnostic: "\(kind)生成成功 len=\(token.count)\(retry)")
+            }
+            failures.append("\(attempt)回目: \(result.diagnostic)")
+            resetWebView()
+        }
+        return MintResult(
+            diagnostic: "\(kind)生成失敗（" + failures.joined(separator: " / ") + "）")
+    }
+
+    private func mintOnce(identifier: String, kind: String) async -> MintResult {
+        guard await ensureWebView() else {
+            return MintResult(diagnostic: lastLoadError.isEmpty
+                ? "WebView初期化失敗" : "WebView初期化失敗: \(lastLoadError)")
+        }
+        guard let webView else {
+            return MintResult(diagnostic: "WebView無し")
+        }
         do {
             let result = try await withThrowingTaskGroup(of: Any?.self) { group in
                 group.addTask { @MainActor in
@@ -47,19 +83,38 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
                 group.cancelAll()
                 return value
             }
-            if let token = result as? String, !token.isEmpty {
-                return token
+            // JS側は {ok, token, stage, error} のJSON文字列を返す
+            guard let text = result as? String,
+                  let data = text.data(using: .utf8),
+                  let json = (try? JSONSerialization.jsonObject(with: data))
+                    as? [String: Any] else {
+                return MintResult(
+                    diagnostic: "JS応答が不正（\(String(describing: result))）")
             }
-            return nil
+            if (json["ok"] as? Bool) == true,
+               let token = json["token"] as? String, !token.isEmpty {
+                return MintResult(token: token, diagnostic: "生成成功")
+            }
+            let stage = (json["stage"] as? String) ?? "不明"
+            let error = (json["error"] as? String) ?? "詳細無し"
+            return MintResult(diagnostic: "\(stage)で失敗: \(error)")
+        } catch is CancellationError {
+            return MintResult(diagnostic: "25秒タイムアウト")
         } catch {
-            // 失敗したらWebViewを作り直して次回に備える
-            resetWebView()
-            return nil
+            let nsError = error as NSError
+            var message = nsError.localizedDescription
+            if let jsMessage = nsError.userInfo["WKJavaScriptExceptionMessage"]
+                as? String, !jsMessage.isEmpty {
+                message = jsMessage
+            }
+            return MintResult(
+                diagnostic: "JS例外（\(nsError.domain) \(nsError.code)）: \(message)")
         }
     }
 
     private func resetWebView() {
         webView?.stopLoading()
+        webView?.removeFromSuperview()
         webView = nil
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
@@ -67,25 +122,44 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
 
     private func ensureWebView() async -> Bool {
         if webView != nil { return true }
+        lastLoadError = ""
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240),
                              configuration: config)
         view.navigationDelegate = self
-        // BotGuardはブラウザ環境を見る。デスクトップUAで実行する
+        view.isUserInteractionEnabled = false
+        view.alpha = 0.01
+        // BotGuardはブラウザ環境を見る。WKWebView実体（WebKit）と
+        // 食い違うChrome UAは避け、Safari UAで実行する。
         view.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         webView = view
-        let html = "<html><head><meta charset=\"utf-8\"></head><body>"
-            + "<script>\(Self.script)</script></body></html>"
+        // 階層外のWKWebViewはJSタイマー等が止まることがあるため、
+        // ほぼ透明でウィンドウへ載せる。
+        if let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow) {
+            window.addSubview(view)
+        }
+        // loadHTMLString+baseURLでは実オリジンにならず、youtube.comへの
+        // fetchがCORSで落ちる可能性がある。実在するyoutube.comの
+        // 軽いページを読み込んでからスクリプトを注入する。
         return await withCheckedContinuation { continuation in
             loadContinuation = continuation
-            view.loadHTMLString(html, baseURL: URL(string: "https://www.youtube.com/"))
+            if let url = URL(string: "https://www.youtube.com/robots.txt") {
+                view.load(URLRequest(url: url))
+            } else {
+                loadContinuation?.resume(returning: false)
+                loadContinuation = nil
+            }
             // 読み込みが終わらない場合の保険
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, self.loadContinuation != nil else { return }
+                self.lastLoadError = "ページ読み込み15秒タイムアウト"
                 self.loadContinuation?.resume(returning: false)
                 self.loadContinuation = nil
                 self.resetWebView()
@@ -94,12 +168,24 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        loadContinuation?.resume(returning: true)
-        loadContinuation = nil
+        Task { @MainActor [weak self] in
+            guard let self, self.loadContinuation != nil else { return }
+            do {
+                _ = try await webView.evaluateJavaScript(Self.script)
+                self.loadContinuation?.resume(returning: true)
+            } catch {
+                let nsError = error as NSError
+                self.lastLoadError =
+                    "スクリプト注入失敗: \(nsError.localizedDescription)"
+                self.loadContinuation?.resume(returning: false)
+            }
+            self.loadContinuation = nil
+        }
     }
 
     func webView(_ webView: WKWebView,
                  didFail navigation: WKNavigation!, withError error: Error) {
+        lastLoadError = error.localizedDescription
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
     }
@@ -107,15 +193,17 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView,
                  didFailProvisionalNavigation navigation: WKNavigation!,
                  withError error: Error) {
+        lastLoadError = error.localizedDescription
         loadContinuation?.resume(returning: false)
         loadContinuation = nil
     }
 
     /// BotGuard実行フロー。VM（Node+jsdom）で実測検証したJSをそのまま使う。
     private static let script = #"""
-    window.__po = { minter: null, expires: 0 };
+    window.__po = { minter: null, expires: 0, stage: 'init' };
     async function __poInit() {
       if (window.__po.minter && Date.now() < window.__po.expires) return;
+      window.__po.stage = 'Create';
       const requestKey = 'O43z0dpjhgX20SCx4KAo';
       const headers = {
         'content-type': 'application/json+protobuf',
@@ -144,6 +232,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         const url = wrappedUrl.find(v => typeof v === 'string');
         script = await (await fetch(url.startsWith('http') ? url : 'https:' + url)).text();
       }
+      window.__po.stage = 'VM実行';
       new Function(script)();
       const vm = window[globalName] || globalThis[globalName];
       let resolveFns;
@@ -152,12 +241,14 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
       const noop = () => {};
       await vm.a(program, setup, true, undefined, noop, [[], []],
                  undefined, false, [noop, noop, noop, noop, noop]);
+      window.__po.stage = 'snapshot待ち';
       const fns = await fnsPromise;
       const webPoSignalOutput = [];
       const botguardResponse = await new Promise((resolve, reject) => {
         fns.asyncSnapshot(resolve, [undefined, undefined, webPoSignalOutput, undefined]);
         setTimeout(() => reject(new Error('snapshot timeout')), 10000);
       });
+      window.__po.stage = 'GenerateIT';
       const itRes = await fetch('https://www.youtube.com/api/jnn/v1/GenerateIT', {
         method: 'POST', headers,
         body: JSON.stringify([requestKey, botguardResponse])
@@ -173,15 +264,26 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
         return u;
       };
+      window.__po.stage = 'minter生成';
       window.__po.minter = await webPoSignalOutput[0](b64ToU8(integrityToken));
       window.__po.expires = Date.now() + ((ttl || 3600) - 300) * 1000;
     }
     async function __poMint(identifier) {
-      await __poInit();
-      const result = await window.__po.minter(new TextEncoder().encode(identifier));
-      let bin = '';
-      result.forEach(b => bin += String.fromCharCode(b));
-      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      try {
+        await __poInit();
+        window.__po.stage = 'mint';
+        const result = await window.__po.minter(new TextEncoder().encode(identifier));
+        let bin = '';
+        result.forEach(b => bin += String.fromCharCode(b));
+        const token = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        return JSON.stringify({ ok: true, token, stage: '完了' });
+      } catch (e) {
+        return JSON.stringify({
+          ok: false,
+          stage: window.__po.stage || '不明',
+          error: String((e && e.message) || e)
+        });
+      }
     }
     """#
 }

@@ -216,6 +216,7 @@ final class PlayerController: ObservableObject {
             // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
             let loader = StreamProxyLoader()
             loader.userAgent = attempt.candidate.userAgent
+            loader.gvsPoToken = attempt.candidate.gvsPoToken
             loader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
                     self?.lastLoaderStatus = status
@@ -226,11 +227,14 @@ final class PlayerController: ObservableObject {
             asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
         } else {
             streamLoader = nil
-            asset = AVURLAsset(url: attempt.candidate.url, options: [
-                "AVURLAssetHTTPHeaderFieldsKey": [
-                    "User-Agent": attempt.candidate.userAgent,
-                ],
-            ])
+            asset = AVURLAsset(
+                url: StreamProxyLoader.appendingPoToken(
+                    attempt.candidate.url, token: attempt.candidate.gvsPoToken),
+                options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": [
+                        "User-Agent": attempt.candidate.userAgent,
+                    ],
+                ])
         }
         let item = AVPlayerItem(asset: asset)
         applyQuality(to: item)
@@ -1220,10 +1224,11 @@ struct PlayerView: View {
                             .multilineTextAlignment(.leading)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
                     }
-                    .frame(maxHeight: 72)
-                    .padding(6)
-                    .background(Color.black.opacity(0.65))
+                    .scrollIndicators(.visible)
+                    .frame(maxHeight: 168)
+                    .background(Color.black.opacity(0.78))
                     .foregroundColor(.white)
                 }
             }
@@ -1814,6 +1819,22 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     static let scheme = "ytproxy"
     var onStatus: ((String) -> Void)?
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
+    /// GVS用セッション束縛PO Token。googlevideo取得URLへ &pot= で付ける。
+    var gvsPoToken: String?
+
+    /// googlevideo URLへ pot= を付与する（既にある場合はそのまま）。
+    static func appendingPoToken(_ url: URL, token: String?) -> URL {
+        guard let token, !token.isEmpty,
+              url.host?.contains("googlevideo.com") == true,
+              var components = URLComponents(url: url,
+                                             resolvingAgainstBaseURL: false)
+        else { return url }
+        var items = components.queryItems ?? []
+        guard !items.contains(where: { $0.name == "pot" }) else { return url }
+        items.append(URLQueryItem(name: "pot", value: token))
+        components.queryItems = items
+        return components.url ?? url
+    }
 
     /// 進行中リクエスト。プレイリストだけ書き換えのため全体を溜め、
     /// セグメント/プログレッシブは受け取りながら渡す（メモリピークと開始遅延を削減）。
@@ -1846,7 +1867,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         guard let requestURL = loadingRequest.request.url,
-              let url = Self.original(requestURL) else { return false }
+              let originalURL = Self.original(requestURL) else { return false }
+        let url = Self.appendingPoToken(originalURL, token: gvsPoToken)
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let dataRequest = loadingRequest.dataRequest {
