@@ -135,9 +135,9 @@ struct SubscriptionsView: View {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if let errorMessage, videos.isEmpty {
+        } else if videos.isEmpty && !isLoading {
             Spacer()
-            ErrorStateView(message: errorMessage) {
+            ErrorStateView(message: errorMessage ?? "登録チャンネルの動画を取得できませんでした。") {
                 Task { await load() }
             }
             Spacer()

@@ -172,7 +172,7 @@ struct InnerTubeData {
     // MARK: - 通信
 
     private static let clientVersion = "2.20251101.00.00"
-    private static let tvClientVersion = "7.20241113.17.00"
+    private static let tvClientVersion = "7.20260213.00.00"
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
 
@@ -192,7 +192,7 @@ struct InnerTubeData {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if useTV {
-            request.setValue("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            request.setValue("Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
                              forHTTPHeaderField: "User-Agent")
             request.setValue("7", forHTTPHeaderField: "X-Youtube-Client-Name")
             request.setValue(Self.tvClientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
@@ -459,7 +459,7 @@ enum ITParse {
         }
         guard videoID.count == 11 else { return nil }
         let header = dict(r["header"]) ?? [:]
-        let metadata = dict(dict(r["metadata"]) ?? [:]["tileMetadataRenderer"]) ?? [:]
+        let metadata = dict(dict(r["metadata"])?["tileMetadataRenderer"]) ?? [:]
         // メタ行: 1行目=チャンネル名、2行目=再生数・投稿時期など
         var channelTitle = ""
         var metaLine = ""
