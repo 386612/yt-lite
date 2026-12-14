@@ -682,6 +682,12 @@ struct MyPageView: View {
 
 struct SettingsSheetView: View {
     var onChange: () -> Void
+
+    private var appVersion: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
+    }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var cookieInput = Settings.cookies
@@ -740,7 +746,7 @@ struct SettingsSheetView: View {
                 }
 
                 Section("このアプリについて") {
-                    LabeledContent("バージョン", value: "0.3.0")
+                    LabeledContent("バージョン", value: appVersion)
                     Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。APIキーは不要です。個人利用向け。")
                         .font(.caption)
                         .foregroundColor(.gray)
