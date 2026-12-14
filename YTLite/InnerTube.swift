@@ -25,12 +25,18 @@ enum InnerTube {
     }
 
     static func resolveStreamURL(videoID: String) async throws -> URL {
-        // 1) IOS クライアント（HLS優先）
-        if let url = try? await fetchPlayer(videoID: videoID, client: .ios) {
-            return url
+        // IOS（HLS）→ ANDROID → ANDROID_VR の順に試す。
+        // クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
+        // 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
+        var lastError: Error = ResolveError.noStream
+        for client in [Client.ios, .android, .androidVR] {
+            do {
+                return try await fetchPlayer(videoID: videoID, client: client)
+            } catch {
+                lastError = error
+            }
         }
-        // 2) ANDROID クライアント（プログレッシブ）
-        return try await fetchPlayer(videoID: videoID, client: .android)
+        throw lastError
     }
 
     // MARK: - クライアント定義
@@ -38,31 +44,37 @@ enum InnerTube {
     private enum Client {
         case ios
         case android
+        case androidVR
 
         var clientName: String {
             switch self {
             case .ios: return "IOS"
             case .android: return "ANDROID"
+            case .androidVR: return "ANDROID_VR"
             }
         }
         var clientVersion: String {
             switch self {
-            case .ios: return "19.45.4"
-            case .android: return "19.44.38"
+            case .ios: return "20.10.4"
+            case .android: return "20.10.38"
+            case .androidVR: return "1.65.10"
             }
         }
         var clientNameHeader: String {
             switch self {
             case .ios: return "5"
             case .android: return "3"
+            case .androidVR: return "28"
             }
         }
         var userAgent: String {
             switch self {
             case .ios:
-                return "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1 like Mac OS X)"
+                return "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)"
             case .android:
-                return "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip"
+                return "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+            case .androidVR:
+                return "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             }
         }
         var contextClient: [String: Any] {
@@ -76,11 +88,17 @@ enum InnerTube {
             case .ios:
                 client["deviceModel"] = "iPhone16,2"
                 client["osName"] = "iOS"
-                client["osVersion"] = "18.1.0.22B83"
+                client["osVersion"] = "18.3.0.22D63"
             case .android:
                 client["osName"] = "Android"
                 client["osVersion"] = "14"
                 client["androidSdkVersion"] = 34
+            case .androidVR:
+                client["osName"] = "Android"
+                client["osVersion"] = "12L"
+                client["androidSdkVersion"] = 32
+                client["deviceMake"] = "Oculus"
+                client["deviceModel"] = "Quest 3"
             }
             return client
         }
