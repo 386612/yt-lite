@@ -42,8 +42,13 @@ enum InnerTube {
     static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
         // VISIONOS が第一候補: PO Token 無しで GVS が配信する（Flow/yt-dlp 方式、2026-12-14 実測）。
         // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
-        // 先頭2クライアントは並列に聞いて待ち時間を半分にする
-        let firstClients: [Client] = [.visionOS, .ios]
+        // VISIONOS単独を最速経路にする（両方待つと遅い方に引きずられる。
+        // 失敗時のみ他クライアントへフォールバック）
+        if let url = try? await fetchPlayer(videoID: videoID, client: .visionOS,
+                                            useAuth: false) {
+            return [StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)]
+        }
+        let firstClients: [Client] = [.ios, .androidVR]
         var byClient: [Int: StreamCandidate] = [:]
         var lastError: Error = ResolveError.noStream
         await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in

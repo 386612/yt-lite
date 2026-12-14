@@ -105,7 +105,7 @@ struct VideoCardView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if let views = video.viewCountText ?? Format.viewCountText(video.viewCount) { parts.append(views) }
+        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
@@ -169,7 +169,7 @@ struct VideoRowView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if let views = video.viewCountText ?? Format.viewCountText(video.viewCount) { parts.append(views) }
+        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }

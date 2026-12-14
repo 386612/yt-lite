@@ -48,11 +48,6 @@ struct ShortsView: View {
                                           player: player,
                                           isCurrent: short.id == currentID)
                                 .containerRelativeFrame([.horizontal, .vertical])
-                                .scrollTransition(.interactive) { content, phase in
-                                    content
-                                        .opacity(phase.isIdentity ? 1 : 0.55)
-                                        .scaleEffect(phase.isIdentity ? 1 : 0.96)
-                                }
                                 .id(short.id)
                                 .onAppear {
                                     // 末尾3件で先読みしてスワイプを止めない
@@ -82,9 +77,12 @@ struct ShortsView: View {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(.white)
                         .font(.title3)
+                    Image(systemName: "camera")
+                        .foregroundColor(.white)
+                        .font(.title3)
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, 8)
+                .padding(.top, 54)
                 Spacer()
             }
         }
@@ -131,11 +129,15 @@ struct ShortsView: View {
         isLoading = false
     }
 
-    /// 次の2件のストリームを事前解決してスワイプ直後に再生開始できるようにする
+    /// 次の4件のストリーム＋サムネイルを事前解決して
+    /// スワイプ直後に再生開始できるようにする
     private func prefetchNext(after id: String) {
         guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
-        for next in shorts.dropFirst(index + 1).prefix(2) {
+        for next in shorts.dropFirst(index + 1).prefix(4) {
             player.prefetch(videoID: next.id)
+            if let url = next.thumbnailURL {
+                Task { _ = await ImageCache.shared.image(for: url) }
+            }
         }
     }
 
@@ -169,14 +171,18 @@ private struct ShortPageView: View {
 
             // サムネイルを常時下に敷き、この動画の再生が始まるまで
             // 前の動画のフレームが見えないようにする
-            CachedImage(url: short.thumbnailURL)
-                .ignoresSafeArea()
-                .clipped()
-
-            if isCurrent, player.currentVideoID == short.id, !player.isLoading {
-                PlayerLayerView(player: player.player)
-                    .ignoresSafeArea()
+            GeometryReader { geo in
+                ZStack {
+                    CachedImage(url: short.thumbnailURL)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                    if isCurrent, player.currentVideoID == short.id, !player.isLoading {
+                        PlayerLayerView(player: player.player)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                    }
+                }
             }
+            .ignoresSafeArea()
             if isCurrent, player.isLoading {
                 ProgressView().tint(.white)
             }
@@ -211,7 +217,7 @@ private struct ShortPageView: View {
                     actionRail
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 16)
+                .padding(.bottom, 92) // タブバーの上（公式はタブバー直上）
                 .background(
                     LinearGradient(colors: [.clear, .black.opacity(0.55)],
                                    startPoint: .top, endPoint: .bottom)
@@ -251,7 +257,7 @@ private struct ShortPageView: View {
     private var actionRail: some View {
         VStack(spacing: 20) {
             railButton(icon: likeState == 1 ? "hand.thumbsup.fill" : "hand.thumbsup",
-                       label: short.likeCountText ?? "いいね") {
+                       label: Format.normalizeCountText(short.likeCountText) ?? "いいね") {
                 Task { await toggleLike(1) }
             }
             railButton(icon: likeState == 2 ? "hand.thumbsdown.fill" : "hand.thumbsdown",
@@ -259,7 +265,7 @@ private struct ShortPageView: View {
                 Task { await toggleLike(2) }
             }
             railButton(icon: "text.bubble.fill", label: "コメント") {
-                alertMessage = "ショートのコメントは未対応です。"
+                showComments = true
             }
             if let url = URL(string: "https://www.youtube.com/shorts/\(short.id)") {
                 ShareLink(item: url) {

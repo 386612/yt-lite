@@ -81,7 +81,7 @@ struct ChannelView: View {
                             .foregroundColor(YTColor.secondaryText)
                     }
                     HStack(spacing: 6) {
-                        if let subs = channel.subscriberText
+                        if let subs = Format.normalizeCountText(channel.subscriberText)
                             ?? Format.subscriberText(channel.subscriberCount) {
                             Text(subs)
                         }
@@ -187,7 +187,7 @@ struct ChannelView: View {
                             .aspectRatio(9.0 / 16.0, contentMode: .fit)
                             .clipped()
                             .cornerRadius(8)
-                            if let views = short.viewCountText {
+                            if let views = Format.normalizeViewCountText(short.viewCountText) {
                                 Text(views)
                                     .font(.caption2.bold())
                                     .foregroundColor(YTColor.primaryText)

@@ -102,7 +102,7 @@ struct HomeView: View {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
                             selectedChip = chip.name
                         }
-                        Task { await load() }
+                        Task { await load(forceReplace: true) }
                     } label: {
                         Text(chip.name)
                             .font(.footnote.bold())
@@ -166,7 +166,7 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 16)
             }
-            .refreshable { await load() }
+            .refreshable { await load(forceReplace: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo("home-top", anchor: .top)
@@ -176,15 +176,26 @@ struct HomeView: View {
         }
     }
 
-    private func load() async {
+    private func load(forceReplace: Bool = false) async {
         if videos.isEmpty { isLoading = true }
         errorMessage = nil
         continuation = nil
         continuationSource = nil
         do {
             let page = try await fetchPage(continuation: nil)
-            withAnimation(.easeOut(duration: 0.3)) {
-                videos = page.videos
+            if forceReplace || videos.isEmpty || selectedChip != "すべて" {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    videos = page.videos
+                }
+            } else {
+                // 裏更新では既存の表示順を維持し、新規だけ末尾へ足す。
+                // 検索/TVの取得順は毎回変わるため、丸ごと差し替えると
+                // 一覧の順番が入れ替わって見えるのが原因だった。
+                let known = Set(videos.map(\.id))
+                let fresh = page.videos.filter { !known.contains($0.id) }
+                if !fresh.isEmpty {
+                    videos += fresh
+                }
             }
             if selectedChip == "すべて" {
                 FeedCache.save("home", page.videos)

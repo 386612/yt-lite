@@ -27,7 +27,51 @@ enum Format {
 
     static func viewCountText(_ value: Int64?) -> String? {
         guard let value else { return nil }
-        return compactCount(value) + " 回視聴"
+        return compactCount(value) + "回視聴"
+    }
+
+    /// サーバー表記「1,467,560 回視聴」を公式の短縮表記「146万回視聴」に統一する。
+    /// 既に万/億表記・ライブ視聴中表記はそのまま（空白だけ除去）。
+    static func normalizeViewCountText(_ text: String?) -> String? {
+        guard let text, !text.isEmpty else { return nil }
+        if text.contains("万") || text.contains("億") || text.contains("視聴中") {
+            return text.replacingOccurrences(of: " ", with: "")
+        }
+        let digits = text.filter { $0.isNumber }
+        guard let value = Int64(digits), text.contains("視聴") else { return text }
+        return compactCount(value) + "回視聴"
+    }
+
+    /// 「チャンネル登録者数 1,234,567人」「12,345」等も万/億表記に寄せる
+    static func normalizeCountText(_ text: String?) -> String? {
+        guard let text, !text.isEmpty else { return nil }
+        if text.contains("万") || text.contains("億") { return text }
+        // 数字列（カンマ含む）を短縮表記に置換
+        var result = ""
+        var digits = ""
+        func flush() {
+            if let value = Int64(digits), value >= 10_000 {
+                result += compactCount(value)
+            } else {
+                result += digits
+            }
+            digits = ""
+        }
+        for ch in text {
+            if ch.isNumber || ch == "," {
+                if ch != "," { digits.append(ch) }
+            } else {
+                flush()
+                result.append(ch)
+            }
+        }
+        flush()
+        return result
+    }
+
+    /// 表示用（テキスト優先、無ければ数値から）
+    static func viewCountDisplay(text: String?, value: Int64?) -> String? {
+        normalizeViewCountText(text) ?? viewCountText(value)
     }
 
     static func subscriberText(_ value: Int64?) -> String? {

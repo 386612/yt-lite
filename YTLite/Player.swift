@@ -1305,96 +1305,199 @@ struct PlayerSettingsSheet: View {
     @ObservedObject var controller: PlayerController
     var danmakuEnabled: Binding<Bool>? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var page: Page = .main
 
+    private enum Page { case main, quality, speed, captions, chapters }
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("再生速度") {
-                    ForEach(speeds, id: \.self) { speed in
-                        row(label: speedLabel(speed),
-                            selected: controller.rate == speed) {
-                            controller.setRate(speed)
-                            dismiss()
-                        }
-                    }
+            Group {
+                switch page {
+                case .main: mainList
+                case .quality: qualityList
+                case .speed: speedList
+                case .captions: captionList
+                case .chapters: chapterList
                 }
-                Section("画質") {
-                    row(label: "自動",
-                        selected: controller.selectedQualityHeight == nil) {
-                        controller.setQuality(height: nil)
-                        dismiss()
-                    }
-                    ForEach(controller.qualities) { quality in
-                        row(label: quality.label,
-                            selected: controller.selectedQualityHeight == quality.height) {
-                            controller.setQuality(height: quality.height)
-                            dismiss()
-                        }
-                    }
-                }
-                if !controller.captionTracks.isEmpty {
-                    Section("字幕") {
-                        row(label: "オフ",
-                            selected: controller.selectedCaptionID == nil) {
-                            controller.selectCaption(nil)
-                            dismiss()
-                        }
-                        ForEach(controller.captionTracks) { track in
-                            row(label: track.label,
-                                selected: controller.selectedCaptionID == track.id) {
-                                controller.selectCaption(track)
-                                dismiss()
-                            }
-                        }
-                    }
-                }
-                if !controller.chapters.isEmpty {
-                    Section("チャプター") {
-                        ForEach(controller.chapters) { chapter in
-                            Button {
-                                controller.seek(to: chapter.start)
-                                dismiss()
-                            } label: {
-                                HStack {
-                                    Text(Format.timeLabel(chapter.start))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundColor(.secondary)
-                                    Text(chapter.title)
-                                        .foregroundColor(.primary)
-                                        .lineLimit(1)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let danmakuEnabled {
-                    Section {
-                        Toggle(isOn: danmakuEnabled) {
-                            Label("弾幕コメント", systemImage: "text.bubble")
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if page != .main {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { page = .main }
+                        } label: {
+                            Image(systemName: "chevron.left")
                         }
                     }
                 }
             }
-            .navigationTitle("設定")
-            .navigationBarTitleDisplayMode(.inline)
         }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var title: String {
+        switch page {
+        case .main: return "設定"
+        case .quality: return "画質"
+        case .speed: return "再生速度"
+        case .captions: return "字幕"
+        case .chapters: return "チャプター"
+        }
+    }
+
+    // 公式方式: アイコン＋項目名＋現在値＋› のリスト
+    private var mainList: some View {
+        List {
+            menuRow(icon: "slider.horizontal.3", label: "画質",
+                    value: qualityValue) { page = .quality }
+            menuRow(icon: "gauge.with.dots.needle.50percent", label: "再生速度",
+                    value: speedLabel(controller.rate)) { page = .speed }
+            if !controller.captionTracks.isEmpty {
+                menuRow(icon: "captions.bubble", label: "字幕",
+                        value: captionValue) { page = .captions }
+            }
+            if !controller.chapters.isEmpty {
+                menuRow(icon: "list.bullet", label: "チャプター",
+                        value: "") { page = .chapters }
+            }
+            if let danmakuEnabled {
+                Toggle(isOn: danmakuEnabled) {
+                    Label {
+                        Text("弾幕コメント")
+                    } icon: {
+                        Image(systemName: "text.bubble")
+                            .foregroundColor(.primary)
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var qualityValue: String {
+        if let height = controller.selectedQualityHeight {
+            return controller.qualities.first { $0.height == height }?.label
+                ?? "\(height)p"
+        }
+        return "自動"
+    }
+
+    private var captionValue: String {
+        controller.captionTracks.first { $0.id == controller.selectedCaptionID }?.label
+            ?? "オフ"
+    }
+
+    private func menuRow(icon: String, label: String, value: String,
+                         action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { action() }
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                    .frame(width: 24)
+                Text(label).foregroundColor(.primary)
+                Spacer()
+                if !value.isEmpty {
+                    Text(value).foregroundColor(.secondary)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.footnote.bold())
+                    .foregroundColor(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var qualityList: some View {
+        List {
+            row(label: "自動", selected: controller.selectedQualityHeight == nil) {
+                controller.setQuality(height: nil)
+                dismiss()
+            }
+            ForEach(controller.qualities) { quality in
+                row(label: quality.label,
+                    selected: controller.selectedQualityHeight == quality.height) {
+                    controller.setQuality(height: quality.height)
+                    dismiss()
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var speedList: some View {
+        List {
+            ForEach(speeds, id: \.self) { speed in
+                row(label: speedLabel(speed),
+                    selected: controller.rate == speed) {
+                    controller.setRate(speed)
+                    dismiss()
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var captionList: some View {
+        List {
+            row(label: "オフ", selected: controller.selectedCaptionID == nil) {
+                controller.selectCaption(nil)
+                dismiss()
+            }
+            ForEach(controller.captionTracks) { track in
+                row(label: track.label,
+                    selected: controller.selectedCaptionID == track.id) {
+                    controller.selectCaption(track)
+                    dismiss()
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var chapterList: some View {
+        List {
+            ForEach(controller.chapters) { chapter in
+                Button {
+                    controller.seek(to: chapter.start)
+                    dismiss()
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(Format.timeLabel(chapter.start))
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.secondary)
+                        Text(chapter.title)
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .listStyle(.plain)
     }
 
     private func row(label: String, selected: Bool,
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Text(label)
-                    .foregroundColor(.primary)
+                Text(label).foregroundColor(.primary)
                 Spacer()
                 if selected {
                     Image(systemName: "checkmark")
-                        .foregroundColor(.accentColor)
+                        .foregroundColor(.primary)
                 }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
     private func speedLabel(_ speed: Float) -> String {

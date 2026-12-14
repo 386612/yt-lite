@@ -132,7 +132,7 @@ struct VideoView: View {
 
     private var metaLine: String {
         var parts: [String] = []
-        if let views = current.viewCountText ?? Format.viewCountText(current.viewCount) { parts.append(views) }
+        if let views = Format.viewCountDisplay(text: current.viewCountText, value: current.viewCount) { parts.append(views) }
         if let age = current.publishedText ?? Format.relativeTime(current.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
@@ -152,7 +152,7 @@ struct VideoView: View {
                             .font(.subheadline.bold())
                             .foregroundColor(YTColor.primaryText)
                             .lineLimit(1)
-                        if let subs = channel?.subscriberText ?? Format.subscriberText(channel?.subscriberCount) {
+                        if let subs = Format.normalizeCountText(channel?.subscriberText) ?? Format.subscriberText(channel?.subscriberCount) {
                             Text(subs)
                                 .font(.caption2)
                                 .foregroundColor(YTColor.secondaryText)
@@ -183,7 +183,7 @@ struct VideoView: View {
                         HStack(spacing: 6) {
                             Image(systemName: likeState == 1
                                   ? "hand.thumbsup.fill" : "hand.thumbsup")
-                            Text(current.likeCountText
+                            Text(Format.normalizeCountText(current.likeCountText)
                                  ?? current.likeCount.map { Format.compactCount($0) }
                                  ?? "いいね")
                                 .font(.footnote.bold())
@@ -462,7 +462,7 @@ struct CommentRowView: View {
                                 }
                             }
                         } label: {
-                            Label(comment.likeCountText
+                            Label(Format.normalizeCountText(comment.likeCountText)
                                       ?? comment.likeCount.map { Format.compactCount($0) }
                                       ?? "0",
                                   systemImage: liked

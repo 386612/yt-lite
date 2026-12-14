@@ -92,6 +92,7 @@ struct InnerTubeData {
                                                 continuation: nil,
                                                 authenticated: true) {
                     let usable = tvPage.videos.filter { !$0.title.isEmpty }
+                    Settings.homeDebug = "TVホーム: 取得\(tvPage.videos.count)件 有効\(usable.count)件"
                     if !usable.isEmpty {
                         UserDefaults.standard.set("tv", forKey: lastSourceKey)
                         return FeedPage(videos: usable,
@@ -100,6 +101,16 @@ struct InnerTubeData {
                     }
                 }
                 UserDefaults.standard.set("search", forKey: lastSourceKey)
+                if Settings.homeDebug.isEmpty || !Settings.homeDebug.hasPrefix("TVホーム: 取得") {
+                    Settings.homeDebug = "TVホーム: 取得失敗→検索代替"
+                } else {
+                    Settings.homeDebug += "→検索代替"
+                }
+            } else if !Settings.isLoggedIn {
+                Settings.homeDebug = "未ログイン→検索代替"
+            } else {
+                Settings.homeDebug = "前回TV空のため検索代替（再試行は次回起動時）"
+                UserDefaults.standard.removeObject(forKey: lastSourceKey)
             }
             // ゲスト / TVが空だった場合は検索フィード直行
             // （従来の guest browse 0.5s 分の空振りを削除）

@@ -12,6 +12,12 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.accountDebug") }
     }
 
+    /// ホーム取得元の診断（TVおすすめか検索代替か。設定画面に表示）
+    static var homeDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.homeDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
+    }
+
     /// ログイン用Cookie文字列（任意）。未設定ならゲストとして使う。
     static var cookies: String {
         get { SecureStore.string(forKey: cookiesKey) }

@@ -52,13 +52,9 @@ struct RootView: View {
                 MiniPlayerView(session: session)
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
-                    // 右下からふわっと現れる（公式のフローティング出現）
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.6, anchor: .bottomTrailing)
-                            .combined(with: .opacity)
-                            .combined(with: .offset(y: 24)),
-                        removal: .scale(scale: 0.85, anchor: .bottomTrailing)
-                            .combined(with: .opacity)))
+                    // 動画ページが縮小して重なる間、下に居座ることで
+                    // 映像が途切れず繋がって見える（フェードしない）
+                    .transition(.identity)
             }
 
             // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
@@ -67,21 +63,17 @@ struct RootView: View {
                 VideoPageContainer(video: video)
                     .environmentObject(session)
                     .background(YTColor.background)
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .bottom)
-                            .combined(with: .opacity),
-                        // 縮小時は右下のミニプレーヤー位置へ吸い込まれる
-                        removal: .scale(scale: 0.18, anchor: .bottomTrailing)
-                            .combined(with: .opacity)
-                            .combined(with: .offset(x: -10, y: -58))))
+                    // ミニプレーヤー（幅240）の位置・大きさから映像が
+                    // 連続して拡大/縮小する。フェードを混ぜると繋がって
+                    // 見えないため scale+offset のみ。倍率は 240/画面幅 相当。
+                    .transition(.scale(scale: 0.62, anchor: .bottomTrailing)
+                        .combined(with: .offset(x: -10, y: -58)))
                     .zIndex(10)
             }
         }
         .background(YTColor.background)
         .environmentObject(session)
-        .animation(.spring(response: 0.42, dampingFraction: 0.88),
-                   value: session.showsMiniPlayer)
-        .animation(.spring(response: 0.42, dampingFraction: 0.88),
+        .animation(.spring(response: 0.45, dampingFraction: 0.86),
                    value: session.presentedVideo?.id)
         .onChange(of: selectedTab) { _, tab in
             if tab == 2 {

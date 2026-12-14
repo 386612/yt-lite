@@ -558,7 +558,7 @@ struct SubscribedChannelsView: View {
                                         .font(.subheadline.bold())
                                         .foregroundColor(YTColor.primaryText)
                                         .lineLimit(1)
-                                    if let subs = channel.subscriberText {
+                                    if let subs = Format.normalizeCountText(channel.subscriberText) {
                                         Text(subs)
                                             .font(.caption)
                                             .foregroundColor(YTColor.secondaryText)
@@ -1070,6 +1070,11 @@ struct SettingsSheetView: View {
 
                 Section("このアプリについて") {
                     LabeledContent("バージョン", value: appVersion)
+                    if !Settings.homeDebug.isEmpty {
+                        Text("ホーム取得診断: \(Settings.homeDebug)")
+                            .font(.caption2)
+                            .foregroundColor(.gray)
+                    }
                     if !Settings.accountDebug.isEmpty {
                         Text("アカウント取得診断: \(Settings.accountDebug)")
                             .font(.caption2)
