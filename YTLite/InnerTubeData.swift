@@ -568,7 +568,8 @@ enum ITParse {
             channelTitle: channelTitle,
             thumbnailURL: imageURL(r["thumbnail"]),
             channelAvatarURL: imageURL(avatarNode),
-            publishedText: text(r["publishedTimeText"]),
+            publishedText: text(r["publishedTimeText"])
+                ?? text(r["publishedTime"]) ?? text(r["relativeDateText"]),
             viewCountText: viewText,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
@@ -593,14 +594,40 @@ enum ITParse {
         let metadata = dict(dict(r["metadata"])?["tileMetadataRenderer"]) ?? [:]
         // メタ行: 1行目=チャンネル名、2行目=再生数・投稿時期など
         var channelTitle = ""
-        var metaLine = ""
+        var metaParts: [String] = []
         let lines = array(metadata["lines"])
-        if let first = dict(dict(lines.first ?? [:])?["lineRenderer"]) {
-            channelTitle = findText(in: first, key: "text")
-                ?? findText(in: first, key: "simpleText") ?? ""
+        for (index, line) in lines.enumerated() {
+            guard let renderer = dict(dict(line)?["lineRenderer"]) else { continue }
+            // lineRenderer > items[] > lineItemRenderer > text の形と
+            // simpleText 直下の形の両方から部品テキストを集める
+            var texts: [String] = []
+            for item in array(renderer["items"]) {
+                if let t = findText(in: item, key: "simpleText")
+                    ?? findText(in: item, key: "text") {
+                    texts.append(t)
+                }
+            }
+            if texts.isEmpty, let t = findText(in: renderer, key: "simpleText") {
+                texts = [t]
+            }
+            if index == 0 {
+                channelTitle = texts.first ?? ""
+            } else {
+                metaParts.append(contentsOf: texts)
+            }
         }
-        if lines.count > 1, let second = dict(dict(lines[1])?["lineRenderer"]) {
-            metaLine = findText(in: second, key: "simpleText") ?? ""
+        // 「146万回視聴 • 3日前」のような結合行も部品に割る
+        let splitParts = metaParts.flatMap {
+            $0.components(separatedBy: CharacterSet(charactersIn: "•・"))
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        let metaLine = splitParts.joined(separator: " ")
+        let tileViewText = splitParts.first {
+            $0.contains("回視聴") || $0.contains("視聴中")
+        }
+        let tilePublishedText = splitParts.first {
+            $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
         }
         let durationText = findText(in: header["thumbnailOverlays"], key: "simpleText")
         let isLive = metaLine.contains("視聴中")
@@ -613,8 +640,9 @@ enum ITParse {
             thumbnailURL: imageURL(findValue(in: header, key: "thumbnail"))
                 ?? URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"),
             channelAvatarURL: nil,
-            publishedText: metaLine.isEmpty ? nil : metaLine,
-            viewCountText: nil,
+            publishedText: tilePublishedText
+                ?? (metaLine.isEmpty || tileViewText != nil ? nil : metaLine),
+            viewCountText: tileViewText,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive
@@ -642,9 +670,15 @@ enum ITParse {
         for part in parts where part != title && !uniqueParts.contains(part) {
             uniqueParts.append(part)
         }
-        let channelTitle = uniqueParts.first ?? ""
         let viewText = uniqueParts.first { $0.contains("回視聴") || $0.contains("視聴中") }
-        let publishedText = uniqueParts.first { $0.hasSuffix("前") || $0.contains("配信") }
+        let publishedText = uniqueParts.first {
+            $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
+        }
+        // チャンネル行が無い形式（チャンネルページ等）では再生数を
+        // チャンネル名にしない
+        let channelTitle = uniqueParts.first {
+            $0 != viewText && $0 != publishedText
+        } ?? ""
 
         // サムネイルと長さバッジ
         let thumbnailNode = findValue(in: r["contentImage"], key: "image")

@@ -85,7 +85,7 @@ struct VideoCardView: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
-                    .lineLimit(1)
+                    .lineLimit(2)
             }
 
             Spacer(minLength: 0)
@@ -117,7 +117,7 @@ struct VideoCardView: View {
     private var metaLine: String {
         var parts = [video.channelTitle]
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }
@@ -180,7 +180,7 @@ struct VideoRowView: View {
     private var metaLine: String {
         var parts = [video.channelTitle]
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }

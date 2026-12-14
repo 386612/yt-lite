@@ -396,6 +396,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         } else if player.currentVideoID == nil {
             player.load(videoID: video.id)
         }
+        pageDragProgress = 0
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             presentedVideo = video
         }
@@ -410,11 +411,19 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
     }
 
-    /// 動画ページを閉じてミニプレーヤーへ
+    /// 動画ページを閉じてミニプレーヤーへ。
+    /// 進行度は0に戻さず1まで進める（0に戻すと下部コンテンツの
+    /// フェードが巻き戻って、遷移中にタイトル等が再び見えてしまう）。
+    /// 遷移完了後に次回表示用に0へ戻す。
     func minimize() {
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             presentedVideo = nil
-            pageDragProgress = 0
+            pageDragProgress = 1
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, self.presentedVideo == nil else { return }
+            self.pageDragProgress = 0
         }
     }
 

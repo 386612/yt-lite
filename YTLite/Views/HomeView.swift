@@ -191,11 +191,14 @@ struct HomeView: View {
                 // 裏更新では既存の表示順を維持し、新規だけ末尾へ足す。
                 // 検索/TVの取得順は毎回変わるため、丸ごと差し替えると
                 // 一覧の順番が入れ替わって見えるのが原因だった。
+                // 既存分は順序を保ったままメタデータだけ最新化する
+                // （日付等が欠けた古いキャッシュ表示のままにならないように）
+                let freshByID = Dictionary(
+                    page.videos.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first })
+                videos = videos.map { freshByID[$0.id] ?? $0 }
                 let known = Set(videos.map(\.id))
-                let fresh = page.videos.filter { !known.contains($0.id) }
-                if !fresh.isEmpty {
-                    videos += fresh
-                }
+                videos += page.videos.filter { !known.contains($0.id) }
             }
             if selectedChip == "すべて" {
                 FeedCache.save("home", page.videos)

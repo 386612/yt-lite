@@ -70,6 +70,14 @@ enum Format {
     }
 
     /// 表示用（テキスト優先、無ければ数値から）
+    /// 「3 年前」のような空白入り相対表記を本家表記「3年前」に寄せる
+    static func normalizePublishedText(_ text: String?) -> String? {
+        guard let text, !text.isEmpty else { return nil }
+        return text.replacingOccurrences(
+            of: #"([0-9])\s+(秒|分|時間|日|週間|か月|ヶ月|年)前"#,
+            with: "$1$2前", options: .regularExpression)
+    }
+
     static func viewCountDisplay(text: String?, value: Int64?) -> String? {
         normalizeViewCountText(text) ?? viewCountText(value)
     }

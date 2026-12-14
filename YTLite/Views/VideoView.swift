@@ -61,10 +61,10 @@ struct VideoView: View {
             }
             // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
             // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
-            .opacity(1.0 - min(session.pageDragProgress * 1.05, 1.0))
+            .opacity(1.0 - min(session.pageDragProgress * 1.7, 1.0))
             .offset(y: session.pageDragProgress * 60)
         }
-        .background(YTColor.background.opacity(1.0 - session.pageDragProgress * 0.85))
+        .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 1.2, 1.0)))
         .navigationBarHidden(true)
         .task {
             await loadDetails()
@@ -141,7 +141,7 @@ struct VideoView: View {
     private var metaLine: String {
         var parts: [String] = []
         if let views = Format.viewCountDisplay(text: current.viewCountText, value: current.viewCount) { parts.append(views) }
-        if let age = current.publishedText ?? Format.relativeTime(current.publishedAt) { parts.append(age) }
+        if let age = Format.normalizePublishedText(current.publishedText) ?? Format.relativeTime(current.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 
