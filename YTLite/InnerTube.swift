@@ -308,8 +308,7 @@ enum InnerTube {
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
         if let formats = streaming["formats"] as? [[String: Any]] {
             // itag 22 (720p) を優先、次に 18 (360p)
-            // itag 22=720p / 18=360p。設定のダウンロード画質で優先順を変える
-            for preferred in (preferHigh ? [22, 18] : [18, 22]) {
+            for preferred in [22, 18] {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {

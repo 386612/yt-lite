@@ -437,12 +437,13 @@ enum ITParse {
         } else if let a = node as? [Any] {
             candidates = a.compactMap { dict($0) }
         }
-        // 最大サイズは重いので幅480以下で最大のものを選ぶ（カード幅約390pt。
-        // 実測 hqdefault(480)約20KB vs maxresdefault約63KB）
+        // 幅720以下で最大のものを選ぶ（カード幅約390pt×Retinaで480は
+        // ぼやける。実測 hqdefault(480)約20KB、720級は約35〜45KB、
+        // maxresdefault(1280)約63KB。画質と通信量のバランスで720）
         let sorted = candidates.sorted {
             (($0["width"] as? Int) ?? 0) < (($1["width"] as? Int) ?? 0)
         }
-        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 480 }
+        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 720 }
             ?? sorted.first
         guard var urlText = string(best?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }

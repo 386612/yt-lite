@@ -717,7 +717,10 @@ struct PlayerGestureLayer: View {
     /// ダブルタップ表示を出す側（true=右）。公式はタップした側に波紋表示
     @Binding var seekIndicatorRight: Bool
     @Binding var isBoosting: Bool
-    var onToggleControls: () -> Void
+    /// コントロール表示中か（シングルタップ即時表示の判定用）
+    var controlsVisible: Bool = false
+    var onShowControls: () -> Void = {}
+    var onHideControls: () -> Void = {}
     /// 縦ドラッグ追従（下方向を正として渡す）
     var onVerticalDragChanged: ((CGFloat) -> Void)? = nil
     /// 縦ドラッグ終了（最終値と予測値、下方向が正）
@@ -730,6 +733,8 @@ struct PlayerGestureLayer: View {
     @State private var seekResetTask: Task<Void, Never>? = nil
     @State private var boostTask: Task<Void, Never>? = nil
     @State private var pinchBaseZoomed = false
+    @State private var lastTapDate: Date? = nil
+    @State private var pendingHideTask: Task<Void, Never>? = nil
 
     /// ドラッグ量を「プレーヤーにとっての下方向」へ変換する。
     /// 座標はglobalで取る：プレーヤー自体が指に追従して動くため、
@@ -750,8 +755,36 @@ struct PlayerGestureLayer: View {
     private func gestureContent(width: CGFloat) -> some View {
         Color.clear
             .contentShape(Rectangle())
-            // ダブルタップ ±10秒（連続で累積、公式方式）/ シングルで表示切替
-            .gesture(
+            // シングルタップは即時反応（ダブルタップ判定待ちで
+            // オーバーレイ表示が遅れないようにする。公式方式）。
+            // 表示は即時、非表示だけダブルタップ猶予分遅らせ、
+            // 2回目が来たら取り消す
+            .simultaneousGesture(
+                SpatialTapGesture(count: 1).onEnded { _ in
+                    let now = Date()
+                    if let last = lastTapDate,
+                       now.timeIntervalSince(last) < 0.35 {
+                        // 2回目: ダブルタップ側がシークする。表示は変えない
+                        pendingHideTask?.cancel()
+                        pendingHideTask = nil
+                        lastTapDate = nil
+                        return
+                    }
+                    lastTapDate = now
+                    if !controlsVisible {
+                        onShowControls()
+                    } else {
+                        pendingHideTask?.cancel()
+                        pendingHideTask = Task {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            guard !Task.isCancelled else { return }
+                            onHideControls()
+                        }
+                    }
+                }
+            )
+            // ダブルタップ ±10秒（連続で累積、公式方式）
+            .simultaneousGesture(
                 SpatialTapGesture(count: 2)
                     .onEnded { value in
                         let delta: Double = value.location.x < width / 2 ? -10 : 10
@@ -770,9 +803,6 @@ struct PlayerGestureLayer: View {
                             seekIndicator = nil
                         }
                     }
-                    .exclusively(before: SpatialTapGesture(count: 1).onEnded { _ in
-                        onToggleControls()
-                    })
             )
             // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効
             .simultaneousGesture(
@@ -954,6 +984,40 @@ struct BoostPillView: View {
     }
 }
 
+/// 中央の再生/一時停止ボタン（公式のタッチ感覚）。
+/// Buttonは指を離した時に発火して遅く感じるため、指を置いた瞬間に
+/// 反応し、押し込みで縮むフィードバックを返す。判定は広めに取る。
+struct CenterPlayButton: View {
+    let isPlaying: Bool
+    var size: CGFloat = 48
+    var action: () -> Void
+    @State private var pressed = false
+
+    var body: some View {
+        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+            .font(.system(size: size))
+            .foregroundColor(.white)
+            .shadow(color: .black.opacity(0.4), radius: 6)
+            .frame(width: 110, height: 110)
+            .contentShape(Rectangle())
+            .scaleEffect(pressed ? 0.88 : 1.0)
+            .opacity(pressed ? 0.75 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.6),
+                       value: pressed)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard !pressed else { return }
+                        pressed = true
+                        action()
+                    }
+                    .onEnded { _ in
+                        pressed = false
+                    }
+            )
+    }
+}
+
 /// 16:9 プレーヤー＋コントロール（公式寄せ：中央再生、右上設定、下部シーク＋全画面）
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
@@ -996,7 +1060,9 @@ struct PlayerView: View {
                 seekIndicator: $seekIndicator,
                 seekIndicatorRight: $seekIndicatorRight,
                 isBoosting: $isBoosting,
-                onToggleControls: { toggleControls() },
+                controlsVisible: showControls,
+                onShowControls: { setControls(true) },
+                onHideControls: { setControls(false) },
                 onVerticalDragChanged: { height in
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
@@ -1246,9 +1312,10 @@ struct PlayerView: View {
             - fullscreenPull * 60
     }
 
-    private func toggleControls() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            showControls.toggle()
+    private func setControls(_ visible: Bool) {
+        // 表示は速く（タップ即時）、非表示は少し緩やかに（公式方式）
+        withAnimation(.easeInOut(duration: visible ? 0.15 : 0.2)) {
+            showControls = visible
         }
         scheduleControlsHide()
     }
@@ -1274,15 +1341,9 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
 
             // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
-            Button {
+            CenterPlayButton(isPlaying: controller.isPlaying, size: 48) {
                 controller.togglePlayPause()
                 scheduleControlsHide()
-            } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 48))
-                    .foregroundColor(.white)
-                    .frame(width: 80, height: 80)
-                    .contentShape(Rectangle())
             }
 
             VStack {
@@ -1405,11 +1466,17 @@ struct FullscreenPlayerView: View {
                 seekIndicator: $seekIndicator,
                 seekIndicatorRight: $seekIndicatorRight,
                 isBoosting: $isBoosting,
-                onToggleControls: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
+                controlsVisible: showControls,
+                onShowControls: {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        showControls = true
                     }
                     scheduleControlsHide()
+                },
+                onHideControls: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls = false
+                    }
                 },
                 onVerticalDragChanged: { down in
                     // 下プルで指に追従して回転・縮小を戻していく
@@ -1486,15 +1553,9 @@ struct FullscreenPlayerView: View {
                 ZStack {
                     Color.black.opacity(0.3)
                         .allowsHitTesting(false)
-                    Button {
+                    CenterPlayButton(isPlaying: controller.isPlaying, size: 56) {
                         controller.togglePlayPause()
                         scheduleControlsHide()
-                    } label: {
-                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 56))
-                            .foregroundColor(.white)
-                            .frame(width: 88, height: 88)
-                            .contentShape(Rectangle())
                     }
                     VStack {
                         HStack(spacing: 4) {
@@ -1685,28 +1746,21 @@ struct MiniPlayerView: View {
             .clipped()
             .offset(CGSize(width: baseOffset.width + dragOffset.width,
                            height: baseOffset.height + dragOffset.height))
-            // 下/横へ払うと薄れて閉じる予告（自由移動中は薄れない）
+            // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
-            // ドラッグは自由移動のみ（四隅スナップ）。動画ページへは
-            // タップでのみ拡大する（本家方式）。勢いよく払うと閉じる
+            // ドラッグは自由移動（四隅スナップ）。動画ページへは
+            // タップでのみ拡大する。閉じるのは下方向だけ、速さは関係なく
+            // 消えるゾーン（下へ90pt）まで運んで離したら閉じる（本家方式）
             .gesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
                         dragOffset = value.translation
                     }
                     .onEnded { value in
-                        let predicted = value.predictedEndTranslation
-                        // 自由移動と競合しないよう、閉じるのは「払う勢い」が
-                        // ある時だけ（ゆっくり運んで離した場合はスナップ）
-                        let velocityY = predicted.height - value.translation.height
-                        let velocityX = predicted.width - value.translation.width
-                        let flickDown = velocityY > 220
-                            && value.translation.height > 60
-                        let flickSide = abs(velocityX) > 260
-                            && abs(value.translation.width) > 90
-                        if flickDown || flickSide {
+                        if value.translation.height > 90 {
                             session.close()
                             dragOffset = .zero
+                            baseOffset = .zero
                             return
                         }
                         // 四隅スナップ（右下が原点）
@@ -1734,9 +1788,9 @@ struct MiniPlayerView: View {
     }
 
     private var miniDragOpacity: Double {
-        let down = min(max(dragOffset.height, 0) / 240, 1)
-        let side = min(max(abs(dragOffset.width) - 40, 0) / 240, 1)
-        return 1 - max(down, side) * 0.6
+        // 下へ30ptから薄れ始め、消えるゾーン（90pt）でかなり薄くなる
+        let down = min(max(dragOffset.height - 30, 0) / 60, 1)
+        return 1 - down * 0.75
     }
 }
 

@@ -32,24 +32,15 @@ struct VideoView: View {
     private var current: VideoItem { detail ?? video }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PlayerView(
-                controller: session.player,
-                onMinimize: { session.minimize() },
-                nextVideo: upNext.first,
-                onOpenNext: { session.open($0) },
-                danmakuEnabled: $session.danmakuOn,
-                danmakuOverlay: session.danmakuOn
-                    ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
-                                                 player: session.player))
-                    : nil
-            )
-            .modifier(PlayerMatchedGeometry(namespace: namespace))
-            // 下プルでプレーヤーが下部コンテンツの上へ滑り降りるため、
-            // スクロール側より手前に置く（途中で下に隠れないように）
-            .zIndex(1)
+        // プレーヤーはコンテンツより必ず手前（ZStackで重ねる）。
+        // VStack内のzIndexだと下ドラッグで滑り降りたプレーヤーの上に
+        // 透明化中のコンテンツが被って隠れてしまうため
+        ZStack(alignment: .top) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    // プレーヤーの高さ分の余白（16:9）
+                    Color.clear
+                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
                     titleBlock
                     channelRow
                     actionRow
@@ -64,6 +55,21 @@ struct VideoView: View {
             // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
             .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
             .offset(y: session.pageDragProgress * 60)
+            .zIndex(0)
+
+            PlayerView(
+                controller: session.player,
+                onMinimize: { session.minimize() },
+                nextVideo: upNext.first,
+                onOpenNext: { session.open($0) },
+                danmakuEnabled: $session.danmakuOn,
+                danmakuOverlay: session.danmakuOn
+                    ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
+                                                 player: session.player))
+                    : nil
+            )
+            .modifier(PlayerMatchedGeometry(namespace: namespace))
+            .zIndex(1)
         }
         .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
         .navigationBarHidden(true)
@@ -131,7 +137,8 @@ struct VideoView: View {
             Text(dearrow.title(for: current.id) ?? current.title)
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
-                .lineLimit(2)
+                .lineLimit(1)
+                .truncationMode(.tail)
             HStack(spacing: 4) {
                 Text(metaLine)
                     .font(.caption)
