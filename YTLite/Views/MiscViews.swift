@@ -1227,6 +1227,7 @@ struct SettingsSheetView: View {
     // Cookieログイン
     @State private var cookieText = Settings.cookies
     @State private var cookieSaved = Settings.hasCookies
+    @State private var showCookieLogin = false
     // ダウンロード
     @State private var downloadQuality = Settings.downloadQuality
     // 履歴
@@ -1289,6 +1290,15 @@ struct SettingsSheetView: View {
                     cacheSizeText = Self.currentCacheSizeText()
                 }
                 Button("キャンセル", role: .cancel) {}
+            }
+        }
+        .sheet(isPresented: $showCookieLogin) {
+            CookieLoginView { cookies in
+                Settings.cookies = cookies
+                cookieText = cookies
+                cookieSaved = Settings.hasCookies
+                doneMessage = "Cookieを取得して保存しました。"
+                onChange()
             }
         }
         .onDisappear {
@@ -1579,17 +1589,27 @@ struct SettingsSheetView: View {
                     .font(.caption)
                     .foregroundColor(.red)
             }
-            // Cookieログイン（貼り付け方式）
+            // Cookieログイン（アプリ内ログイン＋貼り付け方式）
             if cookieSaved {
                 Label("Cookieログイン済み", systemImage: "checkmark.circle.fill")
                     .foregroundColor(.green)
+                Button("アプリ内でCookieを再取得") {
+                    showCookieLogin = true
+                }
                 Button("Cookieを削除", role: .destructive) {
                     Settings.cookies = ""
                     cookieText = ""
                     cookieSaved = false
+                    CookieLoginStore.clearWebViewCookies()
                     onChange()
                 }
             } else {
+                Button("アプリ内でCookieログイン") {
+                    showCookieLogin = true
+                }
+                Text("アプリ内の画面でGoogleアカウントにログインすると、Cookieを自動取得してKeychainに保存します。ブロックされる場合は下の貼り付け方式を使ってください。")
+                    .font(.caption)
+                    .foregroundColor(.gray)
                 TextField("Cookieを貼り付け", text: $cookieText, axis: .vertical)
                     .lineLimit(3...6)
                     .font(.caption)
