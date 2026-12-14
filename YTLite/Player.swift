@@ -1889,6 +1889,12 @@ struct FullscreenPlayerView: View {
     @State private var upNextReveal: CGFloat = 0
     private let upNextPanelHeight: CGFloat = 196
 
+    private var windowSafeInsets: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+    }
+
     var body: some View {
         ZStack {
             Color.black
