@@ -618,7 +618,13 @@ final class PlaybackSession: NSObject, ObservableObject,
             openSourceFrame = nil
             openProgress = 1
             pageDragProgress = 1
-            presentedVideo = video
+            // 挿入時のopacity遷移を無効化（進行度補間だけで見せる。
+            // フェードが混ざると動画ページが一瞬浮いて見える）
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                presentedVideo = video
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id else { return }
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
@@ -682,9 +688,15 @@ final class PlaybackSession: NSObject, ObservableObject,
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
             self.isMinimizing = false
-            // 着地位置・着地サイズのままミニプレーヤーへ差し替え
-            // （同一位置でのクロスフェードのみで、跳びは出ない）
-            self.presentedVideo = nil
+            // 着地位置・着地サイズのままミニプレーヤーへ差し替え。
+            // opacity遷移でフェードアウトを残すと、直後にミニを
+            // 上へ動かした時に残像の動画ページが一瞬見えるため、
+            // アニメーション無しで即座に取り除く
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                self.presentedVideo = nil
+            }
         }
     }
 
@@ -919,7 +931,7 @@ struct PlayerGestureLayer: View {
                 SpatialTapGesture(count: 1).onEnded { _ in
                     let now = Date()
                     if let last = lastTapDate,
-                       now.timeIntervalSince(last) < 0.2 {
+                       now.timeIntervalSince(last) < 0.12 {
                         // 2回目: ダブルタップ側がシークする。表示は変えない
                         pendingHideTask?.cancel()
                         pendingHideTask = nil
@@ -932,7 +944,7 @@ struct PlayerGestureLayer: View {
                     } else {
                         pendingHideTask?.cancel()
                         pendingHideTask = Task {
-                            try? await Task.sleep(nanoseconds: 200_000_000)
+                            try? await Task.sleep(nanoseconds: 120_000_000)
                             guard !Task.isCancelled else { return }
                             onHideControls()
                         }
@@ -1497,7 +1509,7 @@ struct PlayerView: View {
 
     private func setControls(_ visible: Bool) {
         // 表示は速く（タップ即時）、非表示は少し緩やかに（公式方式）
-        withAnimation(.easeInOut(duration: visible ? 0.15 : 0.12)) {
+        withAnimation(.easeInOut(duration: visible ? 0.12 : 0.08)) {
             showControls = visible
         }
         scheduleControlsHide()
@@ -1511,7 +1523,7 @@ struct PlayerView: View {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
                   !isScrubbing, !showSettings else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
+            withAnimation(.easeInOut(duration: 0.15)) {
                 showControls = false
             }
         }
@@ -1650,7 +1662,7 @@ struct FullscreenPlayerView: View {
                     scheduleControlsHide()
                 },
                 onHideControls: {
-                    withAnimation(.easeInOut(duration: 0.12)) {
+                    withAnimation(.easeInOut(duration: 0.08)) {
                         showControls = false
                     }
                 },
@@ -1879,7 +1891,7 @@ struct FullscreenPlayerView: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: showControls)
+        .animation(.easeInOut(duration: 0.12), value: showControls)
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
@@ -1980,7 +1992,7 @@ struct FullscreenPlayerView: View {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
                   !isScrubbing, !showSettings else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
+            withAnimation(.easeInOut(duration: 0.15)) {
                 showControls = false
             }
         }

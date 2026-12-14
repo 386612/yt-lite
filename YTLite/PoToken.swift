@@ -42,7 +42,9 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     /// 起動時にWebViewだけ用意しておく（最初のmintを速くする）。
     /// BotGuard実行（Create/GenerateIT）は最初のmintまで遅らせる。
     func warmUp() {
-        Task { _ = await ensureWebView() }
+        // WebView用意だけでなくBotGuard初期化（Create/GenerateIT）まで
+        // バックグラウンドで済ませる。初回mintが再生開始を数秒止めるため
+        Task { _ = await mintQuick(identifier: "warmup") }
     }
 
     /// 通常再生用: 1回だけ・短時間で発行する。失敗したらnilで
@@ -54,7 +56,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         }
         minting = true
         defer { minting = false }
-        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 8)
+        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 2)
         return result.token
     }
 

@@ -63,25 +63,6 @@ struct VideoView: View {
                 .offset(y: session.pageDragProgress * 60)
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .overlay(alignment: .top) {
-                PlayerView(
-                    controller: session.player,
-                    onMinimize: { session.minimize() },
-                    nextVideo: upNext.first,
-                    onOpenNext: { session.open($0) },
-                    danmakuEnabled: $session.danmakuOn,
-                    danmakuOverlay: session.danmakuOn
-                        ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
-                                                     player: session.player))
-                        : nil
-                )
-                // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
-                // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
-                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
-                .opacity(session.isFullscreen ? 0 : 1)
-                .allowsHitTesting(!session.isFullscreen)
-            }
-            .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
             // コメント欄は公式同様、プレーヤーの下から出るパネル。
             // シートだとプレーヤーに被ってヘッダーが崩れることがあったため
             // 自前パネルにし、高さ変更は上のバーのドラッグだけに限定する。
@@ -102,12 +83,38 @@ struct VideoView: View {
                                           }
                                       })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    // 最小化ドラッグに連動してコンテンツと同じくフェードする。
+                    // 残したままだとミニプレーヤー遷移中もコメントが残り、
+                    // プレーヤーを隠してしまう
+                    .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0))
+                             * Double(session.openProgress))
+                    .offset(y: session.pageDragProgress * 60)
+                    .allowsHitTesting(session.pageDragProgress == 0)
                     // キーボードでパネル自体が持ち上がって下に背景が
                     // 見えないよう、キーボードのセーフエリアは無視する。
                     // 入力欄の持ち上げはパネル側でキーボード高さ分だけ行う
                     .ignoresSafeArea(.keyboard, edges: .bottom)
                     .transition(.move(edge: .bottom))
                 }
+            }
+            .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
+            .overlay(alignment: .top) {
+                PlayerView(
+                    controller: session.player,
+                    onMinimize: { session.minimize() },
+                    nextVideo: upNext.first,
+                    onOpenNext: { session.open($0) },
+                    danmakuEnabled: $session.danmakuOn,
+                    danmakuOverlay: session.danmakuOn
+                        ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
+                                                     player: session.player))
+                        : nil
+                )
+                // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
+                // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
+                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
+                .opacity(session.isFullscreen ? 0 : 1)
+                .allowsHitTesting(!session.isFullscreen)
             }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内
@@ -779,8 +786,10 @@ struct CommentsSheetView: View {
                 guard let defaultHeight else { return }
                 dragStartHeight = nil
                 if let height = panelHeight, height < defaultHeight - 60 {
+                    // panelHeightはリセットしない。nilに戻すと高さが
+                    // 初期値へ一瞬戻って上に跳ねてから閉じるモーションになる。
+                    // 閉じればビューごと破棄され、次回は初期高さで開く
                     onClose?()
-                    panelHeight = nil
                 } else if let height = panelHeight, height < defaultHeight {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         panelHeight = defaultHeight

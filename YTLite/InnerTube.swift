@@ -165,9 +165,12 @@ enum InnerTube {
         // 認証付きはTVトークンと組み合わせが正しいTVHTML5のみ。
         // VISIONOS/IOS/ANDROID文脈+TVトークンはHTTP400確定（2026-12-14実機）。
         // Cookie認証はWEB文脈+SAPISIDHASH（yt-dlp系で最も確実とされる経路）。
-        var wave1: [(Client, PlayerAuth)] = []
+        // VISIONOSゲストを先頭に。Cookie(WEB文脈)は通常動画だと
+        // DASH/暗号化形式しか返らず平文ストリームが取れないことが多く、
+        // 先頭に置くと毎回1リクエスト＋レート制限待ちを浪費して
+        // 再生開始が遅れていた。bot判定時のフォールバックとして2番目に置く
+        var wave1: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
         if Settings.hasCookies { wave1.append((.web, .cookie)) }
-        wave1.append((.visionOS, .guest))
         if OAuth.isLoggedIn { wave1.append((.tv, .oauth)) }
         var diags: [AttemptDiag] = []
         var tried = Set<String>()
@@ -192,7 +195,7 @@ enum InnerTube {
                     let (json, diag) = try await fetchPlayerJSON(
                         videoID: videoID, client: pair.0, auth: pair.1,
                         poToken: effectivePoToken,
-                        minInterval: isPrefetch ? 2.0 : 0.8)
+                        minInterval: isPrefetch ? 2.0 : 0.5)
                     let url = try streamURL(from: json, diag: diag)
                     // playabilityStatus が OK の候補だけ採用する
                     let state = (json["playabilityStatus"]
