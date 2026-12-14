@@ -51,34 +51,85 @@ enum InnerTube {
 
     static func resolvePlayback(videoID: String) async -> PlaybackResolution {
         var resolution = PlaybackResolution()
-        // VISIONOS が第一候補: PO Token 無しで GVS が配信する（Flow/yt-dlp 方式、2026-12-14 実測）。
-        // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
-        // VISIONOS単独を最速経路にする（両方待つと遅い方に引きずられる。
-        // 失敗時のみ他クライアントへフォールバック）
-        var visionError: Error? = nil
-        do {
-            let json = try await fetchPlayerJSON(videoID: videoID,
-                                                 client: .visionOS,
-                                                 useAuth: false)
-            resolution.info = parsePlaybackInfo(json)
-            let url = try streamURL(from: json)
-            resolution.candidates = [
-                StreamCandidate(url: url, userAgent: Client.visionOS.userAgent)
-            ]
-            return resolution
-        } catch {
-            visionError = error
+        // 47相当まではフォールバック（IOS/ANDROID_VR）が認証付き並行取得で
+        // 再生できていた。fee75baでゲスト優先に変えたところ、端末では
+        // ゲスト経路がbot判定（ログインして確認）で全滅し再生不能になった。
+        // 認証付きを最初から並行で試し、ゲストは追加候補に回す。
+        // VISIONOSゲストは画質・字幕情報の取得も兼ねる。
+        let loggedIn = Settings.isLoggedIn
+        let wave1: [(Client, Bool)] = loggedIn
+            ? [(.visionOS, false), (.ios, true), (.androidVR, true)]
+            : [(.visionOS, false), (.ios, false), (.androidVR, false)]
+        var results: [Int: (json: [String: Any], url: URL)] = [:]
+        var errors: [Int: Error] = [:]
+        await withTaskGroup(of: (Int, Result<([String: Any], URL), Error>).self) { group in
+            for (index, pair) in wave1.enumerated() {
+                group.addTask {
+                    do {
+                        let json = try await fetchPlayerJSON(
+                            videoID: videoID, client: pair.0, useAuth: pair.1)
+                        return (index, .success((json, try streamURL(from: json))))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            for await (index, result) in group {
+                switch result {
+                case .success(let value): results[index] = value
+                case .failure(let error): errors[index] = error
+                }
+            }
         }
-        do {
-            resolution.candidates = try await fallbackCandidates(videoID: videoID)
-        } catch {
-            // VISIONOS側に具体的な理由（bot判定等）があればそちらを出す。
-            // フォールバック側の汎用エラーで上書きすると原因が見えなくなる
-            if let visionError,
+        if let vision = results[0] {
+            resolution.info = parsePlaybackInfo(vision.json)
+        }
+        for index in wave1.indices {
+            guard let result = results[index] else { continue }
+            let candidate = StreamCandidate(url: result.url,
+                                            userAgent: wave1[index].0.userAgent)
+            if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
+                resolution.candidates.append(candidate)
+            }
+        }
+        if !resolution.candidates.isEmpty { return resolution }
+
+        // 第2波: ゲスト全クライアント＋VISIONOS認証付き
+        let wave2: [(Client, Bool)] = [(.ios, false), (.androidVR, false),
+                                       (.android, false), (.visionOS, true),
+                                       (.android, true)]
+        var lastError: Error = errors[0] ?? ResolveError.noStream
+        await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in
+            for (index, pair) in wave2.enumerated() {
+                group.addTask {
+                    do {
+                        let url = try await fetchPlayer(
+                            videoID: videoID, client: pair.0, useAuth: pair.1)
+                        return (index, .success(
+                            StreamCandidate(url: url, userAgent: pair.0.userAgent)))
+                    } catch {
+                        return (index, .failure(error))
+                    }
+                }
+            }
+            for await (_, result) in group {
+                switch result {
+                case .success(let candidate):
+                    if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
+                        resolution.candidates.append(candidate)
+                    }
+                case .failure(let error):
+                    lastError = error
+                }
+            }
+        }
+        if resolution.candidates.isEmpty {
+            // VISIONOS側に具体的な理由（bot判定等）があればそちらを出す
+            if let visionError = errors[0],
                case ResolveError.notPlayable = visionError {
                 resolution.error = visionError
             } else {
-                resolution.error = error
+                resolution.error = lastError
             }
         }
         return resolution
@@ -92,67 +143,11 @@ enum InnerTube {
         return resolution.candidates
     }
 
-    private static func fallbackCandidates(videoID: String) async throws -> [StreamCandidate] {
-        // 認証（TV発行OAuthトークン）をIOS/ANDROID文脈に付けると
-        // 400/401のエラーJSONが返り、streamingDataが無く
-        // 「ストリームが見つかりませんでした」に化ける（2026-12-14実測で
-        // 不正Bearer→401 error JSONを確認）。まず全クライアントを
-        // ゲストで試し、認証付きは最後の手段にする。
-        let guestClients: [Client] = [.ios, .androidVR, .android]
-        var byClient: [Int: StreamCandidate] = [:]
-        var lastError: Error = ResolveError.noStream
-        await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in
-            for (index, client) in guestClients.enumerated() {
-                group.addTask {
-                    do {
-                        let url = try await fetchPlayer(
-                            videoID: videoID, client: client, useAuth: false)
-                        return (index, .success(
-                            StreamCandidate(url: url, userAgent: client.userAgent)))
-                    } catch {
-                        return (index, .failure(error))
-                    }
-                }
-            }
-            for await (index, result) in group {
-                switch result {
-                case .success(let candidate): byClient[index] = candidate
-                case .failure(let error): lastError = error
-                }
-            }
-        }
-        var candidates: [StreamCandidate] = []
-        for index in guestClients.indices {
-            if let candidate = byClient[index],
-               !candidates.contains(where: { $0.url == candidate.url }) {
-                candidates.append(candidate)
-            }
-        }
-        if candidates.isEmpty {
-            // ゲスト全滅時のみ認証付き（年齢制限等で効く場合がある）
-            for client in [Client.ios, .androidVR] {
-                do {
-                    let url = try await fetchPlayer(videoID: videoID, client: client,
-                                                    useAuth: true)
-                    if !candidates.contains(where: { $0.url == url }) {
-                        candidates.append(StreamCandidate(url: url,
-                                                          userAgent: client.userAgent))
-                    }
-                    if candidates.count >= 2 { break }
-                } catch {
-                    lastError = error
-                }
-            }
-        }
-        if candidates.isEmpty { throw lastError }
-        return candidates
-    }
-
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
     static func progressiveCandidate(videoID: String,
                                      preferHigh: Bool = true) async -> StreamCandidate? {
-        for (client, useAuth) in [(Client.ios, false), (.androidVR, false),
-                                  (.android, false), (.ios, true)] {
+        for (client, useAuth) in [(Client.ios, true), (.androidVR, true),
+                                  (.ios, false), (.androidVR, false), (.android, false)] {
             guard let json = try? await fetchPlayerJSON(
                 videoID: videoID, client: client, useAuth: useAuth),
                   let streaming = json["streamingData"] as? [String: Any],
