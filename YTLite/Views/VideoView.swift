@@ -100,14 +100,31 @@ struct VideoView: View {
                 }
             }
         }
-        .sheet(isPresented: $showCommentsSheet) {
-            CommentsSheetView(comments: comments,
-                              countText: current.commentCount.map {
-                                  Format.compactCount($0)
-                              },
-                              createCommentParams: createCommentParams)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        // コメント欄は公式同様、プレーヤーの下から出るパネル。
+        // シートだとプレーヤーに被ってヘッダーが崩れることがあったため
+        // 自前パネルにし、高さ変更は上のバーのドラッグだけに限定する
+        .overlay {
+            if showCommentsSheet {
+                GeometryReader { geo in
+                    // 初期高さ: プレーヤー（16:9）の下から画面下部まで
+                    let playerHeight = geo.size.width * 9.0 / 16.0
+                    let defaultHeight = max(geo.size.height - playerHeight, 200)
+                    CommentsSheetView(comments: comments,
+                                      countText: current.commentCount.map {
+                                          Format.compactCount($0)
+                                      },
+                                      createCommentParams: createCommentParams,
+                                      defaultHeight: defaultHeight,
+                                      maxHeight: geo.size.height - 12,
+                                      onClose: {
+                                          withAnimation(.easeInOut(duration: 0.25)) {
+                                              showCommentsSheet = false
+                                          }
+                                      })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                }
+                .transition(.move(edge: .bottom))
+            }
         }
         .sheet(isPresented: $showSaveSheet) {
             SaveToPlaylistSheet(video: current)
@@ -344,7 +361,7 @@ struct VideoView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
-            .onTapGesture { showCommentsSheet = true }
+            .onTapGesture { withAnimation(.easeInOut(duration: 0.25)) { showCommentsSheet = true } }
         }
     }
 
@@ -579,6 +596,13 @@ struct CommentsSheetView: View {
     let comments: [CommentItem]
     var countText: String?
     var createCommentParams: String? = nil
+    /// パネル表示時の初期高さ（プレーヤーの下から画面下部まで）。
+    /// nil の場合は従来のシート表示として全高を使う
+    var defaultHeight: CGFloat? = nil
+    var maxHeight: CGFloat? = nil
+    var onClose: (() -> Void)? = nil
+    @State private var panelHeight: CGFloat? = nil
+    @State private var dragStartHeight: CGFloat? = nil
     @State private var draft = ""
     @State private var posting = false
     @State private var postError: String?
@@ -587,19 +611,40 @@ struct CommentsSheetView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("コメント")
-                    .font(.headline)
-                    .foregroundColor(YTColor.primaryText)
-                if let countText {
-                    Text(countText)
-                        .font(.subheadline)
-                        .foregroundColor(YTColor.secondaryText)
+            // 上のバー（ハンドル）＋ヘッダー。サイズ変更はここの
+            // ドラッグだけ。コメントのスクロールでは高さは変わらない
+            VStack(spacing: 0) {
+                if defaultHeight != nil {
+                    Capsule()
+                        .fill(YTColor.secondaryText.opacity(0.5))
+                        .frame(width: 36, height: 4)
+                        .padding(.top, 8)
                 }
-                Spacer()
+                HStack(spacing: 8) {
+                    Text("コメント")
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    if let countText {
+                        Text(countText)
+                            .font(.subheadline)
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    Spacer()
+                    if let onClose {
+                        Button(action: onClose) {
+                            Image(systemName: "xmark")
+                                .font(.subheadline.bold())
+                                .foregroundColor(YTColor.primaryText)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .gesture(panelDragGesture)
 
             Divider().background(YTColor.divider)
 
@@ -655,7 +700,41 @@ struct CommentsSheetView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
+        .frame(height: defaultHeight == nil ? nil : (panelHeight ?? defaultHeight))
         .background(YTColor.background)
+        .clipShape(RoundedRectangle(cornerRadius: defaultHeight == nil ? 0 : 16,
+                                    style: .continuous))
+        .shadow(color: .black.opacity(defaultHeight == nil ? 0 : 0.35),
+                radius: 12, y: -2)
+    }
+
+    /// 上のバーのドラッグでだけ高さを変える。
+    /// 初期高さより大きく下げたら閉じる
+    private var panelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                guard let defaultHeight else { return }
+                if dragStartHeight == nil {
+                    dragStartHeight = panelHeight ?? defaultHeight
+                }
+                let base = dragStartHeight ?? defaultHeight
+                let upper = maxHeight ?? defaultHeight
+                // 下方向は初期高さより少しだけ下げられる（閉じる判定用）
+                panelHeight = min(max(base - value.translation.height,
+                                      defaultHeight - 140), upper)
+            }
+            .onEnded { _ in
+                guard let defaultHeight else { return }
+                dragStartHeight = nil
+                if let height = panelHeight, height < defaultHeight - 60 {
+                    onClose?()
+                    panelHeight = nil
+                } else if let height = panelHeight, height < defaultHeight {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        panelHeight = defaultHeight
+                    }
+                }
+            }
     }
 
     private func post() async {
