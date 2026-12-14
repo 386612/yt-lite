@@ -174,11 +174,12 @@ struct ShortsView: View {
         isLoading = false
     }
 
-    /// 次の4件のストリーム＋サムネイルを事前解決して
-    /// スワイプ直後に再生開始できるようにする
+    /// 次の1件だけストリーム＋サムネイルを事前解決する。
+    /// 以前は4件並行でplayerリクエストが飛び、botフラグの
+    /// 原因になった可能性があるため絞った。
     private func prefetchNext(after id: String) {
         guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
-        for next in shorts.dropFirst(index + 1).prefix(4) {
+        for next in shorts.dropFirst(index + 1).prefix(1) {
             player.prefetch(videoID: next.id)
             // ショート項目はチャンネル情報を持たないので先に解決しておく
             AvatarStore.shared.request(videoID: next.id,

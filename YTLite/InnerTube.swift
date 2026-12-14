@@ -76,109 +76,130 @@ enum InnerTube {
         var error: Error? = nil
     }
 
+    // MARK: - botフラグ悪化防止（クールダウン）
+
+    /// LOGIN_REQUIRED（bot判定）が出たら、しばらくplayerリクエストを
+    /// 止める。再試行を繰り返すとフラグが長引くため。
+    private static let cooldownKey = "ytlite.playerCooldownUntil"
+    private static let cooldownMinutes = 30
+
+    /// クールダウン残り分数（0なら通常運転）
+    static var cooldownRemainingMinutes: Int {
+        let until = UserDefaults.standard.double(forKey: cooldownKey)
+        let remaining = until - Date().timeIntervalSince1970
+        return remaining > 0 ? Int(ceil(remaining / 60)) : 0
+    }
+
+    private static func startCooldown() {
+        UserDefaults.standard.set(
+            Date().addingTimeInterval(Double(cooldownMinutes) * 60)
+                .timeIntervalSince1970,
+            forKey: cooldownKey)
+    }
+
+    private static func clearCooldown() {
+        UserDefaults.standard.removeObject(forKey: cooldownKey)
+    }
+
     static func resolvePlayback(videoID: String) async -> PlaybackResolution {
         var resolution = PlaybackResolution()
-        // 認証付き候補を最初から並行で試す（ゲストは端末IP次第でbot判定される）。
-        // VISIONOSゲストは画質・字幕情報の取得も兼ねる。
+        // クールダウン中はplayerリクエストを一切送らない
+        let cooldown = cooldownRemainingMinutes
+        if cooldown > 0 {
+            resolution.error = ResolveError.diagnostic(
+                "再生できません\n診断: bot判定のためクールダウン中"
+                + "（あと約\(cooldown)分playerリクエストを停止）\n"
+                + "フラグが解けるまで待つか、回線を変えてください。")
+            return resolution
+        }
+        // 候補は逐次に試し、1本目で成功したら他を叩かない。
+        // 以前は並行一斉取得で、動画1本に最大20回超のplayerリクエストが
+        // 飛んでいた（botフラグの原因と推定）。
         let loggedIn = Settings.isLoggedIn
-        // 認証付きはTVトークンと組み合わせが正しいTVHTML5/VISIONOSのみ。
-        // IOS/ANDROID_VR/ANDROID文脈+TVトークンはHTTP400 invalid argument
-        // になることを実機診断で確認済み（2026-12-14）。
+        // 認証付きはTVトークンと組み合わせが正しいTVHTML5のみ。
+        // VISIONOS/IOS/ANDROID文脈+TVトークンはHTTP400確定（2026-12-14実機）。
         let wave1: [(Client, Bool)] = loggedIn
-            ? [(.visionOS, false), (.tv, true), (.visionOS, true)]
-            : [(.visionOS, false), (.ios, false), (.androidVR, false)]
+            ? [(.visionOS, false), (.tv, true)]
+            : [(.visionOS, false)]
         var diags: [AttemptDiag] = []
+        var tried = Set<String>()
 
+        /// 候補を1つずつ試し、成功したら即終了する
         func runWave(_ wave: [(Client, Bool)],
                      collectInfo: Bool, poToken: String? = nil,
                      gvsPoToken: String? = nil) async {
-            var results: [Int: (json: [String: Any], url: URL)] = [:]
-            var waveDiags: [Int: AttemptDiag] = [:]
-            await withTaskGroup(
-                of: (Int, Result<([String: Any], URL, AttemptDiag), AttemptFailure>).self
-            ) { group in
-                for (index, pair) in wave.enumerated() {
-                    group.addTask {
-                        do {
-                            let (json, diag) = try await fetchPlayerJSON(
-                                videoID: videoID, client: pair.0, useAuth: pair.1,
-                                poToken: poToken)
-                            let url = try streamURL(from: json, diag: diag)
-                            var okDiag = diag
-                            okDiag.detail = "ストリーム取得OK"
-                            return (index, .success((json, url, okDiag)))
-                        } catch let failure as AttemptFailure {
-                            return (index, .failure(failure))
-                        } catch {
-                            let diag = AttemptDiag(
-                                label: label(client: pair.0, useAuth: pair.1,
-                                             poToken: poToken != nil),
-                                detail: error.localizedDescription)
-                            return (index, .failure(AttemptFailure(
-                                diag: diag, resolveError: .noStream)))
-                        }
+            for pair in wave {
+                if !resolution.candidates.isEmpty { return }
+                let key = label(client: pair.0, useAuth: pair.1,
+                                poToken: poToken != nil)
+                if tried.contains(key) { continue }
+                tried.insert(key)
+                do {
+                    let (json, diag) = try await fetchPlayerJSON(
+                        videoID: videoID, client: pair.0, useAuth: pair.1,
+                        poToken: poToken)
+                    let url = try streamURL(from: json, diag: diag)
+                    // playabilityStatus が OK の候補だけ採用する
+                    let state = (json["playabilityStatus"]
+                        as? [String: Any])?["status"] as? String
+                    guard state == nil || state == "OK" else {
+                        var failDiag = diag
+                        failDiag.playability = state
+                        diags.append(failDiag)
+                        continue
                     }
-                }
-                for await (index, result) in group {
-                    switch result {
-                    case .success(let value):
-                        results[index] = (value.0, value.1)
-                        waveDiags[index] = value.2
-                    case .failure(let failure):
-                        waveDiags[index] = failure.diag
+                    var okDiag = diag
+                    okDiag.detail = "ストリーム取得OK"
+                    diags.append(okDiag)
+                    if collectInfo, pair.0 == .visionOS,
+                       resolution.info == nil {
+                        resolution.info = parsePlaybackInfo(json)
                     }
-                }
-            }
-            for index in wave.indices {
-                if let diag = waveDiags[index] { diags.append(diag) }
-                guard let result = results[index] else { continue }
-                if collectInfo, wave[index].0 == .visionOS, resolution.info == nil {
-                    resolution.info = parsePlaybackInfo(result.json)
-                }
-                // playabilityStatus が OK の候補だけ採用する
-                // （bot判定等の候補を成功として掴まない）
-                let state = (result.json["playabilityStatus"]
-                    as? [String: Any])?["status"] as? String
-                guard state == nil || state == "OK" else { continue }
-                let candidate = StreamCandidate(
-                    url: result.url, userAgent: wave[index].0.userAgent,
-                    gvsPoToken: gvsPoToken)
-                if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
-                    resolution.candidates.append(candidate)
+                    resolution.candidates.append(StreamCandidate(
+                        url: url, userAgent: pair.0.userAgent,
+                        gvsPoToken: gvsPoToken))
+                    return
+                } catch let failure as AttemptFailure {
+                    diags.append(failure.diag)
+                } catch {
+                    diags.append(AttemptDiag(
+                        label: key, detail: error.localizedDescription))
                 }
             }
         }
 
         await runWave(wave1, collectInfo: true)
-        if !resolution.candidates.isEmpty { return resolution }
+        if !resolution.candidates.isEmpty {
+            clearCooldown()
+            return resolution
+        }
 
-        // 第2波: ゲスト全クライアント＋認証付き別文脈
-        let wave2: [(Client, Bool)] = [(.ios, false), (.androidVR, false),
-                                       (.android, false), (.webCreator, true),
-                                       (.web, true)]
-        await runWave(wave2, collectInfo: resolution.info == nil)
-        if !resolution.candidates.isEmpty { return resolution }
+        // 第2波: まだ試していないゲスト文脈を逐次に（最大2本）
+        await runWave([(.ios, false), (.androidVR, false)],
+                      collectInfo: resolution.info == nil)
+        if !resolution.candidates.isEmpty {
+            clearCooldown()
+            return resolution
+        }
 
-        // bot判定（LOGIN_REQUIRED）なら、古いvisitorDataが原因の可能性が
-        // あるため新規取得してゲスト経路を1回だけ再試行する
+        // bot判定（LOGIN_REQUIRED）なら、新規visitorDataで
+        // VISIONOSゲストを1回だけ再試行する
         let botBlocked = diags.contains { $0.playability == "LOGIN_REQUIRED" }
         if botBlocked, await rotateVisitorData() {
             diags.append(AttemptDiag(label: "visitorData再取得",
                                      detail: "新規visitorDataで再試行"))
-            await runWave([(.visionOS, false), (.ios, false),
-                           (.androidVR, false)],
+            tried.remove(label(client: .visionOS, useAuth: false))
+            await runWave([(.visionOS, false)],
                           collectInfo: resolution.info == nil)
+            if !resolution.candidates.isEmpty {
+                clearCooldown()
+                return resolution
+            }
         }
-        // 最終手段: PO Token（BotGuard attestation）を付けて再試行。
-        // playerリクエスト用はコンテンツ束縛（videoId）が正で、
-        // GVS（ストリームURLの &pot=）用はセッション束縛（visitorData）。
-        // 以前はセッション束縛をplayerへ先に付けていたため、
-        // 生成できていても効かない組み合わせだった可能性がある。
+        // 最終手段: PO Token（コンテンツ束縛）を付けて
+        // VISIONOS→IOSの順に逐次再試行（PO波はこの1回のみ）
         if resolution.candidates.isEmpty,
            diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
-            // BotGuardセッション自身のvisitorDataを正にする。
-            // 束縛先・playerリクエストのvisitorData・WebViewセッションが
-            // ずれるとattestationが受理されない可能性がある。
             if let webVisitor = await PoTokenGenerator.shared.fetchVisitorData() {
                 Settings.visitorData = webVisitor
                 diags.append(AttemptDiag(
@@ -187,47 +208,21 @@ enum InnerTube {
             } else if Settings.visitorData.isEmpty {
                 _ = await rotateVisitorData()
             }
-            let sessionID = Settings.visitorData
-            // GVS用セッション束縛トークンは先に発行しておく
-            // （playerが通った候補のストリームURLへ付与するため）。
-            var sessionToken: String? = nil
-            if !sessionID.isEmpty {
-                let minted = await PoTokenGenerator.shared.mintDetailed(
-                    identifier: sessionID, kind: "セッション束縛")
-                sessionToken = minted.token
-                diags.append(AttemptDiag(label: "PO Token",
-                                         detail: minted.diagnostic))
-            } else {
-                diags.append(AttemptDiag(
-                    label: "PO Token",
-                    detail: "セッション束縛生成失敗（visitorData無し）"))
-            }
-            // 1) コンテンツ束縛をplayerへ（WEB系文脈も含める。
-            //    PO Tokenの正規の使い方はWEB player+コンテンツ束縛）
             let contentMint = await PoTokenGenerator.shared.mintDetailed(
                 identifier: videoID, kind: "コンテンツ束縛")
             diags.append(AttemptDiag(label: "PO Token",
                                      detail: contentMint.diagnostic))
             if let token = contentMint.token {
-                await runWave([(.visionOS, false), (.ios, false),
-                               (.androidVR, false), (.web, false),
-                               (.webCreator, false), (.tv, true)],
+                await runWave([(.visionOS, false), (.ios, false)],
                               collectInfo: resolution.info == nil,
-                              poToken: token, gvsPoToken: sessionToken)
+                              poToken: token)
             }
-            // 2) セッション束縛をplayerへ（念のため従来経路も残す）
-            if resolution.candidates.isEmpty, let token = sessionToken {
-                await runWave([(.visionOS, false), (.ios, false),
-                               (.androidVR, false), (.web, false)],
-                              collectInfo: resolution.info == nil,
-                              poToken: token, gvsPoToken: sessionToken)
-            }
-            // playerが通ったがGVS用トークンが無い場合はここで発行して付ける
+            // playerが通ったらGVS用セッション束縛トークンを発行して付ける
             if !resolution.candidates.isEmpty,
                resolution.candidates.allSatisfy({ $0.gvsPoToken == nil }),
-               !sessionID.isEmpty {
+               !Settings.visitorData.isEmpty {
                 let minted = await PoTokenGenerator.shared.mintDetailed(
-                    identifier: sessionID, kind: "セッション束縛(GVS)")
+                    identifier: Settings.visitorData, kind: "セッション束縛(GVS)")
                 if let token = minted.token {
                     for index in resolution.candidates.indices {
                         resolution.candidates[index].gvsPoToken = token
@@ -238,6 +233,12 @@ enum InnerTube {
         if resolution.candidates.isEmpty {
             var lines = ["再生できません", "診断: \(OAuth.diagnostic)"]
             lines.append(contentsOf: diags.map(\.line))
+            // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
+            if diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
+                startCooldown()
+                lines.append("bot判定のため、\(cooldownMinutes)分間"
+                             + "playerリクエストを停止します。")
+            }
             let authFailed = diags.contains {
                 $0.label.contains("(認証)")
                     && ($0.httpStatus == 401 || $0.httpStatus == 403
@@ -250,6 +251,8 @@ enum InnerTube {
             }
             resolution.error = ResolveError.diagnostic(
                 lines.joined(separator: "\n"))
+        } else {
+            clearCooldown()
         }
         return resolution
     }
@@ -270,8 +273,9 @@ enum InnerTube {
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
     static func progressiveCandidate(videoID: String,
                                      preferHigh: Bool = true) async -> StreamCandidate? {
-        for (client, useAuth) in [(Client.tv, true), (.visionOS, true),
-                                  (.ios, false), (.androidVR, false), (.android, false)] {
+        if cooldownRemainingMinutes > 0 { return nil }
+        for (client, useAuth) in [(Client.visionOS, false),
+                                  (.ios, false), (.androidVR, false)] {
             guard let (json, _) = try? await fetchPlayerJSON(
                 videoID: videoID, client: client, useAuth: useAuth),
                   let streaming = json["streamingData"] as? [String: Any],

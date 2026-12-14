@@ -54,7 +54,10 @@ struct RootView: View {
             .toolbarBackground(.visible, for: .tabBar)
 
             // ミニプレーヤーは動画ページ表示中も階層に残す（matched geometry の
-            // 起点として映像だけが連続拡大/縮小する。表示中は透明＋操作無効）
+            // 起点として映像だけが連続拡大/縮小する。表示中は透明＋操作無効）。
+            // 動画ページ（zIndex 10）より手前に置く：最小化遷移中は
+            // フェードアウト中の動画ページのコンテンツが、縮小中の
+            // プレーヤー（こちら側）に被って隠れてしまうため
             if session.currentVideo != nil {
                 MiniPlayerView(session: session, namespace: playerNamespace)
                     .padding(.trailing, 10)
@@ -62,6 +65,7 @@ struct RootView: View {
                     .opacity(session.showsMiniPlayer ? 1 : 0)
                     .allowsHitTesting(session.showsMiniPlayer)
                     .transition(.identity)
+                    .zIndex(20)
             }
 
             // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
@@ -146,16 +150,24 @@ extension RootView {
         let inlineCenterY = safeTop + inlineHeight / 2 - pull * 60
         let centerY = inlineCenterY + (screenH / 2 - inlineCenterY) * progress
         let rotation = portrait ? 90.0 * Double(progress) : 0
+        // 上下プル中は回転させず垂直にだけずらす（公式方式）。
+        // offsetは回転前に掛けるので、横向き座標の下方向へ動く
+        let dragOffset = session.fullscreenDragOffset
+        let dragAmount = min(abs(dragOffset) / 500, 1)
+        let dragScale = 1 - dragAmount * 0.08
 
         ZStack {
-            // 背景は進行に応じて黒へ（インライン側はこの下に隠れる）
+            // 背景は進行に応じて黒へ（インライン側はこの下に隠れる）。
+            // プル中は少し透けて裏の動画ページが見える
             Color.black
-                .opacity(Double(min(progress * 1.6, 1)))
+                .opacity(Double(min(progress * 1.6, 1))
+                         * (1 - Double(dragAmount) * 0.55))
             FullscreenPlayerView(controller: session.player)
                 .environmentObject(session)
                 .frame(width: containerW, height: containerH)
+                .offset(y: dragOffset)
                 .rotationEffect(.degrees(rotation))
-                .scaleEffect(scale)
+                .scaleEffect(scale * dragScale)
                 .position(x: screenW / 2, y: centerY)
         }
         .frame(width: screenW, height: screenH)
@@ -170,6 +182,7 @@ extension RootView {
 struct VideoPageContainer: View {
     let video: VideoItem
     var namespace: Namespace.ID? = nil
+    @EnvironmentObject private var session: PlaybackSession
     @State private var path: [Route] = []
 
     var body: some View {
@@ -184,6 +197,12 @@ struct VideoPageContainer: View {
             }
         }
         .animation(.easeInOut(duration: 0.28), value: path.count)
+        // チャンネル等のページ上で動画を選んだら、スタックを閉じて
+        // 動画ページを見せる。閉じないと open() で下の動画が差し替わるだけで
+        // チャンネルページが覆い続け、タップが無反応に見える
+        .onChange(of: session.openCounter) { _, _ in
+            if !path.isEmpty { path = [] }
+        }
     }
 }
 

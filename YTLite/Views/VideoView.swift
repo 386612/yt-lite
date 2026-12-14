@@ -32,11 +32,11 @@ struct VideoView: View {
     private var current: VideoItem { detail ?? video }
 
     var body: some View {
-        // プレーヤーはコンテンツより必ず手前（ZStackで重ねる）。
-        // VStack内のzIndexだと下ドラッグで滑り降りたプレーヤーの上に
-        // 透明化中のコンテンツが被って隠れてしまうため
-        ZStack(alignment: .top) {
-            ScrollView {
+        // プレーヤーはコンテンツより必ず手前。ZStackの兄弟＋zIndexでは
+        // 下ドラッグで滑り降りたプレーヤーの上に、UIKit層のScrollView
+        // コンテンツが被って隠れることがあったため、overlayで重ねる
+        // （overlayは対象ビューより常に手前に描かれる）
+        ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // プレーヤーの高さ分の余白（16:9）
                     Color.clear
@@ -55,8 +55,7 @@ struct VideoView: View {
             // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
             .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
             .offset(y: session.pageDragProgress * 60)
-            .zIndex(0)
-
+        .overlay(alignment: .top) {
             PlayerView(
                 controller: session.player,
                 onMinimize: { session.minimize() },
@@ -69,7 +68,6 @@ struct VideoView: View {
                     : nil
             )
             .modifier(PlayerMatchedGeometry(namespace: namespace))
-            .zIndex(1)
         }
         .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
         .navigationBarHidden(true)
@@ -429,6 +427,10 @@ struct VideoView: View {
             channel = fetchedChannel
         }
         upNext = page.upNext
+        // 横全画面の上プル「その他の動画」欄用にセッションへ渡す
+        if session.currentVideo?.id == video.id {
+            session.upNext = page.upNext
+        }
         // チャプター（概要欄タイムスタンプ）
         let description = page.video?.descriptionText ?? video.descriptionText
         if session.player.currentVideoID == video.id {

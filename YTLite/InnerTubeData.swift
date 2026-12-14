@@ -51,6 +51,7 @@ struct InnerTubeData {
         case http(Int, String?)
         case badResponse
         case loginRequired
+        case notificationsUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -65,6 +66,8 @@ struct InnerTubeData {
                 return "応答を読み取れませんでした。YouTube側の仕様変更の可能性があります。"
             case .loginRequired:
                 return "ログインが必要です。マイページからログインしてください。"
+            case .notificationsUnavailable:
+                return "通知を取得できませんでした"
             }
         }
     }
@@ -331,7 +334,9 @@ struct InnerTubeData {
                 "hl": "ja",
                 "gl": "JP",
             ]
-            if !hasOAuth && !Settings.visitorData.isEmpty {
+            // 公式WEBは認証時もvisitorDataを併送する。forceWebAuth
+            // （通知取得）ではそれに合わせ、通常の認証取得では従来通り外す
+            if (!hasOAuth || forceWebAuth) && !Settings.visitorData.isEmpty {
                 client["visitorData"] = Settings.visitorData
             }
         }
@@ -1113,37 +1118,34 @@ extension InnerTubeData {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
         // 実測(2026-12-14 VM): browse FEnotifications は TV/WEB とも
         // 400 "Request contains an invalid argument"（無効なbrowseId）。
-        // 公式WEBの通知メニュー取得 notification/get_notification_menu が正経路
-        // （WEB文脈ゲストで200、TV文脈は400 Precondition）。
-        // OAuth Bearer＋WEB文脈 → TV文脈 → 旧browse の順に試す。
+        // notification/get_notification_menu は WEB/WEB_CREATOR 文脈専用で、
+        // MWEB/TVHTML5/IOS/ANDROID 文脈はゲストでも全て
+        // 400 "Precondition check failed."（同日VM実測）。
+        // 以前は最後にTV文脈を試していたため、そのpreconditionエラーが
+        // そのまま表示されていた。TV発行OAuthトークン＋WEB文脈は
+        // 他エンドポイント同様に弾かれる可能性が高く、通る組み合わせは
+        // 未確認のため、WEB文脈＋認証（visitorData併送）の1回だけ試し、
+        // ダメなら穏やかな文面で失敗させる。
         var body: [String: Any] = [
             "notificationsMenuRequestType": "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX",
         ]
         if let continuation {
             body["continuation"] = continuation
         }
-        var lastError: Error = APIError.badResponse
-        let attempts: [(authenticated: Bool, forceWebAuth: Bool)] = [
-            (true, true),   // WEB文脈＋認証（公式WEB方式）
-            (true, false),  // TV文脈＋認証
-        ]
-        for attempt in attempts {
-            do {
-                let json = try await post("notification/get_notification_menu",
-                                          body: body,
-                                          authenticated: attempt.authenticated,
-                                          forceWebAuth: attempt.forceWebAuth)
-                let items = ITParse.notifications(in: json)
-                if !items.isEmpty { return items }
-                let tiles = ITParse.notificationsFromTiles(in: json)
-                if !tiles.isEmpty { return tiles }
-                // 空でも成功応答なら「通知なし」として返す（次の経路で400にしない）
-                return []
-            } catch {
-                lastError = error
-            }
+        do {
+            let json = try await post("notification/get_notification_menu",
+                                      body: body,
+                                      authenticated: true,
+                                      forceWebAuth: true)
+            let items = ITParse.notifications(in: json)
+            if !items.isEmpty { return items }
+            let tiles = ITParse.notificationsFromTiles(in: json)
+            if !tiles.isEmpty { return tiles }
+            // 空でも成功応答なら「通知なし」として返す
+            return []
+        } catch {
+            throw APIError.notificationsUnavailable
         }
-        throw lastError
     }
 
     // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）

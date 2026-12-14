@@ -37,6 +37,7 @@ struct ChannelView: View {
                     .padding(.top, 80)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(YTColor.background)
         .navigationBarTitleDisplayMode(.inline)
@@ -54,18 +55,16 @@ struct ChannelView: View {
 
     private func header(_ channel: ChannelItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // バナー
-            AsyncImage(url: channel.bannerURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Rectangle().fill(YTColor.placeholder)
+            // バナー（AsyncImageのfillは画像の実寸で横に広がり、
+            // ページ全体が画面幅を超えて左右が切れるため固定枠＋オーバーレイ）
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .frame(height: 90)
+                .frame(maxWidth: .infinity)
+                .overlay {
+                    CachedImage(url: channel.bannerURL)
                 }
-            }
-            .frame(height: 90)
-            .frame(maxWidth: .infinity)
-            .clipped()
+                .clipped()
 
             HStack(alignment: .top, spacing: 14) {
                 AvatarView(url: channel.avatarURL, size: 72)
@@ -125,7 +124,8 @@ struct ChannelView: View {
                             Text(tab.rawValue)
                                 .font(.subheadline.bold())
                                 .foregroundColor(tab == selectedTab
-                                                 ? .white : YTColor.secondaryText)
+                                                 ? YTColor.primaryText
+                                                 : YTColor.secondaryText)
                                 .padding(.bottom, 8)
                                 .overlay(alignment: .bottom) {
                                     if tab == selectedTab {
@@ -176,17 +176,14 @@ struct ChannelView: View {
                           spacing: 4) {
                     ForEach(videos) { short in
                         ZStack(alignment: .bottomLeading) {
-                            AsyncImage(url: short.thumbnailURL) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image.resizable().aspectRatio(contentMode: .fill)
-                                default:
-                                    Rectangle().fill(YTColor.placeholder)
+                            Rectangle()
+                                .fill(YTColor.placeholder)
+                                .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                                .overlay {
+                                    CachedImage(url: short.thumbnailURL)
                                 }
-                            }
-                            .aspectRatio(9.0 / 16.0, contentMode: .fit)
-                            .clipped()
-                            .cornerRadius(8)
+                                .clipped()
+                                .cornerRadius(8)
                             if let views = Format.normalizeViewCountText(short.viewCountText) {
                                 Text(views)
                                     .font(.caption2.bold())
