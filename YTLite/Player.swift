@@ -15,6 +15,10 @@ final class PlayerController: ObservableObject {
 
     let player = AVPlayer()
     private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var candidates: [URL] = []
+    private var candidateIndex = 0
+    private var loadGeneration = 0
     private(set) var currentVideoID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
@@ -60,20 +64,75 @@ final class PlayerController: ObservableObject {
         errorMessage = nil
         currentTime = 0
         duration = 0
+        candidates = []
+        candidateIndex = 0
+        loadGeneration += 1
+        let generation = loadGeneration
         Task {
             do {
-                let url = try await InnerTube.resolveStreamURL(videoID: videoID)
-                guard currentVideoID == videoID else { return }
-                let item = AVPlayerItem(url: url)
-                player.replaceCurrentItem(with: item)
-                if autoplay { play() }
-                isLoading = false
+                let urls = try await InnerTube.resolveStreamURLs(videoID: videoID)
+                guard generation == loadGeneration, currentVideoID == videoID else { return }
+                candidates = urls
+                startCandidate(autoplay: autoplay, generation: generation)
             } catch {
-                guard currentVideoID == videoID else { return }
+                guard generation == loadGeneration, currentVideoID == videoID else { return }
                 isLoading = false
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
             }
+        }
+    }
+
+    /// 候補URLで再生開始。アイテムが失敗したら次の候補へ自動で切り替える。
+    private func startCandidate(autoplay: Bool, generation: Int) {
+        guard candidateIndex < candidates.count else {
+            isLoading = false
+            if errorMessage == nil {
+                errorMessage = "再生できませんでした（ストリーム取得は成功、再生開始に失敗）"
+            }
+            return
+        }
+        let url = candidates[candidateIndex]
+        let asset = AVURLAsset(url: url, options: [
+            "AVURLAssetHTTPHeaderFieldsKey": [
+                "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
+            ],
+        ])
+        let item = AVPlayerItem(asset: asset)
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.loadGeneration,
+                      item === self.player.currentItem else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.isLoading = false
+                    self.errorMessage = nil
+                case .failed:
+                    self.candidateIndex += 1
+                    if self.candidateIndex < self.candidates.count {
+                        self.startCandidate(autoplay: autoplay, generation: generation)
+                    } else {
+                        self.isLoading = false
+                        self.errorMessage = "再生エラー: "
+                            + (item.error?.localizedDescription ?? "不明")
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        player.replaceCurrentItem(with: item)
+        if autoplay { play() }
+        // 一定時間 readyToPlay にならなければ次の候補を試す
+        Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard generation == loadGeneration,
+                  item === player.currentItem,
+                  item.status != .readyToPlay,
+                  candidateIndex + 1 < candidates.count else { return }
+            candidateIndex += 1
+            startCandidate(autoplay: autoplay, generation: generation)
         }
     }
 
@@ -116,6 +175,10 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        loadGeneration += 1
+        statusObservation?.invalidate()
+        statusObservation = nil
+        candidates = []
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
@@ -208,6 +271,8 @@ struct PlayerView: View {
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showFullscreen = false
+    @State private var seekIndicator: String? = nil
+    @State private var isBoosting = false
     @State private var playerLayer: AVPlayerLayer?
     @EnvironmentObject private var session: PlaybackSession
 
@@ -249,14 +314,70 @@ struct PlayerView: View {
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+        .overlay(alignment: .top) {
+            if isBoosting {
+                Text("2倍速")
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(12)
+                    .padding(.top, 8)
+            }
         }
-        .onTapGesture(count: 2) { location in
-            // ダブルタップで10秒送り/戻し（公式方式）
-            let width = UIScreen.main.bounds.width
-            controller.seekBy(location.x < width / 2 ? -10 : 10)
+        .overlay {
+            if let seekIndicator {
+                Text(seekIndicator)
+                    .font(.headline.bold())
+                    .foregroundColor(.white)
+                    .padding(14)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(Circle())
+            }
         }
+        // ダブルタップ ±10秒 / シングルタップでコントロール表示切替（公式方式）
+        .gesture(
+            SpatialTapGesture(count: 2)
+                .onEnded { value in
+                    let width = UIScreen.main.bounds.width
+                    let delta: Double = value.location.x < width / 2 ? -10 : 10
+                    controller.seekBy(delta)
+                    seekIndicator = delta < 0 ? "-10秒" : "+10秒"
+                    Task {
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        seekIndicator = nil
+                    }
+                }
+                .exclusively(before: SpatialTapGesture(count: 1).onEnded { _ in
+                    withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+                })
+        )
+        // 長押しで2倍速（離すと戻る、公式方式）
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.4)
+                .onPressingChanged { pressing in
+                    if pressing {
+                        isBoosting = true
+                        controller.player.rate = 2.0
+                    } else {
+                        isBoosting = false
+                        if controller.isPlaying {
+                            controller.player.rate = controller.rate
+                        }
+                    }
+                }
+        )
+        // 下スワイプでミニプレーヤーへ（公式方式）
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 40)
+                .onEnded { value in
+                    if value.translation.height > 70,
+                       abs(value.translation.height) > abs(value.translation.width) * 1.5 {
+                        onMinimize?()
+                    }
+                }
+        )
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(controller: controller)
         }

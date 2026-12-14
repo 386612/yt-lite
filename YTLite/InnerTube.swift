@@ -25,28 +25,39 @@ enum InnerTube {
     }
 
     static func resolveStreamURL(videoID: String) async throws -> URL {
-        // IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順に試す。
-        // クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
-        // 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
+        let urls = try await resolveStreamURLs(videoID: videoID)
+        guard let first = urls.first else { throw ResolveError.noStream }
+        return first
+    }
+
+    /// 再生候補を優先順に全部返す（プレーヤー側で失敗したら次を試す）。
+    /// IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順。
+    /// クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
+    /// 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
+    static func resolveStreamURLs(videoID: String) async throws -> [URL] {
+        var urls: [URL] = []
         var lastError: Error = ResolveError.noStream
         for client in [Client.ios, .androidVR, .android] {
             do {
-                return try await fetchPlayer(videoID: videoID, client: client, useAuth: true)
+                let url = try await fetchPlayer(videoID: videoID, client: client, useAuth: true)
+                if !urls.contains(url) { urls.append(url) }
             } catch {
                 lastError = error
             }
         }
-        // Bearer トークンが player 文脈で弾かれる場合は認証なしで再試行
-        if !Settings.oauthAccessToken.isEmpty {
+        // Bearer トークンが player 文脈で弾かれる場合は認証なしでも試す
+        if urls.isEmpty && !Settings.oauthAccessToken.isEmpty {
             for client in [Client.ios, .androidVR] {
                 do {
-                    return try await fetchPlayer(videoID: videoID, client: client, useAuth: false)
+                    let url = try await fetchPlayer(videoID: videoID, client: client, useAuth: false)
+                    if !urls.contains(url) { urls.append(url) }
                 } catch {
                     lastError = error
                 }
             }
         }
-        throw lastError
+        if urls.isEmpty { throw lastError }
+        return urls
     }
 
     // MARK: - クライアント定義

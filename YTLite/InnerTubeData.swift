@@ -65,7 +65,17 @@ struct InnerTubeData {
     // MARK: - フィード
 
     func home(continuation: String? = nil) async throws -> FeedPage {
-        try await feed(browseID: "FEwhat_to_watch", continuation: continuation)
+        // OAuth ログイン時は TV 文脈のホーム（個人向け）。
+        // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
+        // 空なら検索フィードにフォールバックする。
+        let hasOAuth = !Settings.oauthAccessToken.isEmpty
+        let page = try await feed(browseID: "FEwhat_to_watch",
+                                  continuation: continuation,
+                                  authenticated: hasOAuth)
+        if page.videos.isEmpty && continuation == nil {
+            return try await search(query: "人気動画")
+        }
+        return page
     }
 
     func subscriptions(continuation: String? = nil) async throws -> FeedPage {
@@ -874,8 +884,12 @@ extension InnerTubeData {
                 return FeedPage(videos: items, continuation: nil)
             }
         }
-        // 最終手段: ショート絞り込み検索（params はタイプ=ショートのフィルタ）
-        return try await search(query: "ショート", params: "EgIYAQ==")
+        // 最終手段: ショート絞り込み検索（params はタイプ=ショートのフィルタ）。
+        // 結果は shortsLockupViewModel 形式なのでショート用パーサーで読む。
+        let json = try await post("search",
+                                  body: ["query": "ショート", "params": "EgIYAQ=="])
+        return FeedPage(videos: ITParse.shorts(in: json),
+                        continuation: ITParse.feedContinuation(in: json))
     }
 
     // MARK: 通知
