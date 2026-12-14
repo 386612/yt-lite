@@ -68,7 +68,7 @@ struct ShortsView: View {
             // 上部アイコンは一時停止中のみ表示（公式方式、ロゴは出さない）
             if !player.isPlaying && !shorts.isEmpty {
                 VStack {
-                    HStack(spacing: 22) {
+                    HStack(spacing: 20) {
                         Spacer()
                         Image(systemName: "magnifyingglass")
                             .foregroundColor(.white)
@@ -80,7 +80,7 @@ struct ShortsView: View {
                             .shadow(color: .black.opacity(0.5), radius: 4)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 54)
+                    .padding(.top, 12)
                     Spacer()
                 }
                 .transition(.opacity)
@@ -93,6 +93,7 @@ struct ShortsView: View {
         }
         .onChange(of: currentID) { _, id in
             guard isActive, let id else { return }
+            SeenShorts.record(id)
             if let short = shorts.first(where: { $0.id == id }) {
                 LocalWatchHistory.record(short, isShort: true)
             }
@@ -119,10 +120,25 @@ struct ShortsView: View {
         errorMessage = nil
         continuation = nil
         do {
-            let page = try await api.shorts()
-            shorts = page.videos
+            var page = try await api.shorts()
+            var videos = page.videos
             continuation = page.continuation
-            if currentID == nil { currentID = shorts.first?.id }
+            // 再起動のたび同じショートが流れないよう、視聴済みを除外する。
+            // 除外で足りなくなったらcontinuationを辿って補充する（最大3ページ）
+            var fresh = videos.filter { !SeenShorts.contains($0.id) }
+            var hops = 0
+            while fresh.count < 5, let token = continuation, hops < 3 {
+                hops += 1
+                page = try await api.shorts(continuation: token)
+                continuation = page.continuation
+                let known = Set(videos.map(\.id))
+                videos += page.videos.filter { !known.contains($0.id) }
+                fresh = videos.filter { !SeenShorts.contains($0.id) }
+            }
+            // 検索の並びは毎回ほぼ同じなので、初回ページは混ぜて変化をつける。
+            // 全部視聴済みなら除外なしで出す（空にしない）
+            shorts = (fresh.isEmpty ? videos : fresh).shuffled()
+            currentID = shorts.first?.id
             if isActive, let id = currentID {
                 player.load(videoID: id)
                 prefetchNext(after: id)
@@ -140,6 +156,9 @@ struct ShortsView: View {
         guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
         for next in shorts.dropFirst(index + 1).prefix(4) {
             player.prefetch(videoID: next.id)
+            // ショート項目はチャンネル情報を持たないので先に解決しておく
+            AvatarStore.shared.request(videoID: next.id,
+                                       channelID: next.channelID)
             if let url = next.thumbnailURL {
                 Task { _ = await ImageCache.shared.image(for: url) }
             }
@@ -151,7 +170,9 @@ struct ShortsView: View {
         continuation = nil
         if let page = try? await api.shorts(continuation: token) {
             let known = Set(shorts.map(\.id))
-            shorts += page.videos.filter { !known.contains($0.id) }
+            shorts += page.videos.filter {
+                !known.contains($0.id) && !SeenShorts.contains($0.id)
+            }
             continuation = page.continuation
         }
     }
@@ -170,7 +191,21 @@ private struct ShortPageView: View {
     @State private var showComments = false
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
+    @ObservedObject private var avatarStore = AvatarStore.shared
     private let api = InnerTubeData()
+
+    /// ショート項目自体はチャンネル情報を持たないため、解決済みの値を使う
+    private var resolvedChannelID: String {
+        avatarStore.resolvedChannelID(videoID: short.id,
+                                      channelID: short.channelID)
+    }
+    private var channelTitle: String {
+        short.channelTitle.isEmpty
+            ? avatarStore.channelTitle(videoID: short.id) : short.channelTitle
+    }
+    private var channelAvatarURL: URL? {
+        short.channelAvatarURL ?? avatarStore.avatarURL(for: resolvedChannelID)
+    }
 
     var body: some View {
         ZStack {
@@ -184,7 +219,8 @@ private struct ShortPageView: View {
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
                     if isCurrent, player.currentVideoID == short.id, !player.isLoading {
-                        PlayerLayerView(player: player.player)
+                        // 公式ショートは全画面fill（上下黒帯なし）
+                        PlayerLayerView(player: player.player, zoomed: true)
                             .frame(width: geo.size.width, height: geo.size.height)
                     }
                 }
@@ -216,17 +252,15 @@ private struct ShortPageView: View {
                 Spacer()
                 HStack(alignment: .bottom, spacing: 12) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if !short.channelTitle.isEmpty {
-                            HStack(spacing: 8) {
-                                AvatarView(url: short.channelAvatarURL, size: 32,
-                                           initial: short.channelTitle)
-                                Text(short.channelTitle)
-                                    .font(.subheadline.bold())
-                                    .foregroundColor(.white)
-                                    .lineLimit(1)
-                                    .shadow(color: .black.opacity(0.6), radius: 3)
-                                subscribePill
-                            }
+                        HStack(spacing: 8) {
+                            AvatarView(url: channelAvatarURL, size: 32,
+                                       initial: channelTitle)
+                            Text(channelTitle.isEmpty ? " " : channelTitle)
+                                .font(.subheadline.bold())
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .shadow(color: .black.opacity(0.6), radius: 3)
+                            subscribePill
                         }
                         Text(short.title)
                             .font(.subheadline)
@@ -247,15 +281,17 @@ private struct ShortPageView: View {
                     actionRail
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 14)
+                .padding(.bottom, 10)
                 .background(
                     LinearGradient(colors: [.clear, .black.opacity(0.55)],
                                    startPoint: .top, endPoint: .bottom)
                 )
-                // 下端プログレスバー（タブバー直上、公式方式）
+                // 下端プログレスバー（タブバー直上に隙間なく、公式方式）
                 progressBar
-                    .padding(.bottom, 50)
             }
+        }
+        .task {
+            avatarStore.request(videoID: short.id, channelID: short.channelID)
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -288,7 +324,7 @@ private struct ShortPageView: View {
     }
 
     private var actionRail: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: 16) {
             railButton(icon: likeState == 1 ? "hand.thumbsup.fill" : "hand.thumbsup",
                        label: Format.normalizeCountText(short.likeCountText) ?? "いいね") {
                 Task { await toggleLike(1) }
@@ -311,13 +347,21 @@ private struct ShortPageView: View {
                 alertMessage = "この操作は未対応です。"
             }
             // レール最下部はチャンネルアバター（角丸四角、公式方式）
-            AvatarView(url: short.channelAvatarURL, size: 40,
-                       initial: short.channelTitle)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
-                )
+            ZStack {
+                RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.25))
+                if !channelTitle.isEmpty {
+                    Text(String(channelTitle.prefix(1)))
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(.white)
+                }
+                CachedImage(url: channelAvatarURL)
+            }
+            .frame(width: 36, height: 36)
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+            )
         }
     }
 
@@ -336,7 +380,7 @@ private struct ShortPageView: View {
                 .opacity(subscribeBusy ? 0.5 : 1)
         }
         .buttonStyle(.plain)
-        .disabled(subscribeBusy || short.channelID.isEmpty)
+        .disabled(subscribeBusy || resolvedChannelID.isEmpty)
     }
 
     private var progressBar: some View {
@@ -362,7 +406,7 @@ private struct ShortPageView: View {
         }
         subscribeBusy = true
         let target = !isSubscribed
-        if await api.setSubscribed(channelID: short.channelID,
+        if await api.setSubscribed(channelID: resolvedChannelID,
                                    subscribed: target) {
             isSubscribed = target
         } else {
@@ -382,9 +426,9 @@ private struct ShortPageView: View {
     private func railLabel(icon: String, label: String) -> some View {
         VStack(spacing: 4) {
             Image(systemName: icon)
-                .font(.title3)
+                .font(.system(size: 20))
                 .foregroundColor(.white)
-                .frame(width: 48, height: 48)
+                .frame(width: 40, height: 40)
                 .background(Color.black.opacity(0.45))
                 .clipShape(Circle())
             if !label.isEmpty {
@@ -409,5 +453,32 @@ private struct ShortPageView: View {
         } else {
             alertMessage = "操作に失敗しました。"
         }
+    }
+}
+
+
+/// 視聴済みショートIDの永続記録。再起動後に同じものが
+/// 先頭から流れてこないよう、取得時に除外する。
+enum SeenShorts {
+    private static let key = "ytlite.seenShorts"
+    private static let cap = 600
+    private static var cached: [String]?
+
+    private static var ids: [String] {
+        if let cached { return cached }
+        let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
+        cached = saved
+        return saved
+    }
+
+    static func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    static func record(_ id: String) {
+        var list = ids
+        list.removeAll { $0 == id }
+        list.append(id)
+        if list.count > cap { list.removeFirst(list.count - cap) }
+        cached = list
+        UserDefaults.standard.set(list, forKey: key)
     }
 }

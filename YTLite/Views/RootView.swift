@@ -49,6 +49,9 @@ struct RootView: View {
                     .tag(4)
             }
             .tint(YTColor.primaryText)
+            // 映像が透けて茶色っぽくなるのを防ぐ（公式は不透明）
+            .toolbarBackground(YTColor.background, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
 
             // ミニプレーヤーは動画ページ表示中も階層に残す（matched geometry の
             // 起点として映像だけが連続拡大/縮小する。表示中は透明＋操作無効）

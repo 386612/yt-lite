@@ -228,14 +228,16 @@ struct InnerTubeData {
     private func post(_ endpoint: String, body: [String: Any],
                       authenticated: Bool = false,
                       lightweight: Bool = false,
-                      forceWebAuth: Bool = false) async throws -> [String: Any] {
-        let ttl: TimeInterval
+                      forceWebAuth: Bool = false,
+                      cacheTTL: TimeInterval? = nil) async throws -> [String: Any] {
+        var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
         case "next": ttl = 180
         case "guide", "account/account_menu": ttl = 600
         default: ttl = 0 // 書き込み系はキャッシュも合流もしない
         }
+        if let cacheTTL { ttl = cacheTTL }
         guard ttl > 0 else {
             return try await performPost(endpoint, body: body,
                                          authenticated: authenticated,
@@ -1044,14 +1046,20 @@ extension InnerTubeData {
     func shorts(continuation: String? = nil) async throws -> FeedPage {
         // 実測(2026-12-14 VM): FEshortsは400、ゲストFEwhat_to_watchはショート0件。
         // 空振り2段（約1秒）を省き、最初からショート絞り込み検索へ。
+        // 同じクエリ固定だと再起動のたび同じ並びが流れるため、
+        // クエリを毎回変え、応答キャッシュも使わない。
         let json: [String: Any]
         if let continuation {
             json = try await post("browse", body: ["continuation": continuation],
-                                  lightweight: true)
+                                  lightweight: true, cacheTTL: 0)
         } else {
+            let queries = ["ショート", "人気ショート", "おすすめショート",
+                           "面白いショート", "話題のショート", "バズりショート",
+                           "shorts", "おすすめ動画 ショート"]
+            let query = queries.randomElement() ?? "ショート"
             json = try await post("search",
-                                  body: ["query": "ショート", "params": "EgIYAQ=="],
-                                  lightweight: true)
+                                  body: ["query": query, "params": "EgIYAQ=="],
+                                  lightweight: true, cacheTTL: 0)
         }
         return FeedPage(videos: ITParse.shorts(in: json),
                         continuation: ITParse.feedContinuation(in: json))
@@ -1172,6 +1180,13 @@ extension InnerTubeData {
     /// 動画IDからチャンネルIDを解決（tile形式等でchannelIDが取れない場合）。
     /// oEmbedのauthor_url(@handle) → resolve_urlでUC...に変換する。
     func channelID(forVideo videoID: String) async -> String? {
+        await channelInfo(forVideo: videoID)?.channelID
+    }
+
+    /// 動画IDからチャンネルIDとチャンネル名を解決（ショート等、項目に
+    /// チャンネル情報が無い形式用）。oEmbedのauthor_name/author_urlを使う。
+    func channelInfo(forVideo videoID: String)
+        async -> (channelID: String, channelTitle: String)? {
         let oembed = "https://www.youtube.com/oembed?url="
             + "https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(videoID)&format=json"
         guard let url = URL(string: oembed),
@@ -1180,9 +1195,10 @@ extension InnerTubeData {
               let authorURL = json["author_url"] as? String,
               let resolved = try? await post("navigation/resolve_url",
                                              body: ["url": authorURL],
-                                             lightweight: true)
+                                             lightweight: true),
+              let channelID = ITParse.channelID(in: resolved)
         else { return nil }
-        return ITParse.channelID(in: resolved)
+        return (channelID, json["author_name"] as? String ?? "")
     }
 
     func channelAvatar(id: String) async -> URL? {

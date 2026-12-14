@@ -76,6 +76,8 @@ final class AvatarStore: ObservableObject {
     @Published private(set) var urls: [String: URL] = [:]
     /// 動画ID→チャンネルID（tile形式等でchannelIDが取れなかった動画用、永続化）
     @Published private(set) var channelIDByVideo: [String: String] = [:]
+    /// 動画ID→チャンネル名（ショート項目は名前を持たないため、永続化）
+    @Published private(set) var channelTitleByVideo: [String: String] = [:]
     private var requested = Set<String>()
     private var requestedVideos = Set<String>()
     private var queue: [String] = []
@@ -85,6 +87,7 @@ final class AvatarStore: ObservableObject {
     private static let defaultsKey = "ytlite.avatarURLs"
 
     private static let videoChannelKey = "ytlite.videoChannelIDs"
+    private static let videoChannelTitleKey = "ytlite.videoChannelTitles"
 
     init() {
         if let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey)
@@ -94,6 +97,10 @@ final class AvatarStore: ObservableObject {
         if let saved = UserDefaults.standard.dictionary(forKey: Self.videoChannelKey)
             as? [String: String] {
             channelIDByVideo = saved
+        }
+        if let saved = UserDefaults.standard.dictionary(
+            forKey: Self.videoChannelTitleKey) as? [String: String] {
+            channelTitleByVideo = saved
         }
     }
 
@@ -110,11 +117,16 @@ final class AvatarStore: ObservableObject {
         guard !requestedVideos.contains(videoID) else { return }
         requestedVideos.insert(videoID)
         Task {
-            if let resolved = await api.channelID(forVideo: videoID) {
-                channelIDByVideo[videoID] = resolved
+            if let info = await api.channelInfo(forVideo: videoID) {
+                channelIDByVideo[videoID] = info.channelID
                 UserDefaults.standard.set(channelIDByVideo,
                                           forKey: Self.videoChannelKey)
-                request(resolved)
+                if !info.channelTitle.isEmpty {
+                    channelTitleByVideo[videoID] = info.channelTitle
+                    UserDefaults.standard.set(channelTitleByVideo,
+                                              forKey: Self.videoChannelTitleKey)
+                }
+                request(info.channelID)
             }
         }
     }
@@ -126,6 +138,10 @@ final class AvatarStore: ObservableObject {
 
     func avatarURL(for channelID: String) -> URL? {
         urls[channelID]
+    }
+
+    func channelTitle(videoID: String) -> String {
+        channelTitleByVideo[videoID] ?? ""
     }
 
     func request(_ channelID: String) {
