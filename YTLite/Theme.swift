@@ -21,15 +21,17 @@ enum YTColor {
 struct AvatarView: View {
     let url: URL?
     var size: CGFloat = 36
+    var initial: String? = nil
 
     var body: some View {
-        AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image):
-                image.resizable().aspectRatio(contentMode: .fill)
-            default:
-                Circle().fill(Color(white: 0.25))
+        ZStack {
+            Circle().fill(Color(white: 0.25))
+            if let initial, !initial.isEmpty {
+                Text(String(initial.prefix(1)))
+                    .font(.system(size: size * 0.42, weight: .bold))
+                    .foregroundColor(.white)
             }
+            CachedImage(url: url)
         }
         .frame(width: size, height: size)
         .clipShape(Circle())

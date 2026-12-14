@@ -593,7 +593,7 @@ struct MyPageView: View {
 
     private var accountHeader: some View {
         HStack(spacing: 14) {
-            AvatarView(url: account?.avatarURL, size: 64)
+            AvatarView(url: account?.avatarURL, size: 64, initial: account?.name)
             VStack(alignment: .leading, spacing: 2) {
                 Text(account?.name
                      ?? (OAuth.isLoggedIn ? "ログイン中（Googleアカウント）"

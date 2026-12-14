@@ -4,6 +4,7 @@ import SwiftUI
 struct VideoCardView: View {
     let video: VideoItem
     var onChannelTap: (() -> Void)? = nil
+    @ObservedObject private var avatarStore = AvatarStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -18,14 +19,7 @@ struct VideoCardView: View {
                 .fill(YTColor.placeholder)
                 .aspectRatio(16.0 / 9.0, contentMode: .fit)
                 .overlay {
-                    AsyncImage(url: video.thumbnailURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().aspectRatio(contentMode: .fill)
-                        default:
-                            Color.clear
-                        }
-                    }
+                    CachedImage(url: video.thumbnailURL)
                 }
                 .clipped()
 
@@ -56,16 +50,17 @@ struct VideoCardView: View {
             Button {
                 onChannelTap?()
             } label: {
-                AsyncImage(url: video.channelAvatarURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().aspectRatio(contentMode: .fill)
-                    default:
-                        Circle().fill(Color(white: 0.25))
+                AvatarView(
+                    url: video.channelAvatarURL
+                        ?? avatarStore.avatarURL(for: video.channelID),
+                    size: 36,
+                    initial: video.channelTitle
+                )
+                .onAppear {
+                    if video.channelAvatarURL == nil {
+                        avatarStore.request(video.channelID)
                     }
                 }
-                .frame(width: 36, height: 36)
-                .clipShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(onChannelTap == nil)
