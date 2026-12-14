@@ -27,7 +27,7 @@ struct ChannelView: View {
                     header(channel)
                     tabContent
                 } else if isLoading {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(YTColor.primaryText)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                 } else if let errorMessage {
@@ -73,7 +73,7 @@ struct ChannelView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(channel.title)
                         .font(.title3.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .lineLimit(2)
                     if let handle = channel.customURL {
                         Text(handle.hasPrefix("@") ? handle : "@" + handle)
@@ -129,7 +129,7 @@ struct ChannelView: View {
                                 .padding(.bottom, 8)
                                 .overlay(alignment: .bottom) {
                                     if tab == selectedTab {
-                                        Rectangle().fill(Color.white).frame(height: 2)
+                                        Rectangle().fill(YTColor.primaryText).frame(height: 2)
                                     }
                                 }
                         }
@@ -147,7 +147,7 @@ struct ChannelView: View {
     @ViewBuilder
     private var tabContent: some View {
         if isLoading && videos.isEmpty && playlists.isEmpty {
-            ProgressView().tint(.white)
+            ProgressView().tint(YTColor.primaryText)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
         } else if selectedTab == .playlists {
@@ -190,7 +190,7 @@ struct ChannelView: View {
                             if let views = short.viewCountText {
                                 Text(views)
                                     .font(.caption2.bold())
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .shadow(color: .black, radius: 2)
                                     .padding(6)
                             }
@@ -218,7 +218,7 @@ struct ChannelView: View {
                             }
                     }
                     if isLoadingMore {
-                        ProgressView().tint(.white).padding(.vertical, 12)
+                        ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     }
                 }
                 .padding(.top, 6)
@@ -313,7 +313,7 @@ struct PlaylistRowView: View {
                 .clipped()
                 .cornerRadius(8)
                 Image(systemName: "list.bullet.rectangle.fill")
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .font(.footnote)
                     .padding(5)
                     .background(Color.black.opacity(0.7))
@@ -323,7 +323,7 @@ struct PlaylistRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(playlist.title)
                     .font(.footnote.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
                 if let count = playlist.videoCountText {
                     Text(count)

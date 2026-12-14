@@ -1,19 +1,31 @@
 import SwiftUI
+import UIKit
 
-/// 公式アプリのダークテーマ配色に寄せた定数
+/// 公式アプリの配色（ライト/ダーク両対応、システム追従）
 enum YTColor {
-    /// 背景 #0f0f0f
-    static let background = Color(red: 0.059, green: 0.059, blue: 0.059)
-    /// チップ・ピル・検索欄などの面 #272727
-    static let surface = Color(red: 0.153, green: 0.153, blue: 0.153)
-    /// 説明欄などの一段暗い面 #1f1f1f
-    static let surfaceDim = Color(red: 0.122, green: 0.122, blue: 0.122)
-    /// 補助テキスト #aaaaaa
-    static let secondaryText = Color(red: 0.667, green: 0.667, blue: 0.667)
-    /// 区切り線
-    static let divider = Color(white: 0.2)
-    /// プレースホルダ
-    static let placeholder = Color(white: 0.18)
+    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
+        Color(UIColor { traits in
+            traits.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+    /// 背景 ダーク #0f0f0f / ライト #ffffff
+    static let background = dynamic(light: .white,
+                                    dark: UIColor(red: 0.059, green: 0.059, blue: 0.059, alpha: 1))
+    /// チップ・ピル・検索欄などの面
+    static let surface = dynamic(light: UIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1),
+                                 dark: UIColor(red: 0.153, green: 0.153, blue: 0.153, alpha: 1))
+    /// 説明欄などの面
+    static let surfaceDim = dynamic(light: UIColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1),
+                                    dark: UIColor(red: 0.122, green: 0.122, blue: 0.122, alpha: 1))
+    static let primaryText = dynamic(light: UIColor(red: 0.06, green: 0.06, blue: 0.06, alpha: 1),
+                                     dark: .white)
+    /// 補助テキスト
+    static let secondaryText = dynamic(light: UIColor(red: 0.38, green: 0.38, blue: 0.38, alpha: 1),
+                                       dark: UIColor(red: 0.667, green: 0.667, blue: 0.667, alpha: 1))
+    static let divider = dynamic(light: UIColor(white: 0.88, alpha: 1),
+                                 dark: UIColor(white: 0.2, alpha: 1))
+    static let placeholder = dynamic(light: UIColor(white: 0.9, alpha: 1),
+                                     dark: UIColor(white: 0.18, alpha: 1))
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)
 }
 
@@ -59,11 +71,11 @@ struct SubscribeButton: View {
                         .font(.caption2)
                 }
             }
-            .foregroundColor(isSubscribed ? .white : .black)
+            .foregroundColor(isSubscribed ? YTColor.primaryText : YTColor.background)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .padding(.horizontal, 14)
             .padding(.vertical, fullWidth ? 10 : 8)
-            .background(isSubscribed ? YTColor.surface : Color.white)
+            .background(isSubscribed ? YTColor.surface : YTColor.primaryText)
             .cornerRadius(20)
             .opacity(isBusy ? 0.5 : 1)
         }

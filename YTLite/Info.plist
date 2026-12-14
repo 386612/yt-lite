@@ -56,7 +56,11 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>音声検索にマイクを使用します。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>音声検索の文字起こしに使用します。</string>
 	<key>UIUserInterfaceStyle</key>
-	<string>Dark</string>
+	<string>Automatic</string>
 </dict>
 </plist>

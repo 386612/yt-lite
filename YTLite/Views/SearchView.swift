@@ -18,14 +18,83 @@ struct SearchView: View {
     @State private var continuation: String?
     @State private var isLoadingMore = false
     @State private var suggestionTask: Task<Void, Never>?
+    @StateObject private var voice = VoiceSearchController()
+    @State private var showFilters = false
+    @State private var uploadFilter: Int? = nil // 2=今日 3=今週 4=今月 5=今年
+    @State private var typeFilter: Int? = nil // 1=動画 2=チャンネル 3=再生リスト
+    @State private var durationFilter: Int? = nil // 2=4分未満 3=20分超
+    @State private var liveOnly = false
+    @State private var sortOrder: String? = nil // nil=関連度
+
+    /// InnerTube 検索フィルタ params（protobuf を組み立てて base64 化）
+    private var filterParams: String? {
+        if let sortOrder, uploadFilter == nil, typeFilter == nil,
+           durationFilter == nil, !liveOnly {
+            return sortOrder
+        }
+        var inner: [UInt8] = []
+        func field(_ number: UInt8, _ value: Int?) {
+            guard let value else { return }
+            inner.append(number << 3)
+            inner.append(UInt8(value))
+        }
+        field(1, uploadFilter)
+        field(2, typeFilter)
+        field(3, durationFilter)
+        if liveOnly { field(8, 1) }
+        guard !inner.isEmpty else { return sortOrder }
+        let outer: [UInt8] = [0x12, UInt8(inner.count)] + inner
+        return Data(outer).base64EncodedString()
+    }
+
+    private var hasActiveFilter: Bool {
+        uploadFilter != nil || typeFilter != nil || durationFilter != nil
+            || liveOnly || sortOrder != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             searchBar
+            if voice.isRecording {
+                Text(voice.transcript.isEmpty ? "聞き取り中…" : voice.transcript)
+                    .font(.subheadline)
+                    .foregroundColor(.red)
+                    .padding(.vertical, 6)
+            }
+            if let voiceError = voice.errorMessage {
+                Text(voiceError)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.vertical, 4)
+            }
+            if hasSearched {
+                HStack {
+                    Button {
+                        showFilters = true
+                    } label: {
+                        Label(hasActiveFilter ? "フィルタ（適用中）" : "フィルタ",
+                              systemImage: "slider.horizontal.3")
+                            .font(.subheadline.bold())
+                            .foregroundColor(YTColor.primaryText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(hasActiveFilter
+                                        ? YTColor.surfaceDim : YTColor.surface)
+                            .cornerRadius(8)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
             content
         }
+        .sheet(isPresented: $showFilters) {
+            filterSheet
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .background(YTColor.background)
-        .preferredColorScheme(.dark)
         .onAppear { fieldFocused = true }
     }
 
@@ -35,7 +104,7 @@ struct SearchView: View {
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .font(.title3)
             }
 
@@ -43,7 +112,7 @@ struct SearchView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(YTColor.secondaryText)
                 TextField("YouTubeを検索", text: $query)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .submitLabel(.search)
                     .focused($fieldFocused)
                     .autocorrectionDisabled()
@@ -68,9 +137,16 @@ struct SearchView: View {
             .background(YTColor.surface)
             .cornerRadius(10)
 
-            Image(systemName: "mic.fill")
-                .foregroundColor(.white)
-                .font(.title3)
+            Button {
+                voice.toggle { text in
+                    query = text
+                    Task { await runSearch(text) }
+                }
+            } label: {
+                Image(systemName: voice.isRecording ? "mic.fill" : "mic")
+                    .foregroundColor(voice.isRecording ? .red : YTColor.primaryText)
+                    .font(.title3)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -80,7 +156,7 @@ struct SearchView: View {
     private var content: some View {
         if isLoading {
             Spacer()
-            ProgressView().tint(.white)
+            ProgressView().tint(YTColor.primaryText)
             Spacer()
         } else if let errorMessage {
             Spacer()
@@ -112,7 +188,7 @@ struct SearchView: View {
                                 }
                         }
                         if isLoadingMore {
-                            ProgressView().tint(.white).padding(.vertical, 12)
+                            ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -145,11 +221,11 @@ struct SearchView: View {
     private func suggestionRow(icon: String, text: String) -> some View {
         HStack(spacing: 16) {
             Image(systemName: icon)
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .frame(width: 22)
             Text(text)
                 .font(.subheadline.bold())
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .lineLimit(1)
             Spacer()
             Image(systemName: "arrow.up.left")
@@ -193,7 +269,7 @@ struct SearchView: View {
         hasSearched = true
         continuation = nil
         do {
-            let page = try await api.search(query: text)
+            let page = try await api.search(query: text, params: filterParams)
             results = page.videos
             continuation = page.continuation
         } catch {
@@ -203,10 +279,98 @@ struct SearchView: View {
         isLoading = false
     }
 
+    private var filterSheet: some View {
+        NavigationStack {
+            List {
+                Section("アップロード日") {
+                    filterRow(title: "指定なし", selected: uploadFilter == nil) {
+                        uploadFilter = nil
+                    }
+                    filterRow(title: "今日", selected: uploadFilter == 2) { uploadFilter = 2 }
+                    filterRow(title: "今週", selected: uploadFilter == 3) { uploadFilter = 3 }
+                    filterRow(title: "今月", selected: uploadFilter == 4) { uploadFilter = 4 }
+                    filterRow(title: "今年", selected: uploadFilter == 5) { uploadFilter = 5 }
+                }
+                Section("タイプ") {
+                    filterRow(title: "指定なし", selected: typeFilter == nil && !liveOnly) {
+                        typeFilter = nil
+                        liveOnly = false
+                    }
+                    filterRow(title: "動画", selected: typeFilter == 1) {
+                        typeFilter = 1
+                        liveOnly = false
+                    }
+                    filterRow(title: "チャンネル", selected: typeFilter == 2) {
+                        typeFilter = 2
+                        liveOnly = false
+                    }
+                    filterRow(title: "再生リスト", selected: typeFilter == 3) {
+                        typeFilter = 3
+                        liveOnly = false
+                    }
+                    filterRow(title: "ライブ配信中", selected: liveOnly) {
+                        liveOnly = true
+                        typeFilter = nil
+                    }
+                }
+                Section("長さ") {
+                    filterRow(title: "指定なし", selected: durationFilter == nil) {
+                        durationFilter = nil
+                    }
+                    filterRow(title: "4分未満", selected: durationFilter == 2) {
+                        durationFilter = 2
+                    }
+                    filterRow(title: "20分超", selected: durationFilter == 3) {
+                        durationFilter = 3
+                    }
+                }
+                Section("並び替え") {
+                    filterRow(title: "関連度", selected: sortOrder == nil) { sortOrder = nil }
+                    filterRow(title: "アップロード日", selected: sortOrder == "EgISAhAB") {
+                        sortOrder = "EgISAhAB"
+                    }
+                    filterRow(title: "再生回数", selected: sortOrder == "EgISAhAC") {
+                        sortOrder = "EgISAhAC"
+                    }
+                    filterRow(title: "評価", selected: sortOrder == "EgISAhAD") {
+                        sortOrder = "EgISAhAD"
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(YTColor.background)
+            .navigationTitle("検索フィルタ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("適用") {
+                        showFilters = false
+                        Task { await runSearch(query) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterRow(title: String, selected: Bool,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(title).foregroundColor(YTColor.primaryText)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundColor(YTColor.primaryText)
+                }
+            }
+        }
+    }
+
     private func loadMore() async {
         guard let token = continuation, !isLoadingMore, !isLoading else { return }
         isLoadingMore = true
-        if let page = try? await api.search(query: query, continuation: token) {
+        if let page = try? await api.search(query: query, params: filterParams,
+                                            continuation: token) {
             let known = Set(results.map(\.id))
             results += page.videos.filter { !known.contains($0.id) }
             continuation = page.continuation

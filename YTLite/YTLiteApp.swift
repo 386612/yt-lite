@@ -9,10 +9,13 @@ struct YTLiteApp: App {
         try? AVAudioSession.sharedInstance().setActive(true)
     }
 
+    @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
+
     var body: some Scene {
         WindowGroup {
             RootView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(themeMode == "light" ? .light
+                                      : themeMode == "system" ? nil : .dark)
         }
     }
 }

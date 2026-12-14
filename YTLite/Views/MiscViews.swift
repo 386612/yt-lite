@@ -11,7 +11,7 @@ struct CreateSheetView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("作成")
                 .font(.headline)
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .padding(.horizontal, 20)
                 .padding(.top, 20)
                 .padding(.bottom, 12)
@@ -19,11 +19,12 @@ struct CreateSheetView: View {
             createRow(icon: "bolt.fill", label: "ショート動画を作成")
             createRow(icon: "arrow.up.circle", label: "動画をアップロード")
             createRow(icon: "dot.radiowaves.left.and.right", label: "ライブ配信を開始")
+            createRow(icon: "square.and.pencil", label: "投稿を作成")
+            createRow(icon: "list.bullet.rectangle", label: "再生リストを作成")
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(YTColor.background)
-        .preferredColorScheme(.dark)
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -41,11 +42,11 @@ struct CreateSheetView: View {
             HStack(spacing: 18) {
                 Image(systemName: icon)
                     .font(.title3)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .frame(width: 28)
                 Text(label)
                     .font(.subheadline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Spacer()
             }
             .padding(.horizontal, 20)
@@ -103,13 +104,18 @@ struct SubscriptionsView: View {
                 HStack {
                     Text("登録チャンネル")
                         .font(.title3.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                     Spacer()
+                    Button("すべて表示") {
+                        path.append(.subscribedChannels)
+                    }
+                    .font(.footnote.bold())
+                    .foregroundColor(YTColor.primaryText)
                     Button {
                         path.append(.notifications)
                     } label: {
                         Image(systemName: "bell")
-                            .foregroundColor(.white)
+                            .foregroundColor(YTColor.primaryText)
                             .font(.title3)
                     }
                 }
@@ -143,7 +149,7 @@ struct SubscriptionsView: View {
                     .foregroundColor(.gray)
                 Text("登録チャンネルの新着")
                     .font(.headline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Text("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページからログインしてください。")
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
@@ -151,16 +157,16 @@ struct SubscriptionsView: View {
                     .padding(.horizontal, 40)
                 Button("マイページで設定する") { selectedTab = 4 }
                     .font(.subheadline.bold())
-                    .foregroundColor(.black)
+                    .foregroundColor(YTColor.background)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 10)
-                    .background(Color.white)
+                    .background(YTColor.primaryText)
                     .cornerRadius(20)
             }
             Spacer()
         } else if isLoading && videos.isEmpty {
             Spacer()
-            ProgressView().tint(.white)
+            ProgressView().tint(YTColor.primaryText)
             Spacer()
         } else if videos.isEmpty && !isLoading {
             Spacer()
@@ -192,7 +198,7 @@ struct SubscriptionsView: View {
                             .padding(.vertical, 32)
                     }
                     if isLoadingMore {
-                        ProgressView().tint(.white).padding(.vertical, 12)
+                        ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     }
                 }
                 .padding(.bottom, 16)
@@ -220,7 +226,7 @@ struct SubscriptionsView: View {
                                         Circle().fill(YTColor.surfaceDim)
                                         Text(String(channel.title.prefix(1)))
                                             .font(.headline)
-                                            .foregroundColor(.white)
+                                            .foregroundColor(YTColor.primaryText)
                                     }
                                 }
                             }
@@ -228,12 +234,12 @@ struct SubscriptionsView: View {
                             .clipShape(Circle())
                             .overlay {
                                 if selectedChannelID == channel.id {
-                                    Circle().stroke(Color.white, lineWidth: 2)
+                                    Circle().stroke(YTColor.primaryText, lineWidth: 2)
                                 }
                             }
                             Text(channel.title)
                                 .font(.caption2)
-                                .foregroundColor(.white)
+                                .foregroundColor(YTColor.primaryText)
                                 .lineLimit(1)
                                 .frame(width: 64)
                         }
@@ -255,11 +261,11 @@ struct SubscriptionsView: View {
                     } label: {
                         Text(filter)
                             .font(.subheadline.bold())
-                            .foregroundColor(selectedFilter == filter ? .black : .white)
+                            .foregroundColor(selectedFilter == filter ? YTColor.background : YTColor.primaryText)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(selectedFilter == filter
-                                        ? Color.white : YTColor.surfaceDim)
+                                        ? YTColor.primaryText : YTColor.surfaceDim)
                             .cornerRadius(8)
                     }
                 }
@@ -325,7 +331,7 @@ struct VideoListView: View {
     var body: some View {
         Group {
             if isLoading && videos.isEmpty {
-                ProgressView().tint(.white)
+                ProgressView().tint(YTColor.primaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, videos.isEmpty {
                 ErrorStateView(message: errorMessage) {
@@ -351,7 +357,7 @@ struct VideoListView: View {
                                 }
                         }
                         if isLoadingMore {
-                            ProgressView().tint(.white).padding(.vertical, 12)
+                            ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -399,11 +405,198 @@ struct VideoListView: View {
 struct HistoryView: View {
     @Binding var path: [Route]
     private let api = InnerTubeData()
+    @State private var paused = Settings.historyPaused
+    @State private var refreshID = UUID()
 
     var body: some View {
-        VideoListView(title: "履歴", path: $path) { continuation in
-            try await api.history(continuation: continuation)
+        Group {
+            if paused {
+                VStack(spacing: 14) {
+                    Image(systemName: "pause.circle")
+                        .font(.largeTitle)
+                        .foregroundColor(.gray)
+                    Text("履歴は一時停止中です")
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    Text("このアプリでは履歴を表示しません。")
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(YTColor.background)
+                .navigationTitle("履歴")
+                .navigationBarTitleDisplayMode(.inline)
+            } else {
+                VideoListView(title: "履歴", path: $path) { continuation in
+                    let page = try await api.history(continuation: continuation)
+                    let hidden = Set(Settings.hiddenHistoryIDs)
+                    return FeedPage(
+                        videos: page.videos.filter { !hidden.contains($0.id) },
+                        continuation: page.continuation)
+                }
+                .id(refreshID)
+            }
         }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button(paused ? "履歴を再開" : "履歴を一時停止") {
+                        paused.toggle()
+                        Settings.historyPaused = paused
+                    }
+                    Button("表示中の履歴をすべて非表示", role: .destructive) {
+                        Task {
+                            if let page = try? await api.history() {
+                                for video in page.videos {
+                                    Settings.hideHistoryItem(video.id)
+                                }
+                                refreshID = UUID()
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .foregroundColor(YTColor.primaryText)
+                }
+            }
+        }
+    }
+}
+
+/// ダウンロード一覧（オフライン）
+struct DownloadsView: View {
+    @EnvironmentObject private var session: PlaybackSession
+    @ObservedObject private var downloads = DownloadManager.shared
+
+    var body: some View {
+        Group {
+            if downloads.items.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.largeTitle)
+                        .foregroundColor(.gray)
+                    Text("ダウンロードした動画はありません")
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    ForEach(downloads.items) { item in
+                        HStack(spacing: 12) {
+                            CachedImage(url: item.thumbnailURL)
+                                .frame(width: 120, height: 68)
+                                .clipped()
+                                .cornerRadius(8)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .foregroundColor(YTColor.primaryText)
+                                    .lineLimit(2)
+                                Text(item.channelTitle)
+                                    .font(.caption)
+                                    .foregroundColor(YTColor.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            let video = VideoItem(
+                                id: item.id, title: item.title,
+                                channelID: "", channelTitle: item.channelTitle,
+                                thumbnailURL: item.thumbnailURL)
+                            session.openLocal(video: video,
+                                              fileURL: downloads.fileURL(for: item))
+                        }
+                        .swipeActions {
+                            Button("削除", role: .destructive) {
+                                downloads.delete(item)
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+        }
+        .background(YTColor.background)
+        .navigationTitle("オフライン")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+}
+
+/// 登録チャンネル全一覧（公式の「すべて表示」）
+struct SubscribedChannelsView: View {
+    @Binding var path: [Route]
+    @State private var channels: [ChannelItem] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    private let api = InnerTubeData()
+
+    var body: some View {
+        Group {
+            if isLoading && channels.isEmpty {
+                ProgressView().tint(YTColor.primaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, channels.isEmpty {
+                ErrorStateView(message: errorMessage) {
+                    Task { await load() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if channels.isEmpty {
+                Text("登録チャンネルを取得できませんでした")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(channels) { channel in
+                            HStack(spacing: 14) {
+                                AvatarView(url: channel.avatarURL, size: 48,
+                                           initial: channel.title)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(channel.title)
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(YTColor.primaryText)
+                                        .lineLimit(1)
+                                    if let subs = channel.subscriberText {
+                                        Text(subs)
+                                            .font(.caption)
+                                            .foregroundColor(YTColor.secondaryText)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture { path.append(.channel(channel.id)) }
+                        }
+                    }
+                }
+                .refreshable { await load() }
+            }
+        }
+        .background(YTColor.background)
+        .navigationTitle("登録チャンネル")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .task { await load() }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        do {
+            channels = try await api.subscribedChannels()
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isLoading = false
     }
 }
 
@@ -440,7 +633,7 @@ struct NotificationsView: View {
                         .foregroundColor(.gray)
                     Text("通知")
                         .font(.headline)
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                     Text("ログインすると通知がここに表示されます。\nマイページからログインしてください。")
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
@@ -449,7 +642,7 @@ struct NotificationsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if isLoading && notifications.isEmpty {
-                ProgressView().tint(.white)
+                ProgressView().tint(YTColor.primaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, notifications.isEmpty {
                 ErrorStateView(message: errorMessage) {
@@ -490,7 +683,7 @@ struct NotificationsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(notification.message)
                     .font(.footnote)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
                 if let time = notification.timeText {
                     Text(time)
@@ -599,7 +792,7 @@ struct MyPageView: View {
                      ?? (OAuth.isLoggedIn ? "ログイン中（Googleアカウント）"
                          : Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト"))
                     .font(.title3.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
                 if let handle = account?.handle {
                     Text(handle)
@@ -618,7 +811,7 @@ struct MyPageView: View {
             } label: {
                 Image(systemName: "gearshape")
                     .font(.title3)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
         }
         .padding(.horizontal, 16)
@@ -634,10 +827,10 @@ struct MyPageView: View {
                 .multilineTextAlignment(.center)
             Button("ログインする") { showSettings = true }
                 .font(.subheadline.bold())
-                .foregroundColor(.black)
+                .foregroundColor(YTColor.background)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
-                .background(Color.white)
+                .background(YTColor.primaryText)
                 .cornerRadius(20)
         }
         .frame(maxWidth: .infinity)
@@ -649,11 +842,11 @@ struct MyPageView: View {
             HStack {
                 Text("履歴")
                     .font(.headline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Spacer()
                 Button("すべて表示") { path.append(.history) }
                     .font(.footnote.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(YTColor.surface)
@@ -688,7 +881,7 @@ struct MyPageView: View {
                                         ?? Format.duration(video.durationSeconds) {
                                         Text(duration)
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundColor(.white)
+                                            .foregroundColor(YTColor.primaryText)
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
                                             .background(Color.black.opacity(0.8))
@@ -698,7 +891,7 @@ struct MyPageView: View {
                                 }
                                 Text(video.title)
                                     .font(.caption)
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .lineLimit(2)
                                     .frame(width: 160, alignment: .leading)
                                 Text(video.channelTitle)
@@ -721,7 +914,7 @@ struct MyPageView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text("再生リスト")
                 .font(.headline)
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 4)
@@ -733,7 +926,10 @@ struct MyPageView: View {
                 path.append(.playlist(id: "LL", title: "高く評価した動画"))
             }
             libraryRow(icon: "arrow.down.to.line", label: "オフライン") {
-                alertMessage = "オフライン保存は未対応です。"
+                path.append(.downloads)
+            }
+            libraryRow(icon: "rectangle.stack", label: "登録チャンネル") {
+                path.append(.subscribedChannels)
             }
             libraryRow(icon: "play.rectangle", label: "自分の動画") {
                 alertMessage = "未対応です。"
@@ -747,11 +943,11 @@ struct MyPageView: View {
             HStack(spacing: 18) {
                 Image(systemName: icon)
                     .font(.title3)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .frame(width: 28)
                 Text(label)
                     .font(.subheadline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Spacer()
                 Image(systemName: "chevron.right")
                     .font(.caption)
@@ -809,6 +1005,7 @@ struct SettingsSheetView: View {
     @State private var deviceCode: OAuth.DeviceCode?
     @State private var loginError: String?
     @State private var loginTask: Task<Void, Never>?
+    @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
 
     var body: some View {
         NavigationStack {
@@ -850,6 +1047,14 @@ struct SettingsSheetView: View {
                         .foregroundColor(.orange)
                 }
 
+                Section("外観") {
+                    Picker("テーマ", selection: $themeMode) {
+                        Text("ダーク").tag("dark")
+                        Text("ライト").tag("light")
+                        Text("システム").tag("system")
+                    }
+                }
+
                 Section("再生") {
                     Toggle("弾幕コメントをデフォルトで表示",
                            isOn: Binding(
@@ -873,11 +1078,10 @@ struct SettingsSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完了") { dismiss() }
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .onDisappear {
             loginTask?.cancel()
             loginTask = nil

@@ -31,7 +31,7 @@ struct RootView: View {
                     .tabItem { Label("マイページ", systemImage: "person.crop.circle") }
                     .tag(4)
             }
-            .tint(.white)
+            .tint(YTColor.primaryText)
 
             if session.showsMiniPlayer {
                 MiniPlayerView(session: session)
@@ -77,7 +77,6 @@ struct VideoPageContainer: View {
                     RouteDestination(route: route, path: $path)
                 }
         }
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -96,6 +95,10 @@ struct RouteDestination: View {
             PlaylistView(playlistID: id, title: title, path: $path)
         case .history:
             HistoryView(path: $path)
+        case .downloads:
+            DownloadsView()
+        case .subscribedChannels:
+            SubscribedChannelsView(path: $path)
         }
     }
 }

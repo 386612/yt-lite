@@ -63,22 +63,22 @@ struct HomeView: View {
                     .font(.title2)
                 Text("YTLite")
                     .font(.title3.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
             Spacer()
             Image(systemName: "airplayvideo")
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
             Button {
                 path.append(.notifications)
             } label: {
                 Image(systemName: "bell")
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
             Button {
                 showSearch = true
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
             Button {
                 selectedTab = 4
@@ -101,11 +101,11 @@ struct HomeView: View {
                     } label: {
                         Text(chip.name)
                             .font(.footnote.bold())
-                            .foregroundColor(selectedChip == chip.name ? .black : .white)
+                            .foregroundColor(selectedChip == chip.name ? YTColor.background : YTColor.primaryText)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
                             .background(selectedChip == chip.name
-                                        ? Color.white
+                                        ? YTColor.primaryText
                                         : YTColor.surface)
                             .cornerRadius(8)
                     }
@@ -122,7 +122,7 @@ struct HomeView: View {
     private var content: some View {
         if isLoading && videos.isEmpty {
             Spacer()
-            ProgressView().tint(.white)
+            ProgressView().tint(YTColor.primaryText)
             Spacer()
         } else if videos.isEmpty && !isLoading {
             Spacer()
@@ -152,7 +152,7 @@ struct HomeView: View {
                         }
                     }
                     if isLoadingMore {
-                        ProgressView().tint(.white).padding(.vertical, 12)
+                        ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     }
                 }
                 .padding(.bottom, 16)
@@ -220,10 +220,10 @@ struct ErrorStateView: View {
                 .padding(.horizontal, 32)
             Button("再試行") { onRetry() }
                 .font(.subheadline.bold())
-                .foregroundColor(.black)
+                .foregroundColor(YTColor.background)
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
-                .background(Color.white)
+                .background(YTColor.primaryText)
                 .cornerRadius(20)
         }
     }

@@ -77,6 +77,30 @@ enum Settings {
         searchHistory = history
     }
 
+    /// テーマ（"system" / "light" / "dark"、デフォルトはダーク＝公式寄せ）
+    static let themeModeKey = "ytlite.themeMode"
+
+    private static let historyPausedKey = "ytlite.historyPaused"
+    private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
+
+    /// 履歴の一時停止（ローカル表示制御。サーバー側の記録停止は未対応）
+    static var historyPaused: Bool {
+        get { UserDefaults.standard.bool(forKey: historyPausedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: historyPausedKey) }
+    }
+
+    /// ローカルで非表示にした履歴動画ID
+    static var hiddenHistoryIDs: [String] {
+        get { UserDefaults.standard.stringArray(forKey: hiddenHistoryKey) ?? [] }
+        set { UserDefaults.standard.set(Array(newValue.suffix(500)), forKey: hiddenHistoryKey) }
+    }
+
+    static func hideHistoryItem(_ videoID: String) {
+        if !hiddenHistoryIDs.contains(videoID) {
+            hiddenHistoryIDs += [videoID]
+        }
+    }
+
     private static let danmakuKey = "ytlite.danmakuEnabled"
 
     /// 弾幕オーバーレイのON/OFF（デフォルトOFF）
@@ -165,6 +189,7 @@ struct CommentItem: Identifiable, Hashable {
     var publishedText: String? = nil
     var replyCount: Int = 0
     var replyCountText: String? = nil
+    var replyParams: String? = nil
 }
 
 struct NotificationItem: Identifiable, Hashable {
@@ -196,6 +221,8 @@ enum Route: Hashable {
     case notifications
     case playlist(id: String, title: String)
     case history
+    case downloads
+    case subscribedChannels
 }
 
 

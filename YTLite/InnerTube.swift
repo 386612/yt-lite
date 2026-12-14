@@ -61,6 +61,26 @@ enum InnerTube {
         return candidates
     }
 
+    /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
+    static func progressiveCandidate(videoID: String) async -> StreamCandidate? {
+        for client in [Client.ios, .androidVR, .android] {
+            guard let json = try? await fetchPlayerJSON(
+                videoID: videoID, client: client, useAuth: true),
+                  let streaming = json["streamingData"] as? [String: Any],
+                  let formats = streaming["formats"] as? [[String: Any]]
+            else { continue }
+            for preferred in [22, 18] {
+                for format in formats where (format["itag"] as? Int) == preferred {
+                    if let urlText = format["url"] as? String,
+                       let url = URL(string: urlText) {
+                        return StreamCandidate(url: url, userAgent: client.userAgent)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     // MARK: - クライアント定義
 
     private enum Client {

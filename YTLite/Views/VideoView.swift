@@ -22,6 +22,11 @@ struct VideoView: View {
     @State private var danmakuOn = Settings.danmakuEnabled
     @State private var timedToken: String?
     @State private var commentsToken: String?
+    @State private var createCommentParams: String?
+    @State private var liveChatContinuation: String?
+    @State private var showSaveSheet = false
+    @State private var showLiveChat = false
+    @ObservedObject private var downloads = DownloadManager.shared
 
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
@@ -70,9 +75,22 @@ struct VideoView: View {
             CommentsSheetView(comments: comments,
                               countText: current.commentCount.map {
                                   Format.compactCount($0)
-                              })
+                              },
+                              createCommentParams: createCommentParams)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showSaveSheet) {
+            SaveToPlaylistSheet(video: current)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showLiveChat) {
+            if let liveChatContinuation {
+                LiveChatSheetView(initialContinuation: liveChatContinuation)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
@@ -90,7 +108,7 @@ struct VideoView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(current.title)
                 .font(.headline)
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .lineLimit(2)
             HStack(spacing: 4) {
                 Text(metaLine)
@@ -100,7 +118,7 @@ struct VideoView: View {
                 if !current.descriptionText.isEmpty {
                     Text("…続きを読む")
                         .font(.caption.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                 }
             }
             .contentShape(Rectangle())
@@ -132,7 +150,7 @@ struct VideoView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(current.channelTitle)
                             .font(.subheadline.bold())
-                            .foregroundColor(.white)
+                            .foregroundColor(YTColor.primaryText)
                             .lineLimit(1)
                         if let subs = channel?.subscriberText ?? Format.subscriberText(channel?.subscriberCount) {
                             Text(subs)
@@ -170,7 +188,7 @@ struct VideoView: View {
                                  ?? "いいね")
                                 .font(.footnote.bold())
                         }
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .padding(.leading, 14)
                         .padding(.trailing, 10)
                         .padding(.vertical, 8)
@@ -183,7 +201,7 @@ struct VideoView: View {
                     } label: {
                         Image(systemName: likeState == 2
                               ? "hand.thumbsdown.fill" : "hand.thumbsdown")
-                            .foregroundColor(.white)
+                            .foregroundColor(YTColor.primaryText)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                     }
@@ -197,14 +215,30 @@ struct VideoView: View {
                     }
                 }
                 Button {
-                    Task { await saveWatchLater() }
+                    if requireLogin() { showSaveSheet = true }
                 } label: {
                     pillLabel(icon: "bookmark", label: "保存")
                 }
                 Button {
-                    alertMessage = "オフライン保存は未対応です。"
+                    Task {
+                        await downloads.download(video: current)
+                        alertMessage = downloads.lastError
+                            ?? (downloads.isDownloaded(current.id)
+                                ? "オフラインに保存しました。" : nil)
+                    }
                 } label: {
-                    pillLabel(icon: "arrow.down.to.line", label: "オフライン")
+                    pillLabel(
+                        icon: downloads.isDownloaded(current.id)
+                            ? "checkmark.circle.fill" : "arrow.down.to.line",
+                        label: downloads.downloadingIDs.contains(current.id)
+                            ? "保存中…" : "オフライン")
+                }
+                if liveChatContinuation != nil {
+                    Button {
+                        showLiveChat = true
+                    } label: {
+                        pillLabel(icon: "text.bubble", label: "ライブチャット")
+                    }
                 }
                 Button {
                     alertMessage = "報告は未対応です。"
@@ -222,7 +256,7 @@ struct VideoView: View {
             Image(systemName: icon)
             Text(label).font(.footnote.bold())
         }
-        .foregroundColor(.white)
+        .foregroundColor(YTColor.primaryText)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(YTColor.surface)
@@ -235,13 +269,13 @@ struct VideoView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(current.title)
                     .font(.subheadline.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
                 Text(current.descriptionText)
                     .font(.footnote)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -260,7 +294,7 @@ struct VideoView: View {
                 HStack(spacing: 8) {
                     Text("コメント")
                         .font(.subheadline.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                     if let count = current.commentCount {
                         Text(Format.compactCount(count))
                             .font(.caption)
@@ -375,6 +409,8 @@ struct VideoView: View {
         likeState = page.likeState
         commentsToken = page.commentsContinuation
         timedToken = page.commentsTimedContinuation
+        createCommentParams = page.createCommentParams
+        liveChatContinuation = page.liveChatContinuation
         if let token = page.commentsContinuation,
            let fetched = try? await api.comments(continuation: token) {
             comments = fetched
@@ -391,6 +427,11 @@ struct VideoView: View {
 struct CommentRowView: View {
     let comment: CommentItem
     var preview: Bool = false
+    @State private var liked = false
+    @State private var showReplyField = false
+    @State private var replyDraft = ""
+    @State private var replySent = false
+    private let api = InnerTubeData()
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -410,16 +451,31 @@ struct CommentRowView: View {
                 }
                 Text(comment.text)
                     .font(.footnote)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(preview ? 2 : nil)
                 if !preview {
                     HStack(spacing: 18) {
-                        Label(comment.likeCountText
-                                  ?? comment.likeCount.map { Format.compactCount($0) }
-                                  ?? "0",
-                              systemImage: "hand.thumbsup")
+                        Button {
+                            Task {
+                                if await api.likeComment(commentID: comment.id) {
+                                    liked = true
+                                }
+                            }
+                        } label: {
+                            Label(comment.likeCountText
+                                      ?? comment.likeCount.map { Format.compactCount($0) }
+                                      ?? "0",
+                                  systemImage: liked
+                                      ? "hand.thumbsup.fill" : "hand.thumbsup")
+                        }
+                        .buttonStyle(.plain)
                         Image(systemName: "hand.thumbsdown")
-                        Image(systemName: "text.bubble")
+                        Button {
+                            showReplyField.toggle()
+                        } label: {
+                            Image(systemName: "text.bubble")
+                        }
+                        .buttonStyle(.plain)
                         if let replyText = comment.replyCountText {
                             Text(replyText)
                         } else if comment.replyCount > 0 {
@@ -430,8 +486,42 @@ struct CommentRowView: View {
                     .foregroundColor(YTColor.secondaryText)
                     .padding(.top, 2)
                 }
+                if showReplyField && !preview {
+                    HStack(spacing: 8) {
+                        TextField("返信を追加…", text: $replyDraft)
+                            .font(.footnote)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(YTColor.surface)
+                            .cornerRadius(14)
+                        Button("送信") {
+                            Task { await sendReply() }
+                        }
+                        .font(.footnote.bold())
+                        .foregroundColor(YTColor.primaryText)
+                        .disabled(replyDraft.trimmingCharacters(
+                            in: .whitespaces).isEmpty)
+                    }
+                    .padding(.top, 6)
+                }
+                if replySent {
+                    Text("返信しました")
+                        .font(.caption2)
+                        .foregroundColor(.green)
+                        .padding(.top, 4)
+                }
             }
             Spacer(minLength: 0)
+        }
+    }
+
+    private func sendReply() async {
+        let text = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, let params = comment.replyParams else { return }
+        if await api.postReply(params: params, text: text) {
+            replySent = true
+            replyDraft = ""
+            showReplyField = false
         }
     }
 }
@@ -440,13 +530,19 @@ struct CommentRowView: View {
 struct CommentsSheetView: View {
     let comments: [CommentItem]
     var countText: String?
+    var createCommentParams: String? = nil
+    @State private var draft = ""
+    @State private var posting = false
+    @State private var postError: String?
+    @State private var postedTexts: [String] = []
+    private let api = InnerTubeData()
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Text("コメント")
                     .font(.headline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 if let countText {
                     Text(countText)
                         .font(.subheadline)
@@ -461,14 +557,250 @@ struct CommentsSheetView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(postedTexts, id: \.self) { text in
+                        HStack(alignment: .top, spacing: 10) {
+                            AvatarView(url: nil, size: 32, initial: "あ")
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("あなた")
+                                    .font(.caption.bold())
+                                    .foregroundColor(YTColor.secondaryText)
+                                Text(text)
+                                    .font(.footnote)
+                                    .foregroundColor(YTColor.primaryText)
+                            }
+                            Spacer()
+                        }
+                    }
                     ForEach(comments) { comment in
                         CommentRowView(comment: comment)
                     }
                 }
                 .padding(16)
             }
+
+            Divider().background(YTColor.divider)
+            if let postError {
+                Text(postError)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
+            HStack(spacing: 10) {
+                TextField(Settings.isLoggedIn ? "コメントを追加…" : "ログインするとコメントできます",
+                          text: $draft)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(YTColor.surface)
+                    .cornerRadius(18)
+                    .disabled(!Settings.isLoggedIn || posting)
+                Button {
+                    Task { await post() }
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .foregroundColor(draft.isEmpty
+                                         ? YTColor.secondaryText : YTColor.primaryText)
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || posting)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
         .background(YTColor.background)
-        .preferredColorScheme(.dark)
+    }
+
+    private func post() async {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard let createCommentParams else {
+            postError = "コメント投稿用の情報を取得できませんでした。"
+            return
+        }
+        posting = true
+        postError = nil
+        if await api.postComment(params: createCommentParams, text: text) {
+            postedTexts.insert(text, at: 0)
+            draft = ""
+        } else {
+            postError = "投稿に失敗しました。ログイン状態を確認してください。"
+        }
+        posting = false
+    }
+}
+
+/// 保存先再生リスト選択シート（公式の「保存」）
+struct SaveToPlaylistSheet: View {
+    let video: VideoItem
+    @Environment(\.dismiss) private var dismiss
+    @State private var playlists: [PlaylistItem] = []
+    @State private var isLoading = true
+    @State private var newTitle = ""
+    @State private var busy = false
+    @State private var message: String?
+    private let api = InnerTubeData()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("再生リストに保存")
+                .font(.headline)
+                .foregroundColor(YTColor.primaryText)
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 12)
+            if let message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    playlistRow(id: "WL", title: "後で見る", icon: "clock")
+                    if isLoading {
+                        ProgressView().tint(YTColor.primaryText)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
+                    }
+                    ForEach(playlists) { playlist in
+                        playlistRow(id: playlist.id, title: playlist.title,
+                                    icon: "list.bullet.rectangle")
+                    }
+                }
+            }
+            Divider().background(YTColor.divider)
+            HStack(spacing: 10) {
+                TextField("新しい再生リスト名", text: $newTitle)
+                    .font(.subheadline)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(YTColor.surface)
+                    .cornerRadius(10)
+                Button("作成") {
+                    Task { await create() }
+                }
+                .font(.subheadline.bold())
+                .foregroundColor(YTColor.primaryText)
+                .disabled(newTitle.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+            }
+            .padding(16)
+        }
+        .background(YTColor.background)
+        .task {
+            playlists = await api.myPlaylists()
+            isLoading = false
+        }
+    }
+
+    private func playlistRow(id: String, title: String, icon: String) -> some View {
+        Button {
+            Task { await save(to: id, title: title) }
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 28)
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.primaryText)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+    }
+
+    private func save(to playlistID: String, title: String) async {
+        busy = true
+        if await api.addToPlaylist(playlistID: playlistID, videoID: video.id) {
+            dismiss()
+        } else {
+            message = "「\(title)」への保存に失敗しました。"
+        }
+        busy = false
+    }
+
+    private func create() async {
+        let title = newTitle.trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return }
+        busy = true
+        if await api.createPlaylist(title: title, videoID: video.id) {
+            dismiss()
+        } else {
+            message = "再生リストの作成に失敗しました。"
+        }
+        busy = false
+    }
+}
+
+/// ライブチャット欄（公式のチャット表示）
+struct LiveChatSheetView: View {
+    let initialContinuation: String
+    @State private var messages: [InnerTubeData.LiveChatMessage] = []
+    @State private var continuation: String?
+    private let api = InnerTubeData()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("ライブチャット")
+                    .font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider().background(YTColor.divider)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(messages) { message in
+                            HStack(alignment: .top, spacing: 8) {
+                                AvatarView(url: message.avatarURL, size: 24,
+                                           initial: message.author)
+                                Text(message.author)
+                                    .font(.caption.bold())
+                                    .foregroundColor(YTColor.secondaryText)
+                                Text(message.text)
+                                    .font(.footnote)
+                                    .foregroundColor(YTColor.primaryText)
+                                Spacer(minLength: 0)
+                            }
+                            .id(message.id)
+                        }
+                    }
+                    .padding(16)
+                }
+                .onChange(of: messages.count) { _, _ in
+                    if let last = messages.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+        }
+        .background(YTColor.background)
+        .task { await poll() }
+    }
+
+    private func poll() async {
+        var token: String? = initialContinuation
+        while !Task.isCancelled, let current = token {
+            let result = await api.liveChat(continuation: current)
+            let known = Set(messages.map(\.id))
+            messages += result.messages.filter { !known.contains($0.id) }
+            if messages.count > 300 {
+                messages = Array(messages.suffix(300))
+            }
+            token = result.continuation
+            continuation = token
+            let wait = max(result.timeoutMs, 2000)
+            try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
+        }
     }
 }

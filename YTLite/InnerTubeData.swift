@@ -28,6 +28,10 @@ struct WatchPage {
     var isSubscribed: Bool = false
     /// 0=なし 1=いいね 2=低評価（取れた場合）
     var likeState: Int = 0
+    /// コメント投稿用パラメータ（取れた場合）
+    var createCommentParams: String? = nil
+    /// ライブチャット継続トークン（ライブ時のみ）
+    var liveChatContinuation: String? = nil
 }
 
 struct ChannelPage {
@@ -69,8 +73,18 @@ struct InnerTubeData {
         // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
         // 空なら検索フィードにフォールバックする。
         do {
-            // TV文脈のホームは端末で空表示になるため使わない。
-            // ゲストで取り、空なら検索フィードへ。
+            // ログイン時はTV文脈ホーム（個人向け）をまず試す。
+            // tileパース修正後はタイトル/サムネ/チャンネル名が取れる想定。
+            // 空ならゲスト→検索フィードへフォールバック。
+            if Settings.isLoggedIn && continuation == nil,
+               let tvPage = try? await feed(browseID: "FEwhat_to_watch",
+                                            continuation: nil,
+                                            authenticated: true) {
+                let usable = tvPage.videos.filter { !$0.title.isEmpty }
+                if !usable.isEmpty {
+                    return FeedPage(videos: usable, continuation: tvPage.continuation)
+                }
+            }
             let page = try await feed(browseID: "FEwhat_to_watch",
                                       continuation: continuation,
                                       authenticated: false)
@@ -630,7 +644,16 @@ enum ITParse {
                          commentsContinuation: commentsToken(in: json),
                          commentsTimedContinuation: timedCommentsToken(in: json),
                          isSubscribed: subscribedState(in: json),
-                         likeState: likeState(in: json))
+                         likeState: likeState(in: json),
+                         createCommentParams: findText(in: json, key: "createCommentParams"),
+                         liveChatContinuation: liveChatToken(in: json))
+    }
+
+    private static func liveChatToken(in json: JDict) -> String? {
+        guard let renderer = dict(findValue(in: json, key: "liveChatRenderer")) else {
+            return nil
+        }
+        return findText(in: renderer, key: "continuation")
     }
 
     /// subscribeButtonRenderer の subscribed フラグ
@@ -760,7 +783,8 @@ enum ITParse {
             text: text(r["contentText"]) ?? "",
             likeCountText: text(r["voteCount"]),
             publishedText: text(r["publishedTimeText"]),
-            replyCount: 0
+            replyCount: 0,
+            replyParams: findText(in: r, key: "createReplyParams")
         )
     }
 
@@ -911,7 +935,8 @@ extension InnerTubeData {
             body["browseId"] = "FEnotifications"
         }
         let json = try await post("browse", body: body, authenticated: true)
-        return ITParse.notifications(in: json)
+        let items = ITParse.notifications(in: json)
+        return items.isEmpty ? ITParse.notificationsFromTiles(in: json) : items
     }
 
     // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）
@@ -991,6 +1016,125 @@ extension InnerTubeData {
         guard let json = try? await post("browse", body: ["browseId": id]) else { return nil }
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return ITParse.imageURL(metadata?["avatar"])
+    }
+
+    // MARK: 再生リスト作成・編集 / 登録チャンネル一覧 / コメント投稿 / ライブチャット
+
+    /// 自分の再生リスト一覧（ライブラリ）
+    func myPlaylists() async -> [PlaylistItem] {
+        guard Settings.isLoggedIn else { return [] }
+        for browseID in ["FElibrary", "FEplaylist_aggregation"] {
+            if let json = try? await post("browse", body: ["browseId": browseID],
+                                          authenticated: true) {
+                let items = ITParse.playlists(in: json)
+                    .filter { !["WL", "LL"].contains($0.id) }
+                if !items.isEmpty { return items }
+            }
+        }
+        return []
+    }
+
+    /// 再生リスト新規作成（動画を1件入れて作る）
+    func createPlaylist(title: String, videoID: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let body: [String: Any] = [
+            "title": title,
+            "privacyStatus": "PRIVATE",
+            "videoIds": [videoID],
+        ]
+        return (try? await post("playlist/create", body: body,
+                                authenticated: true)) != nil
+    }
+
+    /// 既存再生リストへ追加
+    func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        if playlistID == "WL" { return await saveToWatchLater(videoID: videoID) }
+        let body: [String: Any] = [
+            "playlistId": playlistID,
+            "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
+        ]
+        return (try? await post("browse/edit_playlist", body: body,
+                                authenticated: true)) != nil
+    }
+
+    /// 登録チャンネル全一覧
+    func subscribedChannels() async throws -> [ChannelItem] {
+        guard Settings.isLoggedIn else { throw APIError.loginRequired }
+        let json = try await post("browse", body: ["browseId": "FEchannels"],
+                                  authenticated: true)
+        return ITParse.channels(in: json)
+    }
+
+    /// コメント投稿
+    func postComment(params: String, text: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let body: [String: Any] = [
+            "createCommentParams": params,
+            "commentText": text,
+        ]
+        return (try? await post("comment/create_comment", body: body,
+                                authenticated: true)) != nil
+    }
+
+    /// コメント返信
+    func postReply(params: String, text: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let body: [String: Any] = [
+            "createReplyParams": params,
+            "commentText": text,
+        ]
+        return (try? await post("comment/create_comment_reply", body: body,
+                                authenticated: true)) != nil
+    }
+
+    /// コメントいいね
+    func likeComment(commentID: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let body: [String: Any] = ["target": ["commentId": commentID]]
+        return (try? await post("like/like", body: body,
+                                authenticated: true)) != nil
+    }
+
+    struct LiveChatMessage: Identifiable, Hashable {
+        var id: String
+        var author: String
+        var text: String
+        var avatarURL: URL?
+    }
+
+    /// ライブチャット取得（継続トークンでポーリング）
+    func liveChat(continuation: String) async
+        -> (messages: [LiveChatMessage], continuation: String?, timeoutMs: Int) {
+        guard let json = try? await post("live_chat/get_live_chat",
+                                         body: ["continuation": continuation])
+        else { return ([], nil, 5000) }
+        var messages: [LiveChatMessage] = []
+        ITParse.walk(json) { d in
+            guard let r = ITParse.dict(d["liveChatTextMessageRenderer"]) else { return }
+            let id = ITParse.string(r["id"]) ?? UUID().uuidString
+            messages.append(LiveChatMessage(
+                id: id,
+                author: ITParse.text(r["authorName"]) ?? "",
+                text: ITParse.text(r["message"]) ?? "",
+                avatarURL: ITParse.imageURL(r["authorPhoto"])))
+        }
+        var next: String?
+        var timeout = 5000
+        if let contents = ITParse.dict(json["continuationContents"]),
+           let chat = ITParse.dict(contents["liveChatContinuation"]),
+           let continuations = chat["continuations"] as? [[String: Any]] {
+            for entry in continuations {
+                for key in ["timedContinuationData", "invalidationContinuationData",
+                            "liveChatReplayContinuationData"] {
+                    if let data = ITParse.dict(entry[key]) {
+                        next = ITParse.string(data["continuation"]) ?? next
+                        if let ms = data["timeoutMs"] as? Int { timeout = ms }
+                    }
+                }
+            }
+        }
+        return (messages, next, timeout)
     }
 
     func account() async -> AccountInfo? {
@@ -1146,6 +1290,57 @@ extension ITParse {
             ))
         }
         return result
+    }
+
+    /// 通知のフォールバック（TV文脈 tile 形式）
+    static func notificationsFromTiles(in json: JDict) -> [NotificationItem] {
+        videos(in: json).map { video in
+            NotificationItem(
+                id: video.id,
+                message: video.channelTitle.isEmpty
+                    ? video.title
+                    : "\(video.channelTitle): \(video.title)",
+                timeText: video.publishedText,
+                thumbnailURL: video.thumbnailURL,
+                videoID: video.id,
+                channelID: video.channelID.isEmpty ? nil : video.channelID,
+                isUnread: false)
+        }
+    }
+
+    /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）
+    static func channels(in json: JDict) -> [ChannelItem] {
+        var result: [ChannelItem] = []
+        var seen = Set<String>()
+        walk(json) { d in
+            for key in ["channelRenderer", "gridChannelRenderer"] {
+                guard let r = dict(d[key]),
+                      let id = string(r["channelId"]) ?? channelID(in: r),
+                      !seen.contains(id) else { continue }
+                seen.insert(id)
+                result.append(ChannelItem(
+                    id: id,
+                    title: text(r["title"]) ?? "",
+                    descriptionText: "",
+                    avatarURL: imageURL(r["thumbnail"]),
+                    subscriberText: text(r["subscriberCountText"])
+                        ?? text(r["videoCountText"])))
+            }
+            if let tile = dict(d["tileRenderer"]),
+               let contentType = string(tile["contentType"]),
+               contentType.contains("CHANNEL"),
+               let id = string(tile["contentId"]),
+               id.hasPrefix("UC"), !seen.contains(id) {
+                seen.insert(id)
+                let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
+                result.append(ChannelItem(
+                    id: id,
+                    title: text(metadata?["title"]) ?? "",
+                    descriptionText: "",
+                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"))))
+            }
+        }
+        return result.filter { !$0.title.isEmpty }
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer / lockup）

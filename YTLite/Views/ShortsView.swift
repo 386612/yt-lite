@@ -50,7 +50,9 @@ struct ShortsView: View {
                                 .containerRelativeFrame([.horizontal, .vertical])
                                 .id(short.id)
                                 .onAppear {
-                                    if short.id == shorts.last?.id {
+                                    // 末尾3件で先読みしてスワイプを止めない
+                                    if let index = shorts.firstIndex(where: { $0.id == short.id }),
+                                       index >= shorts.count - 3 {
                                         Task { await loadMore() }
                                     }
                                 }
@@ -141,6 +143,9 @@ private struct ShortPageView: View {
 
     @State private var likeState = 0
     @State private var alertMessage: String?
+    @State private var showComments = false
+    @State private var shortComments: [CommentItem] = []
+    @State private var shortCreateParams: String?
     private let api = InnerTubeData()
 
     var body: some View {
@@ -206,6 +211,22 @@ private struct ShortPageView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             if isCurrent { player.togglePlayPause() }
+        }
+        .sheet(isPresented: $showComments) {
+            CommentsSheetView(comments: shortComments,
+                              createCommentParams: shortCreateParams)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .task(id: showComments) {
+            guard showComments, shortComments.isEmpty else { return }
+            if let page = try? await api.watch(videoID: short.id) {
+                shortCreateParams = page.createCommentParams
+                if let token = page.commentsContinuation,
+                   let fetched = try? await api.comments(continuation: token) {
+                    shortComments = fetched
+                }
+            }
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },

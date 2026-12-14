@@ -26,7 +26,7 @@ struct VideoCardView: View {
             if video.isLive {
                 Text("ライブ")
                     .font(.caption2.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.red)
@@ -35,7 +35,7 @@ struct VideoCardView: View {
             } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
                 Text(duration)
                     .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Color.black.opacity(0.8))
@@ -68,7 +68,7 @@ struct VideoCardView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(video.title)
                     .font(.subheadline)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 Text(metaLine)
@@ -93,7 +93,7 @@ struct VideoCardView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .rotationEffect(.degrees(90))
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .font(.footnote)
                     .padding(.top, 4)
                     .padding(.leading, 8)
@@ -133,7 +133,7 @@ struct VideoRowView: View {
                 if video.isLive {
                     Text("ライブ")
                         .font(.caption2.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.red)
@@ -142,7 +142,7 @@ struct VideoRowView: View {
                 } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
                     Text(duration)
                         .font(.caption2.monospacedDigit())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1)
                         .background(Color.black.opacity(0.8))
@@ -154,7 +154,7 @@ struct VideoRowView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(video.title)
                     .font(.footnote)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
                 Text(metaLine)

@@ -343,6 +343,13 @@ final class PlaybackSession: ObservableObject {
         presentedVideo = video
     }
 
+    /// ダウンロード済みファイルを開く
+    func openLocal(video: VideoItem, fileURL: URL) {
+        currentVideo = video
+        player.loadFile(url: fileURL, videoID: video.id)
+        presentedVideo = video
+    }
+
     /// 動画ページを閉じてミニプレーヤーへ
     func minimize() {
         presentedVideo = nil
