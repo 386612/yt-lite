@@ -901,7 +901,8 @@ extension InnerTubeData {
         } else {
             body["browseId"] = id.hasPrefix("VL") ? id : "VL" + id
         }
-        let json = try await post("browse", body: body, authenticated: authenticated)
+        let needsAuth = ["VLWL", "VLLL", "WL", "LL"].contains(id)
+        let json = try await post("browse", body: body, authenticated: needsAuth)
         return FeedPage(videos: ITParse.videos(in: json),
                         continuation: ITParse.feedContinuation(in: json))
     }
