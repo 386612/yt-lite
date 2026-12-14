@@ -21,6 +21,30 @@ enum Settings {
         get { UserDefaults.standard.string(forKey: visitorDataKey) ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: visitorDataKey) }
     }
+
+    private static let searchHistoryKey = "ytlite.searchHistory"
+
+    /// 検索履歴（新しい順、最大20件）
+    static var searchHistory: [String] {
+        get { UserDefaults.standard.stringArray(forKey: searchHistoryKey) ?? [] }
+        set { UserDefaults.standard.set(Array(newValue.prefix(20)), forKey: searchHistoryKey) }
+    }
+
+    static func addSearchHistory(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        var history = searchHistory.filter { $0 != trimmed }
+        history.insert(trimmed, at: 0)
+        searchHistory = history
+    }
+
+    private static let danmakuKey = "ytlite.danmakuEnabled"
+
+    /// 弾幕オーバーレイのON/OFF（デフォルトOFF）
+    static var danmakuEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: danmakuKey) }
+        set { UserDefaults.standard.set(newValue, forKey: danmakuKey) }
+    }
 }
 
 // MARK: - ドメインモデル
@@ -104,8 +128,33 @@ struct CommentItem: Identifiable, Hashable {
     var replyCountText: String? = nil
 }
 
-/// NavigationStack の遷移先
+struct NotificationItem: Identifiable, Hashable {
+    var id: String
+    var message: String
+    var timeText: String?
+    var thumbnailURL: URL?
+    var videoID: String?
+    var channelID: String?
+    var isUnread: Bool = false
+}
+
+struct PlaylistItem: Identifiable, Hashable {
+    var id: String // playlistID
+    var title: String
+    var videoCountText: String?
+    var thumbnailURL: URL?
+}
+
+struct AccountInfo: Hashable {
+    var name: String
+    var handle: String?
+    var avatarURL: URL?
+}
+
+/// NavigationStack の遷移先（動画ページは PlaybackSession 経由で全面表示）
 enum Route: Hashable {
-    case video(VideoItem)
     case channel(String) // channelID
+    case notifications
+    case playlist(id: String, title: String)
+    case history
 }

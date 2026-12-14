@@ -1,0 +1,283 @@
+import SwiftUI
+
+/// ショートタブ：縦スワイプの全画面フィード（公式方式）
+struct ShortsView: View {
+    var isActive: Bool
+    @EnvironmentObject private var session: PlaybackSession
+
+    @State private var shorts: [VideoItem] = []
+    @State private var currentID: String?
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var continuation: String?
+    @StateObject private var player = PlayerController()
+
+    private let api = InnerTubeData()
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if isLoading && shorts.isEmpty {
+                ProgressView().tint(.white)
+            } else if let errorMessage, shorts.isEmpty {
+                ErrorStateView(message: errorMessage) {
+                    Task { await load() }
+                }
+            } else if shorts.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "bolt.square")
+                        .font(.largeTitle)
+                        .foregroundColor(.gray)
+                    Text("ショートを取得できませんでした")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    Button("再試行") { Task { await load() } }
+                        .font(.subheadline.bold())
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(Color.white)
+                        .cornerRadius(20)
+                }
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(shorts) { short in
+                            ShortPageView(short: short,
+                                          player: player,
+                                          isCurrent: short.id == currentID)
+                                .containerRelativeFrame([.horizontal, .vertical])
+                                .id(short.id)
+                                .onAppear {
+                                    if short.id == shorts.last?.id {
+                                        Task { await loadMore() }
+                                    }
+                                }
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $currentID)
+                .ignoresSafeArea(edges: .top)
+            }
+
+            // 左上ロゴ（公式のショート画面）
+            VStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.fill")
+                        .foregroundColor(.red)
+                    Text("ショート")
+                        .font(.title3.bold())
+                        .foregroundColor(.white)
+                    Spacer()
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.white)
+                        .font(.title3)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
+        .task {
+            player.loopEnabled = true
+            if shorts.isEmpty { await load() }
+        }
+        .onChange(of: currentID) { _, id in
+            guard isActive, let id else { return }
+            player.load(videoID: id)
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                session.player.pause()
+                if let id = currentID ?? shorts.first?.id {
+                    currentID = id
+                    player.load(videoID: id)
+                }
+            } else {
+                player.pause()
+            }
+        }
+        .onDisappear { player.pause() }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        continuation = nil
+        do {
+            let page = try await api.shorts()
+            shorts = page.videos
+            continuation = page.continuation
+            if currentID == nil { currentID = shorts.first?.id }
+            if isActive, let id = currentID {
+                player.load(videoID: id)
+            }
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func loadMore() async {
+        guard let token = continuation else { return }
+        continuation = nil
+        if let page = try? await api.shorts(continuation: token) {
+            let known = Set(shorts.map(\.id))
+            shorts += page.videos.filter { !known.contains($0.id) }
+            continuation = page.continuation
+        }
+    }
+}
+
+/// ショート1ページ
+private struct ShortPageView: View {
+    let short: VideoItem
+    @ObservedObject var player: PlayerController
+    var isCurrent: Bool
+
+    @State private var likeState = 0
+    @State private var alertMessage: String?
+    private let api = InnerTubeData()
+
+    var body: some View {
+        ZStack {
+            Color.black
+
+            if isCurrent {
+                PlayerLayerView(player: player.player)
+                    .ignoresSafeArea()
+                if player.isLoading {
+                    ProgressView().tint(.white)
+                }
+                if let error = player.errorMessage {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(24)
+                }
+            } else {
+                AsyncImage(url: short.thumbnailURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    default:
+                        Rectangle().fill(YTColor.placeholder)
+                    }
+                }
+                .ignoresSafeArea()
+                .clipped()
+            }
+
+            // 下部グラデーション＋チャンネル/タイトル
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !short.channelTitle.isEmpty {
+                            HStack(spacing: 8) {
+                                AvatarView(url: short.channelAvatarURL, size: 32)
+                                Text(short.channelTitle)
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Text(short.title)
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                    actionRail
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 16)
+                .background(
+                    LinearGradient(colors: [.clear, .black.opacity(0.55)],
+                                   startPoint: .top, endPoint: .bottom)
+                )
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isCurrent { player.togglePlayPause() }
+        }
+        .alert("YTLite", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { alertMessage = nil }
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private var actionRail: some View {
+        VStack(spacing: 20) {
+            railButton(icon: likeState == 1 ? "hand.thumbsup.fill" : "hand.thumbsup",
+                       label: short.likeCountText ?? "いいね") {
+                Task { await toggleLike(1) }
+            }
+            railButton(icon: likeState == 2 ? "hand.thumbsdown.fill" : "hand.thumbsdown",
+                       label: "低評価") {
+                Task { await toggleLike(2) }
+            }
+            railButton(icon: "text.bubble.fill", label: "コメント") {
+                alertMessage = "ショートのコメントは未対応です。"
+            }
+            if let url = URL(string: "https://www.youtube.com/shorts/\(short.id)") {
+                ShareLink(item: url) {
+                    railLabel(icon: "arrowshape.turn.up.right.fill", label: "共有")
+                }
+            }
+            railButton(icon: "ellipsis", label: "") {
+                alertMessage = "この操作は未対応です。"
+            }
+        }
+    }
+
+    private func railButton(icon: String, label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            railLabel(icon: icon, label: label)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func railLabel(icon: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundColor(.white)
+                .frame(width: 48, height: 48)
+                .background(Color.black.opacity(0.45))
+                .clipShape(Circle())
+            if !label.isEmpty {
+                Text(label)
+                    .font(.caption2.bold())
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func toggleLike(_ target: Int) async {
+        guard Settings.hasCookies else {
+            alertMessage = "この操作にはログインが必要です。マイページでCookieを設定してください。"
+            return
+        }
+        let newState = (likeState == target) ? 0 : target
+        let action: InnerTubeData.RateAction =
+            newState == 0 ? .remove : (newState == 1 ? .like : .dislike)
+        if await api.rate(videoID: short.id, action: action) {
+            likeState = newState
+        } else {
+            alertMessage = "操作に失敗しました。"
+        }
+    }
+}

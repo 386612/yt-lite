@@ -23,12 +23,18 @@ struct WatchPage {
     var channel: ChannelItem?
     var upNext: [VideoItem]
     var commentsContinuation: String?
+    /// コメント「時刻に合わせて」並び替え用トークン（弾幕用、取れた場合）
+    var commentsTimedContinuation: String?
+    var isSubscribed: Bool = false
+    /// 0=なし 1=いいね 2=低評価（取れた場合）
+    var likeState: Int = 0
 }
 
 struct ChannelPage {
     var channel: ChannelItem?
     var videos: [VideoItem]
     var continuation: String?
+    var playlists: [PlaylistItem] = []
 }
 
 struct InnerTubeData {
@@ -111,6 +117,13 @@ struct InnerTubeData {
     func comments(continuation: String) async throws -> [CommentItem] {
         let json = try await post("next", body: ["continuation": continuation])
         return ITParse.comments(in: json)
+    }
+
+    /// コメント＋次ページトークン（弾幕の複数ページ取得用）
+    func commentsPage(continuation: String) async throws
+        -> (comments: [CommentItem], continuation: String?) {
+        let json = try await post("next", body: ["continuation": continuation])
+        return (ITParse.comments(in: json), ITParse.feedContinuation(in: json))
     }
 
     // MARK: - チャンネル
@@ -503,8 +516,57 @@ enum ITParse {
             upNext = upNext.filter { $0.id != videoID }
         }
 
+        // コメント数（見出しテキストから数字だけ拾う）
+        if video != nil,
+           let header = findValue(in: json, key: "commentsHeaderRenderer"),
+           let headerText = findText(in: header, key: "countText") {
+            let digits = headerText.filter { $0.isNumber }
+            if let count = Int64(digits) { video?.commentCount = count }
+        }
+
         return WatchPage(video: video, channel: channel, upNext: upNext,
-                         commentsContinuation: commentsToken(in: json))
+                         commentsContinuation: commentsToken(in: json),
+                         commentsTimedContinuation: timedCommentsToken(in: json),
+                         isSubscribed: subscribedState(in: json),
+                         likeState: likeState(in: json))
+    }
+
+    /// subscribeButtonRenderer の subscribed フラグ
+    private static func subscribedState(in json: JDict) -> Bool {
+        if let button = dict(findValue(in: json, key: "subscribeButtonRenderer")),
+           let subscribed = button["subscribed"] as? Bool {
+            return subscribed
+        }
+        return false
+    }
+
+    /// いいね状態（新形式 toggleButtonViewModel の isToggled をベストエフォートで読む）
+    private static func likeState(in json: JDict) -> Int {
+        guard let likeButton = findValue(in: json, key: "likeButtonViewModel") else {
+            return 0
+        }
+        var toggled: Bool?
+        walk(likeButton) { d in
+            if toggled == nil, let value = d["isToggled"] as? Bool {
+                toggled = value
+            }
+        }
+        return (toggled == true) ? 1 : 0
+    }
+
+    /// コメント並び替えメニューから「時刻に合わせて」のトークンを探す
+    private static func timedCommentsToken(in json: JDict) -> String? {
+        var token: String?
+        walk(json) { d in
+            if token != nil { return }
+            guard let item = dict(d["sortFilterSubMenuItemRenderer"]) else { return }
+            let title = text(item["title"]) ?? ""
+            if title.contains("時刻") || title.lowercased().contains("timestamp") {
+                token = feedContinuation(in: item)
+                    ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
+            }
+        }
+        return token
     }
 
     private static func likeCountText(in primary: JDict) -> String? {
@@ -682,5 +744,345 @@ enum ITParse {
         return ChannelPage(channel: hasChannel ? channel : nil,
                            videos: videos(in: json),
                            continuation: feedContinuation(in: json))
+    }
+}
+
+// MARK: - 追加エンドポイント（候補・ショート・通知・操作・アカウント）
+
+extension InnerTubeData {
+
+    // MARK: 検索候補
+
+    /// suggestqueries から検索候補を取る。失敗時は空配列。
+    func suggestions(query: String) async -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              let encoded = trimmed.addingPercentEncoding(
+                withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=ja&q=\(encoded)")
+        else { return [] }
+        var request = URLRequest(url: url)
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        return ITParse.suggestions(from: text)
+    }
+
+    // MARK: ショート
+
+    /// ショートフィード。FEshorts → ホームのショート棚 → 検索フィルタの順に試す。
+    func shorts(continuation: String? = nil) async throws -> FeedPage {
+        if let continuation {
+            let json = try await post("browse", body: ["continuation": continuation])
+            return FeedPage(videos: ITParse.shorts(in: json),
+                            continuation: ITParse.feedContinuation(in: json))
+        }
+        if let json = try? await post("browse", body: ["browseId": "FEshorts"]) {
+            let items = ITParse.shorts(in: json)
+            if !items.isEmpty {
+                return FeedPage(videos: items,
+                                continuation: ITParse.feedContinuation(in: json))
+            }
+        }
+        if let json = try? await post("browse", body: ["browseId": "FEwhat_to_watch"]) {
+            let items = ITParse.shorts(in: json)
+            if !items.isEmpty {
+                return FeedPage(videos: items, continuation: nil)
+            }
+        }
+        // 最終手段: ショート絞り込み検索（params はタイプ=ショートのフィルタ）
+        return try await search(query: "ショート", params: "EgIYAQ==")
+    }
+
+    // MARK: 通知
+
+    func notifications(continuation: String? = nil) async throws -> [NotificationItem] {
+        guard Settings.hasCookies else { throw APIError.loginRequired }
+        var body: [String: Any] = [:]
+        if let continuation {
+            body["continuation"] = continuation
+        } else {
+            body["browseId"] = "FEnotifications"
+        }
+        let json = try await post("browse", body: body)
+        return ITParse.notifications(in: json)
+    }
+
+    // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）
+
+    func playlist(id: String, continuation: String? = nil) async throws -> FeedPage {
+        var body: [String: Any] = [:]
+        if let continuation {
+            body["continuation"] = continuation
+        } else {
+            body["browseId"] = id.hasPrefix("VL") ? id : "VL" + id
+        }
+        let json = try await post("browse", body: body)
+        return FeedPage(videos: ITParse.videos(in: json),
+                        continuation: ITParse.feedContinuation(in: json))
+    }
+
+    /// チャンネルのタブ別取得（ホーム/動画/ショート/ライブ/再生リスト）
+    func channel(id: String, tab: ChannelTab,
+                 continuation: String? = nil) async throws -> ChannelPage {
+        var body: [String: Any] = [:]
+        if let continuation {
+            body["continuation"] = continuation
+        } else {
+            body["browseId"] = id
+            if let params = tab.params { body["params"] = params }
+        }
+        let json = try await post("browse", body: body)
+        var page = ITParse.channelPage(in: json, channelID: id)
+        if tab == .shorts {
+            page.videos = ITParse.shorts(in: json)
+        }
+        if tab == .playlists {
+            page.playlists = ITParse.playlists(in: json)
+        }
+        return page
+    }
+
+    // MARK: 書き込み操作（要Cookie）
+
+    /// いいね/低評価/取り消し。成功したら true。
+    func rate(videoID: String, action: RateAction) async -> Bool {
+        guard Settings.hasCookies else { return false }
+        let endpoint: String
+        switch action {
+        case .like: endpoint = "like/like"
+        case .dislike: endpoint = "like/dislike"
+        case .remove: endpoint = "like/removelike"
+        }
+        return (try? await post(endpoint, body: ["target": ["videoId": videoID]])) != nil
+    }
+
+    enum RateAction { case like, dislike, remove }
+
+    /// チャンネル登録/解除。成功したら true。
+    func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
+        guard Settings.hasCookies, !channelID.isEmpty else { return false }
+        let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
+        return (try? await post(endpoint, body: ["channelIds": [channelID]])) != nil
+    }
+
+    /// 「後で見る」に追加（ベストエフォート）。成功したら true。
+    func saveToWatchLater(videoID: String) async -> Bool {
+        guard Settings.hasCookies else { return false }
+        let body: [String: Any] = [
+            "playlistId": "WL",
+            "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
+        ]
+        return (try? await post("browse/edit_playlist", body: body)) != nil
+    }
+
+    // MARK: アカウント
+
+    /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
+    func account() async -> AccountInfo? {
+        guard Settings.hasCookies else { return nil }
+        guard let json = try? await post("account/account_menu", body: [:]) else {
+            return nil
+        }
+        return ITParse.account(in: json)
+    }
+}
+
+/// チャンネルページのタブ（params は InnerTube のタブ指定子、形状依存のためベストエフォート）
+enum ChannelTab: String, CaseIterable {
+    case home = "ホーム"
+    case videos = "動画"
+    case shorts = "ショート"
+    case live = "ライブ"
+    case playlists = "再生リスト"
+
+    var params: String? {
+        switch self {
+        case .home: return nil
+        case .videos: return "EgZ2aWRlb3PyBgQKAjoA"
+        case .shorts: return "EgZzaG9ydHPyBgUKA5oBAA=="
+        case .live: return "EgdzdHJlYW1z8gYECgJ6AA=="
+        case .playlists: return "EglwbGF5bGlzdHPyBgQKAkIA"
+        }
+    }
+}
+
+// MARK: - 追加パーサー
+
+extension ITParse {
+
+    /// suggestqueries の JSONP 風応答 window.google.ac.h(["q",[["候補",0],...]])
+    static func suggestions(from text: String) -> [String] {
+        guard let start = text.firstIndex(of: "["),
+              let end = text.lastIndex(of: "]"),
+              start < end else { return [] }
+        let jsonText = String(text[start...end])
+        guard let data = jsonText.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              parsed.count > 1,
+              let items = parsed[1] as? [Any] else { return [] }
+        return items.compactMap { item in
+            if let pair = item as? [Any], let word = pair.first as? String {
+                return word
+            }
+            return item as? String
+        }
+    }
+
+    /// ショート項目の収集（reelItemRenderer / shortsLockupViewModel）
+    static func shorts(in json: JDict) -> [VideoItem] {
+        var result: [VideoItem] = []
+        var seen = Set<String>()
+        collectShorts(node: json, into: &result, seen: &seen)
+        return result
+    }
+
+    private static func collectShorts(node: Any?, into result: inout [VideoItem],
+                                      seen: inout Set<String>) {
+        if let d = dict(node) {
+            if let reel = dict(d["reelItemRenderer"]) {
+                if let video = parseReelItem(reel), !seen.contains(video.id) {
+                    seen.insert(video.id)
+                    result.append(video)
+                }
+                return
+            }
+            if let lockup = dict(d["shortsLockupViewModel"]) {
+                if let video = parseShortsLockup(lockup), !seen.contains(video.id) {
+                    seen.insert(video.id)
+                    result.append(video)
+                }
+                return
+            }
+            for value in d.values {
+                collectShorts(node: value, into: &result, seen: &seen)
+            }
+        } else if let a = node as? [Any] {
+            for value in a {
+                collectShorts(node: value, into: &result, seen: &seen)
+            }
+        }
+    }
+
+    private static func parseReelItem(_ r: JDict) -> VideoItem? {
+        guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
+        return VideoItem(
+            id: videoID,
+            title: text(r["headline"]) ?? "",
+            channelID: "",
+            channelTitle: "",
+            thumbnailURL: imageURL(r["thumbnail"]),
+            viewCountText: text(r["viewCountText"])
+        )
+    }
+
+    private static func parseShortsLockup(_ r: JDict) -> VideoItem? {
+        // videoId は onTap の reelWatchEndpoint か entityId 末尾から拾う
+        var videoID: String?
+        if let endpoint = dict(findValue(in: r, key: "reelWatchEndpoint")) {
+            videoID = string(endpoint["videoId"])
+        }
+        if videoID == nil, let entityID = string(r["entityId"]) {
+            // 例: "shorts-shelf-item-VIDEOID"
+            let tail = entityID.split(separator: "-").last.map(String.init)
+            if let tail, tail.count == 11 { videoID = tail }
+        }
+        guard let videoID, videoID.count == 11 else { return nil }
+
+        let overlay = dict(r["overlayMetadata"])
+        let title = text(overlay?["primaryText"]) ?? ""
+        let viewText = text(overlay?["secondaryText"])
+        let thumbnailNode = findValue(in: r["thumbnailViewModel"], key: "image")
+            ?? findValue(in: r, key: "thumbnail")
+        return VideoItem(
+            id: videoID,
+            title: title,
+            channelID: "",
+            channelTitle: "",
+            thumbnailURL: imageURL(thumbnailNode),
+            viewCountText: viewText
+        )
+    }
+
+    /// 通知リスト（notificationRenderer）
+    static func notifications(in json: JDict) -> [NotificationItem] {
+        var result: [NotificationItem] = []
+        var seen = Set<String>()
+        walk(json) { d in
+            guard let r = dict(d["notificationRenderer"]) else { return }
+            let message = text(r["shortMessage"]) ?? text(r["longMessage"]) ?? ""
+            guard !message.isEmpty else { return }
+            let id = string(r["notificationId"]) ?? message
+            guard !seen.contains(id) else { return }
+            seen.insert(id)
+
+            var videoID: String?
+            if let watch = dict(findValue(in: r["navigationEndpoint"],
+                                          key: "watchEndpoint")) {
+                videoID = string(watch["videoId"])
+            }
+            result.append(NotificationItem(
+                id: id,
+                message: message,
+                timeText: text(r["sentTimeText"]),
+                thumbnailURL: imageURL(r["thumbnail"]),
+                videoID: videoID,
+                channelID: channelID(in: r),
+                isUnread: (r["read"] as? Bool) == false
+            ))
+        }
+        return result
+    }
+
+    /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer / lockup）
+    static func playlists(in json: JDict) -> [PlaylistItem] {
+        var result: [PlaylistItem] = []
+        var seen = Set<String>()
+        walk(json) { d in
+            for key in ["gridPlaylistRenderer", "playlistRenderer"] {
+                guard let r = dict(d[key]),
+                      let playlistID = string(r["playlistId"]),
+                      !seen.contains(playlistID) else { continue }
+                seen.insert(playlistID)
+                result.append(PlaylistItem(
+                    id: playlistID,
+                    title: text(r["title"]) ?? "",
+                    videoCountText: text(r["videoCountShortText"])
+                        ?? text(r["videoCountText"]),
+                    thumbnailURL: imageURL(r["thumbnail"])
+                        ?? imageURL(findValue(in: r["thumbnails"], key: "thumbnails"))
+                ))
+            }
+            if let lockup = dict(d["lockupViewModel"]),
+               let contentType = string(lockup["contentType"]),
+               contentType.contains("PLAYLIST"),
+               let playlistID = string(lockup["contentId"]),
+               !seen.contains(playlistID) {
+                seen.insert(playlistID)
+                let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
+                result.append(PlaylistItem(
+                    id: playlistID,
+                    title: text(metadata?["title"]) ?? "",
+                    videoCountText: nil,
+                    thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
+                                                      key: "image"))
+                ))
+            }
+        }
+        return result
+    }
+
+    /// アカウント情報（activeAccountHeaderRenderer）
+    static func account(in json: JDict) -> AccountInfo? {
+        guard let header = dict(findValue(in: json,
+                                          key: "activeAccountHeaderRenderer"))
+        else { return nil }
+        let name = text(header["accountName"]) ?? ""
+        guard !name.isEmpty else { return nil }
+        return AccountInfo(
+            name: name,
+            handle: text(header["channelHandle"]),
+            avatarURL: imageURL(header["accountPhoto"])
+        )
     }
 }

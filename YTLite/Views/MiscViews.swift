@@ -1,44 +1,57 @@
 import SwiftUI
 
-// MARK: - プレースホルダ系タブ
+// MARK: - 作成シート（＋ボタン、公式方式）
 
-struct ShortsPlaceholderView: View {
+struct CreateSheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var alertMessage: String?
+
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 12) {
-                Image(systemName: "bolt.square")
-                    .font(.largeTitle)
-                    .foregroundColor(.gray)
-                Text("ショートは未実装です")
-                    .font(.headline)
-                    .foregroundColor(.white)
-                Text("InnerTube のショートフィード対応は後段で検討します。")
-                    .font(.footnote)
-                    .foregroundColor(.gray)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 40)
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            Text("作成")
+                .font(.headline)
+                .foregroundColor(.white)
+                .padding(.horizontal, 20)
+                .padding(.top, 20)
+                .padding(.bottom, 12)
+
+            createRow(icon: "bolt.fill", label: "ショート動画を作成")
+            createRow(icon: "arrow.up.circle", label: "動画をアップロード")
+            createRow(icon: "dot.radiowaves.left.and.right", label: "ライブ配信を開始")
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(YTColor.background)
+        .preferredColorScheme(.dark)
+        .alert("YTLite", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { alertMessage = nil }
+        } message: {
+            Text(alertMessage ?? "")
         }
     }
-}
 
-struct CreatePlaceholderView: View {
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 12) {
-                Image(systemName: "plus.circle")
-                    .font(.largeTitle)
-                    .foregroundColor(.gray)
-                Text("作成は未実装です")
-                    .font(.headline)
+    private func createRow(icon: String, label: String) -> some View {
+        Button {
+            alertMessage = "「\(label)」は未対応です。"
+        } label: {
+            HStack(spacing: 18) {
+                Image(systemName: icon)
+                    .font(.title3)
                     .foregroundColor(.white)
-                Text("アップロードには対応していません。")
-                    .font(.footnote)
-                    .foregroundColor(.gray)
+                    .frame(width: 28)
+                Text(label)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                Spacer()
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -46,6 +59,7 @@ struct CreatePlaceholderView: View {
 
 struct SubscriptionsView: View {
     @Binding var selectedTab: Int
+    @EnvironmentObject private var session: PlaybackSession
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
     @State private var isLoading = false
@@ -63,20 +77,22 @@ struct SubscriptionsView: View {
                         .font(.title3.bold())
                         .foregroundColor(.white)
                     Spacer()
+                    Button {
+                        path.append(.notifications)
+                    } label: {
+                        Image(systemName: "bell")
+                            .foregroundColor(.white)
+                            .font(.title3)
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 content
             }
-            .background(Color.black)
+            .background(YTColor.background)
             .navigationBarHidden(true)
             .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .video(let video):
-                    VideoView(video: video, path: $path)
-                case .channel(let channelID):
-                    ChannelView(channelID: channelID, path: $path)
-                }
+                RouteDestination(route: route, path: $path)
             }
             .task {
                 if Settings.hasCookies && videos.isEmpty { await load() }
@@ -102,7 +118,7 @@ struct SubscriptionsView: View {
                     .foregroundColor(.white)
                 Text("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページでCookieを貼り付けてください。")
                     .font(.footnote)
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 40)
                 Button("マイページで設定する") { selectedTab = 4 }
@@ -132,7 +148,7 @@ struct SubscriptionsView: View {
                             path.append(.channel(video.channelID))
                         }
                         .contentShape(Rectangle())
-                        .onTapGesture { path.append(.video(video)) }
+                        .onTapGesture { session.open(video) }
                         .onAppear {
                             if video.id == videos.last?.id {
                                 Task { await loadMore() }
@@ -178,17 +194,19 @@ struct SubscriptionsView: View {
     }
 }
 
-// MARK: - 履歴
+// MARK: - 動画リスト画面（履歴・再生リスト共通）
 
-struct HistoryView: View {
+struct VideoListView: View {
+    let title: String
     @Binding var path: [Route]
+    var fetch: (String?) async throws -> FeedPage
+
+    @EnvironmentObject private var session: PlaybackSession
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
     @State private var isLoading = true
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
-
-    private let api = InnerTubeData()
 
     var body: some View {
         Group {
@@ -200,13 +218,18 @@ struct HistoryView: View {
                     Task { await load() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if videos.isEmpty {
+                Text("動画がありません")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 14) {
                         ForEach(videos) { video in
                             VideoRowView(video: video)
                                 .contentShape(Rectangle())
-                                .onTapGesture { path.append(.video(video)) }
+                                .onTapGesture { session.open(video) }
                                 .onAppear {
                                     if video.id == videos.last?.id {
                                         Task { await loadMore() }
@@ -220,12 +243,13 @@ struct HistoryView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                .refreshable { await load() }
             }
         }
-        .background(Color.black)
-        .navigationTitle("履歴")
+        .background(YTColor.background)
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(Color.black, for: .navigationBar)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await load() }
     }
 
@@ -234,7 +258,7 @@ struct HistoryView: View {
         errorMessage = nil
         continuation = nil
         do {
-            let page = try await api.history()
+            let page = try await fetch(nil)
             videos = page.videos
             continuation = page.continuation
         } catch {
@@ -247,7 +271,7 @@ struct HistoryView: View {
     private func loadMore() async {
         guard let token = continuation, !isLoadingMore, !isLoading else { return }
         isLoadingMore = true
-        if let page = try? await api.history(continuation: token) {
+        if let page = try? await fetch(token) {
             let known = Set(videos.map(\.id))
             videos += page.videos.filter { !known.contains($0.id) }
             continuation = page.continuation
@@ -258,50 +282,411 @@ struct HistoryView: View {
     }
 }
 
-// MARK: - マイページ（設定）
+struct HistoryView: View {
+    @Binding var path: [Route]
+    private let api = InnerTubeData()
+
+    var body: some View {
+        VideoListView(title: "履歴", path: $path) { continuation in
+            try await api.history(continuation: continuation)
+        }
+    }
+}
+
+struct PlaylistView: View {
+    let playlistID: String
+    let title: String
+    @Binding var path: [Route]
+    private let api = InnerTubeData()
+
+    var body: some View {
+        VideoListView(title: title, path: $path) { continuation in
+            try await api.playlist(id: playlistID, continuation: continuation)
+        }
+    }
+}
+
+// MARK: - 通知
+
+struct NotificationsView: View {
+    @Binding var path: [Route]
+    @EnvironmentObject private var session: PlaybackSession
+    @State private var notifications: [NotificationItem] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+
+    private let api = InnerTubeData()
+
+    var body: some View {
+        Group {
+            if !Settings.hasCookies {
+                VStack(spacing: 14) {
+                    Image(systemName: "bell")
+                        .font(.largeTitle)
+                        .foregroundColor(.gray)
+                    Text("通知")
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    Text("ログインすると通知がここに表示されます。\nマイページでCookieを貼り付けてください。")
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isLoading && notifications.isEmpty {
+                ProgressView().tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, notifications.isEmpty {
+                ErrorStateView(message: errorMessage) {
+                    Task { await load() }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if notifications.isEmpty {
+                Text("通知はありません")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(notifications) { notification in
+                            notificationRow(notification)
+                            Divider().background(YTColor.divider)
+                                .padding(.leading, 16)
+                        }
+                    }
+                }
+                .refreshable { await load() }
+            }
+        }
+        .background(YTColor.background)
+        .navigationTitle("通知")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .task { await load() }
+    }
+
+    private func notificationRow(_ notification: NotificationItem) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Circle()
+                .fill(notification.isUnread ? Color.blue : Color.clear)
+                .frame(width: 6, height: 6)
+                .padding(.top, 6)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(notification.message)
+                    .font(.footnote)
+                    .foregroundColor(.white)
+                    .lineLimit(3)
+                if let time = notification.timeText {
+                    Text(time)
+                        .font(.caption2)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+            }
+            Spacer(minLength: 0)
+            AsyncImage(url: notification.thumbnailURL) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().aspectRatio(contentMode: .fill)
+                default:
+                    Rectangle().fill(YTColor.placeholder)
+                }
+            }
+            .frame(width: 86, height: 48)
+            .clipped()
+            .cornerRadius(6)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let videoID = notification.videoID {
+                session.open(VideoItem(id: videoID, title: "",
+                                       channelID: notification.channelID ?? "",
+                                       channelTitle: ""))
+            } else if let channelID = notification.channelID {
+                path.append(.channel(channelID))
+            }
+        }
+    }
+
+    private func load() async {
+        guard Settings.hasCookies else {
+            isLoading = false
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        do {
+            notifications = try await api.notifications()
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isLoading = false
+    }
+}
+
+// MARK: - マイページ（公式レイアウト寄せ）
 
 struct MyPageView: View {
-    @State private var cookieInput = Settings.cookies
-    @State private var savedMessage: String?
+    @EnvironmentObject private var session: PlaybackSession
     @State private var path: [Route] = []
+    @State private var account: AccountInfo?
+    @State private var historyPreview: [VideoItem] = []
+    @State private var showSettings = false
+    @State private var alertMessage: String?
+
+    private let api = InnerTubeData()
 
     var body: some View {
         NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    accountHeader
+                    if Settings.hasCookies {
+                        historySection
+                        librarySection
+                    } else {
+                        loginPrompt
+                    }
+                    settingsSection
+                }
+                .padding(.bottom, 24)
+            }
+            .background(YTColor.background)
+            .navigationBarHidden(true)
+            .navigationDestination(for: Route.self) { route in
+                RouteDestination(route: route, path: $path)
+            }
+            .task { await loadAccount() }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheetView {
+                    Task { await loadAccount() }
+                }
+            }
+            .alert("YTLite", isPresented: Binding(
+                get: { alertMessage != nil },
+                set: { if !$0 { alertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { alertMessage = nil }
+            } message: {
+                Text(alertMessage ?? "")
+            }
+        }
+    }
+
+    private var accountHeader: some View {
+        HStack(spacing: 14) {
+            AvatarView(url: account?.avatarURL, size: 64)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(account?.name
+                     ?? (Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト"))
+                    .font(.title3.bold())
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                if let handle = account?.handle {
+                    Text(handle)
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                Text(Settings.hasCookies
+                     ? "チャンネルを表示"
+                     : "Cookieを設定すると登録チャンネル・履歴が使えます")
+                    .font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+            Spacer()
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.title3)
+                    .foregroundColor(.white)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+    }
+
+    private var loginPrompt: some View {
+        VStack(spacing: 12) {
+            Text("ログインすると、登録チャンネル・履歴・通知が使えます。")
+                .font(.footnote)
+                .foregroundColor(YTColor.secondaryText)
+                .multilineTextAlignment(.center)
+            Button("Cookieを設定する") { showSettings = true }
+                .font(.subheadline.bold())
+                .foregroundColor(.black)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
+                .background(Color.white)
+                .cornerRadius(20)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("履歴")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                Spacer()
+                Button("すべて表示") { path.append(.history) }
+                    .font(.footnote.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(YTColor.surface)
+                    .cornerRadius(16)
+            }
+            .padding(.horizontal, 16)
+
+            if historyPreview.isEmpty {
+                Text("履歴がありません")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .padding(.horizontal, 16)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(historyPreview) { video in
+                            VStack(alignment: .leading, spacing: 4) {
+                                ZStack(alignment: .bottomTrailing) {
+                                    AsyncImage(url: video.thumbnailURL) { phase in
+                                        switch phase {
+                                        case .success(let image):
+                                            image.resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                        default:
+                                            Rectangle().fill(YTColor.placeholder)
+                                        }
+                                    }
+                                    .frame(width: 160, height: 90)
+                                    .clipped()
+                                    .cornerRadius(8)
+                                    if let duration = video.durationText
+                                        ?? Format.duration(video.durationSeconds) {
+                                        Text(duration)
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.black.opacity(0.8))
+                                            .cornerRadius(4)
+                                            .padding(4)
+                                    }
+                                }
+                                Text(video.title)
+                                    .font(.caption)
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .frame(width: 160, alignment: .leading)
+                                Text(video.channelTitle)
+                                    .font(.caption2)
+                                    .foregroundColor(YTColor.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { session.open(video) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var librarySection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("再生リスト")
+                .font(.headline)
+                .foregroundColor(.white)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 4)
+
+            libraryRow(icon: "clock", label: "後で見る") {
+                path.append(.playlist(id: "WL", title: "後で見る"))
+            }
+            libraryRow(icon: "hand.thumbsup", label: "高く評価した動画") {
+                path.append(.playlist(id: "LL", title: "高く評価した動画"))
+            }
+            libraryRow(icon: "arrow.down.to.line", label: "オフライン") {
+                alertMessage = "オフライン保存は未対応です。"
+            }
+            libraryRow(icon: "play.rectangle", label: "自分の動画") {
+                alertMessage = "未対応です。"
+            }
+        }
+    }
+
+    private func libraryRow(icon: String, label: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 18) {
+                Image(systemName: icon)
+                    .font(.title3)
+                    .foregroundColor(.white)
+                    .frame(width: 28)
+                Text(label)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var settingsSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Divider().background(YTColor.divider)
+                .padding(.vertical, 8)
+            libraryRow(icon: "gearshape", label: "設定") {
+                showSettings = true
+            }
+            Text("YTLite 0.3.0 — データ取得・再生ともInnerTube（非公式）の軽量クライアント。個人利用向け。")
+                .font(.caption2)
+                .foregroundColor(YTColor.secondaryText)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+        }
+    }
+
+    private func loadAccount() async {
+        account = await api.account()
+        if Settings.hasCookies {
+            if let page = try? await api.history() {
+                historyPreview = Array(page.videos.prefix(10))
+            }
+        } else {
+            historyPreview = []
+        }
+    }
+}
+
+// MARK: - 設定シート（Cookie管理）
+
+struct SettingsSheetView: View {
+    var onChange: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var cookieInput = Settings.cookies
+    @State private var savedMessage: String?
+
+    var body: some View {
+        NavigationStack {
             Form {
-                Section {
-                    HStack(spacing: 14) {
-                        Circle()
-                            .fill(Color(white: 0.25))
-                            .frame(width: 56, height: 56)
-                            .overlay(
-                                Image(systemName: "person.fill")
-                                    .foregroundColor(.gray)
-                                    .font(.title2)
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト")
-                                .font(.headline)
-                                .foregroundColor(.white)
-                            Text(Settings.hasCookies
-                                 ? "登録チャンネル・履歴が使えます"
-                                 : "Cookieを設定すると登録チャンネル・履歴が使えます")
-                                .font(.caption)
-                                .foregroundColor(.gray)
-                        }
-                    }
-                    .listRowBackground(Color.black)
-                }
-
-                if Settings.hasCookies {
-                    Section {
-                        NavigationLink {
-                            HistoryView(path: $path)
-                        } label: {
-                            Label("履歴", systemImage: "clock.arrow.circlepath")
-                        }
-                    }
-                }
-
                 Section("ログイン（Cookie）") {
                     TextField("Cookie文字列を貼り付け", text: $cookieInput, axis: .vertical)
                         .lineLimit(3...6)
@@ -312,14 +697,16 @@ struct MyPageView: View {
                         Settings.cookies = cookieInput
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         savedMessage = Settings.hasCookies
-                            ? "保存しました。登録チャンネルタブで読み込みます。"
+                            ? "保存しました。"
                             : "Cookieを削除しました。"
+                        onChange()
                     }
                     if Settings.hasCookies {
                         Button("ログアウト（Cookie削除）", role: .destructive) {
                             Settings.cookies = ""
                             cookieInput = ""
                             savedMessage = "Cookieを削除しました。"
+                            onChange()
                         }
                     }
                     if let savedMessage {
@@ -335,26 +722,33 @@ struct MyPageView: View {
                         .foregroundColor(.orange)
                 }
 
+                Section("再生") {
+                    Toggle("弾幕コメントをデフォルトで表示",
+                           isOn: Binding(
+                               get: { Settings.danmakuEnabled },
+                               set: { Settings.danmakuEnabled = $0 }
+                           ))
+                }
+
                 Section("このアプリについて") {
-                    LabeledContent("バージョン", value: "0.2.0")
+                    LabeledContent("バージョン", value: "0.3.0")
                     Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。APIキーは不要です。個人利用向け。")
                         .font(.caption)
                         .foregroundColor(.gray)
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Color.black)
-            .navigationTitle("マイページ")
+            .background(YTColor.background)
+            .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(Color.black, for: .navigationBar)
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .video(let video):
-                    VideoView(video: video, path: $path)
-                case .channel(let channelID):
-                    ChannelView(channelID: channelID, path: $path)
+            .toolbarBackground(YTColor.background, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完了") { dismiss() }
+                        .foregroundColor(.white)
                 }
             }
         }
+        .preferredColorScheme(.dark)
     }
 }

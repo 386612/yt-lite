@@ -19,7 +19,7 @@ struct VideoCardView: View {
                 case .success(let image):
                     image.resizable().aspectRatio(contentMode: .fill)
                 default:
-                    Rectangle().fill(Color(white: 0.15))
+                    Rectangle().fill(YTColor.placeholder)
                 }
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -74,17 +74,31 @@ struct VideoCardView: View {
                     .multilineTextAlignment(.leading)
                 Text(metaLine)
                     .font(.caption)
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 0)
 
-            Image(systemName: "ellipsis")
-                .rotationEffect(.degrees(90))
-                .foregroundColor(.white)
-                .font(.footnote)
-                .padding(.top, 4)
+            Menu {
+                Button {
+                    Task { _ = await InnerTubeData().saveToWatchLater(videoID: video.id) }
+                } label: {
+                    Label("後で見るに保存", systemImage: "clock")
+                }
+                if let url = URL(string: "https://www.youtube.com/watch?v=\(video.id)") {
+                    ShareLink(item: url) {
+                        Label("共有", systemImage: "arrowshape.turn.up.right")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .foregroundColor(.white)
+                    .font(.footnote)
+                    .padding(.top, 4)
+                    .padding(.leading, 8)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -110,7 +124,7 @@ struct VideoRowView: View {
                     case .success(let image):
                         image.resizable().aspectRatio(contentMode: .fill)
                     default:
-                        Rectangle().fill(Color(white: 0.15))
+                        Rectangle().fill(YTColor.placeholder)
                     }
                 }
                 .frame(width: 160, height: 90)
@@ -146,7 +160,7 @@ struct VideoRowView: View {
                     .multilineTextAlignment(.leading)
                 Text(metaLine)
                     .font(.caption2)
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                     .lineLimit(2)
             }
 

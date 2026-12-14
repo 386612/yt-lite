@@ -4,6 +4,8 @@ import SwiftUI
 /// カテゴリチップは固定クエリ検索で代替。
 struct HomeView: View {
     @Binding var selectedTab: Int
+    @EnvironmentObject private var session: PlaybackSession
+    @State private var account: AccountInfo?
     @State private var videos: [VideoItem] = []
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -36,21 +38,17 @@ struct HomeView: View {
                 chipsRow
                 content
             }
-            .background(Color.black)
+            .background(YTColor.background)
             .navigationBarHidden(true)
             .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .video(let video):
-                    VideoView(video: video, path: $path)
-                case .channel(let channelID):
-                    ChannelView(channelID: channelID, path: $path)
-                }
+                RouteDestination(route: route, path: $path)
             }
             .fullScreenCover(isPresented: $showSearch) {
                 SearchView(path: $path)
             }
             .task {
                 if videos.isEmpty { await load() }
+                if account == nil { account = await api.account() }
             }
         }
     }
@@ -70,13 +68,22 @@ struct HomeView: View {
             Spacer()
             Image(systemName: "airplayvideo")
                 .foregroundColor(.white)
-            Image(systemName: "bell")
-                .foregroundColor(.white)
+            Button {
+                path.append(.notifications)
+            } label: {
+                Image(systemName: "bell")
+                    .foregroundColor(.white)
+            }
             Button {
                 showSearch = true
             } label: {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(.white)
+            }
+            Button {
+                selectedTab = 4
+            } label: {
+                AvatarView(url: account?.avatarURL, size: 28)
             }
         }
         .font(.title3)
@@ -99,7 +106,7 @@ struct HomeView: View {
                             .padding(.vertical, 7)
                             .background(selectedChip == chip.name
                                         ? Color.white
-                                        : Color(white: 0.16))
+                                        : YTColor.surface))
                             .cornerRadius(8)
                     }
                 }
@@ -131,7 +138,7 @@ struct HomeView: View {
                             path.append(.channel(video.channelID))
                         }
                         .contentShape(Rectangle())
-                        .onTapGesture { path.append(.video(video)) }
+                        .onTapGesture { session.open(video) }
                         .onAppear {
                             if video.id == videos.last?.id {
                                 Task { await loadMore() }
