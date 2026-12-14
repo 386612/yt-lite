@@ -197,3 +197,37 @@ enum Route: Hashable {
     case playlist(id: String, title: String)
     case history
 }
+
+
+/// 動画チャプター（概要欄タイムスタンプから生成）
+struct Chapter: Identifiable, Hashable {
+    var start: Double
+    var title: String
+    var id: Double { start }
+
+    /// 概要欄テキストから「0:00 タイトル」形式を抽出（公式と同じく2件以上で有効）
+    static func parse(from description: String) -> [Chapter] {
+        var chapters: [Chapter] = []
+        for line in description.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(separator: " ", maxSplits: 1,
+                                      omittingEmptySubsequences: true)
+            guard parts.count == 2 else { continue }
+            let stamp = String(parts[0]).trimmingCharacters(
+                in: CharacterSet(charactersIn: "()[]"))
+            let segments = stamp.split(separator: ":")
+            guard segments.count == 2 || segments.count == 3,
+                  segments.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { continue }
+            let values = segments.compactMap { Int($0) }
+            guard values.count == segments.count else { continue }
+            let seconds = values.reduce(0) { $0 * 60 + $1 }
+            let title = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            guard !title.isEmpty else { continue }
+            chapters.append(Chapter(start: Double(seconds), title: title))
+        }
+        chapters.sort { $0.start < $1.start }
+        // 公式は先頭が0:00で複数ある場合のみチャプターとして扱う
+        guard chapters.count >= 2, chapters.first?.start == 0 else { return [] }
+        return chapters
+    }
+}

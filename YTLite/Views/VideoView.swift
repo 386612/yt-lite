@@ -31,6 +31,8 @@ struct VideoView: View {
             PlayerView(
                 controller: session.player,
                 onMinimize: { session.minimize() },
+                nextVideo: upNext.first,
+                onOpenNext: { session.open($0) },
                 danmakuEnabled: $danmakuOn,
                 danmakuOverlay: danmakuOn
                     ? AnyView(DanmakuOverlayView(danmaku: danmaku,
@@ -364,6 +366,11 @@ struct VideoView: View {
             channel = fetchedChannel
         }
         upNext = page.upNext
+        // チャプター（概要欄タイムスタンプ）
+        let description = page.video?.descriptionText ?? video.descriptionText
+        if session.player.currentVideoID == video.id {
+            session.player.chapters = Chapter.parse(from: description)
+        }
         isSubscribed = page.isSubscribed
         likeState = page.likeState
         commentsToken = page.commentsContinuation

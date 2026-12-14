@@ -13,6 +13,16 @@ final class PlayerController: ObservableObject {
     @Published var duration: Double = 0
     @Published var errorMessage: String?
     @Published var rate: Float = 1.0
+    @Published var qualities: [InnerTube.QualityOption] = []
+    @Published var selectedQualityHeight: Int? = nil // nil=自動
+    @Published var captionTracks: [InnerTube.CaptionTrackInfo] = []
+    @Published var selectedCaptionID: String? = nil // nil=字幕OFF
+    @Published var currentCaption: String? = nil
+    @Published var chapters: [Chapter] = []
+    @Published var ended = false
+    @Published var premiereDate: Date? = nil
+    @Published var isUpcoming = false
+    private var captionCues: [InnerTube.CaptionCue] = []
 
     let player = AVPlayer()
     private var timeObserver: Any?
@@ -42,18 +52,24 @@ final class PlayerController: ObservableObject {
                     self.duration = d.isFinite ? d : 0
                 }
                 self.isPlaying = self.player.rate > 0
+                self.updateCaption(at: self.currentTime)
             }
         }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
         ) { [weak self] note in
             Task { @MainActor [weak self] in
-                guard let self, self.loopEnabled,
+                guard let self,
                       let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem else { return }
-                self.player.seek(to: .zero)
-                self.player.play()
-                self.applyRate()
+                if self.loopEnabled {
+                    self.player.seek(to: .zero)
+                    self.player.play()
+                    self.applyRate()
+                } else {
+                    self.ended = true
+                    self.isPlaying = false
+                }
             }
         }
     }
@@ -68,6 +84,24 @@ final class PlayerController: ObservableObject {
         errorMessage = nil
         currentTime = 0
         duration = 0
+        ended = false
+        chapters = []
+        qualities = []
+        captionTracks = []
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = nil
+        premiereDate = nil
+        isUpcoming = false
+        Task {
+            if let info = await InnerTube.playbackInfo(videoID: videoID),
+               currentVideoID == videoID {
+                qualities = info.qualities
+                captionTracks = info.captionTracks
+                premiereDate = info.premiereDate
+                isUpcoming = info.isUpcoming
+            }
+        }
         candidates = []
         candidateIndex = 0
         loadGeneration += 1
@@ -122,6 +156,7 @@ final class PlayerController: ObservableObject {
             ])
         }
         let item = AVPlayerItem(asset: asset)
+        applyQuality(to: item)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
@@ -163,7 +198,78 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    func setQuality(height: Int?) {
+        selectedQualityHeight = height
+        if let item = player.currentItem {
+            applyQuality(to: item)
+        }
+    }
+
+    private func applyQuality(to item: AVPlayerItem) {
+        if let height = selectedQualityHeight {
+            item.preferredMaximumResolution = CGSize(
+                width: CGFloat(height) * 16.0 / 9.0, height: CGFloat(height))
+            if let quality = qualities.first(where: { $0.height == height }),
+               quality.bitrate > 0 {
+                item.preferredPeakBitRate = Double(quality.bitrate) * 1.3
+            } else {
+                item.preferredPeakBitRate = 0
+            }
+        } else {
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
+        }
+    }
+
+    func selectCaption(_ track: InnerTube.CaptionTrackInfo?) {
+        selectedCaptionID = track?.id
+        captionCues = []
+        currentCaption = nil
+        guard let track else { return }
+        let videoID = currentVideoID
+        Task {
+            let cues = await InnerTube.captionCues(track: track)
+            guard currentVideoID == videoID, selectedCaptionID == track.id else { return }
+            captionCues = cues
+            updateCaption(at: currentTime)
+        }
+    }
+
+    private func updateCaption(at time: Double) {
+        guard selectedCaptionID != nil else {
+            if currentCaption != nil { currentCaption = nil }
+            return
+        }
+        let cue = captionCues.last { $0.start <= time && time < $0.end }
+        if cue?.text != currentCaption {
+            currentCaption = cue?.text
+        }
+    }
+
+    var currentChapter: Chapter? {
+        chapters.last { $0.start <= currentTime }
+    }
+
+    /// ダウンロード済みファイルのオフライン再生
+    func loadFile(url: URL, videoID: String) {
+        loadGeneration += 1
+        currentVideoID = videoID
+        isLoading = false
+        errorMessage = nil
+        ended = false
+        currentTime = 0
+        duration = 0
+        let item = AVPlayerItem(url: url)
+        applyQuality(to: item)
+        player.replaceCurrentItem(with: item)
+        play()
+    }
+
     func play() {
+        if ended {
+            ended = false
+            player.seek(to: .zero)
+        }
         player.play()
         applyRate()
         isPlaying = true
@@ -190,6 +296,7 @@ final class PlayerController: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        ended = false
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
         currentTime = seconds
@@ -291,6 +398,8 @@ struct PlayerLayerView: UIViewRepresentable {
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
     var onMinimize: (() -> Void)? = nil
+    var nextVideo: VideoItem? = nil
+    var onOpenNext: ((VideoItem) -> Void)? = nil
     var danmakuEnabled: Binding<Bool>? = nil
     var danmakuOverlay: AnyView? = nil
 
@@ -322,6 +431,80 @@ struct PlayerView: View {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.4)
+            }
+
+            // 字幕
+            if let caption = controller.currentCaption {
+                VStack {
+                    Spacer()
+                    Text(caption)
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(4)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, showControls ? 44 : 12)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // プレミア待機画面
+            if controller.isUpcoming {
+                VStack(spacing: 8) {
+                    Image(systemName: "clock")
+                        .font(.largeTitle)
+                    Text("プレミア公開はまだ始まっていません")
+                        .font(.subheadline.bold())
+                    if let date = controller.premiereDate {
+                        Text("開始予定: \(date.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.footnote)
+                    }
+                }
+                .foregroundColor(.white)
+                .padding()
+            }
+
+            // 終了画面（次の動画カード、公式風）
+            if controller.ended, let nextVideo {
+                ZStack {
+                    Color.black.opacity(0.65)
+                    HStack(spacing: 16) {
+                        Button {
+                            controller.play()
+                        } label: {
+                            VStack(spacing: 6) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.title)
+                                Text("もう一度見る")
+                                    .font(.caption)
+                            }
+                            .foregroundColor(.white)
+                        }
+                        Button {
+                            onOpenNext?(nextVideo)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                CachedImage(url: nextVideo.thumbnailURL)
+                                    .frame(width: 168, height: 94)
+                                    .clipped()
+                                    .cornerRadius(8)
+                                Text(nextVideo.title)
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Text("次の動画")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                            .frame(width: 168)
+                        }
+                    }
+                    .padding()
+                }
             }
 
             if let error = controller.errorMessage {
@@ -470,6 +653,16 @@ struct PlayerView: View {
 
                 Spacer()
 
+                if let chapter = controller.currentChapter {
+                    HStack {
+                        Text(chapter.title)
+                            .font(.caption.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                }
                 HStack(spacing: 8) {
                     Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime))
                         .font(.caption2.monospacedDigit())
@@ -526,7 +719,70 @@ struct PlayerView: View {
                 Label("再生速度（\(speedLabel(controller.rate))）",
                       systemImage: "gauge.with.dots.needle.50percent")
             }
-            Label("画質: 自動（HLS）", systemImage: "slider.horizontal.3")
+            Menu {
+                Button {
+                    controller.setQuality(height: nil)
+                } label: {
+                    if controller.selectedQualityHeight == nil {
+                        Label("自動", systemImage: "checkmark")
+                    } else {
+                        Text("自動")
+                    }
+                }
+                ForEach(controller.qualities) { quality in
+                    Button {
+                        controller.setQuality(height: quality.height)
+                    } label: {
+                        if controller.selectedQualityHeight == quality.height {
+                            Label(quality.label, systemImage: "checkmark")
+                        } else {
+                            Text(quality.label)
+                        }
+                    }
+                }
+            } label: {
+                Label("画質（\(controller.selectedQualityHeight.map { "\($0)p" } ?? "自動")）",
+                      systemImage: "slider.horizontal.3")
+            }
+            if !controller.captionTracks.isEmpty {
+                Menu {
+                    Button {
+                        controller.selectCaption(nil)
+                    } label: {
+                        if controller.selectedCaptionID == nil {
+                            Label("オフ", systemImage: "checkmark")
+                        } else {
+                            Text("オフ")
+                        }
+                    }
+                    ForEach(controller.captionTracks) { track in
+                        Button {
+                            controller.selectCaption(track)
+                        } label: {
+                            if controller.selectedCaptionID == track.id {
+                                Label(track.label, systemImage: "checkmark")
+                            } else {
+                                Text(track.label)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("字幕", systemImage: "captions.bubble")
+                }
+            }
+            if !controller.chapters.isEmpty {
+                Menu {
+                    ForEach(controller.chapters) { chapter in
+                        Button {
+                            controller.seek(to: chapter.start)
+                        } label: {
+                            Text("\(Format.timeLabel(chapter.start)) \(chapter.title)")
+                        }
+                    }
+                } label: {
+                    Label("チャプター", systemImage: "list.bullet")
+                }
+            }
             if let danmakuEnabled {
                 Toggle(isOn: danmakuEnabled) {
                     Label("弾幕コメント", systemImage: "text.bubble")
@@ -559,6 +815,23 @@ struct FullscreenPlayerView: View {
 
             if controller.isLoading {
                 ProgressView().tint(.white).scaleEffect(1.4)
+            }
+
+            if let caption = controller.currentCaption {
+                VStack {
+                    Spacer()
+                    Text(caption)
+                        .font(.headline.bold())
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(4)
+                        .padding(.horizontal, 32)
+                        .padding(.bottom, showControls ? 56 : 16)
+                }
+                .allowsHitTesting(false)
             }
 
             if showControls {
