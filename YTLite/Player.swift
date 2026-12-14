@@ -18,7 +18,9 @@ final class PlayerController: ObservableObject {
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var candidates: [URL] = []
+    private var attempts: [(url: URL, proxied: Bool)] = []
     private var streamLoader: StreamProxyLoader?
+    private var lastLoaderStatus: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
     private(set) var currentVideoID: String?
@@ -75,6 +77,8 @@ final class PlayerController: ObservableObject {
                 let urls = try await InnerTube.resolveStreamURLs(videoID: videoID)
                 guard generation == loadGeneration, currentVideoID == videoID else { return }
                 candidates = urls
+                // プロキシ経由を全部試してから、直fetchも試す
+                attempts = urls.map { ($0, true) } + urls.map { ($0, false) }
                 startCandidate(autoplay: autoplay, generation: generation)
             } catch {
                 guard generation == loadGeneration, currentVideoID == videoID else { return }
@@ -87,20 +91,35 @@ final class PlayerController: ObservableObject {
 
     /// 候補URLで再生開始。アイテムが失敗したら次の候補へ自動で切り替える。
     private func startCandidate(autoplay: Bool, generation: Int) {
-        guard candidateIndex < candidates.count else {
+        guard candidateIndex < attempts.count else {
             isLoading = false
             if errorMessage == nil {
                 errorMessage = "再生できませんでした（ストリーム取得は成功、再生開始に失敗）"
             }
             return
         }
-        let url = candidates[candidateIndex]
-        // AVPlayer 直fetchだと googlevideo に弾かれるため、
-        // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
-        let loader = StreamProxyLoader()
-        streamLoader = loader
-        let asset = AVURLAsset(url: StreamProxyLoader.proxied(url))
-        asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
+        let attempt = attempts[candidateIndex]
+        let asset: AVURLAsset
+        if attempt.proxied {
+            // AVPlayer 直fetchだと googlevideo に弾かれるため、
+            // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
+            let loader = StreamProxyLoader()
+            loader.onStatus = { [weak self] status in
+                Task { @MainActor [weak self] in
+                    self?.lastLoaderStatus = status
+                }
+            }
+            streamLoader = loader
+            asset = AVURLAsset(url: StreamProxyLoader.proxied(attempt.url))
+            asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
+        } else {
+            streamLoader = nil
+            asset = AVURLAsset(url: attempt.url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": [
+                    "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
+                ],
+            ])
+        }
         let item = AVPlayerItem(asset: asset)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -113,7 +132,7 @@ final class PlayerController: ObservableObject {
                     self.errorMessage = nil
                 case .failed:
                     self.candidateIndex += 1
-                    if self.candidateIndex < self.candidates.count {
+                    if self.candidateIndex < self.attempts.count {
                         self.startCandidate(autoplay: autoplay, generation: generation)
                     } else {
                         self.isLoading = false
@@ -121,6 +140,8 @@ final class PlayerController: ObservableObject {
                         self.errorMessage = "再生エラー: "
                             + (item.error?.localizedDescription ?? "不明")
                             + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
+                            + (self.lastLoaderStatus.isEmpty
+                               ? "" : " / 取得: \(self.lastLoaderStatus)")
                     }
                 default:
                     break
@@ -135,7 +156,7 @@ final class PlayerController: ObservableObject {
             guard generation == loadGeneration,
                   item === player.currentItem,
                   item.status != .readyToPlay,
-                  candidateIndex + 1 < candidates.count else { return }
+                  candidateIndex + 1 < attempts.count else { return }
             candidateIndex += 1
             startCandidate(autoplay: autoplay, generation: generation)
         }
@@ -740,6 +761,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
     static let queue = DispatchQueue(label: "ytlite.stream-proxy")
     static let scheme = "ytproxy"
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+    var onStatus: ((String) -> Void)?
 
     static func proxied(_ url: URL) -> URL {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -773,6 +795,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
             DispatchQueue.main.async {
                 self?.tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))
                 if let error {
+                    self?.onStatus?("通信エラー \(error.localizedDescription)")
                     loadingRequest.finishLoading(with: error)
                     return
                 }
@@ -780,6 +803,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
                     loadingRequest.finishLoading(with: URLError(.badServerResponse))
                     return
                 }
+                self?.onStatus?("HTTP \(http.statusCode) \(url.host ?? "")")
                 if http.statusCode >= 400 {
                     loadingRequest.finishLoading(
                         with: NSError(domain: "YTLiteStream", code: http.statusCode,
