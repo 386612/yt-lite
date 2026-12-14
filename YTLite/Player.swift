@@ -35,6 +35,11 @@ final class PlayerController: ObservableObject {
     private var captionCues: [InnerTube.CaptionCue] = []
 
     let player = AVPlayer()
+    /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
+    /// isPlayingは実rate由来で、読み込み中・stall中はrate=0になり
+    /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
+    /// 失われる（サムネタップで再生が始まらない不具合の真因）。
+    private var wantsToPlay = false
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var candidates: [InnerTube.StreamCandidate] = []
@@ -127,6 +132,15 @@ final class PlayerController: ObservableObject {
                 if playing != self.isPlaying {
                     self.isPlaying = playing
                 }
+                // 安全網: 再生意図があるのにrateが落ちたまま
+                // （開始直後のstall等で開始要求が失われた場合）、
+                // バッファが足りていれば再開する
+                if self.wantsToPlay, !playing, !self.ended,
+                   let item = self.player.currentItem,
+                   item.status == .readyToPlay,
+                   item.isPlaybackLikelyToKeepUp {
+                    self.player.playImmediately(atRate: self.rate)
+                }
                 self.updateCaption(at: self.currentTime)
                 if playing { self.skipSponsorIfNeeded(at: now) }
             }
@@ -138,7 +152,7 @@ final class PlayerController: ObservableObject {
                 guard let self,
                       let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem,
-                      self.isPlaying else { return }
+                      self.wantsToPlay else { return }
                 self.player.playImmediately(atRate: self.rate)
             }
         }
@@ -151,10 +165,10 @@ final class PlayerController: ObservableObject {
                       item === self.player.currentItem else { return }
                 if self.loopEnabled {
                     self.player.seek(to: .zero)
-                    self.player.play()
-                    self.applyRate()
+                    self.play()
                 } else {
                     self.ended = true
+                    self.wantsToPlay = false
                     self.isPlaying = false
                 }
             }
@@ -167,6 +181,7 @@ final class PlayerController: ObservableObject {
             return
         }
         currentVideoID = videoID
+        wantsToPlay = autoplay
         prefetchTask?.cancel()
         isLoading = true
         errorMessage = nil
@@ -284,6 +299,12 @@ final class PlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.errorMessage = nil
+                    // playImmediatelyはアイテム準備前に呼ぶと開始要求が
+                    // 失われることがある（automaticallyWaits=false時）。
+                    // 準備完了時点で再生意図があれば確実に開始する
+                    if self.wantsToPlay, self.player.rate == 0 {
+                        self.play()
+                    }
                 case .failed:
                     self.candidateIndex += 1
                     if self.candidateIndex < self.attempts.count {
@@ -303,7 +324,7 @@ final class PlayerController: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
-        if autoplay { play() }
+        if autoplay, wantsToPlay { play() }
         // 一定時間 readyToPlay にならなければ次の候補を試す
         Task {
             try? await Task.sleep(nanoseconds: 10_000_000_000)
@@ -414,6 +435,7 @@ final class PlayerController: ObservableObject {
     }
 
     func play() {
+        wantsToPlay = true
         // 音声セッションは再生開始時に有効化する（起動時に有効化すると
         // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）
         try? AVAudioSession.sharedInstance().setActive(true)
@@ -426,12 +448,15 @@ final class PlayerController: ObservableObject {
     }
 
     func pause() {
+        wantsToPlay = false
         player.pause()
         isPlaying = false
     }
 
     func togglePlayPause() {
-        if player.rate > 0 { pause() } else { play() }
+        // rateではなく意図で判定する（読み込み中・stall中はrate=0でも
+        // 再生意図があるため、タップは一時停止として扱う）
+        if wantsToPlay { pause() } else { play() }
     }
 
     func setRate(_ newRate: Float) {
@@ -476,6 +501,7 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        wantsToPlay = false
         loadGeneration += 1
         statusObservation?.invalidate()
         statusObservation = nil
@@ -1775,11 +1801,25 @@ struct FullscreenPlayerView: View {
                     let videoWidth = min(geo.size.width,
                                          geo.size.height * 16.0 / 9.0)
                     VStack(spacing: 0) {
-                        Spacer()
-                        upNextPanel
-                            .frame(width: videoWidth,
-                                   height: upNextPanelHeight)
-                            .offset(y: upNextPanelHeight - upNextReveal)
+                        // 欄外タップで閉じる
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.38,
+                                                      dampingFraction: 0.86)) {
+                                    showUpNext = false
+                                    upNextReveal = 0
+                                }
+                            }
+                        // 黒帯は画面端まで伸ばし、サムネ列は映像幅内に収める
+                        ZStack {
+                            Color.black.opacity(0.92)
+                            upNextPanel
+                                .frame(width: videoWidth)
+                        }
+                        .frame(width: geo.size.width,
+                               height: upNextPanelHeight)
+                        .offset(y: upNextPanelHeight - upNextReveal)
                     }
                     .frame(width: geo.size.width,
                            height: geo.size.height)
@@ -1790,24 +1830,31 @@ struct FullscreenPlayerView: View {
             // 設定はシートではなく右側パネル（回転したコンテナ内なので
             // 横向きのまま表示される。公式の全画面設定に寄せた形）
             if showSettings {
-                HStack(spacing: 0) {
+                // 暗幕はフェードのみ、パネルだけ右からスライド
+                // （一体でスライドさせると黒幕が画面を横切って見える）
+                ZStack {
                     Color.black.opacity(0.35)
+                        .ignoresSafeArea()
                         .contentShape(Rectangle())
                         .onTapGesture {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 showSettings = false
                             }
                         }
-                    PlayerSettingsSheet(controller: controller,
-                                        danmakuEnabled: $session.danmakuOn) {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            showSettings = false
+                        .transition(.opacity)
+                    HStack(spacing: 0) {
+                        Spacer()
+                        PlayerSettingsSheet(controller: controller,
+                                            danmakuEnabled: $session.danmakuOn) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSettings = false
+                            }
                         }
+                        .frame(width: 380)
+                        .background(YTColor.background)
                     }
-                    .frame(width: 380)
-                    .background(YTColor.background)
+                    .transition(.move(edge: .trailing))
                 }
-                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
@@ -1887,10 +1934,21 @@ struct FullscreenPlayerView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
                 }
+                // 端のサムネはフェードして消える
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.04),
+                            .init(color: .black, location: 0.96),
+                            .init(color: .clear, location: 1)
+                        ],
+                        startPoint: .leading, endPoint: .trailing)
+                }
             }
         }
-        .frame(maxWidth: .infinity)
-        .background(Color.black.opacity(0.92))
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
     }
 
     private func scheduleControlsHide() {
@@ -1949,6 +2007,9 @@ struct MiniPlayerView: View {
                         }
                     }
                     .padding(6)
+                    // ドラッグ中はボタン無効（枠が指に追従し、離した時も
+                    // ボタンが指の下に残って誤発火するため）
+                    .allowsHitTesting(dragOffset == .zero)
 
                     if controller.isLoading {
                         ProgressView().tint(.white)
@@ -1984,15 +2045,25 @@ struct MiniPlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
-                        dragOffset = value.translation
+                        // 画面外へ飛ばないようクランプ（ジェスチャーが
+                        // キャンセルされてonEndedが来なくても消えない）
+                        dragOffset = CGSize(
+                            width: min(max(value.translation.width, -220), 60),
+                            height: min(max(value.translation.height, -700), 160))
                     }
                     .onEnded { value in
-                        // 消えるゾーン（下へ90pt）まで運んで離したら閉じる。
-                        // 下方向が支配的な時だけ（上・横の素早いフリックや
-                        // 予測到達点では閉じない。本家方式）
+                        // 消えるゾーン（下へ90pt）まで「運んで」離したら閉じる。
+                        // 下方向が支配的で、かつ離した時の速度が小さい時だけ。
+                        // 素早いスワイプ（上・横・下フリック含む）では閉じない
+                        // （本家方式）。予測到達点との差が速度の代理
+                        let flingX = value.predictedEndTranslation.width
+                            - value.translation.width
+                        let flingY = value.predictedEndTranslation.height
+                            - value.translation.height
                         if value.translation.height > 90,
                            value.translation.height
-                               > abs(value.translation.width) {
+                               > abs(value.translation.width),
+                           abs(flingX) < 80, abs(flingY) < 80 {
                             session.close()
                             dragOffset = .zero
                             session.miniBaseOffset = .zero
