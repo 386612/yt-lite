@@ -684,6 +684,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 手動全画面中に端末が横向きになったか。横→縦と回した時だけ
     /// 自動解除し、縦持ちのまま傾けた程度では解除しない
     private var manualFullscreenSawLandscape = false
+    /// 手動全画面で固定する横向き（単体）。マスクを両横向きにすると
+    /// マスク切替の時点でシステムがどちらかへ先に回転し、その後に
+    /// 指定向きへもう一度回転して合計180度回って見えるため、
+    /// 指定向き単体に絞る
+    private var manualLandscapeMask: UIInterfaceOrientationMask = .landscapeLeft
 
     private var pipController: AVPictureInPictureController?
     private weak var pipPlayerLayer: AVPlayerLayer?
@@ -888,8 +893,9 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
         // 回転要求をオーバーレイ挿入より先に出す。重い全画面ビューの
         // 構築がメインスレッドを塞ぐと、その分だけ回転開始が遅れるため
+        manualLandscapeMask = request
         OrientationController.apply(
-            mask: auto ? [.portrait, .landscape] : .landscape,
+            mask: auto ? [.portrait, .landscape] : request,
             request: request)
         isFullscreen = true
     }
@@ -906,10 +912,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         suppressAutoFullscreen = UIDevice.current.orientation.isLandscape
         fullscreenIsAuto = false
         manualFullscreenSawLandscape = false
-        OrientationController.apply(
-            mask: suppressAutoFullscreen || presentedVideo == nil
-                ? .portrait : [.portrait, .landscape],
-            request: .portrait)
+        // マスクも縦単体にする。両方許可のまま回転要求だけ出すと
+        // 二段回転の余地が残る。解除完了後にupdateOrientationMaskで
+        // 動画ページ用の両方許可へ戻す
+        OrientationController.apply(mask: .portrait, request: .portrait)
         // 戻りもインターフェース回転一本（手動の逆回転補間はしない）。
         // プルでずれた分だけ回転と同時に吸収する
         withAnimation(.easeOut(duration: 0.25)) {
@@ -944,7 +950,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     func updateOrientationMask() {
         let mask: UIInterfaceOrientationMask
         if isFullscreen {
-            mask = fullscreenIsAuto ? [.portrait, .landscape] : .landscape
+            mask = fullscreenIsAuto
+                ? [.portrait, .landscape] : manualLandscapeMask
         } else if presentedVideo != nil, !suppressAutoFullscreen {
             mask = [.portrait, .landscape]
         } else {

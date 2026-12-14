@@ -185,16 +185,25 @@ extension RootView {
         let dragAmount = min(abs(dragOffset) / 500, 1)
         let dragScale = 1 - dragAmount * 0.08
 
-        ZStack {
-            // プル中は少し透けて裏の動画ページが見える
+        ZStack(alignment: .top) {
+            // プル中は少し透けて裏の動画ページが見える。
+            // 縦向きの間（入る直前・戻る途中）は背景を透明にし、
+            // プレーヤーをインライン位置（上端16:9）に置く。
+            // 全面中央に置くと、回転後に真ん中へ来てから
+            // インライン位置へワープして見える
             Color.black
-                .opacity(1 - Double(dragAmount) * 0.55)
+                .opacity(portrait
+                         ? 0
+                         : 1 - Double(dragAmount) * 0.55)
             FullscreenPlayerView(controller: session.player,
                                  interfaceLandscape: !portrait)
                 .environmentObject(session)
-                .frame(width: size.width, height: size.height)
-                .offset(y: dragOffset)
-                .scaleEffect(dragScale)
+                .frame(width: size.width,
+                       height: portrait
+                           ? size.width * 9.0 / 16.0
+                           : size.height)
+                .offset(y: portrait ? safeTop : dragOffset)
+                .scaleEffect(portrait ? 1 : dragScale)
         }
         .frame(width: size.width, height: size.height)
     }
