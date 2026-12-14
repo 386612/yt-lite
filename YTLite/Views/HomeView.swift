@@ -106,7 +106,7 @@ struct HomeView: View {
                             .padding(.vertical, 7)
                             .background(selectedChip == chip.name
                                         ? Color.white
-                                        : YTColor.surface))
+                                        : YTColor.surface)
                             .cornerRadius(8)
                     }
                 }
