@@ -267,8 +267,8 @@ private struct ShortPageView: View {
     }
 
     private func toggleLike(_ target: Int) async {
-        guard Settings.hasCookies else {
-            alertMessage = "この操作にはログインが必要です。マイページでCookieを設定してください。"
+        guard Settings.isLoggedIn else {
+            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
             return
         }
         let newState = (likeState == target) ? 0 : target

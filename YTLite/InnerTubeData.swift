@@ -3,12 +3,12 @@ import Foundation
 /// InnerTube（youtubei/v1）データクライアント。全部非公式、APIキー不要。
 ///
 /// - ホーム: browse FEwhat_to_watch（ゲストでもおすすめ風フィードが返る。
-///   Cookie ログイン時は個人向けフィードになる）
+///   ログイン時は個人向けフィードになる）
 /// - 検索: search（continuation で追加読み込み）
 /// - 動画ページ: next（詳細・チャンネル・関連・コメント用トークン）
 /// - コメント: next + continuation
 /// - チャンネル: browse（動画タブ params 付き）
-/// - 登録チャンネル / 履歴: browse FEsubscriptions / FEhistory（要Cookie）
+/// - 登録チャンネル / 履歴: browse FEsubscriptions / FEhistory（要ログイン）
 ///
 /// レスポンス形状は YouTube 側の都合で変わるため、パースは防御的に行い、
 /// 形が合わない部分は空リスト等に劣化させる（クラッシュさせない）。
@@ -57,7 +57,7 @@ struct InnerTubeData {
             case .badResponse:
                 return "応答を読み取れませんでした。YouTube側の仕様変更の可能性があります。"
             case .loginRequired:
-                return "ログインが必要です。マイページでCookieを設定してください。"
+                return "ログインが必要です。マイページからログインしてください。"
             }
         }
     }
@@ -69,12 +69,12 @@ struct InnerTubeData {
     }
 
     func subscriptions(continuation: String? = nil) async throws -> FeedPage {
-        guard Settings.hasCookies else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else { throw APIError.loginRequired }
         return try await feed(browseID: "FEsubscriptions", continuation: continuation)
     }
 
     func history(continuation: String? = nil) async throws -> FeedPage {
-        guard Settings.hasCookies else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else { throw APIError.loginRequired }
         return try await feed(browseID: "FEhistory", continuation: continuation)
     }
 
@@ -167,7 +167,7 @@ struct InnerTubeData {
         request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
         request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-        Auth.apply(to: &request)
+        await Auth.applyAsync(to: &request)
 
         var client: [String: Any] = [
             "clientName": "WEB",
@@ -797,7 +797,7 @@ extension InnerTubeData {
     // MARK: 通知
 
     func notifications(continuation: String? = nil) async throws -> [NotificationItem] {
-        guard Settings.hasCookies else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else { throw APIError.loginRequired }
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -843,11 +843,11 @@ extension InnerTubeData {
         return page
     }
 
-    // MARK: 書き込み操作（要Cookie）
+    // MARK: 書き込み操作（要ログイン）
 
     /// いいね/低評価/取り消し。成功したら true。
     func rate(videoID: String, action: RateAction) async -> Bool {
-        guard Settings.hasCookies else { return false }
+        guard Settings.isLoggedIn else { return false }
         let endpoint: String
         switch action {
         case .like: endpoint = "like/like"
@@ -861,14 +861,14 @@ extension InnerTubeData {
 
     /// チャンネル登録/解除。成功したら true。
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
-        guard Settings.hasCookies, !channelID.isEmpty else { return false }
+        guard Settings.isLoggedIn, !channelID.isEmpty else { return false }
         let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
         return (try? await post(endpoint, body: ["channelIds": [channelID]])) != nil
     }
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
     func saveToWatchLater(videoID: String) async -> Bool {
-        guard Settings.hasCookies else { return false }
+        guard Settings.isLoggedIn else { return false }
         let body: [String: Any] = [
             "playlistId": "WL",
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
@@ -880,7 +880,7 @@ extension InnerTubeData {
 
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
     func account() async -> AccountInfo? {
-        guard Settings.hasCookies else { return nil }
+        guard Settings.isLoggedIn else { return nil }
         guard let json = try? await post("account/account_menu", body: [:]) else {
             return nil
         }

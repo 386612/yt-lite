@@ -236,8 +236,8 @@ struct ChannelView: View {
     }
 
     private func toggleSubscribe() async {
-        guard Settings.hasCookies else {
-            alertMessage = "この操作にはログインが必要です。マイページでCookieを設定してください。"
+        guard Settings.isLoggedIn else {
+            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
             return
         }
         guard !actionBusy else { return }
@@ -246,7 +246,7 @@ struct ChannelView: View {
         if await api.setSubscribed(channelID: channelID, subscribed: target) {
             isSubscribed = target
         } else {
-            alertMessage = "操作に失敗しました。Cookieの有効期限を確認してください。"
+            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
         }
         actionBusy = false
     }

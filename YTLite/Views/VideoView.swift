@@ -300,8 +300,8 @@ struct VideoView: View {
     // MARK: - 操作
 
     private func requireLogin() -> Bool {
-        if Settings.hasCookies { return true }
-        alertMessage = "この操作にはログインが必要です。マイページでCookieを設定してください。"
+        if Settings.isLoggedIn { return true }
+        alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
         return false
     }
 
@@ -314,7 +314,7 @@ struct VideoView: View {
         if await api.rate(videoID: current.id, action: action) {
             likeState = newState
         } else {
-            alertMessage = "操作に失敗しました。Cookieの有効期限を確認してください。"
+            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
         }
         actionBusy = false
     }
@@ -327,7 +327,7 @@ struct VideoView: View {
         if await api.setSubscribed(channelID: current.channelID, subscribed: target) {
             isSubscribed = target
         } else {
-            alertMessage = "操作に失敗しました。Cookieの有効期限を確認してください。"
+            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
         }
         actionBusy = false
     }

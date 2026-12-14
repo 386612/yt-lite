@@ -1,0 +1,223 @@
+import Foundation
+
+/// Google デバイスコード方式ログイン（テレビアプリ方式、非公式）。
+///
+/// アプリがコードを表示し、ユーザーが google.com/device で入力すると
+/// OAuth トークンが発行される。Cookie 貼り付けと違い期限切れの貼り直しが
+/// 不要（refresh token で自動更新）。取得した Bearer トークンを
+/// InnerTube リクエストの Authorization ヘッダーに付ける。
+///
+/// client_id / client_secret は YouTube TV クライアントの公開資格情報
+/// （全ての TV アプリに埋め込まれている周知の値）。
+
+enum OAuth {
+
+    // YouTube TV クライアントの公開資格情報
+    private static let clientID =
+        "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com"
+    private static let clientSecret = "SboVhoG9s0rNafixCSGGKXAT"
+    private static let scope = "https://www.googleapis.com/auth/youtube"
+
+    enum OAuthError: LocalizedError {
+        case network(String)
+        case server(String)
+        case expired
+        case denied
+
+        var errorDescription: String? {
+            switch self {
+            case .network(let message):
+                return "通信エラー: \(message)"
+            case .server(let message):
+                return "ログインに失敗しました: \(message)"
+            case .expired:
+                return "コードの有効期限が切れました。もう一度お試しください。"
+            case .denied:
+                return "ログインが拒否されました。"
+            }
+        }
+    }
+
+    struct DeviceCode {
+        var deviceCode: String
+        var userCode: String
+        var verificationURL: String
+        var expiresIn: Int
+        var interval: Int
+    }
+
+    /// OAuth ログイン済みか（refresh token を保持しているか）
+    static var isLoggedIn: Bool {
+        !Settings.oauthRefreshToken.isEmpty
+    }
+
+    static func logout() {
+        Settings.clearOAuthTokens()
+    }
+
+    // MARK: - デバイスコード取得
+
+    static func requestDeviceCode() async throws -> DeviceCode {
+        let json = try await postForm(
+            url: "https://oauth2.googleapis.com/device/code",
+            fields: [
+                "client_id": clientID,
+                "scope": scope,
+            ])
+        guard let deviceCode = json["device_code"] as? String,
+              let userCode = json["user_code"] as? String else {
+            throw OAuthError.server("コードを取得できませんでした。")
+        }
+        return DeviceCode(
+            deviceCode: deviceCode,
+            userCode: userCode,
+            verificationURL: (json["verification_url"] as? String)
+                ?? "https://www.google.com/device",
+            expiresIn: (json["expires_in"] as? NSNumber)?.intValue ?? 1800,
+            interval: (json["interval"] as? NSNumber)?.intValue ?? 5)
+    }
+
+    // MARK: - トークン取得ポーリング
+
+    /// ユーザーがコード入力を終えるまでポーリングし、成功したら
+    /// トークンを保存して戻る。Task キャンセルで中断できる。
+    static func pollForToken(_ code: DeviceCode) async throws {
+        var interval = max(code.interval, 1)
+        let deadline = Date().addingTimeInterval(TimeInterval(code.expiresIn))
+        while Date() < deadline {
+            try Task.checkCancellation()
+            try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+            try Task.checkCancellation()
+
+            let (json, status) = try await postFormRaw(
+                url: "https://oauth2.googleapis.com/token",
+                fields: [
+                    "client_id": clientID,
+                    "client_secret": clientSecret,
+                    "device_code": code.deviceCode,
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                ])
+            if status == 200, storeTokens(from: json) {
+                return
+            }
+            switch json["error"] as? String {
+            case "authorization_pending":
+                continue
+            case "slow_down":
+                interval += 5
+                continue
+            case "expired_token":
+                throw OAuthError.expired
+            case "access_denied":
+                throw OAuthError.denied
+            default:
+                let message = (json["error_description"] as? String)
+                    ?? (json["error"] as? String)
+                    ?? "不明なエラー (HTTP \(status))"
+                throw OAuthError.server(message)
+            }
+        }
+        throw OAuthError.expired
+    }
+
+    // MARK: - アクセストークン確保（期限切れなら自動更新）
+
+    /// 有効なアクセストークンを返す。期限切れ（60秒以内に切れる場合含む）
+    /// なら refresh token で更新する。未ログイン・更新失敗時は nil
+    /// （呼び出し側は Cookie 経路にフォールバックする）。
+    static func ensureValidToken() async -> String? {
+        let access = Settings.oauthAccessToken
+        if !access.isEmpty,
+           Settings.oauthTokenExpiry > Date().addingTimeInterval(60) {
+            return access
+        }
+        let refresh = Settings.oauthRefreshToken
+        guard !refresh.isEmpty else { return nil }
+        guard let (json, status) = try? await postFormRaw(
+            url: "https://oauth2.googleapis.com/token",
+            fields: [
+                "client_id": clientID,
+                "client_secret": clientSecret,
+                "refresh_token": refresh,
+                "grant_type": "refresh_token",
+            ]) else {
+            return nil
+        }
+        if status == 200, storeTokens(from: json) {
+            return Settings.oauthAccessToken
+        }
+        // refresh token が無効化されていたらログイン状態を破棄する
+        if (json["error"] as? String) == "invalid_grant" {
+            Settings.clearOAuthTokens()
+        }
+        return nil
+    }
+
+    // MARK: - 内部
+
+    /// トークンレスポンスを保存する。refresh_token が含まれない
+    /// （更新時の通常応答）場合は既存のものを保持する。
+    @discardableResult
+    private static func storeTokens(from json: [String: Any]) -> Bool {
+        guard let access = json["access_token"] as? String, !access.isEmpty else {
+            return false
+        }
+        Settings.oauthAccessToken = access
+        if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
+            Settings.oauthRefreshToken = refresh
+        }
+        let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+        Settings.oauthTokenExpiry = Date().addingTimeInterval(expiresIn)
+        return true
+    }
+
+    private static func postForm(url: String,
+                                 fields: [String: String]) async throws -> [String: Any] {
+        let (json, status) = try await postFormRaw(url: url, fields: fields)
+        guard status == 200 else {
+            let message = (json["error_description"] as? String)
+                ?? (json["error"] as? String)
+                ?? "HTTP \(status)"
+            throw OAuthError.server(message)
+        }
+        return json
+    }
+
+    private static func postFormRaw(url: String,
+                                    fields: [String: String]) async throws
+        -> (json: [String: Any], status: Int) {
+        guard let endpoint = URL(string: url) else {
+            throw OAuthError.server("URLが不正です。")
+        }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        request.httpBody = formBody(fields).data(using: .utf8)
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw OAuthError.network(error.localizedDescription)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = ((try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any]) ?? [:]
+        return (json, status)
+    }
+
+    private static func formBody(_ fields: [String: String]) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=+")
+        return fields
+            .sorted { $0.key < $1.key }
+            .map { key, value in
+                let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+                let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "\(k)=\(v)"
+            }
+            .joined(separator: "&")
+    }
+}

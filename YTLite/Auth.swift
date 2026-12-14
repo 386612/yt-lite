@@ -1,9 +1,9 @@
 import Foundation
 import CryptoKit
 
-/// Cookie ログイン（非公式）。
-/// ブラウザからコピーした Cookie 文字列をそのまま送り、
-/// SAPISID から SAPISIDHASH 認証ヘッダーを組み立てる。
+/// 認証ヘッダーの組み立て。
+/// 優先順位: OAuth Bearer トークン（デバイスコード方式、OAuth.swift）
+/// → Cookie + SAPISIDHASH → ゲスト（何も付けない）。
 enum Auth {
 
     static let origin = "https://www.youtube.com"
@@ -34,7 +34,18 @@ enum Auth {
         return "SAPISIDHASH \(timestamp)_\(hex)"
     }
 
-    /// 認証ヘッダーをリクエストに付ける（Cookie 未設定なら何もしない）
+    /// 認証ヘッダーを付ける。OAuth トークンがあれば Bearer を優先し
+    /// （期限切れならここで自動更新）、無ければ Cookie 経路に落ちる。
+    static func applyAsync(to request: inout URLRequest) async {
+        if let token = await OAuth.ensureValidToken() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+            return
+        }
+        apply(to: &request)
+    }
+
+    /// Cookie 認証ヘッダーを付ける（Cookie 未設定なら何もしない）
     static func apply(to request: inout URLRequest) {
         let cookies = Settings.cookies.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cookies.isEmpty else { return }

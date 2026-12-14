@@ -16,6 +16,45 @@ enum Settings {
         !cookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    // MARK: OAuth トークン（デバイスコード方式ログイン）
+
+    private static let oauthAccessTokenKey = "ytlite.oauthAccessToken"
+    private static let oauthRefreshTokenKey = "ytlite.oauthRefreshToken"
+    private static let oauthTokenExpiryKey = "ytlite.oauthTokenExpiry"
+
+    static var oauthAccessToken: String {
+        get { UserDefaults.standard.string(forKey: oauthAccessTokenKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: oauthAccessTokenKey) }
+    }
+
+    static var oauthRefreshToken: String {
+        get { UserDefaults.standard.string(forKey: oauthRefreshTokenKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: oauthRefreshTokenKey) }
+    }
+
+    /// アクセストークンの有効期限
+    static var oauthTokenExpiry: Date {
+        get {
+            Date(timeIntervalSince1970:
+                    UserDefaults.standard.double(forKey: oauthTokenExpiryKey))
+        }
+        set {
+            UserDefaults.standard.set(newValue.timeIntervalSince1970,
+                                      forKey: oauthTokenExpiryKey)
+        }
+    }
+
+    static func clearOAuthTokens() {
+        oauthAccessToken = ""
+        oauthRefreshToken = ""
+        oauthTokenExpiry = Date(timeIntervalSince1970: 0)
+    }
+
+    /// ログイン済みか（OAuth 優先、Cookie はフォールバック）
+    static var isLoggedIn: Bool {
+        OAuth.isLoggedIn || hasCookies
+    }
+
     /// InnerTube が返す visitorData（フィードの一貫性のため保持）
     static var visitorData: String {
         get { UserDefaults.standard.string(forKey: visitorDataKey) ?? "" }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 作成シート（＋ボタン、公式方式）
 
@@ -95,10 +96,10 @@ struct SubscriptionsView: View {
                 RouteDestination(route: route, path: $path)
             }
             .task {
-                if Settings.hasCookies && videos.isEmpty { await load() }
+                if Settings.isLoggedIn && videos.isEmpty { await load() }
             }
             .onChange(of: selectedTab) { _, tab in
-                if tab == 3 && Settings.hasCookies && videos.isEmpty {
+                if tab == 3 && Settings.isLoggedIn && videos.isEmpty {
                     Task { await load() }
                 }
             }
@@ -107,7 +108,7 @@ struct SubscriptionsView: View {
 
     @ViewBuilder
     private var content: some View {
-        if !Settings.hasCookies {
+        if !Settings.isLoggedIn {
             Spacer()
             VStack(spacing: 14) {
                 Image(systemName: "rectangle.stack")
@@ -116,7 +117,7 @@ struct SubscriptionsView: View {
                 Text("登録チャンネルの新着")
                     .font(.headline)
                     .foregroundColor(.white)
-                Text("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページでCookieを貼り付けてください。")
+                Text("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページからログインしてください。")
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .multilineTextAlignment(.center)
@@ -319,7 +320,7 @@ struct NotificationsView: View {
 
     var body: some View {
         Group {
-            if !Settings.hasCookies {
+            if !Settings.isLoggedIn {
                 VStack(spacing: 14) {
                     Image(systemName: "bell")
                         .font(.largeTitle)
@@ -327,7 +328,7 @@ struct NotificationsView: View {
                     Text("通知")
                         .font(.headline)
                         .foregroundColor(.white)
-                    Text("ログインすると通知がここに表示されます。\nマイページでCookieを貼り付けてください。")
+                    Text("ログインすると通知がここに表示されます。\nマイページからログインしてください。")
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
                         .multilineTextAlignment(.center)
@@ -412,7 +413,7 @@ struct NotificationsView: View {
     }
 
     private func load() async {
-        guard Settings.hasCookies else {
+        guard Settings.isLoggedIn else {
             isLoading = false
             return
         }
@@ -445,7 +446,7 @@ struct MyPageView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     accountHeader
-                    if Settings.hasCookies {
+                    if Settings.isLoggedIn {
                         historySection
                         librarySection
                     } else {
@@ -482,7 +483,8 @@ struct MyPageView: View {
             AvatarView(url: account?.avatarURL, size: 64)
             VStack(alignment: .leading, spacing: 2) {
                 Text(account?.name
-                     ?? (Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト"))
+                     ?? (OAuth.isLoggedIn ? "ログイン中（Googleアカウント）"
+                         : Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト"))
                     .font(.title3.bold())
                     .foregroundColor(.white)
                     .lineLimit(1)
@@ -491,9 +493,9 @@ struct MyPageView: View {
                         .font(.caption)
                         .foregroundColor(YTColor.secondaryText)
                 }
-                Text(Settings.hasCookies
+                Text(Settings.isLoggedIn
                      ? "チャンネルを表示"
-                     : "Cookieを設定すると登録チャンネル・履歴が使えます")
+                     : "ログインすると登録チャンネル・履歴が使えます")
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
             }
@@ -517,7 +519,7 @@ struct MyPageView: View {
                 .font(.footnote)
                 .foregroundColor(YTColor.secondaryText)
                 .multilineTextAlignment(.center)
-            Button("Cookieを設定する") { showSettings = true }
+            Button("ログインする") { showSettings = true }
                 .font(.subheadline.bold())
                 .foregroundColor(.black)
                 .padding(.horizontal, 24)
@@ -666,7 +668,7 @@ struct MyPageView: View {
 
     private func loadAccount() async {
         account = await api.account()
-        if Settings.hasCookies {
+        if Settings.isLoggedIn {
             if let page = try? await api.history() {
                 historyPreview = Array(page.videos.prefix(10))
             }
@@ -676,18 +678,25 @@ struct MyPageView: View {
     }
 }
 
-// MARK: - 設定シート（Cookie管理）
+// MARK: - 設定シート（ログイン管理）
 
 struct SettingsSheetView: View {
     var onChange: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var cookieInput = Settings.cookies
     @State private var savedMessage: String?
+    @State private var oauthLoggedIn = OAuth.isLoggedIn
+    @State private var deviceCode: OAuth.DeviceCode?
+    @State private var loginError: String?
+    @State private var loginTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("ログイン（Cookie）") {
+                oauthSection
+
+                Section("ログイン（Cookie・予備）") {
                     TextField("Cookie文字列を貼り付け", text: $cookieInput, axis: .vertical)
                         .lineLimit(3...6)
                         .font(.caption.monospaced())
@@ -750,5 +759,89 @@ struct SettingsSheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onDisappear {
+            loginTask?.cancel()
+            loginTask = nil
+        }
+    }
+
+    // MARK: Googleアカウントログイン（デバイスコード方式）
+
+    @ViewBuilder
+    private var oauthSection: some View {
+        Section("ログイン（Googleアカウント）") {
+            if oauthLoggedIn {
+                Label("ログイン済み", systemImage: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                Button("ログアウト", role: .destructive) {
+                    OAuth.logout()
+                    oauthLoggedIn = false
+                    onChange()
+                }
+            } else if let deviceCode {
+                Text("テレビアプリ方式のログインです。ブラウザで \(deviceCode.verificationURL) を開き、下のコードを入力してください。")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                Text(deviceCode.userCode)
+                    .font(.system(size: 34, weight: .bold, design: .monospaced))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .textSelection(.enabled)
+                Button("コードをコピー") {
+                    UIPasteboard.general.string = deviceCode.userCode
+                }
+                Button("ブラウザで開く") {
+                    if let url = URL(string: deviceCode.verificationURL) {
+                        openURL(url)
+                    }
+                }
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("入力を待っています…")
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                }
+                Button("キャンセル", role: .destructive) {
+                    loginTask?.cancel()
+                    loginTask = nil
+                    self.deviceCode = nil
+                }
+            } else {
+                Button("Googleアカウントでログイン") {
+                    startDeviceLogin()
+                }
+                Text("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。トークンは自動更新されるため、貼り直しは不要です。")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+            if let loginError {
+                Text(loginError)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+        }
+    }
+
+    private func startDeviceLogin() {
+        loginError = nil
+        loginTask = Task {
+            do {
+                let code = try await OAuth.requestDeviceCode()
+                deviceCode = code
+                try await OAuth.pollForToken(code)
+                deviceCode = nil
+                oauthLoggedIn = true
+                onChange()
+            } catch is CancellationError {
+                deviceCode = nil
+            } catch {
+                deviceCode = nil
+                if !Task.isCancelled {
+                    loginError = (error as? LocalizedError)?.errorDescription
+                        ?? error.localizedDescription
+                }
+            }
+            loginTask = nil
+        }
     }
 }

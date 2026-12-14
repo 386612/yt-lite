@@ -25,11 +25,11 @@ enum InnerTube {
     }
 
     static func resolveStreamURL(videoID: String) async throws -> URL {
-        // IOS（HLS）→ ANDROID → ANDROID_VR の順に試す。
+        // IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順に試す。
         // クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
         // 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
         var lastError: Error = ResolveError.noStream
-        for client in [Client.ios, .android, .androidVR] {
+        for client in [Client.ios, .androidVR, .android] {
             do {
                 return try await fetchPlayer(videoID: videoID, client: client)
             } catch {
@@ -116,11 +116,20 @@ enum InnerTube {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-        // Cookie ログイン時は年齢制限動画などのため認証も渡す（未設定なら無効）
-        Auth.apply(to: &request)
+        // ログイン時は年齢制限・bot判定対策として認証も渡す（未ログインなら無効）
+        await Auth.applyAsync(to: &request)
+        // visitorData があると bot 判定（ログインして確認してください）を避けやすい
+        let visitorData = Settings.visitorData
+        if !visitorData.isEmpty {
+            request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
 
+        var contextClient = client.contextClient
+        if !visitorData.isEmpty {
+            contextClient["visitorData"] = visitorData
+        }
         let body: [String: Any] = [
-            "context": ["client": client.contextClient],
+            "context": ["client": contextClient],
             "videoId": videoID,
             "playbackContext": [
                 "contentPlaybackContext": ["html5Preference": "HTML5_PREF_WANTS"]
