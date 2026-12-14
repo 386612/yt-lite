@@ -68,15 +68,17 @@ struct InnerTubeData {
         // OAuth ログイン時は TV 文脈のホーム（個人向け）。
         // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
         // 空なら検索フィードにフォールバックする。
-        let hasOAuth = !Settings.oauthAccessToken.isEmpty
         do {
+            // TV文脈のホームは端末で空表示になるため使わない。
+            // ゲストで取り、空なら検索フィードへ。
             let page = try await feed(browseID: "FEwhat_to_watch",
                                       continuation: continuation,
-                                      authenticated: hasOAuth)
-            if page.videos.isEmpty && continuation == nil {
+                                      authenticated: false)
+            let usable = page.videos.filter { !$0.title.isEmpty }
+            if usable.isEmpty && continuation == nil {
                 return try await search(query: "人気動画")
             }
-            return page
+            return FeedPage(videos: usable, continuation: page.continuation)
         } catch {
             if continuation == nil {
                 return try await search(query: "人気動画")

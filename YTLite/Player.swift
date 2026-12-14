@@ -2,6 +2,7 @@ import SwiftUI
 import AVFoundation
 import AVKit
 import UIKit
+import UniformTypeIdentifiers
 
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
@@ -17,6 +18,7 @@ final class PlayerController: ObservableObject {
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var candidates: [URL] = []
+    private var streamLoader: StreamProxyLoader?
     private var candidateIndex = 0
     private var loadGeneration = 0
     private(set) var currentVideoID: String?
@@ -93,11 +95,12 @@ final class PlayerController: ObservableObject {
             return
         }
         let url = candidates[candidateIndex]
-        let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPHeaderFieldsKey": [
-                "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
-            ],
-        ])
+        // AVPlayer 直fetchだと googlevideo に弾かれるため、
+        // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
+        let loader = StreamProxyLoader()
+        streamLoader = loader
+        let asset = AVURLAsset(url: StreamProxyLoader.proxied(url))
+        asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
         let item = AVPlayerItem(asset: asset)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -114,8 +117,10 @@ final class PlayerController: ObservableObject {
                         self.startCandidate(autoplay: autoplay, generation: generation)
                     } else {
                         self.isLoading = false
+                        let nsError = item.error as NSError?
                         self.errorMessage = "再生エラー: "
                             + (item.error?.localizedDescription ?? "不明")
+                            + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
                     }
                 default:
                     break
@@ -724,5 +729,101 @@ struct MiniPlayerView: View {
     private var progress: CGFloat {
         guard controller.duration > 0 else { return 0 }
         return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
+    }
+}
+
+
+/// googlevideo のメディア取得を URLSession 経由に差し替えるローダー。
+/// AVPlayer の直fetchは IP/UA の不一致で 403 になることがあるため、
+/// API と同じ経路・同じ UA で取得して AVPlayer に渡す。
+final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
+    static let queue = DispatchQueue(label: "ytlite.stream-proxy")
+    static let scheme = "ytproxy"
+    private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
+
+    static func proxied(_ url: URL) -> URL {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = scheme
+        return components?.url ?? url
+    }
+
+    private static func original(_ url: URL) -> URL? {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = "https"
+        return components?.url
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
+        guard let requestURL = loadingRequest.request.url,
+              let url = Self.original(requestURL) else { return false }
+        var request = URLRequest(url: url)
+        request.setValue("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
+                         forHTTPHeaderField: "User-Agent")
+        if let dataRequest = loadingRequest.dataRequest {
+            let start = dataRequest.requestedOffset
+            if dataRequest.requestsAllDataToEndOfResource {
+                request.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
+            } else {
+                let end = start + Int64(dataRequest.requestedLength) - 1
+                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            }
+        }
+        let task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))
+                if let error {
+                    loadingRequest.finishLoading(with: error)
+                    return
+                }
+                guard let data, let http = response as? HTTPURLResponse else {
+                    loadingRequest.finishLoading(with: URLError(.badServerResponse))
+                    return
+                }
+                if http.statusCode >= 400 {
+                    loadingRequest.finishLoading(
+                        with: NSError(domain: "YTLiteStream", code: http.statusCode,
+                                      userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
+                    return
+                }
+                if let info = loadingRequest.contentInformationRequest {
+                    if let mime = http.mimeType,
+                       let uti = UTType(mimeType: mime)?.identifier {
+                        info.contentType = uti
+                    }
+                    info.isByteRangeAccessSupported = true
+                    if let range = http.value(forHTTPHeaderField: "Content-Range"),
+                       let total = range.split(separator: "/").last,
+                       let length = Int64(total) {
+                        info.contentLength = length
+                    } else if http.expectedContentLength > 0 {
+                        info.contentLength = http.expectedContentLength
+                    }
+                }
+                var payload = data
+                // HLS プレイリスト内の URL もプロキシ経由に書き換える
+                if url.path.contains("manifest") || (http.mimeType?.contains("mpegurl") ?? false),
+                   let text = String(data: data, encoding: .utf8) {
+                    let rewritten = text
+                        .replacingOccurrences(of: "https://manifest.googlevideo.com",
+                                              with: "\(Self.scheme)://manifest.googlevideo.com")
+                        .replacingOccurrences(of: "https://rr", with: "\(Self.scheme)://rr")
+                    if let rewrittenData = rewritten.data(using: .utf8) {
+                        payload = rewrittenData
+                        loadingRequest.contentInformationRequest?.contentLength = Int64(payload.count)
+                    }
+                }
+                loadingRequest.dataRequest?.respond(with: payload)
+                loadingRequest.finishLoading()
+            }
+        }
+        tasks[ObjectIdentifier(loadingRequest)] = task
+        task.resume()
+        return true
+    }
+
+    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+                        didCancel loadingRequest: AVAssetResourceLoadingRequest) {
+        tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))?.cancel()
     }
 }
