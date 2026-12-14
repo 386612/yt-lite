@@ -14,16 +14,20 @@ struct VideoCardView: View {
 
     private var thumbnail: some View {
         ZStack(alignment: .bottomTrailing) {
-            AsyncImage(url: video.thumbnailURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Rectangle().fill(YTColor.placeholder)
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay {
+                    AsyncImage(url: video.thumbnailURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().aspectRatio(contentMode: .fill)
+                        default:
+                            Color.clear
+                        }
+                    }
                 }
-            }
-            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .clipped()
+                .clipped()
 
             if video.isLive {
                 Text("ライブ")

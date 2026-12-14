@@ -68,15 +68,21 @@ struct SubscriptionsView: View {
     @State private var errorMessage: String?
     @State private var path: [Route] = []
     @State private var selectedFilter = "すべて"
+    @State private var selectedChannelID: String? = nil
+    @State private var avatarCache: [String: URL] = [:]
 
     private let api = InnerTubeData()
     private let filters = ["すべて", "動画", "ライブ"]
 
     private var filteredVideos: [VideoItem] {
+        var result = videos
+        if let selectedChannelID {
+            result = result.filter { $0.channelID == selectedChannelID }
+        }
         switch selectedFilter {
-        case "ライブ": return videos.filter(\.isLive)
-        case "動画": return videos.filter { !$0.isLive }
-        default: return videos
+        case "ライブ": return result.filter(\.isLive)
+        case "動画": return result.filter { !$0.isLive }
+        default: return result
         }
     }
 
@@ -201,10 +207,11 @@ struct SubscriptionsView: View {
             HStack(spacing: 16) {
                 ForEach(feedChannels, id: \.id) { channel in
                     Button {
-                        path.append(.channel(channel.id))
+                        // 公式方式：タップでそのチャンネルの動画だけに絞り込む
+                        selectedChannelID = selectedChannelID == channel.id ? nil : channel.id
                     } label: {
                         VStack(spacing: 4) {
-                            AsyncImage(url: channel.avatar) { phase in
+                            AsyncImage(url: channel.avatar ?? avatarCache[channel.id]) { phase in
                                 switch phase {
                                 case .success(let image):
                                     image.resizable().aspectRatio(contentMode: .fill)
@@ -219,6 +226,11 @@ struct SubscriptionsView: View {
                             }
                             .frame(width: 56, height: 56)
                             .clipShape(Circle())
+                            .overlay {
+                                if selectedChannelID == channel.id {
+                                    Circle().stroke(Color.white, lineWidth: 2)
+                                }
+                            }
                             Text(channel.title)
                                 .font(.caption2)
                                 .foregroundColor(.white)
@@ -265,11 +277,21 @@ struct SubscriptionsView: View {
             let page = try await api.subscriptions()
             videos = page.videos
             continuation = page.continuation
+            Task { await fetchAvatars() }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
         isLoading = false
+    }
+
+    private func fetchAvatars() async {
+        for channel in feedChannels.prefix(24)
+        where channel.avatar == nil && avatarCache[channel.id] == nil {
+            if let url = await api.channelAvatar(id: channel.id) {
+                avatarCache[channel.id] = url
+            }
+        }
     }
 
     private func loadMore() async {

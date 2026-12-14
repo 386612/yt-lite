@@ -465,10 +465,8 @@ enum ITParse {
         var metaLine = ""
         let lines = array(metadata["lines"])
         if let first = dict(dict(lines.first ?? [:])?["lineRenderer"]) {
-            channelTitle = text(first["items"]) ?? ""
-            if channelTitle.isEmpty {
-                channelTitle = findText(in: first, key: "simpleText") ?? ""
-            }
+            channelTitle = findText(in: first, key: "text")
+                ?? findText(in: first, key: "simpleText") ?? ""
         }
         if lines.count > 1, let second = dict(dict(lines[1])?["lineRenderer"]) {
             metaLine = findText(in: second, key: "simpleText") ?? ""
@@ -988,6 +986,13 @@ extension InnerTubeData {
     // MARK: アカウント
 
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
+    /// チャンネルアバターだけ取得（登録チャンネルの上部行用）
+    func channelAvatar(id: String) async -> URL? {
+        guard let json = try? await post("browse", body: ["browseId": id]) else { return nil }
+        let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
+        return ITParse.imageURL(metadata?["avatar"])
+    }
+
     func account() async -> AccountInfo? {
         guard Settings.isLoggedIn else { return nil }
         guard let json = try? await post("account/account_menu", body: [:], authenticated: true) else {
@@ -1183,15 +1188,21 @@ extension ITParse {
 
     /// アカウント情報（activeAccountHeaderRenderer）
     static func account(in json: JDict) -> AccountInfo? {
-        guard let header = dict(findValue(in: json,
-                                          key: "activeAccountHeaderRenderer"))
-        else { return nil }
-        let name = text(header["accountName"]) ?? ""
-        guard !name.isEmpty else { return nil }
+        let header = dict(findValue(in: json, key: "activeAccountHeaderRenderer"))
+            ?? dict(findValue(in: json, key: "accountHeaderRenderer"))
+            ?? json
+        let name = text(header["accountName"])
+            ?? text(header["channelName"])
+            ?? findText(in: header, key: "accountName")
+            ?? ""
+        let avatar = imageURL(header["accountPhoto"])
+            ?? imageURL(findValue(in: header, key: "accountPhoto"))
+            ?? imageURL(findValue(in: header, key: "avatar"))
+        guard !name.isEmpty || avatar != nil else { return nil }
         return AccountInfo(
-            name: name,
-            handle: text(header["channelHandle"]),
-            avatarURL: imageURL(header["accountPhoto"])
+            name: name.isEmpty ? "アカウント" : name,
+            handle: text(header["channelHandle"]) ?? findText(in: header, key: "channelHandle"),
+            avatarURL: avatar
         )
     }
 }
