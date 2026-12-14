@@ -273,6 +273,7 @@ struct PlayerView: View {
     @State private var showFullscreen = false
     @State private var seekIndicator: String? = nil
     @State private var isBoosting = false
+    @State private var boostTask: Task<Void, Never>? = nil
     @State private var playerLayer: AVPlayerLayer?
     @EnvironmentObject private var session: PlaybackSession
 
@@ -355,12 +356,20 @@ struct PlayerView: View {
         )
         // 長押しで2倍速（離すと戻る、公式方式）
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.4)
-                .onPressingChanged { pressing in
-                    if pressing {
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard boostTask == nil, !isBoosting else { return }
+                    boostTask = Task {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        guard !Task.isCancelled else { return }
                         isBoosting = true
                         controller.player.rate = 2.0
-                    } else {
+                    }
+                }
+                .onEnded { _ in
+                    boostTask?.cancel()
+                    boostTask = nil
+                    if isBoosting {
                         isBoosting = false
                         if controller.isPlaying {
                             controller.player.rate = controller.rate
