@@ -174,6 +174,8 @@ enum InnerTube {
         if OAuth.isLoggedIn { wave1.append((.tv, .oauth)) }
         var diags: [AttemptDiag] = []
         var tried = Set<String>()
+        /// GVS用セッション束縛PO Tokenの並行発行（player取得と重ねる）
+        var gvsMintTask: Task<String?, Never>? = nil
 
         /// 候補を1つずつ試し、成功したら即終了する
         func runWave(_ wave: [(Client, PlayerAuth)],
@@ -195,7 +197,7 @@ enum InnerTube {
                     let (json, diag) = try await fetchPlayerJSON(
                         videoID: videoID, client: pair.0, auth: pair.1,
                         poToken: effectivePoToken,
-                        minInterval: isPrefetch ? 2.0 : 0.5)
+                        minInterval: isPrefetch ? 2.0 : 0.3)
                     let url = try streamURL(from: json, diag: diag)
                     // playabilityStatus が OK の候補だけ採用する
                     let state = (json["playabilityStatus"]
@@ -216,11 +218,13 @@ enum InnerTube {
                     resolution.candidates.append(StreamCandidate(
                         url: url, userAgent: pair.0.userAgent,
                         gvsPoToken: gvsPoToken))
-                    // GVS用セッション束縛PO Tokenを付ける
-                    if Settings.poTokenEnabled,
-                       gvsPoToken == nil, !Settings.visitorData.isEmpty,
-                       let token = await PoTokenGenerator.shared.mintQuick(
-                           identifier: Settings.visitorData) {
+                    // GVS用セッション束縛PO Tokenはplayerリクエストと
+                    // 並行して発行済み（gvsMintTask）。ここで発行を
+                    // 待つと再生開始がその分遅れるため、完了済みの
+                    // 結果だけ受け取る（キャッシュ命中時は即時）
+                    if Settings.poTokenEnabled, gvsPoToken == nil,
+                       let gvsMintTask,
+                       let token = await gvsMintTask.value {
                         resolution.candidates[resolution.candidates.count - 1]
                             .gvsPoToken = token
                     }
@@ -250,6 +254,14 @@ enum InnerTube {
         if Settings.poTokenEnabled, contentPoToken == nil {
             diags.append(AttemptDiag(
                 label: "PO Token", detail: "生成失敗のため無しで開始"))
+        }
+        // GVS用トークンはplayerリクエストの往復と並行して発行する
+        // （成功後に直列で発行すると再生開始がその分遅れる）
+        if Settings.poTokenEnabled, !Settings.visitorData.isEmpty {
+            let visitorData = Settings.visitorData
+            gvsMintTask = Task {
+                await PoTokenGenerator.shared.mintQuick(identifier: visitorData)
+            }
         }
         await runWave(wave1, collectInfo: true, poToken: contentPoToken)
         if !resolution.candidates.isEmpty {
@@ -285,17 +297,6 @@ enum InnerTube {
                 await runWave([(.visionOS, .guest), (.ios, .guest)],
                               collectInfo: resolution.info == nil,
                               poToken: token)
-            }
-        }
-        // 再生が通ったらGVS用セッション束縛トークンを付ける
-        // （googlevideo取得URLへ &pot=。束縛先は安定visitorData）
-        if Settings.poTokenEnabled, !resolution.candidates.isEmpty,
-           resolution.candidates.allSatisfy({ $0.gvsPoToken == nil }),
-           !Settings.visitorData.isEmpty,
-           let token = await PoTokenGenerator.shared.mintQuick(
-               identifier: Settings.visitorData) {
-            for index in resolution.candidates.indices {
-                resolution.candidates[index].gvsPoToken = token
             }
         }
         if resolution.candidates.isEmpty {
@@ -526,6 +527,8 @@ enum InnerTube {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        // 既定60秒だと詰まった時に候補切替まで長く待つ
+        request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")

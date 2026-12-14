@@ -121,6 +121,11 @@ struct VideoView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .navigationBarHidden(true)
         .task {
+            // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
+            // 再生開始を優先して少し遅らせる（タイトル等はカードの
+            // 情報で先に表示される）
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
             await loadDetails()
         }
         .onReceive(session.player.$ended) { ended in

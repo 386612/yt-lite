@@ -23,6 +23,14 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     private var loadContinuation: CheckedContinuation<Bool, Never>?
     private var minting = false
     private var lastLoadError = ""
+    /// 発行済みトークンのキャッシュ（identifier別）。
+    /// GVS用セッション束縛トークンは同じvisitorDataで再利用できるため、
+    /// 動画ごとに発行し直して再生開始を待たせない
+    private var tokenCache: [String: (token: String, expires: Date)] = [:]
+    /// 生成失敗後の抑制期限。失敗し続けている環境で動画を開くたび
+    /// タイムアウトまで待つと再生開始が毎回数秒遅れるため、
+    /// 一度失敗したらしばらく生成自体を試みない（詳細診断経路は除く）
+    private var mintSuppressedUntil = Date.distantPast
 
     private override init() { super.init() }
 
@@ -51,12 +59,32 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     /// トークン無し再生に進む（再生開始を止めない）。
     /// minter初期化済みならローカル発行で高速。
     func mintQuick(identifier: String) async -> String? {
+        if let cached = tokenCache[identifier], cached.expires > Date() {
+            return cached.token
+        }
+        // 生成失敗が続いている間は即座に諦める（再生開始を止めない）
+        guard Date() >= mintSuppressedUntil else { return nil }
+        // 他の発行（起動時ウォームアップ等）が走っている場合も
+        // 無制限には待たない。BotGuard初期化は数秒かかることがあり、
+        // その完了を待つと初回再生がその分まるごと遅れる。
+        // 短時間待って終わらなければ今回はトークン無しで進む
+        var waited: TimeInterval = 0
         while minting {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            if waited >= 0.4 { return nil }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            waited += 0.05
+            if let cached = tokenCache[identifier], cached.expires > Date() {
+                return cached.token
+            }
         }
         minting = true
         defer { minting = false }
-        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 2)
+        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 1)
+        if let token = result.token {
+            tokenCache[identifier] = (token, Date().addingTimeInterval(20 * 60))
+        } else {
+            mintSuppressedUntil = Date().addingTimeInterval(5 * 60)
+        }
         return result.token
     }
 

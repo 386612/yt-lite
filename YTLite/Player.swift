@@ -561,8 +561,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
     /// 遷移の着地／起点を実位置に合わせるためセッションで保持する
     @Published var miniBaseOffset: CGSize = .zero
-    /// 最小化遷移中か（完了まで動画ページを残してプレーヤー自体を運ぶ）
-    private var isMinimizing = false
+    /// 最小化遷移中か（完了まで動画ページを残してプレーヤー自体を運ぶ）。
+    /// 遷移中のタッチで動画ページ側ジェスチャーが進行度を0へ戻して
+    /// 急に動画ページが再表示されるのを防ぐため、RootViewが
+    /// この間タッチを吸収する
+    @Published private(set) var isMinimizing = false
+    /// 差し替え直前にミニプレーヤーを先に表示するフラグ。
+    /// 動画ページ側プレーヤーが着地位置に重なった状態でミニを
+    /// 上に重ねてから動画ページを取り除くことで、差し替え瞬間の
+    /// 黒点滅・位置の跳びを無くす
+    @Published private(set) var miniRevealed = false
     private var minimizeTask: Task<Void, Never>? = nil
     /// カードのサムネイル位置（画面座標）。タップ時にそこから
     /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
@@ -611,6 +619,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
         minimizeTask?.cancel()
         isMinimizing = false
+        miniRevealed = false
         if fromMini, !wasPresented {
             // ミニプレーヤーの実位置・実サイズに重なった姿（進行度1）で
             // 挿入してから0へ進め、枠と映像一体で拡大する。
@@ -660,6 +669,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         openCounter += 1
         minimizeTask?.cancel()
         isMinimizing = false
+        miniRevealed = false
         pageDragProgress = 0
         currentVideo = video
         player.loadFile(url: fileURL, videoID: video.id)
@@ -678,6 +688,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     func minimize() {
         guard presentedVideo != nil, !isMinimizing else { return }
         isMinimizing = true
+        miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
@@ -685,8 +696,19 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
         minimizeTask?.cancel()
         minimizeTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            // 着地直前でミニプレーヤーを動画ページ側プレーヤーの上に
+            // 重ねて先に表示する。差し替えと同時にミニを出すと、
+            // ミニ側レイヤーの初回フレーム待ちとopacityアニメーションで
+            // 黒く点滅して見えるため、重なった状態を数フレーム作る
+            try? await Task.sleep(nanoseconds: 420_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
+            var revealTransaction = Transaction()
+            revealTransaction.animation = nil
+            withTransaction(revealTransaction) {
+                self.miniRevealed = true
+            }
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled, self.isMinimizing else { return }
             self.isMinimizing = false
             // 着地位置・着地サイズのままミニプレーヤーへ差し替え。
             // opacity遷移でフェードアウトを残すと、直後にミニを
@@ -704,6 +726,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     func close() {
         minimizeTask?.cancel()
         isMinimizing = false
+        miniRevealed = false
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
             presentedVideo = nil
             currentVideo = nil
@@ -858,7 +881,11 @@ struct PlayerLayerView: UIViewRepresentable {
         let view = PlayerUIView()
         view.playerLayer.player = player
         view.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
-        view.backgroundColor = .black
+        // 背景は透明にし、下に敷いた黒／サムネイルを見せる。
+        // レイヤー自体が黒いと、差し替え直後の初回フレーム待ちが
+        // 黒点滅になる（下のサムネイルで繋ぐ）
+        view.backgroundColor = .clear
+        view.playerLayer.backgroundColor = UIColor.clear.cgColor
         onLayerReady?(view.playerLayer)
         return view
     }
@@ -1215,8 +1242,10 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black
-            // 読み込み中はサムネイルを表示したまま再生開始へ繋ぐ
-            if controller.isLoading,
+            // 読み込み中・遷移中はサムネイルを表示したまま繋ぐ
+            // （レイヤー差し替え直後の初回フレーム待ちで黒くならない）
+            if controller.isLoading || session.pageDragProgress > 0
+                || session.openProgress < 1,
                let thumb = session.currentVideo?.thumbnailURL {
                 CachedImage(url: thumb)
                     .clipped()
@@ -1857,6 +1886,38 @@ struct FullscreenPlayerView: View {
                     }
                     .frame(width: geo.size.width,
                            height: geo.size.height)
+                    // 欄外タップだけでなく、プルダウンでも閉じる。
+                    // 欄が画面全体を覆うため下のジェスチャー層には
+                    // 届かず、ここで直接受ける（横スクロールと
+                    // 競合しないよう縦方向が支配的な時だけ追従）
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 12)
+                            .onChanged { value in
+                                let down = value.translation.height
+                                guard down > 0,
+                                      abs(down)
+                                        > abs(value.translation.width)
+                                else { return }
+                                upNextReveal = max(
+                                    upNextPanelHeight - down, 0)
+                            }
+                            .onEnded { value in
+                                let down = value.translation.height
+                                guard down > 0,
+                                      abs(down)
+                                        > abs(value.translation.width)
+                                else { return }
+                                let close = down > 60
+                                    || value.predictedEndTranslation.height
+                                        > 260
+                                withAnimation(.spring(response: 0.38,
+                                                      dampingFraction: 0.86)) {
+                                    showUpNext = !close
+                                    upNextReveal = close
+                                        ? 0 : upNextPanelHeight
+                                }
+                            }
+                    )
                 }
                 .ignoresSafeArea()
             }
@@ -2005,6 +2066,10 @@ struct MiniPlayerView: View {
     @ObservedObject private var controller: PlayerController
     /// スナップ済み位置はsession.miniBaseOffset（遷移の着地／起点と共有）
     @State private var dragOffset: CGSize = .zero
+    /// 差し替え直後だけサムネイルを映像の下に敷く
+    /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
+    /// 16:9でない動画の黒帯に残らないよう短時間で消す）
+    @State private var showThumbnailUnderlay = false
 
     init(session: PlaybackSession) {
         _controller = ObservedObject(wrappedValue: session.player)
@@ -2014,11 +2079,18 @@ struct MiniPlayerView: View {
         if let video = session.currentVideo {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .topLeading) {
-                    PlayerLayerView(player: controller.player) { layer in
-                        session.registerPiPLayer(layer)
+                    ZStack {
+                        Color.black
+                        if showThumbnailUnderlay,
+                           let thumb = video.thumbnailURL {
+                            CachedImage(url: thumb)
+                                .clipped()
+                        }
+                        PlayerLayerView(player: controller.player) { layer in
+                            session.registerPiPLayer(layer)
+                        }
                     }
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        .background(Color.black)
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
 
                     HStack {
                         Button { controller.togglePlayPause() } label: {
@@ -2072,6 +2144,14 @@ struct MiniPlayerView: View {
                            height: session.miniBaseOffset.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
+            .onChange(of: session.miniRevealed) { _, revealed in
+                guard revealed else { return }
+                showThumbnailUnderlay = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    showThumbnailUnderlay = false
+                }
+            }
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
             // タップでのみ拡大する。閉じるのは下方向だけ。
             // 消えるゾーン（下へ90pt）まで運んで離すと閉じる。
@@ -2173,7 +2253,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 6
         queue.underlyingQueue = Self.queue
-        return URLSession(configuration: .default, delegate: self,
+        let configuration = URLSessionConfiguration.default
+        // マニフェスト→variant→セグメントを並行に取れるよう接続数を確保
+        configuration.httpMaximumConnectionsPerHost = 6
+        configuration.timeoutIntervalForRequest = 20
+        return URLSession(configuration: configuration, delegate: self,
                           delegateQueue: queue)
     }()
 

@@ -61,10 +61,28 @@ struct RootView: View {
                 MiniPlayerView(session: session)
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
-                    .opacity(session.showsMiniPlayer ? 1 : 0)
+                    // 差し替え直前（miniRevealed）から先に表示して
+                    // 動画ページ側プレーヤーに重ねる。差し替えと同時に
+                    // 出すと初回フレーム待ちで黒く点滅する。
+                    // opacity変化にアニメーションを付けない
+                    // （親の.animationが効くとフェードインして
+                    // 明滅して見える）
+                    .opacity(session.showsMiniPlayer || session.miniRevealed
+                             ? 1 : 0)
+                    .animation(nil, value: session.showsMiniPlayer)
+                    .animation(nil, value: session.miniRevealed)
                     .allowsHitTesting(session.showsMiniPlayer)
                     .transition(.identity)
                     .zIndex(20)
+            }
+
+            // 最小化遷移中のタッチ吸収。遷移中に触ると動画ページ側の
+            // ドラッグ判定が進行度を0へ戻し、急に動画ページが
+            // 再表示されてしまうため、完了までタッチを受け付けない
+            if session.isMinimizing {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .zIndex(15)
             }
 
             // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
