@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -50,28 +54,18 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YTLite-ipa
+          name: YTLite-ipa-${{ matrix.runner }}
           path: YTLite.ipa
 
-      - name: Publish prerelease (overwrite latest)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ytlite-${{ github.run_number }}-${{ github.run_attempt }}
-          target_commitish: ${{ github.sha }}
-          name: "YTLite #${{ github.run_number }}"
-          body: ${{ toJSON(github.event.head_commit.message) }}
-          files: YTLite.ipa
-          prerelease: true
-
-      - name: Delete older prereleases (keep latest)
+      - name: Publish to fixed release (overwrite)
         env:
           GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.head_commit.message }}
         run: |
-          gh api "repos/${{ github.repository }}/releases?per_page=100" \
-            --jq '[.[] | select(.prerelease)] | sort_by(.created_at) | reverse | .[1:][] | "\(.id) \(.tag_name)"' \
-          | while read -r id tag; do
-              [ -n "$id" ] || continue
-              echo "deleting prerelease $tag ($id)"
-              gh api -X DELETE "repos/${{ github.repository }}/releases/$id" || true
-              gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$tag" || true
-            done
+          TAG="ytlite-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease
+          else
+            gh release create "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease --target "${{ github.sha }}"
+          fi
+          gh release upload "$TAG" YTLite.ipa --clobber
