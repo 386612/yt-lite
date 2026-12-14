@@ -39,6 +39,25 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         return text
     }
 
+    /// 起動時にWebViewだけ用意しておく（最初のmintを速くする）。
+    /// BotGuard実行（Create/GenerateIT）は最初のmintまで遅らせる。
+    func warmUp() {
+        Task { _ = await ensureWebView() }
+    }
+
+    /// 通常再生用: 1回だけ・短時間で発行する。失敗したらnilで
+    /// トークン無し再生に進む（再生開始を止めない）。
+    /// minter初期化済みならローカル発行で高速。
+    func mintQuick(identifier: String) async -> String? {
+        while minting {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        minting = true
+        defer { minting = false }
+        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 8)
+        return result.token
+    }
+
     /// identifier（visitorDataまたはvideoId）に束縛したPO Tokenを発行する。
     func mint(identifier: String) async -> String? {
         await mintDetailed(identifier: identifier, kind: "束縛").token
@@ -72,7 +91,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
             diagnostic: "\(kind)生成失敗（" + failures.joined(separator: " / ") + "）")
     }
 
-    private func mintOnce(identifier: String, kind: String) async -> MintResult {
+    private func mintOnce(identifier: String, kind: String, timeoutSeconds: UInt64 = 25) async -> MintResult {
         guard await ensureWebView() else {
             return MintResult(diagnostic: lastLoadError.isEmpty
                 ? "WebView初期化失敗" : "WebView初期化失敗: \(lastLoadError)")
@@ -89,7 +108,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
                         in: nil, contentWorld: .page)
                 }
                 group.addTask {
-                    try await Task.sleep(nanoseconds: 25_000_000_000)
+                    try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
                     throw CancellationError()
                 }
                 let value = try await group.next() ?? nil
@@ -112,7 +131,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
             let error = (json["error"] as? String) ?? "詳細無し"
             return MintResult(diagnostic: "\(stage)で失敗: \(error)")
         } catch is CancellationError {
-            return MintResult(diagnostic: "25秒タイムアウト")
+            return MintResult(diagnostic: "\(timeoutSeconds)秒タイムアウト")
         } catch {
             let nsError = error as NSError
             var message = nsError.localizedDescription

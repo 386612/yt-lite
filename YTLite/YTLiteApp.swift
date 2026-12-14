@@ -21,6 +21,7 @@ struct YTLiteApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .task { PoTokenGenerator.shared.warmUp() }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)
         }

@@ -363,7 +363,11 @@ struct InnerTubeData {
         }
         guard let json else { throw APIError.badResponse }
 
-        if let visitor = (json["responseContext"] as? [String: Any])?["visitorData"] as? String,
+        // visitorDataは最初に取得した1つを使い続ける。応答のたびに
+        // 上書きすると同一IPから大量の別visitorに見え、bot判定や
+        // PO Tokenのセッション束縛ずれの原因になる。
+        if Settings.visitorData.isEmpty,
+           let visitor = (json["responseContext"] as? [String: Any])?["visitorData"] as? String,
            !visitor.isEmpty {
             Settings.visitorData = visitor
         }

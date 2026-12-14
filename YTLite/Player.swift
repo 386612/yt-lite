@@ -49,23 +49,36 @@ final class PlayerController: ObservableObject {
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
     private var prefetched: [String: InnerTube.PlaybackResolution] = [:]
     private var prefetching = Set<String>()
+    private var prefetchTask: Task<Void, Never>? = nil
+    private var lastPrefetchAt = Date.distantPast
 
-    /// 次に再生する動画のストリーム候補を事前解決しておく
+    /// 次に再生する動画のストリーム候補を事前解決しておく。
+    /// botフラグ対策で控えめに: 3秒待ってから（高速スワイプ時は
+    /// 次の先読み/再生でキャンセル）、先読み同士は10秒以上空け、
+    /// 直近にplayerリクエストを送っていたら見送る。
     func prefetch(videoID: String) {
-        // 先読みは同時1件まで。クールダウン中は送らない
         guard prefetched[videoID] == nil,
               prefetching.isEmpty,
               InnerTube.cooldownRemainingMinutes == 0,
-              currentVideoID != videoID else { return }
-        prefetching.insert(videoID)
-        Task {
-            let resolution = await InnerTube.resolvePlayback(videoID: videoID)
-            prefetching.remove(videoID)
+              currentVideoID != videoID,
+              Date().timeIntervalSince(lastPrefetchAt) > 10 else { return }
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.currentVideoID != videoID,
+                  InnerTube.cooldownRemainingMinutes == 0,
+                  InnerTube.secondsSinceLastPlayerRequest > 5 else { return }
+            self.lastPrefetchAt = Date()
+            self.prefetching.insert(videoID)
+            let resolution = await InnerTube.resolvePlayback(
+                videoID: videoID, isPrefetch: true)
+            self.prefetching.remove(videoID)
             if !resolution.candidates.isEmpty {
-                if prefetched.count > 8 {
-                    prefetched.removeAll()
+                if self.prefetched.count > 4 {
+                    self.prefetched.removeAll()
                 }
-                prefetched[videoID] = resolution
+                self.prefetched[videoID] = resolution
             }
         }
     }
@@ -148,6 +161,7 @@ final class PlayerController: ObservableObject {
             return
         }
         currentVideoID = videoID
+        prefetchTask?.cancel()
         isLoading = true
         errorMessage = nil
         currentTime = 0

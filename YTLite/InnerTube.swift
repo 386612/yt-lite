@@ -101,7 +101,36 @@ enum InnerTube {
         UserDefaults.standard.removeObject(forKey: cooldownKey)
     }
 
-    static func resolvePlayback(videoID: String) async -> PlaybackResolution {
+    // MARK: - playerリクエストのレート制限
+
+    /// playerリクエスト同士の最小間隔を保証するゲート。
+    /// 短時間に連続解決するとbotフラグが付きやすいため、
+    /// 先読み・フォールバック波も含めて間隔を空ける。
+    private static let gateLock = NSLock()
+    private static var lastPlayerRequestAt = Date.distantPast
+
+    private static func waitForPlayerSlot(minInterval: TimeInterval) async {
+        gateLock.lock()
+        let now = Date()
+        let earliest = lastPlayerRequestAt.addingTimeInterval(minInterval)
+        let start = max(now, earliest)
+        lastPlayerRequestAt = start
+        gateLock.unlock()
+        let wait = start.timeIntervalSinceNow
+        if wait > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        }
+    }
+
+    /// 直近にplayerリクエストを送ったか（先読みの間引き判定用）
+    static var secondsSinceLastPlayerRequest: TimeInterval {
+        gateLock.lock()
+        defer { gateLock.unlock() }
+        return Date().timeIntervalSince(lastPlayerRequestAt)
+    }
+
+    static func resolvePlayback(videoID: String,
+                                isPrefetch: Bool = false) async -> PlaybackResolution {
         var resolution = PlaybackResolution()
         // クールダウン中はplayerリクエストを一切送らない
         let cooldown = cooldownRemainingMinutes
@@ -131,13 +160,14 @@ enum InnerTube {
             for pair in wave {
                 if !resolution.candidates.isEmpty { return }
                 let key = label(client: pair.0, useAuth: pair.1,
-                                poToken: poToken != nil)
+                                poToken: poToken != nil && !pair.1)
                 if tried.contains(key) { continue }
                 tried.insert(key)
                 do {
                     let (json, diag) = try await fetchPlayerJSON(
                         videoID: videoID, client: pair.0, useAuth: pair.1,
-                        poToken: poToken)
+                        poToken: pair.1 ? nil : poToken,
+                        minInterval: isPrefetch ? 2.0 : 0.8)
                     let url = try streamURL(from: json, diag: diag)
                     // playabilityStatus が OK の候補だけ採用する
                     let state = (json["playabilityStatus"]
@@ -158,6 +188,13 @@ enum InnerTube {
                     resolution.candidates.append(StreamCandidate(
                         url: url, userAgent: pair.0.userAgent,
                         gvsPoToken: gvsPoToken))
+                    // GVS用セッション束縛PO Tokenを付ける
+                    if gvsPoToken == nil, !Settings.visitorData.isEmpty,
+                       let token = await PoTokenGenerator.shared.mintQuick(
+                           identifier: Settings.visitorData) {
+                        resolution.candidates[resolution.candidates.count - 1]
+                            .gvsPoToken = token
+                    }
                     return
                 } catch let failure as AttemptFailure {
                     diags.append(failure.diag)
@@ -168,7 +205,23 @@ enum InnerTube {
             }
         }
 
-        await runWave(wave1, collectInfo: true)
+        // visitorDataは安定した1つを使い続ける（公式クライアント同様）。
+        // 無い場合だけ取得して保存する。毎回変えると同一IPから
+        // 大量の別visitorに見えてbot判定されやすい。
+        if Settings.visitorData.isEmpty {
+            _ = await rotateVisitorData()
+        }
+        // PO Tokenはbot判定後ではなく最初から付ける（attestation常時）。
+        // Flow/yt-dlp系も通常リクエストに付与するのが前提で、
+        // 無attestationのゲストplayerを繰り返す方がフラグが付きやすい。
+        // 生成に失敗しても再生は止めず、トークン無しで進む。
+        let contentPoToken = await PoTokenGenerator.shared.mintQuick(
+            identifier: videoID)
+        if contentPoToken == nil {
+            diags.append(AttemptDiag(
+                label: "PO Token", detail: "生成失敗のため無しで開始"))
+        }
+        await runWave(wave1, collectInfo: true, poToken: contentPoToken)
         if !resolution.candidates.isEmpty {
             clearCooldown()
             return resolution
@@ -176,7 +229,8 @@ enum InnerTube {
 
         // 第2波: まだ試していないゲスト文脈を逐次に（最大2本）
         await runWave([(.ios, false), (.androidVR, false)],
-                      collectInfo: resolution.info == nil)
+                      collectInfo: resolution.info == nil,
+                      poToken: contentPoToken)
         if !resolution.candidates.isEmpty {
             clearCooldown()
             return resolution
@@ -188,26 +242,20 @@ enum InnerTube {
         if botBlocked, await rotateVisitorData() {
             diags.append(AttemptDiag(label: "visitorData再取得",
                                      detail: "新規visitorDataで再試行"))
-            tried.remove(label(client: .visionOS, useAuth: false))
+            tried.remove(label(client: .visionOS, useAuth: false,
+                               poToken: contentPoToken != nil))
             await runWave([(.visionOS, false)],
-                          collectInfo: resolution.info == nil)
+                          collectInfo: resolution.info == nil,
+                          poToken: contentPoToken)
             if !resolution.candidates.isEmpty {
                 clearCooldown()
                 return resolution
             }
         }
-        // 最終手段: PO Token（コンテンツ束縛）を付けて
-        // VISIONOS→IOSの順に逐次再試行（PO波はこの1回のみ）
-        if resolution.candidates.isEmpty,
+        // 最終手段: 最初のPO生成に失敗していた場合だけ、詳細診断付きで
+        // 生成し直して再試行する（最初から付けている場合はここに来ない）
+        if resolution.candidates.isEmpty, contentPoToken == nil,
            diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
-            if let webVisitor = await PoTokenGenerator.shared.fetchVisitorData() {
-                Settings.visitorData = webVisitor
-                diags.append(AttemptDiag(
-                    label: "PO Token",
-                    detail: "WebViewセッションのvisitorDataに統一"))
-            } else if Settings.visitorData.isEmpty {
-                _ = await rotateVisitorData()
-            }
             let contentMint = await PoTokenGenerator.shared.mintDetailed(
                 identifier: videoID, kind: "コンテンツ束縛")
             diags.append(AttemptDiag(label: "PO Token",
@@ -217,17 +265,16 @@ enum InnerTube {
                               collectInfo: resolution.info == nil,
                               poToken: token)
             }
-            // playerが通ったらGVS用セッション束縛トークンを発行して付ける
-            if !resolution.candidates.isEmpty,
-               resolution.candidates.allSatisfy({ $0.gvsPoToken == nil }),
-               !Settings.visitorData.isEmpty {
-                let minted = await PoTokenGenerator.shared.mintDetailed(
-                    identifier: Settings.visitorData, kind: "セッション束縛(GVS)")
-                if let token = minted.token {
-                    for index in resolution.candidates.indices {
-                        resolution.candidates[index].gvsPoToken = token
-                    }
-                }
+        }
+        // 再生が通ったらGVS用セッション束縛トークンを付ける
+        // （googlevideo取得URLへ &pot=。束縛先は安定visitorData）
+        if !resolution.candidates.isEmpty,
+           resolution.candidates.allSatisfy({ $0.gvsPoToken == nil }),
+           !Settings.visitorData.isEmpty,
+           let token = await PoTokenGenerator.shared.mintQuick(
+               identifier: Settings.visitorData) {
+            for index in resolution.candidates.indices {
+                resolution.candidates[index].gvsPoToken = token
             }
         }
         if resolution.candidates.isEmpty {
@@ -423,7 +470,8 @@ enum InnerTube {
 
     private static func fetchPlayerJSON(
         videoID: String, client: Client, useAuth: Bool,
-        retriedAfterRefresh: Bool = false, poToken: String? = nil
+        retriedAfterRefresh: Bool = false, poToken: String? = nil,
+        minInterval: TimeInterval = 0.8
     ) async throws -> (json: [String: Any], diag: AttemptDiag) {
         var diag = AttemptDiag(label: label(client: client, useAuth: useAuth,
                                             poToken: poToken != nil))
@@ -471,6 +519,8 @@ enum InnerTube {
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
+        // レート制限: 直前のplayerリクエストから間隔を空ける
+        await waitForPlayerSlot(minInterval: minInterval)
         let data: Data
         let response: URLResponse
         do {
@@ -497,7 +547,8 @@ enum InnerTube {
                httpStatus == 401 || httpStatus == 403 {
                 return try await fetchPlayerJSON(
                     videoID: videoID, client: client, useAuth: useAuth,
-                    retriedAfterRefresh: true, poToken: poToken)
+                    retriedAfterRefresh: true, poToken: poToken,
+                    minInterval: minInterval)
             }
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
                 ?? "HTTP \(httpStatus)"
