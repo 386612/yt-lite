@@ -1512,11 +1512,10 @@ struct MiniPlayerView: View {
             .clipped()
             .offset(CGSize(width: baseOffset.width + dragOffset.width,
                            height: baseOffset.height + dragOffset.height))
-            // 指追従: 上へドラッグで拡大（動画ページへ）、下/横で薄れて閉じる予告
-            .scaleEffect(miniDragScale, anchor: .bottomTrailing)
+            // 下/横へ払うと薄れて閉じる予告（自由移動中は薄れない）
             .opacity(miniDragOpacity)
-            // ドラッグで移動（四隅スナップ）/ 勢いよく払うと閉じる /
-            // 上へフリックで拡大（公式方式）
+            // ドラッグは自由移動のみ（四隅スナップ）。動画ページへは
+            // タップでのみ拡大する（本家方式）。勢いよく払うと閉じる
             .gesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
                     .onChanged { value in
@@ -1524,21 +1523,17 @@ struct MiniPlayerView: View {
                     }
                     .onEnded { value in
                         let predicted = value.predictedEndTranslation
-                        let flickDown = predicted.height > 260
+                        // 自由移動と競合しないよう、閉じるのは「払う勢い」が
+                        // ある時だけ（ゆっくり運んで離した場合はスナップ）
+                        let velocityY = predicted.height - value.translation.height
+                        let velocityX = predicted.width - value.translation.width
+                        let flickDown = velocityY > 220
                             && value.translation.height > 60
-                        let flickSide = abs(predicted.width) > 320
+                        let flickSide = abs(velocityX) > 260
                             && abs(value.translation.width) > 90
-                        let flickUp = predicted.height < -260
-                            && value.translation.height < -50
-                            && abs(value.translation.width) < 80
                         if flickDown || flickSide {
                             session.close()
                             dragOffset = .zero
-                            return
-                        }
-                        if flickUp {
-                            dragOffset = .zero
-                            session.open(video)
                             return
                         }
                         // 四隅スナップ（右下が原点）
@@ -1563,11 +1558,6 @@ struct MiniPlayerView: View {
     private var progress: CGFloat {
         guard controller.duration > 0 else { return 0 }
         return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
-    }
-
-    private var miniDragScale: CGFloat {
-        let up = min(max(-dragOffset.height, 0) / 260, 1)
-        return 1 + up * 0.55
     }
 
     private var miniDragOpacity: Double {
