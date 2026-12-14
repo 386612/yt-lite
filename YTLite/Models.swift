@@ -57,6 +57,10 @@ enum Settings {
     }
 
     /// ホーム取得元の診断（TVおすすめか検索代替か。設定画面に表示）
+    static var playbackDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.playbackDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.playbackDebug") }
+    }
     static var homeDebug: String {
         get { UserDefaults.standard.string(forKey: "ytlite.homeDebug") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }

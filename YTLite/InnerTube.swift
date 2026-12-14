@@ -74,6 +74,8 @@ enum InnerTube {
         var candidates: [StreamCandidate] = []
         var info: PlaybackInfo? = nil
         var error: Error? = nil
+        /// 候補解決の所要時間診断（再生開始が遅い時の切り分け用）
+        var timing: String = ""
     }
 
     // MARK: - botフラグ悪化防止（クールダウン）
@@ -266,6 +268,7 @@ enum InnerTube {
         await runWave(wave1, collectInfo: true, poToken: contentPoToken)
         if !resolution.candidates.isEmpty {
             clearCooldown()
+            resolution.timing = diags.map(\.line).joined(separator: " / ")
             return resolution
         }
 
@@ -324,6 +327,7 @@ enum InnerTube {
         } else {
             clearCooldown()
         }
+        resolution.timing = diags.map(\.line).joined(separator: " / ")
         return resolution
     }
 
@@ -528,7 +532,7 @@ enum InnerTube {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         // 既定60秒だと詰まった時に候補切替まで長く待つ
-        request.timeoutInterval = 15
+        request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")
@@ -580,6 +584,7 @@ enum InnerTube {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
         // レート制限: 直前のplayerリクエストから間隔を空ける
+        let fetchStart = Date()
         await waitForPlayerSlot(minInterval: minInterval)
         let data: Data
         let response: URLResponse
@@ -619,6 +624,8 @@ enum InnerTube {
             diag.detail = "応答がJSONでない"
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
+        diag.detail = (diag.detail.isEmpty ? "" : diag.detail + " ")
+            + String(format: "%.2f秒", Date().timeIntervalSince(fetchStart))
         return (json, diag)
     }
 

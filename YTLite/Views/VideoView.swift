@@ -124,7 +124,13 @@ struct VideoView: View {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
             // 情報で先に表示される）
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            // 再生準備が終わるまで（最大2秒）詳細取得を待たせ、
+            // 候補解決・初回セグメントと帯域を取り合わない
+            for _ in 0..<20 {
+                if !session.player.isLoading { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled else { return }
+            }
             guard !Task.isCancelled else { return }
             await loadDetails()
         }

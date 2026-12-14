@@ -1524,6 +1524,11 @@ struct SettingsSheetView: View {
                     .font(.caption2)
                     .foregroundColor(.gray)
             }
+            if !Settings.playbackDebug.isEmpty {
+                Text("再生開始診断: \(Settings.playbackDebug)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+            }
             if !Settings.accountDebug.isEmpty {
                 Text("アカウント取得診断: \(Settings.accountDebug)")
                     .font(.caption2)

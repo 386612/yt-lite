@@ -50,6 +50,10 @@ final class PlayerController: ObservableObject {
     private var lastLoaderStatus: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
+    /// 再生開始の段階別計測（設定の再生開始診断用）
+    private var loadStartedAt = Date()
+    private var resolveTiming = ""
+    private var firstFrameRecorded = false
     @Published private(set) var currentVideoID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
@@ -131,6 +135,14 @@ final class PlayerController: ObservableObject {
                     }
                 }
                 let playing = self.player.rate > 0
+                if playing, !self.firstFrameRecorded,
+                   self.currentVideoID != nil {
+                    self.firstFrameRecorded = true
+                    Settings.playbackDebug = String(
+                        format: "タップ→再生開始 %.2f秒 / 解決: %@",
+                        Date().timeIntervalSince(self.loadStartedAt),
+                        self.resolveTiming)
+                }
                 if playing != self.isPlaying {
                     self.isPlaying = playing
                 }
@@ -209,6 +221,9 @@ final class PlayerController: ObservableObject {
         isUpcoming = false
         candidates = []
         candidateIndex = 0
+        loadStartedAt = Date()
+        resolveTiming = ""
+        firstFrameRecorded = false
         loadGeneration += 1
         let generation = loadGeneration
         Task {
@@ -217,8 +232,12 @@ final class PlayerController: ObservableObject {
             if let cached = prefetched.removeValue(forKey: videoID) {
                 resolution = cached
             } else {
-                resolution = await InnerTube.resolvePlayback(videoID: videoID)
+                // 解決（通信＋JSON解析）をメインスレッドでやらない
+                resolution = await Task.detached(priority: .userInitiated) {
+                    await InnerTube.resolvePlayback(videoID: videoID)
+                }.value
             }
+            resolveTiming = resolution.timing
             guard generation == loadGeneration, currentVideoID == videoID else { return }
             if let info = resolution.info {
                 qualities = info.qualities
@@ -304,10 +323,17 @@ final class PlayerController: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.isLoading = false
+                    Settings.playbackDebug = String(
+                        format: "タップ→準備完了 %.2f秒 / 解決: %@",
+                        Date().timeIntervalSince(self.loadStartedAt),
+                        self.resolveTiming)
                     self.errorMessage = nil
                     // playImmediatelyはアイテム準備前に呼ぶと開始要求が
                     // 失われることがある（automaticallyWaits=false時）。
                     // 準備完了時点で再生意図があれば確実に開始する
+                    if self.selectedQualityHeight == nil {
+                        item.preferredPeakBitRate = 0
+                    }
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
                     }
@@ -333,7 +359,7 @@ final class PlayerController: ObservableObject {
         if autoplay, wantsToPlay { play() }
         // 一定時間 readyToPlay にならなければ次の候補を試す
         Task {
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard generation == loadGeneration,
                   item === player.currentItem,
                   item.status != .readyToPlay,
@@ -362,7 +388,11 @@ final class PlayerController: ObservableObject {
             }
         } else {
             item.preferredMaximumResolution = .zero
-            item.preferredPeakBitRate = 0
+            // 自動画質の開始直後は低めのvariantから始めて初回フレームを
+            // 早くする（readyToPlay後に上限を外す）。上限無しだと
+            // 高ビットレートvariantの初回セグメント待ちが長くなる
+            item.preferredPeakBitRate = item.status == .readyToPlay
+                ? 0 : 2_500_000
         }
     }
 
