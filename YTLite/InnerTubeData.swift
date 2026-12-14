@@ -481,7 +481,8 @@ enum ITParse {
             title: text(metadata["title"]) ?? "",
             channelID: channelID(in: r) ?? "",
             channelTitle: channelTitle,
-            thumbnailURL: imageURL(header["thumbnail"]),
+            thumbnailURL: imageURL(findValue(in: header, key: "thumbnail"))
+                ?? URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"),
             channelAvatarURL: nil,
             publishedText: metaLine.isEmpty ? nil : metaLine,
             viewCountText: nil,

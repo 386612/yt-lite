@@ -67,8 +67,29 @@ struct SubscriptionsView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     @State private var path: [Route] = []
+    @State private var selectedFilter = "すべて"
 
     private let api = InnerTubeData()
+    private let filters = ["すべて", "動画", "ライブ"]
+
+    private var filteredVideos: [VideoItem] {
+        switch selectedFilter {
+        case "ライブ": return videos.filter(\.isLive)
+        case "動画": return videos.filter { !$0.isLive }
+        default: return videos
+        }
+    }
+
+    /// フィードに現れるチャンネル（公式の上部アバター行用、出現順）
+    private var feedChannels: [(id: String, title: String, avatar: URL?)] {
+        var seen = Set<String>()
+        var result: [(id: String, title: String, avatar: URL?)] = []
+        for video in videos where !video.channelID.isEmpty && !seen.contains(video.channelID) {
+            seen.insert(video.channelID)
+            result.append((video.channelID, video.channelTitle, video.channelAvatarURL))
+        }
+        return result
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -144,7 +165,9 @@ struct SubscriptionsView: View {
         } else {
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    ForEach(videos) { video in
+                    channelAvatarRow
+                    filterChipsRow
+                    ForEach(filteredVideos) { video in
                         VideoCardView(video: video) {
                             path.append(.channel(video.channelID))
                         }
@@ -156,6 +179,12 @@ struct SubscriptionsView: View {
                             }
                         }
                     }
+                    if filteredVideos.isEmpty {
+                        Text("該当する動画がありません")
+                            .font(.footnote)
+                            .foregroundColor(YTColor.secondaryText)
+                            .padding(.vertical, 32)
+                    }
                     if isLoadingMore {
                         ProgressView().tint(.white).padding(.vertical, 12)
                     }
@@ -163,6 +192,68 @@ struct SubscriptionsView: View {
                 .padding(.bottom, 16)
             }
             .refreshable { await load() }
+        }
+    }
+
+    /// 公式方式：上部に登録チャンネルのアバター横スクロール
+    private var channelAvatarRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 16) {
+                ForEach(feedChannels, id: \.id) { channel in
+                    Button {
+                        path.append(.channel(channel.id))
+                    } label: {
+                        VStack(spacing: 4) {
+                            AsyncImage(url: channel.avatar) { phase in
+                                switch phase {
+                                case .success(let image):
+                                    image.resizable().aspectRatio(contentMode: .fill)
+                                default:
+                                    ZStack {
+                                        Circle().fill(YTColor.surfaceDim)
+                                        Text(String(channel.title.prefix(1)))
+                                            .font(.headline)
+                                            .foregroundColor(.white)
+                                    }
+                                }
+                            }
+                            .frame(width: 56, height: 56)
+                            .clipShape(Circle())
+                            Text(channel.title)
+                                .font(.caption2)
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                                .frame(width: 64)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+
+    /// 公式方式：絞り込みチップ
+    private var filterChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(filters, id: \.self) { filter in
+                    Button {
+                        selectedFilter = filter
+                    } label: {
+                        Text(filter)
+                            .font(.subheadline.bold())
+                            .foregroundColor(selectedFilter == filter ? .black : .white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(selectedFilter == filter
+                                        ? Color.white : YTColor.surfaceDim)
+                            .cornerRadius(8)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
         }
     }
 
