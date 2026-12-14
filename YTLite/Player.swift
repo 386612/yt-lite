@@ -40,6 +40,8 @@ final class PlayerController: ObservableObject {
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
     /// 失われる（サムネタップで再生が始まらない不具合の真因）。
     private var wantsToPlay = false
+    /// シークの世代。古いシークの完了通知で再開判定しないため
+    private var seekGeneration = 0
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var candidates: [InnerTube.StreamCandidate] = []
@@ -133,12 +135,16 @@ final class PlayerController: ObservableObject {
                     self.isPlaying = playing
                 }
                 // 安全網: 再生意図があるのにrateが落ちたまま
-                // （開始直後のstall等で開始要求が失われた場合）、
-                // バッファが足りていれば再開する
+                // （開始直後のstallやシーク後のバッファ待ちで
+                // 開始要求が失われた場合）、データが届いていれば再開する。
+                // isPlaybackLikelyToKeepUp だけを条件にすると、シーク先が
+                // 未バッファの時にfalseのまま止まり続けることがある
+                // （10秒スキップでいちいち止まる不具合）。
                 if self.wantsToPlay, !playing, !self.ended,
                    let item = self.player.currentItem,
                    item.status == .readyToPlay,
-                   item.isPlaybackLikelyToKeepUp {
+                   item.isPlaybackLikelyToKeepUp
+                       || !item.isPlaybackBufferEmpty {
                     self.player.playImmediately(atRate: self.rate)
                 }
                 self.updateCaption(at: self.currentTime)
@@ -489,8 +495,24 @@ final class PlayerController: ObservableObject {
 
     func seek(to seconds: Double) {
         ended = false
+        seekGeneration += 1
+        let generation = seekGeneration
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+        // automaticallyWaitsToMinimizeStalling=false のため、シーク先が
+        // 未バッファだとrateが0に落ちたまま再開しないことがある。
+        // シーク完了時点で再生意図があれば明示的に再開する
+        // （一時停止中のシークでは再開しない。連続シーク時は
+        // 最新のシークの完了だけが再開判定する）。
+        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) {
+            [weak self] finished in
+            guard finished else { return }
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.seekGeneration,
+                      self.wantsToPlay, !self.ended else { return }
+                self.player.playImmediately(atRate: self.rate)
+                self.isPlaying = true
+            }
+        }
         currentTime = seconds
     }
 

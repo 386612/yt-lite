@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 動画ページ：上部プレーヤー固定＋下スクロール（公式の構成）
 struct VideoView: View {
@@ -31,48 +32,86 @@ struct VideoView: View {
     private var current: VideoItem { detail ?? video }
 
     var body: some View {
-        // プレーヤーはコンテンツより必ず手前。ZStackの兄弟＋zIndexでは
-        // 下ドラッグで滑り降りたプレーヤーの上に、UIKit層のScrollView
-        // コンテンツが被って隠れることがあったため、overlayで重ねる
-        // （overlayは対象ビューより常に手前に描かれる）
-        ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    // プレーヤーの高さ分の余白（16:9）
-                    Color.clear
-                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                    titleBlock
-                    channelRow
-                    actionRow
-                    descriptionBlock
-                    commentsBlock
-                    upNextBlock
+        // スクロール領域はプレーヤーの下だけに限定する。
+        // 以前はScrollView自体が画面上端まで広がり、先頭にプレーヤー分の
+        // 余白を置く形だったため、スクロールしたコンテンツがプレーヤーの
+        // 裏を通ってステータスバー付近まで出てきていた。
+        // プレーヤーはoverlayで重ねる（対象ビューより常に手前に描かれる。
+        // ZStackの兄弟＋zIndexでは下ドラッグで滑り降りたプレーヤーの上に
+        // UIKit層のScrollViewコンテンツが被って隠れることがあった）
+        GeometryReader { geo in
+            let playerHeight = geo.size.width * 9.0 / 16.0
+            VStack(spacing: 0) {
+                // プレーヤーの高さ分の余白（16:9）。この下だけがスクロール領域
+                Color.clear
+                    .frame(height: playerHeight)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        titleBlock
+                        channelRow
+                        actionRow
+                        descriptionBlock
+                        commentsBlock
+                        upNextBlock
+                    }
+                    .padding(.bottom, 24)
                 }
-                .padding(.bottom, 24)
+                .scrollContentBackground(.hidden)
+                // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
+                // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
+                .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
+                .offset(y: session.pageDragProgress * 60)
             }
-            .scrollContentBackground(.hidden)
-            // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
-            // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
-            .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
-            .offset(y: session.pageDragProgress * 60)
-        .overlay(alignment: .top) {
-            PlayerView(
-                controller: session.player,
-                onMinimize: { session.minimize() },
-                nextVideo: upNext.first,
-                onOpenNext: { session.open($0) },
-                danmakuEnabled: $session.danmakuOn,
-                danmakuOverlay: session.danmakuOn
-                    ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
-                                                 player: session.player))
-                    : nil
-            )
-            // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
-            // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
-            // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
-            .opacity(session.isFullscreen ? 0 : 1)
-            .allowsHitTesting(!session.isFullscreen)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .overlay(alignment: .top) {
+                PlayerView(
+                    controller: session.player,
+                    onMinimize: { session.minimize() },
+                    nextVideo: upNext.first,
+                    onOpenNext: { session.open($0) },
+                    danmakuEnabled: $session.danmakuOn,
+                    danmakuOverlay: session.danmakuOn
+                        ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
+                                                     player: session.player))
+                        : nil
+                )
+                // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
+                // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
+                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
+                .opacity(session.isFullscreen ? 0 : 1)
+                .allowsHitTesting(!session.isFullscreen)
+            }
+            .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
+            // コメント欄は公式同様、プレーヤーの下から出るパネル。
+            // シートだとプレーヤーに被ってヘッダーが崩れることがあったため
+            // 自前パネルにし、高さ変更は上のバーのドラッグだけに限定する。
+            // 上端がプレーヤーの下端より上に行かないよう高さもそこで止める
+            .overlay {
+                if showCommentsSheet {
+                    let defaultHeight = max(geo.size.height - playerHeight, 200)
+                    CommentsSheetView(comments: comments,
+                                      countText: current.commentCount.map {
+                                          Format.compactCount($0)
+                                      },
+                                      createCommentParams: createCommentParams,
+                                      defaultHeight: defaultHeight,
+                                      maxHeight: defaultHeight,
+                                      onClose: {
+                                          withAnimation(.easeInOut(duration: 0.25)) {
+                                              showCommentsSheet = false
+                                          }
+                                      })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    // キーボードでパネル自体が持ち上がって下に背景が
+                    // 見えないよう、キーボードのセーフエリアは無視する。
+                    // 入力欄の持ち上げはパネル側でキーボード高さ分だけ行う
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
+                    .transition(.move(edge: .bottom))
+                }
+            }
         }
-        .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
+        // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内
+        .ignoresSafeArea(.container, edges: .bottom)
         .navigationBarHidden(true)
         .task {
             await loadDetails()
@@ -98,32 +137,6 @@ struct VideoView: View {
                                        timedToken: timedToken,
                                        fallbackToken: commentsToken)
                 }
-            }
-        }
-        // コメント欄は公式同様、プレーヤーの下から出るパネル。
-        // シートだとプレーヤーに被ってヘッダーが崩れることがあったため
-        // 自前パネルにし、高さ変更は上のバーのドラッグだけに限定する
-        .overlay {
-            if showCommentsSheet {
-                GeometryReader { geo in
-                    // 初期高さ: プレーヤー（16:9）の下から画面下部まで
-                    let playerHeight = geo.size.width * 9.0 / 16.0
-                    let defaultHeight = max(geo.size.height - playerHeight, 200)
-                    CommentsSheetView(comments: comments,
-                                      countText: current.commentCount.map {
-                                          Format.compactCount($0)
-                                      },
-                                      createCommentParams: createCommentParams,
-                                      defaultHeight: defaultHeight,
-                                      maxHeight: geo.size.height - 12,
-                                      onClose: {
-                                          withAnimation(.easeInOut(duration: 0.25)) {
-                                              showCommentsSheet = false
-                                          }
-                                      })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                }
-                .transition(.move(edge: .bottom))
             }
         }
         .sheet(isPresented: $showSaveSheet) {
@@ -603,6 +616,7 @@ struct CommentsSheetView: View {
     var onClose: (() -> Void)? = nil
     @State private var panelHeight: CGFloat? = nil
     @State private var dragStartHeight: CGFloat? = nil
+    @State private var keyboardHeight: CGFloat = 0
     @State private var draft = ""
     @State private var posting = false
     @State private var postError: String?
@@ -700,18 +714,50 @@ struct CommentsSheetView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
+        // パネル表示時：キーボードが出たら入力欄だけをその高さ分
+        // 持ち上げる（パネル自体は動かさず、下に背景を見せない）。
+        // キーボードが無い時はホームインジケータ分を空ける
+        .padding(.bottom, defaultHeight == nil ? 0
+                 : (keyboardHeight > 0 ? keyboardHeight : 24))
         .frame(height: defaultHeight == nil ? nil : (panelHeight ?? defaultHeight))
-        .background(YTColor.background)
-        .clipShape(RoundedRectangle(cornerRadius: defaultHeight == nil ? 0 : 16,
-                                    style: .continuous))
-        .shadow(color: .black.opacity(defaultHeight == nil ? 0 : 0.35),
-                radius: 12, y: -2)
+        .background(alignment: .top) {
+            if let defaultHeight {
+                // 角丸は上だけ。下まで丸めると画面下端の角に隙間ができて
+                // 背景が見える。背景は下方向へ余分に伸ばし、パネル下端と
+                // 画面下端の間に隙間があっても塞ぐ
+                UnevenRoundedRectangle(topLeadingRadius: 16,
+                                       topTrailingRadius: 16,
+                                       style: .continuous)
+                    .fill(YTColor.background)
+                    .frame(height: (panelHeight ?? defaultHeight) + 80)
+                    .shadow(color: .black.opacity(0.35), radius: 12, y: -2)
+            } else {
+                YTColor.background
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard defaultHeight != nil,
+                  let frame = note.userInfo?[
+                    UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            else { return }
+            let screenHeight = UIScreen.main.bounds.height
+            let height = max(0, screenHeight - frame.minY)
+            let duration = note.userInfo?[
+                UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            withAnimation(.easeOut(duration: duration)) {
+                keyboardHeight = height
+            }
+        }
     }
 
     /// 上のバーのドラッグでだけ高さを変える。
     /// 初期高さより大きく下げたら閉じる
     private var panelDragGesture: some Gesture {
-        DragGesture(minimumDistance: 4)
+        // 座標系はglobal必須。既定のローカル座標だと、ドラッグで
+        // パネル自体が動くたびにtranslationの基準も動いてしまい、
+        // 高さが振動してガクガクする
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { value in
                 guard let defaultHeight else { return }
                 if dragStartHeight == nil {
@@ -719,9 +765,15 @@ struct CommentsSheetView: View {
                 }
                 let base = dragStartHeight ?? defaultHeight
                 let upper = maxHeight ?? defaultHeight
-                // 下方向は初期高さより少しだけ下げられる（閉じる判定用）
-                panelHeight = min(max(base - value.translation.height,
-                                      defaultHeight - 140), upper)
+                // 下方向は初期高さより少しだけ下げられる（閉じる判定用）。
+                // ドラッグ中の高さ変更にアニメーションを付けない
+                // （付くと指への追従が遅れてガクつく）
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) {
+                    panelHeight = min(max(base - value.translation.height,
+                                          defaultHeight - 140), upper)
+                }
             }
             .onEnded { _ in
                 guard let defaultHeight else { return }
