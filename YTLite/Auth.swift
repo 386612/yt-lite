@@ -40,6 +40,7 @@ enum Auth {
         if let token = await OAuth.ensureValidToken() {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+            request.setValue(origin, forHTTPHeaderField: "X-Origin")
             return
         }
         apply(to: &request)

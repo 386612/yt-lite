@@ -8,8 +8,8 @@ enum Settings {
 
     /// ログイン用Cookie文字列（任意）。未設定ならゲストとして使う。
     static var cookies: String {
-        get { UserDefaults.standard.string(forKey: cookiesKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: cookiesKey) }
+        get { SecureStore.string(forKey: cookiesKey) }
+        set { SecureStore.setString(newValue, forKey: cookiesKey) }
     }
 
     static var hasCookies: Bool {
@@ -23,13 +23,13 @@ enum Settings {
     private static let oauthTokenExpiryKey = "ytlite.oauthTokenExpiry"
 
     static var oauthAccessToken: String {
-        get { UserDefaults.standard.string(forKey: oauthAccessTokenKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: oauthAccessTokenKey) }
+        get { SecureStore.string(forKey: oauthAccessTokenKey) }
+        set { SecureStore.setString(newValue, forKey: oauthAccessTokenKey) }
     }
 
     static var oauthRefreshToken: String {
-        get { UserDefaults.standard.string(forKey: oauthRefreshTokenKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: oauthRefreshTokenKey) }
+        get { SecureStore.string(forKey: oauthRefreshTokenKey) }
+        set { SecureStore.setString(newValue, forKey: oauthRefreshTokenKey) }
     }
 
     /// アクセストークンの有効期限

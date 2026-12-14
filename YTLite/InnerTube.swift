@@ -31,9 +31,19 @@ enum InnerTube {
         var lastError: Error = ResolveError.noStream
         for client in [Client.ios, .androidVR, .android] {
             do {
-                return try await fetchPlayer(videoID: videoID, client: client)
+                return try await fetchPlayer(videoID: videoID, client: client, useAuth: true)
             } catch {
                 lastError = error
+            }
+        }
+        // Bearer トークンが player 文脈で弾かれる場合は認証なしで再試行
+        if !Settings.oauthAccessToken.isEmpty {
+            for client in [Client.ios, .androidVR] {
+                do {
+                    return try await fetchPlayer(videoID: videoID, client: client, useAuth: false)
+                } catch {
+                    lastError = error
+                }
             }
         }
         throw lastError
@@ -106,7 +116,7 @@ enum InnerTube {
 
     // MARK: - player 取得
 
-    private static func fetchPlayer(videoID: String, client: Client) async throws -> URL {
+    private static func fetchPlayer(videoID: String, client: Client, useAuth: Bool) async throws -> URL {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
             throw ResolveError.noStream
         }
@@ -117,7 +127,9 @@ enum InnerTube {
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
         // ログイン時は年齢制限・bot判定対策として認証も渡す（未ログインなら無効）
-        await Auth.applyAsync(to: &request)
+        if useAuth {
+            await Auth.applyAsync(to: &request)
+        }
         // visitorData があると bot 判定（ログインして確認してください）を避けやすい
         let visitorData = Settings.visitorData
         if !visitorData.isEmpty {

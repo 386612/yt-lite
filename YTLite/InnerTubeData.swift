@@ -70,22 +70,22 @@ struct InnerTubeData {
 
     func subscriptions(continuation: String? = nil) async throws -> FeedPage {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
-        return try await feed(browseID: "FEsubscriptions", continuation: continuation)
+        return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true)
     }
 
     func history(continuation: String? = nil) async throws -> FeedPage {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
-        return try await feed(browseID: "FEhistory", continuation: continuation)
+        return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true)
     }
 
-    private func feed(browseID: String, continuation: String?) async throws -> FeedPage {
+    private func feed(browseID: String, continuation: String?, authenticated: Bool = false) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
         } else {
             body["browseId"] = browseID
         }
-        let json = try await post("browse", body: body)
+        let json = try await post("browse", body: body, authenticated: authenticated)
         return FeedPage(videos: ITParse.videos(in: json),
                         continuation: ITParse.feedContinuation(in: json))
     }
@@ -152,34 +152,65 @@ struct InnerTubeData {
 
     // MARK: - 通信
 
-    private static let clientVersion = "2.20241201.00.00"
+    private static let clientVersion = "2.20251101.00.00"
+    private static let tvClientVersion = "7.20241113.17.00"
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
 
-    private func post(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
+    /// authenticated=true の取得（登録チャンネル/履歴/通知/書き込み等）。
+    /// OAuth トークン（TVクライアント発行）は WEB 文脈と組み合わせると
+    /// 400 "request contain an invalid argument" になるため、
+    /// 認証が要る取得は TVHTML5 文脈、公開フィードはゲスト WEB 文脈で送る。
+    /// Cookie ログイン時は従来通り WEB 文脈＋Cookie。
+    private func post(_ endpoint: String, body: [String: Any],
+                      authenticated: Bool = false) async throws -> [String: Any] {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
         }
+        let hasOAuth = !Settings.oauthAccessToken.isEmpty
+        let useTV = hasOAuth && authenticated
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
-        request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-        request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-        await Auth.applyAsync(to: &request)
+        if useTV {
+            request.setValue("Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                             forHTTPHeaderField: "User-Agent")
+            request.setValue("7", forHTTPHeaderField: "X-Youtube-Client-Name")
+            request.setValue(Self.tvClientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
+        } else {
+            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
+            request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
+            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+        }
+        if !hasOAuth || authenticated {
+            await Auth.applyAsync(to: &request)
+        }
 
-        var client: [String: Any] = [
-            "clientName": "WEB",
-            "clientVersion": Self.clientVersion,
-            "hl": "ja",
-            "gl": "JP",
-        ]
-        if !Settings.visitorData.isEmpty {
-            client["visitorData"] = Settings.visitorData
+        var client: [String: Any]
+        if useTV {
+            client = [
+                "clientName": "TVHTML5",
+                "clientVersion": Self.tvClientVersion,
+                "hl": "ja",
+                "gl": "JP",
+            ]
+        } else {
+            client = [
+                "clientName": "WEB",
+                "clientVersion": Self.clientVersion,
+                "hl": "ja",
+                "gl": "JP",
+            ]
+            if !hasOAuth && !Settings.visitorData.isEmpty {
+                client["visitorData"] = Settings.visitorData
+            }
         }
         var payload = body
-        payload["context"] = ["client": client]
+        payload["context"] = [
+            "client": client,
+            "user": ["lockedSafetyMode": false],
+        ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         let data: Data
@@ -194,7 +225,7 @@ struct InnerTubeData {
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
-            throw APIError.http(http.statusCode, message)
+            throw APIError.http(http.statusCode, message.map { "\(endpoint): \($0)" })
         }
         guard let json else { throw APIError.badResponse }
 
@@ -327,6 +358,13 @@ enum ITParse {
                     return // レンダラー内部は再帰しない
                 }
             }
+            if let tile = dict(d["tileRenderer"]) {
+                if let video = parseTile(tile), !seen.contains(video.id) {
+                    seen.insert(video.id)
+                    result.append(video)
+                }
+                return
+            }
             if let lockup = dict(d["lockupViewModel"]) {
                 if let video = parseLockup(lockup), !seen.contains(video.id) {
                     seen.insert(video.id)
@@ -382,6 +420,52 @@ enum ITParse {
             channelAvatarURL: imageURL(avatarNode),
             publishedText: text(r["publishedTimeText"]),
             viewCountText: viewText,
+            durationSeconds: parseDurationText(durationText),
+            durationText: durationText,
+            isLive: isLive
+        )
+    }
+
+
+    /// TVHTML5 文脈の tileRenderer（登録チャンネル/履歴等）
+    private static func parseTile(_ r: JDict) -> VideoItem? {
+        let contentType = string(r["contentType"]) ?? ""
+        guard contentType.isEmpty || contentType.contains("VIDEO") else { return nil }
+        var videoID = string(r["contentId"]) ?? ""
+        if videoID.count != 11 {
+            if let watch = findValue(in: r["onSelectCommand"], key: "watchEndpoint") as? JDict,
+               let id = string(watch["videoId"]) {
+                videoID = id
+            }
+        }
+        guard videoID.count == 11 else { return nil }
+        let header = dict(r["header"]) ?? [:]
+        let metadata = dict(dict(r["metadata"]) ?? [:]["tileMetadataRenderer"]) ?? [:]
+        // メタ行: 1行目=チャンネル名、2行目=再生数・投稿時期など
+        var channelTitle = ""
+        var metaLine = ""
+        let lines = array(metadata["lines"])
+        if let first = dict(dict(lines.first ?? [:])?["lineRenderer"]) {
+            channelTitle = text(first["items"]) ?? ""
+            if channelTitle.isEmpty {
+                channelTitle = findText(in: first, key: "simpleText") ?? ""
+            }
+        }
+        if lines.count > 1, let second = dict(dict(lines[1])?["lineRenderer"]) {
+            metaLine = findText(in: second, key: "simpleText") ?? ""
+        }
+        let durationText = findText(in: header["thumbnailOverlays"], key: "simpleText")
+        let isLive = metaLine.contains("視聴中")
+            || (findText(in: header["thumbnailOverlays"], key: "style") == "LIVE")
+        return VideoItem(
+            id: videoID,
+            title: text(metadata["title"]) ?? "",
+            channelID: channelID(in: r) ?? "",
+            channelTitle: channelTitle,
+            thumbnailURL: imageURL(header["thumbnail"]),
+            channelAvatarURL: nil,
+            publishedText: metaLine.isEmpty ? nil : metaLine,
+            viewCountText: nil,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive
@@ -804,7 +888,7 @@ extension InnerTubeData {
         } else {
             body["browseId"] = "FEnotifications"
         }
-        let json = try await post("browse", body: body)
+        let json = try await post("browse", body: body, authenticated: true)
         return ITParse.notifications(in: json)
     }
 
@@ -817,7 +901,7 @@ extension InnerTubeData {
         } else {
             body["browseId"] = id.hasPrefix("VL") ? id : "VL" + id
         }
-        let json = try await post("browse", body: body)
+        let json = try await post("browse", body: body, authenticated: authenticated)
         return FeedPage(videos: ITParse.videos(in: json),
                         continuation: ITParse.feedContinuation(in: json))
     }
@@ -854,7 +938,7 @@ extension InnerTubeData {
         case .dislike: endpoint = "like/dislike"
         case .remove: endpoint = "like/removelike"
         }
-        return (try? await post(endpoint, body: ["target": ["videoId": videoID]])) != nil
+        return (try? await post(endpoint, body: ["target": ["videoId": videoID]], authenticated: true)) != nil
     }
 
     enum RateAction { case like, dislike, remove }
@@ -863,7 +947,7 @@ extension InnerTubeData {
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
         guard Settings.isLoggedIn, !channelID.isEmpty else { return false }
         let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
-        return (try? await post(endpoint, body: ["channelIds": [channelID]])) != nil
+        return (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true)) != nil
     }
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
@@ -873,7 +957,7 @@ extension InnerTubeData {
             "playlistId": "WL",
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
         ]
-        return (try? await post("browse/edit_playlist", body: body)) != nil
+        return (try? await post("browse/edit_playlist", body: body, authenticated: true)) != nil
     }
 
     // MARK: アカウント
@@ -881,7 +965,7 @@ extension InnerTubeData {
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
     func account() async -> AccountInfo? {
         guard Settings.isLoggedIn else { return nil }
-        guard let json = try? await post("account/account_menu", body: [:]) else {
+        guard let json = try? await post("account/account_menu", body: [:], authenticated: true) else {
             return nil
         }
         return ITParse.account(in: json)
