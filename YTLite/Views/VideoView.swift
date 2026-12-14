@@ -58,10 +58,10 @@ struct VideoView: View {
                 .padding(.bottom, 24)
             }
             // 最小化ドラッグに連動して下部コンテンツがフェード/下降
-            .opacity(1 - min(session.pageDragProgress * 1.8, 1))
+            .opacity(1.0 - min(session.pageDragProgress * 1.8, 1.0))
             .offset(y: session.pageDragProgress * 80)
         }
-        .background(YTColor.background.opacity(1 - session.pageDragProgress * 0.85))
+        .background(YTColor.background.opacity(1.0 - session.pageDragProgress * 0.85))
         .navigationBarHidden(true)
         .task {
             await loadDetails()

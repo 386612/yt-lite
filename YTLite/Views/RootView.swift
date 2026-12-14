@@ -67,7 +67,7 @@ struct RootView: View {
                 VideoPageContainer(video: video, namespace: playerNamespace)
                     .environmentObject(session)
                     .background(YTColor.background
-                        .opacity(1 - session.pageDragProgress * 0.85))
+                        .opacity(1.0 - session.pageDragProgress * 0.85))
                     // ページ全体はスケールしない。映像は matched geometry で
                     // ミニプレーヤーと連続し、タイトル等はフェードで出入りする
                     .transition(.opacity)

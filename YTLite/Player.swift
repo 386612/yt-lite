@@ -998,7 +998,7 @@ struct PlayerView: View {
     }
 
     private var playerScale: CGFloat {
-        let minimize = 1 - session.pageDragProgress * 0.38
+        let minimize = CGFloat(1.0) - session.pageDragProgress * 0.38
         let fullscreen = 1 + fullscreenPull * 0.12
         return minimize * fullscreen
     }
@@ -1289,9 +1289,9 @@ struct FullscreenPlayerView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: showControls)
         // 下プルで指に追従して縮小・下降（離すと解除、戻すとキャンセル）
-        .scaleEffect(1 - dismissPull * 0.18)
+        .scaleEffect(CGFloat(1.0 - dismissPull * 0.18))
         .offset(y: dismissPull * 220)
-        .opacity(1 - dismissPull * 0.25)
+        .opacity(1.0 - dismissPull * 0.25)
         .sheet(isPresented: $showSettings) {
             PlayerSettingsSheet(controller: controller)
                 .presentationDetents([.medium, .large])
