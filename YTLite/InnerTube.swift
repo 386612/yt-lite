@@ -27,48 +27,49 @@ enum InnerTube {
     static func resolveStreamURL(videoID: String) async throws -> URL {
         let urls = try await resolveStreamURLs(videoID: videoID)
         guard let first = urls.first else { throw ResolveError.noStream }
-        return first
+        return first.url
     }
 
     /// 再生候補を優先順に全部返す（プレーヤー側で失敗したら次を試す）。
     /// IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順。
     /// クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
     /// 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
-    static func resolveStreamURLs(videoID: String) async throws -> [URL] {
-        var urls: [URL] = []
+    struct StreamCandidate {
+        let url: URL
+        let userAgent: String
+    }
+
+    static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
+        var candidates: [StreamCandidate] = []
         var lastError: Error = ResolveError.noStream
-        for client in [Client.ios, .androidVR, .android] {
+        // VISIONOS が第一候補: PO Token 無しで GVS が配信する（Flow/yt-dlp 方式、2026-12-14 実測）。
+        // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
+        for client in [Client.visionOS, .ios, .androidVR, .android] {
             do {
-                let url = try await fetchPlayer(videoID: videoID, client: client, useAuth: true)
-                if !urls.contains(url) { urls.append(url) }
+                let url = try await fetchPlayer(videoID: videoID, client: client,
+                                                useAuth: client != .visionOS)
+                if !candidates.contains(where: { $0.url == url }) {
+                    candidates.append(StreamCandidate(url: url, userAgent: client.userAgent))
+                }
             } catch {
                 lastError = error
             }
         }
-        // Bearer トークンが player 文脈で弾かれる場合は認証なしでも試す
-        if urls.isEmpty && !Settings.oauthAccessToken.isEmpty {
-            for client in [Client.ios, .androidVR] {
-                do {
-                    let url = try await fetchPlayer(videoID: videoID, client: client, useAuth: false)
-                    if !urls.contains(url) { urls.append(url) }
-                } catch {
-                    lastError = error
-                }
-            }
-        }
-        if urls.isEmpty { throw lastError }
-        return urls
+        if candidates.isEmpty { throw lastError }
+        return candidates
     }
 
     // MARK: - クライアント定義
 
     private enum Client {
+        case visionOS
         case ios
         case android
         case androidVR
 
         var clientName: String {
             switch self {
+            case .visionOS: return "VISIONOS"
             case .ios: return "IOS"
             case .android: return "ANDROID"
             case .androidVR: return "ANDROID_VR"
@@ -76,13 +77,15 @@ enum InnerTube {
         }
         var clientVersion: String {
             switch self {
-            case .ios: return "20.10.4"
+            case .visionOS: return "1.02"
+            case .ios: return "21.03.1"
             case .android: return "20.10.38"
             case .androidVR: return "1.65.10"
             }
         }
         var clientNameHeader: String {
             switch self {
+            case .visionOS: return "101"
             case .ios: return "5"
             case .android: return "3"
             case .androidVR: return "28"
@@ -90,8 +93,10 @@ enum InnerTube {
         }
         var userAgent: String {
             switch self {
+            case .visionOS:
+                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
             case .ios:
-                return "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)"
+                return "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
             case .android:
                 return "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
             case .androidVR:
@@ -106,10 +111,15 @@ enum InnerTube {
                 "gl": "JP",
             ]
             switch self {
+            case .visionOS:
+                client["osName"] = "visionOS"
+                client["osVersion"] = "26.5.23O471"
+                client["deviceMake"] = "Apple"
+                client["deviceModel"] = "RealityDevice17,1"
             case .ios:
                 client["deviceModel"] = "iPhone16,2"
                 client["osName"] = "iOS"
-                client["osVersion"] = "18.3.0.22D63"
+                client["osVersion"] = "18.2.22C152"
             case .android:
                 client["osName"] = "Android"
                 client["osVersion"] = "14"

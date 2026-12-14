@@ -17,8 +17,8 @@ final class PlayerController: ObservableObject {
     let player = AVPlayer()
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
-    private var candidates: [URL] = []
-    private var attempts: [(url: URL, proxied: Bool)] = []
+    private var candidates: [InnerTube.StreamCandidate] = []
+    private var attempts: [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
     private var streamLoader: StreamProxyLoader?
     private var lastLoaderStatus: String = ""
     private var candidateIndex = 0
@@ -104,19 +104,20 @@ final class PlayerController: ObservableObject {
             // AVPlayer 直fetchだと googlevideo に弾かれるため、
             // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
             let loader = StreamProxyLoader()
+            loader.userAgent = attempt.candidate.userAgent
             loader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
                     self?.lastLoaderStatus = status
                 }
             }
             streamLoader = loader
-            asset = AVURLAsset(url: StreamProxyLoader.proxied(attempt.url))
+            asset = AVURLAsset(url: StreamProxyLoader.proxied(attempt.candidate.url))
             asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
         } else {
             streamLoader = nil
-            asset = AVURLAsset(url: attempt.url, options: [
+            asset = AVURLAsset(url: attempt.candidate.url, options: [
                 "AVURLAssetHTTPHeaderFieldsKey": [
-                    "User-Agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
+                    "User-Agent": attempt.candidate.userAgent,
                 ],
             ])
         }
@@ -762,6 +763,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
     static let scheme = "ytproxy"
     private var tasks: [ObjectIdentifier: URLSessionDataTask] = [:]
     var onStatus: ((String) -> Void)?
+    var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
 
     static func proxied(_ url: URL) -> URL {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -780,8 +782,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
         guard let requestURL = loadingRequest.request.url,
               let url = Self.original(requestURL) else { return false }
         var request = URLRequest(url: url)
-        request.setValue("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)",
-                         forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let dataRequest = loadingRequest.dataRequest {
             let start = dataRequest.requestedOffset
             if dataRequest.requestsAllDataToEndOfResource {
