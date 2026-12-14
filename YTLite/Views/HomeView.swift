@@ -1,0 +1,217 @@
+import SwiftUI
+
+/// ホーム：InnerTube のホームフィード（ゲストでもおすすめ風、ログイン時は個人向け）。
+/// カテゴリチップは固定クエリ検索で代替。
+struct HomeView: View {
+    @Binding var selectedTab: Int
+    @State private var videos: [VideoItem] = []
+    @State private var isLoading = false
+    @State private var errorMessage: String?
+    @State private var selectedChip = "すべて"
+    @State private var showSearch = false
+    @State private var path: [Route] = []
+
+    private let api = InnerTubeData()
+    @State private var continuation: String?
+    @State private var isLoadingMore = false
+
+    /// チップ名 -> 検索クエリ（nil はホームフィード、"live" はライブ絞り込み検索）
+    private let chips: [(name: String, query: String?)] = [
+        ("すべて", nil),
+        ("音楽", "音楽"),
+        ("ゲーム", "ゲーム実況"),
+        ("ライブ", "live"),
+        ("ニュース", "ニュース"),
+        ("スポーツ", "スポーツ"),
+        ("エンターテイメント", "エンターテイメント"),
+        ("コメディ", "お笑い"),
+        ("教育", "教育"),
+        ("科学技術", "科学技術"),
+    ]
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            VStack(spacing: 0) {
+                topBar
+                chipsRow
+                content
+            }
+            .background(Color.black)
+            .navigationBarHidden(true)
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .video(let video):
+                    VideoView(video: video, path: $path)
+                case .channel(let channelID):
+                    ChannelView(channelID: channelID, path: $path)
+                }
+            }
+            .fullScreenCover(isPresented: $showSearch) {
+                SearchView(path: $path)
+            }
+            .task {
+                if videos.isEmpty { await load() }
+            }
+        }
+    }
+
+    // MARK: - 上部バー
+
+    private var topBar: some View {
+        HStack(spacing: 18) {
+            HStack(spacing: 4) {
+                Image(systemName: "play.rectangle.fill")
+                    .foregroundColor(.red)
+                    .font(.title2)
+                Text("YTLite")
+                    .font(.title3.bold())
+                    .foregroundColor(.white)
+            }
+            Spacer()
+            Image(systemName: "airplayvideo")
+                .foregroundColor(.white)
+            Image(systemName: "bell")
+                .foregroundColor(.white)
+            Button {
+                showSearch = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.white)
+            }
+        }
+        .font(.title3)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private var chipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(chips, id: \.name) { chip in
+                    Button {
+                        selectedChip = chip.name
+                        Task { await load() }
+                    } label: {
+                        Text(chip.name)
+                            .font(.footnote.bold())
+                            .foregroundColor(selectedChip == chip.name ? .black : .white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(selectedChip == chip.name
+                                        ? Color.white
+                                        : Color(white: 0.16))
+                            .cornerRadius(8)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+    }
+
+    // MARK: - 本文
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading && videos.isEmpty {
+            Spacer()
+            ProgressView().tint(.white)
+            Spacer()
+        } else if let errorMessage, videos.isEmpty {
+            Spacer()
+            ErrorStateView(message: errorMessage) {
+                Task { await load() }
+            }
+            Spacer()
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(videos) { video in
+                        VideoCardView(video: video) {
+                            path.append(.channel(video.channelID))
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture { path.append(.video(video)) }
+                        .onAppear {
+                            if video.id == videos.last?.id {
+                                Task { await loadMore() }
+                            }
+                        }
+                    }
+                    if isLoadingMore {
+                        ProgressView().tint(.white).padding(.vertical, 12)
+                    }
+                }
+                .padding(.bottom, 16)
+            }
+            .refreshable { await load() }
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        continuation = nil
+        do {
+            let page = try await fetchPage(continuation: nil)
+            videos = page.videos
+            continuation = page.continuation
+        } catch {
+            errorMessage = (error as? LocalizedError)?.errorDescription
+                ?? error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func loadMore() async {
+        guard let token = continuation, !isLoadingMore, !isLoading else { return }
+        isLoadingMore = true
+        if let page = try? await fetchPage(continuation: token) {
+            let known = Set(videos.map(\.id))
+            videos += page.videos.filter { !known.contains($0.id) }
+            continuation = page.continuation
+        } else {
+            continuation = nil
+        }
+        isLoadingMore = false
+    }
+
+    private func fetchPage(continuation: String?) async throws -> FeedPage {
+        let query = chips.first { $0.name == selectedChip }?.query ?? nil
+        if let query {
+            if query == "live" {
+                // ライブ絞り込みフィルタ
+                return try await api.search(query: "ライブ配信",
+                                            params: "EgJAAQ==",
+                                            continuation: continuation)
+            }
+            return try await api.search(query: query, continuation: continuation)
+        }
+        return try await api.home(continuation: continuation)
+    }
+}
+
+struct ErrorStateView: View {
+    let message: String
+    var onRetry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.largeTitle)
+                .foregroundColor(.gray)
+            Text(message)
+                .font(.footnote)
+                .foregroundColor(.gray)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button("再試行") { onRetry() }
+                .font(.subheadline.bold())
+                .foregroundColor(.black)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Color.white)
+                .cornerRadius(20)
+        }
+    }
+}

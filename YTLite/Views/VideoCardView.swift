@@ -1,0 +1,163 @@
+import SwiftUI
+
+/// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
+struct VideoCardView: View {
+    let video: VideoItem
+    var onChannelTap: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            thumbnail
+            infoRow
+        }
+    }
+
+    private var thumbnail: some View {
+        ZStack(alignment: .bottomTrailing) {
+            AsyncImage(url: video.thumbnailURL) { phase in
+                switch phase {
+                case .success(let image):
+                    image.resizable().aspectRatio(contentMode: .fill)
+                default:
+                    Rectangle().fill(Color(white: 0.15))
+                }
+            }
+            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            .clipped()
+
+            if video.isLive {
+                Text("ライブ")
+                    .font(.caption2.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.red)
+                    .cornerRadius(4)
+                    .padding(6)
+            } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
+                Text(duration)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.black.opacity(0.8))
+                    .cornerRadius(4)
+                    .padding(6)
+            }
+        }
+    }
+
+    private var infoRow: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Button {
+                onChannelTap?()
+            } label: {
+                AsyncImage(url: video.channelAvatarURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    default:
+                        Circle().fill(Color(white: 0.25))
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(onChannelTap == nil)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(video.title)
+                    .font(.subheadline)
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Text(metaLine)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+
+            Image(systemName: "ellipsis")
+                .rotationEffect(.degrees(90))
+                .foregroundColor(.white)
+                .font(.footnote)
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private var metaLine: String {
+        var parts = [video.channelTitle]
+        if let views = video.viewCountText ?? Format.viewCountText(video.viewCount) { parts.append(views) }
+        if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        return parts.joined(separator: " • ")
+    }
+}
+
+/// 一覧の横型カード（検索結果・関連動画用）
+struct VideoRowView: View {
+    let video: VideoItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack(alignment: .bottomTrailing) {
+                AsyncImage(url: video.thumbnailURL) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    default:
+                        Rectangle().fill(Color(white: 0.15))
+                    }
+                }
+                .frame(width: 160, height: 90)
+                .clipped()
+                .cornerRadius(8)
+
+                if video.isLive {
+                    Text("ライブ")
+                        .font(.caption2.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.red)
+                        .cornerRadius(4)
+                        .padding(4)
+                } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
+                    Text(duration)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Color.black.opacity(0.8))
+                        .cornerRadius(4)
+                        .padding(4)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(video.title)
+                    .font(.footnote)
+                    .foregroundColor(.white)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                Text(metaLine)
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var metaLine: String {
+        var parts = [video.channelTitle]
+        if let views = video.viewCountText ?? Format.viewCountText(video.viewCount) { parts.append(views) }
+        if let age = video.publishedText ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        return parts.joined(separator: " • ")
+    }
+}

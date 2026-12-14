@@ -1,0 +1,110 @@
+import Foundation
+
+/// 日本語表記の整形ヘルパー（公式アプリの表示に寄せる）
+enum Format {
+
+    /// 1234567 -> "123万" / 123456789 -> "1.2億" / 999 -> "999"
+    static func compactCount(_ value: Int64) -> String {
+        let v = Double(value)
+        if value >= 100_000_000 {
+            return trimZero(v / 100_000_000) + "億"
+        }
+        if value >= 10_000 {
+            return trimZero(v / 10_000) + "万"
+        }
+        if value >= 1_000 {
+            // 公式は千の位もそのまま数字で出すことが多い
+            return "\(value)"
+        }
+        return "\(value)"
+    }
+
+    private static func trimZero(_ v: Double) -> String {
+        if v >= 100 { return String(format: "%.0f", v) }
+        let s = String(format: "%.1f", v)
+        return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
+    }
+
+    static func viewCountText(_ value: Int64?) -> String? {
+        guard let value else { return nil }
+        return compactCount(value) + " 回視聴"
+    }
+
+    static func subscriberText(_ value: Int64?) -> String? {
+        guard let value else { return nil }
+        return "チャンネル登録者数 " + compactCount(value) + "人"
+    }
+
+    /// "3日前" "2時間前" "5分前" "1年前" など
+    static func relativeTime(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        let seconds = Int(Date().timeIntervalSince(date))
+        if seconds < 60 { return "たった今" }
+        let minutes = seconds / 60
+        if minutes < 60 { return "\(minutes) 分前" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours) 時間前" }
+        let days = hours / 24
+        if days < 7 { return "\(days) 日前" }
+        if days < 30 { return "\(days / 7) 週間前" }
+        if days < 365 { return "\(days / 30) か月前" }
+        return "\(days / 365) 年前"
+    }
+
+    /// 秒 -> "12:34" / "1:02:03"
+    static func duration(_ seconds: Int?) -> String? {
+        guard let seconds, seconds > 0 else { return nil }
+        let h = seconds / 3600
+        let m = (seconds % 3600) / 60
+        let s = seconds % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+
+    /// 再生位置表示用（Double 秒）
+    static func timeLabel(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        return duration(Int(seconds)) ?? "0:00"
+    }
+
+    /// ISO8601 duration "PT1H2M3S" -> 秒
+    static func parseISO8601Duration(_ text: String) -> Int? {
+        // P#DT#H#M#S 形式（日を跨ぐものは稀だが一応対応）
+        var rest = text
+        guard rest.hasPrefix("P") else { return nil }
+        rest.removeFirst()
+        var total = 0
+        var number = ""
+        var inTime = false
+        for ch in rest {
+            if ch.isNumber {
+                number.append(ch)
+                continue
+            }
+            let n = Int(number) ?? 0
+            number = ""
+            switch ch {
+            case "T": inTime = true
+            case "D": total += n * 86400
+            case "W": total += n * 604800
+            case "H": total += n * 3600
+            case "M": total += inTime ? n * 60 : n * 2592000
+            case "S": total += n
+            default: break
+            }
+        }
+        return total
+    }
+
+    static func parseDate(_ text: String?) -> Date? {
+        guard let text else { return nil }
+        let withFraction = ISO8601DateFormatter()
+        withFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFraction.date(from: text) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: text)
+    }
+}

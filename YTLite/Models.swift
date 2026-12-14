@@ -1,0 +1,111 @@
+import Foundation
+
+// MARK: - 設定
+
+enum Settings {
+    private static let cookiesKey = "ytlite.cookies"
+    private static let visitorDataKey = "ytlite.visitorData"
+
+    /// ログイン用Cookie文字列（任意）。未設定ならゲストとして使う。
+    static var cookies: String {
+        get { UserDefaults.standard.string(forKey: cookiesKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: cookiesKey) }
+    }
+
+    static var hasCookies: Bool {
+        !cookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// InnerTube が返す visitorData（フィードの一貫性のため保持）
+    static var visitorData: String {
+        get { UserDefaults.standard.string(forKey: visitorDataKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: visitorDataKey) }
+    }
+}
+
+// MARK: - ドメインモデル
+//
+// InnerTube は表示用テキスト（「123万 回視聴」「3日前」等）を
+// ローカライズ済みで返すため、*Text 項目を優先して表示する。
+// 数値項目は取れた場合のフォールバック用。
+
+struct VideoItem: Identifiable, Hashable {
+    var id: String
+    var title: String
+    var channelID: String
+    var channelTitle: String
+    var thumbnailURL: URL?
+    var channelAvatarURL: URL?
+    var publishedAt: Date?
+    var publishedText: String?
+    var viewCount: Int64?
+    var viewCountText: String?
+    var likeCount: Int64?
+    var likeCountText: String?
+    var commentCount: Int64?
+    var durationSeconds: Int?
+    var durationText: String?
+    var descriptionText: String
+    var isLive: Bool
+
+    init(id: String, title: String, channelID: String, channelTitle: String,
+         thumbnailURL: URL? = nil, channelAvatarURL: URL? = nil,
+         publishedAt: Date? = nil, publishedText: String? = nil,
+         viewCount: Int64? = nil, viewCountText: String? = nil,
+         likeCount: Int64? = nil, likeCountText: String? = nil,
+         commentCount: Int64? = nil,
+         durationSeconds: Int? = nil, durationText: String? = nil,
+         descriptionText: String = "",
+         isLive: Bool = false) {
+        self.id = id
+        self.title = title
+        self.channelID = channelID
+        self.channelTitle = channelTitle
+        self.thumbnailURL = thumbnailURL
+        self.channelAvatarURL = channelAvatarURL
+        self.publishedAt = publishedAt
+        self.publishedText = publishedText
+        self.viewCount = viewCount
+        self.viewCountText = viewCountText
+        self.likeCount = likeCount
+        self.likeCountText = likeCountText
+        self.commentCount = commentCount
+        self.durationSeconds = durationSeconds
+        self.durationText = durationText
+        self.descriptionText = descriptionText
+        self.isLive = isLive
+    }
+}
+
+struct ChannelItem: Identifiable, Hashable {
+    var id: String
+    var title: String
+    var descriptionText: String
+    var avatarURL: URL? = nil
+    var bannerURL: URL? = nil
+    var subscriberCount: Int64? = nil
+    var subscriberText: String? = nil
+    var videoCount: Int64? = nil
+    var videoCountText: String? = nil
+    var uploadsPlaylistID: String? = nil
+    var customURL: String? = nil
+}
+
+struct CommentItem: Identifiable, Hashable {
+    var id: String
+    var authorName: String
+    var authorAvatarURL: URL? = nil
+    var text: String
+    var likeCount: Int64? = nil
+    var likeCountText: String? = nil
+    var publishedAt: Date? = nil
+    var publishedText: String? = nil
+    var replyCount: Int = 0
+    var replyCountText: String? = nil
+}
+
+/// NavigationStack の遷移先
+enum Route: Hashable {
+    case video(VideoItem)
+    case channel(String) // channelID
+}
