@@ -1211,8 +1211,9 @@ struct PlayerView: View {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.title2)
                     Text(error)
-                        .font(.footnote)
-                        .multilineTextAlignment(.center)
+                        .font(.caption2)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
                 }
                 .foregroundColor(.white)
                 .padding()

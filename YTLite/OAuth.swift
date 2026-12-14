@@ -122,35 +122,78 @@ enum OAuth {
 
     // MARK: - アクセストークン確保（期限切れなら自動更新）
 
+    /// 直近のリフレッシュ失敗理由（診断表示用。成功で消える）
+    static private(set) var lastRefreshError: String? = nil
+    private static var refreshTask: Task<String?, Never>? = nil
+    private static var refreshGeneration = 0
+    private static let refreshLock = NSLock()
+
+    /// 診断表示用の一行（トークン自体は出さない）
+    static var diagnostic: String {
+        if !isLoggedIn { return "未ログイン" }
+        let remain = Int(Settings.oauthTokenExpiry.timeIntervalSinceNow / 60)
+        var text = remain > 0 ? "ログイン済み（トークン残り約\(remain)分）"
+                              : "ログイン済み（トークン期限切れ）"
+        if let lastRefreshError {
+            text += " / 更新失敗: \(lastRefreshError)"
+        }
+        return text
+    }
+
     /// 有効なアクセストークンを返す。期限切れ（60秒以内に切れる場合含む）
     /// なら refresh token で更新する。未ログイン・更新失敗時は nil
     /// （呼び出し側はゲストとして扱う）。
-    static func ensureValidToken() async -> String? {
+    /// 並行呼び出しでリフレッシュが競合しないよう1本にまとめる
+    /// （再生候補解決は認証付きを複数並行で試すため）。
+    static func ensureValidToken(forceRefresh: Bool = false) async -> String? {
         let access = Settings.oauthAccessToken
-        if !access.isEmpty,
+        if !forceRefresh, !access.isEmpty,
            Settings.oauthTokenExpiry > Date().addingTimeInterval(60) {
             return access
         }
+        guard !Settings.oauthRefreshToken.isEmpty else { return nil }
+        let (task, generation): (Task<String?, Never>, Int) =
+            refreshLock.withLock {
+                if let refreshTask { return (refreshTask, refreshGeneration) }
+                refreshGeneration += 1
+                let created = Task { await performRefresh() }
+                refreshTask = created
+                return (created, refreshGeneration)
+            }
+        let token = await task.value
+        refreshLock.withLock {
+            if refreshGeneration == generation { refreshTask = nil }
+        }
+        return token
+    }
+
+    private static func performRefresh() async -> String? {
         let refresh = Settings.oauthRefreshToken
         guard !refresh.isEmpty else { return nil }
-        guard let (json, status) = try? await postFormRaw(
-            url: "https://oauth2.googleapis.com/token",
-            fields: [
-                "client_id": clientID,
-                "client_secret": clientSecret,
-                "refresh_token": refresh,
-                "grant_type": "refresh_token",
-            ]) else {
+        do {
+            let (json, status) = try await postFormRaw(
+                url: "https://oauth2.googleapis.com/token",
+                fields: [
+                    "client_id": clientID,
+                    "client_secret": clientSecret,
+                    "refresh_token": refresh,
+                    "grant_type": "refresh_token",
+                ])
+            if status == 200, storeTokens(from: json) {
+                lastRefreshError = nil
+                return Settings.oauthAccessToken
+            }
+            let code = (json["error"] as? String) ?? "HTTP \(status)"
+            lastRefreshError = code
+            // refresh token が無効化されていたらログイン状態を破棄する
+            if code == "invalid_grant" {
+                Settings.clearOAuthTokens()
+            }
+            return nil
+        } catch {
+            lastRefreshError = error.localizedDescription
             return nil
         }
-        if status == 200, storeTokens(from: json) {
-            return Settings.oauthAccessToken
-        }
-        // refresh token が無効化されていたらログイン状態を破棄する
-        if (json["error"] as? String) == "invalid_grant" {
-            Settings.clearOAuthTokens()
-        }
-        return nil
     }
 
     // MARK: - 内部

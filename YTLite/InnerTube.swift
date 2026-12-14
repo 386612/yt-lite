@@ -11,6 +11,8 @@ enum InnerTube {
         case notPlayable(String)
         case noStream
         case network(String)
+        /// 候補ごとの結果を全部並べた診断付きエラー
+        case diagnostic(String)
 
         var errorDescription: String? {
             switch self {
@@ -20,6 +22,8 @@ enum InnerTube {
                 return "再生可能なストリームが見つかりませんでした。"
             case .network(let message):
                 return "通信エラー: \(message)"
+            case .diagnostic(let text):
+                return text
             }
         }
     }
@@ -43,6 +47,26 @@ enum InnerTube {
     /// 以前は候補解決と playbackInfo が VISIONOS player を別々に取得しており、
     /// 動画を開くたび同じ応答（VM実測 約0.5秒・wire 18KB/展開123KB）を
     /// 2回取っていた。1回の応答から両方抜く。
+    /// 候補1件分の結果（エラー画面の診断表示用）
+    struct AttemptDiag {
+        var label: String          // 例: IOS(認証)
+        var httpStatus: Int? = nil
+        var playability: String? = nil
+        var detail: String = ""
+        var line: String {
+            var parts = ["\(label):"]
+            if let httpStatus { parts.append("HTTP\(httpStatus)") }
+            if let playability { parts.append(playability) }
+            if !detail.isEmpty { parts.append(detail) }
+            return parts.joined(separator: " ")
+        }
+    }
+
+    struct AttemptFailure: Error {
+        var diag: AttemptDiag
+        var resolveError: ResolveError
+    }
+
     struct PlaybackResolution {
         var candidates: [StreamCandidate] = []
         var info: PlaybackInfo? = nil
@@ -51,88 +75,99 @@ enum InnerTube {
 
     static func resolvePlayback(videoID: String) async -> PlaybackResolution {
         var resolution = PlaybackResolution()
-        // 47相当まではフォールバック（IOS/ANDROID_VR）が認証付き並行取得で
-        // 再生できていた。fee75baでゲスト優先に変えたところ、端末では
-        // ゲスト経路がbot判定（ログインして確認）で全滅し再生不能になった。
-        // 認証付きを最初から並行で試し、ゲストは追加候補に回す。
+        // 認証付き候補を最初から並行で試す（ゲストは端末IP次第でbot判定される）。
         // VISIONOSゲストは画質・字幕情報の取得も兼ねる。
         let loggedIn = Settings.isLoggedIn
         let wave1: [(Client, Bool)] = loggedIn
-            ? [(.visionOS, false), (.ios, true), (.androidVR, true)]
+            ? [(.visionOS, false), (.ios, true), (.androidVR, true), (.android, true)]
             : [(.visionOS, false), (.ios, false), (.androidVR, false)]
-        var results: [Int: (json: [String: Any], url: URL)] = [:]
-        var errors: [Int: Error] = [:]
-        await withTaskGroup(of: (Int, Result<([String: Any], URL), Error>).self) { group in
-            for (index, pair) in wave1.enumerated() {
-                group.addTask {
-                    do {
-                        let json = try await fetchPlayerJSON(
-                            videoID: videoID, client: pair.0, useAuth: pair.1)
-                        return (index, .success((json, try streamURL(from: json))))
-                    } catch {
-                        return (index, .failure(error))
+        var diags: [AttemptDiag] = []
+
+        func runWave(_ wave: [(Client, Bool)],
+                     collectInfo: Bool) async {
+            var results: [Int: (json: [String: Any], url: URL)] = [:]
+            var waveDiags: [Int: AttemptDiag] = [:]
+            await withTaskGroup(
+                of: (Int, Result<([String: Any], URL, AttemptDiag), AttemptFailure>).self
+            ) { group in
+                for (index, pair) in wave.enumerated() {
+                    group.addTask {
+                        do {
+                            let (json, diag) = try await fetchPlayerJSON(
+                                videoID: videoID, client: pair.0, useAuth: pair.1)
+                            let url = try streamURL(from: json, diag: diag)
+                            var okDiag = diag
+                            okDiag.detail = "ストリーム取得OK"
+                            return (index, .success((json, url, okDiag)))
+                        } catch let failure as AttemptFailure {
+                            return (index, .failure(failure))
+                        } catch {
+                            let diag = AttemptDiag(
+                                label: label(client: pair.0, useAuth: pair.1),
+                                detail: error.localizedDescription)
+                            return (index, .failure(AttemptFailure(
+                                diag: diag, resolveError: .noStream)))
+                        }
+                    }
+                }
+                for await (index, result) in group {
+                    switch result {
+                    case .success(let value):
+                        results[index] = (value.0, value.1)
+                        waveDiags[index] = value.2
+                    case .failure(let failure):
+                        waveDiags[index] = failure.diag
                     }
                 }
             }
-            for await (index, result) in group {
-                switch result {
-                case .success(let value): results[index] = value
-                case .failure(let error): errors[index] = error
+            for index in wave.indices {
+                if let diag = waveDiags[index] { diags.append(diag) }
+                guard let result = results[index] else { continue }
+                if collectInfo, wave[index].0 == .visionOS, resolution.info == nil {
+                    resolution.info = parsePlaybackInfo(result.json)
+                }
+                // playabilityStatus が OK の候補だけ採用する
+                // （bot判定等の候補を成功として掴まない）
+                let state = (result.json["playabilityStatus"]
+                    as? [String: Any])?["status"] as? String
+                guard state == nil || state == "OK" else { continue }
+                let candidate = StreamCandidate(
+                    url: result.url, userAgent: wave[index].0.userAgent)
+                if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
+                    resolution.candidates.append(candidate)
                 }
             }
         }
-        if let vision = results[0] {
-            resolution.info = parsePlaybackInfo(vision.json)
-        }
-        for index in wave1.indices {
-            guard let result = results[index] else { continue }
-            let candidate = StreamCandidate(url: result.url,
-                                            userAgent: wave1[index].0.userAgent)
-            if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
-                resolution.candidates.append(candidate)
-            }
-        }
+
+        await runWave(wave1, collectInfo: true)
         if !resolution.candidates.isEmpty { return resolution }
 
-        // 第2波: ゲスト全クライアント＋VISIONOS認証付き
+        // 第2波: ゲスト全クライアント＋VISIONOS/TV認証付き
         let wave2: [(Client, Bool)] = [(.ios, false), (.androidVR, false),
                                        (.android, false), (.visionOS, true),
-                                       (.android, true)]
-        var lastError: Error = errors[0] ?? ResolveError.noStream
-        await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in
-            for (index, pair) in wave2.enumerated() {
-                group.addTask {
-                    do {
-                        let url = try await fetchPlayer(
-                            videoID: videoID, client: pair.0, useAuth: pair.1)
-                        return (index, .success(
-                            StreamCandidate(url: url, userAgent: pair.0.userAgent)))
-                    } catch {
-                        return (index, .failure(error))
-                    }
-                }
-            }
-            for await (_, result) in group {
-                switch result {
-                case .success(let candidate):
-                    if !resolution.candidates.contains(where: { $0.url == candidate.url }) {
-                        resolution.candidates.append(candidate)
-                    }
-                case .failure(let error):
-                    lastError = error
-                }
-            }
-        }
+                                       (.tv, true)]
+        await runWave(wave2, collectInfo: resolution.info == nil)
         if resolution.candidates.isEmpty {
-            // VISIONOS側に具体的な理由（bot判定等）があればそちらを出す
-            if let visionError = errors[0],
-               case ResolveError.notPlayable = visionError {
-                resolution.error = visionError
-            } else {
-                resolution.error = lastError
+            var lines = ["再生できません", "診断: \(OAuth.diagnostic)"]
+            lines.append(contentsOf: diags.map(\.line))
+            let authFailed = diags.contains {
+                $0.label.contains("(認証)")
+                    && ($0.httpStatus == 401 || $0.httpStatus == 403
+                        || $0.detail.contains("トークン取得失敗"))
             }
+            if authFailed || OAuth.lastRefreshError != nil {
+                lines.append("ログインが無効な可能性があります。設定から再ログインしてください。")
+            } else if !loggedIn {
+                lines.append("未ログインです。ログインすると再生できる場合があります。")
+            }
+            resolution.error = ResolveError.diagnostic(
+                lines.joined(separator: "\n"))
         }
         return resolution
+    }
+
+    private static func label(client: Client, useAuth: Bool) -> String {
+        "\(client.clientName)(\(useAuth ? "認証" : "ゲスト"))"
     }
 
     static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
@@ -148,7 +183,7 @@ enum InnerTube {
                                      preferHigh: Bool = true) async -> StreamCandidate? {
         for (client, useAuth) in [(Client.ios, true), (.androidVR, true),
                                   (.ios, false), (.androidVR, false), (.android, false)] {
-            guard let json = try? await fetchPlayerJSON(
+            guard let (json, _) = try? await fetchPlayerJSON(
                 videoID: videoID, client: client, useAuth: useAuth),
                   let streaming = json["streamingData"] as? [String: Any],
                   let formats = streaming["formats"] as? [[String: Any]]
@@ -173,6 +208,7 @@ enum InnerTube {
         case ios
         case android
         case androidVR
+        case tv
 
         var clientName: String {
             switch self {
@@ -180,6 +216,7 @@ enum InnerTube {
             case .ios: return "IOS"
             case .android: return "ANDROID"
             case .androidVR: return "ANDROID_VR"
+            case .tv: return "TVHTML5"
             }
         }
         var clientVersion: String {
@@ -188,6 +225,7 @@ enum InnerTube {
             case .ios: return "21.03.1"
             case .android: return "20.10.38"
             case .androidVR: return "1.65.10"
+            case .tv: return "7.20260213.00.00"
             }
         }
         var clientNameHeader: String {
@@ -196,6 +234,7 @@ enum InnerTube {
             case .ios: return "5"
             case .android: return "3"
             case .androidVR: return "28"
+            case .tv: return "7"
             }
         }
         var userAgent: String {
@@ -208,6 +247,8 @@ enum InnerTube {
                 return "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
             case .androidVR:
                 return "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            case .tv:
+                return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
             }
         }
         var contextClient: [String: Any] {
@@ -237,6 +278,8 @@ enum InnerTube {
                 client["androidSdkVersion"] = 32
                 client["deviceMake"] = "Oculus"
                 client["deviceModel"] = "Quest 3"
+            case .tv:
+                client["userAgent"] = userAgent
             }
             return client
         }
@@ -244,14 +287,13 @@ enum InnerTube {
 
     // MARK: - player 取得
 
-    private static func fetchPlayer(videoID: String, client: Client, useAuth: Bool) async throws -> URL {
-        let json = try await fetchPlayerJSON(videoID: videoID, client: client, useAuth: useAuth)
-        return try streamURL(from: json)
-    }
-
-    private static func fetchPlayerJSON(videoID: String, client: Client, useAuth: Bool) async throws -> [String: Any] {
+    private static func fetchPlayerJSON(
+        videoID: String, client: Client, useAuth: Bool,
+        retriedAfterRefresh: Bool = false
+    ) async throws -> (json: [String: Any], diag: AttemptDiag) {
+        var diag = AttemptDiag(label: label(client: client, useAuth: useAuth))
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
-            throw ResolveError.noStream
+            throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -259,12 +301,18 @@ enum InnerTube {
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(client.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-        // ログイン時は年齢制限・bot判定対策として認証も渡す（未ログインなら無効）
+        var authApplied = false
         if useAuth {
-            await Auth.applyAsync(to: &request)
+            authApplied = await Auth.applyAsync(
+                to: &request, forceRefresh: retriedAfterRefresh)
+            if !authApplied {
+                diag.detail = "トークン取得失敗（ゲスト扱い）"
+            }
         }
-        // visitorData があると bot 判定（ログインして確認してください）を避けやすい
-        let visitorData = Settings.visitorData
+        // visitorData はゲスト時のみ付ける。認証付きにゲスト由来の
+        // visitorData を混ぜるとセッション不整合でbot判定されやすい
+        // （InnerTubeData 側も OAuth 時は付けていない）。
+        let visitorData = authApplied ? "" : Settings.visitorData
         if !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
@@ -274,7 +322,8 @@ enum InnerTube {
             contextClient["visitorData"] = visitorData
         }
         let body: [String: Any] = [
-            "context": ["client": contextClient],
+            "context": ["client": contextClient,
+                        "user": ["lockedSafetyMode": false]],
             "videoId": videoID,
             "playbackContext": [
                 "contentPlaybackContext": ["html5Preference": "HTML5_PREF_WANTS"]
@@ -289,35 +338,59 @@ enum InnerTube {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
-            throw ResolveError.network(error.localizedDescription)
+            diag.detail = error.localizedDescription
+            throw AttemptFailure(
+                diag: diag, resolveError: .network(error.localizedDescription))
         }
 
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            // エラーJSON（error.message）をそのまま理由にする。
-            // 以前はステータスを見ず、streamingData不在で
-            // 「ストリームが見つかりませんでした」に化けていた
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        diag.httpStatus = httpStatus
+        if let status = json?["playabilityStatus"] as? [String: Any] {
+            diag.playability = status["status"] as? String
+            if let reason = (status["reason"] as? String)
+                ?? (status["messages"] as? [String])?.first {
+                diag.detail = reason
+            }
+        }
+        if let httpStatus, httpStatus != 200 {
+            // 認証付きで401/403なら、トークンを強制更新して1回だけ再試行
+            if useAuth, authApplied, !retriedAfterRefresh,
+               httpStatus == 401 || httpStatus == 403 {
+                return try await fetchPlayerJSON(
+                    videoID: videoID, client: client, useAuth: useAuth,
+                    retriedAfterRefresh: true)
+            }
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
-                ?? "HTTP \(http.statusCode)"
-            throw ResolveError.network(message)
+                ?? "HTTP \(httpStatus)"
+            if diag.detail.isEmpty { diag.detail = message }
+            throw AttemptFailure(diag: diag, resolveError: .network(message))
         }
         guard let json else {
-            throw ResolveError.noStream
+            diag.detail = "応答がJSONでない"
+            throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
-        return json
+        return (json, diag)
     }
 
-    private static func streamURL(from json: [String: Any]) throws -> URL {
+    private static func streamURL(from json: [String: Any],
+                                  diag: AttemptDiag) throws -> URL {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
                 ?? (status["messages"] as? [String])?.first
                 ?? state
-            throw ResolveError.notPlayable(reason)
+            var failureDiag = diag
+            failureDiag.playability = state
+            failureDiag.detail = reason
+            throw AttemptFailure(
+                diag: failureDiag, resolveError: .notPlayable(reason))
         }
 
         guard let streaming = json["streamingData"] as? [String: Any] else {
-            throw ResolveError.noStream
+            var failureDiag = diag
+            failureDiag.detail = "streamingData無し"
+            throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
@@ -346,7 +419,9 @@ enum InnerTube {
             }
         }
 
-        throw ResolveError.noStream
+        var failureDiag = diag
+        failureDiag.detail = "平文URL形式無し"
+        throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
     }
 
     // MARK: - 再生メタ情報（画質・字幕・プレミア）
@@ -378,7 +453,7 @@ enum InnerTube {
 
     /// VISIONOS 文脈の player 応答から画質・字幕・プレミア情報を取る
     static func playbackInfo(videoID: String) async -> PlaybackInfo? {
-        guard let json = try? await fetchPlayerJSON(videoID: videoID,
+        guard let (json, _) = try? await fetchPlayerJSON(videoID: videoID,
                                                     client: .visionOS,
                                                     useAuth: false) else { return nil }
         return parsePlaybackInfo(json)
