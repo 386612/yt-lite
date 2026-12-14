@@ -90,6 +90,7 @@ struct ShortsView: View {
         .onChange(of: currentID) { _, id in
             guard isActive, let id else { return }
             player.load(videoID: id)
+            prefetchNext(after: id)
         }
         .onChange(of: isActive) { _, active in
             if active {
@@ -116,12 +117,21 @@ struct ShortsView: View {
             if currentID == nil { currentID = shorts.first?.id }
             if isActive, let id = currentID {
                 player.load(videoID: id)
+                prefetchNext(after: id)
             }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
         isLoading = false
+    }
+
+    /// 次の2件のストリームを事前解決してスワイプ直後に再生開始できるようにする
+    private func prefetchNext(after id: String) {
+        guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
+        for next in shorts.dropFirst(index + 1).prefix(2) {
+            player.prefetch(videoID: next.id)
+        }
     }
 
     private func loadMore() async {
@@ -152,30 +162,25 @@ private struct ShortPageView: View {
         ZStack {
             Color.black
 
-            if isCurrent {
-                PlayerLayerView(player: player.player)
-                    .ignoresSafeArea()
-                if player.isLoading {
-                    ProgressView().tint(.white)
-                }
-                if let error = player.errorMessage {
-                    Text(error)
-                        .font(.footnote)
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(24)
-                }
-            } else {
-                AsyncImage(url: short.thumbnailURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().aspectRatio(contentMode: .fill)
-                    default:
-                        Rectangle().fill(YTColor.placeholder)
-                    }
-                }
+            // サムネイルを常時下に敷き、この動画の再生が始まるまで
+            // 前の動画のフレームが見えないようにする
+            CachedImage(url: short.thumbnailURL)
                 .ignoresSafeArea()
                 .clipped()
+
+            if isCurrent, player.currentVideoID == short.id, !player.isLoading {
+                PlayerLayerView(player: player.player)
+                    .ignoresSafeArea()
+            }
+            if isCurrent, player.isLoading {
+                ProgressView().tint(.white)
+            }
+            if isCurrent, let error = player.errorMessage {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(24)
             }
 
             // 下部グラデーション＋チャンネル/タイトル

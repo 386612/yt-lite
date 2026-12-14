@@ -183,6 +183,8 @@ struct HomeView: View {
             videos = page.videos
             continuation = page.continuation
             continuationSource = page.continuationSource
+            AvatarStore.shared.requestAll(
+                page.videos.filter { $0.channelAvatarURL == nil }.map(\.channelID))
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -197,6 +199,8 @@ struct HomeView: View {
             let known = Set(videos.map(\.id))
             let fresh = page.videos.filter { !known.contains($0.id) }
             videos += fresh
+            AvatarStore.shared.requestAll(
+                fresh.filter { $0.channelAvatarURL == nil }.map(\.channelID))
             // 新規0件かつ同じトークンなら無限ループ回避で止める
             if fresh.isEmpty && page.continuation == token {
                 continuation = nil

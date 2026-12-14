@@ -33,9 +33,30 @@ final class PlayerController: ObservableObject {
     private var lastLoaderStatus: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
-    private(set) var currentVideoID: String?
+    @Published private(set) var currentVideoID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
+    /// 先読み済みストリーム候補（ショートの次動画用）
+    private var prefetchedCandidates: [String: [InnerTube.StreamCandidate]] = [:]
+    private var prefetching = Set<String>()
+
+    /// 次に再生する動画のストリーム候補を事前解決しておく
+    func prefetch(videoID: String) {
+        guard prefetchedCandidates[videoID] == nil,
+              !prefetching.contains(videoID),
+              currentVideoID != videoID else { return }
+        prefetching.insert(videoID)
+        Task {
+            let urls = try? await InnerTube.resolveStreamURLs(videoID: videoID)
+            prefetching.remove(videoID)
+            if let urls, !urls.isEmpty {
+                if prefetchedCandidates.count > 8 {
+                    prefetchedCandidates.removeAll()
+                }
+                prefetchedCandidates[videoID] = urls
+            }
+        }
+    }
     private var endObserver: NSObjectProtocol?
 
     init() {
@@ -108,7 +129,12 @@ final class PlayerController: ObservableObject {
         let generation = loadGeneration
         Task {
             do {
-                let urls = try await InnerTube.resolveStreamURLs(videoID: videoID)
+                let urls: [InnerTube.StreamCandidate]
+                if let cached = prefetchedCandidates.removeValue(forKey: videoID) {
+                    urls = cached
+                } else {
+                    urls = try await InnerTube.resolveStreamURLs(videoID: videoID)
+                }
                 guard generation == loadGeneration, currentVideoID == videoID else { return }
                 candidates = urls
                 // プロキシ経由を全部試してから、直fetchも試す
@@ -516,6 +542,7 @@ struct PlayerView: View {
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var showFullscreen = false
+    @State private var showSettings = false
     @State private var seekIndicator: String? = nil
     @State private var isBoosting = false
     @State private var zoomed = false
@@ -695,6 +722,12 @@ struct PlayerView: View {
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(controller: controller)
         }
+        .sheet(isPresented: $showSettings) {
+            PlayerSettingsSheet(controller: controller,
+                                danmakuEnabled: danmakuEnabled)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var controlsOverlay: some View {
@@ -798,93 +831,11 @@ struct PlayerView: View {
         }
     }
 
+    // Menu は再生位置の定期更新で再描画され点滅するため、
+    // 公式同様ボトムシートで設定を開く
     private var settingsMenu: some View {
-        Menu {
-            Menu {
-                ForEach(speeds, id: \.self) { speed in
-                    Button {
-                        controller.setRate(speed)
-                    } label: {
-                        if controller.rate == speed {
-                            Label(speedLabel(speed), systemImage: "checkmark")
-                        } else {
-                            Text(speedLabel(speed))
-                        }
-                    }
-                }
-            } label: {
-                Label("再生速度（\(speedLabel(controller.rate))）",
-                      systemImage: "gauge.with.dots.needle.50percent")
-            }
-            Menu {
-                Button {
-                    controller.setQuality(height: nil)
-                } label: {
-                    if controller.selectedQualityHeight == nil {
-                        Label("自動", systemImage: "checkmark")
-                    } else {
-                        Text("自動")
-                    }
-                }
-                ForEach(controller.qualities) { quality in
-                    Button {
-                        controller.setQuality(height: quality.height)
-                    } label: {
-                        if controller.selectedQualityHeight == quality.height {
-                            Label(quality.label, systemImage: "checkmark")
-                        } else {
-                            Text(quality.label)
-                        }
-                    }
-                }
-            } label: {
-                Label("画質（\(controller.selectedQualityHeight.map { "\($0)p" } ?? "自動")）",
-                      systemImage: "slider.horizontal.3")
-            }
-            if !controller.captionTracks.isEmpty {
-                Menu {
-                    Button {
-                        controller.selectCaption(nil)
-                    } label: {
-                        if controller.selectedCaptionID == nil {
-                            Label("オフ", systemImage: "checkmark")
-                        } else {
-                            Text("オフ")
-                        }
-                    }
-                    ForEach(controller.captionTracks) { track in
-                        Button {
-                            controller.selectCaption(track)
-                        } label: {
-                            if controller.selectedCaptionID == track.id {
-                                Label(track.label, systemImage: "checkmark")
-                            } else {
-                                Text(track.label)
-                            }
-                        }
-                    }
-                } label: {
-                    Label("字幕", systemImage: "captions.bubble")
-                }
-            }
-            if !controller.chapters.isEmpty {
-                Menu {
-                    ForEach(controller.chapters) { chapter in
-                        Button {
-                            controller.seek(to: chapter.start)
-                        } label: {
-                            Text("\(Format.timeLabel(chapter.start)) \(chapter.title)")
-                        }
-                    }
-                } label: {
-                    Label("チャプター", systemImage: "list.bullet")
-                }
-            }
-            if let danmakuEnabled {
-                Toggle(isOn: danmakuEnabled) {
-                    Label("弾幕コメント", systemImage: "text.bubble")
-                }
-            }
+        Button {
+            showSettings = true
         } label: {
             Image(systemName: "gearshape")
                 .foregroundColor(.white)
@@ -1126,24 +1077,6 @@ struct MiniPlayerView: View {
                 }
                 .frame(height: 2.5)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(video.title)
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    if !video.channelTitle.isEmpty {
-                        Text(video.channelTitle)
-                            .font(.caption2)
-                            .foregroundColor(YTColor.secondaryText)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(YTColor.surfaceDim)
-                .contentShape(Rectangle())
-                .onTapGesture { session.open(video) }
             }
             .frame(width: 240)
             .cornerRadius(12)
@@ -1180,7 +1113,7 @@ struct MiniPlayerView: View {
                         // 四隅スナップ（右下が原点）
                         let screen = UIScreen.main.bounds
                         let miniWidth: CGFloat = 240
-                        let miniHeight: CGFloat = 240 * 9 / 16 + 46
+                        let miniHeight: CGFloat = 240 * 9 / 16 + 2.5
                         let leftX = -(screen.width - miniWidth - 20)
                         let topY = -(screen.height - miniHeight - 58 - 70)
                         let targetX = baseOffset.width + value.translation.width
@@ -1298,5 +1231,108 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate {
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         didCancel loadingRequest: AVAssetResourceLoadingRequest) {
         tasks.removeValue(forKey: ObjectIdentifier(loadingRequest))?.cancel()
+    }
+}
+
+
+/// プレーヤー設定シート（公式のボトムシート方式）
+struct PlayerSettingsSheet: View {
+    @ObservedObject var controller: PlayerController
+    var danmakuEnabled: Binding<Bool>? = nil
+    @Environment(\.dismiss) private var dismiss
+
+    private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("再生速度") {
+                    ForEach(speeds, id: \.self) { speed in
+                        row(label: speedLabel(speed),
+                            selected: controller.rate == speed) {
+                            controller.setRate(speed)
+                            dismiss()
+                        }
+                    }
+                }
+                Section("画質") {
+                    row(label: "自動",
+                        selected: controller.selectedQualityHeight == nil) {
+                        controller.setQuality(height: nil)
+                        dismiss()
+                    }
+                    ForEach(controller.qualities) { quality in
+                        row(label: quality.label,
+                            selected: controller.selectedQualityHeight == quality.height) {
+                            controller.setQuality(height: quality.height)
+                            dismiss()
+                        }
+                    }
+                }
+                if !controller.captionTracks.isEmpty {
+                    Section("字幕") {
+                        row(label: "オフ",
+                            selected: controller.selectedCaptionID == nil) {
+                            controller.selectCaption(nil)
+                            dismiss()
+                        }
+                        ForEach(controller.captionTracks) { track in
+                            row(label: track.label,
+                                selected: controller.selectedCaptionID == track.id) {
+                                controller.selectCaption(track)
+                                dismiss()
+                            }
+                        }
+                    }
+                }
+                if !controller.chapters.isEmpty {
+                    Section("チャプター") {
+                        ForEach(controller.chapters) { chapter in
+                            Button {
+                                controller.seek(to: chapter.start)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(Format.timeLabel(chapter.start))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundColor(.secondary)
+                                    Text(chapter.title)
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                if let danmakuEnabled {
+                    Section {
+                        Toggle(isOn: danmakuEnabled) {
+                            Label("弾幕コメント", systemImage: "text.bubble")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("設定")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func row(label: String, selected: Bool,
+                     action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(label)
+                    .foregroundColor(.primary)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundColor(.accentColor)
+                }
+            }
+        }
+    }
+
+    private func speedLabel(_ speed: Float) -> String {
+        speed == 1.0 ? "標準" : String(format: "%g倍", speed)
     }
 }

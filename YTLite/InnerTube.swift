@@ -40,21 +40,53 @@ enum InnerTube {
     }
 
     static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
-        var candidates: [StreamCandidate] = []
-        var lastError: Error = ResolveError.noStream
         // VISIONOS が第一候補: PO Token 無しで GVS が配信する（Flow/yt-dlp 方式、2026-12-14 実測）。
         // ANDROID_VR は GVS PO Token 必須化で取得時に弾かれるようになった。
-        for client in [Client.visionOS, .ios, .androidVR, .android] {
-            // 候補が2つ取れたら残りは聞かない（応答速度優先）
-            if candidates.count >= 2 { break }
-            do {
-                let url = try await fetchPlayer(videoID: videoID, client: client,
-                                                useAuth: client != .visionOS)
-                if !candidates.contains(where: { $0.url == url }) {
-                    candidates.append(StreamCandidate(url: url, userAgent: client.userAgent))
+        // 先頭2クライアントは並列に聞いて待ち時間を半分にする
+        let firstClients: [Client] = [.visionOS, .ios]
+        var byClient: [Int: StreamCandidate] = [:]
+        var lastError: Error = ResolveError.noStream
+        await withTaskGroup(of: (Int, Result<StreamCandidate, Error>).self) { group in
+            for (index, client) in firstClients.enumerated() {
+                group.addTask {
+                    do {
+                        let url = try await fetchPlayer(
+                            videoID: videoID, client: client,
+                            useAuth: client != .visionOS)
+                        return (index, .success(
+                            StreamCandidate(url: url, userAgent: client.userAgent)))
+                    } catch {
+                        return (index, .failure(error))
+                    }
                 }
-            } catch {
-                lastError = error
+            }
+            for await (index, result) in group {
+                switch result {
+                case .success(let candidate): byClient[index] = candidate
+                case .failure(let error): lastError = error
+                }
+            }
+        }
+        var candidates: [StreamCandidate] = []
+        for index in firstClients.indices {
+            if let candidate = byClient[index],
+               !candidates.contains(where: { $0.url == candidate.url }) {
+                candidates.append(candidate)
+            }
+        }
+        if candidates.count < 2 {
+            for client in [Client.androidVR, .android] {
+                if candidates.count >= 2 { break }
+                do {
+                    let url = try await fetchPlayer(videoID: videoID, client: client,
+                                                    useAuth: true)
+                    if !candidates.contains(where: { $0.url == url }) {
+                        candidates.append(StreamCandidate(url: url,
+                                                          userAgent: client.userAgent))
+                    }
+                } catch {
+                    lastError = error
+                }
             }
         }
         if candidates.isEmpty { throw lastError }

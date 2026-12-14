@@ -67,7 +67,7 @@ struct CachedImage: View {
 }
 
 /// チャンネルID→アバターURLの解決とキャッシュ（tile形式はアバターを持たないため）
-/// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時4件まで並列。
+/// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時8件まで並列。
 @MainActor
 final class AvatarStore: ObservableObject {
     static let shared = AvatarStore()
@@ -75,7 +75,7 @@ final class AvatarStore: ObservableObject {
     private var requested = Set<String>()
     private var queue: [String] = []
     private var activeCount = 0
-    private let maxConcurrent = 4
+    private let maxConcurrent = 8
     private let api = InnerTubeData()
     private static let defaultsKey = "ytlite.avatarURLs"
 
