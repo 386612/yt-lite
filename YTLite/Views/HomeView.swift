@@ -15,7 +15,9 @@ struct HomeView: View {
 
     private let api = InnerTubeData()
     @State private var continuation: String?
+    @State private var continuationSource: String?
     @State private var isLoadingMore = false
+    var scrollTopSignal: Int = 0
 
     /// チップ名 -> 検索クエリ（nil はホームフィード、"live" はライブ絞り込み検索）
     private let chips: [(name: String, query: String?)] = [
@@ -137,8 +139,10 @@ struct HomeView: View {
             }
             Spacer()
         } else {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 6) {
+                    Color.clear.frame(height: 1).id("home-top")
                     ForEach(videos) { video in
                         VideoCardView(video: video) {
                             path.append(.channel(video.channelID))
@@ -146,7 +150,9 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { session.open(video) }
                         .onAppear {
-                            if video.id == videos.last?.id {
+                            // 末尾5件以内で先読み（最後の1件だけだと止まりやすい）
+                            if let index = videos.firstIndex(where: { $0.id == video.id }),
+                               index >= videos.count - 5 {
                                 Task { await loadMore() }
                             }
                         }
@@ -158,6 +164,12 @@ struct HomeView: View {
                 .padding(.bottom, 16)
             }
             .refreshable { await load() }
+            .onChange(of: scrollTopSignal) { _, _ in
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("home-top", anchor: .top)
+                }
+            }
+            }
         }
     }
 
@@ -165,10 +177,12 @@ struct HomeView: View {
         isLoading = true
         errorMessage = nil
         continuation = nil
+        continuationSource = nil
         do {
             let page = try await fetchPage(continuation: nil)
             videos = page.videos
             continuation = page.continuation
+            continuationSource = page.continuationSource
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -181,11 +195,17 @@ struct HomeView: View {
         isLoadingMore = true
         if let page = try? await fetchPage(continuation: token) {
             let known = Set(videos.map(\.id))
-            videos += page.videos.filter { !known.contains($0.id) }
-            continuation = page.continuation
-        } else {
-            continuation = nil
+            let fresh = page.videos.filter { !known.contains($0.id) }
+            videos += fresh
+            // 新規0件かつ同じトークンなら無限ループ回避で止める
+            if fresh.isEmpty && page.continuation == token {
+                continuation = nil
+            } else {
+                continuation = page.continuation
+                continuationSource = page.continuationSource
+            }
         }
+        // 失敗時はトークンを保持（次回スクロールで再試行できる）
         isLoadingMore = false
     }
 
@@ -200,7 +220,15 @@ struct HomeView: View {
             }
             return try await api.search(query: query, continuation: continuation)
         }
-        return try await api.home(continuation: continuation)
+        // 検索フォールバックのトークンは search エンドポイントで使う
+        if let continuation, let source = continuationSource,
+           source.hasPrefix("search:") {
+            return try await api.search(
+                query: String(source.dropFirst("search:".count)),
+                continuation: continuation)
+        }
+        return try await api.home(continuation: continuation,
+                                  source: continuationSource)
     }
 }
 

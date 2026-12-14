@@ -7,11 +7,26 @@ struct RootView: View {
     @State private var selectedTab = 0
     @State private var previousTab = 0
     @State private var showCreateSheet = false
+    /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
+    @State private var scrollTopSignals = [0, 0, 0, 0, 0]
+
+    private var tabSelection: Binding<Int> {
+        Binding(
+            get: { selectedTab },
+            set: { newValue in
+                if newValue == selectedTab, newValue != 2 {
+                    scrollTopSignals[newValue] += 1
+                } else {
+                    selectedTab = newValue
+                }
+            }
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            TabView(selection: $selectedTab) {
-                HomeView(selectedTab: $selectedTab)
+            TabView(selection: tabSelection) {
+                HomeView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[0])
                     .tabItem { Label("ホーム", systemImage: "house") }
                     .tag(0)
 
@@ -23,11 +38,11 @@ struct RootView: View {
                     .tabItem { Label("", systemImage: "plus.circle") }
                     .tag(2)
 
-                SubscriptionsView(selectedTab: $selectedTab)
+                SubscriptionsView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[3])
                     .tabItem { Label("登録チャンネル", systemImage: "rectangle.stack") }
                     .tag(3)
 
-                MyPageView()
+                MyPageView(scrollTopSignal: scrollTopSignals[4])
                     .tabItem { Label("マイページ", systemImage: "person.crop.circle") }
                     .tag(4)
             }

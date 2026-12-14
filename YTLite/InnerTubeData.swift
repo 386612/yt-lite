@@ -16,6 +16,9 @@ import Foundation
 struct FeedPage {
     var videos: [VideoItem]
     var continuation: String?
+    /// continuation の取得元（"tv" / "guest" / "search:<query>"）。
+    /// トークンは取得元エンドポイント・文脈でしか使えないため保持する。
+    var continuationSource: String? = nil
 }
 
 struct WatchPage {
@@ -68,7 +71,8 @@ struct InnerTubeData {
 
     // MARK: - フィード
 
-    func home(continuation: String? = nil) async throws -> FeedPage {
+    func home(continuation: String? = nil,
+              source: String? = nil) async throws -> FeedPage {
         // OAuth ログイン時は TV 文脈のホーム（個人向け）。
         // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
         // 空なら検索フィードにフォールバックする。
@@ -76,13 +80,24 @@ struct InnerTubeData {
             // ログイン時はTV文脈ホーム（個人向け）をまず試す。
             // tileパース修正後はタイトル/サムネ/チャンネル名が取れる想定。
             // 空ならゲスト→検索フィードへフォールバック。
+            // continuation は取得元と同じ文脈で使う（TVトークンをゲストで使うと止まる）
+            if continuation != nil, source == "tv" {
+                let tvPage = try await feed(browseID: "FEwhat_to_watch",
+                                            continuation: continuation,
+                                            authenticated: true)
+                return FeedPage(videos: tvPage.videos.filter { !$0.title.isEmpty },
+                                continuation: tvPage.continuation,
+                                continuationSource: "tv")
+            }
             if Settings.isLoggedIn && continuation == nil,
                let tvPage = try? await feed(browseID: "FEwhat_to_watch",
                                             continuation: nil,
                                             authenticated: true) {
                 let usable = tvPage.videos.filter { !$0.title.isEmpty }
                 if !usable.isEmpty {
-                    return FeedPage(videos: usable, continuation: tvPage.continuation)
+                    return FeedPage(videos: usable,
+                                    continuation: tvPage.continuation,
+                                    continuationSource: "tv")
                 }
             }
             let page = try await feed(browseID: "FEwhat_to_watch",
@@ -92,7 +107,8 @@ struct InnerTubeData {
             if usable.isEmpty && continuation == nil {
                 return try await search(query: "人気動画")
             }
-            return FeedPage(videos: usable, continuation: page.continuation)
+            return FeedPage(videos: usable, continuation: page.continuation,
+                            continuationSource: "guest")
         } catch {
             if continuation == nil {
                 return try await search(query: "人気動画")
@@ -137,7 +153,8 @@ struct InnerTubeData {
         }
         let json = try await post("search", body: body)
         return FeedPage(videos: ITParse.videos(in: json),
-                        continuation: ITParse.feedContinuation(in: json))
+                        continuation: ITParse.feedContinuation(in: json),
+                        continuationSource: "search:\(query)")
     }
 
     // MARK: - 動画ページ / コメント
@@ -569,11 +586,27 @@ enum ITParse {
     static func feedContinuation(in json: JDict) -> String? {
         var token: String?
         walk(json) { d in
+            // 標準: continuationItemRenderer > continuationEndpoint > continuationCommand
             if let item = dict(d["continuationItemRenderer"]),
                let endpoint = dict(item["continuationEndpoint"]),
                let command = dict(endpoint["continuationCommand"]),
                let t = string(command["token"]) {
                 token = t
+            }
+            // TV等の変形: continuationCommand 直下
+            if token == nil,
+               let command = dict(d["continuationCommand"]),
+               let t = string(command["token"]) {
+                token = t
+            }
+            // 旧形式: nextContinuationData / reloadContinuationData
+            if token == nil {
+                for key in ["nextContinuationData", "reloadContinuationData"] {
+                    if let data = dict(d[key]),
+                       let t = string(data["continuation"]) {
+                        token = t
+                    }
+                }
             }
         }
         return token

@@ -72,7 +72,9 @@ final class DanmakuController: ObservableObject {
     }
 }
 
-/// プレーヤー上に重ねる弾幕レイヤー
+/// プレーヤー上に重ねる弾幕レイヤー。
+/// player.currentTime は0.25秒間隔でしか更新されないため、そのまま使うと
+/// 4fpsでガタガタになる。壁時計で補間して滑らかに流す。
 struct DanmakuOverlayView: View {
     @ObservedObject var danmaku: DanmakuController
     @ObservedObject var player: PlayerController
@@ -80,11 +82,16 @@ struct DanmakuOverlayView: View {
     private let laneCount = 8
     private let flowDuration: Double = 6.0
 
+    // 補間アンカー: (メディア時刻, その時点の壁時計)
+    @State private var anchorMedia: Double = 0
+    @State private var anchorWall: Date = Date()
+
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                let now = interpolatedTime(at: context.date)
                 ZStack(alignment: .topLeading) {
-                    ForEach(activeComments, id: \.comment.id) { item in
+                    ForEach(activeComments(at: now), id: \.comment.id) { item in
                         Text(item.comment.text)
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.white)
@@ -98,6 +105,30 @@ struct DanmakuOverlayView: View {
             }
         }
         .clipped()
+        .onChange(of: player.currentTime) { _, newValue in
+            // シーク等の大きな跳びは即アンカー更新、通常は緩やかに寄せる
+            let predicted = interpolatedTime(at: Date())
+            if abs(newValue - predicted) > 0.6 || !player.isPlaying {
+                anchorMedia = newValue
+            } else {
+                anchorMedia = predicted + (newValue - predicted) * 0.5
+            }
+            anchorWall = Date()
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+        }
+        .onAppear {
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+        }
+    }
+
+    private func interpolatedTime(at date: Date) -> Double {
+        guard player.isPlaying else { return player.currentTime }
+        let elapsed = date.timeIntervalSince(anchorWall)
+        return anchorMedia + elapsed * Double(player.rate)
     }
 
     private struct Active {
@@ -106,16 +137,31 @@ struct DanmakuOverlayView: View {
         var progress: Double // 0...1
     }
 
-    private var activeComments: [Active] {
-        let now = player.currentTime
+    private func activeComments(at now: Double) -> [Active] {
         guard player.isPlaying || now > 0 else { return [] }
+        let comments = danmaku.comments
+        // 時刻順なので表示窓 [now-flowDuration, now] だけ二分探索で切り出す
+        var lo = 0
+        var hi = comments.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if comments[mid].time < now - flowDuration {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
         var result: [Active] = []
-        for (index, comment) in danmaku.comments.enumerated() {
+        var index = lo
+        while index < comments.count, comments[index].time <= now {
+            let comment = comments[index]
             let elapsed = now - comment.time
-            guard elapsed >= 0, elapsed < flowDuration else { continue }
-            result.append(Active(comment: comment,
-                                 lane: index % laneCount,
-                                 progress: elapsed / flowDuration))
+            if elapsed >= 0, elapsed < flowDuration {
+                result.append(Active(comment: comment,
+                                     lane: index % laneCount,
+                                     progress: elapsed / flowDuration))
+            }
+            index += 1
         }
         return result
     }

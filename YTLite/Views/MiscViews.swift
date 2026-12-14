@@ -61,6 +61,7 @@ struct CreateSheetView: View {
 
 struct SubscriptionsView: View {
     @Binding var selectedTab: Int
+    var scrollTopSignal: Int = 0
     @EnvironmentObject private var session: PlaybackSession
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
@@ -175,8 +176,10 @@ struct SubscriptionsView: View {
             }
             Spacer()
         } else {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 6) {
+                    Color.clear.frame(height: 1).id("subs-top")
                     channelAvatarRow
                     filterChipsRow
                     ForEach(filteredVideos) { video in
@@ -186,7 +189,8 @@ struct SubscriptionsView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { session.open(video) }
                         .onAppear {
-                            if video.id == videos.last?.id {
+                            if let index = videos.firstIndex(where: { $0.id == video.id }),
+                               index >= videos.count - 5 {
                                 Task { await loadMore() }
                             }
                         }
@@ -204,6 +208,12 @@ struct SubscriptionsView: View {
                 .padding(.bottom, 16)
             }
             .refreshable { await load() }
+            .onChange(of: scrollTopSignal) { _, _ in
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("subs-top", anchor: .top)
+                }
+            }
+            }
         }
     }
 
@@ -721,6 +731,7 @@ struct NotificationsView: View {
 // MARK: - マイページ（公式レイアウト寄せ）
 
 struct MyPageView: View {
+    var scrollTopSignal: Int = 0
     @EnvironmentObject private var session: PlaybackSession
     @State private var path: [Route] = []
     @State private var account: AccountInfo?
@@ -732,8 +743,10 @@ struct MyPageView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    Color.clear.frame(height: 1).id("mypage-top")
                     accountHeader
                     if Settings.isLoggedIn {
                         historySection
@@ -744,6 +757,12 @@ struct MyPageView: View {
                     settingsSection
                 }
                 .padding(.bottom, 24)
+            }
+            .onChange(of: scrollTopSignal) { _, _ in
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("mypage-top", anchor: .top)
+                }
+            }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)
