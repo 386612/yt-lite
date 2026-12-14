@@ -120,12 +120,14 @@ struct RootView: View {
                     .onAppear {
                         session.interfaceIsLandscape =
                             geo.size.width > geo.size.height
+                        session.capturePortraitSafeTop()
                     }
                     .onChange(of: geo.size) { _, size in
                         let landscape = size.width > size.height
                         if session.interfaceIsLandscape != landscape {
                             session.interfaceIsLandscape = landscape
                         }
+                        session.capturePortraitSafeTop()
                     }
             }
         }
@@ -179,31 +181,37 @@ extension RootView {
     /// 回転アニメーションにそのまま乗る（公式方式）。
     @ViewBuilder
     func fullscreenOverlay(size: CGSize, safeTop: CGFloat) -> some View {
-        let portrait = size.height >= size.width
+        // 枠の高さ・上端位置は進行度で連続補間する。以前は縦向きか
+        // どうかの二値で切り替えていたため、回転途中で枠が跳び、
+        // プレーヤーがダイナミックアイランドに隠れるくらい上がって
+        // から下がり、最後に定位置へワープして見えた。
+        // 進行度0ではインライン位置（セーフエリア下の16:9）と
+        // 完全に一致し、1では全面になる
+        let progress = session.fullscreenProgress
         // 上下プル中は回転させず垂直にだけずらす（公式方式）
         let dragOffset = session.fullscreenDragOffset
         let dragAmount = min(abs(dragOffset) / 500, 1)
-        let dragScale = 1 - dragAmount * 0.08
+        let inlineHeight = min(size.width * 9.0 / 16.0, size.height)
+        let playerHeight = inlineHeight
+            + (size.height - inlineHeight) * progress
+        // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
+        // 全画面中はステータスバー非表示でその場の値が変わり、
+        // インライン位置とずれてワープするため
+        let topInset = max(safeTop, session.portraitSafeTop)
 
         ZStack(alignment: .top) {
             // プル中は少し透けて裏の動画ページが見える。
-            // 縦向きの間（入る直前・戻る途中）は背景を透明にし、
-            // プレーヤーをインライン位置（上端16:9）に置く。
-            // 全面中央に置くと、回転後に真ん中へ来てから
-            // インライン位置へワープして見える
+            // インライン位置へ戻るにつれて背景も透明になる
             Color.black
-                .opacity(portrait
-                         ? 0
-                         : 1 - Double(dragAmount) * 0.55)
+                .opacity(Double(progress)
+                         * (1 - Double(dragAmount) * 0.55))
             FullscreenPlayerView(controller: session.player,
-                                 interfaceLandscape: !portrait)
+                                 interfaceLandscape: size.width > size.height)
                 .environmentObject(session)
-                .frame(width: size.width,
-                       height: portrait
-                           ? size.width * 9.0 / 16.0
-                           : size.height)
-                .offset(y: portrait ? safeTop : dragOffset)
-                .scaleEffect(portrait ? 1 : dragScale)
+                .frame(width: size.width, height: playerHeight)
+                .offset(y: topInset * (1 - progress)
+                        + dragOffset * progress)
+                .scaleEffect(1 - dragAmount * 0.08 * progress)
         }
         .frame(width: size.width, height: size.height)
     }

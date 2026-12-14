@@ -662,8 +662,24 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 端末の向きに合わせ、インターフェース回転の向きと食い違わないようにする
     @Published var fullscreenRotationSign: Double = 1
     /// 全画面遷移の進行度 0=インライン位置 1=横全画面。
-    /// 回転角・倍率・位置はこの値で補間する（ドラッグでも直接駆動する）
+    /// オーバーレイの枠の高さ・上端位置をこの値で連続補間する。
+    /// 以前は縦向きかどうかの二値で枠を切り替えていたため、回転の
+    /// 途中でレイアウトが跳び、プレーヤーがダイナミックアイランドに
+    /// 隠れるくらい上がってから下がり、最後に定位置へワープしていた
     @Published var fullscreenProgress: CGFloat = 0
+    /// 縦向き時の上部セーフエリア（ステータスバー表示中に記録）。
+    /// 全画面中はステータスバー非表示でセーフエリアが変わるため、
+    /// その場で測ると着地位置がインライン位置とずれてワープする
+    @Published var portraitSafeTop: CGFloat = 0
+
+    /// 縦向き・ステータスバー表示中の上部セーフエリアを記録する
+    func capturePortraitSafeTop() {
+        guard !interfaceIsLandscape, !isFullscreen else { return }
+        let top = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets.top ?? 0
+        if top > 0 { portraitSafeTop = top }
+    }
     /// 上プルから入る時のプル量（開始位置を指の位置に合わせ、跳びを無くす）
     @Published var fullscreenStartPull: CGFloat = 0
     /// 全画面で上下プル中の垂直オフセット（横向き座標の下方向が正）。
@@ -782,6 +798,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// matched geometryで上部レイアウト枠から降りてきてしまい、
     /// 「枠内にプレーヤーが上から降りてくる」見え方になっていた。
     /// 進行度は1のまま残し、次回拡大の起点にする。
+    /// 着地は常に右下定位置：ミニプレーヤーを上に置いたままタップで
+    /// 拡大しても、再度最小化したら右下に戻す。スナップ位置の
+    /// リセットは進行度と同じアニメーションで同時に行い、
+    /// ドラッグ最小化でも着地位置が跳ばないようにする。
     func minimize() {
         guard presentedVideo != nil, !isMinimizing else { return }
         isMinimizing = true
@@ -789,6 +809,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         openSourceFrame = nil
         openProgress = 1
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            miniBaseOffset = .zero
             pageDragProgress = 1
         }
         minimizeTask?.cancel()
@@ -866,13 +887,21 @@ final class PlaybackSession: NSObject, ObservableObject,
         // インターフェースではlandscapeRight、手動回転は反時計回り
         let deviceLandscapeLeft =
             UIDevice.current.orientation == .landscapeLeft
-        fullscreenRotationSign = deviceLandscapeLeft ? -1 : 1
+        // プルジェスチャーで入る時は回転方向を逆にする（凌の好み）。
+        // ボタン・自動（端末回転）経路は従来通り
+        let reversePullRotation = pull > 0 && !auto
+        fullscreenRotationSign = (deviceLandscapeLeft ? -1 : 1)
+            * (reversePullRotation ? -1 : 1)
         fullscreenStartPull = pull
         // 回転はインターフェース回転一本に統一する。以前はここで
         // 手動回転補間（progress 0→1で90度）も同時に走らせていたため、
         // 映像が手動で90度回った後にインターフェースも90度回り、
-        // 2回回転して見えた上、補間完了まで回転が遅れて感じられた
-        fullscreenProgress = 1
+        // 2回回転して見えた上、補間完了まで回転が遅れて感じられた。
+        // progressは回転角ではなく枠の高さ・位置の補間にだけ使う。
+        // 着地位置の基準になる縦向きセーフエリアは、ステータスバーが
+        // 消える前に記録しておく
+        capturePortraitSafeTop()
+        let alreadyLandscape = interfaceIsLandscape
         fullscreenDragOffset = 0
         fullscreenIsAuto = auto
         suppressAutoFullscreen = false
@@ -884,6 +913,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 手動の時は横のみに絞り、回転ロック中でも横向きにする
         var request: UIInterfaceOrientationMask =
             deviceLandscapeLeft ? .landscapeRight : .landscapeLeft
+        if reversePullRotation {
+            request = request == .landscapeLeft
+                ? .landscapeRight : .landscapeLeft
+        }
         if auto,
            let scene = UIApplication.shared.connectedScenes
                .compactMap({ $0 as? UIWindowScene }).first,
@@ -898,6 +931,20 @@ final class PlaybackSession: NSObject, ObservableObject,
             mask: auto ? [.portrait, .landscape] : request,
             request: request)
         isFullscreen = true
+        if alreadyLandscape {
+            // 端末回転で自動で入った時は既に横向きなので補間しない
+            fullscreenProgress = 1
+        } else {
+            // オーバーレイ挿入後に進行度を進め、枠がインライン位置から
+            // 全画面へ連続して広がるようにする（回転と同程度の時間）
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isFullscreen,
+                      !self.fullscreenExiting else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    self.fullscreenProgress = 1
+                }
+            }
+        }
     }
 
     /// インターフェースを縦に戻し、回転しながらインライン位置へ戻る。
@@ -917,8 +964,11 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 動画ページ用の両方許可へ戻す
         OrientationController.apply(mask: .portrait, request: .portrait)
         // 戻りもインターフェース回転一本（手動の逆回転補間はしない）。
-        // プルでずれた分だけ回転と同時に吸収する
-        withAnimation(.easeOut(duration: 0.25)) {
+        // 枠の高さ・位置だけ進行度でインライン位置へ連続して戻し、
+        // プルでずれた分も回転と同時に吸収する。進行度0の枠は
+        // インライン位置と完全に一致するため、オーバーレイ除去で跳ばない
+        withAnimation(.easeInOut(duration: 0.35)) {
+            fullscreenProgress = 0
             fullscreenDragOffset = 0
             fullscreenStartPull = 0
         }
@@ -931,8 +981,8 @@ final class PlaybackSession: NSObject, ObservableObject,
                 try? await Task.sleep(nanoseconds: 50_000_000)
                 guard !Task.isCancelled, fullscreenExiting else { return }
                 // 自動解除ではインターフェースは既に縦向きのため、
-                // 回転アニメーション分（約0.3秒）は最低限残す
-                if index >= 5, !interfaceIsLandscape { break }
+                // 回転＋着地補間（0.35秒）が終わるまで最低限残す
+                if index >= 8, !interfaceIsLandscape { break }
             }
             guard !Task.isCancelled, fullscreenExiting else { return }
             fullscreenExiting = false
