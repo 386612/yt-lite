@@ -5,9 +5,49 @@ import Foundation
 enum Settings {
     private static let visitorDataKey = "ytlite.visitorData"
 
-    /// 旧Cookieログインの保存値を掃除する（起動時に1回。方式自体は廃止済み）
-    static func purgeLegacyCookies() {
-        SecureStore.setString("", forKey: "ytlite.cookies")
+    // MARK: Cookieログイン（貼り付け方式、Keychain保存）
+
+    /// youtube.com のCookie文字列（"SAPISID=...; HSID=...; ..."）。
+    /// SAPISIDHASH認証に使う。Keychain保存（使えない環境ではフォールバック）。
+    static var cookies: String {
+        get { SecureStore.string(forKey: "ytlite.cookies") }
+        set { SecureStore.setString(
+            newValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            forKey: "ytlite.cookies") }
+    }
+
+    static var hasCookies: Bool { !cookies.isEmpty }
+
+    // MARK: bot対策（設定でオンオフ可能）
+
+    private static func botFlag(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) == nil
+            || UserDefaults.standard.bool(forKey: key)
+    }
+
+    /// PO Token常時付与（デフォルトON）
+    static var poTokenEnabled: Bool {
+        get { botFlag("ytlite.bot.poToken") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.bot.poToken") }
+    }
+
+    /// playerリクエストのレート制限（デフォルトON）
+    static var rateLimitEnabled: Bool {
+        get { botFlag("ytlite.bot.rateLimit") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.bot.rateLimit") }
+    }
+
+    /// bot判定時のクールダウン（デフォルトON）
+    static var cooldownEnabled: Bool {
+        get { botFlag("ytlite.bot.cooldown") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.bot.cooldown") }
+    }
+
+    /// 先読み抑制（デフォルトON。OFFで先読みを即時・間隔なしに）
+    static var prefetchSuppressionEnabled: Bool {
+        get { botFlag("ytlite.bot.prefetchSuppression") }
+        set { UserDefaults.standard.set(
+            newValue, forKey: "ytlite.bot.prefetchSuppression") }
     }
 
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
@@ -56,9 +96,9 @@ enum Settings {
         oauthTokenExpiry = Date(timeIntervalSince1970: 0)
     }
 
-    /// ログイン済みか（デバイスコード方式のみ）
+    /// ログイン済みか（デバイスコード方式 or Cookie貼り付け）
     static var isLoggedIn: Bool {
-        OAuth.isLoggedIn
+        OAuth.isLoggedIn || hasCookies
     }
 
     /// InnerTube が返す visitorData（フィードの一貫性のため保持）

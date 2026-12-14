@@ -1219,6 +1219,14 @@ struct SettingsSheetView: View {
     @State private var sbSelfPromo = Settings.sponsorCategoryEnabled("selfpromo")
     @State private var sbInteraction = Settings.sponsorCategoryEnabled("interaction")
     @State private var sbIntroOutro = Settings.sponsorCategoryEnabled("introOutro")
+    // bot対策
+    @State private var poToken = Settings.poTokenEnabled
+    @State private var rateLimit = Settings.rateLimitEnabled
+    @State private var cooldown = Settings.cooldownEnabled
+    @State private var prefetchSuppression = Settings.prefetchSuppressionEnabled
+    // Cookieログイン
+    @State private var cookieText = Settings.cookies
+    @State private var cookieSaved = Settings.hasCookies
     // ダウンロード
     @State private var downloadQuality = Settings.downloadQuality
     // 履歴
@@ -1235,6 +1243,7 @@ struct SettingsSheetView: View {
         NavigationStack {
             Form {
                 oauthSection
+                botSection
                 playbackSection
                 displaySection
                 shortsSection
@@ -1285,6 +1294,34 @@ struct SettingsSheetView: View {
         .onDisappear {
             loginTask?.cancel()
             loginTask = nil
+        }
+    }
+
+    // MARK: bot対策
+
+    private var botSection: some View {
+        Section {
+            Toggle("PO Token", isOn: $poToken)
+                .onChange(of: poToken) { _, value in
+                    Settings.poTokenEnabled = value
+                    if value { PoTokenGenerator.shared.warmUp() }
+                }
+            Toggle("レート制限", isOn: $rateLimit)
+                .onChange(of: rateLimit) { _, value in
+                    Settings.rateLimitEnabled = value
+                }
+            Toggle("クールダウン", isOn: $cooldown)
+                .onChange(of: cooldown) { _, value in
+                    Settings.cooldownEnabled = value
+                }
+            Toggle("先読み抑制", isOn: $prefetchSuppression)
+                .onChange(of: prefetchSuppression) { _, value in
+                    Settings.prefetchSuppressionEnabled = value
+                }
+        } header: {
+            Text("bot対策")
+        } footer: {
+            Text("bot判定されにくくするための仕組み。OFFにすると再生開始は速くなる場合があるが、判定されやすくなる。")
         }
     }
 
@@ -1541,6 +1578,33 @@ struct SettingsSheetView: View {
                 Text(loginError)
                     .font(.caption)
                     .foregroundColor(.red)
+            }
+            // Cookieログイン（貼り付け方式）
+            if cookieSaved {
+                Label("Cookieログイン済み", systemImage: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                Button("Cookieを削除", role: .destructive) {
+                    Settings.cookies = ""
+                    cookieText = ""
+                    cookieSaved = false
+                    onChange()
+                }
+            } else {
+                TextField("Cookieを貼り付け", text: $cookieText, axis: .vertical)
+                    .lineLimit(3...6)
+                    .font(.caption)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button("Cookieを保存") {
+                    Settings.cookies = cookieText
+                    cookieSaved = Settings.hasCookies
+                    onChange()
+                }
+                .disabled(cookieText.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty)
+                Text("PCブラウザでYouTubeにログインし、youtube.comのCookie（SAPISIDを含む文字列）を貼り付けてください。Keychainに保存され、再生・データ取得の認証に使われます。")
+                    .font(.caption)
+                    .foregroundColor(.gray)
             }
         }
     }

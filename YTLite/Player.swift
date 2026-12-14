@@ -57,18 +57,24 @@ final class PlayerController: ObservableObject {
     /// 次の先読み/再生でキャンセル）、先読み同士は10秒以上空け、
     /// 直近にplayerリクエストを送っていたら見送る。
     func prefetch(videoID: String) {
+        // 先読み抑制OFF時は遅延・間隔ガードを外して即時先読みする
+        let suppress = Settings.prefetchSuppressionEnabled
         guard prefetched[videoID] == nil,
               prefetching.isEmpty,
               InnerTube.cooldownRemainingMinutes == 0,
               currentVideoID != videoID,
-              Date().timeIntervalSince(lastPrefetchAt) > 10 else { return }
+              !suppress
+                || Date().timeIntervalSince(lastPrefetchAt) > 10 else { return }
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if suppress {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
             guard let self, !Task.isCancelled,
                   self.currentVideoID != videoID,
                   InnerTube.cooldownRemainingMinutes == 0,
-                  InnerTube.secondsSinceLastPlayerRequest > 5 else { return }
+                  !suppress
+                    || InnerTube.secondsSinceLastPlayerRequest > 5 else { return }
             self.lastPrefetchAt = Date()
             self.prefetching.insert(videoID)
             let resolution = await InnerTube.resolvePlayback(

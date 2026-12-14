@@ -4,8 +4,6 @@ import AVFoundation
 @main
 struct YTLiteApp: App {
     init() {
-        // 廃止したCookieログインの保存値を掃除
-        Settings.purgeLegacyCookies()
         // 画像等のHTTPキャッシュを拡大（既定は小さく再取得が多い）。
         // ディスク256MBはサムネイル約20KB換算で1万枚超分。
         URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024,
@@ -21,7 +19,7 @@ struct YTLiteApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .task { PoTokenGenerator.shared.warmUp() }
+                .task { if Settings.poTokenEnabled { PoTokenGenerator.shared.warmUp() } }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)
         }
