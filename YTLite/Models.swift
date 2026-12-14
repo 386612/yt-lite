@@ -6,6 +6,12 @@ enum Settings {
     private static let cookiesKey = "ytlite.cookies"
     private static let visitorDataKey = "ytlite.visitorData"
 
+    /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
+    static var accountDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.accountDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.accountDebug") }
+    }
+
     /// ログイン用Cookie文字列（任意）。未設定ならゲストとして使う。
     static var cookies: String {
         get { SecureStore.string(forKey: cookiesKey) }

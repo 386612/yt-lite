@@ -67,12 +67,24 @@ struct CachedImage: View {
 }
 
 /// チャンネルID→アバターURLの解決とキャッシュ（tile形式はアバターを持たないため）
+/// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時4件まで並列。
 @MainActor
 final class AvatarStore: ObservableObject {
     static let shared = AvatarStore()
     @Published private(set) var urls: [String: URL] = [:]
     private var requested = Set<String>()
+    private var queue: [String] = []
+    private var activeCount = 0
+    private let maxConcurrent = 4
     private let api = InnerTubeData()
+    private static let defaultsKey = "ytlite.avatarURLs"
+
+    init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey)
+            as? [String: String] {
+            urls = saved.compactMapValues { URL(string: $0) }
+        }
+    }
 
     func avatarURL(for channelID: String) -> URL? {
         urls[channelID]
@@ -82,10 +94,46 @@ final class AvatarStore: ObservableObject {
         guard !channelID.isEmpty, urls[channelID] == nil,
               !requested.contains(channelID) else { return }
         requested.insert(channelID)
-        Task {
-            if let url = await api.channelAvatar(id: channelID) {
-                urls[channelID] = url
+        queue.append(channelID)
+        pump()
+    }
+
+    func requestAll(_ channelIDs: [String]) {
+        for id in channelIDs { request(id) }
+    }
+
+    private func pump() {
+        while activeCount < maxConcurrent, !queue.isEmpty {
+            let channelID = queue.removeFirst()
+            activeCount += 1
+            Task {
+                let url = await api.channelAvatar(id: channelID)
+                activeCount -= 1
+                if let url {
+                    urls[channelID] = url
+                    persist()
+                    // 画像自体も先読みして表示を速くする
+                    _ = await ImageCache.shared.image(for: url)
+                }
+                pump()
             }
         }
     }
+
+    private func persist() {
+        let dict = urls.mapValues { $0.absoluteString }
+        UserDefaults.standard.set(dict, forKey: Self.defaultsKey)
+    }
+}
+
+/// アバターURLのサイズ指定を小さく書き換える（取得を速くする）
+func smallAvatarURL(_ url: URL?) -> URL? {
+    guard let url else { return nil }
+    var text = url.absoluteString
+    // ...=s176-c-k-... / ...=s176 形式
+    if let range = text.range(of: "=s[0-9]+", options: .regularExpression) {
+        text.replaceSubrange(range, with: "=s88")
+        return URL(string: text) ?? url
+    }
+    return url
 }

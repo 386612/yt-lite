@@ -1015,7 +1015,7 @@ extension InnerTubeData {
     func channelAvatar(id: String) async -> URL? {
         guard let json = try? await post("browse", body: ["browseId": id]) else { return nil }
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
-        return ITParse.imageURL(metadata?["avatar"])
+        return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }
 
     // MARK: 再生リスト作成・編集 / 登録チャンネル一覧 / コメント投稿 / ライブチャット
@@ -1139,10 +1139,52 @@ extension InnerTubeData {
 
     func account() async -> AccountInfo? {
         guard Settings.isLoggedIn else { return nil }
-        guard let json = try? await post("account/account_menu", body: [:], authenticated: true) else {
+        var debug: [String] = []
+        // 1) account_menu（TV文脈認証）
+        if let json = try? await post("account/account_menu", body: [:],
+                                      authenticated: true) {
+            let info = ITParse.account(in: json)
+            debug.append("menu: 名前\(info?.name.isEmpty == false ? "有" : "無")"
+                         + " アイコン\(info?.avatarURL != nil ? "有" : "無")"
+                         + " keys=[\(json.keys.sorted().joined(separator: ","))]")
+            if let info, info.avatarURL != nil {
+                Settings.accountDebug = debug.joined(separator: " / ")
+                return info
+            }
+            // 名前だけ取れた場合は guide でアイコンを補う
+            if let info {
+                if let guideInfo = await accountFromGuide(debug: &debug),
+                   guideInfo.avatarURL != nil {
+                    Settings.accountDebug = debug.joined(separator: " / ")
+                    return AccountInfo(name: info.name,
+                                       handle: info.handle ?? guideInfo.handle,
+                                       avatarURL: guideInfo.avatarURL)
+                }
+                Settings.accountDebug = debug.joined(separator: " / ")
+                return info
+            }
+        } else {
+            debug.append("menu: 取得失敗")
+        }
+        // 2) guide（認証あり）
+        if let info = await accountFromGuide(debug: &debug) {
+            Settings.accountDebug = debug.joined(separator: " / ")
+            return info
+        }
+        Settings.accountDebug = debug.joined(separator: " / ")
+        return nil
+    }
+
+    private func accountFromGuide(debug: inout [String]) async -> AccountInfo? {
+        guard let json = try? await post("guide", body: [:], authenticated: true) else {
+            debug.append("guide: 取得失敗")
             return nil
         }
-        return ITParse.account(in: json)
+        let info = ITParse.account(in: json)
+        debug.append("guide: 名前\(info?.name.isEmpty == false ? "有" : "無")"
+                     + " アイコン\(info?.avatarURL != nil ? "有" : "無")"
+                     + " keys=[\(json.keys.sorted().joined(separator: ","))]")
+        return info
     }
 }
 
@@ -1381,6 +1423,26 @@ extension ITParse {
         return result
     }
 
+    /// レスポンス内の thumbnails 配列を汎用走査し、
+    /// アカウント画像らしいホスト（yt3/googleusercontent）の最大画像を拾う
+    static func largestThumbnail(in json: JDict) -> URL? {
+        var best: (width: Int, url: URL)?
+        walk(json) { d in
+            for thumb in array(d["thumbnails"]).compactMap({ dict($0) }) {
+                guard let urlText = string(thumb["url"]),
+                      urlText.contains("yt3.") || urlText.contains("googleusercontent")
+                else { continue }
+                let width = (thumb["width"] as? Int) ?? 0
+                let normalized = urlText.hasPrefix("//") ? "https:" + urlText : urlText
+                if let url = URL(string: normalized),
+                   width > (best?.width ?? -1) {
+                    best = (width, url)
+                }
+            }
+        }
+        return best?.url
+    }
+
     /// アカウント情報（activeAccountHeaderRenderer）
     static func account(in json: JDict) -> AccountInfo? {
         let header = dict(findValue(in: json, key: "activeAccountHeaderRenderer"))
@@ -1393,6 +1455,7 @@ extension ITParse {
         let avatar = imageURL(header["accountPhoto"])
             ?? imageURL(findValue(in: header, key: "accountPhoto"))
             ?? imageURL(findValue(in: header, key: "avatar"))
+            ?? largestThumbnail(in: json)
         guard !name.isEmpty || avatar != nil else { return nil }
         return AccountInfo(
             name: name.isEmpty ? "アカウント" : name,

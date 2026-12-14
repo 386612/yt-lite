@@ -70,7 +70,7 @@ struct SubscriptionsView: View {
     @State private var path: [Route] = []
     @State private var selectedFilter = "すべて"
     @State private var selectedChannelID: String? = nil
-    @State private var avatarCache: [String: URL] = [:]
+    @ObservedObject private var avatarStore = AvatarStore.shared
 
     private let api = InnerTubeData()
     private let filters = ["すべて", "動画", "ライブ"]
@@ -217,21 +217,13 @@ struct SubscriptionsView: View {
                         selectedChannelID = selectedChannelID == channel.id ? nil : channel.id
                     } label: {
                         VStack(spacing: 4) {
-                            AsyncImage(url: channel.avatar ?? avatarCache[channel.id]) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image.resizable().aspectRatio(contentMode: .fill)
-                                default:
-                                    ZStack {
-                                        Circle().fill(YTColor.surfaceDim)
-                                        Text(String(channel.title.prefix(1)))
-                                            .font(.headline)
-                                            .foregroundColor(YTColor.primaryText)
-                                    }
-                                }
-                            }
-                            .frame(width: 56, height: 56)
-                            .clipShape(Circle())
+                            AvatarView(
+                                url: channel.avatar
+                                    ?? avatarStore.avatarURL(for: channel.id),
+                                size: 56,
+                                initial: channel.title
+                            )
+                            .onAppear { avatarStore.request(channel.id) }
                             .overlay {
                                 if selectedChannelID == channel.id {
                                     Circle().stroke(YTColor.primaryText, lineWidth: 2)
@@ -283,21 +275,12 @@ struct SubscriptionsView: View {
             let page = try await api.subscriptions()
             videos = page.videos
             continuation = page.continuation
-            Task { await fetchAvatars() }
+            avatarStore.requestAll(feedChannels.map(\.id))
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
         isLoading = false
-    }
-
-    private func fetchAvatars() async {
-        for channel in feedChannels.prefix(24)
-        where channel.avatar == nil && avatarCache[channel.id] == nil {
-            if let url = await api.channelAvatar(id: channel.id) {
-                avatarCache[channel.id] = url
-            }
-        }
     }
 
     private func loadMore() async {
@@ -1065,6 +1048,11 @@ struct SettingsSheetView: View {
 
                 Section("このアプリについて") {
                     LabeledContent("バージョン", value: appVersion)
+                    if !Settings.accountDebug.isEmpty {
+                        Text("アカウント取得診断: \(Settings.accountDebug)")
+                            .font(.caption2)
+                            .foregroundColor(.gray)
+                    }
                     Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。APIキーは不要です。個人利用向け。")
                         .font(.caption)
                         .foregroundColor(.gray)

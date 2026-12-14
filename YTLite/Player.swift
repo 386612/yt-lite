@@ -380,12 +380,13 @@ final class PlaybackSession: ObservableObject {
 /// AVPlayerLayer を載せるだけのビュー。レイヤーを外に渡せる（PiP用）。
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
+    var zoomed: Bool = false
     var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
         view.backgroundColor = .black
         onLayerReady?(view.playerLayer)
         return view
@@ -393,11 +394,112 @@ struct PlayerLayerView: UIViewRepresentable {
 
     func updateUIView(_ uiView: PlayerUIView, context: Context) {
         uiView.playerLayer.player = player
+        uiView.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
     }
 
     final class PlayerUIView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
+
+/// 動画レイヤー上のジェスチャー（コントロールボタンより下に置く）。
+/// ボタン類のタップを奪わないよう、オーバーレイの背景は hit test を通す前提。
+struct PlayerGestureLayer: View {
+    @ObservedObject var controller: PlayerController
+    var isScrubbing: Bool = false
+    @Binding var zoomed: Bool
+    @Binding var seekIndicator: String?
+    @Binding var isBoosting: Bool
+    var onToggleControls: () -> Void
+    var onSwipeDown: (() -> Void)? = nil
+
+    @State private var accumulatedSeek: Double = 0
+    @State private var seekResetTask: Task<Void, Never>? = nil
+    @State private var boostTask: Task<Void, Never>? = nil
+    @State private var pinchBaseZoomed = false
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            // ダブルタップ ±10秒（連続で累積、公式方式）/ シングルで表示切替
+            .gesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { value in
+                        let width = UIScreen.main.bounds.width
+                        let delta: Double = value.location.x < width / 2 ? -10 : 10
+                        if (accumulatedSeek > 0) != (delta > 0) {
+                            accumulatedSeek = 0
+                        }
+                        accumulatedSeek += delta
+                        controller.seekBy(delta)
+                        seekIndicator = accumulatedSeek > 0
+                            ? "+\(Int(accumulatedSeek))秒"
+                            : "\(Int(accumulatedSeek))秒"
+                        seekResetTask?.cancel()
+                        seekResetTask = Task {
+                            try? await Task.sleep(nanoseconds: 800_000_000)
+                            guard !Task.isCancelled else { return }
+                            accumulatedSeek = 0
+                            seekIndicator = nil
+                        }
+                    }
+                    .exclusively(before: SpatialTapGesture(count: 1).onEnded { _ in
+                        onToggleControls()
+                    })
+            )
+            // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        if abs(value.translation.width) > 12
+                            || abs(value.translation.height) > 12 {
+                            boostTask?.cancel()
+                            boostTask = nil
+                            return
+                        }
+                        guard boostTask == nil, !isBoosting, !isScrubbing else { return }
+                        boostTask = Task {
+                            try? await Task.sleep(nanoseconds: 400_000_000)
+                            guard !Task.isCancelled, !isScrubbing else { return }
+                            isBoosting = true
+                            controller.player.rate = 2.0
+                        }
+                    }
+                    .onEnded { _ in
+                        boostTask?.cancel()
+                        boostTask = nil
+                        if isBoosting {
+                            isBoosting = false
+                            if controller.isPlaying {
+                                controller.player.rate = controller.rate
+                            }
+                        }
+                    }
+            )
+            // 下スワイプ（ミニプレーヤーへ / 全画面を閉じる）
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 40)
+                    .onEnded { value in
+                        if value.translation.height > 70,
+                           abs(value.translation.height)
+                            > abs(value.translation.width) * 1.5 {
+                            onSwipeDown?()
+                        }
+                    }
+            )
+            // ピンチでズーム（画面いっぱいに拡大 / 戻す、公式方式）
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { value in
+                        if value.magnification > 1.15 {
+                            zoomed = true
+                        } else if value.magnification < 0.9 {
+                            zoomed = false
+                        }
+                    }
+            )
     }
 }
 
@@ -416,7 +518,7 @@ struct PlayerView: View {
     @State private var showFullscreen = false
     @State private var seekIndicator: String? = nil
     @State private var isBoosting = false
-    @State private var boostTask: Task<Void, Never>? = nil
+    @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
     @EnvironmentObject private var session: PlaybackSession
 
@@ -425,9 +527,24 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black
-            PlayerLayerView(player: controller.player) { layer in
+            PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
             }
+
+            // ジェスチャーはボタンより下のレイヤー（ボタンが確実に押せる）
+            PlayerGestureLayer(
+                controller: controller,
+                isScrubbing: isScrubbing,
+                zoomed: $zoomed,
+                seekIndicator: $seekIndicator,
+                isBoosting: $isBoosting,
+                onToggleControls: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
+                    }
+                },
+                onSwipeDown: { onMinimize?() }
+            )
 
             if let danmakuOverlay {
                 danmakuOverlay
@@ -526,6 +643,27 @@ struct PlayerView: View {
                 .padding()
             }
 
+            if isScrubbing {
+                VStack(spacing: 2) {
+                    Text(Format.timeLabel(scrubValue)
+                         + " / " + Format.timeLabel(controller.duration))
+                        .font(.headline.monospacedDigit().bold())
+                        .foregroundColor(.white)
+                    if let chapter = controller.chapters.last(
+                        where: { $0.start <= scrubValue }) {
+                        Text(chapter.title)
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.6))
+                .cornerRadius(10)
+                .allowsHitTesting(false)
+            }
+
             if showControls && controller.errorMessage == nil {
                 controlsOverlay
             }
@@ -554,56 +692,6 @@ struct PlayerView: View {
                     .clipShape(Circle())
             }
         }
-        // ダブルタップ ±10秒 / シングルタップでコントロール表示切替（公式方式）
-        .gesture(
-            SpatialTapGesture(count: 2)
-                .onEnded { value in
-                    let width = UIScreen.main.bounds.width
-                    let delta: Double = value.location.x < width / 2 ? -10 : 10
-                    controller.seekBy(delta)
-                    seekIndicator = delta < 0 ? "-10秒" : "+10秒"
-                    Task {
-                        try? await Task.sleep(nanoseconds: 600_000_000)
-                        seekIndicator = nil
-                    }
-                }
-                .exclusively(before: SpatialTapGesture(count: 1).onEnded { _ in
-                    withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
-                })
-        )
-        // 長押しで2倍速（離すと戻る、公式方式）
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    guard boostTask == nil, !isBoosting else { return }
-                    boostTask = Task {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        guard !Task.isCancelled else { return }
-                        isBoosting = true
-                        controller.player.rate = 2.0
-                    }
-                }
-                .onEnded { _ in
-                    boostTask?.cancel()
-                    boostTask = nil
-                    if isBoosting {
-                        isBoosting = false
-                        if controller.isPlaying {
-                            controller.player.rate = controller.rate
-                        }
-                    }
-                }
-        )
-        // 下スワイプでミニプレーヤーへ（公式方式）
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 40)
-                .onEnded { value in
-                    if value.translation.height > 70,
-                       abs(value.translation.height) > abs(value.translation.width) * 1.5 {
-                        onMinimize?()
-                    }
-                }
-        )
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(controller: controller)
         }
@@ -611,7 +699,9 @@ struct PlayerView: View {
 
     private var controlsOverlay: some View {
         ZStack {
+            // 背景はタップを通す（下のジェスチャーレイヤーが受ける）
             Color.black.opacity(0.3)
+                .allowsHitTesting(false)
 
             // 中央: 戻し / 再生・一時停止 / 送り
             HStack(spacing: 48) {
@@ -813,12 +903,67 @@ struct FullscreenPlayerView: View {
     @State private var showControls = true
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
+    @State private var seekIndicator: String? = nil
+    @State private var isBoosting = false
+    @State private var zoomed = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PlayerLayerView(player: controller.player)
+            PlayerLayerView(player: controller.player, zoomed: zoomed)
                 .ignoresSafeArea()
+
+            PlayerGestureLayer(
+                controller: controller,
+                isScrubbing: isScrubbing,
+                zoomed: $zoomed,
+                seekIndicator: $seekIndicator,
+                isBoosting: $isBoosting,
+                onToggleControls: {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showControls.toggle()
+                    }
+                },
+                onSwipeDown: { dismiss() }
+            )
+            .ignoresSafeArea()
+
+            if isBoosting {
+                VStack {
+                    Text("2倍速")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(12)
+                    Spacer()
+                }
+                .padding(.top, 16)
+                .allowsHitTesting(false)
+            }
+
+            if let seekIndicator {
+                Text(seekIndicator)
+                    .font(.headline.bold())
+                    .foregroundColor(.white)
+                    .padding(14)
+                    .background(Color.black.opacity(0.45))
+                    .clipShape(Circle())
+                    .allowsHitTesting(false)
+            }
+
+            if isScrubbing {
+                Text(Format.timeLabel(scrubValue)
+                     + " / " + Format.timeLabel(controller.duration))
+                    .font(.headline.monospacedDigit().bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(10)
+                    .allowsHitTesting(false)
+            }
 
             if controller.isLoading {
                 ProgressView().tint(.white).scaleEffect(1.4)
@@ -844,6 +989,7 @@ struct FullscreenPlayerView: View {
             if showControls {
                 ZStack {
                     Color.black.opacity(0.3)
+                        .allowsHitTesting(false)
                     HStack(spacing: 64) {
                         Button { controller.seekBy(-10) } label: {
                             Image(systemName: "gobackward.10")
@@ -907,10 +1053,6 @@ struct FullscreenPlayerView: View {
                 }
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
-        }
         .onAppear { requestOrientation(.landscape) }
         .onDisappear { requestOrientation(.portrait) }
         .statusBarHidden(true)
@@ -928,6 +1070,8 @@ struct FullscreenPlayerView: View {
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
+    /// スナップ済み位置（右下基準のオフセット）。四隅に吸着する
+    @State private var baseOffset: CGSize = .zero
     @State private var dragOffset: CGSize = .zero
 
     init(session: PlaybackSession) {
@@ -1005,22 +1149,46 @@ struct MiniPlayerView: View {
             .cornerRadius(12)
             .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
             .clipped()
-            .offset(dragOffset)
-            .opacity(1.0 - min(max(dragOffset.height, 0) / 220.0, 0.7))
-            // スワイプで閉じる（下方向 or 横方向、公式方式）
+            .offset(CGSize(width: baseOffset.width + dragOffset.width,
+                           height: baseOffset.height + dragOffset.height))
+            // ドラッグで移動（四隅スナップ）/ 勢いよく払うと閉じる /
+            // 上へフリックで拡大（公式方式）
             .gesture(
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in
-                        dragOffset = CGSize(
-                            width: value.translation.width,
-                            height: max(value.translation.height, 0))
+                        dragOffset = value.translation
                     }
                     .onEnded { value in
-                        if value.translation.height > 60
-                            || abs(value.translation.width) > 90 {
+                        let predicted = value.predictedEndTranslation
+                        let flickDown = predicted.height > 260
+                            && value.translation.height > 60
+                        let flickSide = abs(predicted.width) > 320
+                            && abs(value.translation.width) > 90
+                        let flickUp = predicted.height < -260
+                            && value.translation.height < -50
+                            && abs(value.translation.width) < 80
+                        if flickDown || flickSide {
                             session.close()
+                            dragOffset = .zero
+                            return
                         }
-                        withAnimation(.easeOut(duration: 0.2)) {
+                        if flickUp {
+                            dragOffset = .zero
+                            session.open(video)
+                            return
+                        }
+                        // 四隅スナップ（右下が原点）
+                        let screen = UIScreen.main.bounds
+                        let miniWidth: CGFloat = 240
+                        let miniHeight: CGFloat = 240 * 9 / 16 + 46
+                        let leftX = -(screen.width - miniWidth - 20)
+                        let topY = -(screen.height - miniHeight - 58 - 70)
+                        let targetX = baseOffset.width + value.translation.width
+                        let targetY = baseOffset.height + value.translation.height
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            baseOffset = CGSize(
+                                width: targetX < leftX / 2 ? leftX : 0,
+                                height: targetY < topY / 2 ? topY : 0)
                             dragOffset = .zero
                         }
                     }
