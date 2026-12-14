@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 公式アプリと同じ5タブ構成。動画ページは全面表示し、
 /// 閉じるとフローティングミニプレーヤーになる。
@@ -98,9 +99,9 @@ struct RootView: View {
             }
 
         }
-        // 全画面は同一階層のオーバーレイ。インラインのプレーヤー位置から
-        // そのまま回転・拡大して横全画面になり、解除時も回転して戻る
-        // （公式方式。fullScreenCoverのジャンプは使わない）
+        // 全画面は同一階層のオーバーレイ。インターフェース自体が
+        // 横向きに回転し、解除時は縦に戻る（公式方式。
+        // fullScreenCoverのジャンプは使わない）
         .overlay {
             if session.isFullscreen {
                 GeometryReader { geo in
@@ -111,6 +112,23 @@ struct RootView: View {
             }
         }
         .statusBarHidden(session.isFullscreen)
+        // インターフェースが実際に横向きかを実寸でセッションへ伝える
+        // （ジェスチャー座標変換と全画面解除の完了判定に使う）
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        session.interfaceIsLandscape =
+                            geo.size.width > geo.size.height
+                    }
+                    .onChange(of: geo.size) { _, size in
+                        let landscape = size.width > size.height
+                        if session.interfaceIsLandscape != landscape {
+                            session.interfaceIsLandscape = landscape
+                        }
+                    }
+            }
+        }
         .background(YTColor.background)
         .environmentObject(session)
         .animation(.spring(response: 0.45, dampingFraction: 0.86),
@@ -123,6 +141,15 @@ struct RootView: View {
             } else {
                 previousTab = tab
             }
+        }
+        .onAppear {
+            // 端末の物理的な向きの変化を受け取る（手動全画面中に
+            // 横→縦と回した時の自動解除と、手動解除の抑止解除に使う）
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIDevice.orientationDidChangeNotification)) { _ in
+            session.handleDeviceOrientation()
         }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
@@ -144,10 +171,12 @@ struct RootView: View {
 }
 
 extension RootView {
-    /// 回転遷移する全画面プレーヤー。
-    /// progress 0: インラインのプレーヤー枠（画面上部・16:9）に重なる位置・倍率・回転0
+    /// 全画面プレーヤー。インターフェース自体が横向きに回転する。
+    /// 実寸が横向きの間は回転なしで画面いっぱいに表示する。
+    /// 実寸が縦の間（回転アニメーション中・回転が効かない環境）は
+    /// 従来の手動回転・拡大補間で繋ぐ：
+    /// progress 0: インラインのプレーヤー枠に重なる位置・倍率・回転0
     /// progress 1: 90度回転して画面いっぱいの横全画面
-    /// 間の値は線形補間し、指ドラッグでも直接駆動できる。
     @ViewBuilder
     func fullscreenOverlay(size: CGSize, safeTop: CGFloat) -> some View {
         let screenW = size.width
@@ -159,10 +188,14 @@ extension RootView {
         let containerH = portrait ? screenW : screenH
         // インライン枠に合わせる開始倍率。コンテナ高さ×倍率＝インライン映像高さ
         // にすると、映像自体の大きさが開始時点でインラインと一致する
-        // （上プル分だけ大きく・上から始める）
+        // （上プル分だけ大きく・上から始める）。
+        // 横向き実寸の間は進捗に応じた拡大だけにする
+        // （回転が先に終わっても跳ばずに広がり切る）
         let pull = session.fullscreenStartPull
         let inlineHeight = screenW * 9.0 / 16.0
-        let startScale = (inlineHeight / containerH) * (1 + pull * 0.12)
+        let startScale = portrait
+            ? (inlineHeight / containerH) * (1 + pull * 0.12)
+            : 0.55
         let scale = startScale + (1 - startScale) * progress
         // インライン枠の上端はウィンドウのセーフエリア基準
         // （PlayerViewの最小化オフセットと同じ定義に揃える）。
@@ -173,8 +206,12 @@ extension RootView {
             .first?.safeAreaInsets.top ?? safeTop
         let inlineTop = max(safeTop, windowSafeTop)
         let inlineCenterY = inlineTop + inlineHeight / 2 - pull * 60
-        let centerY = inlineCenterY + (screenH / 2 - inlineCenterY) * progress
-        let rotation = portrait ? 90.0 * Double(progress) : 0
+        let centerY = portrait
+            ? inlineCenterY + (screenH / 2 - inlineCenterY) * progress
+            : screenH / 2
+        let rotation = portrait
+            ? session.fullscreenRotationSign * 90.0 * Double(progress)
+            : 0
         // 上下プル中は回転させず垂直にだけずらす（公式方式）。
         // offsetは回転前に掛けるので、横向き座標の下方向へ動く
         let dragOffset = session.fullscreenDragOffset
@@ -187,7 +224,8 @@ extension RootView {
             Color.black
                 .opacity(Double(min(progress * 1.6, 1))
                          * (1 - Double(dragAmount) * 0.55))
-            FullscreenPlayerView(controller: session.player)
+            FullscreenPlayerView(controller: session.player,
+                                 interfaceLandscape: !portrait)
                 .environmentObject(session)
                 .frame(width: containerW, height: containerH)
                 .offset(y: dragOffset)

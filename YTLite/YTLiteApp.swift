@@ -1,8 +1,22 @@
 import SwiftUI
 import AVFoundation
 
+/// 対応向きを動的に切り替えるためのAppDelegate。
+/// 通常時は縦のみ、横全画面中だけ横のみにすることで、
+/// 回転ロック中でも公式同様にインターフェース自体が回転する。
+/// Info.plist側は縦・横両方を許可しておく必要がある。
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        OrientationController.mask
+    }
+}
+
 @main
 struct YTLiteApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
         // 画像等のHTTPキャッシュを拡大（既定は小さく再取得が多い）。
         // ディスク256MBはサムネイル約20KB換算で1万枚超分。

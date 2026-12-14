@@ -566,6 +566,40 @@ final class PlayerController: ObservableObject {
     }
 }
 
+/// インターフェースの向き制御（横全画面でアプリ本体も回転させる）。
+/// 対応向きマスクを切り替えた上で回転を要求する。マスクが横のみ／
+/// 縦のみの間は回転ロック中でもその向きになる（公式の全画面方式）。
+/// iPadは従来通り全向き許可のままにする。
+@MainActor
+enum OrientationController {
+    static var mask: UIInterfaceOrientationMask = .portrait
+
+    /// 対応向きマスクだけ切り替える（回転要求はしない）。
+    /// 動画ページ表示中は縦・横両方を許可しておき、端末を横にしたら
+    /// システムがインターフェースを回転させる（回転ロック中は回らない、
+    /// 公式方式）。その回転を検知して自動で横全画面に入る。
+    static func setMask(_ newMask: UIInterfaceOrientationMask) {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        mask = newMask
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            windowScene.keyWindow?.rootViewController?
+                .setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
+
+    static func apply(mask newMask: UIInterfaceOrientationMask,
+                      request: UIInterfaceOrientationMask) {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+        setMask(newMask)
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            windowScene.requestGeometryUpdate(
+                .iOS(interfaceOrientations: request)) { _ in }
+        }
+    }
+}
+
 /// アプリ全体で共有する再生セッション（ミニプレーヤーの要）。
 /// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
 @MainActor
@@ -578,7 +612,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在再生中（ミニプレーヤー含む）の動画
     @Published var currentVideo: VideoItem?
     /// 全面表示中の動画ページ（nil ならミニプレーヤー表示）
-    @Published var presentedVideo: VideoItem?
+    @Published var presentedVideo: VideoItem? {
+        didSet { updateOrientationMask() }
+    }
     /// open() の呼び出し回数。動画ページ上の自前スタック（チャンネル等）が
     /// 動画選択を検知して自分を閉じるために使う
     @Published var openCounter = 0
@@ -610,8 +646,21 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 拡大遷移の起点フレーム（nilなら遷移なし）
     @Published var openSourceFrame: CGRect?
     /// 全画面表示中か（fullScreenCoverは使わず、同一階層のオーバーレイで
-    /// プレーヤー自体を回転・拡大させる。公式の「そのまま回転して全画面」方式）
+    /// 表示し、インターフェース自体も横向きに回転させる。公式方式。
+    /// 回転が効かない環境ではオーバーレイ側の手動回転がフォールバックになる）
     @Published var isFullscreen = false
+    /// インターフェースが実際に横向きになっているか（RootViewが実寸で更新）。
+    /// ジェスチャー座標の変換と、全画面解除時のオーバーレイ除去判定に使う
+    @Published var interfaceIsLandscape = false {
+        didSet {
+            if interfaceIsLandscape != oldValue {
+                handleInterfaceOrientationChange()
+            }
+        }
+    }
+    /// 手動回転フォールバックの向き（+1=時計回り90度 / -1=反時計回り90度）。
+    /// 端末の向きに合わせ、インターフェース回転の向きと食い違わないようにする
+    @Published var fullscreenRotationSign: Double = 1
     /// 全画面遷移の進行度 0=インライン位置 1=横全画面。
     /// 回転角・倍率・位置はこの値で補間する（ドラッグでも直接駆動する）
     @Published var fullscreenProgress: CGFloat = 0
@@ -622,6 +671,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// （公式方式）。以前はドラッグ中から回転・縮小が進んでいた
     @Published var fullscreenDragOffset: CGFloat = 0
     private var fullscreenExitTask: Task<Void, Never>? = nil
+    /// 端末回転で自動で入った全画面か。自動の間は対応向きを縦・横
+    /// 両方許可したままにし、縦に戻したら自動で解除する。
+    /// 手動（ボタン／上プル）は横のみに絞って回転ロック中でも回す
+    private var fullscreenIsAuto = false
+    /// 手動で全画面を解除した直後、端末が横向きの間は自動で
+    /// 再び入らないようにする（縦に戻したら解除）
+    private var suppressAutoFullscreen = false
+    /// 手動全画面中に端末が横向きになったか。横→縦と回した時だけ
+    /// 自動解除し、縦持ちのまま傾けた程度では解除しない
+    private var manualFullscreenSawLandscape = false
 
     private var pipController: AVPictureInPictureController?
     private weak var pipPlayerLayer: AVPlayerLayer?
@@ -754,6 +813,17 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// ミニプレーヤーを閉じて再生終了
     func close() {
+        if isFullscreen {
+            fullscreenExitTask?.cancel()
+            isFullscreen = false
+            fullscreenIsAuto = false
+            suppressAutoFullscreen = false
+            manualFullscreenSawLandscape = false
+            fullscreenProgress = 0
+            fullscreenDragOffset = 0
+            fullscreenStartPull = 0
+            OrientationController.apply(mask: .portrait, request: .portrait)
+        }
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
@@ -772,16 +842,45 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     // MARK: 全画面（回転遷移）
 
-    /// インラインのプレーヤーがそのまま回転・拡大して横全画面になる。
-    /// インターフェース自体は縦のまま、プレーヤーだけを90度回す方式
-    /// （回転ロック中でも公式同様に横全画面になる）。
-    func enterFullscreen(fromPull pull: CGFloat = 0) {
+    /// 横全画面へ。インターフェース自体を横向きに回転させる（公式方式）。
+    /// 対応向きを横のみに切り替えて回転を要求するため、回転ロック中でも
+    /// 横向きになる。回転アニメーションの間はオーバーレイ側の手動回転・
+    /// 拡大補間（fullscreenProgress）が繋ぎ、実寸が横向きになった時点で
+    /// 回転なしの全画面表示へ切り替わる（RootView側）。
+    /// 端末が既に横向きなら、その向きに合わせて回転方向を決める
+    /// （逆向きに回すと映像が上下逆になってしまうため）。
+    func enterFullscreen(fromPull pull: CGFloat = 0, auto: Bool = false) {
         guard !isFullscreen else { return }
         fullscreenExitTask?.cancel()
+        // UIDeviceOrientation.landscapeLeft（端末の上が左）は
+        // インターフェースではlandscapeRight、手動回転は反時計回り
+        let deviceLandscapeLeft =
+            UIDevice.current.orientation == .landscapeLeft
+        fullscreenRotationSign = deviceLandscapeLeft ? -1 : 1
         fullscreenStartPull = pull
         fullscreenProgress = 0
         fullscreenDragOffset = 0
+        fullscreenIsAuto = auto
+        suppressAutoFullscreen = false
+        manualFullscreenSawLandscape = false
         isFullscreen = true
+        // 自動（端末回転）の時は既に横向きのインターフェース向きを
+        // そのまま要求する（逆向きを要求すると反転してしまう）。
+        // 対応向きは縦・横両方許可のままにし、縦に戻したら
+        // システムが回転して自動解除できるようにする。
+        // 手動の時は横のみに絞り、回転ロック中でも横向きにする
+        var request: UIInterfaceOrientationMask =
+            deviceLandscapeLeft ? .landscapeRight : .landscapeLeft
+        if auto,
+           let scene = UIApplication.shared.connectedScenes
+               .compactMap({ $0 as? UIWindowScene }).first,
+           scene.interfaceOrientation.isLandscape {
+            request = scene.interfaceOrientation == .landscapeLeft
+                ? .landscapeLeft : .landscapeRight
+        }
+        OrientationController.apply(
+            mask: auto ? [.portrait, .landscape] : .landscape,
+            request: request)
         // 挿入直後（progress 0の姿）が描かれてからアニメーション開始。
         // 同一トランザクションだと最終状態で挿入されて跳んでしまう
         DispatchQueue.main.async { [weak self] in
@@ -793,9 +892,21 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
     }
 
-    /// 回転しながらインライン位置へ戻る
+    /// インターフェースを縦に戻し、回転しながらインライン位置へ戻る。
+    /// 対応向きを縦のみに戻すため、回転ロック中でも縦に戻る
     func exitFullscreen() {
         guard isFullscreen else { return }
+        // 端末が横向きのまま手動解除した場合は、縦に戻すまで
+        // 自動で再び全画面に入らないよう抑止し、縦のみに絞る。
+        // 端末が縦向きなら動画ページの間は縦・横両方許可に戻し、
+        // 次に横にしたらまた自動で入れるようにする
+        suppressAutoFullscreen = UIDevice.current.orientation.isLandscape
+        fullscreenIsAuto = false
+        manualFullscreenSawLandscape = false
+        OrientationController.apply(
+            mask: suppressAutoFullscreen || presentedVideo == nil
+                ? .portrait : [.portrait, .landscape],
+            request: .portrait)
         withAnimation(.spring(response: 0.36, dampingFraction: 0.92)) {
             fullscreenProgress = 0
             // プルでずれた分も回転と同時に吸収する。
@@ -806,10 +917,70 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
         fullscreenExitTask?.cancel()
         fullscreenExitTask = Task {
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            // インターフェースが縦に戻るまでオーバーレイを残す。
+            // 先に消すと横向きのまま動画ページが見えてしまう。
+            // 回転が効かない環境でも止まらないよう上限付き
+            for index in 0..<24 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled, fullscreenProgress == 0 else { return }
+                // 自動解除ではインターフェースは既に縦向きのため、
+                // 回転アニメーション分（約0.4秒）は最低限残す
+                if index >= 7, !interfaceIsLandscape { break }
+            }
             guard !Task.isCancelled, fullscreenProgress == 0 else { return }
             isFullscreen = false
             fullscreenStartPull = 0
+            updateOrientationMask()
+        }
+    }
+
+    /// 状態に応じた対応向きマスクへ切り替える（回転要求なし）。
+    /// 動画ページ表示中は縦・横両方許可し、端末回転でシステムが
+    /// インターフェースを回せるようにする（回転ロック中は回らない）。
+    /// それ以外は縦のみ。手動全画面中は横のみ、自動全画面中は両方。
+    func updateOrientationMask() {
+        let mask: UIInterfaceOrientationMask
+        if isFullscreen {
+            mask = fullscreenIsAuto ? [.portrait, .landscape] : .landscape
+        } else if presentedVideo != nil, !suppressAutoFullscreen {
+            mask = [.portrait, .landscape]
+        } else {
+            mask = .portrait
+        }
+        OrientationController.setMask(mask)
+    }
+
+    /// インターフェースの実回転を検知して自動で全画面へ／解除する
+    /// （公式方式）。動画ページで端末を横にしたら横全画面、
+    /// 縦に戻したら解除。ミニプレーヤーや他タブでは何もしない
+    private func handleInterfaceOrientationChange() {
+        if interfaceIsLandscape {
+            guard presentedVideo != nil, !isFullscreen,
+                  !suppressAutoFullscreen else { return }
+            enterFullscreen(auto: true)
+        } else if isFullscreen, fullscreenIsAuto {
+            exitFullscreen()
+        }
+    }
+
+    /// 端末の物理的な向きの変化（RootViewが通知を受けて呼ぶ）。
+    /// 手動全画面中に横→縦と回したら解除し、手動解除の抑止は
+    /// 縦に戻した時点で解く
+    func handleDeviceOrientation() {
+        let orientation = UIDevice.current.orientation
+        if orientation.isLandscape {
+            if isFullscreen, !fullscreenIsAuto {
+                manualFullscreenSawLandscape = true
+            }
+            return
+        }
+        guard orientation == .portrait else { return }
+        if suppressAutoFullscreen {
+            suppressAutoFullscreen = false
+            updateOrientationMask()
+        }
+        if isFullscreen, !fullscreenIsAuto, manualFullscreenSawLandscape {
+            exitFullscreen()
         }
     }
 
@@ -950,9 +1121,13 @@ struct PlayerGestureLayer: View {
     var onVerticalDragChanged: ((CGFloat) -> Void)? = nil
     /// 縦ドラッグ終了（最終値と予測値、下方向が正）
     var onVerticalDragEnded: ((CGFloat, CGFloat) -> Void)? = nil
-    /// プレーヤー自体を90度回して横全画面にしている状態。
-    /// この時「下」は画面座標では左方向になるため変換する
+    /// プレーヤー自体を90度回して横全画面にしている状態
+    /// （インターフェース回転が効いていない間のフォールバック）。
+    /// この時「下」は画面座標では横方向になるため変換する。
+    /// インターフェース自体が横向きの時はfalse（通常の座標でよい）
     var landscapeRotated: Bool = false
+    /// 手動回転の向き（+1=時計回り / -1=反時計回り）
+    var rotationSign: Double = 1
 
     @State private var accumulatedSeek: Double = 0
     @State private var seekResetTask: Task<Void, Never>? = nil
@@ -965,10 +1140,13 @@ struct PlayerGestureLayer: View {
     /// 座標はglobalで取る：プレーヤー自体が指に追従して動くため、
     /// local座標だと自分の移動がtranslationに混ざって追従が崩れる
     private func downAmount(_ translation: CGSize) -> CGFloat {
-        landscapeRotated ? -translation.width : translation.height
+        guard landscapeRotated else { return translation.height }
+        // 時計回り90度: プレーヤーの下=画面の左 / 反時計回り: 下=画面の右
+        return rotationSign >= 0 ? -translation.width : translation.width
     }
     private func sideAmount(_ translation: CGSize) -> CGFloat {
-        landscapeRotated ? translation.height : translation.width
+        guard landscapeRotated else { return translation.width }
+        return rotationSign >= 0 ? translation.height : -translation.height
     }
 
     var body: some View {
@@ -1575,6 +1753,12 @@ struct PlayerView: View {
     }
 
     /// 表示中コントロールは再生中なら3秒で自動非表示（公式方式）
+    private var windowSafeInsets: UIEdgeInsets {
+        UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+    }
+
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
         guard showControls else { return }
@@ -1680,11 +1864,15 @@ struct PlayerView: View {
 }
 
 /// 横向き全画面プレーヤー。
-/// RootViewのオーバーレイとして置かれ、コンテナ自体が回転・拡大して
-/// インライン位置と行き来する（fullScreenCoverのジャンプは使わない）。
+/// RootViewのオーバーレイとして置かれ、インターフェース自体が
+/// 横向きに回転する（fullScreenCoverのジャンプは使わない）。
+/// 回転が効くまでの間はコンテナ自体を回転・拡大して繋ぐ。
 /// このビュー自体は横向きの寸法でレイアウトされる前提。
 struct FullscreenPlayerView: View {
     @ObservedObject var controller: PlayerController
+    /// インターフェース自体が横向きか。falseの間は手動回転フォールバックで
+    /// 表示されているため、ジェスチャー座標の変換が要る
+    var interfaceLandscape: Bool = false
     @EnvironmentObject private var session: PlaybackSession
     @State private var showControls = false
     @State private var controlsHideTask: Task<Void, Never>? = nil
@@ -1758,7 +1946,8 @@ struct FullscreenPlayerView: View {
                                                      predicted: predicted)
                     }
                 },
-                landscapeRotated: true
+                landscapeRotated: !interfaceLandscape,
+                rotationSign: session.fullscreenRotationSign
             )
             // コントロール表示中は下部のシークバー帯をジェスチャー層から
             // 外し、右下の解除ボタン等が確実に押せるようにする
@@ -1879,6 +2068,13 @@ struct FullscreenPlayerView: View {
                         .padding(.trailing, 6)
                         .padding(.bottom, 8)
                     }
+                    // 横向きインターフェースでは左右のセーフエリア
+                    // （ダイナミックアイランド側）を避ける。
+                    // 暗幕まで縮めないようボタン列だけに付ける
+                    .padding(.leading,
+                             interfaceLandscape ? windowSafeInsets.left : 0)
+                    .padding(.trailing,
+                             interfaceLandscape ? windowSafeInsets.right : 0)
                 }
                 .transition(.opacity)
                 // 回転遷移中はコントロールをフェードさせる（公式方式）
@@ -1976,6 +2172,10 @@ struct FullscreenPlayerView: View {
                             }
                         }
                         .frame(width: 380)
+                        // 横向きでは右端のセーフエリア分だけ内容を内側へ
+                        // （背景は端まで伸ばす）
+                        .padding(.trailing,
+                                 interfaceLandscape ? windowSafeInsets.right : 0)
                         .background(YTColor.background)
                     }
                     .transition(.move(edge: .trailing))
