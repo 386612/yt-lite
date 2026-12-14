@@ -81,7 +81,15 @@ enum InnerTube {
     /// LOGIN_REQUIRED（bot判定）が出たら、しばらくplayerリクエストを
     /// 止める。再試行を繰り返すとフラグが長引くため。
     private static let cooldownKey = "ytlite.playerCooldownUntil"
+    private static let cooldownStreakKey = "ytlite.playerCooldownStreak"
     private static let cooldownMinutes = 30
+
+    /// bot判定が続くほどクールダウンを伸ばす（30分→1時間→2時間…上限6時間）。
+    /// フラグ中に叩き続けると解除が遠のくため。
+    private static var nextCooldownMinutes: Int {
+        let streak = UserDefaults.standard.integer(forKey: cooldownStreakKey)
+        return min(cooldownMinutes << min(streak, 3), 360)
+    }
 
     /// クールダウン残り分数（0なら通常運転）
     static var cooldownRemainingMinutes: Int {
@@ -90,15 +98,22 @@ enum InnerTube {
         return remaining > 0 ? Int(ceil(remaining / 60)) : 0
     }
 
-    private static func startCooldown() {
+    @discardableResult
+    private static func startCooldown() -> Int {
+        let minutes = nextCooldownMinutes
         UserDefaults.standard.set(
-            Date().addingTimeInterval(Double(cooldownMinutes) * 60)
+            Date().addingTimeInterval(Double(minutes) * 60)
                 .timeIntervalSince1970,
             forKey: cooldownKey)
+        UserDefaults.standard.set(
+            UserDefaults.standard.integer(forKey: cooldownStreakKey) + 1,
+            forKey: cooldownStreakKey)
+        return minutes
     }
 
     private static func clearCooldown() {
         UserDefaults.standard.removeObject(forKey: cooldownKey)
+        UserDefaults.standard.removeObject(forKey: cooldownStreakKey)
     }
 
     // MARK: - playerリクエストのレート制限
@@ -159,14 +174,20 @@ enum InnerTube {
                      gvsPoToken: String? = nil) async {
             for pair in wave {
                 if !resolution.candidates.isEmpty { return }
+                // Web(BotGuard)生成のPO Tokenはプラットフォーム束縛で、
+                // IOS/ANDROID系クライアントには使えない（yt-dlp PO Token
+                // Guide）。無効なattestationを付けると逆効果になり得るため、
+                // Web系に近いVISIONOSにだけ付ける。
+                let effectivePoToken = (!pair.1 && pair.0 == .visionOS)
+                    ? poToken : nil
                 let key = label(client: pair.0, useAuth: pair.1,
-                                poToken: poToken != nil && !pair.1)
+                                poToken: effectivePoToken != nil)
                 if tried.contains(key) { continue }
                 tried.insert(key)
                 do {
                     let (json, diag) = try await fetchPlayerJSON(
                         videoID: videoID, client: pair.0, useAuth: pair.1,
-                        poToken: pair.1 ? nil : poToken,
+                        poToken: effectivePoToken,
                         minInterval: isPrefetch ? 2.0 : 0.8)
                     let url = try streamURL(from: json, diag: diag)
                     // playabilityStatus が OK の候補だけ採用する
@@ -236,22 +257,12 @@ enum InnerTube {
             return resolution
         }
 
-        // bot判定（LOGIN_REQUIRED）なら、新規visitorDataで
-        // VISIONOSゲストを1回だけ再試行する
-        let botBlocked = diags.contains { $0.playability == "LOGIN_REQUIRED" }
-        if botBlocked, await rotateVisitorData() {
-            diags.append(AttemptDiag(label: "visitorData再取得",
-                                     detail: "新規visitorDataで再試行"))
-            tried.remove(label(client: .visionOS, useAuth: false,
-                               poToken: contentPoToken != nil))
-            await runWave([(.visionOS, false)],
-                          collectInfo: resolution.info == nil,
-                          poToken: contentPoToken)
-            if !resolution.candidates.isEmpty {
-                clearCooldown()
-                return resolution
-            }
-        }
+        // bot判定時のvisitorDataローテーションはしない。
+        // 調査結果（yt-dlp/他クライアント知見）: visitorDataは安定した
+        // 1つを使い続けるのが正しく、判定後に新規visitorへ変えると
+        // 同一IPから別visitorが現れた形になって悪化しやすい。
+        // 追加のplayerリクエストも増えるため、ここで打ち切って
+        // クールダウンに入る。
         // 最終手段: 最初のPO生成に失敗していた場合だけ、詳細診断付きで
         // 生成し直して再試行する（最初から付けている場合はここに来ない）
         if resolution.candidates.isEmpty, contentPoToken == nil,
@@ -282,8 +293,8 @@ enum InnerTube {
             lines.append(contentsOf: diags.map(\.line))
             // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
             if diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
-                startCooldown()
-                lines.append("bot判定のため、\(cooldownMinutes)分間"
+                let minutes = startCooldown()
+                lines.append("bot判定のため、\(minutes)分間"
                              + "playerリクエストを停止します。")
             }
             let authFailed = diags.contains {
@@ -468,6 +479,14 @@ enum InnerTube {
 
     // MARK: - player 取得
 
+    /// cpn（client playback nonce）: 公式クライアントが再生ごとに送る
+    /// 16文字のランダム文字列。
+    private static func makeCPN() -> String {
+        let alphabet = Array(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        return String((0..<16).map { _ in alphabet.randomElement()! })
+    }
+
     private static func fetchPlayerJSON(
         videoID: String, client: Client, useAuth: Bool,
         retriedAfterRefresh: Bool = false, poToken: String? = nil,
@@ -508,6 +527,9 @@ enum InnerTube {
             "context": ["client": contextClient,
                         "user": ["lockedSafetyMode": false]],
             "videoId": videoID,
+            // 公式クライアントは再生ごとにcpn（client playback nonce）を
+            // 送る。欠けていると非公式リクエストとして目立ちやすい。
+            "cpn": Self.makeCPN(),
             "playbackContext": [
                 "contentPlaybackContext": ["html5Preference": "HTML5_PREF_WANTS"]
             ],
