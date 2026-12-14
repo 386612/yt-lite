@@ -2201,7 +2201,7 @@ struct MiniPlayerView: View {
                     }
                     .onEnded { value in
                         // 画面下部の消えるゾーン（定位置＝タブバー上より
-                        // 90pt下）まで「運んで」離したら閉じる。上の隅から
+                        // 50pt下）まで「運んで」離したら閉じる。上の隅から
                         // 少し下げただけでは届かない（公式方式）。
                         // 下方向が支配的で、かつ離した時の速度が小さい時だけ。
                         // 素早いスワイプ（上・横・下フリック含む）では閉じない。
@@ -2212,7 +2212,7 @@ struct MiniPlayerView: View {
                             - value.translation.height
                         let totalY = session.miniBaseOffset.height
                             + value.translation.height
-                        if totalY > 90,
+                        if totalY > 50,
                            value.translation.height
                                > abs(value.translation.width),
                            abs(flingX) < 80, abs(flingY) < 80 {
@@ -2251,11 +2251,11 @@ struct MiniPlayerView: View {
     }
 
     private var miniDragOpacity: Double {
-        // 定位置（タブバー上）より30pt下から薄れ始め、
-        // 消えるゾーン（90pt下）でかなり薄くなる。上の方で
+        // 定位置（タブバー上）より10pt下から薄れ始め、
+        // 消えるゾーン（50pt下）でかなり薄くなる。上の方で
         // 下げても薄れない（公式方式）
         let totalY = session.miniBaseOffset.height + dragOffset.height
-        let down = min(max(totalY - 30, 0) / 60, 1)
+        let down = min(max(totalY - 10, 0) / 40, 1)
         return 1 - down * 0.75
     }
 }
