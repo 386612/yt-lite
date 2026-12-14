@@ -14,6 +14,10 @@ final class ImageCache {
         cache.totalCostLimit = 64 * 1024 * 1024
     }
 
+    func clear() {
+        cache.removeAllObjects()
+    }
+
     func cached(_ url: URL) -> UIImage? {
         cache.object(forKey: url as NSURL)
     }

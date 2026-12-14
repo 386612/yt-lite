@@ -3,7 +3,7 @@ import Foundation
 /// Google デバイスコード方式ログイン（テレビアプリ方式、非公式）。
 ///
 /// アプリがコードを表示し、ユーザーが google.com/device で入力すると
-/// OAuth トークンが発行される。Cookie 貼り付けと違い期限切れの貼り直しが
+/// OAuth トークンが発行される。期限切れの貼り直しが
 /// 不要（refresh token で自動更新）。取得した Bearer トークンを
 /// InnerTube リクエストの Authorization ヘッダーに付ける。
 ///
@@ -124,7 +124,7 @@ enum OAuth {
 
     /// 有効なアクセストークンを返す。期限切れ（60秒以内に切れる場合含む）
     /// なら refresh token で更新する。未ログイン・更新失敗時は nil
-    /// （呼び出し側は Cookie 経路にフォールバックする）。
+    /// （呼び出し側はゲストとして扱う）。
     static func ensureValidToken() async -> String? {
         let access = Settings.oauthAccessToken
         if !access.isEmpty,

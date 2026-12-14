@@ -104,10 +104,15 @@ struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            // ホームに戻ったら再生中動画をPiPへ（公式方式）
-            if phase == .background {
+            guard phase == .background else { return }
+            if !Settings.backgroundPlayback {
+                // バックグラウンド再生OFFなら一時停止
+                session.player.pause()
+            } else if Settings.autoPiP {
+                // ホームに戻ったら再生中動画をPiPへ（公式方式）
                 session.startPiPIfPlaying()
             }
+            // バックグラウンド再生ON・自動PiP OFFなら音声だけ継続
         }
         .sheet(isPresented: $showCreateSheet) {
             CreateSheetView()

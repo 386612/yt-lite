@@ -982,7 +982,7 @@ struct MyPageView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account?.name
                      ?? (OAuth.isLoggedIn ? "ログイン中（Googleアカウント）"
-                         : Settings.hasCookies ? "ログイン中（Cookie）" : "ゲスト"))
+                         : "ゲスト"))
                     .font(.title3.bold())
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
@@ -1179,7 +1179,7 @@ struct MyPageView: View {
     }
 }
 
-// MARK: - 設定シート（ログイン管理）
+// MARK: - 設定シート（カテゴリ分け、公式設定画面寄せのコンパクトな行）
 
 struct SettingsSheetView: View {
     var onChange: () -> Void
@@ -1191,102 +1191,56 @@ struct SettingsSheetView: View {
     }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var cookieInput = Settings.cookies
-    @State private var savedMessage: String?
     @State private var oauthLoggedIn = OAuth.isLoggedIn
     @State private var deviceCode: OAuth.DeviceCode?
     @State private var loginError: String?
     @State private var loginTask: Task<Void, Never>?
+
+    // 再生
+    @State private var defaultQuality = Settings.defaultQualityHeight
+    @State private var defaultRate = Settings.defaultRate
+    @State private var autoplayNext = Settings.autoplayNext
+    @State private var backgroundPlayback = Settings.backgroundPlayback
+    @State private var autoPiP = Settings.autoPiP
+    @State private var captionsDefault = Settings.captionsDefault
+    @State private var danmakuDefault = Settings.danmakuEnabled
+    // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
+    @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
+    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
+    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
+    // ショート
+    @State private var shortsAutoScroll = Settings.shortsAutoScroll
+    // DeArrow・SponsorBlock
+    @State private var dearrowThumbnail = Settings.dearrowThumbnailEnabled
+    @State private var dearrowTitle = Settings.dearrowTitleEnabled
+    @State private var sponsorBlock = Settings.sponsorBlockEnabled
+    @State private var sbSponsor = Settings.sponsorCategoryEnabled("sponsor")
+    @State private var sbSelfPromo = Settings.sponsorCategoryEnabled("selfpromo")
+    @State private var sbInteraction = Settings.sponsorCategoryEnabled("interaction")
+    @State private var sbIntroOutro = Settings.sponsorCategoryEnabled("introOutro")
+    // ダウンロード
+    @State private var downloadQuality = Settings.downloadQuality
+    // 履歴
+    @State private var recordHistory = !Settings.historyPaused
+    @State private var confirmClearHistory = false
+    @State private var confirmClearCache = false
+    @State private var doneMessage: String?
+
+    private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
+    private let rateOptions: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     var body: some View {
         NavigationStack {
             Form {
                 oauthSection
-
-                Section("ログイン（Cookie・予備）") {
-                    TextField("Cookie文字列を貼り付け", text: $cookieInput, axis: .vertical)
-                        .lineLimit(3...6)
-                        .font(.caption.monospaced())
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("保存") {
-                        Settings.cookies = cookieInput
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        savedMessage = Settings.hasCookies
-                            ? "保存しました。"
-                            : "Cookieを削除しました。"
-                        onChange()
-                    }
-                    if Settings.hasCookies {
-                        Button("ログアウト（Cookie削除）", role: .destructive) {
-                            Settings.cookies = ""
-                            cookieInput = ""
-                            savedMessage = "Cookieを削除しました。"
-                            onChange()
-                        }
-                    }
-                    if let savedMessage {
-                        Text(savedMessage)
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                    }
-                    Text("PCブラウザでYouTubeにログインし、開発者ツールのNetworkタブ等からCookie文字列をコピーして貼ってください（手順はREADME）。Cookieは端末内のみに保存されます。")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                    Text("⚠️ これは非公式なログイン方式です。YouTube側の仕様変更で使えなくなる場合があり、アカウントへの警告等のリスクは自己責任です。メインアカウントでの利用は推奨しません。")
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                }
-
-                Section("外観") {
-                    Picker("テーマ", selection: $themeMode) {
-                        Text("ダーク").tag("dark")
-                        Text("ライト").tag("light")
-                        Text("システム").tag("system")
-                    }
-                }
-
-                Section("DeArrow") {
-                    Toggle("釣りサムネイルを置き換える",
-                           isOn: Binding(
-                               get: { Settings.dearrowThumbnailEnabled },
-                               set: { Settings.dearrowThumbnailEnabled = $0 }
-                           ))
-                    Toggle("釣りタイトルを置き換える",
-                           isOn: Binding(
-                               get: { Settings.dearrowTitleEnabled },
-                               set: { Settings.dearrowTitleEnabled = $0 }
-                           ))
-                    Text("DeArrow（SponsorBlock）の候補がある動画で、サムネイルを動画フレームに、タイトルを内容に合ったものに差し替えます。")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                }
-
-                Section("再生") {
-                    Toggle("弾幕コメントをデフォルトで表示",
-                           isOn: Binding(
-                               get: { Settings.danmakuEnabled },
-                               set: { Settings.danmakuEnabled = $0 }
-                           ))
-                }
-
-                Section("このアプリについて") {
-                    LabeledContent("バージョン", value: appVersion)
-                    if !Settings.homeDebug.isEmpty {
-                        Text("ホーム取得診断: \(Settings.homeDebug)")
-                            .font(.caption2)
-                            .foregroundColor(.gray)
-                    }
-                    if !Settings.accountDebug.isEmpty {
-                        Text("アカウント取得診断: \(Settings.accountDebug)")
-                            .font(.caption2)
-                            .foregroundColor(.gray)
-                    }
-                    Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。APIキーは不要です。個人利用向け。")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                }
+                playbackSection
+                displaySection
+                shortsSection
+                dearrowSponsorSection
+                downloadSection
+                historySection
+                otherSection
             }
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
@@ -1299,6 +1253,31 @@ struct SettingsSheetView: View {
                         .foregroundColor(YTColor.primaryText)
                 }
             }
+            .confirmationDialog("視聴履歴をクリアしますか？",
+                                isPresented: $confirmClearHistory,
+                                titleVisibility: .visible) {
+                Button("クリア", role: .destructive) {
+                    LocalWatchHistory.clear()
+                    Settings.hiddenHistoryIDs = []
+                    doneMessage = "視聴履歴をクリアしました。"
+                    onChange()
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
+            }
+            .confirmationDialog("キャッシュをクリアしますか？",
+                                isPresented: $confirmClearCache,
+                                titleVisibility: .visible) {
+                Button("クリア", role: .destructive) {
+                    ImageCache.shared.clear()
+                    URLCache.shared.removeAllCachedResponses()
+                    ResponseCache.shared.clearAll()
+                    FeedCache.clear()
+                    doneMessage = "キャッシュをクリアしました。"
+                }
+                Button("キャンセル", role: .cancel) {}
+            }
         }
         .onDisappear {
             loginTask?.cancel()
@@ -1306,11 +1285,193 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: Googleアカウントログイン（デバイスコード方式）
+    // MARK: 再生
+
+    private var playbackSection: some View {
+        Section("再生") {
+            Picker("デフォルト画質", selection: $defaultQuality) {
+                ForEach(qualityOptions, id: \.self) { height in
+                    Text(height == 0 ? "自動" : "\(height)p").tag(height)
+                }
+            }
+            .onChange(of: defaultQuality) { _, value in
+                Settings.defaultQualityHeight = value
+            }
+            Picker("デフォルト速度", selection: $defaultRate) {
+                ForEach(rateOptions, id: \.self) { rate in
+                    Text(rate == 1.0 ? "標準" : "\(rate.formatted())x").tag(rate)
+                }
+            }
+            .onChange(of: defaultRate) { _, value in
+                Settings.defaultRate = value
+            }
+            Toggle("自動再生", isOn: $autoplayNext)
+                .onChange(of: autoplayNext) { _, value in
+                    Settings.autoplayNext = value
+                }
+            Toggle("バックグラウンド再生", isOn: $backgroundPlayback)
+                .onChange(of: backgroundPlayback) { _, value in
+                    Settings.backgroundPlayback = value
+                }
+            Toggle("自動PiP", isOn: $autoPiP)
+                .disabled(!backgroundPlayback)
+                .onChange(of: autoPiP) { _, value in
+                    Settings.autoPiP = value
+                }
+            Toggle("字幕", isOn: $captionsDefault)
+                .onChange(of: captionsDefault) { _, value in
+                    Settings.captionsDefault = value
+                }
+            Toggle("弾幕コメント", isOn: $danmakuDefault)
+                .onChange(of: danmakuDefault) { _, value in
+                    Settings.danmakuEnabled = value
+                }
+        }
+    }
+
+    // MARK: 表示
+
+    private var displaySection: some View {
+        Section("表示") {
+            Picker("テーマ", selection: $themeMode) {
+                Text("ダーク").tag("dark")
+                Text("ライト").tag("light")
+                Text("システム").tag("system")
+            }
+            Picker("フィード密度", selection: $feedDensity) {
+                Text("標準").tag("standard")
+                Text("コンパクト").tag("compact")
+            }
+            Toggle("再生回数", isOn: $showViewCount)
+            Toggle("投稿日", isOn: $showPublishedDate)
+        }
+    }
+
+    // MARK: ショート
+
+    private var shortsSection: some View {
+        Section("ショート") {
+            Toggle("自動スクロール", isOn: $shortsAutoScroll)
+                .onChange(of: shortsAutoScroll) { _, value in
+                    Settings.shortsAutoScroll = value
+                }
+            Button("視聴済みをリセット") {
+                SeenShorts.clear()
+                doneMessage = "視聴済みショートをリセットしました。"
+            }
+        }
+    }
+
+    // MARK: DeArrow・SponsorBlock
+
+    private var dearrowSponsorSection: some View {
+        Section {
+            Toggle("DeArrowサムネイル", isOn: $dearrowThumbnail)
+                .onChange(of: dearrowThumbnail) { _, value in
+                    Settings.dearrowThumbnailEnabled = value
+                }
+            Toggle("DeArrowタイトル", isOn: $dearrowTitle)
+                .onChange(of: dearrowTitle) { _, value in
+                    Settings.dearrowTitleEnabled = value
+                }
+            Toggle("SponsorBlock", isOn: $sponsorBlock)
+                .onChange(of: sponsorBlock) { _, value in
+                    Settings.sponsorBlockEnabled = value
+                }
+            Group {
+                Toggle("スポンサー", isOn: $sbSponsor)
+                    .onChange(of: sbSponsor) { _, value in
+                        Settings.setSponsorCategory("sponsor", enabled: value)
+                    }
+                Toggle("自己宣伝", isOn: $sbSelfPromo)
+                    .onChange(of: sbSelfPromo) { _, value in
+                        Settings.setSponsorCategory("selfpromo", enabled: value)
+                    }
+                Toggle("登録・いいね誘導", isOn: $sbInteraction)
+                    .onChange(of: sbInteraction) { _, value in
+                        Settings.setSponsorCategory("interaction", enabled: value)
+                    }
+                Toggle("イントロ／アウトロ", isOn: $sbIntroOutro)
+                    .onChange(of: sbIntroOutro) { _, value in
+                        Settings.setSponsorCategory("introOutro", enabled: value)
+                    }
+            }
+            .disabled(!sponsorBlock)
+            .padding(.leading, 16)
+        } header: {
+            Text("DeArrow・SponsorBlock")
+        } footer: {
+            Text("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。")
+        }
+    }
+
+    // MARK: ダウンロード
+
+    private var downloadSection: some View {
+        Section("ダウンロード") {
+            Picker("画質", selection: $downloadQuality) {
+                Text("高画質").tag("high")
+                Text("標準").tag("standard")
+            }
+            .onChange(of: downloadQuality) { _, value in
+                Settings.downloadQuality = value
+            }
+        }
+    }
+
+    // MARK: 履歴とプライバシー
+
+    private var historySection: some View {
+        Section("履歴とプライバシー") {
+            Toggle("視聴履歴を記録", isOn: $recordHistory)
+                .onChange(of: recordHistory) { _, value in
+                    Settings.historyPaused = !value
+                    onChange()
+                }
+            Button("視聴履歴をクリア", role: .destructive) {
+                confirmClearHistory = true
+            }
+            Button("検索履歴をクリア", role: .destructive) {
+                Settings.searchHistory = []
+                doneMessage = "検索履歴をクリアしました。"
+            }
+        }
+    }
+
+    // MARK: その他
+
+    private var otherSection: some View {
+        Section("その他") {
+            Button("キャッシュをクリア") {
+                confirmClearCache = true
+            }
+            if let doneMessage {
+                Text(doneMessage)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+            LabeledContent("バージョン", value: appVersion)
+            if !Settings.homeDebug.isEmpty {
+                Text("ホーム取得診断: \(Settings.homeDebug)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+            }
+            if !Settings.accountDebug.isEmpty {
+                Text("アカウント取得診断: \(Settings.accountDebug)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+            }
+            Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。個人利用向け。")
+                .font(.caption)
+                .foregroundColor(.gray)
+        }
+    }
+
+    // MARK: アカウント（Googleログイン、デバイスコード方式）
 
     @ViewBuilder
     private var oauthSection: some View {
-        Section("ログイン（Googleアカウント）") {
+        Section("アカウント") {
             if oauthLoggedIn {
                 Label("ログイン済み", systemImage: "checkmark.circle.fill")
                     .foregroundColor(.green)
@@ -1320,7 +1481,7 @@ struct SettingsSheetView: View {
                     onChange()
                 }
             } else if let deviceCode {
-                Text("テレビアプリ方式のログインです。ブラウザで \(deviceCode.verificationURL) を開き、下のコードを入力してください。")
+                Text("ブラウザで \(deviceCode.verificationURL) を開き、下のコードを入力してください。")
                     .font(.caption)
                     .foregroundColor(.gray)
                 Text(deviceCode.userCode)
@@ -1351,7 +1512,7 @@ struct SettingsSheetView: View {
                 Button("Googleアカウントでログイン") {
                     startDeviceLogin()
                 }
-                Text("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。トークンは自動更新されるため、貼り直しは不要です。")
+                Text("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。")
                     .font(.caption)
                     .foregroundColor(.gray)
             }

@@ -221,7 +221,6 @@ struct InnerTubeData {
     /// OAuth トークン（TVクライアント発行）は WEB 文脈と組み合わせると
     /// 400 "request contain an invalid argument" になるため、
     /// 認証が要る取得は TVHTML5 文脈、公開フィードはゲスト WEB 文脈で送る。
-    /// Cookie ログイン時は従来通り WEB 文脈＋Cookie。
     /// 読み取り系エンドポイントは短時間キャッシュ＋同時重複リクエスト合流。
     /// 再訪・タブ切替・先読みと表示の重なりで同じ1MB級応答を何度も取らないため。
     /// 鮮度トレードオフ: 最大TTL分だけ古い一覧/関連動画が出る（再生自体は別経路）。
@@ -280,8 +279,7 @@ struct InnerTubeData {
         let useTV = hasOAuth && authenticated && !forceWebAuth
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
-        // Cookieログイン時はログイン効果を保つためWEBのまま。
-        let useMWEB = lightweight && !authenticated && !Settings.hasCookies
+        let useMWEB = lightweight && !authenticated
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1735,5 +1733,11 @@ final class ResponseCache {
     func clearInFlight(_ key: String) {
         lock.lock(); defer { lock.unlock() }
         tasks[key] = nil
+    }
+
+    func clearAll() {
+        lock.lock(); defer { lock.unlock() }
+        entries.removeAll()
+        order.removeAll()
     }
 }

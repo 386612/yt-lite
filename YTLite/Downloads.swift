@@ -52,7 +52,9 @@ final class DownloadManager: ObservableObject {
         downloadingIDs.insert(video.id)
         lastError = nil
         defer { downloadingIDs.remove(video.id) }
-        guard let candidate = await InnerTube.progressiveCandidate(videoID: video.id) else {
+        guard let candidate = await InnerTube.progressiveCandidate(
+            videoID: video.id,
+            preferHigh: Settings.downloadQuality == "high") else {
             lastError = "ダウンロード可能な形式が見つかりませんでした。"
             return
         }

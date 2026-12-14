@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// 認証情報（OAuth トークン / Cookie）の保存。
+/// 認証情報（OAuth トークン）の保存。
 /// Keychain を優先し、使えない環境（LiveContainer 等で弾かれる場合）では
 /// UserDefaults にフォールバックする。既存の UserDefaults 値があれば
 /// 読み取り時に Keychain へ移行して平文を消す。

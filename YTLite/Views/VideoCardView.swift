@@ -4,6 +4,10 @@ import SwiftUI
 struct VideoCardView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
+    @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
+    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
+    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
+    private var compact: Bool { feedDensity == "compact" }
     var onChannelTap: ((String) -> Void)? = nil
     // ストア全体を購読すると1件届くたび全カードが再描画されるため、
     // 自分の分だけを個別に待って @State に持つ
@@ -89,7 +93,7 @@ struct VideoCardView: View {
             } label: {
                 AvatarView(
                     url: avatarURL,
-                    size: 36,
+                    size: compact ? 28 : 36,
                     initial: video.channelTitle
                 )
             }
@@ -131,13 +135,15 @@ struct VideoCardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, compact ? 6 : 10)
     }
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if showViewCount,
+           let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
+        if showPublishedDate,
+           let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }
@@ -146,6 +152,8 @@ struct VideoCardView: View {
 struct VideoRowView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
+    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
+    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dearrowTitle: String?
     @State private var dearrowThumbnail: URL?
 
@@ -213,8 +221,10 @@ struct VideoRowView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if showViewCount,
+           let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
+        if showPublishedDate,
+           let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }

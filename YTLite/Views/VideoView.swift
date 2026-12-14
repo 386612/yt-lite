@@ -70,6 +70,19 @@ struct VideoView: View {
         .task {
             await loadDetails()
         }
+        .onReceive(session.player.$ended) { ended in
+            // 自動再生：終了後少し待って次の動画へ（公式方式）
+            guard ended, Settings.autoplayNext,
+                  session.player.currentVideoID == video.id,
+                  let next = upNext.first else { return }
+            Task {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard session.player.ended,
+                      session.player.currentVideoID == video.id,
+                      Settings.autoplayNext else { return }
+                session.open(next)
+            }
+        }
         .onChange(of: session.danmakuOn) { _, on in
             Settings.danmakuEnabled = on
             if on {

@@ -88,7 +88,9 @@ struct ShortsView: View {
             }
         }
         .task {
-            player.loopEnabled = true
+            player.sponsorBlockEnabled = false
+            player.setRate(1.0)
+            player.loopEnabled = !Settings.shortsAutoScroll
             // タブが選択されるまで取得しない（起動直後にホームと
             // 帯域を取り合わないため）
             if isActive, shorts.isEmpty { await load() }
@@ -102,7 +104,25 @@ struct ShortsView: View {
             player.load(videoID: id)
             prefetchNext(after: id)
         }
+        .onChange(of: player.ended) { _, ended in
+            // 自動スクロールONなら終了時に次のショートへ
+            guard ended, isActive, Settings.shortsAutoScroll,
+                  let id = currentID,
+                  let index = shorts.firstIndex(where: { $0.id == id })
+            else { return }
+            if index + 1 < shorts.count {
+                withAnimation { currentID = shorts[index + 1].id }
+            } else {
+                Task {
+                    await loadMore()
+                    if index + 1 < shorts.count {
+                        withAnimation { currentID = shorts[index + 1].id }
+                    }
+                }
+            }
+        }
         .onChange(of: isActive) { _, active in
+            player.loopEnabled = !Settings.shortsAutoScroll
             if active {
                 session.player.pause()
                 if shorts.isEmpty {
@@ -480,6 +500,12 @@ enum SeenShorts {
     static func contains(_ id: String) -> Bool {
         _ = ids
         return cachedSet?.contains(id) ?? false
+    }
+
+    static func clear() {
+        cached = []
+        cachedSet = []
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     static func record(_ id: String) {

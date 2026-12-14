@@ -3,8 +3,12 @@ import Foundation
 // MARK: - 設定
 
 enum Settings {
-    private static let cookiesKey = "ytlite.cookies"
     private static let visitorDataKey = "ytlite.visitorData"
+
+    /// 旧Cookieログインの保存値を掃除する（起動時に1回。方式自体は廃止済み）
+    static func purgeLegacyCookies() {
+        SecureStore.setString("", forKey: "ytlite.cookies")
+    }
 
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
     static var accountDebug: String {
@@ -16,16 +20,6 @@ enum Settings {
     static var homeDebug: String {
         get { UserDefaults.standard.string(forKey: "ytlite.homeDebug") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
-    }
-
-    /// ログイン用Cookie文字列（任意）。未設定ならゲストとして使う。
-    static var cookies: String {
-        get { SecureStore.string(forKey: cookiesKey) }
-        set { SecureStore.setString(newValue, forKey: cookiesKey) }
-    }
-
-    static var hasCookies: Bool {
-        !cookies.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     // MARK: OAuth トークン（デバイスコード方式ログイン）
@@ -62,9 +56,9 @@ enum Settings {
         oauthTokenExpiry = Date(timeIntervalSince1970: 0)
     }
 
-    /// ログイン済みか（OAuth 優先、Cookie はフォールバック）
+    /// ログイン済みか（デバイスコード方式のみ）
     static var isLoggedIn: Bool {
-        OAuth.isLoggedIn || hasCookies
+        OAuth.isLoggedIn
     }
 
     /// InnerTube が返す visitorData（フィードの一貫性のため保持）
@@ -140,6 +134,116 @@ enum Settings {
                 || UserDefaults.standard.bool(forKey: dearrowTitleKey)
         }
         set { UserDefaults.standard.set(newValue, forKey: dearrowTitleKey) }
+    }
+
+    // MARK: 再生
+
+    /// デフォルト画質（高さpx、0=自動）
+    static var defaultQualityHeight: Int {
+        get { UserDefaults.standard.integer(forKey: "ytlite.defaultQuality") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultQuality") }
+    }
+
+    /// デフォルト再生速度
+    static var defaultRate: Double {
+        get {
+            let value = UserDefaults.standard.double(forKey: "ytlite.defaultRate")
+            return value > 0 ? value : 1.0
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultRate") }
+    }
+
+    /// 動画終了後に次の動画を自動再生（デフォルトON、公式方式）
+    static var autoplayNext: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.autoplayNext") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.autoplayNext")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoplayNext") }
+    }
+
+    /// バックグラウンド再生（デフォルトON）
+    static var backgroundPlayback: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.backgroundPlayback") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.backgroundPlayback")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback") }
+    }
+
+    /// ホームに戻った時の自動PiP（デフォルトON）
+    static var autoPiP: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.autoPiP") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.autoPiP")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP") }
+    }
+
+    /// 字幕をデフォルトで表示（日本語優先）
+    static var captionsDefault: Bool {
+        get { UserDefaults.standard.bool(forKey: "ytlite.captionsDefault") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.captionsDefault") }
+    }
+
+    // MARK: 表示
+
+    /// フィード表示密度（"standard" / "compact"）
+    static let feedDensityKey = "ytlite.feedDensity"
+
+    /// カードに再生回数を表示（デフォルトON）
+    static let showViewCountKey = "ytlite.showViewCount"
+
+    /// カードに投稿日を表示（デフォルトON）
+    static let showPublishedDateKey = "ytlite.showPublishedDate"
+
+    // MARK: SponsorBlock（スポンサー区間の自動スキップ、デフォルトON）
+
+    static var sponsorBlockEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.sponsorBlock") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.sponsorBlock")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.sponsorBlock") }
+    }
+
+    /// スキップ対象カテゴリ（SponsorBlockのカテゴリ名）
+    static var sponsorBlockCategories: [String] {
+        var categories: [String] = []
+        if sponsorCategoryEnabled("sponsor") { categories.append("sponsor") }
+        if sponsorCategoryEnabled("selfpromo") { categories.append("selfpromo") }
+        if sponsorCategoryEnabled("interaction") { categories.append("interaction") }
+        if sponsorCategoryEnabled("introOutro") {
+            categories.append(contentsOf: ["intro", "outro"])
+        }
+        return categories
+    }
+
+    static func sponsorCategoryEnabled(_ name: String) -> Bool {
+        let key = "ytlite.sponsorCategory.\(name)"
+        return UserDefaults.standard.object(forKey: key) == nil
+            || UserDefaults.standard.bool(forKey: key)
+    }
+
+    static func setSponsorCategory(_ name: String, enabled: Bool) {
+        UserDefaults.standard.set(enabled,
+                                  forKey: "ytlite.sponsorCategory.\(name)")
+    }
+
+    // MARK: ショート
+
+    /// ショート終了時に次へ自動スクロール（デフォルトOFF＝ループ）
+    static var shortsAutoScroll: Bool {
+        get { UserDefaults.standard.bool(forKey: "ytlite.shortsAutoScroll") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.shortsAutoScroll") }
+    }
+
+    // MARK: ダウンロード
+
+    /// ダウンロード画質（"high"=720p優先 / "standard"=360p優先）
+    static var downloadQuality: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.downloadQuality") ?? "high" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.downloadQuality") }
     }
 }
 
@@ -302,6 +406,12 @@ enum FeedCache {
         return videos
     }
 
+    static func clear() {
+        for key in ["home", "subscriptions"] {
+            UserDefaults.standard.removeObject(forKey: "ytlite.feedCache.\(key)")
+        }
+    }
+
     static func save(_ key: String, _ videos: [VideoItem]) {
         let head = Array(videos.prefix(20))
         if let data = try? JSONEncoder().encode(head) {
@@ -348,6 +458,10 @@ enum LocalWatchHistory {
         list.insert(WatchRecord(video: video, watchedAt: Date(),
                                 isShort: isShort), at: 0)
         records = list
+    }
+
+    static func clear() {
+        records = []
     }
 
     static func watchedAt(for videoID: String) -> Date? {
