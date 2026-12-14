@@ -433,6 +433,16 @@ struct VideoView: View {
         // 横全画面の上プル「その他の動画」欄用にセッションへ渡す
         if session.currentVideo?.id == video.id {
             session.upNext = page.upNext
+            // 次の動画1件だけ再生解決を先読み（タップ/自動再生を即時に。
+            // 現在の再生開始と競合しないよう少し遅らせる）
+            if let next = page.upNext.first {
+                Task { [weak session] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let session,
+                          session.currentVideo?.id == video.id else { return }
+                    session.player.prefetch(videoID: next.id)
+                }
+            }
         }
         // チャプター（概要欄タイムスタンプ）
         let description = page.video?.descriptionText ?? video.descriptionText

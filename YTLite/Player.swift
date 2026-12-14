@@ -70,9 +70,12 @@ final class PlayerController: ObservableObject {
         }
     }
     private var endObserver: NSObjectProtocol?
+    private var stallObserver: NSObjectProtocol?
 
     init() {
-        player.automaticallyWaitsToMinimizeStalling = true
+        // バッファが十分になるまで待たず、最初のフレームで再生開始する
+        // （trueだと開始が数秒遅れる。止まったらstall通知で再開する）
+        player.automaticallyWaitsToMinimizeStalling = false
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
@@ -107,6 +110,17 @@ final class PlayerController: ObservableObject {
                 }
                 self.updateCaption(at: self.currentTime)
                 if playing { self.skipSponsorIfNeeded(at: now) }
+            }
+        }
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let item = note.object as? AVPlayerItem,
+                      item === self.player.currentItem,
+                      self.isPlaying else { return }
+                self.player.playImmediately(atRate: self.rate)
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -239,6 +253,7 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 3
         applyQuality(to: item)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -386,8 +401,7 @@ final class PlayerController: ObservableObject {
             ended = false
             player.seek(to: .zero)
         }
-        player.play()
-        applyRate()
+        player.playImmediately(atRate: rate)
         isPlaying = true
     }
 
@@ -1121,6 +1135,12 @@ struct PlayerView: View {
     var body: some View {
         ZStack {
             Color.black
+            // 読み込み中はサムネイルを表示したまま再生開始へ繋ぐ
+            if controller.isLoading,
+               let thumb = session.currentVideo?.thumbnailURL {
+                CachedImage(url: thumb)
+                    .clipped()
+            }
             PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
                 session.registerPiPLayer(layer)
@@ -2026,7 +2046,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private var pending: [Int: Pending] = [:]
     private lazy var session: URLSession = {
         let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
+        queue.maxConcurrentOperationCount = 6
         queue.underlyingQueue = Self.queue
         return URLSession(configuration: .default, delegate: self,
                           delegateQueue: queue)
