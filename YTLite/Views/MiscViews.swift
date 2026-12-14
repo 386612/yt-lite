@@ -400,9 +400,60 @@ struct VideoListView: View {
 
 struct HistoryView: View {
     @Binding var path: [Route]
+    @EnvironmentObject private var session: PlaybackSession
     private let api = InnerTubeData()
     @State private var paused = Settings.historyPaused
-    @State private var refreshID = UUID()
+    @State private var videos: [VideoItem] = []
+    @State private var continuation: String?
+    @State private var isLoading = true
+    @State private var isLoadingMore = false
+    @State private var errorMessage: String?
+    @State private var kindFilter = "すべて"
+
+    private let kinds = ["すべて", "動画", "ショート", "ライブ"]
+
+    private func kind(of video: VideoItem) -> String {
+        if video.isLive { return "ライブ" }
+        if let record = LocalWatchHistory.records.first(
+            where: { $0.video.id == video.id }), record.isShort {
+            return "ショート"
+        }
+        if let duration = video.durationSeconds, duration > 0, duration <= 60 {
+            return "ショート"
+        }
+        return "動画"
+    }
+
+    private var filtered: [VideoItem] {
+        kindFilter == "すべて" ? videos
+            : videos.filter { kind(of: $0) == kindFilter }
+    }
+
+    /// 公式方式の日付グループ。視聴日時はローカル記録から引く
+    /// （サーバー履歴は日時を返さないため、記録が無い分は「それ以前」）。
+    private var groups: [(title: String, videos: [VideoItem])] {
+        let calendar = Calendar.current
+        let now = Date()
+        func bucket(_ date: Date?) -> String {
+            guard let date else { return "それ以前" }
+            if calendar.isDateInToday(date) { return "今日" }
+            if calendar.isDateInYesterday(date) { return "昨日" }
+            if let weekAgo = calendar.date(byAdding: .day, value: -7, to: now),
+               date >= weekAgo { return "今週" }
+            if let monthAgo = calendar.date(byAdding: .month, value: -1, to: now),
+               date >= monthAgo { return "今月" }
+            return "それ以前"
+        }
+        let order = ["今日", "昨日", "今週", "今月", "それ以前"]
+        var grouped: [String: [VideoItem]] = [:]
+        for video in filtered {
+            grouped[bucket(LocalWatchHistory.watchedAt(for: video.id)),
+                    default: []].append(video)
+        }
+        return order.compactMap { title in
+            grouped[title].map { (title, $0) }
+        }
+    }
 
     var body: some View {
         Group {
@@ -419,19 +470,71 @@ struct HistoryView: View {
                         .foregroundColor(YTColor.secondaryText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(YTColor.background)
-                .navigationTitle("履歴")
-                .navigationBarTitleDisplayMode(.inline)
-            } else {
-                VideoListView(title: "履歴", path: $path) { continuation in
-                    let page = try await api.history(continuation: continuation)
-                    let hidden = Set(Settings.hiddenHistoryIDs)
-                    return FeedPage(
-                        videos: page.videos.filter { !hidden.contains($0.id) },
-                        continuation: page.continuation)
+            } else if isLoading && videos.isEmpty {
+                ProgressView().tint(YTColor.primaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, videos.isEmpty {
+                ErrorStateView(message: errorMessage) {
+                    Task { await load() }
                 }
-                .id(refreshID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    kindChips
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14,
+                                   pinnedViews: [.sectionHeaders]) {
+                            ForEach(groups, id: \.title) { group in
+                                Section {
+                                    ForEach(group.videos) { video in
+                                        VideoRowView(video: video)
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                session.open(video)
+                                            }
+                                            .onAppear {
+                                                if video.id == videos.last?.id {
+                                                    Task { await loadMore() }
+                                                }
+                                            }
+                                    }
+                                } header: {
+                                    Text(group.title)
+                                        .font(.headline)
+                                        .foregroundColor(YTColor.primaryText)
+                                        .frame(maxWidth: .infinity,
+                                               alignment: .leading)
+                                        .padding(.vertical, 6)
+                                        .background(YTColor.background)
+                                }
+                            }
+                            if filtered.isEmpty {
+                                Text("該当する履歴がありません")
+                                    .font(.footnote)
+                                    .foregroundColor(YTColor.secondaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 32)
+                            }
+                            if isLoadingMore {
+                                ProgressView()
+                                    .tint(YTColor.primaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                    }
+                    .refreshable { await load() }
+                }
             }
+        }
+        .background(YTColor.background)
+        .navigationTitle("履歴")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .task {
+            if !paused { await load() }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -439,16 +542,13 @@ struct HistoryView: View {
                     Button(paused ? "履歴を再開" : "履歴を一時停止") {
                         paused.toggle()
                         Settings.historyPaused = paused
+                        if !paused { Task { await load() } }
                     }
                     Button("表示中の履歴をすべて非表示", role: .destructive) {
-                        Task {
-                            if let page = try? await api.history() {
-                                for video in page.videos {
-                                    Settings.hideHistoryItem(video.id)
-                                }
-                                refreshID = UUID()
-                            }
+                        for video in videos {
+                            Settings.hideHistoryItem(video.id)
                         }
+                        videos = []
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -456,6 +556,88 @@ struct HistoryView: View {
                 }
             }
         }
+    }
+
+    /// 公式方式の種類フィルタチップ
+    private var kindChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(kinds, id: \.self) { kind in
+                    Button {
+                        kindFilter = kind
+                    } label: {
+                        Text(kind)
+                            .font(.subheadline.bold())
+                            .foregroundColor(kindFilter == kind
+                                             ? YTColor.background
+                                             : YTColor.primaryText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(kindFilter == kind
+                                        ? YTColor.primaryText
+                                        : YTColor.surfaceDim)
+                            .cornerRadius(8)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func merged(serverVideos: [VideoItem]) -> [VideoItem] {
+        // ローカル記録分を先頭に統合（サーバー履歴に無い分も日付付きで出す）
+        let hidden = Set(Settings.hiddenHistoryIDs)
+        var seen = Set<String>()
+        var result: [VideoItem] = []
+        for record in LocalWatchHistory.records
+        where !hidden.contains(record.video.id) {
+            if seen.insert(record.video.id).inserted {
+                result.append(record.video)
+            }
+        }
+        for video in serverVideos where !hidden.contains(video.id) {
+            if seen.insert(video.id).inserted {
+                result.append(video)
+            }
+        }
+        return result
+    }
+
+    private func load() async {
+        isLoading = true
+        errorMessage = nil
+        continuation = nil
+        // ローカル分は即表示、サーバー履歴で裏更新
+        videos = merged(serverVideos: [])
+        do {
+            let page = try await api.history()
+            videos = merged(serverVideos: page.videos)
+            continuation = page.continuation
+        } catch {
+            if videos.isEmpty {
+                errorMessage = (error as? LocalizedError)?.errorDescription
+                    ?? error.localizedDescription
+            }
+        }
+        isLoading = false
+    }
+
+    private func loadMore() async {
+        guard let token = continuation, !isLoadingMore, !isLoading else { return }
+        isLoadingMore = true
+        if let page = try? await api.history(continuation: token) {
+            let known = Set(videos.map(\.id))
+            let hidden = Set(Settings.hiddenHistoryIDs)
+            videos += page.videos.filter {
+                !known.contains($0.id) && !hidden.contains($0.id)
+            }
+            continuation = page.continuation
+        } else {
+            continuation = nil
+        }
+        isLoadingMore = false
     }
 }
 

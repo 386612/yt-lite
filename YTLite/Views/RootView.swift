@@ -10,6 +10,7 @@ struct RootView: View {
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Namespace private var playerNamespace
+    @Environment(\.scenePhase) private var scenePhase
 
     private var tabSelection: Binding<Int> {
         Binding(
@@ -83,6 +84,12 @@ struct RootView: View {
                 showCreateSheet = true
             } else {
                 previousTab = tab
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // ホームに戻ったら再生中動画をPiPへ（公式方式）
+            if phase == .background {
+                session.startPiPIfPlaying()
             }
         }
         .sheet(isPresented: $showCreateSheet) {

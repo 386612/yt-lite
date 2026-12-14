@@ -65,25 +65,26 @@ struct ShortsView: View {
                 .ignoresSafeArea(edges: .top)
             }
 
-            // 左上ロゴ（公式のショート画面）
-            VStack {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.fill")
-                        .foregroundColor(.red)
-                    Text("ショート")
-                        .font(.title3.bold())
-                        .foregroundColor(.white)
+            // 上部アイコンは一時停止中のみ表示（公式方式、ロゴは出さない）
+            if !player.isPlaying && !shorts.isEmpty {
+                VStack {
+                    HStack(spacing: 22) {
+                        Spacer()
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.white)
+                            .font(.title3)
+                            .shadow(color: .black.opacity(0.5), radius: 4)
+                        Image(systemName: "camera")
+                            .foregroundColor(.white)
+                            .font(.title3)
+                            .shadow(color: .black.opacity(0.5), radius: 4)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 54)
                     Spacer()
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(.white)
-                        .font(.title3)
-                    Image(systemName: "camera")
-                        .foregroundColor(.white)
-                        .font(.title3)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 54)
-                Spacer()
+                .transition(.opacity)
+                .allowsHitTesting(false)
             }
         }
         .task {
@@ -92,6 +93,9 @@ struct ShortsView: View {
         }
         .onChange(of: currentID) { _, id in
             guard isActive, let id else { return }
+            if let short = shorts.first(where: { $0.id == id }) {
+                LocalWatchHistory.record(short, isShort: true)
+            }
             player.load(videoID: id)
             prefetchNext(after: id)
         }
@@ -107,6 +111,7 @@ struct ShortsView: View {
             }
         }
         .onDisappear { player.pause() }
+        .animation(.easeInOut(duration: 0.2), value: player.isPlaying)
     }
 
     private func load() async {
@@ -159,6 +164,8 @@ private struct ShortPageView: View {
     var isCurrent: Bool
 
     @State private var likeState = 0
+    @State private var isSubscribed = false
+    @State private var subscribeBusy = false
     @State private var alertMessage: String?
     @State private var showComments = false
     @State private var shortComments: [CommentItem] = []
@@ -194,34 +201,60 @@ private struct ShortPageView: View {
                     .padding(24)
             }
 
-            // 下部グラデーション＋チャンネル/タイトル
-            VStack {
+            // 一時停止中は中央に再生アイコン（公式方式）
+            if isCurrent, !player.isPlaying, !player.isLoading,
+               player.errorMessage == nil {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 64))
+                    .foregroundColor(.white.opacity(0.9))
+                    .shadow(color: .black.opacity(0.5), radius: 8)
+                    .allowsHitTesting(false)
+            }
+
+            // 下部: 左にチャンネル行＋タイトル＋音源、右にアクションレール（公式配置）
+            VStack(spacing: 0) {
                 Spacer()
                 HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         if !short.channelTitle.isEmpty {
                             HStack(spacing: 8) {
-                                AvatarView(url: short.channelAvatarURL, size: 32)
+                                AvatarView(url: short.channelAvatarURL, size: 32,
+                                           initial: short.channelTitle)
                                 Text(short.channelTitle)
                                     .font(.subheadline.bold())
                                     .foregroundColor(.white)
                                     .lineLimit(1)
+                                    .shadow(color: .black.opacity(0.6), radius: 3)
+                                subscribePill
                             }
                         }
                         Text(short.title)
                             .font(.subheadline)
                             .foregroundColor(.white)
                             .lineLimit(2)
+                            .shadow(color: .black.opacity(0.6), radius: 3)
+                        HStack(spacing: 6) {
+                            Image(systemName: "music.note")
+                                .font(.caption)
+                            Text("オリジナル音源")
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.6), radius: 3)
                     }
                     Spacer(minLength: 0)
                     actionRail
                 }
                 .padding(.horizontal, 12)
-                .padding(.bottom, 92) // タブバーの上（公式はタブバー直上）
+                .padding(.bottom, 14)
                 .background(
                     LinearGradient(colors: [.clear, .black.opacity(0.55)],
                                    startPoint: .top, endPoint: .bottom)
                 )
+                // 下端プログレスバー（タブバー直上、公式方式）
+                progressBar
+                    .padding(.bottom, 50)
             }
         }
         .contentShape(Rectangle())
@@ -264,7 +297,9 @@ private struct ShortPageView: View {
                        label: "低評価") {
                 Task { await toggleLike(2) }
             }
-            railButton(icon: "text.bubble.fill", label: "コメント") {
+            railButton(icon: "text.bubble.fill",
+                       label: short.commentCount.map { Format.compactCount($0) }
+                           ?? "コメント") {
                 showComments = true
             }
             if let url = URL(string: "https://www.youtube.com/shorts/\(short.id)") {
@@ -275,7 +310,65 @@ private struct ShortPageView: View {
             railButton(icon: "ellipsis", label: "") {
                 alertMessage = "この操作は未対応です。"
             }
+            // レール最下部はチャンネルアバター（角丸四角、公式方式）
+            AvatarView(url: short.channelAvatarURL, size: 40,
+                       initial: short.channelTitle)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+                )
         }
+    }
+
+    private var subscribePill: some View {
+        Button {
+            Task { await toggleSubscribe() }
+        } label: {
+            Text(isSubscribed ? "登録済み" : "チャンネル登録")
+                .font(.caption.bold())
+                .foregroundColor(isSubscribed ? .white : .black)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(isSubscribed
+                            ? Color.white.opacity(0.25) : Color.white)
+                .cornerRadius(18)
+                .opacity(subscribeBusy ? 0.5 : 1)
+        }
+        .buttonStyle(.plain)
+        .disabled(subscribeBusy || short.channelID.isEmpty)
+    }
+
+    private var progressBar: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.white.opacity(0.3))
+                Rectangle().fill(Color.red)
+                    .frame(width: geo.size.width * progressFraction)
+            }
+        }
+        .frame(height: 2.5)
+    }
+
+    private var progressFraction: CGFloat {
+        guard isCurrent, player.duration > 0 else { return 0 }
+        return min(max(CGFloat(player.currentTime / player.duration), 0), 1)
+    }
+
+    private func toggleSubscribe() async {
+        guard Settings.isLoggedIn else {
+            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+            return
+        }
+        subscribeBusy = true
+        let target = !isSubscribed
+        if await api.setSubscribed(channelID: short.channelID,
+                                   subscribed: target) {
+            isSubscribed = target
+        } else {
+            alertMessage = "操作に失敗しました。"
+        }
+        subscribeBusy = false
     }
 
     private func railButton(icon: String, label: String,

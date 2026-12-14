@@ -227,7 +227,8 @@ struct InnerTubeData {
     /// 鮮度トレードオフ: 最大TTL分だけ古い一覧/関連動画が出る（再生自体は別経路）。
     private func post(_ endpoint: String, body: [String: Any],
                       authenticated: Bool = false,
-                      lightweight: Bool = false) async throws -> [String: Any] {
+                      lightweight: Bool = false,
+                      forceWebAuth: Bool = false) async throws -> [String: Any] {
         let ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
@@ -238,11 +239,12 @@ struct InnerTubeData {
         guard ttl > 0 else {
             return try await performPost(endpoint, body: body,
                                          authenticated: authenticated,
-                                         lightweight: lightweight)
+                                         lightweight: lightweight,
+                                         forceWebAuth: forceWebAuth)
         }
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
-        let key = "\(endpoint)|\(authenticated)|\(lightweight)|"
+        let key = "\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|"
             + String(data: bodyData, encoding: .utf8)!
         if let hit = ResponseCache.shared.get(key) { return hit }
         if let task = ResponseCache.shared.inFlight(key) {
@@ -251,7 +253,8 @@ struct InnerTubeData {
         let task = Task<[String: Any], Error> {
             try await performPost(endpoint, body: body,
                                   authenticated: authenticated,
-                                  lightweight: lightweight)
+                                  lightweight: lightweight,
+                                  forceWebAuth: forceWebAuth)
         }
         ResponseCache.shared.setInFlight(key, task)
         do {
@@ -266,12 +269,13 @@ struct InnerTubeData {
 
     private func performPost(_ endpoint: String, body: [String: Any],
                              authenticated: Bool = false,
-                             lightweight: Bool = false) async throws -> [String: Any] {
+                             lightweight: Bool = false,
+                             forceWebAuth: Bool = false) async throws -> [String: Any] {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
         }
         let hasOAuth = !Settings.oauthAccessToken.isEmpty
-        let useTV = hasOAuth && authenticated
+        let useTV = hasOAuth && authenticated && !forceWebAuth
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
         // Cookieログイン時はログイン効果を保つためWEBのまま。
@@ -298,7 +302,7 @@ struct InnerTubeData {
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         }
-        if !useMWEB && (!hasOAuth || authenticated) {
+        if !useMWEB && (!hasOAuth || authenticated || forceWebAuth) {
             await Auth.applyAsync(to: &request)
         }
 
@@ -1057,15 +1061,39 @@ extension InnerTubeData {
 
     func notifications(continuation: String? = nil) async throws -> [NotificationItem] {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
-        var body: [String: Any] = [:]
+        // 実測(2026-12-14 VM): browse FEnotifications は TV/WEB とも
+        // 400 "Request contains an invalid argument"（無効なbrowseId）。
+        // 公式WEBの通知メニュー取得 notification/get_notification_menu が正経路
+        // （WEB文脈ゲストで200、TV文脈は400 Precondition）。
+        // OAuth Bearer＋WEB文脈 → TV文脈 → 旧browse の順に試す。
+        var body: [String: Any] = [
+            "notificationsMenuRequestType": "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX",
+        ]
         if let continuation {
             body["continuation"] = continuation
-        } else {
-            body["browseId"] = "FEnotifications"
         }
-        let json = try await post("browse", body: body, authenticated: true)
-        let items = ITParse.notifications(in: json)
-        return items.isEmpty ? ITParse.notificationsFromTiles(in: json) : items
+        var lastError: Error = APIError.badResponse
+        let attempts: [(authenticated: Bool, forceWebAuth: Bool)] = [
+            (true, true),   // WEB文脈＋認証（公式WEB方式）
+            (true, false),  // TV文脈＋認証
+        ]
+        for attempt in attempts {
+            do {
+                let json = try await post("notification/get_notification_menu",
+                                          body: body,
+                                          authenticated: attempt.authenticated,
+                                          forceWebAuth: attempt.forceWebAuth)
+                let items = ITParse.notifications(in: json)
+                if !items.isEmpty { return items }
+                let tiles = ITParse.notificationsFromTiles(in: json)
+                if !tiles.isEmpty { return tiles }
+                // 空でも成功応答なら「通知なし」として返す（次の経路で400にしない）
+                return []
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）

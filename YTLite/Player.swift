@@ -350,7 +350,8 @@ final class PlayerController: ObservableObject {
 /// アプリ全体で共有する再生セッション（ミニプレーヤーの要）。
 /// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
 @MainActor
-final class PlaybackSession: ObservableObject {
+final class PlaybackSession: NSObject, ObservableObject,
+                             AVPictureInPictureControllerDelegate {
     let player = PlayerController()
     /// 現在再生中（ミニプレーヤー含む）の動画
     @Published var currentVideo: VideoItem?
@@ -358,8 +359,16 @@ final class PlaybackSession: ObservableObject {
     @Published var presentedVideo: VideoItem?
 
     private var pipController: AVPictureInPictureController?
+    private weak var pipPlayerLayer: AVPlayerLayer?
+    /// PiPから戻る時に動画ページを開き直すか
+    private var restorePresentedOnPiPStop = false
+
+    override init() {
+        super.init()
+    }
 
     func open(_ video: VideoItem) {
+        LocalWatchHistory.record(video)
         if currentVideo?.id != video.id {
             currentVideo = video
             player.load(videoID: video.id)
@@ -402,12 +411,54 @@ final class PlaybackSession: ObservableObject {
 
     // MARK: PiP
 
-    func startPiP(playerLayer: AVPlayerLayer) {
+    /// 表示中のプレーヤーレイヤーを登録（ボタン開始・自動PiPの起点）。
+    /// レイヤーが差し替わったらコントローラを作り直す。
+    func registerPiPLayer(_ layer: AVPlayerLayer) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        if pipController == nil {
-            pipController = AVPictureInPictureController(playerLayer: playerLayer)
+        if pipPlayerLayer === layer, pipController != nil { return }
+        pipPlayerLayer = layer
+        let controller = AVPictureInPictureController(playerLayer: layer)
+        controller?.delegate = self
+        // ホームに戻った時に自動でPiPへ（公式方式、iOS 14.2+）
+        controller?.canStartPictureInPictureAutomaticallyFromInline = true
+        pipController = controller
+    }
+
+    func startPiP(playerLayer: AVPlayerLayer) {
+        registerPiPLayer(playerLayer)
+        startPiP()
+    }
+
+    func startPiP() {
+        guard let pipController,
+              !pipController.isPictureInPictureActive,
+              player.currentVideoID != nil else { return }
+        restorePresentedOnPiPStop = presentedVideo != nil
+        pipController.startPictureInPicture()
+    }
+
+    /// アプリがバックグラウンドへ移る時、再生中ならPiP開始（公式方式）
+    func startPiPIfPlaying() {
+        guard player.isPlaying else { return }
+        startPiP()
+    }
+
+    var isPiPActive: Bool {
+        pipController?.isPictureInPictureActive ?? false
+    }
+
+    // MARK: AVPictureInPictureControllerDelegate
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
+            completionHandler: @escaping (Bool) -> Void) {
+        Task { @MainActor in
+            if restorePresentedOnPiPStop, let video = currentVideo {
+                presentedVideo = video
+            }
+            completionHandler(true)
         }
-        pipController?.startPictureInPicture()
     }
 }
 
@@ -540,6 +591,63 @@ struct PlayerGestureLayer: View {
     }
 }
 
+
+/// 公式方式シークバー：通常はつまみ無しの細い赤バー、
+/// ドラッグ中だけ白丸と太いバーになる。
+struct SeekBarView: View {
+    @Binding var scrubValue: Double
+    @Binding var isScrubbing: Bool
+    var currentTime: Double
+    var duration: Double
+    var onSeek: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            let shown = isScrubbing ? scrubValue : currentTime
+            let fraction = duration > 0
+                ? min(max(shown / duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.35))
+                    .frame(height: isScrubbing ? 5 : 3)
+                Capsule()
+                    .fill(YTColor.red)
+                    .frame(width: width * fraction,
+                           height: isScrubbing ? 5 : 3)
+                if isScrubbing {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 14, height: 14)
+                        .offset(x: min(max(width * fraction - 7, 0),
+                                       width - 14))
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard duration > 0 else { return }
+                        isScrubbing = true
+                        let ratio = min(max(value.location.x / width, 0), 1)
+                        scrubValue = ratio * duration
+                    }
+                    .onEnded { _ in
+                        guard duration > 0 else {
+                            isScrubbing = false
+                            return
+                        }
+                        isScrubbing = false
+                        onSeek(scrubValue)
+                    }
+            )
+            .animation(.easeOut(duration: 0.15), value: isScrubbing)
+        }
+        .frame(height: 28)
+    }
+}
+
 /// 16:9 プレーヤー＋コントロール（公式寄せ：中央再生、右上設定、下部シーク＋全画面）
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
@@ -567,6 +675,7 @@ struct PlayerView: View {
             Color.black
             PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
+                session.registerPiPLayer(layer)
             }
 
             // ジェスチャーはボタンより下のレイヤー（ボタンが確実に押せる）
@@ -815,23 +924,12 @@ struct PlayerView: View {
                     Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
-                    Slider(
-                        value: Binding(
-                            get: {
-                                let raw = isScrubbing ? scrubValue : controller.currentTime
-                                return min(max(raw, 0), max(controller.duration, 1))
-                            },
-                            set: { scrubValue = $0 }
-                        ),
-                        in: 0...max(controller.duration, 1),
-                        onEditingChanged: { editing in
-                            isScrubbing = editing
-                            if !editing {
-                                controller.seek(to: scrubValue)
-                            }
-                        }
-                    )
-                    .tint(YTColor.red)
+                    SeekBarView(scrubValue: $scrubValue,
+                                isScrubbing: $isScrubbing,
+                                currentTime: controller.currentTime,
+                                duration: controller.duration) { target in
+                        controller.seek(to: target)
+                    }
                     Text(Format.timeLabel(controller.duration))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
@@ -993,21 +1091,12 @@ struct FullscreenPlayerView: View {
                             Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime))
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
-                            Slider(
-                                value: Binding(
-                                    get: {
-                                        let raw = isScrubbing ? scrubValue : controller.currentTime
-                                        return min(max(raw, 0), max(controller.duration, 1))
-                                    },
-                                    set: { scrubValue = $0 }
-                                ),
-                                in: 0...max(controller.duration, 1),
-                                onEditingChanged: { editing in
-                                    isScrubbing = editing
-                                    if !editing { controller.seek(to: scrubValue) }
-                                }
-                            )
-                            .tint(YTColor.red)
+                            SeekBarView(scrubValue: $scrubValue,
+                                        isScrubbing: $isScrubbing,
+                                        currentTime: controller.currentTime,
+                                        duration: controller.duration) { target in
+                                controller.seek(to: target)
+                            }
                             Text(Format.timeLabel(controller.duration))
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
@@ -1069,7 +1158,9 @@ struct MiniPlayerView: View {
         if let video = session.currentVideo {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .topLeading) {
-                    PlayerLayerView(player: controller.player)
+                    PlayerLayerView(player: controller.player) { layer in
+                        session.registerPiPLayer(layer)
+                    }
                         .aspectRatio(16.0 / 9.0, contentMode: .fit)
                         .background(Color.black)
 

@@ -288,3 +288,48 @@ enum FeedCache {
         }
     }
 }
+
+// MARK: - ローカル視聴履歴
+//
+// サーバー履歴（FEhistory）は視聴日時を返さないため、日付分けは
+// このアプリで見た分をローカル記録して行う。サーバー履歴の動画と
+// ローカル記録を突き合わせ、記録があるものは日付グループへ、
+// 無いものは「それ以前」へ入れる（公式の日付分けの見た目再現）。
+
+struct WatchRecord: Codable, Hashable {
+    var video: VideoItem
+    var watchedAt: Date
+    var isShort: Bool = false
+}
+
+enum LocalWatchHistory {
+    private static let key = "ytlite.watchHistory"
+
+    static var records: [WatchRecord] {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: key),
+                  let decoded = try? JSONDecoder().decode([WatchRecord].self,
+                                                          from: data)
+            else { return [] }
+            return decoded
+        }
+        set {
+            let head = Array(newValue.prefix(500))
+            if let data = try? JSONEncoder().encode(head) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
+        }
+    }
+
+    static func record(_ video: VideoItem, isShort: Bool = false) {
+        guard !video.id.isEmpty, !Settings.historyPaused else { return }
+        var list = records.filter { $0.video.id != video.id }
+        list.insert(WatchRecord(video: video, watchedAt: Date(),
+                                isShort: isShort), at: 0)
+        records = list
+    }
+
+    static func watchedAt(for videoID: String) -> Date? {
+        records.first { $0.video.id == videoID }?.watchedAt
+    }
+}
