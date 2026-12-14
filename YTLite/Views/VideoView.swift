@@ -4,7 +4,6 @@ import SwiftUI
 struct VideoView: View {
     let video: VideoItem
     @Binding var path: [Route]
-    var namespace: Namespace.ID? = nil
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var detail: VideoItem?
@@ -67,7 +66,6 @@ struct VideoView: View {
                                                  player: session.player))
                     : nil
             )
-            .modifier(PlayerMatchedGeometry(namespace: namespace))
         }
         .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
         .navigationBarHidden(true)

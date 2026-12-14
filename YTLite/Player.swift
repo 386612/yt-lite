@@ -473,8 +473,15 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
-    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）
+    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）。
+    /// 最小化・拡大遷移もこの値の補間だけで駆動し、枠と映像を一体で運ぶ
     @Published var pageDragProgress: CGFloat = 0
+    /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
+    /// 遷移の着地／起点を実位置に合わせるためセッションで保持する
+    @Published var miniBaseOffset: CGSize = .zero
+    /// 最小化遷移中か（完了まで動画ページを残してプレーヤー自体を運ぶ）
+    private var isMinimizing = false
+    private var minimizeTask: Task<Void, Never>? = nil
     /// カードのサムネイル位置（画面座標）。タップ時にそこから
     /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
     var thumbnailFrames: [String: CGRect] = [:]
@@ -505,7 +512,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         super.init()
     }
 
-    /// fromMini=true はミニプレーヤーのタップ拡大（matched geometry）。
+    /// fromMini=true はミニプレーヤーのタップ拡大（進行度補間）。
     /// それ以外はカードのサムネイル位置から拡大する（公式方式）。
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
     /// 右下から画面が現れていた。
@@ -520,11 +527,27 @@ final class PlaybackSession: NSObject, ObservableObject,
         } else if player.currentVideoID == nil {
             player.load(videoID: video.id)
         }
-        pageDragProgress = 0
-        if !fromMini, !wasPresented,
+        minimizeTask?.cancel()
+        isMinimizing = false
+        if fromMini, !wasPresented {
+            // ミニプレーヤーの実位置・実サイズに重なった姿（進行度1）で
+            // 挿入してから0へ進め、枠と映像一体で拡大する。
+            // matched geometryは映像部分だけが動いて枠とずれるため使わない
+            openSourceFrame = nil
+            openProgress = 1
+            pageDragProgress = 1
+            presentedVideo = video
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.presentedVideo?.id == video.id else { return }
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                    self.pageDragProgress = 0
+                }
+            }
+        } else if !fromMini, !wasPresented,
            let frame = thumbnailFrames[video.id],
            frame.width > 40, frame.height > 20 {
             // サムネイルの位置・大きさからプレーヤーへ拡大
+            pageDragProgress = 0
             openSourceFrame = frame
             openProgress = 0
             presentedVideo = video
@@ -535,6 +558,7 @@ final class PlaybackSession: NSObject, ObservableObject,
                 }
             }
         } else {
+            pageDragProgress = 0
             openSourceFrame = nil
             openProgress = 1
             withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
@@ -546,6 +570,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ダウンロード済みファイルを開く
     func openLocal(video: VideoItem, fileURL: URL) {
         openCounter += 1
+        minimizeTask?.cancel()
+        isMinimizing = false
+        pageDragProgress = 0
         currentVideo = video
         player.loadFile(url: fileURL, videoID: video.id)
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
@@ -554,28 +581,40 @@ final class PlaybackSession: NSObject, ObservableObject,
     }
 
     /// 動画ページを閉じてミニプレーヤーへ。
-    /// 進行度は0に戻さず1まで進める（0に戻すと下部コンテンツの
-    /// フェードが巻き戻って、遷移中にタイトル等が再び見えてしまう）。
-    /// 遷移完了後に次回表示用に0へ戻す。
+    /// 遷移完了まで動画ページを残し、プレーヤー自体（枠＋映像一体）を
+    /// 進行度補間でミニプレーヤーの実位置まで運んでから差し替える。
+    /// 先にpresentedVideoをnilにすると、枠は着地位置に先に出て映像だけが
+    /// matched geometryで上部レイアウト枠から降りてきてしまい、
+    /// 「枠内にプレーヤーが上から降りてくる」見え方になっていた。
+    /// 進行度は1のまま残し、次回拡大の起点にする。
     func minimize() {
+        guard presentedVideo != nil, !isMinimizing else { return }
+        isMinimizing = true
         openSourceFrame = nil
         openProgress = 1
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
-            presentedVideo = nil
             pageDragProgress = 1
         }
-        Task { [weak self] in
+        minimizeTask?.cancel()
+        minimizeTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let self, self.presentedVideo == nil else { return }
-            self.pageDragProgress = 0
+            guard let self, !Task.isCancelled, self.isMinimizing else { return }
+            self.isMinimizing = false
+            // 着地位置・着地サイズのままミニプレーヤーへ差し替え
+            // （同一位置でのクロスフェードのみで、跳びは出ない）
+            self.presentedVideo = nil
         }
     }
 
     /// ミニプレーヤーを閉じて再生終了
     func close() {
+        minimizeTask?.cancel()
+        isMinimizing = false
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
             presentedVideo = nil
             currentVideo = nil
+            miniBaseOffset = .zero
+            pageDragProgress = 0
         }
         player.stop()
     }
@@ -707,6 +746,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             completionHandler: @escaping (Bool) -> Void) {
         Task { @MainActor in
             if restorePresentedOnPiPStop, let video = currentVideo {
+                pageDragProgress = 0
                 presentedVideo = video
             }
             completionHandler(true)
@@ -1299,9 +1339,14 @@ struct PlayerView: View {
         // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
         // 下がったプレーヤーが枠の外で切り取られて、フェード中の
         // コンテンツに隠れたように見えていた
-        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
+        // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）
+        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 12))
         .scaleEffect(playerScale, anchor: .top)
         .offset(x: playerOffsetX, y: playerOffsetY)
+        // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる
+        .shadow(color: .black.opacity(0.6 * Double(session.pageDragProgress)),
+                radius: 12 * session.pageDragProgress,
+                y: 4 * session.pageDragProgress)
         .overlay(alignment: .top) {
             if isBoosting {
                 BoostPillView()
@@ -1344,6 +1389,7 @@ struct PlayerView: View {
         let screenW = UIScreen.main.bounds.width
         // ミニプレーヤーは右端から10pt、中心はそこから幅の半分
         let miniCenterX = screenW - 10 - miniSize.width / 2
+            + session.miniBaseOffset.width
         return session.pageDragProgress * (miniCenterX - screenW / 2)
     }
 
@@ -1355,6 +1401,7 @@ struct PlayerView: View {
         // scaleEffect(anchor:.top)なので上端基準。ミニプレーヤーは
         // 下端セーフエリアから58pt上に置かれている（RootView）
         let miniTop = screen.height - safe.bottom - 58 - miniSize.height
+            + session.miniBaseOffset.height
         let startTop = safe.top
         return session.pageDragProgress * (miniTop - startTop)
             - fullscreenPull * 60
@@ -1811,37 +1858,15 @@ struct FullscreenPlayerView: View {
     }
 }
 
-/// ミニプレーヤー⇔動画ページで映像部分だけを連続させる matched geometry。
-/// タイトル等の下部コンテンツはスケールさせず、ページ側のフェードで処理する。
-struct PlayerMatchedGeometry: ViewModifier {
-    var namespace: Namespace.ID?
-    /// 両方が階層に残るため、表示中の側だけを source にする
-    /// （両方 source だと遷移が跳ぶ）
-    var isSource: Bool = true
-
-    func body(content: Content) -> some View {
-        if let namespace {
-            content.matchedGeometryEffect(id: "ytlite-player",
-                                          in: namespace,
-                                          isSource: isSource)
-        } else {
-            content
-        }
-    }
-}
-
 /// フローティングミニプレーヤー（公式現行方式：左上再生/一時停止、右上閉じる、下端赤プログレス）
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
-    var namespace: Namespace.ID? = nil
-    /// スナップ済み位置（右下基準のオフセット）。四隅に吸着する
-    @State private var baseOffset: CGSize = .zero
+    /// スナップ済み位置はsession.miniBaseOffset（遷移の着地／起点と共有）
     @State private var dragOffset: CGSize = .zero
 
-    init(session: PlaybackSession, namespace: Namespace.ID? = nil) {
+    init(session: PlaybackSession) {
         _controller = ObservedObject(wrappedValue: session.player)
-        self.namespace = namespace
     }
 
     var body: some View {
@@ -1883,8 +1908,6 @@ struct MiniPlayerView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { session.open(video, fromMini: true) }
-                .modifier(PlayerMatchedGeometry(namespace: namespace,
-                                              isSource: session.showsMiniPlayer))
 
                 // 赤プログレスライン
                 GeometryReader { geo in
@@ -1901,8 +1924,8 @@ struct MiniPlayerView: View {
             .cornerRadius(12)
             .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
             .clipped()
-            .offset(CGSize(width: baseOffset.width + dragOffset.width,
-                           height: baseOffset.height + dragOffset.height))
+            .offset(CGSize(width: session.miniBaseOffset.width + dragOffset.width,
+                           height: session.miniBaseOffset.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
@@ -1923,7 +1946,7 @@ struct MiniPlayerView: View {
                                > abs(value.translation.width) {
                             session.close()
                             dragOffset = .zero
-                            baseOffset = .zero
+                            session.miniBaseOffset = .zero
                             return
                         }
                         // 四隅スナップ（右下が原点）
@@ -1932,10 +1955,10 @@ struct MiniPlayerView: View {
                         let miniHeight: CGFloat = 240 * 9 / 16 + 2.5
                         let leftX = -(screen.width - miniWidth - 20)
                         let topY = -(screen.height - miniHeight - 58 - 70)
-                        let targetX = baseOffset.width + value.translation.width
-                        let targetY = baseOffset.height + value.translation.height
+                        let targetX = session.miniBaseOffset.width + value.translation.width
+                        let targetY = session.miniBaseOffset.height + value.translation.height
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                            baseOffset = CGSize(
+                            session.miniBaseOffset = CGSize(
                                 width: targetX < leftX / 2 ? leftX : 0,
                                 height: targetY < topY / 2 ? topY : 0)
                             dragOffset = .zero

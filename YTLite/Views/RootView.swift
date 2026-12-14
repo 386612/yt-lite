@@ -9,7 +9,6 @@ struct RootView: View {
     @State private var showCreateSheet = false
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
-    @Namespace private var playerNamespace
     @Environment(\.scenePhase) private var scenePhase
 
     private var tabSelection: Binding<Int> {
@@ -53,13 +52,13 @@ struct RootView: View {
             .toolbarBackground(YTColor.background, for: .tabBar)
             .toolbarBackground(.visible, for: .tabBar)
 
-            // ミニプレーヤーは動画ページ表示中も階層に残す（matched geometry の
-            // 起点として映像だけが連続拡大/縮小する。表示中は透明＋操作無効）。
-            // 動画ページ（zIndex 10）より手前に置く：最小化遷移中は
-            // フェードアウト中の動画ページのコンテンツが、縮小中の
-            // プレーヤー（こちら側）に被って隠れてしまうため
+            // ミニプレーヤーは動画ページ表示中も階層に残す（表示中は
+            // 透明＋操作無効）。最小化・拡大は動画ページ側プレーヤー自体が
+            // 進行度補間で実位置まで移動し、着地でこちらへ差し替わる。
+            // 動画ページ（zIndex 10）より手前に置く：差し替えの
+            // クロスフェード中にフェードアウト側へ被って隠れないため
             if session.currentVideo != nil {
-                MiniPlayerView(session: session, namespace: playerNamespace)
+                MiniPlayerView(session: session)
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
                     .opacity(session.showsMiniPlayer ? 1 : 0)
@@ -71,7 +70,7 @@ struct RootView: View {
             // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
             // ミニプレーヤーとの拡大/縮小が自然につながる）
             if let video = session.presentedVideo {
-                VideoPageContainer(video: video, namespace: playerNamespace)
+                VideoPageContainer(video: video)
                     .environmentObject(session)
                     // 背景はVideoView側の1枚だけ（ここにも重ねると
                     // フェードしても黒が残り、裏のフィードが透けない）
@@ -189,13 +188,12 @@ extension RootView {
 /// 自前スタックなら動画ページの下にフィードがそのまま存在し続ける。
 struct VideoPageContainer: View {
     let video: VideoItem
-    var namespace: Namespace.ID? = nil
     @EnvironmentObject private var session: PlaybackSession
     @State private var path: [Route] = []
 
     var body: some View {
         ZStack {
-            VideoView(video: video, path: $path, namespace: namespace)
+            VideoView(video: video, path: $path)
                 .id(video.id)
 
             ForEach(Array(path.enumerated()), id: \.offset) { index, route in
