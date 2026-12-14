@@ -124,6 +124,12 @@ struct HomeView: View {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
+        } else if videos.isEmpty && !isLoading {
+            Spacer()
+            ErrorStateView(message: errorMessage ?? "動画を取得できませんでした。") {
+                Task { await load() }
+            }
+            Spacer()
         } else if let errorMessage, videos.isEmpty {
             Spacer()
             ErrorStateView(message: errorMessage) {

@@ -69,13 +69,20 @@ struct InnerTubeData {
         // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
         // 空なら検索フィードにフォールバックする。
         let hasOAuth = !Settings.oauthAccessToken.isEmpty
-        let page = try await feed(browseID: "FEwhat_to_watch",
-                                  continuation: continuation,
-                                  authenticated: hasOAuth)
-        if page.videos.isEmpty && continuation == nil {
-            return try await search(query: "人気動画")
+        do {
+            let page = try await feed(browseID: "FEwhat_to_watch",
+                                      continuation: continuation,
+                                      authenticated: hasOAuth)
+            if page.videos.isEmpty && continuation == nil {
+                return try await search(query: "人気動画")
+            }
+            return page
+        } catch {
+            if continuation == nil {
+                return try await search(query: "人気動画")
+            }
+            throw error
         }
-        return page
     }
 
     func subscriptions(continuation: String? = nil) async throws -> FeedPage {

@@ -621,6 +621,7 @@ struct FullscreenPlayerView: View {
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
+    @State private var dragOffset: CGSize = .zero
 
     init(session: PlaybackSession) {
         _controller = ObservedObject(wrappedValue: session.player)
@@ -697,6 +698,26 @@ struct MiniPlayerView: View {
             .cornerRadius(12)
             .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
             .clipped()
+            .offset(dragOffset)
+            .opacity(1.0 - min(max(dragOffset.height, 0) / 220.0, 0.7))
+            // スワイプで閉じる（下方向 or 横方向、公式方式）
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        dragOffset = CGSize(
+                            width: value.translation.width,
+                            height: max(value.translation.height, 0))
+                    }
+                    .onEnded { value in
+                        if value.translation.height > 60
+                            || abs(value.translation.width) > 90 {
+                            session.close()
+                        }
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            dragOffset = .zero
+                        }
+                    }
+            )
         }
     }
 
