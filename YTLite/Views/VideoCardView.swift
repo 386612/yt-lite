@@ -3,7 +3,7 @@ import SwiftUI
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
-    var onChannelTap: (() -> Void)? = nil
+    var onChannelTap: ((String) -> Void)? = nil
     @ObservedObject private var avatarStore = AvatarStore.shared
 
     var body: some View {
@@ -48,17 +48,25 @@ struct VideoCardView: View {
     private var infoRow: some View {
         HStack(alignment: .top, spacing: 12) {
             Button {
-                onChannelTap?()
+                let resolved = avatarStore.resolvedChannelID(
+                    videoID: video.id, channelID: video.channelID)
+                // 不正なIDで遷移すると400になるため、有効な場合のみ
+                if ITParse.isValidChannelID(resolved) {
+                    onChannelTap?(resolved)
+                }
             } label: {
                 AvatarView(
                     url: video.channelAvatarURL
-                        ?? avatarStore.avatarURL(for: video.channelID),
+                        ?? avatarStore.avatarURL(
+                            for: avatarStore.resolvedChannelID(
+                                videoID: video.id, channelID: video.channelID)),
                     size: 36,
                     initial: video.channelTitle
                 )
                 .onAppear {
                     if video.channelAvatarURL == nil {
-                        avatarStore.request(video.channelID)
+                        avatarStore.request(videoID: video.id,
+                                            channelID: video.channelID)
                     }
                 }
             }

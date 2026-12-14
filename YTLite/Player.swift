@@ -448,6 +448,7 @@ struct PlayerGestureLayer: View {
     @Binding var isBoosting: Bool
     var onToggleControls: () -> Void
     var onSwipeDown: (() -> Void)? = nil
+    var onSwipeUp: (() -> Void)? = nil
 
     @State private var accumulatedSeek: Double = 0
     @State private var seekResetTask: Task<Void, Never>? = nil
@@ -512,13 +513,15 @@ struct PlayerGestureLayer: View {
                         }
                     }
             )
-            // 下スワイプ（ミニプレーヤーへ / 全画面を閉じる）
+            // 上スワイプで全画面 / 下スワイプで最小化・全画面解除（公式方式）
             .simultaneousGesture(
                 DragGesture(minimumDistance: 40)
                     .onEnded { value in
-                        if value.translation.height > 70,
-                           abs(value.translation.height)
-                            > abs(value.translation.width) * 1.5 {
+                        guard abs(value.translation.height)
+                                > abs(value.translation.width) * 1.5 else { return }
+                        if value.translation.height < -70 {
+                            onSwipeUp?()
+                        } else if value.translation.height > 70 {
                             onSwipeDown?()
                         }
                     }
@@ -578,7 +581,8 @@ struct PlayerView: View {
                         showControls.toggle()
                     }
                 },
-                onSwipeDown: { onMinimize?() }
+                onSwipeDown: { onMinimize?() },
+                onSwipeUp: { showFullscreen = true }
             )
 
             if let danmakuOverlay {
@@ -1033,16 +1037,32 @@ struct FullscreenPlayerView: View {
     }
 }
 
+/// ミニプレーヤー⇔動画ページで映像部分だけを連続させる matched geometry。
+/// タイトル等の下部コンテンツはスケールさせず、ページ側のフェードで処理する。
+struct PlayerMatchedGeometry: ViewModifier {
+    var namespace: Namespace.ID?
+
+    func body(content: Content) -> some View {
+        if let namespace {
+            content.matchedGeometryEffect(id: "ytlite-player", in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
 /// フローティングミニプレーヤー（公式現行方式：左上再生/一時停止、右上閉じる、下端赤プログレス）
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
+    var namespace: Namespace.ID? = nil
     /// スナップ済み位置（右下基準のオフセット）。四隅に吸着する
     @State private var baseOffset: CGSize = .zero
     @State private var dragOffset: CGSize = .zero
 
-    init(session: PlaybackSession) {
+    init(session: PlaybackSession, namespace: Namespace.ID? = nil) {
         _controller = ObservedObject(wrappedValue: session.player)
+        self.namespace = namespace
     }
 
     var body: some View {
@@ -1082,6 +1102,7 @@ struct MiniPlayerView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { session.open(video) }
+                .modifier(PlayerMatchedGeometry(namespace: namespace))
 
                 // 赤プログレスライン
                 GeometryReader { geo in

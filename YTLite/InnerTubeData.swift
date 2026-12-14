@@ -457,12 +457,20 @@ enum ITParse {
     static func channelID(in node: Any?) -> String? {
         var found: String?
         walk(node) { d in
-            if found == nil, let browse = dict(d["browseEndpoint"]),
+            guard found == nil else { return }
+            if let browse = dict(d["browseEndpoint"]),
                let id = string(browse["browseId"]), id.hasPrefix("UC") {
+                found = id
+            } else if let id = string(d["channelId"]) ?? string(d["browseId"]),
+                      id.hasPrefix("UC") {
                 found = id
             }
         }
         return found
+    }
+
+    static func isValidChannelID(_ id: String) -> Bool {
+        id.hasPrefix("UC") && id.count >= 20
     }
 
     // MARK: 動画リスト収集
@@ -518,11 +526,14 @@ enum ITParse {
         let title = text(r["title"]) ?? text(r["headline"]) ?? ""
         let ownerNode = r["ownerText"] ?? r["shortBylineText"] ?? r["longBylineText"]
         let channelTitle = text(ownerNode) ?? ""
-        let channelID = channelID(in: ownerNode) ?? ""
+        // ownerTextに無い場合はレンダラー全体から拾う
+        // （MWEBのchannelThumbnail内navigationEndpoint等）
+        let channelID = channelID(in: ownerNode) ?? channelID(in: r) ?? ""
         // MWEB形式は channelThumbnail にアバターが直接入る（別途取得が不要になる）
         let avatarNode = findValue(in: r["channelThumbnailSupportedRenderers"],
                                    key: "thumbnail")
             ?? findValue(in: r["channelThumbnail"], key: "thumbnail")
+            ?? r["channelThumbnail"]
         let durationText = text(r["lengthText"])
         let viewText = text(r["viewCountText"]) ?? text(r["shortViewCountText"])
 
@@ -1130,7 +1141,24 @@ extension InnerTubeData {
 
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
     /// チャンネルアバターだけ取得（登録チャンネルの上部行用）
+    /// 動画IDからチャンネルIDを解決（tile形式等でchannelIDが取れない場合）。
+    /// oEmbedのauthor_url(@handle) → resolve_urlでUC...に変換する。
+    func channelID(forVideo videoID: String) async -> String? {
+        let oembed = "https://www.youtube.com/oembed?url="
+            + "https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(videoID)&format=json"
+        guard let url = URL(string: oembed),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let authorURL = json["author_url"] as? String,
+              let resolved = try? await post("navigation/resolve_url",
+                                             body: ["url": authorURL],
+                                             lightweight: true)
+        else { return nil }
+        return ITParse.channelID(in: resolved)
+    }
+
     func channelAvatar(id: String) async -> URL? {
+        guard ITParse.isValidChannelID(id) else { return nil }
         // トップ取得は実測5.5MB/2.3sと重い。動画タブ指定で1.4MB/1.3sに抑える
         // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
         guard let json = try? await post("browse", body: [

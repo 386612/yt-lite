@@ -183,8 +183,8 @@ struct SubscriptionsView: View {
                     channelAvatarRow
                     filterChipsRow
                     ForEach(filteredVideos) { video in
-                        VideoCardView(video: video) {
-                            path.append(.channel(video.channelID))
+                        VideoCardView(video: video) { channelID in
+                            path.append(.channel(channelID))
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { session.open(video) }
@@ -569,7 +569,11 @@ struct SubscribedChannelsView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
                             .contentShape(Rectangle())
-                            .onTapGesture { path.append(.channel(channel.id)) }
+                             .onTapGesture {
+                                if ITParse.isValidChannelID(channel.id) {
+                                    path.append(.channel(channel.id))
+                                }
+                            }
                         }
                     }
                 }
@@ -708,7 +712,8 @@ struct NotificationsView: View {
                 session.open(VideoItem(id: videoID, title: "",
                                        channelID: notification.channelID ?? "",
                                        channelTitle: ""))
-            } else if let channelID = notification.channelID {
+            } else if let channelID = notification.channelID,
+                      ITParse.isValidChannelID(channelID) {
                 path.append(.channel(channelID))
             }
         }

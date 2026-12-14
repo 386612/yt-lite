@@ -9,6 +9,7 @@ struct RootView: View {
     @State private var showCreateSheet = false
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
+    @Namespace private var playerNamespace
 
     private var tabSelection: Binding<Int> {
         Binding(
@@ -48,26 +49,26 @@ struct RootView: View {
             }
             .tint(YTColor.primaryText)
 
-            if session.showsMiniPlayer {
-                MiniPlayerView(session: session)
+            // ミニプレーヤーは動画ページ表示中も階層に残す（matched geometry の
+            // 起点として映像だけが連続拡大/縮小する。表示中は透明＋操作無効）
+            if session.currentVideo != nil {
+                MiniPlayerView(session: session, namespace: playerNamespace)
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
-                    // 動画ページが縮小して重なる間、下に居座ることで
-                    // 映像が途切れず繋がって見える（フェードしない）
+                    .opacity(session.showsMiniPlayer ? 1 : 0)
+                    .allowsHitTesting(session.showsMiniPlayer)
                     .transition(.identity)
             }
 
             // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
             // ミニプレーヤーとの拡大/縮小が自然につながる）
             if let video = session.presentedVideo {
-                VideoPageContainer(video: video)
+                VideoPageContainer(video: video, namespace: playerNamespace)
                     .environmentObject(session)
                     .background(YTColor.background)
-                    // ミニプレーヤー（幅240）の位置・大きさから映像が
-                    // 連続して拡大/縮小する。フェードを混ぜると繋がって
-                    // 見えないため scale+offset のみ。倍率は 240/画面幅 相当。
-                    .transition(.scale(scale: 0.62, anchor: .bottomTrailing)
-                        .combined(with: .offset(x: -10, y: -58)))
+                    // ページ全体はスケールしない。映像は matched geometry で
+                    // ミニプレーヤーと連続し、タイトル等はフェードで出入りする
+                    .transition(.opacity)
                     .zIndex(10)
             }
         }
@@ -95,11 +96,12 @@ struct RootView: View {
 /// 動画ページのコンテナ（自前のNavigationStackでチャンネル等へ遷移）
 struct VideoPageContainer: View {
     let video: VideoItem
+    var namespace: Namespace.ID? = nil
     @State private var path: [Route] = []
 
     var body: some View {
         NavigationStack(path: $path) {
-            VideoView(video: video, path: $path)
+            VideoView(video: video, path: $path, namespace: namespace)
                 .id(video.id)
                 .navigationDestination(for: Route.self) { route in
                     RouteDestination(route: route, path: $path)

@@ -74,18 +74,54 @@ struct CachedImage: View {
 final class AvatarStore: ObservableObject {
     static let shared = AvatarStore()
     @Published private(set) var urls: [String: URL] = [:]
+    /// 動画ID→チャンネルID（tile形式等でchannelIDが取れなかった動画用、永続化）
+    @Published private(set) var channelIDByVideo: [String: String] = [:]
     private var requested = Set<String>()
+    private var requestedVideos = Set<String>()
     private var queue: [String] = []
     private var activeCount = 0
     private let maxConcurrent = 4
     private let api = InnerTubeData()
     private static let defaultsKey = "ytlite.avatarURLs"
 
+    private static let videoChannelKey = "ytlite.videoChannelIDs"
+
     init() {
         if let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey)
             as? [String: String] {
             urls = saved.compactMapValues { URL(string: $0) }
         }
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.videoChannelKey)
+            as? [String: String] {
+            channelIDByVideo = saved
+        }
+    }
+
+    /// カード用: channelIDが空なら動画IDから解決してアバターまで取る
+    func request(videoID: String, channelID: String) {
+        if ITParse.isValidChannelID(channelID) {
+            request(channelID)
+            return
+        }
+        if let resolved = channelIDByVideo[videoID] {
+            request(resolved)
+            return
+        }
+        guard !requestedVideos.contains(videoID) else { return }
+        requestedVideos.insert(videoID)
+        Task {
+            if let resolved = await api.channelID(forVideo: videoID) {
+                channelIDByVideo[videoID] = resolved
+                UserDefaults.standard.set(channelIDByVideo,
+                                          forKey: Self.videoChannelKey)
+                request(resolved)
+            }
+        }
+    }
+
+    func resolvedChannelID(videoID: String, channelID: String) -> String {
+        ITParse.isValidChannelID(channelID)
+            ? channelID : (channelIDByVideo[videoID] ?? "")
     }
 
     func avatarURL(for channelID: String) -> URL? {
@@ -93,7 +129,7 @@ final class AvatarStore: ObservableObject {
     }
 
     func request(_ channelID: String) {
-        guard !channelID.isEmpty, urls[channelID] == nil,
+        guard ITParse.isValidChannelID(channelID), urls[channelID] == nil,
               !requested.contains(channelID) else { return }
         requested.insert(channelID)
         queue.append(channelID)

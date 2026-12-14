@@ -252,6 +252,12 @@ struct ChannelView: View {
     }
 
     private func load(tab: ChannelTab) async {
+        // 不正なIDでbrowseすると400になるため、ここで止める
+        guard ITParse.isValidChannelID(channelID) else {
+            isLoading = false
+            errorMessage = "チャンネル情報を取得できませんでした。"
+            return
+        }
         isLoading = true
         errorMessage = nil
         continuation = nil

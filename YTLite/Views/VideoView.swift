@@ -4,6 +4,7 @@ import SwiftUI
 struct VideoView: View {
     let video: VideoItem
     @Binding var path: [Route]
+    var namespace: Namespace.ID? = nil
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var detail: VideoItem?
@@ -44,6 +45,7 @@ struct VideoView: View {
                                                  player: session.player))
                     : nil
             )
+            .modifier(PlayerMatchedGeometry(namespace: namespace))
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     titleBlock
@@ -140,7 +142,7 @@ struct VideoView: View {
     private var channelRow: some View {
         HStack(spacing: 10) {
             Button {
-                if !current.channelID.isEmpty {
+                if ITParse.isValidChannelID(current.channelID) {
                     path.append(.channel(current.channelID))
                 }
             } label: {

@@ -147,8 +147,8 @@ struct HomeView: View {
                 LazyVStack(spacing: 6) {
                     Color.clear.frame(height: 1).id("home-top")
                     ForEach(videos) { video in
-                        VideoCardView(video: video) {
-                            path.append(.channel(video.channelID))
+                        VideoCardView(video: video) { channelID in
+                            path.append(.channel(channelID))
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { session.open(video) }
