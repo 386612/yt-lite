@@ -949,7 +949,7 @@ struct PlayerView: View {
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
                         fullscreenPull = 0
-                        session.pageDragProgress = min(height / 320, 1)
+                        session.pageDragProgress = min(height / 460, 1)
                     } else {
                         // 上プル: 全画面へ指追従で拡大
                         session.pageDragProgress = 0
@@ -1115,7 +1115,7 @@ struct PlayerView: View {
         .contentShape(Rectangle())
         // 指追従遷移: 下ドラッグで縮小して下がり、上プルで拡大して上がる
         .scaleEffect(playerScale, anchor: .top)
-        .offset(y: playerOffsetY)
+        .offset(x: playerOffsetX, y: playerOffsetY)
         .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
         .overlay(alignment: .top) {
             if isBoosting {
@@ -1141,14 +1141,38 @@ struct PlayerView: View {
         }
     }
 
+    /// ミニプレーヤーの寸法（MiniPlayerViewの幅240＋プログレス線）
+    private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0 + 2.5) }
+
     private var playerScale: CGFloat {
-        let minimize = CGFloat(1.0) - session.pageDragProgress * 0.38
+        // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する
+        let screenW = UIScreen.main.bounds.width
+        let target = miniSize.width / screenW
+        let minimize = CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
         let fullscreen = 1 + fullscreenPull * 0.12
         return minimize * fullscreen
     }
 
+    /// 進行度1でプレーヤーがミニプレーヤーの位置（右下・タブバー上）に
+    /// 正確に重なるオフセット。途中で隠れたり、着地で跳んだりしない。
+    private var playerOffsetX: CGFloat {
+        let screenW = UIScreen.main.bounds.width
+        // ミニプレーヤーは右端から10pt、中心はそこから幅の半分
+        let miniCenterX = screenW - 10 - miniSize.width / 2
+        return session.pageDragProgress * (miniCenterX - screenW / 2)
+    }
+
     private var playerOffsetY: CGFloat {
-        session.pageDragProgress * 300 - fullscreenPull * 60
+        let screen = UIScreen.main.bounds
+        let safe = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+        // scaleEffect(anchor:.top)なので上端基準。ミニプレーヤーは
+        // 下端セーフエリアから58pt上に置かれている（RootView）
+        let miniTop = screen.height - safe.bottom - 58 - miniSize.height
+        let startTop = safe.top
+        return session.pageDragProgress * (miniTop - startTop)
+            - fullscreenPull * 60
     }
 
     private func toggleControls() {

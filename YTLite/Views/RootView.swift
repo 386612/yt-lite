@@ -157,19 +157,92 @@ extension RootView {
     }
 }
 
-/// 動画ページのコンテナ（自前のNavigationStackでチャンネル等へ遷移）
+/// 動画ページのコンテナ（チャンネル等への遷移は自前スタック）。
+/// NavigationStackで包むと、push遷移で下が透けないようSwiftUIが
+/// 各画面のホスティングビューに不透明背景を敷くため、下ドラッグで
+/// ページ背景を透明化しても黒が残り、裏のフィードが透けなかった。
+/// 自前スタックなら動画ページの下にフィードがそのまま存在し続ける。
 struct VideoPageContainer: View {
     let video: VideoItem
     var namespace: Namespace.ID? = nil
     @State private var path: [Route] = []
 
     var body: some View {
-        NavigationStack(path: $path) {
+        ZStack {
             VideoView(video: video, path: $path, namespace: namespace)
                 .id(video.id)
-                .navigationDestination(for: Route.self) { route in
-                    RouteDestination(route: route, path: $path)
+
+            ForEach(Array(path.enumerated()), id: \.offset) { index, route in
+                RoutePage(route: route, path: $path)
+                    .zIndex(Double(index + 1))
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .animation(.easeInOut(duration: 0.28), value: path.count)
+    }
+}
+
+/// 自前スタックで開くページ（戻るボタン＋タイトルバー付き、不透明背景）
+struct RoutePage: View {
+    let route: Route
+    @Binding var path: [Route]
+
+    private var title: String {
+        switch route {
+        case .channel: return ""
+        case .notifications: return "通知"
+        case .playlist(_, let title): return title
+        case .history: return "履歴"
+        case .downloads: return "オフライン"
+        case .subscribedChannels: return "登録チャンネル"
+        }
+    }
+
+    private var isChannel: Bool {
+        if case .channel = route { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !isChannel {
+                HStack(spacing: 12) {
+                    backButton
+                    Text(title)
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                        .lineLimit(1)
+                    Spacer()
                 }
+                .padding(.horizontal, 12)
+                .frame(height: 48)
+                .background(YTColor.background)
+            }
+            RouteDestination(route: route, path: $path)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(YTColor.background)
+        .overlay(alignment: .topLeading) {
+            // チャンネルページは公式同様バナー上に丸い戻るボタン
+            if isChannel {
+                backButton
+                    .padding(12)
+                    .background(Circle().fill(Color.black.opacity(0.55)))
+                    .padding(.leading, 8)
+                    .padding(.top, 8)
+            }
+        }
+    }
+
+    private var backButton: some View {
+        Button {
+            if !path.isEmpty { path.removeLast() }
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.body.bold())
+                .foregroundColor(isChannel ? .white : YTColor.primaryText)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
         }
     }
 }
