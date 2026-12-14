@@ -73,48 +73,45 @@ struct InnerTubeData {
 
     func home(continuation: String? = nil,
               source: String? = nil) async throws -> FeedPage {
-        // OAuth ログイン時は TV 文脈のホーム（個人向け）。
-        // ゲストの FEwhat_to_watch は履歴が無いと空（「まずは検索」表示）になるため、
-        // 空なら検索フィードにフォールバックする。
-        do {
-            // ログイン時はTV文脈ホーム（個人向け）をまず試す。
-            // tileパース修正後はタイトル/サムネ/チャンネル名が取れる想定。
-            // 空ならゲスト→検索フィードへフォールバック。
-            // continuation は取得元と同じ文脈で使う（TVトークンをゲストで使うと止まる）
-            if continuation != nil, source == "tv" {
-                let tvPage = try await feed(browseID: "FEwhat_to_watch",
-                                            continuation: continuation,
-                                            authenticated: true)
-                return FeedPage(videos: tvPage.videos.filter { !$0.title.isEmpty },
-                                continuation: tvPage.continuation,
-                                continuationSource: "tv")
-            }
-            if Settings.isLoggedIn && continuation == nil,
-               let tvPage = try? await feed(browseID: "FEwhat_to_watch",
-                                            continuation: nil,
-                                            authenticated: true) {
-                let usable = tvPage.videos.filter { !$0.title.isEmpty }
-                if !usable.isEmpty {
-                    return FeedPage(videos: usable,
-                                    continuation: tvPage.continuation,
-                                    continuationSource: "tv")
-                }
-            }
-            let page = try await feed(browseID: "FEwhat_to_watch",
-                                      continuation: continuation,
-                                      authenticated: false)
-            let usable = page.videos.filter { !$0.title.isEmpty }
-            if usable.isEmpty && continuation == nil {
-                return try await search(query: "人気動画")
-            }
-            return FeedPage(videos: usable, continuation: page.continuation,
-                            continuationSource: "guest")
-        } catch {
-            if continuation == nil {
-                return try await search(query: "人気動画")
-            }
-            throw error
+        // 前回成功した取得元を覚えて、無駄なフォールバック連鎖を省く。
+        // 実測(2026-12-14 VM): guest browse 0.5s(空) / search 1.3s・1.1MB。
+        // ゲストの FEwhat_to_watch は空が確定しているので最初から検索へ。
+        let lastSourceKey = "ytlite.homeSource"
+        if continuation != nil, source == "tv" {
+            let tvPage = try await feed(browseID: "FEwhat_to_watch",
+                                        continuation: continuation,
+                                        authenticated: true)
+            return FeedPage(videos: tvPage.videos.filter { !$0.title.isEmpty },
+                            continuation: tvPage.continuation,
+                            continuationSource: "tv")
         }
+        if continuation == nil {
+            let last = UserDefaults.standard.string(forKey: lastSourceKey)
+            if Settings.isLoggedIn && last != "search" {
+                if let tvPage = try? await feed(browseID: "FEwhat_to_watch",
+                                                continuation: nil,
+                                                authenticated: true) {
+                    let usable = tvPage.videos.filter { !$0.title.isEmpty }
+                    if !usable.isEmpty {
+                        UserDefaults.standard.set("tv", forKey: lastSourceKey)
+                        return FeedPage(videos: usable,
+                                        continuation: tvPage.continuation,
+                                        continuationSource: "tv")
+                    }
+                }
+                UserDefaults.standard.set("search", forKey: lastSourceKey)
+            }
+            // ゲスト / TVが空だった場合は検索フィード直行
+            // （従来の guest browse 0.5s 分の空振りを削除）
+            return try await search(query: "人気動画")
+        }
+        // continuation（guest/search以外）: 従来経路
+        let page = try await feed(browseID: "FEwhat_to_watch",
+                                  continuation: continuation,
+                                  authenticated: false)
+        return FeedPage(videos: page.videos.filter { !$0.title.isEmpty },
+                        continuation: page.continuation,
+                        continuationSource: "guest")
     }
 
     func subscriptions(continuation: String? = nil) async throws -> FeedPage {
@@ -358,9 +355,12 @@ enum ITParse {
         } else if let a = node as? [Any] {
             candidates = a.compactMap { dict($0) }
         }
-        let best = candidates.max {
+        // 最大サイズは重いので幅720以下で最大のものを選ぶ（無ければ最小の上位）
+        let sorted = candidates.sorted {
             (($0["width"] as? Int) ?? 0) < (($1["width"] as? Int) ?? 0)
         }
+        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 720 }
+            ?? sorted.first
         guard var urlText = string(best?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }
         return URL(string: urlText)
@@ -1046,7 +1046,10 @@ extension InnerTubeData {
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
     /// チャンネルアバターだけ取得（登録チャンネルの上部行用）
     func channelAvatar(id: String) async -> URL? {
-        guard let json = try? await post("browse", body: ["browseId": id]) else { return nil }
+        // トップ取得は実測5.5MB/2.3sと重い。動画タブ指定で1.4MB/1.3sに抑える
+        guard let json = try? await post("browse", body: [
+            "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
+        ]) else { return nil }
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }

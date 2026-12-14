@@ -48,6 +48,11 @@ struct ShortsView: View {
                                           player: player,
                                           isCurrent: short.id == currentID)
                                 .containerRelativeFrame([.horizontal, .vertical])
+                                .scrollTransition(.interactive) { content, phase in
+                                    content
+                                        .opacity(phase.isIdentity ? 1 : 0.55)
+                                        .scaleEffect(phase.isIdentity ? 1 : 0.96)
+                                }
                                 .id(short.id)
                                 .onAppear {
                                     // 末尾3件で先読みしてスワイプを止めない

@@ -51,10 +51,12 @@ struct CachedImage: View {
         Group {
             if let image {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+                    .transition(.opacity)
             } else {
                 Color.clear
             }
         }
+        .animation(.easeOut(duration: 0.25), value: image != nil)
         .task(id: url) {
             guard let url else { image = nil; return }
             if let hit = ImageCache.shared.cached(url) {
@@ -75,7 +77,7 @@ final class AvatarStore: ObservableObject {
     private var requested = Set<String>()
     private var queue: [String] = []
     private var activeCount = 0
-    private let maxConcurrent = 8
+    private let maxConcurrent = 4
     private let api = InnerTubeData()
     private static let defaultsKey = "ytlite.avatarURLs"
 
@@ -99,7 +101,9 @@ final class AvatarStore: ObservableObject {
     }
 
     func requestAll(_ channelIDs: [String]) {
-        for id in channelIDs { request(id) }
+        // 先頭だけ先読み（残りはカード表示時の request で取る）。
+        // アバター取得は1件1.4MB級なので一斉取得は回線を圧迫する
+        for id in channelIDs.prefix(12) { request(id) }
     }
 
     private func pump() {

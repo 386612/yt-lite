@@ -6,7 +6,7 @@ struct HomeView: View {
     @Binding var selectedTab: Int
     @EnvironmentObject private var session: PlaybackSession
     @State private var account: AccountInfo?
-    @State private var videos: [VideoItem] = []
+    @State private var videos: [VideoItem] = FeedCache.load("home")
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var selectedChip = "すべて"
@@ -49,7 +49,8 @@ struct HomeView: View {
                 SearchView(path: $path)
             }
             .task {
-                if videos.isEmpty { await load() }
+                // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
+                await load()
                 if account == nil { account = await api.account() }
             }
         }
@@ -98,7 +99,9 @@ struct HomeView: View {
             HStack(spacing: 8) {
                 ForEach(chips, id: \.name) { chip in
                     Button {
-                        selectedChip = chip.name
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                            selectedChip = chip.name
+                        }
                         Task { await load() }
                     } label: {
                         Text(chip.name)
@@ -174,13 +177,18 @@ struct HomeView: View {
     }
 
     private func load() async {
-        isLoading = true
+        if videos.isEmpty { isLoading = true }
         errorMessage = nil
         continuation = nil
         continuationSource = nil
         do {
             let page = try await fetchPage(continuation: nil)
-            videos = page.videos
+            withAnimation(.easeOut(duration: 0.3)) {
+                videos = page.videos
+            }
+            if selectedChip == "すべて" {
+                FeedCache.save("home", page.videos)
+            }
             continuation = page.continuation
             continuationSource = page.continuationSource
             AvatarStore.shared.requestAll(

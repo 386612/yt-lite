@@ -122,7 +122,7 @@ enum Settings {
 // ローカライズ済みで返すため、*Text 項目を優先して表示する。
 // 数値項目は取れた場合のフォールバック用。
 
-struct VideoItem: Identifiable, Hashable {
+struct VideoItem: Identifiable, Hashable, Codable {
     var id: String
     var title: String
     var channelID: String
@@ -262,5 +262,23 @@ struct Chapter: Identifiable, Hashable {
         // 公式は先頭が0:00で複数ある場合のみチャプターとして扱う
         guard chapters.count >= 2, chapters.first?.start == 0 else { return [] }
         return chapters
+    }
+}
+
+
+/// フィード先頭ページの永続キャッシュ（起動直後に前回分を即表示し、裏で更新する）
+enum FeedCache {
+    static func load(_ key: String) -> [VideoItem] {
+        guard let data = UserDefaults.standard.data(forKey: "ytlite.feedCache.\(key)"),
+              let videos = try? JSONDecoder().decode([VideoItem].self, from: data)
+        else { return [] }
+        return videos
+    }
+
+    static func save(_ key: String, _ videos: [VideoItem]) {
+        let head = Array(videos.prefix(20))
+        if let data = try? JSONEncoder().encode(head) {
+            UserDefaults.standard.set(data, forKey: "ytlite.feedCache.\(key)")
+        }
     }
 }

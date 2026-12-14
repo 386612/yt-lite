@@ -366,25 +366,33 @@ final class PlaybackSession: ObservableObject {
         } else if player.currentVideoID == nil {
             player.load(videoID: video.id)
         }
-        presentedVideo = video
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            presentedVideo = video
+        }
     }
 
     /// ダウンロード済みファイルを開く
     func openLocal(video: VideoItem, fileURL: URL) {
         currentVideo = video
         player.loadFile(url: fileURL, videoID: video.id)
-        presentedVideo = video
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            presentedVideo = video
+        }
     }
 
     /// 動画ページを閉じてミニプレーヤーへ
     func minimize() {
-        presentedVideo = nil
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            presentedVideo = nil
+        }
     }
 
     /// ミニプレーヤーを閉じて再生終了
     func close() {
-        presentedVideo = nil
-        currentVideo = nil
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+            presentedVideo = nil
+            currentVideo = nil
+        }
         player.stop()
     }
 
@@ -693,6 +701,7 @@ struct PlayerView: View {
 
             if showControls && controller.errorMessage == nil {
                 controlsOverlay
+                    .transition(.opacity)
             }
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -707,8 +716,10 @@ struct PlayerView: View {
                     .background(Color.black.opacity(0.6))
                     .cornerRadius(12)
                     .padding(.top, 8)
+                    .transition(.opacity.combined(with: .offset(y: -6)))
             }
         }
+        .animation(.easeOut(duration: 0.18), value: isBoosting)
         .overlay {
             if let seekIndicator {
                 Text(seekIndicator)
@@ -717,8 +728,11 @@ struct PlayerView: View {
                     .padding(14)
                     .background(Color.black.opacity(0.45))
                     .clipShape(Circle())
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
             }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.8),
+                   value: seekIndicator)
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(controller: controller)
         }
@@ -1002,8 +1016,10 @@ struct FullscreenPlayerView: View {
                         .padding(.bottom, 12)
                     }
                 }
+                .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: showControls)
         .onAppear { requestOrientation(.landscape) }
         .onDisappear { requestOrientation(.portrait) }
         .statusBarHidden(true)
@@ -1118,7 +1134,7 @@ struct MiniPlayerView: View {
                         let topY = -(screen.height - miniHeight - 58 - 70)
                         let targetX = baseOffset.width + value.translation.width
                         let targetY = baseOffset.height + value.translation.height
-                        withAnimation(.easeOut(duration: 0.25)) {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
                             baseOffset = CGSize(
                                 width: targetX < leftX / 2 ? leftX : 0,
                                 height: targetY < topY / 2 ? topY : 0)

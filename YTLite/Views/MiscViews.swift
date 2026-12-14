@@ -63,7 +63,7 @@ struct SubscriptionsView: View {
     @Binding var selectedTab: Int
     var scrollTopSignal: Int = 0
     @EnvironmentObject private var session: PlaybackSession
-    @State private var videos: [VideoItem] = []
+    @State private var videos: [VideoItem] = FeedCache.load("subscriptions")
     @State private var continuation: String?
     @State private var isLoading = false
     @State private var isLoadingMore = false
@@ -283,7 +283,10 @@ struct SubscriptionsView: View {
         continuation = nil
         do {
             let page = try await api.subscriptions()
-            videos = page.videos
+            withAnimation(.easeOut(duration: 0.3)) {
+                videos = page.videos
+            }
+            FeedCache.save("subscriptions", page.videos)
             continuation = page.continuation
             avatarStore.requestAll(feedChannels.map(\.id))
         } catch {

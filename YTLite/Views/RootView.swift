@@ -52,12 +52,37 @@ struct RootView: View {
                 MiniPlayerView(session: session)
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    // 右下からふわっと現れる（公式のフローティング出現）
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.6, anchor: .bottomTrailing)
+                            .combined(with: .opacity)
+                            .combined(with: .offset(y: 24)),
+                        removal: .scale(scale: 0.85, anchor: .bottomTrailing)
+                            .combined(with: .opacity)))
+            }
+
+            // 動画ページは全面オーバーレイ（fullScreenCoverの既定遷移より
+            // ミニプレーヤーとの拡大/縮小が自然につながる）
+            if let video = session.presentedVideo {
+                VideoPageContainer(video: video)
+                    .environmentObject(session)
+                    .background(YTColor.background)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .bottom)
+                            .combined(with: .opacity),
+                        // 縮小時は右下のミニプレーヤー位置へ吸い込まれる
+                        removal: .scale(scale: 0.18, anchor: .bottomTrailing)
+                            .combined(with: .opacity)
+                            .combined(with: .offset(x: -10, y: -58))))
+                    .zIndex(10)
             }
         }
         .background(YTColor.background)
         .environmentObject(session)
-        .animation(.easeInOut(duration: 0.25), value: session.showsMiniPlayer)
+        .animation(.spring(response: 0.42, dampingFraction: 0.88),
+                   value: session.showsMiniPlayer)
+        .animation(.spring(response: 0.42, dampingFraction: 0.88),
+                   value: session.presentedVideo?.id)
         .onChange(of: selectedTab) { _, tab in
             if tab == 2 {
                 // ＋はタブ遷移ではなく作成シート（公式方式）
@@ -71,10 +96,6 @@ struct RootView: View {
             CreateSheetView()
                 .presentationDetents([.height(280)])
                 .presentationDragIndicator(.visible)
-        }
-        .fullScreenCover(item: $session.presentedVideo) { video in
-            VideoPageContainer(video: video)
-                .environmentObject(session)
         }
     }
 }
