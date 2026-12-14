@@ -147,7 +147,15 @@ extension RootView {
         let inlineHeight = screenW * 9.0 / 16.0
         let startScale = (inlineHeight / containerH) * (1 + pull * 0.12)
         let scale = startScale + (1 - startScale) * progress
-        let inlineCenterY = safeTop + inlineHeight / 2 - pull * 60
+        // インライン枠の上端はウィンドウのセーフエリア基準
+        // （PlayerViewの最小化オフセットと同じ定義に揃える）。
+        // GeometryReader側の値はignoresSafeAreaやステータスバー非表示で
+        // 小さくなることがあり、その分だけ着地が上にずれていた
+        let windowSafeTop = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets.top ?? safeTop
+        let inlineTop = max(safeTop, windowSafeTop)
+        let inlineCenterY = inlineTop + inlineHeight / 2 - pull * 60
         let centerY = inlineCenterY + (screenH / 2 - inlineCenterY) * progress
         let rotation = portrait ? 90.0 * Double(progress) : 0
         // 上下プル中は回転させず垂直にだけずらす（公式方式）。

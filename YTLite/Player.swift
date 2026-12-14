@@ -601,7 +601,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isFullscreen,
                   self.fullscreenProgress == 0 else { return }
-            withAnimation(.easeInOut(duration: 0.42)) {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.92)) {
                 self.fullscreenProgress = 1
             }
         }
@@ -610,14 +610,17 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 回転しながらインライン位置へ戻る
     func exitFullscreen() {
         guard isFullscreen else { return }
-        withAnimation(.easeInOut(duration: 0.42)) {
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.92)) {
             fullscreenProgress = 0
-            // プルでずれた分も回転と同時に吸収する
+            // プルでずれた分も回転と同時に吸収する。
+            // startPullを残すと着地位置がインライン枠より上にずれて
+            // 繋がって見えないため、ここで0まで戻す
             fullscreenDragOffset = 0
+            fullscreenStartPull = 0
         }
         fullscreenExitTask?.cancel()
         fullscreenExitTask = Task {
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled, fullscreenProgress == 0 else { return }
             isFullscreen = false
             fullscreenStartPull = 0
@@ -1291,10 +1294,14 @@ struct PlayerView: View {
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .contentShape(Rectangle())
-        // 指追従遷移: 下ドラッグで縮小して下がり、上プルで拡大して上がる
+        // 指追従遷移: 下ドラッグで縮小して下がり、上プルで拡大して上がる。
+        // clipShapeは必ずscale/offsetより前に付ける：後ろに付けると
+        // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
+        // 下がったプレーヤーが枠の外で切り取られて、フェード中の
+        // コンテンツに隠れたように見えていた
+        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
         .scaleEffect(playerScale, anchor: .top)
         .offset(x: playerOffsetX, y: playerOffsetY)
-        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
         .overlay(alignment: .top) {
             if isBoosting {
                 BoostPillView()
