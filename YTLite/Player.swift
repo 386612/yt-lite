@@ -1727,13 +1727,22 @@ struct FullscreenPlayerView: View {
                     (session.fullscreenProgress - 0.7) / 0.3, 0), 1)))
             }
 
-            // 上プルで出る「その他の動画」欄（公式方式：下から横スクロール）
+            // 上プルで出る「その他の動画」欄（公式方式：下から横スクロール）。
+            // 幅は映像の横幅（16:9）に合わせる。全幅に広げると
+            // 回転した画面の短辺中央にあるダイナミックアイランドに被る
             if showUpNext || upNextReveal > 0 {
-                VStack(spacing: 0) {
-                    Spacer()
-                    upNextPanel
-                        .frame(height: upNextPanelHeight)
-                        .offset(y: upNextPanelHeight - upNextReveal)
+                GeometryReader { geo in
+                    let videoWidth = min(geo.size.width,
+                                         geo.size.height * 16.0 / 9.0)
+                    VStack(spacing: 0) {
+                        Spacer()
+                        upNextPanel
+                            .frame(width: videoWidth,
+                                   height: upNextPanelHeight)
+                            .offset(y: upNextPanelHeight - upNextReveal)
+                    }
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
                 }
                 .ignoresSafeArea()
             }

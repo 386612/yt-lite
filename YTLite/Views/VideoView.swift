@@ -66,6 +66,11 @@ struct VideoView: View {
                                                  player: session.player))
                     : nil
             )
+            // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
+            // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
+            // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
+            .opacity(session.isFullscreen ? 0 : 1)
+            .allowsHitTesting(!session.isFullscreen)
         }
         .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
         .navigationBarHidden(true)
