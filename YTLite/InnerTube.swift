@@ -78,8 +78,11 @@ enum InnerTube {
         // 認証付き候補を最初から並行で試す（ゲストは端末IP次第でbot判定される）。
         // VISIONOSゲストは画質・字幕情報の取得も兼ねる。
         let loggedIn = Settings.isLoggedIn
+        // 認証付きはTVトークンと組み合わせが正しいTVHTML5/VISIONOSのみ。
+        // IOS/ANDROID_VR/ANDROID文脈+TVトークンはHTTP400 invalid argument
+        // になることを実機診断で確認済み（2026-12-14）。
         let wave1: [(Client, Bool)] = loggedIn
-            ? [(.visionOS, false), (.ios, true), (.androidVR, true), (.android, true)]
+            ? [(.visionOS, false), (.tv, true), (.visionOS, true)]
             : [(.visionOS, false), (.ios, false), (.androidVR, false)]
         var diags: [AttemptDiag] = []
 
@@ -142,11 +145,23 @@ enum InnerTube {
         await runWave(wave1, collectInfo: true)
         if !resolution.candidates.isEmpty { return resolution }
 
-        // 第2波: ゲスト全クライアント＋VISIONOS/TV認証付き
+        // 第2波: ゲスト全クライアント＋認証付き別文脈
         let wave2: [(Client, Bool)] = [(.ios, false), (.androidVR, false),
-                                       (.android, false), (.visionOS, true),
-                                       (.tv, true)]
+                                       (.android, false), (.webCreator, true),
+                                       (.web, true)]
         await runWave(wave2, collectInfo: resolution.info == nil)
+        if !resolution.candidates.isEmpty { return resolution }
+
+        // bot判定（LOGIN_REQUIRED）なら、古いvisitorDataが原因の可能性が
+        // あるため新規取得してゲスト経路を1回だけ再試行する
+        let botBlocked = diags.contains { $0.playability == "LOGIN_REQUIRED" }
+        if botBlocked, await rotateVisitorData() {
+            diags.append(AttemptDiag(label: "visitorData再取得",
+                                     detail: "新規visitorDataで再試行"))
+            await runWave([(.visionOS, false), (.ios, false),
+                           (.androidVR, false)],
+                          collectInfo: resolution.info == nil)
+        }
         if resolution.candidates.isEmpty {
             var lines = ["再生できません", "診断: \(OAuth.diagnostic)"]
             lines.append(contentsOf: diags.map(\.line))
@@ -181,7 +196,7 @@ enum InnerTube {
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
     static func progressiveCandidate(videoID: String,
                                      preferHigh: Bool = true) async -> StreamCandidate? {
-        for (client, useAuth) in [(Client.ios, true), (.androidVR, true),
+        for (client, useAuth) in [(Client.tv, true), (.visionOS, true),
                                   (.ios, false), (.androidVR, false), (.android, false)] {
             guard let (json, _) = try? await fetchPlayerJSON(
                 videoID: videoID, client: client, useAuth: useAuth),
@@ -209,6 +224,8 @@ enum InnerTube {
         case android
         case androidVR
         case tv
+        case web
+        case webCreator
 
         var clientName: String {
             switch self {
@@ -217,6 +234,8 @@ enum InnerTube {
             case .android: return "ANDROID"
             case .androidVR: return "ANDROID_VR"
             case .tv: return "TVHTML5"
+            case .web: return "WEB"
+            case .webCreator: return "WEB_CREATOR"
             }
         }
         var clientVersion: String {
@@ -226,6 +245,8 @@ enum InnerTube {
             case .android: return "20.10.38"
             case .androidVR: return "1.65.10"
             case .tv: return "7.20260213.00.00"
+            case .web: return "2.20261123.08.00"
+            case .webCreator: return "1.20240101.00.00"
             }
         }
         var clientNameHeader: String {
@@ -235,6 +256,8 @@ enum InnerTube {
             case .android: return "3"
             case .androidVR: return "28"
             case .tv: return "7"
+            case .web: return "1"
+            case .webCreator: return "62"
             }
         }
         var userAgent: String {
@@ -249,6 +272,8 @@ enum InnerTube {
                 return "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             case .tv:
                 return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
+            case .web, .webCreator:
+                return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
             }
         }
         var contextClient: [String: Any] {
@@ -280,9 +305,40 @@ enum InnerTube {
                 client["deviceModel"] = "Quest 3"
             case .tv:
                 client["userAgent"] = userAgent
+            case .web, .webCreator:
+                break
             }
             return client
         }
+    }
+
+    /// visitor_id エンドポイントで新規visitorDataを取得して保存する。
+    /// bot判定された古いvisitorDataを捨てるためのローテーション。
+    /// VM実測（2026-12-14）: WEB文脈で200、responseContextにvisitorData。
+    private static func rotateVisitorData() async -> Bool {
+        guard let url = URL(string:
+            "https://www.youtube.com/youtubei/v1/visitor_id") else { return false }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Client.web.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
+        request.setValue(Client.web.clientVersion,
+                         forHTTPHeaderField: "X-Youtube-Client-Version")
+        let body: [String: Any] = ["context": ["client": [
+            "clientName": "WEB",
+            "clientVersion": Client.web.clientVersion,
+            "hl": "ja", "gl": "JP",
+        ]]]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data))
+                  as? [String: Any],
+              let visitor = (json["responseContext"] as? [String: Any])?["visitorData"]
+                  as? String, !visitor.isEmpty else { return false }
+        Settings.visitorData = visitor
+        return true
     }
 
     // MARK: - player 取得
@@ -420,7 +476,8 @@ enum InnerTube {
         }
 
         var failureDiag = diag
-        failureDiag.detail = "平文URL形式無し"
+        failureDiag.detail = streaming["dashManifestUrl"] != nil
+            ? "DASHのみ（AVPlayer不可）" : "平文URL形式無し"
         throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
     }
 
