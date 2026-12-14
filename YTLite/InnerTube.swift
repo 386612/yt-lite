@@ -176,7 +176,15 @@ enum InnerTube {
         // 生成できていても効かない組み合わせだった可能性がある。
         if resolution.candidates.isEmpty,
            diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
-            if Settings.visitorData.isEmpty {
+            // BotGuardセッション自身のvisitorDataを正にする。
+            // 束縛先・playerリクエストのvisitorData・WebViewセッションが
+            // ずれるとattestationが受理されない可能性がある。
+            if let webVisitor = await PoTokenGenerator.shared.fetchVisitorData() {
+                Settings.visitorData = webVisitor
+                diags.append(AttemptDiag(
+                    label: "PO Token",
+                    detail: "WebViewセッションのvisitorDataに統一"))
+            } else if Settings.visitorData.isEmpty {
                 _ = await rotateVisitorData()
             }
             let sessionID = Settings.visitorData

@@ -26,6 +26,19 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
 
     private override init() { super.init() }
 
+    /// BotGuardを実行するWebViewセッション自身のvisitorDataを取得する。
+    /// セッション束縛PO Tokenの束縛先とplayerリクエストのvisitorDataが
+    /// WebView側セッションとずれると、attestationとして受理されない
+    /// 可能性があるため、PO経路ではこの値を正として使う。
+    func fetchVisitorData() async -> String? {
+        guard await ensureWebView(), let webView else { return nil }
+        let result = try? await webView.callAsyncJavaScript(
+            "return await __poVisitor();", arguments: [:],
+            in: nil, contentWorld: .page)
+        guard let text = result as? String, !text.isEmpty else { return nil }
+        return text
+    }
+
     /// identifier（visitorDataまたはvideoId）に束縛したPO Tokenを発行する。
     func mint(identifier: String) async -> String? {
         await mintDetailed(identifier: identifier, kind: "束縛").token
@@ -267,6 +280,19 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
       window.__po.stage = 'minter生成';
       window.__po.minter = await webPoSignalOutput[0](b64ToU8(integrityToken));
       window.__po.expires = Date.now() + ((ttl || 3600) - 300) * 1000;
+    }
+    async function __poVisitor() {
+      try {
+        const res = await fetch('https://www.youtube.com/youtubei/v1/visitor_id', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ context: { client: {
+            clientName: 'WEB', clientVersion: '2.20261123.08.00',
+            hl: 'ja', gl: 'JP' } } })
+        });
+        const json = await res.json();
+        return (json.responseContext && json.responseContext.visitorData) || '';
+      } catch (e) { return ''; }
     }
     async function __poMint(identifier) {
       try {
