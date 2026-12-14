@@ -11,6 +11,8 @@ final class PlayerController: ObservableObject {
     @Published var isLoading = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
+    /// バッファ済み割合 0〜1（公式のグレーのバッファバー用）
+    @Published var bufferedFraction: Double = 0
     @Published var errorMessage: String?
     @Published var rate: Float = 1.0
     @Published var qualities: [InnerTube.QualityOption] = []
@@ -71,6 +73,11 @@ final class PlayerController: ObservableObject {
                 if let item = self.player.currentItem {
                     let d = item.duration.seconds
                     self.duration = d.isFinite ? d : 0
+                    if self.duration > 0,
+                       let range = item.loadedTimeRanges.last?.timeRangeValue {
+                        let bufferedEnd = range.start.seconds + range.duration.seconds
+                        self.bufferedFraction = min(max(bufferedEnd / self.duration, 0), 1)
+                    }
                 }
                 self.isPlaying = self.player.rate > 0
                 self.updateCaption(at: self.currentTime)
@@ -499,6 +506,8 @@ struct PlayerGestureLayer: View {
     var isScrubbing: Bool = false
     @Binding var zoomed: Bool
     @Binding var seekIndicator: String?
+    /// ダブルタップ表示を出す側（true=右）。公式はタップした側に波紋表示
+    @Binding var seekIndicatorRight: Bool
     @Binding var isBoosting: Bool
     var onToggleControls: () -> Void
     /// 縦ドラッグ追従（translation.height をそのまま渡す）
@@ -510,6 +519,8 @@ struct PlayerGestureLayer: View {
     @State private var seekResetTask: Task<Void, Never>? = nil
     @State private var boostTask: Task<Void, Never>? = nil
     @State private var pinchBaseZoomed = false
+    /// 横スライドシーク開始時の再生位置（公式のスライドスクラブ用）
+    @State private var slideScrubStart: Double? = nil
 
     var body: some View {
         Color.clear
@@ -524,10 +535,9 @@ struct PlayerGestureLayer: View {
                             accumulatedSeek = 0
                         }
                         accumulatedSeek += delta
+                        seekIndicatorRight = delta > 0
                         controller.seekBy(delta)
-                        seekIndicator = accumulatedSeek > 0
-                            ? "+\(Int(accumulatedSeek))秒"
-                            : "\(Int(accumulatedSeek))秒"
+                        seekIndicator = "\(abs(Int(accumulatedSeek)))秒"
                         seekResetTask?.cancel()
                         seekResetTask = Task {
                             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -583,6 +593,35 @@ struct PlayerGestureLayer: View {
                             value.predictedEndTranslation.height)
                     }
             )
+            // 横スライドでシーク（公式方式: 指を滑らせて再生位置を移動）
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 32)
+                    .onChanged { value in
+                        guard abs(value.translation.width)
+                                > abs(value.translation.height) * 1.5,
+                              controller.duration > 0 else { return }
+                        if slideScrubStart == nil {
+                            slideScrubStart = controller.currentTime
+                        }
+                        guard let start = slideScrubStart else { return }
+                        let width = max(UIScreen.main.bounds.width, 1)
+                        let target = min(max(
+                            start + Double(value.translation.width / width)
+                                * controller.duration, 0), controller.duration)
+                        controller.seek(to: target)
+                        seekIndicatorRight = value.translation.width > 0
+                        seekIndicator = Format.timeLabel(target)
+                    }
+                    .onEnded { _ in
+                        slideScrubStart = nil
+                        seekResetTask?.cancel()
+                        seekResetTask = Task {
+                            try? await Task.sleep(nanoseconds: 600_000_000)
+                            guard !Task.isCancelled else { return }
+                            seekIndicator = nil
+                        }
+                    }
+            )
             // ピンチでズーム（画面いっぱいに拡大 / 戻す、公式方式）
             .simultaneousGesture(
                 MagnifyGesture()
@@ -605,6 +644,8 @@ struct SeekBarView: View {
     @Binding var isScrubbing: Bool
     var currentTime: Double
     var duration: Double
+    var bufferedFraction: Double = 0
+    var chapters: [Chapter] = []
     var onSeek: (Double) -> Void
 
     var body: some View {
@@ -617,10 +658,24 @@ struct SeekBarView: View {
                 Capsule()
                     .fill(Color.white.opacity(0.35))
                     .frame(height: isScrubbing ? 5 : 3)
+                // バッファ済み（公式の明るいグレー部分）
+                Capsule()
+                    .fill(Color.white.opacity(0.6))
+                    .frame(width: width * min(max(bufferedFraction, fraction), 1),
+                           height: isScrubbing ? 5 : 3)
                 Capsule()
                     .fill(YTColor.red)
                     .frame(width: width * fraction,
                            height: isScrubbing ? 5 : 3)
+                // チャプター区切り（公式のセグメント表示）
+                if duration > 0 {
+                    ForEach(chapters.dropFirst()) { chapter in
+                        Rectangle()
+                            .fill(Color.black.opacity(0.55))
+                            .frame(width: 2, height: isScrubbing ? 5 : 3)
+                            .offset(x: width * min(max(chapter.start / duration, 0), 1) - 1)
+                    }
+                }
                 if isScrubbing {
                     Circle()
                         .fill(Color.white)
@@ -654,6 +709,55 @@ struct SeekBarView: View {
     }
 }
 
+/// ダブルタップ±10秒の表示（公式方式: タップした側に半円の波紋＋秒数）
+struct SeekRippleView: View {
+    let text: String
+    let rightSide: Bool
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if rightSide { Spacer() }
+            ZStack {
+                // 画面端から広がる半円
+                Circle()
+                    .fill(Color.white.opacity(0.18))
+                    .frame(width: 340, height: 340)
+                    .offset(x: rightSide ? 150 : -150)
+                VStack(spacing: 4) {
+                    Image(systemName: rightSide
+                          ? "forward.fill" : "backward.fill")
+                        .font(.title3)
+                    Text(text)
+                        .font(.subheadline.bold())
+                }
+                .foregroundColor(.white)
+            }
+            .frame(width: 150)
+            .clipped()
+            if !rightSide { Spacer() }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 長押し2倍速の表示（公式方式: 上部中央のピル）
+struct BoostPillView: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("2x")
+                .font(.caption.bold())
+            Image(systemName: "forward.fill")
+                .font(.caption2)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color.black.opacity(0.65))
+        .clipShape(Capsule())
+        .allowsHitTesting(false)
+    }
+}
+
 /// 16:9 プレーヤー＋コントロール（公式寄せ：中央再生、右上設定、下部シーク＋全画面）
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
@@ -673,6 +777,7 @@ struct PlayerView: View {
     @State private var fullscreenPull: CGFloat = 0
     @State private var showSettings = false
     @State private var seekIndicator: String? = nil
+    @State private var seekIndicatorRight = true
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
@@ -694,6 +799,7 @@ struct PlayerView: View {
                 isScrubbing: isScrubbing,
                 zoomed: $zoomed,
                 seekIndicator: $seekIndicator,
+                seekIndicatorRight: $seekIndicatorRight,
                 isBoosting: $isBoosting,
                 onToggleControls: { toggleControls() },
                 onVerticalDragChanged: { height in
@@ -829,23 +935,27 @@ struct PlayerView: View {
             }
 
             if isScrubbing {
-                VStack(spacing: 2) {
-                    Text(Format.timeLabel(scrubValue)
-                         + " / " + Format.timeLabel(controller.duration))
-                        .font(.headline.monospacedDigit().bold())
-                        .foregroundColor(.white)
-                    if let chapter = controller.chapters.last(
-                        where: { $0.start <= scrubValue }) {
-                        Text(chapter.title)
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.85))
-                            .lineLimit(1)
+                VStack {
+                    Spacer()
+                    VStack(spacing: 2) {
+                        Text(Format.timeLabel(scrubValue)
+                             + " / " + Format.timeLabel(controller.duration))
+                            .font(.headline.monospacedDigit().bold())
+                            .foregroundColor(.white)
+                        if let chapter = controller.chapters.last(
+                            where: { $0.start <= scrubValue }) {
+                            Text(chapter.title)
+                                .font(.caption)
+                                .foregroundColor(.white.opacity(0.85))
+                                .lineLimit(1)
+                        }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6))
+                    .cornerRadius(10)
+                    .padding(.bottom, 52)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.black.opacity(0.6))
-                .cornerRadius(10)
                 .allowsHitTesting(false)
             }
 
@@ -862,13 +972,7 @@ struct PlayerView: View {
         .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 16))
         .overlay(alignment: .top) {
             if isBoosting {
-                Text("2倍速")
-                    .font(.caption.bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.black.opacity(0.6))
-                    .cornerRadius(12)
+                BoostPillView()
                     .padding(.top, 8)
                     .transition(.opacity.combined(with: .offset(y: -6)))
             }
@@ -876,17 +980,12 @@ struct PlayerView: View {
         .animation(.easeOut(duration: 0.18), value: isBoosting)
         .overlay {
             if let seekIndicator {
-                Text(seekIndicator)
-                    .font(.headline.bold())
-                    .foregroundColor(.white)
-                    .padding(14)
-                    .background(Color.black.opacity(0.45))
-                    .clipShape(Circle())
-                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                SeekRippleView(text: seekIndicator,
+                               rightSide: seekIndicatorRight)
+                    .transition(.opacity)
             }
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.8),
-                   value: seekIndicator)
+        .animation(.easeOut(duration: 0.15), value: seekIndicator)
         .fullScreenCover(isPresented: $showFullscreen) {
             FullscreenPlayerView(controller: controller)
         }
@@ -935,24 +1034,16 @@ struct PlayerView: View {
             Color.black.opacity(0.3)
                 .allowsHitTesting(false)
 
-            // 中央: 戻し / 再生・一時停止 / 送り
-            HStack(spacing: 48) {
-                Button { controller.seekBy(-10) } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 30))
-                        .foregroundColor(.white)
-                }
-                Button { controller.togglePlayPause() } label: {
-                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 44))
-                        .foregroundColor(.white)
-                        .frame(width: 72, height: 72)
-                }
-                Button { controller.seekBy(10) } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 30))
-                        .foregroundColor(.white)
-                }
+            // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
+            Button {
+                controller.togglePlayPause()
+                scheduleControlsHide()
+            } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 48))
+                    .foregroundColor(.white)
+                    .frame(width: 80, height: 80)
+                    .contentShape(Rectangle())
             }
 
             VStack {
@@ -993,18 +1084,20 @@ struct PlayerView: View {
                     .padding(.horizontal, 12)
                 }
                 HStack(spacing: 8) {
-                    Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime))
+                    // 公式方式: 現在位置 / 全体 を左にまとめて表示
+                    Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
+                         + " / " + Format.timeLabel(controller.duration))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
                     SeekBarView(scrubValue: $scrubValue,
                                 isScrubbing: $isScrubbing,
                                 currentTime: controller.currentTime,
-                                duration: controller.duration) { target in
+                                duration: controller.duration,
+                                bufferedFraction: controller.bufferedFraction,
+                                chapters: controller.chapters) { target in
                         controller.seek(to: target)
+                        scheduleControlsHide()
                     }
-                    Text(Format.timeLabel(controller.duration))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(.white)
                     Button {
                         showFullscreen = true
                     } label: {
@@ -1046,8 +1139,10 @@ struct FullscreenPlayerView: View {
     @State private var isScrubbing = false
     @State private var scrubValue: Double = 0
     @State private var seekIndicator: String? = nil
+    @State private var seekIndicatorRight = true
     @State private var isBoosting = false
     @State private var zoomed = false
+    @State private var showSettings = false
 
     var body: some View {
         ZStack {
@@ -1060,6 +1155,7 @@ struct FullscreenPlayerView: View {
                 isScrubbing: isScrubbing,
                 zoomed: $zoomed,
                 seekIndicator: $seekIndicator,
+                seekIndicatorRight: $seekIndicatorRight,
                 isBoosting: $isBoosting,
                 onToggleControls: {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -1085,13 +1181,7 @@ struct FullscreenPlayerView: View {
 
             if isBoosting {
                 VStack {
-                    Text("2倍速")
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.6))
-                        .cornerRadius(12)
+                    BoostPillView()
                     Spacer()
                 }
                 .padding(.top, 16)
@@ -1099,25 +1189,24 @@ struct FullscreenPlayerView: View {
             }
 
             if let seekIndicator {
-                Text(seekIndicator)
-                    .font(.headline.bold())
-                    .foregroundColor(.white)
-                    .padding(14)
-                    .background(Color.black.opacity(0.45))
-                    .clipShape(Circle())
-                    .allowsHitTesting(false)
+                SeekRippleView(text: seekIndicator,
+                               rightSide: seekIndicatorRight)
             }
 
             if isScrubbing {
-                Text(Format.timeLabel(scrubValue)
-                     + " / " + Format.timeLabel(controller.duration))
-                    .font(.headline.monospacedDigit().bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.6))
-                    .cornerRadius(10)
-                    .allowsHitTesting(false)
+                VStack {
+                    Spacer()
+                    Text(Format.timeLabel(scrubValue)
+                         + " / " + Format.timeLabel(controller.duration))
+                        .font(.headline.monospacedDigit().bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.6))
+                        .cornerRadius(10)
+                        .padding(.bottom, 64)
+                }
+                .allowsHitTesting(false)
             }
 
             if controller.isLoading {
@@ -1145,23 +1234,15 @@ struct FullscreenPlayerView: View {
                 ZStack {
                     Color.black.opacity(0.3)
                         .allowsHitTesting(false)
-                    HStack(spacing: 64) {
-                        Button { controller.seekBy(-10) } label: {
-                            Image(systemName: "gobackward.10")
-                                .font(.system(size: 34))
-                                .foregroundColor(.white)
-                        }
-                        Button { controller.togglePlayPause() } label: {
-                            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 52))
-                                .foregroundColor(.white)
-                                .frame(width: 84, height: 84)
-                        }
-                        Button { controller.seekBy(10) } label: {
-                            Image(systemName: "goforward.10")
-                                .font(.system(size: 34))
-                                .foregroundColor(.white)
-                        }
+                    Button {
+                        controller.togglePlayPause()
+                        scheduleControlsHide()
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 56))
+                            .foregroundColor(.white)
+                            .frame(width: 88, height: 88)
+                            .contentShape(Rectangle())
                     }
                     VStack {
                         HStack {
@@ -1171,23 +1252,29 @@ struct FullscreenPlayerView: View {
                                     .font(.title3)
                             }
                             Spacer()
+                            Button { showSettings = true } label: {
+                                Image(systemName: "gearshape")
+                                    .foregroundColor(.white)
+                                    .font(.title3)
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
                         Spacer()
                         HStack(spacing: 8) {
-                            Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime))
+                            Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
+                                 + " / " + Format.timeLabel(controller.duration))
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
                             SeekBarView(scrubValue: $scrubValue,
                                         isScrubbing: $isScrubbing,
                                         currentTime: controller.currentTime,
-                                        duration: controller.duration) { target in
+                                        duration: controller.duration,
+                                        bufferedFraction: controller.bufferedFraction,
+                                        chapters: controller.chapters) { target in
                                 controller.seek(to: target)
+                                scheduleControlsHide()
                             }
-                            Text(Format.timeLabel(controller.duration))
-                                .font(.caption.monospacedDigit())
-                                .foregroundColor(.white)
                             Button { dismiss() } label: {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
@@ -1205,6 +1292,11 @@ struct FullscreenPlayerView: View {
         .scaleEffect(1 - dismissPull * 0.18)
         .offset(y: dismissPull * 220)
         .opacity(1 - dismissPull * 0.25)
+        .sheet(isPresented: $showSettings) {
+            PlayerSettingsSheet(controller: controller)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear { requestOrientation(.landscape) }
         .onDisappear { requestOrientation(.portrait) }
         .statusBarHidden(true)
@@ -1235,10 +1327,15 @@ struct FullscreenPlayerView: View {
 /// タイトル等の下部コンテンツはスケールさせず、ページ側のフェードで処理する。
 struct PlayerMatchedGeometry: ViewModifier {
     var namespace: Namespace.ID?
+    /// 両方が階層に残るため、表示中の側だけを source にする
+    /// （両方 source だと遷移が跳ぶ）
+    var isSource: Bool = true
 
     func body(content: Content) -> some View {
         if let namespace {
-            content.matchedGeometryEffect(id: "ytlite-player", in: namespace)
+            content.matchedGeometryEffect(id: "ytlite-player",
+                                          in: namespace,
+                                          isSource: isSource)
         } else {
             content
         }
@@ -1298,7 +1395,8 @@ struct MiniPlayerView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { session.open(video) }
-                .modifier(PlayerMatchedGeometry(namespace: namespace))
+                .modifier(PlayerMatchedGeometry(namespace: namespace,
+                                              isSource: session.showsMiniPlayer))
 
                 // 赤プログレスライン
                 GeometryReader { geo in
