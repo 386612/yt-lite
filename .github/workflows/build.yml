@@ -59,7 +59,7 @@ jobs:
           tag_name: ytlite-${{ github.run_number }}-${{ github.run_attempt }}
           target_commitish: ${{ github.sha }}
           name: "YTLite #${{ github.run_number }}"
-          body: "YTLite build ${{ github.run_number }} (${{ github.sha }})"
+          body: ${{ toJSON(github.event.head_commit.message) }}
           files: YTLite.ipa
           prerelease: true
 
