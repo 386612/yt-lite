@@ -83,6 +83,17 @@ struct RootView: View {
         .background(YTColor.background.ignoresSafeArea(edges: .bottom))
     }
 
+    private func updateMiniRestingFrame(_ frame: CGRect) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        let current = session.miniRestingFrame
+        if abs(current.minX - frame.minX) > 0.5
+            || abs(current.minY - frame.minY) > 0.5
+            || abs(current.width - frame.width) > 0.5
+            || abs(current.height - frame.height) > 0.5 {
+            session.miniRestingFrame = frame
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             TabView(selection: tabSelection) {
@@ -147,6 +158,24 @@ struct RootView: View {
             // クロスフェード中にフェードアウト側へ被って隠れないため
             if session.currentVideo != nil {
                 MiniPlayerView(session: session)
+                    // 定位置の実測フレームをセッションへ渡す。
+                    // 最小化遷移の着地位置を計算値で求めると
+                    // タブバー実高さと食い違い、侵入して戻る動きになる。
+                    // 内部のoffset（スナップ位置）はレイアウトに
+                    // 影響しないため、ここでは定位置が測れる
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    updateMiniRestingFrame(
+                                        geo.frame(in: .global))
+                                }
+                                .onChange(of: geo.frame(in: .global)) {
+                                    _, frame in
+                                    updateMiniRestingFrame(frame)
+                                }
+                        }
+                    }
                     .padding(.trailing, 10)
                     .padding(.bottom, 58) // タブバーの上
                     // 差し替え直前（miniRevealed）から先に表示して

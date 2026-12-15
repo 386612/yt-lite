@@ -76,6 +76,8 @@ final class PlayerController: ObservableObject {
     var loopEnabled = false
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
     private var prefetched: [String: InnerTube.PlaybackResolution] = [:]
+    /// 先読み・解決済み候補の取得時刻（再オープンの再利用期限判定）
+    private var prefetchedAt: [String: Date] = [:]
     private var prefetching = Set<String>()
     private var prefetchTask: Task<Void, Never>? = nil
     private var lastPrefetchAt = Date.distantPast
@@ -111,8 +113,10 @@ final class PlayerController: ObservableObject {
             if !resolution.candidates.isEmpty {
                 if self.prefetched.count > 4 {
                     self.prefetched.removeAll()
+                    self.prefetchedAt.removeAll()
                 }
                 self.prefetched[videoID] = resolution
+                self.prefetchedAt[videoID] = Date()
             }
         }
     }
@@ -259,7 +263,12 @@ final class PlayerController: ObservableObject {
         Task {
             // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
             let resolution: InnerTube.PlaybackResolution
-            if let cached = prefetched.removeValue(forKey: videoID) {
+            // 解決済み候補は10分間再利用する（同じ動画の再オープンで
+            // playerリクエストからやり直さない。URL期限切れ回避のため
+            // 長くは保持しない）
+            if let cached = prefetched[videoID],
+               let at = prefetchedAt[videoID],
+               Date().timeIntervalSince(at) < 600 {
                 resolution = cached
             } else {
                 // 解決（通信＋JSON解析）をメインスレッドでやらない
@@ -269,6 +278,15 @@ final class PlayerController: ObservableObject {
             }
             resolveTiming = resolution.timing
             guard generation == loadGeneration, currentVideoID == videoID else { return }
+            // 次回の再オープン用に解決結果を保持する
+            if !resolution.candidates.isEmpty {
+                if prefetched.count > 4 {
+                    prefetched.removeAll()
+                    prefetchedAt.removeAll()
+                }
+                prefetched[videoID] = resolution
+                prefetchedAt[videoID] = Date()
+            }
             if let info = resolution.info {
                 qualities = info.qualities
                 captionTracks = info.captionTracks
@@ -350,7 +368,9 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 3
+        // 開始直後は短くして初回フレームを早くし、準備完了後に
+        // 長くして安定させる（readyToPlay側で切り替え）
+        item.preferredForwardBufferDuration = 1
         applyQuality(to: item)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -371,6 +391,7 @@ final class PlayerController: ObservableObject {
                     if self.selectedQualityHeight == nil {
                         item.preferredPeakBitRate = 0
                     }
+                    item.preferredForwardBufferDuration = 10
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
                     }
@@ -429,7 +450,7 @@ final class PlayerController: ObservableObject {
             // 早くする（readyToPlay後に上限を外す）。上限無しだと
             // 高ビットレートvariantの初回セグメント待ちが長くなる
             item.preferredPeakBitRate = item.status == .readyToPlay
-                ? 0 : 1_500_000
+                ? 0 : 800_000
         }
     }
 
@@ -828,6 +849,12 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
     /// 遷移の着地／起点を実位置に合わせるためセッションで保持する
     @Published var miniBaseOffset: CGSize = .zero
+    /// ミニプレーヤー定位置（右下）の実測フレーム（画面座標）。
+    /// RootViewが実測して入れる。遷移の着地位置を計算値
+    /// （セーフエリア+58pt）で求めると、タブバーの実高さ
+    /// （既存デザインの自前バー分など）と食い違い、着地で
+    /// タブバーへ侵入してから上へ戻って見えていた
+    @Published var miniRestingFrame: CGRect = .zero
     /// 最小化遷移中か（完了まで動画ページを残してプレーヤー自体を運ぶ）。
     /// 遷移中のタッチで動画ページ側ジェスチャーが進行度を0へ戻して
     /// 急に動画ページが再表示されるのを防ぐため、RootViewが
@@ -1031,7 +1058,9 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+        // damping 1.0: 行き過ぎると着地位置より下（タブバー）へ
+        // 侵入してから上へ戻る動きになるため、過減衰で止める
+        withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
@@ -1595,7 +1624,7 @@ struct PlayerGestureLayer: View {
                         }
                         guard boostTask == nil, !isBoosting, !isScrubbing else { return }
                         boostTask = Task {
-                            try? await Task.sleep(nanoseconds: 400_000_000)
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             guard !Task.isCancelled, !isScrubbing else { return }
                             isBoosting = true
                             controller.player.rate = 2.0
@@ -1665,6 +1694,9 @@ struct SeekBarView: View {
     /// （公式方式。時間表示・全画面矢印の列とは分けて全幅に置く）
     var flushBottom: Bool = false
     var onSeek: (Double) -> Void
+    /// 横ドラッグ判定でシークが始まった時（オーバーレイ非表示中でも
+    /// シークできるよう、親がコントロールを表示するために使う）
+    var onScrubStart: () -> Void = {}
     /// ドラッグ開始時点の再生位置。公式同様、指の位置へ跳ばず
     /// ここを基準に指の移動量だけ相対的に動かす
     @State private var dragBaseTime: Double? = nil
@@ -1727,7 +1759,10 @@ struct SeekBarView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: flushBottom ? .bottomLeading : .leading)
             .contentShape(Rectangle())
-            .gesture(
+            // simultaneous: オーバーレイ非表示時はジェスチャー層が
+            // シークバー帯まで覆うため、縦プル（最小化・全画面解除）を
+            // 奪わない。横判定ならシーク、縦判定ならプル側が動く
+            .simultaneousGesture(
                 // global座標で取る：プル中はプレーヤー自体が拡大・
                 // 移動するため、local座標だと自分の移動がtranslationに
                 // 混ざってシーク位置が勝手に動く
@@ -1746,6 +1781,7 @@ struct SeekBarView: View {
                                 return
                             }
                             dragActive = true
+                            onScrubStart()
                             dragStartOffset = value.translation.width
                             // 触れた瞬間は現在位置のまま（指の位置へ
                             // 跳ばない公式方式）。以降は移動量だけ動く
@@ -1787,6 +1823,7 @@ struct ObservedSeekBarView: View {
     @Binding var isScrubbing: Bool
     var flushBottom: Bool = false
     var onSeek: (Double) -> Void
+    var onScrubStart: () -> Void = {}
 
     var body: some View {
         SeekBarView(scrubValue: $scrubValue,
@@ -1796,7 +1833,8 @@ struct ObservedSeekBarView: View {
                     bufferedFraction: clock.bufferedFraction,
                     chapters: controller.chapters,
                     flushBottom: flushBottom,
-                    onSeek: onSeek)
+                    onSeek: onSeek,
+                    onScrubStart: onScrubStart)
     }
 }
 
@@ -2292,16 +2330,16 @@ struct PlayerView: View {
         // 下がったプレーヤーが枠の外で切り取られて、フェード中の
         // コンテンツに隠れたように見えていた
         // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）
-        .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 12))
+        .clipShape(RoundedRectangle(cornerRadius: dragProgress * 12))
         // 最小化は上端基準で縮小、上プル拡大は下端基準
         // （下は変えずに上と左右が大きくなる、公式方式）
         .scaleEffect(playerScale,
-                     anchor: session.pageDragProgress > 0 ? .top : .bottom)
+                     anchor: dragProgress > 0 ? .top : .bottom)
         .offset(x: playerOffsetX, y: playerOffsetY)
         // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる
-        .shadow(color: .black.opacity(0.6 * Double(session.pageDragProgress)),
-                radius: 12 * session.pageDragProgress,
-                y: 4 * session.pageDragProgress)
+        .shadow(color: .black.opacity(0.6 * Double(dragProgress)),
+                radius: 12 * dragProgress,
+                y: 4 * dragProgress)
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
         // responseが長いと拡大が指から遅れて硬く感じる
         .animation(.interactiveSpring(response: 0.07,
@@ -2372,15 +2410,21 @@ struct PlayerView: View {
     /// ミニプレーヤーの寸法（幅240の16:9。プログレス線は映像下端内側）
     private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0) }
 
+    /// 遷移進行度（スプリングの行き過ぎで1を超えても
+    /// 着地位置より下＝タブバーへ侵入しないよう丸める）
+    private var dragProgress: CGFloat {
+        min(max(session.pageDragProgress, 0), 1)
+    }
+
     private var playerScale: CGFloat {
         // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
         // 上プル（全画面）では下端固定で拡大する（公式方式：
         // 下は変えずに上と左右に大きくなる）。倍率はRootViewの
         // 全画面オーバーレイ開始倍率と揃え、切り替えで跳ばない
-        if session.pageDragProgress > 0 {
+        if dragProgress > 0 {
             let screenW = UIScreen.main.bounds.width
             let target = miniSize.width / screenW
-            return CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
+            return CGFloat(1.0) - dragProgress * (1.0 - target)
         }
         return 1.0 + fullscreenPull * 0.27
     }
@@ -2389,10 +2433,12 @@ struct PlayerView: View {
     /// 正確に重なるオフセット。途中で隠れたり、着地で跳んだりしない。
     private var playerOffsetX: CGFloat {
         let screenW = UIScreen.main.bounds.width
-        // ミニプレーヤーは右端から10pt、中心はそこから幅の半分
-        let miniCenterX = screenW - 10 - miniSize.width / 2
-            + session.miniBaseOffset.width
-        return session.pageDragProgress * (miniCenterX - screenW / 2)
+        // 実測した定位置を優先（計算値だとタブバー高さ分ずれる）
+        let restingCenterX = session.miniRestingFrame.width > 0
+            ? session.miniRestingFrame.midX
+            : screenW - 10 - miniSize.width / 2
+        let miniCenterX = restingCenterX + session.miniBaseOffset.width
+        return dragProgress * (miniCenterX - screenW / 2)
     }
 
     private var playerOffsetY: CGFloat {
@@ -2400,14 +2446,18 @@ struct PlayerView: View {
         let safe = UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets ?? .zero
-        // scaleEffect(anchor:.top)なので上端基準。ミニプレーヤーは
-        // 下端セーフエリアから58pt上に置かれている（RootView）
-        let miniTop = screen.height - safe.bottom - 58 - miniSize.height
-            + session.miniBaseOffset.height
+        // scaleEffect(anchor:.top)なので上端基準。定位置は
+        // RootViewの実測フレームを使う（計算値の58pt固定だと
+        // 自前タブバー分だけ着地が下へずれ、タブバーに侵入して
+        // 差し替えで上へ戻っていた）
+        let restingTop = session.miniRestingFrame.height > 0
+            ? session.miniRestingFrame.minY
+            : screen.height - safe.bottom - 58 - miniSize.height
+        let miniTop = restingTop + session.miniBaseOffset.height
         let startTop = safe.top
         // 上プル拡大は下端固定のscaleEffectで上端が上がるため、
         // オフセットでは動かさない（下端が定位置からずれない）
-        return session.pageDragProgress * (miniTop - startTop)
+        return dragProgress * (miniTop - startTop)
     }
 
     private func setControls(_ visible: Bool) {
@@ -2567,12 +2617,17 @@ struct PlayerView: View {
                                     flushBottom: true) { target in
                     controller.seek(to: target)
                     scheduleControlsHide()
+                } onScrubStart: {
+                    // オーバーレイ非表示中でもシークバーは反応させる。
+                    // 掴んだらコントロールも出して位置を見せる
+                    if !showControls { setControls(true) }
                 }
             }
             .scaleEffect(seekBarCounterScale, anchor: .bottom)
             .opacity(controller.duration > 0
                      ? seekBarOpacity * seekBarPullOpacity : 0)
-            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
+            // 非表示中も細い進行線は見えているため、掴めばシークできる
+            .allowsHitTesting(overlayPullOpacity >= 1)
         }
     }
 
@@ -2887,15 +2942,24 @@ struct FullscreenPlayerView: View {
                                                 isScrubbing: $isScrubbing) { target in
                                 controller.seek(to: target)
                                 scheduleControlsHide()
+                            } onScrubStart: {
+                                if !showControls {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        showControls = true
+                                    }
+                                    scheduleControlsHide()
+                                }
                             }
                             // プル中は他のオーバーレイと一緒に
                             // フェードアウト（横はプレーヤーの中）。
                             // 表示/非表示でも同じフェードに乗り、
                             // 点滅しない
-                            .opacity(showControls && controller.duration > 0
+                            .opacity((showControls || isScrubbing)
+                                     && controller.duration > 0
                                      ? overlayPullOpacity : 0)
-                            .allowsHitTesting(showControls
-                                              && overlayPullOpacity >= 1)
+                            // 非表示中も下端帯を掴めばシーク開始できる
+                            // （掴んだ時点でコントロールを表示する）
+                            .allowsHitTesting(overlayPullOpacity >= 1)
                             Button { session.exitFullscreen() } label: {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
@@ -3510,7 +3574,9 @@ struct MiniPlayerView: View {
             .first?.safeAreaInsets ?? .zero
         let safeTop = session.portraitSafeTop > 0
             ? session.portraitSafeTop : safe.top
-        let restingTop = screen.height - safe.bottom - 58 - miniHeight
+        let restingTop = session.miniRestingFrame.height > 0
+            ? session.miniRestingFrame.minY
+            : screen.height - safe.bottom - 58 - miniHeight
         return (safeTop + 10) - restingTop
     }
 
@@ -3584,12 +3650,21 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 初回タップ時のマニフェスト取得を往復1回分だけにする）。
     /// 応答自体は使わない。
     static func preconnect() {
-        guard let url = URL(string: "https://manifest.googlevideo.com/")
-        else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 5
-        session.dataTask(with: request).resume()
+        if let url = URL(string: "https://manifest.googlevideo.com/") {
+            var request = URLRequest(url: url)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 5
+            session.dataTask(with: request).resume()
+        }
+        // playerリクエスト先（www.youtube.com）も事前接続する。
+        // URLSession.sharedの接続プールにDNS+TLS済み接続を残し、
+        // 初回タップ時の解決を往復1回分だけにする
+        if let url = URL(string: "https://www.youtube.com/") {
+            var request = URLRequest(url: url)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 5
+            URLSession.shared.dataTask(with: request).resume()
+        }
     }
 
     static func proxied(_ url: URL) -> URL {

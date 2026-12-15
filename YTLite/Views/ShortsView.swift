@@ -223,6 +223,8 @@ private struct ShortPageView: View {
     @State private var isSubscribed = false
     @State private var subscribeBusy = false
     @State private var alertMessage: String?
+    /// シークバー操作中の位置（0〜1、nilなら通常表示）
+    @State private var scrubFraction: Double? = nil
     @State private var showComments = false
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
@@ -422,14 +424,63 @@ private struct ShortPageView: View {
     }
 
     private var progressBar: some View {
-        // 再生位置の更新でページ全体が再描画されないよう分離
-        ZStack(alignment: .leading) {
-            Rectangle().fill(Color.white.opacity(0.3))
-            MiniProgressLineView(controller: player,
-                                 clock: player.clock,
-                                 isCurrent: isCurrent)
+        // 再生位置の更新でページ全体が再描画されないよう分離。
+        // 下端の線自体は細いが、判定は上下に広げて掴めるようにする
+        // （以前は表示だけでジェスチャーが無く反応しなかった）
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            ZStack(alignment: .bottomLeading) {
+                Rectangle().fill(Color.white.opacity(0.3))
+                if let scrubFraction {
+                    Rectangle().fill(YTColor.red)
+                        .frame(width: width * scrubFraction)
+                    Circle().fill(Color.white)
+                        .frame(width: 12, height: 12)
+                        .offset(x: min(max(width * scrubFraction - 6, 0),
+                                       width - 12),
+                                y: 3.5)
+                } else {
+                    MiniProgressLineView(controller: player,
+                                         clock: player.clock,
+                                         isCurrent: isCurrent)
+                }
+            }
+            .frame(height: scrubFraction != nil ? 5 : 2.5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: .bottomLeading)
+            .contentShape(Rectangle())
+            // ページ全体のタップ（一時停止切替）より優先させる。
+            // 縦スワイプのページ送りはスクロール側が受けるため、
+            // 横方向が支配的な時だけシークとして扱う
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard isCurrent, player.duration > 0 else { return }
+                        if scrubFraction == nil,
+                           abs(value.translation.height)
+                               > abs(value.translation.width) + 8 {
+                            return
+                        }
+                        scrubFraction = min(max(
+                            Double(value.location.x / width), 0), 1)
+                    }
+                    .onEnded { _ in
+                        guard let scrubFraction, isCurrent,
+                              player.duration > 0 else {
+                            self.scrubFraction = nil
+                            return
+                        }
+                        self.scrubFraction = nil
+                        // 終端ちょうどだと終了判定になるため少し手前へ
+                        player.seek(to: min(scrubFraction * player.duration,
+                                            max(player.duration - 0.1, 0)))
+                    }
+            )
         }
-        .frame(height: 2.5)
+        .frame(height: 20)
+        // 見た目の線は下端のまま、レイアウト高さは従来通り2.5pt分だけ
+        // 占有し、判定帯は上へはみ出させる（タイトル位置を変えない）
+        .padding(.top, -17.5)
     }
 
     private func toggleSubscribe() async {
