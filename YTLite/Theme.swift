@@ -39,8 +39,21 @@ enum YTColor {
 /// Xcode 26 SDK未満でビルドされた場合はコンパイル時に外れ、
 /// 従来の半透明黒で表示される（旧iOSでも同じフォールバック）。
 /// 設定「デザイン」で既存デザインに切り替えると、iOS 26でも
-/// 全て従来の半透明黒＋不透明タブバーに戻る。切り替えを即時
-/// 反映するため、各モディファイアが@AppStorageで設定を監視する。
+/// 全て従来の半透明黒＋従来型タブバーに戻る。切り替えを即時
+/// 反映するため、設定値はYTLiteAppの@AppStorageからEnvironmentで
+/// 全体へ配る（ViewModifier内の@AppStorage監視だけでは、設定画面
+/// 側で変えても既存ビューのモディファイアが再評価されず、
+/// ガラスのまま戻らないことがあった）。
+private struct YTLiquidGlassKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var ytLiquidGlass: Bool {
+        get { self[YTLiquidGlassKey.self] }
+        set { self[YTLiquidGlassKey.self] = newValue }
+    }
+}
 extension View {
     /// 円形ボタン用ガラス。fallbackは旧iOS／旧SDK／既存デザインでの背景色
     func ytGlassCircle(interactive: Bool = true,
@@ -68,7 +81,7 @@ extension View {
 private struct YTGlassCircleModifier: ViewModifier {
     var interactive: Bool
     var fallback: Color
-    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -93,7 +106,7 @@ private struct YTGlassCircleModifier: ViewModifier {
 
 private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
-    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -113,7 +126,7 @@ private struct YTGlassCapsuleModifier: ViewModifier {
 private struct YTGlassRoundedModifier: ViewModifier {
     var radius: CGFloat
     var fallback: Color
-    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -133,10 +146,13 @@ private struct YTGlassRoundedModifier: ViewModifier {
 
 /// タブバーの見た目。Liquid Glass時はiOS 26で不透明背景を敷かず、
 /// システムのLiquid Glassタブバー（浮遊カプセル）に任せる
-/// （公式現行方式。自前描画より軽い）。既存デザイン時と旧iOSでは
-/// 従来通り不透明にして、映像が透けて茶色っぽくなるのを防ぐ。
+/// （公式現行方式。自前描画より軽い）。旧iOSでは従来通り不透明に
+/// して、映像が透けて茶色っぽくなるのを防ぐ。
+/// iOS 26で既存デザインの時は、toolbarBackgroundを不透明にしても
+/// 浮遊カプセルの形自体はシステム側で決まって戻らないため、
+/// システムタブバーを隠してRootViewの自前従来型タブバーに替える。
 struct YTTabBarStyle: ViewModifier {
-    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    var liquidGlass: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -153,6 +169,21 @@ struct YTTabBarStyle: ViewModifier {
             .toolbarBackground(YTColor.background, for: .tabBar)
             .toolbarBackground(.visible, for: .tabBar)
         #endif
+    }
+}
+
+/// 既存デザイン（iOS 26）でシステムタブバーを隠す。各タブの
+/// ルートビューに付ける必要がある（TabView自体への指定は効かない）。
+struct YTHideSystemTabBar: ViewModifier {
+    var hidden: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if hidden {
+            content.toolbar(.hidden, for: .tabBar)
+        } else {
+            content
+        }
     }
 }
 

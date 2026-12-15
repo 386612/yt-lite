@@ -11,6 +11,19 @@ struct RootView: View {
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+
+    /// iOS 26で既存デザインの時だけ、システムの浮遊カプセル型
+    /// タブバーを隠して自前の従来型タブバーに替える。
+    /// toolbarBackgroundを不透明にしても形は戻らないため。
+    private var useClassicTabBar: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return !liquidGlass
+        }
+        #endif
+        return false
+    }
 
     private var tabSelection: Binding<Int> {
         Binding(
@@ -25,33 +38,88 @@ struct RootView: View {
         )
     }
 
+    /// 既存デザイン用の従来型タブバー（全幅・不透明・上端に区切り線）。
+    /// タップはtabSelection経由で、再タップ最上部スクロールと
+    /// ＋の作成シートもシステムタブバー時と同じ挙動になる。
+    private var classicTabBar: some View {
+        let items: [(icon: String, label: String)] = [
+            ("house", "ホーム"),
+            ("bolt.square", "ショート"),
+            ("plus.circle", ""),
+            ("rectangle.stack", "登録チャンネル"),
+            ("person.crop.circle", "マイページ"),
+        ]
+        return VStack(spacing: 0) {
+            Divider().overlay(YTColor.divider)
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    Button {
+                        tabSelection.wrappedValue = index
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: item.icon)
+                                .font(.system(size: index == 2 ? 28 : 20))
+                                .frame(height: 28)
+                            if !item.label.isEmpty {
+                                Text(item.label)
+                                    .font(.system(size: 10))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .foregroundColor(selectedTab == index
+                                         ? YTColor.primaryText
+                                         : YTColor.secondaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background(YTColor.background.ignoresSafeArea(edges: .bottom))
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             TabView(selection: tabSelection) {
                 HomeView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[0])
                     .tabItem { Label("ホーム", systemImage: "house") }
                     .tag(0)
+                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
                 ShortsView(isActive: selectedTab == 1)
                     .tabItem { Label("ショート", systemImage: "bolt.square") }
                     .tag(1)
+                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
                 Color.clear
                     .tabItem { Label("", systemImage: "plus.circle") }
                     .tag(2)
+                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
                 SubscriptionsView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[3])
                     .tabItem { Label("登録チャンネル", systemImage: "rectangle.stack") }
                     .tag(3)
+                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
                 MyPageView(scrollTopSignal: scrollTopSignals[4])
                     .tabItem { Label("マイページ", systemImage: "person.crop.circle") }
                     .tag(4)
+                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
             }
             .tint(YTColor.primaryText)
             // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
             // （映像が透けて茶色っぽくなるのを防ぐ）
-            .modifier(YTTabBarStyle())
+            .modifier(YTTabBarStyle(liquidGlass: liquidGlass))
+            // 既存デザイン（iOS 26）では自前の従来型タブバーを
+            // 下端に敷き、その分コンテンツのセーフエリアを縮める
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if useClassicTabBar {
+                    classicTabBar
+                }
+            }
 
             // ミニプレーヤーは動画ページ表示中も階層に残す（表示中は
             // 透明＋操作無効）。最小化・拡大は動画ページ側プレーヤー自体が

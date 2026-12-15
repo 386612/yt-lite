@@ -29,10 +29,12 @@ struct YTLiteApp: App {
     }
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
 
     var body: some Scene {
         WindowGroup {
             RootView()
+                .environment(\.ytLiquidGlass, liquidGlass)
                 .task {
                     // 初回再生のマニフェスト取得を速くするため事前接続
                     StreamProxyLoader.preconnect()
