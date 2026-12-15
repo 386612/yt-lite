@@ -293,15 +293,18 @@ extension RootView {
         // 枠だけ先に高くなると、映像は幅で頭打ちのまま
         // 枠の中央へ滑ってから拡大し、一体感が無くなるため。
         // 横向き到達時は画面高さの方が低いので影響しない
-        // その他の動画欄が出る分だけ枠も縮め、映像と欄が一体で
-        // 動くようにする。欄が映像の上にただ被さると、映像は
-        // そのままで欄だけが浮いて調和しなかった。
-        // 縮小は表示量の6割（残りは欄が映像下部に重なる）
-        let upNextShrink = session.upNextReveal * 0.6 * progress
+        // その他の動画欄は映像の上に半透明の幕で重なる（公式方式）。
+        // 枠は縮めない：スクショでも映像は全面のまま透けて見える
         let playerHeight = max(
-            (session.fullscreenEntering
+            session.fullscreenEntering
                 ? min(baseHeight, size.width * 9.0 / 16.0)
-                : baseHeight) - upNextShrink, 1)
+                : baseHeight, 1)
+        // 上プルで入った時は、インライン側の下端固定拡大
+        // （倍率1+プル量*0.27）と大きさを合わせて始め、
+        // 進行度で等倍へ戻す。合わせないと切り替え瞬間に
+        // プレーヤーが一回小さく見える
+        let pullScale = 1 + session.fullscreenStartPull * 0.27
+            * (1 - progress)
         // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
         // 全画面中はステータスバー非表示でその場の値が変わり、
         // インライン位置とずれてワープするため
@@ -322,7 +325,8 @@ extension RootView {
             FullscreenPlayerView(controller: session.player,
                                  interfaceLandscape: size.width > size.height)
                 .environmentObject(session)
-                .frame(width: size.width, height: playerHeight)
+                .frame(width: size.width * pullScale,
+                       height: playerHeight * pullScale)
                 .offset(y: portraitTop * (1 - progress)
                         + dragOffset * progress)
                 .scaleEffect(1 - dragAmount * 0.08 * progress)

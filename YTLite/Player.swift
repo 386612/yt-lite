@@ -710,10 +710,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ中は回転させず垂直にだけ指追従し、離してから回転して戻る
     /// （公式方式）。以前はドラッグ中から回転・縮小が進んでいた
     @Published var fullscreenDragOffset: CGFloat = 0
-    /// 「その他の動画」欄の表示量（0〜欄の高さ）。
-    /// 欄が出る分だけプレーヤー枠も縮めて一体で動かすため、
-    /// FullscreenPlayerView内ではなくセッションで持ち、
-    /// RootViewの枠計算と共有する
+    /// 「その他の動画」欄の表示量（0〜開き切るまでのドラッグ量）。
+    /// 欄は映像の上に半透明で重なる（公式方式）ため枠は縮めない
     @Published var upNextReveal: CGFloat = 0
     /// 横全画面⇄縦画面の遷移が始まるたびに増える信号。
     /// 両プレーヤーがこれを受けてコントロール（オーバーレイ）を閉じる。
@@ -1674,9 +1672,10 @@ struct PlayerView: View {
                         fullscreenPull = 0
                         session.pageDragProgress = min(height / 460, 1)
                     } else {
-                        // 上プル: 全画面へ。プレーヤーは伸ばさず、
-                        // 上に上がるだけ（拡大すると全画面側の等倍に
-                        // 切り替わる瞬間に一回小さく見えるため）
+                        // 上プル: 全画面へ。本家は下端を変えずに
+                        // 上と左右へサイズが大きくなる（下端固定で拡大）。
+                        // 全画面側も開始位置・大きさを合わせて繋ぐため、
+                        // 切り替え瞬間に一回小さく見えない
                         session.pageDragProgress = 0
                         fullscreenPull = min(-height / 220, 1)
                     }
@@ -1923,14 +1922,17 @@ struct PlayerView: View {
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .contentShape(Rectangle())
         // 指追従遷移: 下ドラッグで縮小して下がり、上プルでは
-        // 伸ばさず上に上がるだけ。
+        // 下端固定で上と左右へ拡大する（公式方式）。
         // clipShapeは必ずscale/offsetより前に付ける：後ろに付けると
         // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
         // 下がったプレーヤーが枠の外で切り取られて、フェード中の
         // コンテンツに隠れたように見えていた
         // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）
         .clipShape(RoundedRectangle(cornerRadius: session.pageDragProgress * 12))
-        .scaleEffect(playerScale, anchor: .top)
+        // 最小化は上端基準で縮小、上プル拡大は下端基準
+        // （下は変えずに上と左右が大きくなる、公式方式）
+        .scaleEffect(playerScale,
+                     anchor: session.pageDragProgress > 0 ? .top : .bottom)
         .offset(x: playerOffsetX, y: playerOffsetY)
         // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる
         .shadow(color: .black.opacity(0.6 * Double(session.pageDragProgress)),
@@ -1981,11 +1983,15 @@ struct PlayerView: View {
 
     private var playerScale: CGFloat {
         // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
-        // 上プル（全画面）では拡大しない：等倍のまま上に上がるだけにし、
-        // 全画面オーバーレイへ切り替わる瞬間にサイズが跳ばないようにする
-        let screenW = UIScreen.main.bounds.width
-        let target = miniSize.width / screenW
-        return CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
+        // 上プル（全画面）では下端固定で拡大する（公式方式：
+        // 下は変えずに上と左右に大きくなる）。倍率はRootViewの
+        // 全画面オーバーレイ開始倍率と揃え、切り替えで跳ばない
+        if session.pageDragProgress > 0 {
+            let screenW = UIScreen.main.bounds.width
+            let target = miniSize.width / screenW
+            return CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
+        }
+        return 1.0 + fullscreenPull * 0.27
     }
 
     /// 進行度1でプレーヤーがミニプレーヤーの位置（右下・タブバー上）に
@@ -2008,8 +2014,9 @@ struct PlayerView: View {
         let miniTop = screen.height - safe.bottom - 58 - miniSize.height
             + session.miniBaseOffset.height
         let startTop = safe.top
+        // 上プル拡大は下端固定のscaleEffectで上端が上がるため、
+        // オフセットでは動かさない（下端が定位置からずれない）
         return session.pageDragProgress * (miniTop - startTop)
-            - fullscreenPull * 60
     }
 
     private func setControls(_ visible: Bool) {
@@ -2171,7 +2178,39 @@ struct FullscreenPlayerView: View {
     /// 欄のドラッグが始まったか（縦判定を一度で固定し、
     /// 指のぶれで追従が止まらないようにする）
     @State private var upNextDragActive = false
-    private let upNextPanelHeight: CGFloat = 196
+    /// 横全画面プルの方向固定（公式方式）：下にプルしたら
+    /// そのまま上にプルしても動かず、逆も然り。
+    /// 1回のドラッグで最初に決まった方向だけに追従し、
+    /// 反転しても最大到達位置から戻らない／反対側の動作
+    /// （下プル解除⇄その他の動画欄）には移らない
+    @State private var fullscreenDragDirection: CGFloat = 0
+    @State private var fullscreenDragPeak: CGFloat = 0
+    /// その他の動画欄のチップ選択（すべて／おすすめ）
+    @State private var upNextChip = 0
+    /// 欄を開き切るまでのドラッグ量。欄自体は画面全面に
+    /// 半透明で重なるため、これは表示量の基準値
+    private let upNextPanelHeight: CGFloat = 240
+
+    /// 方向固定を適用した実効ドラッグ量（下方向が正）。
+    /// 最初の方向を固定し、その方向の最大到達量だけを返す。
+    /// 反転しても値は変わらない（公式方式）
+    private func lockedFullscreenDrag(_ down: CGFloat) -> CGFloat {
+        if fullscreenDragDirection == 0 {
+            guard abs(down) > 4 else { return 0 }
+            fullscreenDragDirection = down > 0 ? 1 : -1
+            fullscreenDragPeak = 0
+        }
+        let magnitude = fullscreenDragDirection * down
+        if magnitude > fullscreenDragPeak {
+            fullscreenDragPeak = magnitude
+        }
+        return fullscreenDragDirection * fullscreenDragPeak
+    }
+
+    private func resetFullscreenDragLock() {
+        fullscreenDragDirection = 0
+        fullscreenDragPeak = 0
+    }
 
     private var windowSafeInsets: UIEdgeInsets {
         UIApplication.shared.connectedScenes
@@ -2220,20 +2259,19 @@ struct FullscreenPlayerView: View {
                         showControls = false
                     }
                 },
-                onVerticalDragChanged: { down in
-                    // 1回のドラッグで下→上（または上→下）と方向が
-                    // 変わっても、使わない側のずれを必ず戻す。
-                    // 以前は下プルでずらしたプレーヤーが、離さず上プルへ
-                    // 転じた時に戻らず、その他の動画欄と一緒に
-                    // 下にずれたまま残っていた
+                onVerticalDragChanged: { rawDown in
+                    // 方向固定（公式方式）：下にプルしたらそのまま
+                    // 上にプルしても動かず、逆も然り。反対側の動作
+                    // （解除⇄その他の動画欄）には移らない
+                    let down = lockedFullscreenDrag(rawDown)
                     if showUpNext {
-                        // 欄表示中は上下どちらでも欄の開閉に追従
+                        // 欄表示中：下プルで閉じる方向にだけ追従
                         session.upNextReveal = min(
-                            max(upNextPanelHeight - down, 0),
+                            max(upNextPanelHeight - max(down, 0), 0),
                             upNextPanelHeight)
                         session.updateFullscreenDrag(downAmount: 0)
                     } else if down < 0 {
-                        // 上プル：「その他の動画」欄が下から指追従で出る
+                        // 上プル：「その他の動画」欄が指追従で出る
                         session.upNextReveal = min(-down, upNextPanelHeight)
                         session.updateFullscreenDrag(downAmount: 0)
                     } else {
@@ -2242,9 +2280,15 @@ struct FullscreenPlayerView: View {
                         session.updateFullscreenDrag(downAmount: down)
                     }
                 },
-                onVerticalDragEnded: { down, predicted in
+                onVerticalDragEnded: { rawDown, predicted in
+                    // 判定も方向固定後の実効量で行う（反転して
+                    // 戻しても、到達した位置で確定する）
+                    let down = lockedFullscreenDrag(rawDown)
+                    let direction = fullscreenDragDirection
+                    resetFullscreenDragLock()
                     if showUpNext {
-                        let close = down > 70 || predicted > 280
+                        let close = down > 70
+                            || (direction > 0 && predicted > 280)
                         withAnimation(.spring(response: 0.38,
                                               dampingFraction: 0.86)) {
                             showUpNext = !close
@@ -2259,12 +2303,12 @@ struct FullscreenPlayerView: View {
                             showUpNext = open
                             session.upNextReveal = open ? upNextPanelHeight : 0
                         }
-                        // 下プルから転じた場合のずれを残さない
                         session.updateFullscreenDrag(downAmount: 0)
                     } else {
                         session.upNextReveal = 0
-                        session.finishFullscreenDrag(downAmount: down,
-                                                     predicted: predicted)
+                        session.finishFullscreenDrag(
+                            downAmount: down,
+                            predicted: direction > 0 ? predicted : 0)
                     }
                 },
                 // オーバーレイは手動回転しない（インターフェース回転一本）
@@ -2410,25 +2454,20 @@ struct FullscreenPlayerView: View {
                 .transition(.opacity)
             }
 
-            // 欄が出るにつれて映像側を少し暗くし、欄だけが浮いて
-            // 見えないようにする
-            if session.upNextReveal > 0 {
-                Color.black
-                    .opacity(0.25 * Double(min(
-                        session.upNextReveal / upNextPanelHeight, 1)))
-                    .allowsHitTesting(false)
-            }
-
-            // 上プルで出る「その他の動画」欄（公式方式：下から横スクロール）。
-            // 幅は映像の横幅（16:9）に合わせる。全幅に広げると
-            // 回転した画面の短辺中央にあるダイナミックアイランドに被る
+            // 上プルで出る「その他の動画」欄（公式方式）。
+            // 映像の上に半透明の暗い幕が全面に重なり、左上に
+            // 「その他の動画」、右上に×、チップ（すべて／おすすめ）、
+            // 大きなカードの横スクロールが並ぶ。映像は縮めず
+            // 幕の後ろに透けて見える
             if showUpNext || session.upNextReveal > 0 {
                 GeometryReader { geo in
-                    let videoWidth = min(geo.size.width,
-                                         geo.size.height * 16.0 / 9.0)
-                    VStack(spacing: 0) {
+                    let fraction = min(max(
+                        session.upNextReveal / upNextPanelHeight, 0), 1)
+                    ZStack {
+                        // 半透明の暗い幕（表示量で濃くなる）。
                         // 欄外タップで閉じる
-                        Color.clear
+                        Color.black
+                            .opacity(0.62 * Double(fraction))
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 withAnimation(.spring(response: 0.38,
@@ -2437,60 +2476,44 @@ struct FullscreenPlayerView: View {
                                     session.upNextReveal = 0
                                 }
                             }
-                        // 黒帯は画面端まで伸ばし、サムネ列は映像幅内に収める
-                        ZStack(alignment: .top) {
-                            Color.black.opacity(0.92)
-                            upNextPanel
-                                .frame(width: videoWidth)
-                            // つまみ（ドラッグできる欄であることを示す）
-                            Capsule()
-                                .fill(Color.white.opacity(0.35))
-                                .frame(width: 36, height: 4)
-                                .padding(.top, 6)
-                        }
-                        .clipShape(UnevenRoundedRectangle(
-                            topLeadingRadius: 14, bottomLeadingRadius: 0,
-                            bottomTrailingRadius: 0, topTrailingRadius: 14))
-                        .frame(width: geo.size.width,
-                               height: upNextPanelHeight)
-                        // 枠は欄の表示量の6割だけ縮む（RootView）ため、
-                        // 欄の上端が指の位置（画面下端−表示量）に
-                        // 合うよう残り4割分だけオフセットで補う
-                        .offset(y: upNextPanelHeight
-                                - session.upNextReveal * 0.4)
+                        upNextPanel(size: geo.size)
+                            // 指追従で下から上がってくる
+                            .offset(y: (1 - fraction) * geo.size.height * 0.55)
+                            .opacity(Double(min(fraction * 1.6, 1)))
                     }
                     .frame(width: geo.size.width,
                            height: geo.size.height)
-                    // 欄外タップだけでなく、プルダウンでも閉じる。
-                    // 欄が画面全体を覆うため下のジェスチャー層には
-                    // 届かず、ここで直接受ける（横スクロールと
-                    // 競合しないよう縦方向が支配的な時だけ追従）
+                    // プルダウンでも閉じる。欄が画面全体を覆うため
+                    // 下のジェスチャー層には届かず、ここで直接受ける
+                    // （横スクロールと競合しないよう縦方向が
+                    // 支配的な時だけ追従。方向固定で、閉じる方向へ
+                    // プルしたら反転しても戻らない）
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
                             .onChanged { value in
                                 let down = value.translation.height
-                                // 一度縦ドラッグと判定したら、途中で
-                                // 横成分が勝っても追従を止めない
-                                // （指のぶれで欄が引っかかるため）
                                 if !upNextDragActive {
                                     guard abs(down)
                                             > abs(value.translation.width)
                                     else { return }
                                     upNextDragActive = true
                                 }
-                                // 下→上と転じても欄が途中位置で
-                                // 止まらないよう、上下どちらでも追従
+                                let locked = lockedFullscreenDrag(down)
                                 session.upNextReveal = min(
-                                    max(upNextPanelHeight - down, 0),
+                                    max(upNextPanelHeight - max(locked, 0), 0),
                                     upNextPanelHeight)
                             }
                             .onEnded { value in
-                                let down = value.translation.height
                                 guard upNextDragActive else { return }
                                 upNextDragActive = false
-                                let close = down > 60
-                                    || value.predictedEndTranslation.height
-                                        > 260
+                                let locked = lockedFullscreenDrag(
+                                    value.translation.height)
+                                let direction = fullscreenDragDirection
+                                resetFullscreenDragLock()
+                                let close = locked > 60
+                                    || (direction > 0
+                                        && value.predictedEndTranslation.height
+                                            > 260)
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = !close
@@ -2554,13 +2577,16 @@ struct FullscreenPlayerView: View {
         }
     }
 
-    /// 「その他の動画」欄：関連動画を横スクロールで並べる。
+    /// 「その他の動画」欄（公式レイアウト）：左上タイトル、右上×、
+    /// チップ（すべて／おすすめ）、大きなカードの横スクロール。
     /// タップでその動画に切り替え、全画面は維持する
-    private var upNextPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func upNextPanel(size: CGSize) -> some View {
+        // カードは画面幅の約4割（公式スクショ相当）
+        let cardWidth = min(330, max(250, size.width * 0.39))
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("その他の動画")
-                    .font(.subheadline.bold())
+                    .font(.headline)
                     .foregroundColor(.white)
                 Spacer()
                 Button {
@@ -2571,72 +2597,143 @@ struct FullscreenPlayerView: View {
                     }
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.footnote.bold())
+                        .font(.title3)
                         .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
+            .padding(.leading, 24)
+            .padding(.trailing, 12)
+            .padding(.top, 10)
+
+            HStack(spacing: 10) {
+                ForEach(Array(["すべて", "おすすめ"].enumerated()),
+                        id: \.offset) { index, label in
+                    Button {
+                        upNextChip = index
+                    } label: {
+                        Text(label)
+                            .font(.subheadline.bold())
+                            .foregroundColor(upNextChip == index
+                                             ? .black : .white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(upNextChip == index
+                                        ? Color.white
+                                        : Color.white.opacity(0.18))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 24)
 
             if session.upNext.isEmpty {
                 Text("関連動画を読み込み中…")
                     .font(.footnote)
                     .foregroundColor(.white.opacity(0.7))
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 24)
                 Spacer()
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 12) {
+                    HStack(alignment: .top, spacing: 16) {
                         ForEach(session.upNext) { next in
-                            Button {
-                                withAnimation(.spring(response: 0.38,
-                                                      dampingFraction: 0.86)) {
-                                    showUpNext = false
-                                    session.upNextReveal = 0
-                                }
-                                // 全画面のまま次の動画へ切り替え
-                                session.open(next)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Rectangle()
-                                        .fill(YTColor.placeholder)
-                                        .overlay {
-                                            CachedImage(url: next.thumbnailURL)
-                                        }
-                                        .frame(width: 192, height: 108)
-                                        .clipped()
-                                        .cornerRadius(10)
-                                    Text(next.title)
-                                        .font(.footnote)
-                                        .foregroundColor(.white)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(width: 192, alignment: .leading)
-                                }
-                            }
-                            .buttonStyle(.plain)
+                            upNextCard(next, width: cardWidth)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 12)
-                }
-                // 端のサムネはフェードして消える
-                .mask {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.04),
-                            .init(color: .black, location: 0.96),
-                            .init(color: .clear, location: 1)
-                        ],
-                        startPoint: .leading, endPoint: .trailing)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 16)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
+    }
+
+    /// その他の動画カード：大きなサムネ（右下に再生時間バッジ）＋
+    /// 下にチャンネルアイコン・タイトル・チャンネル名／視聴回数／日時
+    private func upNextCard(_ next: VideoItem,
+                            width: CGFloat) -> some View {
+        Button {
+            withAnimation(.spring(response: 0.38,
+                                  dampingFraction: 0.86)) {
+                showUpNext = false
+                session.upNextReveal = 0
+            }
+            // 全画面のまま次の動画へ切り替え
+            session.open(next)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .bottomTrailing) {
+                    Rectangle()
+                        .fill(YTColor.placeholder)
+                        .overlay {
+                            CachedImage(url: next.thumbnailURL)
+                        }
+                        .frame(width: width, height: width * 9.0 / 16.0)
+                        .clipped()
+                        .cornerRadius(12)
+                    if next.isLive {
+                        Text("ライブ")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.red)
+                            .cornerRadius(4)
+                            .padding(8)
+                    } else if let duration = next.durationText
+                        ?? Format.duration(next.durationSeconds) {
+                        Text(duration)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.8))
+                            .cornerRadius(5)
+                            .padding(8)
+                    }
+                }
+                HStack(alignment: .top, spacing: 10) {
+                    AvatarView(url: next.channelAvatarURL, size: 36,
+                               initial: next.channelTitle)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(next.title)
+                            .font(.subheadline)
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(upNextMetaLine(next))
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "ellipsis")
+                        .rotationEffect(.degrees(90))
+                        .foregroundColor(.white)
+                        .font(.footnote)
+                        .padding(.top, 4)
+                }
+                .frame(width: width, alignment: .leading)
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func upNextMetaLine(_ video: VideoItem) -> String {
+        var parts: [String] = []
+        if !video.channelTitle.isEmpty { parts.append(video.channelTitle) }
+        if let views = Format.viewCountDisplay(
+            text: video.viewCountText, value: video.viewCount) {
+            parts.append(views)
+        }
+        if let age = Format.normalizePublishedText(video.publishedText)
+            ?? Format.relativeTime(video.publishedAt) {
+            parts.append(age)
+        }
+        return parts.joined(separator: "  ")
     }
 
     private func scheduleControlsHide() {
