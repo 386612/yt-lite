@@ -725,7 +725,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     private var fullscreenExitTask: Task<Void, Never>? = nil
     /// 全画面解除の回転中か。解除完了前に再び入る操作が来たら
     /// 解除を取り消してそのまま全画面を継続する
-    private var fullscreenExiting = false
+    private(set) var fullscreenExiting = false
     /// 端末回転で自動で入った全画面か。自動の間は対応向きを縦・横
     /// 両方許可したままにし、縦に戻したら自動で解除する。
     /// 手動（ボタン／上プル）は横のみに絞って回転ロック中でも回す
@@ -1040,12 +1040,21 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
     }
 
-    /// 縦→横の遷移が終わったら枠の高さの頭打ちを外す
-    private func scheduleEnteringEnd() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+    /// 縦→横の遷移が終わったら枠の高さの頭打ちを外す。
+    /// 固定時間で外すと、回転が遅れた回だけ頭打ちが先に外れて
+    /// 枠が縦長になり、映像が一瞬小さく／中央へ寄って見えるため、
+    /// 実際に横向きになるまで待つ（回転が効かない環境向けに上限付き）
+    private func scheduleEnteringEnd(attempt: Int = 0) {
+        let counter = fullscreenTransitionCounter
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, self.isFullscreen,
-                  !self.fullscreenExiting else { return }
-            self.fullscreenEntering = false
+                  !self.fullscreenExiting,
+                  self.fullscreenTransitionCounter == counter else { return }
+            if self.interfaceIsLandscape || attempt >= 40 {
+                self.fullscreenEntering = false
+            } else {
+                self.scheduleEnteringEnd(attempt: attempt + 1)
+            }
         }
     }
 
@@ -1346,8 +1355,8 @@ struct PlayerGestureLayer: View {
             .contentShape(Rectangle())
             // シングルタップは即時反応（ダブルタップ判定待ちで
             // オーバーレイ表示が遅れないようにする。公式方式）。
-            // 表示は即時、非表示だけダブルタップ猶予分遅らせ、
-            // 2回目が来たら取り消す
+            // 表示・非表示とも即時。ダブルタップの2回目は
+            // lastTapDate判定で表示状態を変えない
             .simultaneousGesture(
                 SpatialTapGesture(count: 1).onEnded { _ in
                     let now = Date()
@@ -1363,12 +1372,12 @@ struct PlayerGestureLayer: View {
                     if !controlsVisible {
                         onShowControls()
                     } else {
+                        // 非表示も即時。ダブルタップの2回目は上の
+                        // lastTapDate判定で表示に戻らないため、
+                        // 猶予を置かなくても点滅しない
                         pendingHideTask?.cancel()
-                        pendingHideTask = Task {
-                            try? await Task.sleep(nanoseconds: 120_000_000)
-                            guard !Task.isCancelled else { return }
-                            onHideControls()
-                        }
+                        pendingHideTask = nil
+                        onHideControls()
                     }
                 }
             )
@@ -1696,6 +1705,9 @@ struct PlayerView: View {
     /// 横全画面⇄縦の遷移直後だけサムネイルを映像の下に敷く
     /// （オーバーレイ除去直後の初回フレーム待ちで黒点滅しないため）
     @State private var transitionUnderlay = false
+    /// 横→縦の遷移でオーバーレイが外れた直後、シークバーが
+    /// いきなり現れないようフェードインさせるための不透明度
+    @State private var seekBarOpacity: Double = 1
     @EnvironmentObject private var session: PlaybackSession
 
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -1755,7 +1767,7 @@ struct PlayerView: View {
                         // 緩やかになる指数カーブ（ゴムバンド）にする。
                         // 上限1には漸近するだけで硬い停止が無い
                         let pullDistance = max(-height - 10, 0)
-                        fullscreenPull = 1 - exp(-pullDistance / 160)
+                        fullscreenPull = 1 - exp(-pullDistance / 95)
                     }
                 },
                 onVerticalDragEnded: { height, predicted in
@@ -1975,10 +1987,10 @@ struct PlayerView: View {
         .shadow(color: .black.opacity(0.6 * Double(session.pageDragProgress)),
                 radius: 12 * session.pageDragProgress,
                 y: 4 * session.pageDragProgress)
-        // 上プル拡大はタッチサンプル間の動きを短いスプリングで補間し、
-        // 指追従がカクつかず柔らかく付いてくるようにする
-        .animation(.interactiveSpring(response: 0.18,
-                                      dampingFraction: 0.92),
+        // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
+        // responseが長いと拡大が指から遅れて硬く感じる
+        .animation(.interactiveSpring(response: 0.07,
+                                      dampingFraction: 0.95),
                    value: fullscreenPull)
         .overlay(alignment: .top) {
             if isBoosting {
@@ -2007,6 +2019,16 @@ struct PlayerView: View {
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
             controlsHideTask?.cancel()
             if showControls { setControls(false) }
+            // 横→縦では、オーバーレイ除去の瞬間にシークバーが
+            // ぱっと現れないよう一旦消しておき、除去後に
+            // フェードインさせる。縦→横では通常表示のまま
+            if session.fullscreenExiting {
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) { seekBarOpacity = 0 }
+            } else {
+                seekBarOpacity = 1
+            }
             // 遷移直後の黒点滅防止にサムネイル下敷きを短時間残す
             transitionUnderlay = true
             Task {
@@ -2015,6 +2037,15 @@ struct PlayerView: View {
                 // 映像へ溶けるようフェードアウトする
                 withAnimation(.easeOut(duration: 0.25)) {
                     transitionUnderlay = false
+                }
+            }
+        }
+        // 横→縦の遷移完了（オーバーレイ除去）でシークバーを
+        // フェードインさせる
+        .onChange(of: session.isFullscreen) { _, fullscreen in
+            if !fullscreen, seekBarOpacity < 1 {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    seekBarOpacity = 1
                 }
             }
         }
@@ -2069,7 +2100,7 @@ struct PlayerView: View {
         scheduleControlsHide()
     }
 
-    /// 表示中コントロールは再生中なら3秒で自動非表示（公式方式）
+    /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
     private var windowSafeInsets: UIEdgeInsets {
         UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
@@ -2080,10 +2111,11 @@ struct PlayerView: View {
         controlsHideTask?.cancel()
         guard showControls else { return }
         controlsHideTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // 自動非表示は2秒（3秒だとタッチしてから閉じるまで遅く感じる）
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
                   !isScrubbing, !showSettings else { return }
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
             }
         }
@@ -2096,7 +2128,7 @@ struct PlayerView: View {
     private var overlayPullOpacity: Double {
         // 進行度を指の移動量（pt）に戻して上下プルで揃える
         let pullPoints = max(session.pageDragProgress * 460,
-                             fullscreenPull * 220)
+                             -log(max(1 - fullscreenPull, 0.001)) * 95 + 10)
         return Double(max(0, 1 - pullPoints / 40))
     }
 
@@ -2204,7 +2236,7 @@ struct PlayerView: View {
                     scheduleControlsHide()
                 }
             }
-            .opacity(controller.duration > 0 ? 1 : 0)
+            .opacity(controller.duration > 0 ? seekBarOpacity : 0)
             .allowsHitTesting(showControls && overlayPullOpacity >= 1)
         }
     }
@@ -2834,10 +2866,11 @@ struct FullscreenPlayerView: View {
         controlsHideTask?.cancel()
         guard showControls else { return }
         controlsHideTask = Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // 自動非表示は2秒（3秒だとタッチしてから閉じるまで遅く感じる）
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
                   !isScrubbing, !showSettings else { return }
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
             }
         }

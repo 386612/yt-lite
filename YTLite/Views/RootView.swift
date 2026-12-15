@@ -291,35 +291,42 @@ extension RootView {
         // インライン高さは短辺基準で固定する。現在の幅基準だと
         // 回転途中で幅と高さが入れ替わる瞬間に高さが跳び、
         // 拡大がガタつき、縦戻りで黒点滅して見えていた
-        let inlineHeight = min(size.width, size.height) * 9.0 / 16.0
+        let shortSide = min(size.width, size.height)
+        let inlineHeight = shortSide * 9.0 / 16.0
         let baseHeight = inlineHeight
             + (size.height - inlineHeight) * progress
-        // 縦→横の間は枠の高さを16:9相当で頭打ちにする。
-        // 枠だけ先に高くなると、映像は幅で頭打ちのまま
-        // 枠の中央へ滑ってから拡大し、一体感が無くなるため。
-        // 横向き到達時は画面高さの方が低いので影響しない
+        // 上プルで入った時の開始倍率（インライン側の下端固定拡大
+        // 1+プル量*0.27と一致させる）
+        let pullScale = 1 + session.fullscreenStartPull * 0.27
+        // 縦→横の間、枠の大きさは進行度ではなくインターフェースの
+        // 実寸に追従させる。進行度でプル倍率を消す形だと、回転開始が
+        // 遅れた回だけ進行度が先に進んで枠が一回小さくなってから
+        // 拡大していた。開始時の大きさを下限にし、実寸がそれを
+        // 超えた分だけ広げることで、縮む区間を無くす。
+        // 高さも16:9を保ちつつ開始時の高さを下限にする
         // その他の動画欄は映像の上に半透明の幕で重なる（公式方式）。
         // 枠は縮めない：スクショでも映像は全面のまま透けて見える
+        let frameWidth = session.fullscreenEntering
+            ? max(size.width, shortSide * pullScale)
+            : size.width
         let playerHeight = max(
             session.fullscreenEntering
-                ? min(baseHeight, size.width * 9.0 / 16.0)
+                ? min(frameWidth * 9.0 / 16.0,
+                      max(baseHeight, inlineHeight * pullScale))
                 : baseHeight, 1)
-        // 上プルで入った時は、インライン側の下端固定拡大
-        // （倍率1+プル量*0.27）と大きさを合わせて始め、
-        // 進行度で等倍へ戻す。合わせないと切り替え瞬間に
-        // プレーヤーが一回小さく見える
-        let pullScale = 1 + session.fullscreenStartPull * 0.27
-            * (1 - progress)
         // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
         // 全画面中はステータスバー非表示でその場の値が変わり、
         // インライン位置とずれてワープするため
         let topInset = max(safeTop, session.portraitSafeTop)
-        // 上端オフセットは進行度で消えるため、横向き座標でも
-        // 掛けてよい（進行度1では0になる）。
-        // 上プルで入った時は、プルで上がった分（最大60pt）だけ
-        // 開始位置も上げ、切り替え瞬間に位置が跳ばないようにする
+        // 縦→横では下端をインラインの下端に固定したまま枠を広げる
+        // （上プル拡大と同じ下端固定）。枠が画面高さを超える分は
+        // 上端0で止まる。進行度でオフセットを消す形だと、回転が
+        // 遅れた回に枠が先に上へ跳んでいた
         let portraitTop = topInset
             - session.fullscreenStartPull * 60
+        let frameTop = session.fullscreenEntering
+            ? max(0, topInset + inlineHeight - playerHeight)
+            : portraitTop * (1 - progress)
 
         ZStack(alignment: .top) {
             // プル中は少し透けて裏の動画ページが見える。
@@ -330,9 +337,9 @@ extension RootView {
             FullscreenPlayerView(controller: session.player,
                                  interfaceLandscape: size.width > size.height)
                 .environmentObject(session)
-                .frame(width: size.width * pullScale,
-                       height: playerHeight * pullScale)
-                .offset(y: portraitTop * (1 - progress)
+                .frame(width: frameWidth,
+                       height: playerHeight)
+                .offset(y: frameTop
                         + dragOffset * progress)
                 .scaleEffect(1 - dragAmount * 0.08 * progress)
         }
