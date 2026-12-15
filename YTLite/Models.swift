@@ -130,6 +130,17 @@ enum Settings {
     /// テーマ（"system" / "light" / "dark"、デフォルトはダーク＝公式寄せ）
     static let themeModeKey = "ytlite.themeMode"
 
+    /// デザイン（true=Liquid Glass / false=既存、デフォルトはLiquid Glass。
+    /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
+    static let liquidGlassKey = "ytlite.liquidGlass"
+    static var liquidGlassEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: liquidGlassKey) == nil
+                || UserDefaults.standard.bool(forKey: liquidGlassKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: liquidGlassKey) }
+    }
+
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
 

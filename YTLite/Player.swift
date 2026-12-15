@@ -193,7 +193,20 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// 音声セッションを有効化済みか。初回setActiveは数百msかかることが
+    /// あり、再生開始の瞬間にメインスレッドでやると初回だけ引っかかる。
+    /// タップ（load開始）時点で裏で済ませ、解決の待ち時間と重ねる
+    private var audioSessionActivated = false
+    private func activateAudioSessionEarly() {
+        guard !audioSessionActivated else { return }
+        audioSessionActivated = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+    }
+
     func load(videoID: String, autoplay: Bool = true) {
+        if autoplay { activateAudioSessionEarly() }
         guard currentVideoID != videoID else {
             if autoplay && player.rate == 0 { play() }
             return
@@ -256,6 +269,13 @@ final class PlayerController: ObservableObject {
             }
             if sponsorBlockEnabled {
                 Task { [weak self] in
+                    // 初回セグメント取得と帯域・接続を取り合わないよう
+                    // 再生準備が終わってから取る（最大2秒待ち）
+                    for _ in 0..<20 {
+                        guard let self, self.currentVideoID == videoID else { return }
+                        if !self.isLoading { break }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
                     let segments = await SponsorBlock.segments(videoID: videoID)
                     guard let self, self.currentVideoID == videoID else { return }
                     self.sponsorSegments = segments
@@ -392,7 +412,7 @@ final class PlayerController: ObservableObject {
             // 早くする（readyToPlay後に上限を外す）。上限無しだと
             // 高ビットレートvariantの初回セグメント待ちが長くなる
             item.preferredPeakBitRate = item.status == .readyToPlay
-                ? 0 : 2_500_000
+                ? 0 : 1_500_000
         }
     }
 
@@ -1441,8 +1461,7 @@ struct BoostPillView: View {
         .foregroundColor(.white)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(Color.black.opacity(0.65))
-        .clipShape(Capsule())
+        .ytGlassCapsule()
         .allowsHitTesting(false)
     }
 }
@@ -1462,6 +1481,12 @@ struct CenterPlayButton: View {
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.4), radius: 6)
             .frame(width: 110, height: 110)
+            .background {
+                Color.clear
+                    .frame(width: 76, height: 76)
+                    .ytGlassCircle(interactive: false,
+                                   fallback: Color.black.opacity(0.45))
+            }
             .contentShape(Rectangle())
             .scaleEffect(pressed ? 0.88 : 1.0)
             .opacity(pressed ? 0.75 : 1.0)
@@ -1593,8 +1618,8 @@ struct PlayerView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.7))
-                            .cornerRadius(14)
+                            .ytGlassRounded(14,
+                                fallback: Color.black.opacity(0.7))
                         Spacer()
                     }
                     Spacer()
@@ -1717,8 +1742,8 @@ struct PlayerView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Color.black.opacity(0.6))
-                    .cornerRadius(10)
+                    .ytGlassRounded(10,
+                        fallback: Color.black.opacity(0.6))
                     .padding(.bottom, 52)
                 }
                 .allowsHitTesting(false)
@@ -2050,8 +2075,8 @@ struct FullscreenPlayerView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.black.opacity(0.6))
-                        .cornerRadius(10)
+                        .ytGlassRounded(10,
+                            fallback: Color.black.opacity(0.6))
                         .padding(.bottom, 64)
                 }
                 .allowsHitTesting(false)
@@ -2394,8 +2419,7 @@ struct MiniPlayerView: View {
                                 .font(.footnote)
                                 .foregroundColor(.white)
                                 .frame(width: 30, height: 30)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
+                                .ytGlassCircle()
                         }
                         Spacer()
                         Button { session.close() } label: {
@@ -2403,8 +2427,7 @@ struct MiniPlayerView: View {
                                 .font(.footnote.bold())
                                 .foregroundColor(.white)
                                 .frame(width: 30, height: 30)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
+                                .ytGlassCircle()
                         }
                     }
                     .padding(6)
@@ -2435,6 +2458,11 @@ struct MiniPlayerView: View {
             .cornerRadius(12)
             .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
             .clipped()
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
             .offset(CGSize(width: session.miniBaseOffset.width + dragOffset.width,
                            height: session.miniBaseOffset.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
@@ -2452,17 +2480,27 @@ struct MiniPlayerView: View {
             // （タブバー付近）まで運んだ時だけ。上の方に置いた状態で
             // 少し下げても閉じない
             .gesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                DragGesture(minimumDistance: 8, coordinateSpace: .global)
                     .onChanged { value in
-                        // 画面外へ飛ばないようクランプ（ジェスチャーが
-                        // キャンセルされてonEndedが来なくても消えない）。
-                        // 下方向は定位置（タブバー上）から160pt下まで
-                        // 運べるよう、現在位置基準で上限を決める
-                        let minY = topSnapY - session.miniBaseOffset.height - 80
-                        let maxY = -session.miniBaseOffset.height + 160
+                        // 指に1:1で追従し、四隅の範囲を超えた分は
+                        // 硬く止めずゴムバンドで抵抗させる（公式／
+                        // iOS標準の吸い付き感）。ジェスチャーが
+                        // キャンセルされてonEndedが来なくても画面外へ
+                        // 飛ばない。下方向は定位置（タブバー上）から
+                        // 160pt下まで運べる。上方向は上隅スナップ位置
+                        // まで（ドラッグ中もダイナミックアイランドに
+                        // 被らない）
+                        let screen = UIScreen.main.bounds
+                        let leftX = -(screen.width - 240 - 20)
+                        let totalX = session.miniBaseOffset.width
+                            + value.translation.width
+                        let totalY = session.miniBaseOffset.height
+                            + value.translation.height
                         dragOffset = CGSize(
-                            width: min(max(value.translation.width, -220), 60),
-                            height: min(max(value.translation.height, minY), maxY))
+                            width: rubberBand(totalX, min: leftX, max: 0)
+                                - session.miniBaseOffset.width,
+                            height: rubberBand(totalY, min: topSnapY, max: 160)
+                                - session.miniBaseOffset.height)
                     }
                     .onEnded { value in
                         // 画面下部の消えるゾーン（定位置＝タブバー上より
@@ -2486,12 +2524,21 @@ struct MiniPlayerView: View {
                             session.miniBaseOffset = .zero
                             return
                         }
-                        // 四隅スナップ（右下が原点）
+                        // 四隅スナップ（右下が原点）。離した位置だけでなく
+                        // 速度の予測到達点を混ぜて行き先を決めるので、
+                        // 中点手前でも隅方向へ弾けばその隅へ吸い付く
+                        // （公式方式）。予測分はそのまま使うと行き過ぎる
+                        // ため係数で弱め、上限も付ける
                         let screen = UIScreen.main.bounds
                         let leftX = -(screen.width - 240 - 20)
-                        let targetX = session.miniBaseOffset.width + value.translation.width
-                        let targetY = session.miniBaseOffset.height + value.translation.height
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
+                        let projX = min(max(flingX * 0.35, -180), 180)
+                        let projY = min(max(flingY * 0.35, -180), 180)
+                        let targetX = session.miniBaseOffset.width
+                            + value.translation.width + projX
+                        let targetY = session.miniBaseOffset.height
+                            + value.translation.height + projY
+                        withAnimation(.spring(response: 0.35,
+                                              dampingFraction: 0.8)) {
                             session.miniBaseOffset = CGSize(
                                 width: targetX < leftX / 2 ? leftX : 0,
                                 height: targetY < topSnapY / 2 ? topSnapY : 0)
@@ -2507,12 +2554,34 @@ struct MiniPlayerView: View {
         return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
     }
 
+    /// 範囲内はそのまま、超えた分はUIScrollViewと同じ式で
+    /// 抵抗させて少しだけはみ出させる（ゴムバンド）
+    private func rubberBand(_ value: CGFloat,
+                            min lo: CGFloat, max hi: CGFloat) -> CGFloat {
+        func resist(_ excess: CGFloat) -> CGFloat {
+            let dimension: CGFloat = 320
+            return (1 - 1 / (excess * 0.55 / dimension + 1)) * dimension
+        }
+        if value < lo { return lo - resist(lo - value) }
+        if value > hi { return hi + resist(value - hi) }
+        return value
+    }
+
     /// ミニプレーヤーの高さ（幅240の16:9＋プログレス線）
     private var miniHeight: CGFloat { 240 * 9 / 16 + 2.5 }
 
-    /// 上隅スナップ時のYオフセット（右下の定位置が原点）
+    /// 上隅スナップ時のYオフセット（右下の定位置が原点）。
+    /// 上端はセーフエリア内（ダイナミックアイランドの下）＋10ptに置く。
+    /// 定位置の上端は画面下端セーフエリアから58pt上（RootView）
     private var topSnapY: CGFloat {
-        -(UIScreen.main.bounds.height - miniHeight - 58 - 70)
+        let screen = UIScreen.main.bounds
+        let safe = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+        let safeTop = session.portraitSafeTop > 0
+            ? session.portraitSafeTop : safe.top
+        let restingTop = screen.height - safe.bottom - 58 - miniHeight
+        return (safeTop + 10) - restingTop
     }
 
     private var miniDragOpacity: Double {
@@ -2557,10 +2626,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private struct Pending {
         let loadingRequest: AVAssetResourceLoadingRequest
         let url: URL
+        weak var loader: StreamProxyLoader?
         var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
     }
-    private var pending: [Int: Pending] = [:]
-    private lazy var session: URLSession = {
+    /// 進行中リクエストはタスクIDで引く。アクセスは全てSelf.queue上
+    /// （resourceLoaderデリゲートもURLSessionデリゲートも同じキュー）
+    private static var pending: [Int: Pending] = [:]
+    /// URLSessionは全候補・全動画で1つを共有する。以前は候補ごとに
+    /// 新規セッションを作っており、接続プールが毎回空で
+    /// manifest/googlevideoへのDNS+TLSからやり直しになっていた
+    /// （初回再生が特に引っかかる要因と推定）。
+    private static let sessionDelegate = StreamProxyLoader()
+    private static let session: URLSession = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 6
         queue.underlyingQueue = Self.queue
@@ -2568,9 +2645,22 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // マニフェスト→variant→セグメントを並行に取れるよう接続数を確保
         configuration.httpMaximumConnectionsPerHost = 6
         configuration.timeoutIntervalForRequest = 20
-        return URLSession(configuration: configuration, delegate: self,
+        return URLSession(configuration: configuration,
+                          delegate: sessionDelegate,
                           delegateQueue: queue)
     }()
+
+    /// 起動時にmanifestホストへ事前接続しておく（DNS+TLSを先に済ませ、
+    /// 初回タップ時のマニフェスト取得を往復1回分だけにする）。
+    /// 応答自体は使わない。
+    static func preconnect() {
+        guard let url = URL(string: "https://manifest.googlevideo.com/")
+        else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 5
+        session.dataTask(with: request).resume()
+    }
 
     static func proxied(_ url: URL) -> URL {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -2590,6 +2680,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
               let originalURL = Self.original(requestURL) else { return false }
         let url = Self.appendingPoToken(originalURL, token: gvsPoToken)
         var request = URLRequest(url: url)
+        // サムネイル等の通常取得より優先させる
+        request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let dataRequest = loadingRequest.dataRequest {
             let start = dataRequest.requestedOffset
@@ -2600,18 +2692,20 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
             }
         }
-        let task = session.dataTask(with: request)
-        pending[task.taskIdentifier] = Pending(loadingRequest: loadingRequest,
-                                               url: url, playlistData: nil)
+        let task = Self.session.dataTask(with: request)
+        Self.pending[task.taskIdentifier] = Pending(
+            loadingRequest: loadingRequest, url: url, loader: self,
+            playlistData: nil)
         task.resume()
         return true
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         didCancel loadingRequest: AVAssetResourceLoadingRequest) {
-        for (id, entry) in pending where entry.loadingRequest === loadingRequest {
-            pending[id] = nil
-            session.getAllTasks { tasks in
+        for (id, entry) in Self.pending
+        where entry.loadingRequest === loadingRequest {
+            Self.pending[id] = nil
+            Self.session.getAllTasks { tasks in
                 tasks.first { $0.taskIdentifier == id }?.cancel()
             }
         }
@@ -2622,14 +2716,14 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard var entry = pending[dataTask.taskIdentifier],
+        guard var entry = Self.pending[dataTask.taskIdentifier],
               let http = response as? HTTPURLResponse else {
             completionHandler(.cancel)
             return
         }
-        onStatus?("HTTP \(http.statusCode) \(entry.url.host ?? "")")
+        entry.loader?.onStatus?("HTTP \(http.statusCode) \(entry.url.host ?? "")")
         if http.statusCode >= 400 {
-            pending[dataTask.taskIdentifier] = nil
+            Self.pending[dataTask.taskIdentifier] = nil
             entry.loadingRequest.finishLoading(
                 with: NSError(domain: "YTLiteStream", code: http.statusCode,
                               userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
@@ -2639,7 +2733,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let isPlaylist = entry.url.path.contains("manifest")
             || (http.mimeType?.contains("mpegurl") ?? false)
         if isPlaylist { entry.playlistData = Data() }
-        pending[dataTask.taskIdentifier] = entry
+        Self.pending[dataTask.taskIdentifier] = entry
         if let info = entry.loadingRequest.contentInformationRequest {
             if let mime = http.mimeType,
                let uti = UTType(mimeType: mime)?.identifier {
@@ -2659,10 +2753,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive data: Data) {
-        guard var entry = pending[dataTask.taskIdentifier] else { return }
+        guard var entry = Self.pending[dataTask.taskIdentifier] else { return }
         if entry.playlistData != nil {
             entry.playlistData?.append(data)
-            pending[dataTask.taskIdentifier] = entry
+            Self.pending[dataTask.taskIdentifier] = entry
         } else {
             entry.loadingRequest.dataRequest?.respond(with: data)
         }
@@ -2670,9 +2764,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
-        guard let entry = pending.removeValue(forKey: task.taskIdentifier) else { return }
+        guard let entry = Self.pending.removeValue(forKey: task.taskIdentifier) else { return }
         if let error {
-            onStatus?("通信エラー \(error.localizedDescription)")
+            entry.loader?.onStatus?("通信エラー \(error.localizedDescription)")
             entry.loadingRequest.finishLoading(with: error)
             return
         }

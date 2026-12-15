@@ -1206,6 +1206,7 @@ struct SettingsSheetView: View {
     @State private var danmakuDefault = Settings.danmakuEnabled
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
@@ -1387,6 +1388,10 @@ struct SettingsSheetView: View {
                 Text("ダーク").tag("dark")
                 Text("ライト").tag("light")
                 Text("システム").tag("system")
+            }
+            Picker("デザイン", selection: $liquidGlass) {
+                Text("Liquid Glass").tag(true)
+                Text("既存").tag(false)
             }
             Picker("フィード密度", selection: $feedDensity) {
                 Text("標準").tag("standard")

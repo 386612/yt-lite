@@ -9,18 +9,36 @@ enum SecureStore {
 
     private static let service = "com.386612.ytlite"
 
+    /// 読み取りキャッシュ。再生解決のたびにCookie/トークンを何度も
+    /// 読むため、KeychainへのIPCを初回だけにする（書き込みで更新）
+    private static var cache: [String: String] = [:]
+    private static let cacheLock = NSLock()
+
     static func string(forKey key: String) -> String {
-        if let value = keychainRead(key), !value.isEmpty {
-            return value
+        cacheLock.lock()
+        let cached = cache[key]
+        cacheLock.unlock()
+        if let cached { return cached }
+        let value: String
+        if let stored = keychainRead(key), !stored.isEmpty {
+            value = stored
+        } else {
+            let legacy = UserDefaults.standard.string(forKey: key) ?? ""
+            if !legacy.isEmpty, keychainWrite(key, value: legacy) {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            value = legacy
         }
-        let legacy = UserDefaults.standard.string(forKey: key) ?? ""
-        if !legacy.isEmpty, keychainWrite(key, value: legacy) {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-        return legacy
+        cacheLock.lock()
+        cache[key] = value
+        cacheLock.unlock()
+        return value
     }
 
     static func setString(_ value: String, forKey key: String) {
+        cacheLock.lock()
+        cache[key] = value
+        cacheLock.unlock()
         if value.isEmpty {
             keychainDelete(key)
             UserDefaults.standard.removeObject(forKey: key)

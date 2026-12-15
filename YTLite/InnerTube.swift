@@ -533,6 +533,8 @@ enum InnerTube {
         request.httpMethod = "POST"
         // 既定60秒だと詰まった時に候補切替まで長く待つ
         request.timeoutInterval = 10
+        // サムネイル等の通常取得より優先させる（再生開始の要）
+        request.networkServiceType = .responsiveData
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")

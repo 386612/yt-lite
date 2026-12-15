@@ -49,9 +49,9 @@ struct RootView: View {
                     .tag(4)
             }
             .tint(YTColor.primaryText)
-            // 映像が透けて茶色っぽくなるのを防ぐ（公式は不透明）
-            .toolbarBackground(YTColor.background, for: .tabBar)
-            .toolbarBackground(.visible, for: .tabBar)
+            // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
+            // （映像が透けて茶色っぽくなるのを防ぐ）
+            .modifier(YTTabBarStyle())
 
             // ミニプレーヤーは動画ページ表示中も階層に残す（表示中は
             // 透明＋操作無効）。最小化・拡大は動画ページ側プレーヤー自体が
@@ -293,7 +293,7 @@ struct RoutePage: View {
             if isChannel {
                 backButton
                     .padding(12)
-                    .background(Circle().fill(Color.black.opacity(0.55)))
+                    .ytGlassCircle()
                     .padding(.leading, 8)
                     .padding(.top, 8)
             }

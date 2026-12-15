@@ -33,7 +33,11 @@ struct YTLiteApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .task { if Settings.poTokenEnabled { PoTokenGenerator.shared.warmUp() } }
+                .task {
+                    // 初回再生のマニフェスト取得を速くするため事前接続
+                    StreamProxyLoader.preconnect()
+                    if Settings.poTokenEnabled { PoTokenGenerator.shared.warmUp() }
+                }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)
         }

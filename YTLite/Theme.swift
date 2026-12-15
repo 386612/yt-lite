@@ -32,6 +32,130 @@ enum YTColor {
     static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
 }
 
+/// Liquid Glass（iOS 26）対応。軽量のため適用先は小さいボタン・
+/// ピル・タブバーだけに絞る。映像全体や広いパネルに掛けると
+/// 動く映像の屈折計算が常時走って重くなるため使わない。
+/// 常時アニメーションも付けない（interactiveの押下反応のみ）。
+/// Xcode 26 SDK未満でビルドされた場合はコンパイル時に外れ、
+/// 従来の半透明黒で表示される（旧iOSでも同じフォールバック）。
+/// 設定「デザイン」で既存デザインに切り替えると、iOS 26でも
+/// 全て従来の半透明黒＋不透明タブバーに戻る。切り替えを即時
+/// 反映するため、各モディファイアが@AppStorageで設定を監視する。
+extension View {
+    /// 円形ボタン用ガラス。fallbackは旧iOS／旧SDK／既存デザインでの背景色
+    func ytGlassCircle(interactive: Bool = true,
+                       fallback: Color = Color.black.opacity(0.55))
+        -> some View {
+        modifier(YTGlassCircleModifier(interactive: interactive,
+                                       fallback: fallback))
+    }
+
+    /// ピル（カプセル）用ガラス
+    func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65))
+        -> some View {
+        modifier(YTGlassCapsuleModifier(fallback: fallback))
+    }
+
+    /// 角丸矩形用ガラス（通知ピル・スクラブ表示など小さい面だけ）
+    func ytGlassRounded(_ radius: CGFloat,
+                        fallback: Color = Color.black.opacity(0.65))
+        -> some View {
+        modifier(YTGlassRoundedModifier(radius: radius,
+                                        fallback: fallback))
+    }
+}
+
+private struct YTGlassCircleModifier: ViewModifier {
+    var interactive: Bool
+    var fallback: Color
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            if interactive {
+                content.glassEffect(
+                    .regular.tint(.black.opacity(0.3)).interactive(),
+                    in: Circle())
+            } else {
+                content.glassEffect(
+                    .regular.tint(.black.opacity(0.3)), in: Circle())
+            }
+        } else {
+            content.background(fallback).clipShape(Circle())
+        }
+        #else
+        content.background(fallback).clipShape(Circle())
+        #endif
+    }
+}
+
+private struct YTGlassCapsuleModifier: ViewModifier {
+    var fallback: Color
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(.black.opacity(0.3)),
+                                in: Capsule())
+        } else {
+            content.background(fallback).clipShape(Capsule())
+        }
+        #else
+        content.background(fallback).clipShape(Capsule())
+        #endif
+    }
+}
+
+private struct YTGlassRoundedModifier: ViewModifier {
+    var radius: CGFloat
+    var fallback: Color
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            content.glassEffect(
+                .regular.tint(.black.opacity(0.3)),
+                in: RoundedRectangle(cornerRadius: radius))
+        } else {
+            content.background(fallback).cornerRadius(radius)
+        }
+        #else
+        content.background(fallback).cornerRadius(radius)
+        #endif
+    }
+}
+
+/// タブバーの見た目。Liquid Glass時はiOS 26で不透明背景を敷かず、
+/// システムのLiquid Glassタブバー（浮遊カプセル）に任せる
+/// （公式現行方式。自前描画より軽い）。既存デザイン時と旧iOSでは
+/// 従来通り不透明にして、映像が透けて茶色っぽくなるのを防ぐ。
+struct YTTabBarStyle: ViewModifier {
+    @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            content
+        } else {
+            content
+                .toolbarBackground(YTColor.background, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+        }
+        #else
+        content
+            .toolbarBackground(YTColor.background, for: .tabBar)
+            .toolbarBackground(.visible, for: .tabBar)
+        #endif
+    }
+}
+
 /// 円形アバター（読み込み中はグレー円）
 struct AvatarView: View {
     let url: URL?

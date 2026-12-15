@@ -454,8 +454,7 @@ private struct ShortPageView: View {
                 .font(.system(size: 20))
                 .foregroundColor(.white)
                 .frame(width: 40, height: 40)
-                .background(Color.black.opacity(0.45))
-                .clipShape(Circle())
+                .ytGlassCircle(fallback: Color.black.opacity(0.45))
             if !label.isEmpty {
                 Text(label)
                     .font(.caption2.bold())
