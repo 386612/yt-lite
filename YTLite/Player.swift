@@ -572,6 +572,174 @@ final class PlayerController: ObservableObject {
         seek(to: target)
     }
 
+    /// 現在の統計情報（歯車メニュー表示用、1行分）
+    struct PlaybackStat: Identifiable {
+        var label: String
+        var value: String
+        var id: String { label }
+    }
+
+    /// 実際の再生解像度ラベル（例: 1080p）。未取得なら空
+    var currentResolutionLabel: String {
+        guard let size = player.currentItem?.presentationSize,
+              size.height > 0 else { return "" }
+        return "\(Int(size.height.rounded()))p"
+    }
+
+    /// 取得できる範囲の再生統計。表示中だけ1秒ごとに呼ばれる想定で、
+    /// 常時監視はしない（負荷を増やさない）
+    func playbackStats() -> [PlaybackStat] {
+        var rows: [PlaybackStat] = []
+        func add(_ label: String, _ value: String?) {
+            if let value, !value.isEmpty {
+                rows.append(PlaybackStat(label: label, value: value))
+            }
+        }
+        func bitrate(_ bps: Double) -> String? {
+            guard bps > 0, bps.isFinite else { return nil }
+            if bps >= 1_000_000 {
+                return String(format: "%.2f Mbps", bps / 1_000_000)
+            }
+            return String(format: "%.0f kbps", bps / 1_000)
+        }
+        add("動画ID", currentVideoID)
+        let state: String
+        if isLoading {
+            state = "読み込み中"
+        } else if player.rate > 0 {
+            state = "再生中"
+        } else if let reason = player.reasonForWaitingToPlay {
+            state = "待機中（\(reason.rawValue)）"
+        } else {
+            state = "一時停止"
+        }
+        add("状態", state)
+        add("再生位置", Format.timeLabel(currentTime)
+            + (duration > 0 ? " / " + Format.timeLabel(duration) : ""))
+        add("再生速度", String(format: "%g倍", rate))
+        add("選択画質", selectedQualityHeight.map { "\($0)p" } ?? "自動")
+        guard let item = player.currentItem else { return rows }
+        let size = item.presentationSize
+        if size.width > 0, size.height > 0 {
+            add("解像度", "\(Int(size.width.rounded()))×"
+                + "\(Int(size.height.rounded()))")
+        }
+        // トラック情報（取れる場合のみ。HLSでは空のこともある）
+        for track in item.tracks {
+            guard let assetTrack = track.assetTrack else { continue }
+            let codec = assetTrack.formatDescriptions.first
+                .map { Self.codecName($0 as! CMFormatDescription) }
+            switch assetTrack.mediaType {
+            case .video:
+                let natural = assetTrack.naturalSize
+                if natural.width > 0 {
+                    add("映像トラック", "\(Int(abs(natural.width).rounded()))×"
+                        + "\(Int(abs(natural.height).rounded()))")
+                }
+                add("映像コーデック", codec)
+                if assetTrack.nominalFrameRate > 0 {
+                    add("フレームレート",
+                        String(format: "%.0f fps",
+                               assetTrack.nominalFrameRate))
+                }
+                add("映像推定ビットレート",
+                    bitrate(Double(assetTrack.estimatedDataRate)))
+            case .audio:
+                add("音声コーデック", codec)
+                if let desc = assetTrack.formatDescriptions.first,
+                   let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(
+                       desc as! CMAudioFormatDescription)?.pointee {
+                    if asbd.mChannelsPerFrame > 0 {
+                        add("音声チャンネル", "\(asbd.mChannelsPerFrame)ch")
+                    }
+                    if asbd.mSampleRate > 0 {
+                        add("サンプルレート",
+                            String(format: "%.1f kHz",
+                                   asbd.mSampleRate / 1_000))
+                    }
+                }
+                add("音声推定ビットレート",
+                    bitrate(Double(assetTrack.estimatedDataRate)))
+            default:
+                break
+            }
+        }
+        // バッファ先読み量
+        if let range = item.loadedTimeRanges.last?.timeRangeValue {
+            let ahead = range.start.seconds + range.duration.seconds
+                - currentTime
+            if ahead.isFinite, ahead > 0 {
+                add("バッファ先読み", String(format: "%.1f秒", ahead))
+            }
+        }
+        add("バッファ割合",
+            String(format: "%.0f%%", bufferedFraction * 100))
+        // アクセスログ（実測ビットレート・転送量など）
+        if let event = item.accessLog()?.events.last {
+            add("ビットレート（指示）", bitrate(event.indicatedBitrate))
+            add("ビットレート（実測）", bitrate(event.observedBitrate))
+            add("ビットレート（平均）",
+                bitrate(event.indicatedAverageBitrate))
+            add("映像ビットレート（平均）",
+                bitrate(event.averageVideoBitrate))
+            add("音声ビットレート（平均）",
+                bitrate(event.averageAudioBitrate))
+            add("実測ビットレート範囲",
+                [bitrate(event.observedMinBitrate),
+                 bitrate(event.observedMaxBitrate)]
+                    .compactMap { $0 }.joined(separator: " 〜 "))
+            if event.numberOfBytesTransferred > 0 {
+                add("転送量", String(
+                    format: "%.1f MB",
+                    Double(event.numberOfBytesTransferred) / 1_000_000))
+            }
+            if event.numberOfSegmentsDownloaded > 0 {
+                add("ダウンロード済みセグメント",
+                    "\(event.numberOfSegmentsDownloaded)")
+            }
+            if event.numberOfMediaRequests > 0 {
+                add("メディアリクエスト", "\(event.numberOfMediaRequests)")
+            }
+            if event.startupTime > 0 {
+                add("開始までの時間",
+                    String(format: "%.2f秒", event.startupTime))
+            }
+            if event.numberOfDroppedVideoFrames > 0 {
+                add("ドロップフレーム",
+                    "\(event.numberOfDroppedVideoFrames)")
+            }
+            if event.numberOfStalls > 0 {
+                add("ストール回数", "\(event.numberOfStalls)回")
+            }
+            if event.downloadOverdue > 0 {
+                add("ダウンロード遅延", "\(event.downloadOverdue)回")
+            }
+            add("再生方式", event.playbackType)
+            add("サーバー", event.serverAddress)
+        }
+        if let error = item.errorLog()?.events.last {
+            add("直近のエラー", error.errorComment
+                ?? "\(error.errorDomain) \(error.errorStatusCode)")
+        }
+        return rows
+    }
+
+    private static func codecName(_ desc: CMFormatDescription) -> String {
+        let code = CMFormatDescriptionGetMediaSubType(desc)
+        let chars = [24, 16, 8, 0].map {
+            Character(UnicodeScalar(UInt8((code >> $0) & 0xff)))
+        }
+        let raw = String(chars).trimmingCharacters(in: .whitespaces)
+        switch raw {
+        case "avc1": return "H.264 (avc1)"
+        case "hvc1", "hev1": return "H.265 (\(raw))"
+        case "vp09": return "VP9 (vp09)"
+        case "av01": return "AV1 (av01)"
+        case "mp4a": return "AAC (mp4a)"
+        default: return raw
+        }
+    }
+
     func stop() {
         wantsToPlay = false
         loadGeneration += 1
@@ -1696,6 +1864,11 @@ struct PlayerView: View {
     @State private var scrubValue: Double = 0
     /// 全画面プルの進行度 0〜1（指追従）
     @State private var fullscreenPull: CGFloat = 0
+    /// 縦画面プルの方向固定（公式方式）：一度のタッチで
+    /// 拡大（上プル）かミニプレーヤー化（下プル）のどちらか
+    /// しかできない。指を戻せば元の位置までは戻せるが、
+    /// 原点を越えて反対側の動作には移らない
+    @State private var portraitDragDirection: CGFloat = 0
     @State private var showSettings = false
     @State private var seekIndicator: String? = nil
     @State private var seekIndicatorRight = true
@@ -1711,6 +1884,24 @@ struct PlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
 
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+
+    /// 方向固定を適用した実効ドラッグ量（下方向が正）。
+    /// 最初の方向を固定し、その方向側の量だけを返す。
+    /// 指を戻せば原点（0）までは戻れるが、原点を越えて
+    /// 反対側へは行けない（公式方式）
+    private func lockedPortraitDrag(_ down: CGFloat) -> CGFloat {
+        if portraitDragDirection == 0 {
+            guard abs(down) > 4 else { return 0 }
+            portraitDragDirection = down > 0 ? 1 : -1
+        }
+        return portraitDragDirection > 0
+            ? max(down, 0)
+            : min(down, 0)
+    }
+
+    private func resetPortraitDragLock() {
+        portraitDragDirection = 0
+    }
 
     var body: some View {
         ZStack {
@@ -1751,7 +1942,11 @@ struct PlayerView: View {
                 controlsVisible: showControls,
                 onShowControls: { setControls(true) },
                 onHideControls: { setControls(false) },
-                onVerticalDragChanged: { height in
+                onVerticalDragChanged: { rawHeight in
+                    // 方向固定（公式方式）：一度のタッチで拡大か
+                    // ミニプレーヤー化のどちらかだけ。指を戻せば
+                    // 原点までは戻れるが、反対側には移らない
+                    let height = lockedPortraitDrag(rawHeight)
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
                         fullscreenPull = 0
@@ -1770,7 +1965,19 @@ struct PlayerView: View {
                         fullscreenPull = 1 - exp(-pullDistance / 95)
                     }
                 },
-                onVerticalDragEnded: { height, predicted in
+                onVerticalDragEnded: { rawHeight, rawPredicted in
+                    // 判定も方向固定後の実効量で行う（原点まで
+                    // 戻して離せばキャンセルになる）。予測量も
+                    // 固定した方向側だけを渡し、原点へ戻す勢いで
+                    // 反対側の動作が発火しないようにする
+                    let height = lockedPortraitDrag(rawHeight)
+                    let direction = portraitDragDirection
+                    resetPortraitDragLock()
+                    let predicted = direction > 0
+                        ? max(rawPredicted, 0)
+                        : direction < 0
+                            ? min(rawPredicted, 0)
+                            : rawPredicted
                     if height > 0 {
                         if height > 110 || predicted > 320 {
                             onMinimize?()
@@ -1795,6 +2002,23 @@ struct PlayerView: View {
                                                   dampingFraction: 0.86)) {
                                 fullscreenPull = 0
                             }
+                        }
+                    } else if predicted > 320 {
+                        // 移動量は小さいが下向きの勢いが強い
+                        onMinimize?()
+                    } else if predicted < -300 {
+                        session.enterFullscreen(fromPull: fullscreenPull)
+                        withTransaction(Transaction(
+                            animation: nil)) {
+                            fullscreenPull = 0
+                        }
+                    } else {
+                        // 原点まで戻して離した（キャンセル）。
+                        // 拡大・縮小のどちらも元の位置へ戻す
+                        withAnimation(.spring(response: 0.38,
+                                              dampingFraction: 0.86)) {
+                            session.pageDragProgress = 0
+                            fullscreenPull = 0
                         }
                     }
                 }
@@ -2008,12 +2232,15 @@ struct PlayerView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: seekIndicator)
-        .sheet(isPresented: $showSettings) {
-            PlayerSettingsSheet(controller: controller,
-                                danmakuEnabled: danmakuEnabled)
-                .ytSheetBackground()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        // iOS 26の部分シートは左右・下に余白が空く浮遊形で、
+        // 端まで広げる公開APIが無いため、自前ボトムパネルにする
+        // （公式の歯車メニュー同様、画面端まで届く形）
+        .fullScreenCover(isPresented: $showSettings) {
+            PlayerSettingsBottomPanel(controller: controller,
+                                      danmakuEnabled: danmakuEnabled) {
+                showSettings = false
+            }
+            .presentationBackground(.clear)
         }
         // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
@@ -2311,13 +2538,11 @@ struct FullscreenPlayerView: View {
     /// 欄のドラッグが始まったか（縦判定を一度で固定し、
     /// 指のぶれで追従が止まらないようにする）
     @State private var upNextDragActive = false
-    /// 横全画面プルの方向固定（公式方式）：下にプルしたら
-    /// そのまま上にプルしても動かず、逆も然り。
-    /// 1回のドラッグで最初に決まった方向だけに追従し、
-    /// 反転しても最大到達位置から戻らない／反対側の動作
-    /// （下プル解除⇄その他の動画欄）には移らない
+    /// 横全画面プルの方向固定（公式方式）：一度のタッチで
+    /// 画面回転（下プル解除）かその他の動画表示（上プル）の
+    /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
+    /// 原点を越えて反対側の動作には移らない
     @State private var fullscreenDragDirection: CGFloat = 0
-    @State private var fullscreenDragPeak: CGFloat = 0
     /// その他の動画欄のチップ選択（すべて／おすすめ）
     @State private var upNextChip = 0
     /// 欄を開き切るまでのドラッグ量。欄自体は画面全面に
@@ -2325,24 +2550,21 @@ struct FullscreenPlayerView: View {
     private let upNextPanelHeight: CGFloat = 240
 
     /// 方向固定を適用した実効ドラッグ量（下方向が正）。
-    /// 最初の方向を固定し、その方向の最大到達量だけを返す。
-    /// 反転しても値は変わらない（公式方式）
+    /// 最初の方向を固定し、その方向側の量だけを返す。
+    /// 指を戻せば原点（0）までは戻れるが、原点を越えて
+    /// 反対側へは行けない（公式方式）
     private func lockedFullscreenDrag(_ down: CGFloat) -> CGFloat {
         if fullscreenDragDirection == 0 {
             guard abs(down) > 4 else { return 0 }
             fullscreenDragDirection = down > 0 ? 1 : -1
-            fullscreenDragPeak = 0
         }
-        let magnitude = fullscreenDragDirection * down
-        if magnitude > fullscreenDragPeak {
-            fullscreenDragPeak = magnitude
-        }
-        return fullscreenDragDirection * fullscreenDragPeak
+        return fullscreenDragDirection > 0
+            ? max(down, 0)
+            : min(down, 0)
     }
 
     private func resetFullscreenDragLock() {
         fullscreenDragDirection = 0
-        fullscreenDragPeak = 0
     }
 
     /// プル中のオーバーレイ不透明度。プルし始めたらフェードで
@@ -2408,9 +2630,9 @@ struct FullscreenPlayerView: View {
                     }
                 },
                 onVerticalDragChanged: { rawDown in
-                    // 方向固定（公式方式）：下にプルしたらそのまま
-                    // 上にプルしても動かず、逆も然り。反対側の動作
-                    // （解除⇄その他の動画欄）には移らない
+                    // 方向固定（公式方式）：一度のタッチで解除か
+                    // その他の動画欄のどちらかだけ。指を戻せば
+                    // 原点までは戻れるが、反対側には移らない
                     let down = lockedFullscreenDrag(rawDown)
                     if showUpNext {
                         // 欄表示中：下プルで閉じる方向にだけ追従
@@ -2429,8 +2651,8 @@ struct FullscreenPlayerView: View {
                     }
                 },
                 onVerticalDragEnded: { rawDown, predicted in
-                    // 判定も方向固定後の実効量で行う（反転して
-                    // 戻しても、到達した位置で確定する）
+                    // 判定も方向固定後の実効量で行う（原点まで
+                    // 戻して離せばキャンセルになる）
                     let down = lockedFullscreenDrag(rawDown)
                     let direction = fullscreenDragDirection
                     resetFullscreenDragLock()
@@ -2456,7 +2678,10 @@ struct FullscreenPlayerView: View {
                         session.upNextReveal = 0
                         session.finishFullscreenDrag(
                             downAmount: down,
-                            predicted: direction > 0 ? predicted : 0)
+                            // 原点へ戻す勢いで解除しないよう、
+                            // 下向きの予測だけを渡す
+                            predicted: direction > 0
+                                ? max(predicted, 0) : 0)
                     }
                 },
                 // オーバーレイは手動回転しない（インターフェース回転一本）
@@ -2639,8 +2864,8 @@ struct FullscreenPlayerView: View {
                     // プルダウンでも閉じる。欄が画面全体を覆うため
                     // 下のジェスチャー層には届かず、ここで直接受ける
                     // （横スクロールと競合しないよう縦方向が
-                    // 支配的な時だけ追従。方向固定で、閉じる方向へ
-                    // プルしたら反転しても戻らない）
+                    // 支配的な時だけ追従。方向固定で、指を戻せば
+                    // 開いた位置までは戻れるが反対側へは行けない）
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
                             .onChanged { value in
@@ -2703,12 +2928,19 @@ struct FullscreenPlayerView: View {
                             }
                         }
                         .frame(width: 380)
-                        // 横向きでは右端のセーフエリア分だけ内容を内側へ
-                        // （背景は端まで伸ばす）
+                        .frame(maxHeight: .infinity)
+                        // セーフエリア分だけ内容を内側へ寄せ、
+                        // 背景は上下・右の画面端まで伸ばす
+                        // （端が空いて見えないように）
                         .padding(.trailing,
                                  interfaceLandscape ? windowSafeInsets.right : 0)
+                        .padding(.top,
+                                 interfaceLandscape ? windowSafeInsets.top : 0)
+                        .padding(.bottom,
+                                 interfaceLandscape ? windowSafeInsets.bottom : 0)
                         .background(YTColor.background)
                     }
+                    .ignoresSafeArea()
                     .transition(.move(edge: .trailing))
                 }
             }
@@ -3313,6 +3545,66 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 }
 
+/// 縦画面の歯車メニュー（画面端まで広がるボトムパネル）。
+/// iOS 26の部分シートは浮遊形で端が空くため使わない。
+/// 暗幕タップ／つまみの下ドラッグで閉じる。
+struct PlayerSettingsBottomPanel: View {
+    @ObservedObject var controller: PlayerController
+    var danmakuEnabled: Binding<Bool>? = nil
+    var onClose: () -> Void
+    @State private var dragOffset: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.35)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { onClose() }
+                VStack(spacing: 0) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: 36, height: 5)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    dragOffset = max(
+                                        value.translation.height, 0)
+                                }
+                                .onEnded { value in
+                                    if value.translation.height > 80 {
+                                        onClose()
+                                    } else {
+                                        withAnimation(.spring(
+                                            response: 0.3,
+                                            dampingFraction: 0.85)) {
+                                            dragOffset = 0
+                                        }
+                                    }
+                                }
+                        )
+                    PlayerSettingsSheet(controller: controller,
+                                        danmakuEnabled: danmakuEnabled,
+                                        onClose: onClose)
+                }
+                .frame(height: min(geo.size.height * 0.68, 600))
+                .frame(maxWidth: .infinity)
+                // 内容はホームインジケーターを避け、背景は下端まで
+                .padding(.bottom, geo.safeAreaInsets.bottom)
+                .background(YTColor.background)
+                .clipShape(UnevenRoundedRectangle(
+                    topLeadingRadius: 16, topTrailingRadius: 16))
+                .offset(y: dragOffset)
+            }
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+}
+
 /// プレーヤー設定シート（公式のボトムシート方式）
 struct PlayerSettingsSheet: View {
     @ObservedObject var controller: PlayerController
@@ -3327,7 +3619,7 @@ struct PlayerSettingsSheet: View {
     }
     @State private var page: Page = .main
 
-    private enum Page { case main, quality, speed, captions, chapters }
+    private enum Page { case main, quality, speed, captions, chapters, stats }
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     var body: some View {
@@ -3339,6 +3631,7 @@ struct PlayerSettingsSheet: View {
                 case .speed: speedList
                 case .captions: captionList
                 case .chapters: chapterList
+                case .stats: statsList
                 }
             }
             .navigationTitle(title)
@@ -3367,6 +3660,7 @@ struct PlayerSettingsSheet: View {
         case .speed: return "再生速度"
         case .captions: return "字幕"
         case .chapters: return "チャプター"
+        case .stats: return "現在の統計情報"
         }
     }
 
@@ -3384,6 +3678,10 @@ struct PlayerSettingsSheet: View {
             if !controller.chapters.isEmpty {
                 menuRow(icon: "list.bullet", label: "チャプター",
                         value: "") { page = .chapters }
+            }
+            menuRow(icon: "chart.bar", label: "現在の統計情報",
+                    value: controller.currentResolutionLabel) {
+                page = .stats
             }
             if let danmakuEnabled {
                 Toggle(isOn: danmakuEnabled) {
@@ -3481,6 +3779,36 @@ struct PlayerSettingsSheet: View {
             }
         }
         .listStyle(.plain)
+    }
+
+    @State private var stats: [PlayerController.PlaybackStat] = []
+
+    /// 現在の統計情報。表示中だけ1秒ごとに更新する
+    private var statsList: some View {
+        List {
+            if stats.isEmpty {
+                Text("取得中…").foregroundColor(.secondary)
+            }
+            ForEach(stats) { stat in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(stat.label)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(stat.value)
+                        .foregroundColor(.primary)
+                        .font(.body.monospacedDigit())
+                        .multilineTextAlignment(.trailing)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .listStyle(.plain)
+        .task {
+            while !Task.isCancelled {
+                stats = controller.playbackStats()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
     }
 
     private var chapterList: some View {

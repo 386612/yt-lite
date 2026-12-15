@@ -635,7 +635,11 @@ struct CommentsSheetView: View {
     var maxHeight: CGFloat? = nil
     var onClose: (() -> Void)? = nil
     @State private var panelHeight: CGFloat? = nil
+    /// 初期高さより下へ引いた分。パネル全体を下へずらして
+    /// 指に追従させる（高さを縮めるだけだと下限で途中で止まる）
+    @State private var panelOffset: CGFloat = 0
     @State private var dragStartHeight: CGFloat? = nil
+    @State private var dragStartOffset: CGFloat = 0
     @State private var keyboardHeight: CGFloat = 0
     @State private var draft = ""
     @State private var posting = false
@@ -755,6 +759,7 @@ struct CommentsSheetView: View {
                 YTColor.background
             }
         }
+        .offset(y: panelOffset)
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard defaultHeight != nil,
@@ -772,7 +777,8 @@ struct CommentsSheetView: View {
     }
 
     /// 上のバーのドラッグでだけ高さを変える。
-    /// 初期高さより大きく下げたら閉じる
+    /// 初期高さより下へ引いた分はパネル全体が指に追従して下がり、
+    /// 大きく下げて離したら閉じる
     private var panelDragGesture: some Gesture {
         // 座標系はglobal必須。既定のローカル座標だと、ドラッグで
         // パネル自体が動くたびにtranslationの基準も動いてしまい、
@@ -782,30 +788,44 @@ struct CommentsSheetView: View {
                 guard let defaultHeight else { return }
                 if dragStartHeight == nil {
                     dragStartHeight = panelHeight ?? defaultHeight
+                    dragStartOffset = panelOffset
                 }
                 let base = dragStartHeight ?? defaultHeight
                 let upper = maxHeight ?? defaultHeight
-                // 下方向は初期高さより少しだけ下げられる（閉じる判定用）。
-                // ドラッグ中の高さ変更にアニメーションを付けない
+                // 戻るアニメーション中に掴み直しても跳ばないよう、
+                // 開始時点のずれも含めた実効高さで計算する
+                let proposed = base - dragStartOffset
+                    - value.translation.height
+                // ドラッグ中の変更にアニメーションを付けない
                 // （付くと指への追従が遅れてガクつく）
                 var transaction = Transaction()
                 transaction.animation = nil
                 withTransaction(transaction) {
-                    panelHeight = min(max(base - value.translation.height,
-                                          defaultHeight - 140), upper)
+                    if proposed >= defaultHeight {
+                        panelHeight = min(proposed, upper)
+                        panelOffset = 0
+                    } else {
+                        // 初期高さより下は高さを縮めず、パネル全体を
+                        // 下へずらす。高さの下限で途中で止まらず、
+                        // 画面下まで指に追従して閉じられる
+                        panelHeight = defaultHeight
+                        panelOffset = min(defaultHeight - proposed,
+                                          defaultHeight)
+                    }
                 }
             }
             .onEnded { _ in
-                guard let defaultHeight else { return }
+                guard defaultHeight != nil else { return }
                 dragStartHeight = nil
-                if let height = panelHeight, height < defaultHeight - 60 {
-                    // panelHeightはリセットしない。nilに戻すと高さが
-                    // 初期値へ一瞬戻って上に跳ねてから閉じるモーションになる。
-                    // 閉じればビューごと破棄され、次回は初期高さで開く
+                dragStartOffset = 0
+                if panelOffset > 60 {
+                    // panelOffsetはリセットしない。0に戻すとパネルが
+                    // 一瞬元の位置へ跳ねてから閉じるモーションになる。
+                    // 閉じればビューごと破棄され、次回は初期位置で開く
                     onClose?()
-                } else if let height = panelHeight, height < defaultHeight {
+                } else if panelOffset > 0 {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        panelHeight = defaultHeight
+                        panelOffset = 0
                     }
                 }
             }
