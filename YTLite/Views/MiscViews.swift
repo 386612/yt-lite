@@ -1207,6 +1207,11 @@ struct SettingsSheetView: View {
     @State private var autoPiP = Settings.autoPiP
     @State private var captionsDefault = Settings.captionsDefault
     @State private var danmakuDefault = Settings.danmakuEnabled
+    @State private var danmakuFontSize = Settings.danmakuFontSize
+    @State private var danmakuDuration = Settings.danmakuDuration
+    @State private var danmakuOpacity = Settings.danmakuOpacity
+    @State private var danmakuFPS = Settings.danmakuFPS
+    @State private var danmakuLaneCount = Settings.danmakuLaneCount
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
@@ -1251,6 +1256,7 @@ struct SettingsSheetView: View {
                 oauthSection
                 botSection
                 playbackSection
+                danmakuSection
                 displaySection
                 shortsSection
                 dearrowSponsorSection
@@ -1379,10 +1385,72 @@ struct SettingsSheetView: View {
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
                 }
+        }
+    }
+
+    // MARK: 弾幕
+
+    private var danmakuSection: some View {
+        Section {
             Toggle("弾幕コメント", isOn: $danmakuDefault)
                 .onChange(of: danmakuDefault) { _, value in
                     Settings.danmakuEnabled = value
                 }
+            Group {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("文字サイズ")
+                        Spacer()
+                        Text("\(Int(danmakuFontSize))")
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    Slider(value: $danmakuFontSize, in: 10...30, step: 1)
+                }
+                .onChange(of: danmakuFontSize) { _, value in
+                    Settings.danmakuFontSize = value
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("表示時間")
+                        Spacer()
+                        Text("\(danmakuDuration.formatted())秒")
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    Slider(value: $danmakuDuration, in: 3...12, step: 0.5)
+                }
+                .onChange(of: danmakuDuration) { _, value in
+                    Settings.danmakuDuration = value
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("不透明度")
+                        Spacer()
+                        Text("\(Int((danmakuOpacity * 100).rounded()))%")
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    Slider(value: $danmakuOpacity, in: 0.2...1, step: 0.05)
+                }
+                .onChange(of: danmakuOpacity) { _, value in
+                    Settings.danmakuOpacity = value
+                }
+                Picker("描画fps", selection: $danmakuFPS) {
+                    Text("30fps").tag(30)
+                    Text("60fps").tag(60)
+                }
+                .onChange(of: danmakuFPS) { _, value in
+                    Settings.danmakuFPS = value
+                }
+                Stepper("表示行数: \(danmakuLaneCount)",
+                        value: $danmakuLaneCount, in: 4...12)
+                    .onChange(of: danmakuLaneCount) { _, value in
+                        Settings.danmakuLaneCount = value
+                    }
+            }
+            .disabled(!danmakuDefault)
+        } header: {
+            Text("弾幕")
+        } footer: {
+            Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。")
         }
     }
 

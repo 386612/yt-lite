@@ -163,11 +163,75 @@ enum Settings {
     }
 
     private static let danmakuKey = "ytlite.danmakuEnabled"
+    static let danmakuFontSizeKey = "ytlite.danmakuFontSize"
+    static let danmakuDurationKey = "ytlite.danmakuDuration"
+    static let danmakuOpacityKey = "ytlite.danmakuOpacity"
+    static let danmakuFPSKey = "ytlite.danmakuFPS"
+    static let danmakuLaneCountKey = "ytlite.danmakuLaneCount"
 
     /// 弾幕オーバーレイのON/OFF（デフォルトOFF）
     static var danmakuEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: danmakuKey) }
         set { UserDefaults.standard.set(newValue, forKey: danmakuKey) }
+    }
+
+    /// 弾幕の文字サイズ（pt、デフォルト15）
+    static var danmakuFontSize: Double {
+        get {
+            let value = UserDefaults.standard.double(forKey: danmakuFontSizeKey)
+            return value > 0 ? min(max(value, 10), 30) : 15
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 10), 30),
+                                      forKey: danmakuFontSizeKey)
+        }
+    }
+
+    /// 弾幕が画面を横切る時間（秒、デフォルト6）
+    static var danmakuDuration: Double {
+        get {
+            let value = UserDefaults.standard.double(forKey: danmakuDurationKey)
+            return value > 0 ? min(max(value, 3), 12) : 6
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 3), 12),
+                                      forKey: danmakuDurationKey)
+        }
+    }
+
+    /// 弾幕の不透明度（0.2...1.0、デフォルト1.0）
+    static var danmakuOpacity: Double {
+        get {
+            let value = UserDefaults.standard.double(forKey: danmakuOpacityKey)
+            return value > 0 ? min(max(value, 0.2), 1) : 1
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 0.2), 1),
+                                      forKey: danmakuOpacityKey)
+        }
+    }
+
+    /// 弾幕の描画fps（30または60、デフォルト30）
+    static var danmakuFPS: Int {
+        get {
+            UserDefaults.standard.integer(forKey: danmakuFPSKey) == 60 ? 60 : 30
+        }
+        set {
+            UserDefaults.standard.set(newValue == 60 ? 60 : 30,
+                                      forKey: danmakuFPSKey)
+        }
+    }
+
+    /// 弾幕の表示行数（デフォルト8）
+    static var danmakuLaneCount: Int {
+        get {
+            let value = UserDefaults.standard.integer(forKey: danmakuLaneCountKey)
+            return value > 0 ? min(max(value, 4), 12) : 8
+        }
+        set {
+            UserDefaults.standard.set(min(max(newValue, 4), 12),
+                                      forKey: danmakuLaneCountKey)
+        }
     }
 
     // MARK: DeArrow（釣りサムネ／タイトル置き換え、デフォルトON）

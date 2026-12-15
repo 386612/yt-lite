@@ -80,8 +80,22 @@ struct DanmakuOverlayView: View {
     @ObservedObject var player: PlayerController
     @ObservedObject var clock: PlaybackClock
 
-    private let laneCount = 8
-    private let flowDuration: Double = 6.0
+    @AppStorage(Settings.danmakuFontSizeKey)
+    private var fontSize = 15.0
+    @AppStorage(Settings.danmakuDurationKey)
+    private var flowDuration = 6.0
+    @AppStorage(Settings.danmakuOpacityKey)
+    private var opacity = 1.0
+    @AppStorage(Settings.danmakuFPSKey)
+    private var fps = 30
+    @AppStorage(Settings.danmakuLaneCountKey)
+    private var laneCount = 8
+
+    private var clampedFontSize: Double { min(max(fontSize, 10), 30) }
+    private var clampedDuration: Double { min(max(flowDuration, 3), 12) }
+    private var clampedOpacity: Double { min(max(opacity, 0.2), 1) }
+    private var clampedFPS: Int { fps == 60 ? 60 : 30 }
+    private var clampedLaneCount: Int { min(max(laneCount, 4), 12) }
 
     // 補間アンカー: (メディア時刻, その時点の壁時計)
     @State private var anchorMedia: Double = 0
@@ -89,21 +103,22 @@ struct DanmakuOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // 一時停止中は回し続けない（電池対策）。流れは30fpsで十分滑らかで、
-            // 60fps比で描画負荷がおおむね半分になる
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+            // 一時停止中は回し続けない（電池対策）。fpsは設定で30/60を選べる
+            TimelineView(.animation(minimumInterval: 1.0 / Double(clampedFPS),
                                     paused: !player.isPlaying)) { context in
                 let now = interpolatedTime(at: context.date)
                 ZStack(alignment: .topLeading) {
                     ForEach(activeComments(at: now), id: \.comment.id) { item in
                         Text(item.comment.text)
-                            .font(.system(size: 15, weight: .bold))
+                            .font(.system(size: clampedFontSize, weight: .bold))
                             .foregroundColor(.white)
                             .shadow(color: .black, radius: 1.5, x: 1, y: 1)
                             .lineLimit(1)
                             .fixedSize()
+                            .opacity(clampedOpacity)
                             .offset(x: xPosition(for: item, width: geo.size.width),
-                                    y: CGFloat(item.lane) * 22 + 6)
+                                    y: CGFloat(item.lane)
+                                        * CGFloat(clampedFontSize + 7) + 6)
                     }
                 }
             }
@@ -144,12 +159,12 @@ struct DanmakuOverlayView: View {
     private func activeComments(at now: Double) -> [Active] {
         guard player.isPlaying || now > 0 else { return [] }
         let comments = danmaku.comments
-        // 時刻順なので表示窓 [now-flowDuration, now] だけ二分探索で切り出す
+        // 時刻順なので表示窓 [now-clampedDuration, now] だけ二分探索で切り出す
         var lo = 0
         var hi = comments.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if comments[mid].time < now - flowDuration {
+            if comments[mid].time < now - clampedDuration {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -160,10 +175,10 @@ struct DanmakuOverlayView: View {
         while index < comments.count, comments[index].time <= now {
             let comment = comments[index]
             let elapsed = now - comment.time
-            if elapsed >= 0, elapsed < flowDuration {
+            if elapsed >= 0, elapsed < clampedDuration {
                 result.append(Active(comment: comment,
-                                     lane: index % laneCount,
-                                     progress: elapsed / flowDuration))
+                                     lane: index % clampedLaneCount,
+                                     progress: elapsed / clampedDuration))
             }
             index += 1
         }
@@ -172,7 +187,8 @@ struct DanmakuOverlayView: View {
 
     private func xPosition(for item: Active, width: CGFloat) -> CGFloat {
         // 右端の外から左端の外へ等速移動（文字幅は概算）
-        let textWidth = CGFloat(item.comment.text.count) * 16
+        let textWidth = CGFloat(item.comment.text.count)
+            * CGFloat(clampedFontSize + 1)
         let total = width + textWidth
         return width - total * CGFloat(item.progress)
     }
