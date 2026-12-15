@@ -693,10 +693,6 @@ final class PlayerController: ObservableObject {
                     format: "%.1f MB",
                     Double(event.numberOfBytesTransferred) / 1_000_000))
             }
-            if event.numberOfSegmentsDownloaded > 0 {
-                add("ダウンロード済みセグメント",
-                    "\(event.numberOfSegmentsDownloaded)")
-            }
             if event.numberOfMediaRequests > 0 {
                 add("メディアリクエスト", "\(event.numberOfMediaRequests)")
             }
