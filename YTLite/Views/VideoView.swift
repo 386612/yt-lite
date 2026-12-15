@@ -25,6 +25,8 @@ struct VideoView: View {
     @State private var liveChatContinuation: String?
     @State private var showSaveSheet = false
     @State private var showLiveChat = false
+    @State private var downloadPlan: DownloadManager.Plan?
+    @State private var preparingDownload = false
     @ObservedObject private var downloads = DownloadManager.shared
     @ObservedObject private var dearrow = DeArrowStore.shared
 
@@ -179,6 +181,26 @@ struct VideoView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+        .confirmationDialog("オフラインに保存", isPresented: Binding(
+            get: { downloadPlan != nil },
+            set: { if !$0 { downloadPlan = nil } }
+        ), titleVisibility: .visible) {
+            Button("ダウンロード") {
+                let plan = downloadPlan
+                let target = current
+                downloadPlan = nil
+                Task {
+                    await downloads.download(video: target, plan: plan)
+                    alertMessage = downloads.lastError
+                        ?? (downloads.isDownloaded(target.id)
+                            ? "オフラインに保存しました。" : nil)
+                }
+            }
+            .disabled(!(downloadPlan?.hasEnoughSpace ?? true))
+            Button("キャンセル", role: .cancel) { downloadPlan = nil }
+        } message: {
+            Text(downloadPlan?.summary ?? "")
+        }
     }
 
     // MARK: - 各ブロック
@@ -201,11 +223,13 @@ struct VideoView: View {
                         .foregroundColor(YTColor.primaryText)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
                 withAnimation { showDescription.toggle() }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.top, 10)
     }
@@ -300,17 +324,30 @@ struct VideoView: View {
                     pillLabel(icon: "bookmark", label: "保存")
                 }
                 Button {
-                    Task {
-                        await downloads.download(video: current)
-                        alertMessage = downloads.lastError
-                            ?? (downloads.isDownloaded(current.id)
-                                ? "オフラインに保存しました。" : nil)
+                    // 開始前に容量・画質を確認表示する。候補は確認用に
+                    // 先に取得し、実行時もそのまま使う
+                    if downloads.isDownloaded(current.id) {
+                        alertMessage = "オフラインに保存済みです。"
+                    } else if !preparingDownload,
+                              !downloads.downloadingIDs.contains(current.id) {
+                        preparingDownload = true
+                        let target = current
+                        Task {
+                            let plan = await downloads.prepare(video: target)
+                            preparingDownload = false
+                            if let plan {
+                                downloadPlan = plan
+                            } else {
+                                alertMessage = downloads.lastError
+                            }
+                        }
                     }
                 } label: {
                     pillLabel(
                         icon: downloads.isDownloaded(current.id)
                             ? "checkmark.circle.fill" : "arrow.down.to.line",
-                        label: downloads.downloadingIDs.contains(current.id)
+                        label: preparingDownload ? "確認中…"
+                            : downloads.downloadingIDs.contains(current.id)
                             ? "保存中…" : "オフライン")
                 }
                 if liveChatContinuation != nil {

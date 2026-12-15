@@ -1812,7 +1812,8 @@ struct BoostPillView: View {
 
 /// 中央の再生/一時停止ボタン（公式のタッチ感覚）。
 /// Buttonは指を離した時に発火して遅く感じるため、指を置いた瞬間に
-/// 反応し、押し込みで縮むフィードバックを返す。判定は広めに取る。
+/// 反応し、押し込みで縮むフィードバックを返す。判定はアイコンより
+/// 一回りだけ広く取り、周囲のタップを拾いすぎないようにする。
 struct CenterPlayButton: View {
     let isPlaying: Bool
     var size: CGFloat = 48
@@ -1824,7 +1825,7 @@ struct CenterPlayButton: View {
             .font(.system(size: size))
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.4), radius: 6)
-            .frame(width: 110, height: 110)
+            .frame(width: size + 24, height: size + 24)
             .contentShape(Rectangle())
             .scaleEffect(pressed ? 0.88 : 1.0)
             .opacity(pressed ? 0.75 : 1.0)
@@ -2274,8 +2275,8 @@ struct PlayerView: View {
         }
     }
 
-    /// ミニプレーヤーの寸法（MiniPlayerViewの幅240＋プログレス線）
-    private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0 + 2.5) }
+    /// ミニプレーヤーの寸法（幅240の16:9。プログレス線は映像下端内側）
+    private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0) }
 
     private var playerScale: CGFloat {
         // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
@@ -2494,7 +2495,9 @@ struct PlayerView: View {
     // 公式同様ボトムシートで設定を開く
     private var settingsMenu: some View {
         Button {
-            showSettings = true
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showSettings = true }
         } label: {
             Image(systemName: "gearshape")
                 .foregroundColor(.white)
@@ -2541,6 +2544,11 @@ struct FullscreenPlayerView: View {
     @State private var fullscreenDragDirection: CGFloat = 0
     /// その他の動画欄のチップ選択（すべて／おすすめ）
     @State private var upNextChip = 0
+    /// その他の動画カード「…」メニューの再生リスト保存先
+    @State private var upNextSaveTarget: VideoItem?
+    /// 「…」メニューの保存結果表示（無反応に見えないように）
+    @State private var upNextNotice: String?
+    @State private var upNextNoticeTask: Task<Void, Never>?
     /// 欄を開き切るまでのドラッグ量。欄自体は画面全面に
     /// 半透明で重なるため、これは表示量の基準値
     private let upNextPanelHeight: CGFloat = 240
@@ -2900,6 +2908,23 @@ struct FullscreenPlayerView: View {
                 .ignoresSafeArea()
             }
 
+            // その他の動画「…」メニューの保存結果
+            if let upNextNotice {
+                VStack {
+                    Spacer()
+                    Text(upNextNotice)
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.8))
+                        .cornerRadius(10)
+                        .padding(.bottom, 28)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             // 設定はシートではなく右側パネル（回転したコンテナ内なので
             // 横向きのまま表示される。公式の全画面設定に寄せた形）
             if showSettings {
@@ -2954,6 +2979,13 @@ struct FullscreenPlayerView: View {
                 showUpNext = false
                 session.upNextReveal = 0
             }
+        }
+        // その他の動画カード「…」→「再生リストに保存」
+        .sheet(item: $upNextSaveTarget) { target in
+            SaveToPlaylistSheet(video: target)
+                .ytSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
     }
 
@@ -3032,19 +3064,15 @@ struct FullscreenPlayerView: View {
     }
 
     /// その他の動画カード：大きなサムネ（右下に再生時間バッジ）＋
-    /// 下にチャンネルアイコン・タイトル・チャンネル名／視聴回数／日時
+    /// 下にチャンネルアイコン・タイトル・チャンネル名／視聴回数／日時。
+    /// 「…」はカードのボタンに含めず独立したメニューにする
+    /// （含めるとタップが動画切替になり、メニューが開かない）
     private func upNextCard(_ next: VideoItem,
                             width: CGFloat) -> some View {
-        Button {
-            withAnimation(.spring(response: 0.38,
-                                  dampingFraction: 0.86)) {
-                showUpNext = false
-                session.upNextReveal = 0
-            }
-            // 全画面のまま次の動画へ切り替え
-            session.open(next)
-        } label: {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                openUpNext(next)
+            } label: {
                 ZStack(alignment: .bottomTrailing) {
                     Rectangle()
                         .fill(YTColor.placeholder)
@@ -3075,31 +3103,99 @@ struct FullscreenPlayerView: View {
                             .padding(8)
                     }
                 }
-                HStack(alignment: .top, spacing: 10) {
-                    AvatarView(url: next.channelAvatarURL, size: 36,
-                               initial: next.channelTitle)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(next.title)
-                            .font(.subheadline)
-                            .foregroundColor(.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                        Text(upNextMetaLine(next))
-                            .font(.caption)
-                            .foregroundColor(.white.opacity(0.65))
-                            .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+
+            HStack(alignment: .top, spacing: 10) {
+                Button {
+                    openUpNext(next)
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        AvatarView(url: next.channelAvatarURL, size: 36,
+                                   initial: next.channelTitle)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(next.title)
+                                .font(.subheadline)
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Text(upNextMetaLine(next))
+                                .font(.caption)
+                                .foregroundColor(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Menu {
+                    Button {
+                        saveUpNextToWatchLater(next)
+                    } label: {
+                        Label("後で見るに保存", systemImage: "clock")
+                    }
+                    Button {
+                        upNextSaveTarget = next
+                    } label: {
+                        Label("再生リストに保存",
+                              systemImage: "list.bullet.rectangle")
+                    }
+                    if let url = URL(
+                        string: "https://www.youtube.com/watch?v=\(next.id)") {
+                        ShareLink(item: url) {
+                            Label("共有",
+                                  systemImage: "arrowshape.turn.up.right")
+                        }
+                    }
+                } label: {
                     Image(systemName: "ellipsis")
                         .rotationEffect(.degrees(90))
                         .foregroundColor(.white)
                         .font(.footnote)
-                        .padding(.top, 4)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
-                .frame(width: width, alignment: .leading)
+            }
+            .frame(width: width, alignment: .leading)
+        }
+    }
+
+    private func openUpNext(_ next: VideoItem) {
+        withAnimation(.spring(response: 0.38,
+                              dampingFraction: 0.86)) {
+            showUpNext = false
+            session.upNextReveal = 0
+        }
+        // 全画面のまま次の動画へ切り替え
+        session.open(next)
+    }
+
+    private func saveUpNextToWatchLater(_ next: VideoItem) {
+        Task { @MainActor in
+            let ok = await InnerTubeData()
+                .saveToWatchLater(videoID: next.id)
+            showUpNextNotice(ok
+                ? "「後で見る」に保存しました"
+                : (Settings.isLoggedIn
+                   ? "保存に失敗しました"
+                   : "ログインすると保存できます"))
+        }
+    }
+
+    private func showUpNextNotice(_ text: String) {
+        upNextNoticeTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            upNextNotice = text
+        }
+        upNextNoticeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                upNextNotice = nil
             }
         }
-        .buttonStyle(.plain)
     }
 
     private func upNextMetaLine(_ video: VideoItem) -> String {
@@ -3191,19 +3287,22 @@ struct MiniPlayerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+                // 赤プログレスラインは映像の下端内側に重ねる。
+                // 映像の下（外側）に置くと、最小化遷移で映像下端に
+                // 付いてきたシークバーと位置がずれ、差し替えの
+                // 瞬間にガクっと少し下へ跳んで見えていた
+                .overlay(alignment: .bottom) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(Color(white: 0.35))
+                            Rectangle().fill(YTColor.red)
+                                .frame(width: geo.size.width * progress)
+                        }
+                    }
+                    .frame(height: 2.5)
+                }
                 .contentShape(Rectangle())
                 .onTapGesture { session.open(video, fromMini: true) }
-
-                // 赤プログレスライン
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color(white: 0.35))
-                        Rectangle().fill(YTColor.red)
-                            .frame(width: geo.size.width * progress)
-                    }
-                }
-                .frame(height: 2.5)
-
             }
             .frame(width: 240)
             .cornerRadius(12)
@@ -3319,8 +3418,8 @@ struct MiniPlayerView: View {
         return value
     }
 
-    /// ミニプレーヤーの高さ（幅240の16:9＋プログレス線）
-    private var miniHeight: CGFloat { 240 * 9 / 16 + 2.5 }
+    /// ミニプレーヤーの高さ（幅240の16:9。プログレス線は映像下端内側）
+    private var miniHeight: CGFloat { 240 * 9 / 16 }
 
     /// 上隅スナップ時のYオフセット（右下の定位置が原点）。
     /// 上端はセーフエリア内（ダイナミックアイランドの下）＋10ptに置く。
@@ -3549,14 +3648,25 @@ struct PlayerSettingsBottomPanel: View {
     var danmakuEnabled: Binding<Bool>? = nil
     var onClose: () -> Void
     @State private var dragOffset: CGFloat = 0
+    @State private var appeared = false
+
+    // 暗幕はフェードのみ、パネルだけ下からスライドする。
+    // fullScreenCoverの既定遷移だと暗幕ごと伸びて見えるため、
+    // 表示側で遷移アニメーションを切ってここで動かす
+    private func closeAnimated() {
+        withAnimation(.easeIn(duration: 0.22)) { appeared = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) {
+            onClose()
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .bottom) {
-                Color.black.opacity(0.35)
+                Color.black.opacity(appeared ? 0.35 : 0)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
-                    .onTapGesture { onClose() }
+                    .onTapGesture { closeAnimated() }
                 VStack(spacing: 0) {
                     Capsule()
                         .fill(Color.secondary.opacity(0.5))
@@ -3573,7 +3683,7 @@ struct PlayerSettingsBottomPanel: View {
                                 }
                                 .onEnded { value in
                                     if value.translation.height > 80 {
-                                        onClose()
+                                        closeAnimated()
                                     } else {
                                         withAnimation(.spring(
                                             response: 0.3,
@@ -3585,7 +3695,7 @@ struct PlayerSettingsBottomPanel: View {
                         )
                     PlayerSettingsSheet(controller: controller,
                                         danmakuEnabled: danmakuEnabled,
-                                        onClose: onClose)
+                                        onClose: closeAnimated)
                 }
                 .frame(height: min(geo.size.height * 0.68, 600))
                 .frame(maxWidth: .infinity)
@@ -3594,9 +3704,18 @@ struct PlayerSettingsBottomPanel: View {
                 .background(YTColor.background)
                 .clipShape(UnevenRoundedRectangle(
                     topLeadingRadius: 16, topTrailingRadius: 16))
-                .offset(y: dragOffset)
+                .offset(y: appeared
+                        ? dragOffset
+                        : min(geo.size.height * 0.68, 600)
+                            + geo.safeAreaInsets.bottom)
             }
             .ignoresSafeArea(edges: .bottom)
+        }
+        .onAppear {
+            withAnimation(.spring(response: 0.38,
+                                  dampingFraction: 0.9)) {
+                appeared = true
+            }
         }
     }
 }

@@ -44,6 +44,10 @@ enum InnerTube {
         /// GVS（googlevideo取得）用セッション束縛PO Token。
         /// 取得できた候補ではストリームURLへ &pot= で付与する。
         var gvsPoToken: String? = nil
+        /// ダウンロード確認表示用（画質ラベルと推定容量）。
+        /// 再生候補では未設定のまま。
+        var qualityLabel: String? = nil
+        var estimatedBytes: Int64? = nil
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -358,16 +362,75 @@ enum InnerTube {
         return resolution.candidates
     }
 
-    /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）
-    static func progressiveCandidate(videoID: String,
-                                     preferHigh: Bool = true) async -> StreamCandidate? {
-        if cooldownRemainingMinutes > 0 { return nil }
-        var attempts: [(Client, PlayerAuth)] = []
+    /// ダウンロード用のPO Token（再生経路と同じ付け方）。
+    /// 以前はダウンロードだけPO Token無しで、WEB(Cookie)候補の
+    /// googlevideo URLをそのまま取得して403になっていた。
+    private static func downloadPoTokens(videoID: String) async
+        -> (content: String?, gvs: String?) {
+        guard Settings.poTokenEnabled else { return (nil, nil) }
+        let content = await PoTokenGenerator.shared.mintQuick(
+            identifier: videoID)
+        var gvs: String? = nil
+        if !Settings.visitorData.isEmpty {
+            gvs = await PoTokenGenerator.shared.mintQuick(
+                identifier: Settings.visitorData)
+        }
+        return (content, gvs)
+    }
+
+    /// フォーマット情報から容量を推定する。contentLengthがあれば
+    /// それを、無ければビットレート×長さで概算する。
+    private static func estimatedBytes(_ format: [String: Any]) -> Int64? {
+        if let text = format["contentLength"] as? String,
+           let value = Int64(text), value > 0 {
+            return value
+        }
+        if let value = format["contentLength"] as? Int, value > 0 {
+            return Int64(value)
+        }
+        let bitrate = (format["bitrate"] as? Int) ?? 0
+        let durationMs = Int((format["approxDurationMs"] as? String) ?? "") ?? 0
+        guard bitrate > 0, durationMs > 0 else { return nil }
+        return Int64(bitrate) * Int64(durationMs) / 8000
+    }
+
+    private static func qualityLabel(_ format: [String: Any]) -> String? {
+        if let label = format["qualityLabel"] as? String, !label.isEmpty {
+            return label
+        }
+        if let height = format["height"] as? Int, height > 0 {
+            return "\(height)p"
+        }
+        return nil
+    }
+
+    private static func isPlayable(_ json: [String: Any]) -> Bool {
+        let state = (json["playabilityStatus"]
+            as? [String: Any])?["status"] as? String
+        return state == nil || state == "OK"
+    }
+
+    /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）の候補一覧。
+    /// 1本目が403でも次を試せるよう、候補を全部返す。
+    /// WEB(Cookie)はGVS PO Token必須で403になりやすいため最後に置く。
+    static func progressiveCandidates(videoID: String,
+                                      preferHigh: Bool = true)
+        async -> [StreamCandidate] {
+        if cooldownRemainingMinutes > 0 { return [] }
+        let tokens = await downloadPoTokens(videoID: videoID)
+        var attempts: [(Client, PlayerAuth)] = [
+            (.visionOS, .guest), (.ios, .guest), (.androidVR, .guest),
+        ]
         if Settings.hasCookies { attempts.append((.web, .cookie)) }
-        attempts += [(.visionOS, .guest), (.ios, .guest), (.androidVR, .guest)]
+        var candidates: [StreamCandidate] = []
+        var seen = Set<String>()
         for (client, auth) in attempts {
+            let poToken = (client == .visionOS && auth == .guest)
+                ? tokens.content : nil
             guard let (json, _) = try? await fetchPlayerJSON(
-                videoID: videoID, client: client, auth: auth),
+                videoID: videoID, client: client, auth: auth,
+                poToken: poToken),
+                  isPlayable(json),
                   let streaming = json["streamingData"] as? [String: Any],
                   let formats = streaming["formats"] as? [[String: Any]]
             else { continue }
@@ -375,13 +438,86 @@ enum InnerTube {
             for preferred in (preferHigh ? [22, 18] : [18, 22]) {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
-                       let url = URL(string: urlText) {
-                        return StreamCandidate(url: url, userAgent: client.userAgent)
+                       let url = URL(string: urlText),
+                       seen.insert(urlText).inserted {
+                        candidates.append(StreamCandidate(
+                            url: url, userAgent: client.userAgent,
+                            gvsPoToken: tokens.gvs,
+                            qualityLabel: qualityLabel(format),
+                            estimatedBytes: estimatedBytes(format)))
                     }
                 }
             }
         }
-        return nil
+        return candidates
+    }
+
+    /// プログレッシブが全滅した時の最終手段: VISIONOSの
+    /// adaptiveFormats（映像のみ+音声のみ、PO Token無しでも
+    /// 配信される）を取得してアプリ側で合成する。
+    struct AdaptiveDownload {
+        var video: StreamCandidate
+        var audio: StreamCandidate
+
+        var qualityLabel: String? { video.qualityLabel }
+        var estimatedBytes: Int64? {
+            guard let videoBytes = video.estimatedBytes,
+                  let audioBytes = audio.estimatedBytes else { return nil }
+            return videoBytes + audioBytes
+        }
+    }
+
+    static func adaptiveDownloadCandidate(videoID: String,
+                                          preferHigh: Bool = true)
+        async -> AdaptiveDownload? {
+        if cooldownRemainingMinutes > 0 { return nil }
+        let tokens = await downloadPoTokens(videoID: videoID)
+        guard let (json, _) = try? await fetchPlayerJSON(
+            videoID: videoID, client: .visionOS, auth: .guest,
+            poToken: tokens.content),
+              isPlayable(json),
+              let streaming = json["streamingData"] as? [String: Any],
+              let formats = streaming["adaptiveFormats"] as? [[String: Any]]
+        else { return nil }
+        func candidate(_ format: [String: Any]) -> StreamCandidate? {
+            guard let urlText = format["url"] as? String,
+                  let url = URL(string: urlText) else { return nil }
+            return StreamCandidate(url: url,
+                                   userAgent: Client.visionOS.userAgent,
+                                   gvsPoToken: tokens.gvs,
+                                   qualityLabel: qualityLabel(format),
+                                   estimatedBytes: estimatedBytes(format))
+        }
+        // 映像はmp4(avc1)優先。合成（passthrough）が通る組み合わせにする
+        let maxHeight = preferHigh ? 720 : 360
+        let videos = formats.filter {
+            let mime = ($0["mimeType"] as? String) ?? ""
+            return mime.hasPrefix("video/mp4") && $0["url"] is String
+        }
+        let avc = videos.filter {
+            (($0["mimeType"] as? String) ?? "").contains("avc1")
+        }
+        let pool = avc.isEmpty ? videos : avc
+        let within = pool.filter {
+            (($0["height"] as? Int) ?? 0) <= maxHeight
+        }
+        let videoFormat = (within.isEmpty ? pool : within).max {
+            let lh = ($0["height"] as? Int) ?? 0
+            let rh = ($1["height"] as? Int) ?? 0
+            if lh != rh { return lh < rh }
+            return (($0["bitrate"] as? Int) ?? 0)
+                < (($1["bitrate"] as? Int) ?? 0)
+        }
+        let audioFormat = formats.filter {
+            let mime = ($0["mimeType"] as? String) ?? ""
+            return mime.hasPrefix("audio/mp4") && $0["url"] is String
+        }.max {
+            (($0["bitrate"] as? Int) ?? 0) < (($1["bitrate"] as? Int) ?? 0)
+        }
+        guard let videoFormat, let audioFormat,
+              let video = candidate(videoFormat),
+              let audio = candidate(audioFormat) else { return nil }
+        return AdaptiveDownload(video: video, audio: audio)
     }
 
     // MARK: - クライアント定義

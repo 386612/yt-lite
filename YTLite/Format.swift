@@ -119,6 +119,18 @@ enum Format {
         return String(format: "%d:%02d", m, s)
     }
 
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        return formatter
+    }()
+
+    /// 123456789 -> "123 MB"（ダウンロード容量・空き容量表示用）
+    static func fileSize(_ bytes: Int64) -> String {
+        byteFormatter.string(fromByteCount: bytes)
+    }
+
     /// 再生位置表示用（Double 秒）
     static func timeLabel(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
