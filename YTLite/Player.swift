@@ -3478,7 +3478,7 @@ struct MiniPlayerView: View {
     /// タップ判定用。SwiftUIのonTapGestureには押下時間の上限が無く、
     /// 長押しして離してもタップとして拡大してしまうため、同時ドラッグ
     /// （追従開始0ptで触れた瞬間に始まる）で触れた時刻と最大移動量を
-    /// 記録し、0.5秒以内・移動10pt以内の時だけ拡大する
+    /// 記録し、0.3秒以内・移動10pt以内の時だけ拡大する
     @State private var miniTouchStart: Date? = nil
     @State private var miniTouchMaxMove: CGFloat = 0
     @State private var miniTouchEnded = true
@@ -3549,7 +3549,7 @@ struct MiniPlayerView: View {
                     // 短いタップの時だけ拡大。長押しして離した時や
                     // 動かして戻した時は反応しない
                     guard let start = miniTouchStart,
-                          Date().timeIntervalSince(start) <= 0.5,
+                          Date().timeIntervalSince(start) <= 0.3,
                           miniTouchMaxMove <= 10 else { return }
                     session.open(video, fromMini: true)
                 }
