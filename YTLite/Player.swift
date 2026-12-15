@@ -2640,13 +2640,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private static let session: URLSession = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 6
-        queue.underlyingQueue = Self.queue
+        queue.underlyingQueue = StreamProxyLoader.queue
         let configuration = URLSessionConfiguration.default
         // マニフェスト→variant→セグメントを並行に取れるよう接続数を確保
         configuration.httpMaximumConnectionsPerHost = 6
         configuration.timeoutIntervalForRequest = 20
         return URLSession(configuration: configuration,
-                          delegate: sessionDelegate,
+                          delegate: StreamProxyLoader.sessionDelegate,
                           delegateQueue: queue)
     }()
 
