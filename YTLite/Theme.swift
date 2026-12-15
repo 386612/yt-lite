@@ -63,7 +63,9 @@ extension View {
                                        fallback: fallback))
     }
 
-    /// ピル（カプセル）用ガラス
+    /// ピル（カプセル）用ガラス。既存デザイン・旧iOSでは半透明黒
+    /// カプセルになる（左下の時間表示など、明るい映像上でも
+    /// 読めるよう背景が要る箇所用）
     func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65))
         -> some View {
         modifier(YTGlassCapsuleModifier(fallback: fallback))
@@ -80,14 +82,12 @@ extension View {
     /// Liquid Glass時だけ円形ガラスを敷く（既存デザイン・旧iOSでは
     /// 無背景のまま）。プレーヤーの歯車など、既存では素のアイコン
     /// だった箇所用。fallback付きと違い既存の見た目を変えない。
-    func ytGlassCircleOnly(size: CGFloat = 36) -> some View {
-        modifier(YTGlassCircleOnlyModifier(size: size))
-    }
-
-    /// Liquid Glass時だけ余白付きカプセルガラスを敷く（既存では
-    /// 余白も背景も付けない）。左下の時間表示用。
-    func ytGlassCapsuleOnly() -> some View {
-        modifier(YTGlassCapsuleOnlyModifier())
+    /// fallbackを渡した箇所（右下の全画面矢印など）は、既存でも
+    /// 半透明黒円が敷かれて明るい映像上で見やすくなる。
+    func ytGlassCircleOnly(size: CGFloat = 36,
+                           fallback: Color? = nil) -> some View {
+        modifier(YTGlassCircleOnlyModifier(size: size,
+                                           fallback: fallback))
     }
 
     /// シート背景。iOS 26ではシステムがシート自体をガラス化する
@@ -100,6 +100,7 @@ extension View {
 
 private struct YTGlassCircleOnlyModifier: ViewModifier {
     var size: CGFloat
+    var fallback: Color?
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @ViewBuilder
@@ -113,32 +114,25 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
                         .regular.tint(.black.opacity(0.3)).interactive(),
                         in: Circle())
             }
+        } else if let fallback {
+            content.background {
+                Circle()
+                    .fill(fallback)
+                    .frame(width: size, height: size)
+            }
         } else {
             content
         }
         #else
-        content
-        #endif
-    }
-}
-
-private struct YTGlassCapsuleOnlyModifier: ViewModifier {
-    @Environment(\.ytLiquidGlass) private var liquidGlass
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
-            content
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .glassEffect(.regular.tint(.black.opacity(0.3)),
-                             in: Capsule())
+        if let fallback {
+            content.background {
+                Circle()
+                    .fill(fallback)
+                    .frame(width: size, height: size)
+            }
         } else {
             content
         }
-        #else
-        content
         #endif
     }
 }

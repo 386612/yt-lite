@@ -1355,6 +1355,9 @@ struct SeekBarView: View {
     var duration: Double
     var bufferedFraction: Double = 0
     var chapters: [Chapter] = []
+    /// 縦画面用：バーをプレーヤー枠の下端ぴったりに沿わせる
+    /// （公式方式。時間表示・全画面矢印の列とは分けて全幅に置く）
+    var flushBottom: Bool = false
     var onSeek: (Double) -> Void
 
     var body: some View {
@@ -1363,16 +1366,19 @@ struct SeekBarView: View {
             let shown = isScrubbing ? scrubValue : currentTime
             let fraction = duration > 0
                 ? min(max(shown / duration, 0), 1) : 0
-            ZStack(alignment: .leading) {
-                Capsule()
+            // 枠沿いでは端が丸まらないよう矩形、通常はカプセル
+            let barShape = flushBottom
+                ? AnyShape(Rectangle()) : AnyShape(Capsule())
+            ZStack(alignment: flushBottom ? .bottomLeading : .leading) {
+                barShape
                     .fill(Color.white.opacity(0.35))
                     .frame(height: isScrubbing ? 5 : 3)
                 // バッファ済み（公式の明るいグレー部分）
-                Capsule()
+                barShape
                     .fill(Color.white.opacity(0.6))
                     .frame(width: width * min(max(bufferedFraction, fraction), 1),
                            height: isScrubbing ? 5 : 3)
-                Capsule()
+                barShape
                     .fill(YTColor.red)
                     .frame(width: width * fraction,
                            height: isScrubbing ? 5 : 3)
@@ -1414,7 +1420,8 @@ struct SeekBarView: View {
             )
             .animation(.easeOut(duration: 0.15), value: isScrubbing)
         }
-        .frame(height: 28)
+        // 枠沿いでも指判定は上に24pt取る（バー自体は下端）
+        .frame(height: flushBottom ? 24 : 28)
     }
 }
 
@@ -1588,9 +1595,9 @@ struct PlayerView: View {
                     }
                 }
             )
-            // コントロール表示中は下部のシークバー帯をジェスチャー層から外し、
-            // 右下の全画面ボタン等が確実に押せるようにする（ボタン優先）
-            .padding(.bottom, showControls ? 52 : 0)
+            // コントロール表示中は下部の時間・矢印列＋枠沿いシークバー帯を
+            // ジェスチャー層から外し、ボタン等が確実に押せるようにする
+            .padding(.bottom, showControls ? 60 : 0)
 
             if let danmakuOverlay {
                 danmakuOverlay
@@ -1635,7 +1642,7 @@ struct PlayerView: View {
                         .background(Color.black.opacity(0.75))
                         .cornerRadius(4)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, showControls ? 44 : 12)
+                        .padding(.bottom, showControls ? 68 : 12)
                 }
                 .allowsHitTesting(false)
             }
@@ -1738,7 +1745,31 @@ struct PlayerView: View {
                     .padding(.vertical, 8)
                     .ytGlassRounded(10,
                         fallback: Color.black.opacity(0.6))
-                    .padding(.bottom, 52)
+                    .padding(.bottom, 72)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // コントロール非表示中も枠の下端に細い進行線だけ残す（公式方式）
+            if !showControls && controller.errorMessage == nil
+                && controller.duration > 0 {
+                VStack(spacing: 0) {
+                    Spacer()
+                    GeometryReader { geo in
+                        let fraction = min(max(
+                            controller.currentTime / controller.duration,
+                            0), 1)
+                        ZStack(alignment: .bottomLeading) {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.35))
+                                .frame(height: 2.5)
+                            Rectangle()
+                                .fill(YTColor.red)
+                                .frame(width: geo.size.width * fraction,
+                                       height: 2.5)
+                        }
+                    }
+                    .frame(height: 2.5)
                 }
                 .allowsHitTesting(false)
             }
@@ -1864,7 +1895,8 @@ struct PlayerView: View {
                 scheduleControlsHide()
             }
 
-            VStack {
+            // spacing 0：下端のシークバーが枠から浮かないように
+            VStack(spacing: 0) {
                 HStack(spacing: 4) {
                     if let onMinimize {
                         Button(action: onMinimize) {
@@ -1893,37 +1925,44 @@ struct PlayerView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 12)
+                    .padding(.bottom, 2)
                 }
+                // 公式方式: 時間は左下、全画面矢印は右下。
+                // シークバーはこの列の中ではなく、枠の下端に沿わせて
+                // 全幅で置く（列と重ならないよう下に分ける）
                 HStack(spacing: 8) {
-                    // 公式方式: 現在位置 / 全体 を左にまとめて表示
                     Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
                          + " / " + Format.timeLabel(controller.duration))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
-                        .ytGlassCapsuleOnly()
-                    SeekBarView(scrubValue: $scrubValue,
-                                isScrubbing: $isScrubbing,
-                                currentTime: controller.currentTime,
-                                duration: controller.duration,
-                                bufferedFraction: controller.bufferedFraction,
-                                chapters: controller.chapters) { target in
-                        controller.seek(to: target)
-                        scheduleControlsHide()
-                    }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .ytGlassCapsule()
+                    Spacer()
                     Button {
                         session.enterFullscreen()
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .foregroundColor(.white)
                             .font(.footnote)
-                            .frame(width: 44, height: 44)
-                            .ytGlassCircleOnly()
+                            .frame(width: 44, height: 36)
+                            .ytGlassCircleOnly(
+                                fallback: Color.black.opacity(0.65))
                             .contentShape(Rectangle())
                     }
                 }
                 .padding(.leading, 12)
                 .padding(.trailing, 2)
-                .padding(.bottom, 2)
+                SeekBarView(scrubValue: $scrubValue,
+                            isScrubbing: $isScrubbing,
+                            currentTime: controller.currentTime,
+                            duration: controller.duration,
+                            bufferedFraction: controller.bufferedFraction,
+                            chapters: controller.chapters,
+                            flushBottom: true) { target in
+                    controller.seek(to: target)
+                    scheduleControlsHide()
+                }
             }
         }
     }
@@ -2142,7 +2181,9 @@ struct FullscreenPlayerView: View {
                                  + " / " + Format.timeLabel(controller.duration))
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
-                                .ytGlassCapsuleOnly()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .ytGlassCapsule()
                             SeekBarView(scrubValue: $scrubValue,
                                         isScrubbing: $isScrubbing,
                                         currentTime: controller.currentTime,
@@ -2156,7 +2197,9 @@ struct FullscreenPlayerView: View {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
                                     .frame(width: 48, height: 48)
-                                    .ytGlassCircleOnly(size: 40)
+                                    .ytGlassCircleOnly(
+                                        size: 40,
+                                        fallback: Color.black.opacity(0.65))
                                     .contentShape(Rectangle())
                             }
                         }
