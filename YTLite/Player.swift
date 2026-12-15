@@ -907,9 +907,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         // インターフェースではlandscapeRight、手動回転は反時計回り
         let deviceLandscapeLeft =
             UIDevice.current.orientation == .landscapeLeft
-        // プルジェスチャーで入る時は回転方向を逆にする（凌の好み）。
-        // ボタン・自動（端末回転）経路は従来通り
-        let reversePullRotation = pull > 0 && !auto
+        // プルジェスチャーと右下の全画面ボタンで入る時は
+        // 回転方向を逆にする（凌の好み）。
+        // 自動（端末回転）経路は端末の向きに合わせるため従来通り
+        let reversePullRotation = !auto
         fullscreenRotationSign = (deviceLandscapeLeft ? -1 : 1)
             * (reversePullRotation ? -1 : 1)
         fullscreenStartPull = pull
@@ -1399,7 +1400,11 @@ struct SeekBarView: View {
                                        width - 14))
                 }
             }
-            .frame(maxHeight: .infinity)
+            // frameの既定alignmentは.centerのため、指定しないと
+            // 枠沿い指定でもバーが24pt帯の中央に置かれ、オーバーレイ
+            // 表示時だけ枠下端から浮いた前の位置に戻って見えていた
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: flushBottom ? .bottomLeading : .leading)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
