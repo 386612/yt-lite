@@ -3545,14 +3545,12 @@ struct MiniPlayerView: View {
                     .frame(height: 2.5)
                 }
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    // 短いタップの時だけ拡大。長押しして離した時や
-                    // 動かして戻した時は反応しない
-                    guard let start = miniTouchStart,
-                          Date().timeIntervalSince(start) <= 0.3,
-                          miniTouchMaxMove <= 10 else { return }
-                    session.open(video, fromMini: true)
-                }
+                // タップ拡大はonTapGestureではなくドラッグのonEndedで
+                // 判定する。以前はonTapGesture側で、同時ドラッグの
+                // onChangedが記録した開始時刻を参照していたが、素早い
+                // タップではonChangedが届く前に離れて開始時刻が無い
+                // （または前回の古い時刻のまま）ため、0.3秒以内でも
+                // 判定に落ちて反応しなかった
             }
             .frame(width: 240)
             .cornerRadius(12)
@@ -3625,7 +3623,40 @@ struct MiniPlayerView: View {
                                 - session.miniBaseOffset.height)
                     }
                     .onEnded { value in
+                        // 短いタップ（0.3秒以内・移動10pt以内）の時だけ
+                        // 拡大。長押しして離した時や動かして戻した時は
+                        // 反応しない。onChangedが一度も届かなかった
+                        // （miniTouchEndedがtrueのまま）タッチは、届く前に
+                        // 離れた素早いタップとみなす
+                        let endMove = hypot(value.translation.width,
+                                            value.translation.height)
+                        let isTap: Bool
+                        if miniTouchEnded {
+                            isTap = endMove <= 10
+                        } else if let start = miniTouchStart {
+                            isTap = value.time.timeIntervalSince(start) <= 0.3
+                                && max(miniTouchMaxMove, endMove) <= 10
+                        } else {
+                            isTap = endMove <= 10
+                        }
                         miniTouchEnded = true
+                        if isTap {
+                            // 再生／閉じるボタン上から始まったタップは
+                            // ボタン側に任せて拡大しない
+                            let frame = session.miniRestingFrame
+                                .offsetBy(dx: session.miniBaseOffset.width,
+                                          dy: session.miniBaseOffset.height)
+                            let p = value.startLocation
+                            let onButton = frame.width > 0
+                                && p.y < frame.minY + 44
+                                && (p.x < frame.minX + 44
+                                    || p.x > frame.maxX - 44)
+                            if !onButton {
+                                dragOffset = .zero
+                                session.open(video, fromMini: true)
+                                return
+                            }
+                        }
                         // 画面下部の消えるゾーン（定位置＝タブバー上より
                         // 50pt下）まで運んで離したら閉じる。上の隅から
                         // 少し下げただけでは届かない（公式方式）。

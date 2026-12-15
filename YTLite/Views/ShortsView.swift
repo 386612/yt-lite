@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 /// ショートタブ：縦スワイプの全画面フィード（公式方式）
 struct ShortsView: View {
@@ -13,6 +14,8 @@ struct ShortsView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var continuation: String?
+    @State private var toastMessage: String?
+    @State private var toastToken = 0
     @StateObject private var player = PlayerController()
 
     private let api = InnerTubeData()
@@ -52,7 +55,10 @@ struct ShortsView: View {
                             ShortPageView(short: short,
                                           player: player,
                                           isCurrent: short.id == currentID,
-                                          bottomInset: bottomInset)
+                                          bottomInset: bottomInset,
+                                          onNotInterested: {
+                                              markNotInterested(short.id)
+                                          })
                                 .containerRelativeFrame([.horizontal, .vertical])
                                 .id(short.id)
                                 .onAppear {
@@ -69,6 +75,22 @@ struct ShortsView: View {
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $currentID)
                 .ignoresSafeArea(edges: .top)
+            }
+
+            if let toastMessage {
+                VStack {
+                    Spacer()
+                    Text(toastMessage)
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(20)
+                        .padding(.bottom, 84)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
             }
 
             // 上部アイコンは一時停止中のみ表示（公式方式、ロゴは出さない）
@@ -146,6 +168,12 @@ struct ShortsView: View {
         }
         .onDisappear { player.pause() }
         .animation(.easeInOut(duration: 0.2), value: player.isPlaying)
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .task(id: toastToken) {
+            guard toastMessage != nil else { return }
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if !Task.isCancelled { toastMessage = nil }
+        }
     }
 
     private func load() async {
@@ -158,7 +186,10 @@ struct ShortsView: View {
             continuation = page.continuation
             // 再起動のたび同じショートが流れないよう、視聴済みを除外する。
             // 除外で足りなくなったらcontinuationを辿って補充する（最大3ページ）
-            var fresh = videos.filter { !SeenShorts.contains($0.id) }
+            var fresh = videos.filter {
+                !SeenShorts.contains($0.id)
+                    && !NotInterestedShorts.contains($0.id)
+            }
             var hops = 0
             while fresh.count < 5, let token = continuation, hops < 3 {
                 hops += 1
@@ -166,11 +197,16 @@ struct ShortsView: View {
                 continuation = page.continuation
                 let known = Set(videos.map(\.id))
                 videos += page.videos.filter { !known.contains($0.id) }
-                fresh = videos.filter { !SeenShorts.contains($0.id) }
+                fresh = videos.filter {
+                    !SeenShorts.contains($0.id)
+                        && !NotInterestedShorts.contains($0.id)
+                }
             }
             // 検索の並びは毎回ほぼ同じなので、初回ページは混ぜて変化をつける。
             // 全部視聴済みなら除外なしで出す（空にしない）
-            shorts = (fresh.isEmpty ? videos : fresh).shuffled()
+            shorts = (fresh.isEmpty
+                ? videos.filter { !NotInterestedShorts.contains($0.id) }
+                : fresh).shuffled()
             currentID = shorts.first?.id
             if isActive, let id = currentID {
                 player.load(videoID: id)
@@ -199,6 +235,34 @@ struct ShortsView: View {
         }
     }
 
+    /// 「興味なし」: ショート取得元（検索）にはサーバーへ送れる
+    /// feedbackトークンが無いため、ローカルに記録して今後出さず、
+    /// その場で次のショートへ進む
+    private func markNotInterested(_ id: String) {
+        NotInterestedShorts.record(id)
+        SeenShorts.record(id)
+        guard let index = shorts.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let wasCurrent = currentID == id
+        let nextID = index + 1 < shorts.count
+            ? shorts[index + 1].id
+            : (index > 0 ? shorts[index - 1].id : nil)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            shorts.remove(at: index)
+            if wasCurrent { currentID = nextID }
+        }
+        if wasCurrent, nextID == nil { player.pause() }
+        toastMessage = "興味なしにしました"
+        toastToken += 1
+        if shorts.isEmpty {
+            Task {
+                await loadMore()
+                if shorts.isEmpty { await load() }
+            }
+        }
+    }
+
     private func loadMore() async {
         guard let token = continuation else { return }
         continuation = nil
@@ -206,6 +270,7 @@ struct ShortsView: View {
             let known = Set(shorts.map(\.id))
             shorts += page.videos.filter {
                 !known.contains($0.id) && !SeenShorts.contains($0.id)
+                    && !NotInterestedShorts.contains($0.id)
             }
             continuation = page.continuation
         }
@@ -218,6 +283,7 @@ private struct ShortPageView: View {
     @ObservedObject var player: PlayerController
     var isCurrent: Bool
     var bottomInset: CGFloat = 0
+    var onNotInterested: () -> Void = {}
 
     @State private var likeState = 0
     @State private var isSubscribed = false
@@ -226,6 +292,9 @@ private struct ShortPageView: View {
     /// シークバー操作中の位置（0〜1、nilなら通常表示）
     @State private var scrubFraction: Double? = nil
     @State private var showComments = false
+    @State private var showSaveSheet = false
+    @State private var showReportSheet = false
+    @State private var resumeAfterReport = false
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
     @State private var shortCommentsToken: String?
@@ -388,6 +457,18 @@ private struct ShortPageView: View {
                 }
             }
         }
+        .sheet(isPresented: $showSaveSheet) {
+            SaveToPlaylistSheet(video: short)
+                .ytSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showReportSheet, onDismiss: {
+            if resumeAfterReport, isCurrent { player.play() }
+            resumeAfterReport = false
+        }) {
+            ShortReportView(videoID: short.id)
+        }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -418,9 +499,33 @@ private struct ShortPageView: View {
                     railLabel(icon: "arrowshape.turn.up.right.fill", label: "共有")
                 }
             }
-            railButton(icon: "ellipsis", label: "") {
-                alertMessage = "この操作は未対応です。"
+            Menu {
+                Button {
+                    if Settings.isLoggedIn {
+                        showSaveSheet = true
+                    } else {
+                        alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+                    }
+                } label: {
+                    Label("保存", systemImage: "bookmark")
+                }
+                Button {
+                    onNotInterested()
+                } label: {
+                    Label("興味なし", systemImage: "eye.slash")
+                }
+                Button(role: .destructive) {
+                    // 公式ページ側の音声と重ならないよう止めてから開く
+                    resumeAfterReport = player.isPlaying
+                    player.pause()
+                    showReportSheet = true
+                } label: {
+                    Label("報告", systemImage: "flag")
+                }
+            } label: {
+                railLabel(icon: "ellipsis", label: "")
             }
+            .buttonStyle(.plain)
             // レール最下部はチャンネルアバター（角丸四角、公式方式）
             ZStack {
                 RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.25))
@@ -610,5 +715,107 @@ enum SeenShorts {
         cached = list
         cachedSet = Set(list)
         UserDefaults.standard.set(list, forKey: key)
+    }
+}
+
+/// 「興味なし」にしたショートIDの永続記録。
+/// ショート取得元（検索）の応答にはサーバーへ送れるfeedback
+/// トークンが含まれないため、ローカルで除外し続ける。
+enum NotInterestedShorts {
+    private static let key = "ytlite.notInterestedShorts"
+    private static let cap = 1000
+    private static var cached: [String]?
+    private static var cachedSet: Set<String>?
+
+    private static var ids: [String] {
+        if let cached { return cached }
+        let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
+        cached = saved
+        cachedSet = Set(saved)
+        return saved
+    }
+
+    static func contains(_ id: String) -> Bool {
+        _ = ids
+        return cachedSet?.contains(id) ?? false
+    }
+
+    static func record(_ id: String) {
+        var list = ids
+        list.removeAll { $0 == id }
+        list.append(id)
+        if list.count > cap { list.removeFirst(list.count - cap) }
+        cached = list
+        cachedSet = Set(list)
+        UserDefaults.standard.set(list, forKey: key)
+    }
+}
+
+/// 報告用に公式ショートページをアプリ内で開く。
+/// 報告フォームの送信には応答内のgetReportFormEndpointパラメータと
+/// 認証付きフォーム遷移が必要で、このアプリの取得経路では
+/// 取り出せないため、公式ページの「…」→「報告」から行う。
+/// Cookieログイン済みの場合は同じWebViewデータストアを共有する。
+private struct ShortReportView: View {
+    let videoID: String
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ShortReportWebView(videoID: videoID)
+                Divider()
+                Text("公式ページの「…」から「報告」を選んでください。")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
+            .navigationTitle("報告")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("閉じる") { dismiss() }
+                }
+                .ytToolbarGlass(liquidGlass)
+            }
+        }
+    }
+}
+
+private struct ShortReportWebView: UIViewRepresentable {
+    let videoID: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+        config.allowsInlineMediaPlayback = true
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        webView.allowsBackForwardNavigationGestures = true
+        if let url = URL(string:
+            "https://www.youtube.com/shorts/\(videoID)?hl=ja") {
+            webView.load(URLRequest(url: url))
+        }
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        // ポップアップは同じWebViewで開く
+        func webView(_ webView: WKWebView,
+                     createWebViewWith configuration: WKWebViewConfiguration,
+                     for navigationAction: WKNavigationAction,
+                     windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if navigationAction.targetFrame == nil {
+                webView.load(navigationAction.request)
+            }
+            return nil
+        }
     }
 }
