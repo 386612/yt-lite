@@ -1213,6 +1213,7 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
+    @State private var dataSaver = Settings.dataSaverEnabled
     // ショート
     @State private var shortsAutoScroll = Settings.shortsAutoScroll
     // DeArrow・SponsorBlock
@@ -1404,6 +1405,10 @@ struct SettingsSheetView: View {
             }
             Toggle("再生回数", isOn: $showViewCount)
             Toggle("投稿日", isOn: $showPublishedDate)
+            Toggle("通信量節約", isOn: $dataSaver)
+                .onChange(of: dataSaver) { _, value in
+                    Settings.dataSaverEnabled = value
+                }
         }
     }
 

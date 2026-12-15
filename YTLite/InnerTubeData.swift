@@ -172,21 +172,72 @@ struct InnerTubeData {
 
     // MARK: - 動画ページ / コメント
 
+    /// 動画ページ。MWEB文脈が大幅に軽い（VM実測2026-12-15:
+    /// wire 59KB/展開825KB vs WEB 115KB/1.35MB）ためMWEBを優先し、
+    /// 形が合わない場合だけ従来のWEBへフォールバックする。
+    /// Cookieログイン時はMWEBにもCookie認証を付ける（登録/いいね状態の
+    /// 反映用。OAuthトークンはMWEBと組み合わせられないため付けない）。
+    /// createCommentParamsはMWEB応答に無いため、投稿時に
+    /// createCommentParams(videoID:) で遅延取得する
     func watch(videoID: String) async throws -> WatchPage {
+        if let json = try? await post("next", body: ["videoId": videoID],
+                                      lightweight: true,
+                                      mwebCookieAuth: true) {
+            let page = ITParse.watchPage(in: json, videoID: videoID)
+            let title = page.video?.title ?? ""
+            let isLive = page.video?.viewCountText?.contains("視聴中") ?? false
+            // ライブでチャットトークンが取れない場合はWEBで取り直す
+            // （ライブチャットを失わないため）
+            if !title.isEmpty, !page.upNext.isEmpty,
+               !isLive || page.liveChatContinuation != nil {
+                return page
+            }
+        }
         let json = try await post("next", body: ["videoId": videoID])
         return ITParse.watchPage(in: json, videoID: videoID)
     }
 
+    /// コメント投稿用パラメータの遅延取得（WEB文脈）。
+    /// MWEBのnext応答には含まれないため、実際に投稿する時だけ取る
+    func createCommentParams(videoID: String) async -> String? {
+        guard let json = try? await post("next",
+                                         body: ["videoId": videoID])
+        else { return nil }
+        return ITParse.findText(in: json, key: "createCommentParams")
+    }
+
     func comments(continuation: String) async throws -> [CommentItem] {
+        // コメント継続もMWEBが軽い（VM実測2026-12-15: 展開156KB vs
+        // WEB 557KB）。取れなければWEBへフォールバック
+        if let json = try? await post("next",
+                                      body: ["continuation": continuation],
+                                      lightweight: true,
+                                      mwebCookieAuth: true) {
+            let parsed = ITParse.comments(in: json)
+            if !parsed.isEmpty { return parsed }
+        }
         let json = try await post("next", body: ["continuation": continuation])
         return ITParse.comments(in: json)
     }
 
-    /// コメント＋次ページトークン（弾幕の複数ページ取得用）
+    /// コメント＋次ページトークン（弾幕の複数ページ取得用）。
+    /// コメント数はMWEBのwatch応答に無いため、ここで一緒に返す
     func commentsPage(continuation: String) async throws
-        -> (comments: [CommentItem], continuation: String?) {
+        -> (comments: [CommentItem], continuation: String?,
+            commentCount: Int64?) {
+        if let json = try? await post("next",
+                                      body: ["continuation": continuation],
+                                      lightweight: true,
+                                      mwebCookieAuth: true) {
+            let parsed = ITParse.comments(in: json)
+            if !parsed.isEmpty {
+                return (parsed, ITParse.feedContinuation(in: json),
+                        ITParse.commentCount(in: json))
+            }
+        }
         let json = try await post("next", body: ["continuation": continuation])
-        return (ITParse.comments(in: json), ITParse.feedContinuation(in: json))
+        return (ITParse.comments(in: json), ITParse.feedContinuation(in: json),
+                ITParse.commentCount(in: json))
     }
 
     // MARK: - チャンネル
@@ -233,6 +284,7 @@ struct InnerTubeData {
                       authenticated: Bool = false,
                       lightweight: Bool = false,
                       forceWebAuth: Bool = false,
+                      mwebCookieAuth: Bool = false,
                       cacheTTL: TimeInterval? = nil) async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -246,11 +298,12 @@ struct InnerTubeData {
             return try await performPost(endpoint, body: body,
                                          authenticated: authenticated,
                                          lightweight: lightweight,
-                                         forceWebAuth: forceWebAuth)
+                                         forceWebAuth: forceWebAuth,
+                                         mwebCookieAuth: mwebCookieAuth)
         }
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
-        let key = "\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|"
+        let key = "\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
             + String(data: bodyData, encoding: .utf8)!
         if let hit = ResponseCache.shared.get(key) { return hit }
         if let task = ResponseCache.shared.inFlight(key) {
@@ -260,7 +313,8 @@ struct InnerTubeData {
             try await performPost(endpoint, body: body,
                                   authenticated: authenticated,
                                   lightweight: lightweight,
-                                  forceWebAuth: forceWebAuth)
+                                  forceWebAuth: forceWebAuth,
+                                  mwebCookieAuth: mwebCookieAuth)
         }
         ResponseCache.shared.setInFlight(key, task)
         do {
@@ -276,7 +330,8 @@ struct InnerTubeData {
     private func performPost(_ endpoint: String, body: [String: Any],
                              authenticated: Bool = false,
                              lightweight: Bool = false,
-                             forceWebAuth: Bool = false) async throws -> [String: Any] {
+                             forceWebAuth: Bool = false,
+                             mwebCookieAuth: Bool = false) async throws -> [String: Any] {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
         }
@@ -307,7 +362,13 @@ struct InnerTubeData {
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         }
-        if !useMWEB && (!hasOAuth || authenticated || forceWebAuth) {
+        if useMWEB {
+            // MWEB＋Cookie認証（動画ページ/コメント用）。OAuthトークンは
+            // WEB/MWEB文脈と組み合わせると400になるため付けない
+            if mwebCookieAuth, !hasOAuth {
+                Auth.applyCookie(to: &request)
+            }
+        } else if !hasOAuth || authenticated || forceWebAuth {
             await Auth.applyAsync(to: &request)
         }
 
@@ -876,6 +937,48 @@ enum ITParse {
             )
         }
 
+        // MWEB形式（videoPrimaryInfoRenderer等が無い）。
+        // VM実測2026-12-15の形状: videoMetadataViewModel（タイトル・
+        // 再生数・投稿時期）、channelBarHeaderViewModel（チャンネル名・
+        // 登録者数・アバター・チャンネルID）、説明は
+        // attributedDescriptionBodyText、いいね数はfactoid
+        if video == nil,
+           let metadata = dict(findValue(in: json,
+                                         key: "videoMetadataViewModel")) {
+            let subtitle = dict(findValue(in: metadata,
+                                          key: "videoSubtitleViewModel"))
+            let header = dict(findValue(in: json,
+                                        key: "channelBarHeaderViewModel"))
+            let avatarNode = findValue(in: header?["avatar"], key: "image")
+            let factoid = dict(findValue(in: json,
+                                         key: "factoidIfIndifferent"))
+            let likeText = text(dict(dict(factoid?["factoidRenderer"])?["value"]))
+            video = VideoItem(
+                id: videoID,
+                title: text(metadata["title"]) ?? "",
+                channelID: channelID(in: header) ?? "",
+                channelTitle: text(header?["title"]) ?? "",
+                channelAvatarURL: smallAvatarURL(imageURL(avatarNode)),
+                publishedText: text(subtitle?["date"]),
+                viewCountText: text(subtitle?["viewCount"]),
+                likeCountText: likeText,
+                descriptionText: findText(
+                    in: json, key: "attributedDescriptionBodyText") ?? ""
+            )
+            if channel == nil, let header {
+                channel = ChannelItem(
+                    id: channelID(in: header) ?? "",
+                    title: text(header["title"]) ?? "",
+                    descriptionText: "",
+                    avatarURL: smallAvatarURL(imageURL(avatarNode)),
+                    bannerURL: nil,
+                    subscriberText: text(header["subtitle"]).map {
+                        "チャンネル登録者数 \($0)人"
+                    }
+                )
+            }
+        }
+
         // 関連動画（secondaryResults 配下を優先、無ければ全体から自分以外）
         var upNext: [VideoItem] = []
         if let secondaryResults = findValue(in: json, key: "secondaryResults") {
@@ -887,17 +990,32 @@ enum ITParse {
                           fallback: &ignoredFallback)
         }
         if upNext.isEmpty {
+            // MWEB形式: related-itemsセクション配下を順序通りに取る
+            // （全体走査だと辞書の順序で関連動画の並びが崩れる）
+            var seen = Set<String>()
+            var ignoredContinuation: String?
+            var ignoredFallback: String?
+            walk(json) { d in
+                guard let section = dict(d["itemSectionRenderer"]),
+                      string(section["sectionIdentifier"])
+                        == "related-items" else { return }
+                collectVideos(node: section["contents"], into: &upNext,
+                              seen: &seen,
+                              continuation: &ignoredContinuation,
+                              fallback: &ignoredFallback)
+            }
+            upNext = upNext.filter { $0.id != videoID }
+        }
+        if upNext.isEmpty {
             upNext = videos(in: json).filter { $0.id != videoID }
         } else {
             upNext = upNext.filter { $0.id != videoID }
         }
 
-        // コメント数（見出しテキストから数字だけ拾う）
-        if video != nil,
-           let header = findValue(in: json, key: "commentsHeaderRenderer"),
-           let headerText = findText(in: header, key: "countText") {
-            let digits = headerText.filter { $0.isNumber }
-            if let count = Int64(digits) { video?.commentCount = count }
+        // コメント数（見出しテキストから数字だけ拾う。
+        // MWEBのwatch応答には無いためコメント取得時に補う）
+        if video != nil {
+            video?.commentCount = commentCount(in: json)
         }
 
         return WatchPage(video: video, channel: channel, upNext: upNext,
@@ -907,6 +1025,16 @@ enum ITParse {
                          likeState: likeState(in: json),
                          createCommentParams: findText(in: json, key: "createCommentParams"),
                          liveChatContinuation: liveChatToken(in: json))
+    }
+
+    /// コメント数（commentsHeaderRendererのcountTextから）
+    static func commentCount(in json: JDict) -> Int64? {
+        guard let header = findValue(in: json,
+                                     key: "commentsHeaderRenderer"),
+              let headerText = findText(in: header, key: "countText")
+        else { return nil }
+        let digits = headerText.filter { $0.isNumber }
+        return Int64(digits)
     }
 
     private static func liveChatToken(in json: JDict) -> String? {
@@ -920,6 +1048,11 @@ enum ITParse {
     private static func subscribedState(in json: JDict) -> Bool {
         if let button = dict(findValue(in: json, key: "subscribeButtonRenderer")),
            let subscribed = button["subscribed"] as? Bool {
+            return subscribed
+        }
+        // MWEB形式: subscribeButtonViewModel > subscribeState.subscribed
+        if let state = dict(findValue(in: json, key: "subscribeState")),
+           let subscribed = state["subscribed"] as? Bool {
             return subscribed
         }
         return false

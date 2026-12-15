@@ -39,7 +39,14 @@ final class ImageCache {
             // maxresdefault が無い動画（404や120x90の代替画像）では
             // sddefault→hqdefault へ順に落とす
             var urls = [url]
-            if url.absoluteString.contains("maxresdefault") {
+            if Settings.dataSaverEnabled,
+               url.absoluteString.contains("maxresdefault"),
+               let smaller = URL(string: url.absoluteString
+                    .replacingOccurrences(of: "maxresdefault",
+                                          with: "hqdefault")) {
+                // 通信量節約: 1280x720ではなく480x360で取る
+                urls = [smaller]
+            } else if url.absoluteString.contains("maxresdefault") {
                 for name in ["sddefault", "hqdefault"] {
                     if let fallback = URL(string: url.absoluteString
                         .replacingOccurrences(of: "maxresdefault", with: name)) {
@@ -264,13 +271,13 @@ final class AvatarStore: ObservableObject {
 
     func requestAll(_ channelIDs: [String]) {
         // 先頭だけ先読み（残りはカード表示時の request で取る）。
-        // アバター取得は1件1.4MB級なので一斉取得は回線を圧迫する。
-        // 重複・不正ID・取得済みで先読み枠（12件）を浪費しないよう
-        // 先に除いてから数える
+        // 画面に見えるのは数枚なので先読みは6件まで。通信量節約時は
+        // 先読み自体をしない（表示されたカード分だけ取る）
+        guard !Settings.dataSaverEnabled else { return }
         var seen = Set<String>()
         var count = 0
         for id in channelIDs {
-            guard count < 12 else { break }
+            guard count < 6 else { break }
             guard ITParse.isValidChannelID(id), urls[id] == nil,
                   !requested.contains(id), seen.insert(id).inserted
             else { continue }
@@ -296,10 +303,8 @@ final class AvatarStore: ObservableObject {
                 // 次の取得を先に開始する（画像先読み待ちで
                 // 並列枠が空いたままになるのを防ぐ）
                 pump()
-                if let url {
-                    // 画像自体も先読みして表示を速くする
-                    _ = await ImageCache.shared.image(for: url)
-                }
+                // 画像自体の先読みはしない。スクロールで過ぎたカード分の
+                // 取得が無駄になるため、表示時にCachedImageが取る
             }
         }
     }

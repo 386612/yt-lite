@@ -78,6 +78,7 @@ final class DanmakuController: ObservableObject {
 struct DanmakuOverlayView: View {
     @ObservedObject var danmaku: DanmakuController
     @ObservedObject var player: PlayerController
+    @ObservedObject var clock: PlaybackClock
 
     private let laneCount = 8
     private let flowDuration: Double = 6.0
@@ -88,8 +89,9 @@ struct DanmakuOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // 一時停止中は60fpsで回し続けない（電池対策）
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0,
+            // 一時停止中は回し続けない（電池対策）。流れは30fpsで十分滑らかで、
+            // 60fps比で描画負荷がおおむね半分になる
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0,
                                     paused: !player.isPlaying)) { context in
                 let now = interpolatedTime(at: context.date)
                 ZStack(alignment: .topLeading) {
@@ -107,7 +109,7 @@ struct DanmakuOverlayView: View {
             }
         }
         .clipped()
-        .onChange(of: player.currentTime) { _, newValue in
+        .onChange(of: clock.currentTime) { _, newValue in
             // シーク等の大きな跳びは即アンカー更新、通常は緩やかに寄せる
             let predicted = interpolatedTime(at: Date())
             if abs(newValue - predicted) > 0.6 || !player.isPlaying {

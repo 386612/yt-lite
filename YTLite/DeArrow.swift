@@ -53,6 +53,7 @@ final class DeArrowStore: ObservableObject {
     /// DeArrowサムネイルURL（設定ONで候補がある場合のみ）
     func thumbnailURL(for videoID: String) -> URL? {
         guard Settings.dearrowThumbnailEnabled,
+              !Settings.dataSaverEnabled,
               let time = entries[videoID]?.thumbnailTime else { return nil }
         return URL(string: "https://dearrow-thumb.ajay.app/api/v1/getThumbnail"
                    + "?videoID=\(videoID)&time=\(time)")
@@ -61,6 +62,8 @@ final class DeArrowStore: ObservableObject {
     // MARK: - 取得
 
     func request(_ videoID: String) {
+        // 通信量節約時はカードごとの取得自体を止める
+        guard !Settings.dataSaverEnabled else { return }
         guard Settings.dearrowThumbnailEnabled
                 || Settings.dearrowTitleEnabled else { return }
         guard videoID.count == 11, !requested.contains(videoID) else { return }
@@ -71,6 +74,16 @@ final class DeArrowStore: ObservableObject {
         requested.insert(videoID)
         pending.insert(videoID)
         queue.append(videoID)
+        // 高速スクロールで溜まった古い待ちは捨てる（表示済みカード分の
+        // 取得を無駄にしない）。待っているカードはnilで起こす
+        while queue.count > 24 {
+            let dropped = queue.removeFirst()
+            pending.remove(dropped)
+            let droppedWaiters = waiters.removeValue(forKey: dropped) ?? []
+            for waiter in droppedWaiters {
+                waiter.resume(returning: entries[dropped])
+            }
+        }
         pump()
     }
 
@@ -107,10 +120,9 @@ final class DeArrowStore: ObservableObject {
                 // 次の取得を先に開始する。サムネイル先読みの完了待ちで
                 // キューが止まると、並列枠が空いたままになる
                 pump()
-                if entry != nil, let url = thumbnailURL(for: videoID) {
-                    // サムネイル画像も先読みして差し替え時のちらつきを減らす
-                    _ = await ImageCache.shared.image(for: url)
-                }
+                // サムネイル画像の先読みはしない（1280x720を、もう
+                // 表示されていないカード分まで取る無駄を避ける）。
+                // 表示中のカードは差し替え時にCachedImageが取る
             }
         }
     }

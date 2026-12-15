@@ -77,6 +77,7 @@ struct VideoView: View {
                                           Format.compactCount($0)
                                       },
                                       createCommentParams: createCommentParams,
+                                      videoID: current.id,
                                       defaultHeight: defaultHeight,
                                       maxHeight: defaultHeight,
                                       onClose: {
@@ -109,7 +110,8 @@ struct VideoView: View {
                     danmakuEnabled: $session.danmakuOn,
                     danmakuOverlay: session.danmakuOn
                         ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
-                                                     player: session.player))
+                                                     player: session.player,
+                                                     clock: session.player.clock))
                         : nil
                 )
                 // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
@@ -485,16 +487,6 @@ struct VideoView: View {
         actionBusy = false
     }
 
-    private func saveWatchLater() async {
-        guard requireLogin(), !actionBusy else { return }
-        actionBusy = true
-        if await api.saveToWatchLater(videoID: current.id) {
-            alertMessage = "「後で見る」に保存しました。"
-        } else {
-            alertMessage = "保存に失敗しました。"
-        }
-        actionBusy = false
-    }
 
     // MARK: - 読み込み
 
@@ -551,8 +543,11 @@ struct VideoView: View {
             }
             : nil
         if let token = page.commentsContinuation,
-           let fetched = try? await api.comments(continuation: token) {
-            comments = fetched
+           let fetched = try? await api.commentsPage(continuation: token) {
+            comments = fetched.comments
+            if let count = fetched.commentCount {
+                detail?.commentCount = count
+            }
         }
         await danmakuTask?.value
     }
@@ -666,6 +661,8 @@ struct CommentsSheetView: View {
     let comments: [CommentItem]
     var countText: String?
     var createCommentParams: String? = nil
+    /// 投稿パラメータが無い場合の遅延取得用（MWEB取得時は無い）
+    var videoID: String? = nil
     /// パネル表示時の初期高さ（プレーヤーの下から画面下部まで）。
     /// nil の場合は従来のシート表示として全高を使う
     var defaultHeight: CGFloat? = nil
@@ -871,13 +868,19 @@ struct CommentsSheetView: View {
     private func post() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        guard let createCommentParams else {
-            postError = "コメント投稿用の情報を取得できませんでした。"
-            return
-        }
         posting = true
         postError = nil
-        if await api.postComment(params: createCommentParams, text: text) {
+        // MWEB取得時は投稿パラメータが無いので、投稿時にだけWEBで取る
+        var params = createCommentParams
+        if params == nil, let videoID {
+            params = await api.createCommentParams(videoID: videoID)
+        }
+        guard let params else {
+            postError = "コメント投稿用の情報を取得できませんでした。"
+            posting = false
+            return
+        }
+        if await api.postComment(params: params, text: text) {
             postedTexts.insert(text, at: 0)
             draft = ""
         } else {

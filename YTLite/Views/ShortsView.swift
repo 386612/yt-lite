@@ -335,7 +335,8 @@ private struct ShortPageView: View {
         }
         .sheet(isPresented: $showComments) {
             CommentsSheetView(comments: shortComments,
-                              createCommentParams: shortCreateParams)
+                              createCommentParams: shortCreateParams,
+                              videoID: short.id)
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -421,19 +422,14 @@ private struct ShortPageView: View {
     }
 
     private var progressBar: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Rectangle().fill(Color.white.opacity(0.3))
-                Rectangle().fill(Color.red)
-                    .frame(width: geo.size.width * progressFraction)
-            }
+        // 再生位置の更新でページ全体が再描画されないよう分離
+        ZStack(alignment: .leading) {
+            Rectangle().fill(Color.white.opacity(0.3))
+            MiniProgressLineView(controller: player,
+                                 clock: player.clock,
+                                 isCurrent: isCurrent)
         }
         .frame(height: 2.5)
-    }
-
-    private var progressFraction: CGFloat {
-        guard isCurrent, player.duration > 0 else { return 0 }
-        return min(max(CGFloat(player.currentTime / player.duration), 0), 1)
     }
 
     private func toggleSubscribe() async {

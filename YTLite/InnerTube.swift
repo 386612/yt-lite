@@ -28,11 +28,6 @@ enum InnerTube {
         }
     }
 
-    static func resolveStreamURL(videoID: String) async throws -> URL {
-        let urls = try await resolveStreamURLs(videoID: videoID)
-        guard let first = urls.first else { throw ResolveError.noStream }
-        return first.url
-    }
 
     /// 再生候補を優先順に全部返す（プレーヤー側で失敗したら次を試す）。
     /// IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順。
@@ -354,13 +349,6 @@ enum InnerTube {
         "\(client.clientName)(\(auth.label)\(poToken ? "+PO" : ""))"
     }
 
-    static func resolveStreamURLs(videoID: String) async throws -> [StreamCandidate] {
-        let resolution = await resolvePlayback(videoID: videoID)
-        if resolution.candidates.isEmpty {
-            throw resolution.error ?? ResolveError.noStream
-        }
-        return resolution.candidates
-    }
 
     /// ダウンロード用のPO Token（再生経路と同じ付け方）。
     /// 以前はダウンロードだけPO Token無しで、WEB(Cookie)候補の

@@ -34,18 +34,6 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
 
     private override init() { super.init() }
 
-    /// BotGuardを実行するWebViewセッション自身のvisitorDataを取得する。
-    /// セッション束縛PO Tokenの束縛先とplayerリクエストのvisitorDataが
-    /// WebView側セッションとずれると、attestationとして受理されない
-    /// 可能性があるため、PO経路ではこの値を正として使う。
-    func fetchVisitorData() async -> String? {
-        guard await ensureWebView(), let webView else { return nil }
-        let result = try? await webView.callAsyncJavaScript(
-            "return await __poVisitor();", arguments: [:],
-            in: nil, contentWorld: .page)
-        guard let text = result as? String, !text.isEmpty else { return nil }
-        return text
-    }
 
     /// 起動時にWebViewだけ用意しておく（最初のmintを速くする）。
     /// BotGuard実行（Create/GenerateIT）は最初のmintまで遅らせる。

@@ -5,15 +5,32 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
+/// 再生位置だけを持つ小さな購読単位。0.25秒ごとの位置更新で
+/// プレーヤー全体（PlayerView/FullscreenPlayerView/MiniPlayerView）が
+/// 再描画されないよう、シークバー・時間表示・プログレスだけが
+/// これを購読する
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+    /// バッファ済み割合 0〜1（公式のグレーのバッファバー用）
+    @Published var bufferedFraction: Double = 0
+}
+
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
 final class PlayerController: ObservableObject {
     @Published var isPlaying = false
     @Published var isLoading = false
-    @Published var currentTime: Double = 0
+    let clock = PlaybackClock()
+    var currentTime: Double {
+        get { clock.currentTime }
+        set { clock.currentTime = newValue }
+    }
     @Published var duration: Double = 0
-    /// バッファ済み割合 0〜1（公式のグレーのバッファバー用）
-    @Published var bufferedFraction: Double = 0
+    var bufferedFraction: Double {
+        get { clock.bufferedFraction }
+        set { clock.bufferedFraction = newValue }
+    }
     @Published var errorMessage: String?
     @Published var rate: Float = Float(Settings.defaultRate)
     @Published var qualities: [InnerTube.QualityOption] = []
@@ -1762,6 +1779,83 @@ struct SeekBarView: View {
     }
 }
 
+/// 再生位置の更新でこのビューだけが再描画されるシークバー
+struct ObservedSeekBarView: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var clock: PlaybackClock
+    @Binding var scrubValue: Double
+    @Binding var isScrubbing: Bool
+    var flushBottom: Bool = false
+    var onSeek: (Double) -> Void
+
+    var body: some View {
+        SeekBarView(scrubValue: $scrubValue,
+                    isScrubbing: $isScrubbing,
+                    currentTime: clock.currentTime,
+                    duration: controller.duration,
+                    bufferedFraction: clock.bufferedFraction,
+                    chapters: controller.chapters,
+                    flushBottom: flushBottom,
+                    onSeek: onSeek)
+    }
+}
+
+/// 「現在位置 / 全体」表示（位置更新でこのビューだけ再描画）
+struct PlaybackTimeLabelView: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var clock: PlaybackClock
+    var scrubValue: Double
+    var isScrubbing: Bool
+
+    var body: some View {
+        Text(Format.timeLabel(isScrubbing ? scrubValue : clock.currentTime)
+             + " / " + Format.timeLabel(controller.duration))
+    }
+}
+
+/// 現在のチャプター名（位置更新でこのビューだけ再描画）
+struct CurrentChapterLabelView: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var clock: PlaybackClock
+
+    var body: some View {
+        // 位置更新で再評価されるよう明示的に読む
+        let _ = clock.currentTime
+        if let chapter = controller.currentChapter {
+            HStack {
+                Text(chapter.title)
+                    .font(.caption.bold())
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 2)
+        }
+    }
+}
+
+/// ミニプレーヤーの赤プログレス線（位置更新でこのビューだけ再描画）
+struct MiniProgressLineView: View {
+    @ObservedObject var controller: PlayerController
+    @ObservedObject var clock: PlaybackClock
+    var isCurrent: Bool = true
+
+    var body: some View {
+        GeometryReader { geo in
+            Rectangle()
+                .fill(YTColor.red)
+                .frame(width: geo.size.width * progress)
+        }
+    }
+
+    private var progress: CGFloat {
+        guard isCurrent, controller.duration > 0 else { return 0 }
+        return min(max(CGFloat(clock.currentTime / controller.duration),
+                       0), 1)
+    }
+}
+
 /// ダブルタップ±10秒の表示（公式方式: タップした側に半円の波紋＋秒数）
 struct SeekRippleView: View {
     let text: String
@@ -2420,23 +2514,16 @@ struct PlayerView: View {
 
                 Spacer()
 
-                if let chapter = controller.currentChapter {
-                    HStack {
-                        Text(chapter.title)
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 2)
-                }
+                CurrentChapterLabelView(controller: controller,
+                                        clock: controller.clock)
                 // 公式方式: 時間は左下、全画面矢印は右下。
                 // シークバーはこの列の中ではなく、枠の下端に沿わせて
                 // 全幅で置く（列と重ならないよう下に分ける）
                 HStack(spacing: 8) {
-                    Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
-                         + " / " + Format.timeLabel(controller.duration))
+                    PlaybackTimeLabelView(controller: controller,
+                                          clock: controller.clock,
+                                          scrubValue: scrubValue,
+                                          isScrubbing: isScrubbing)
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
@@ -2473,13 +2560,11 @@ struct PlayerView: View {
             // 操作はコントロール表示中だけ
             VStack(spacing: 0) {
                 Spacer()
-                SeekBarView(scrubValue: $scrubValue,
-                            isScrubbing: $isScrubbing,
-                            currentTime: controller.currentTime,
-                            duration: controller.duration,
-                            bufferedFraction: controller.bufferedFraction,
-                            chapters: controller.chapters,
-                            flushBottom: true) { target in
+                ObservedSeekBarView(controller: controller,
+                                    clock: controller.clock,
+                                    scrubValue: $scrubValue,
+                                    isScrubbing: $isScrubbing,
+                                    flushBottom: true) { target in
                     controller.seek(to: target)
                     scheduleControlsHide()
                 }
@@ -2699,7 +2784,8 @@ struct FullscreenPlayerView: View {
 
             if session.danmakuOn {
                 DanmakuOverlayView(danmaku: session.danmaku,
-                                   player: controller)
+                                   player: controller,
+                                   clock: controller.clock)
                     .allowsHitTesting(false)
             }
 
@@ -2785,20 +2871,20 @@ struct FullscreenPlayerView: View {
                                           && overlayPullOpacity >= 1)
                         Spacer()
                         HStack(spacing: 8) {
-                            Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
-                                 + " / " + Format.timeLabel(controller.duration))
+                            PlaybackTimeLabelView(controller: controller,
+                                                  clock: controller.clock,
+                                                  scrubValue: scrubValue,
+                                                  isScrubbing: isScrubbing)
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .ytGlassCapsule()
                                 .opacity(controlsOpacity)
-                            SeekBarView(scrubValue: $scrubValue,
-                                        isScrubbing: $isScrubbing,
-                                        currentTime: controller.currentTime,
-                                        duration: controller.duration,
-                                        bufferedFraction: controller.bufferedFraction,
-                                        chapters: controller.chapters) { target in
+                            ObservedSeekBarView(controller: controller,
+                                                clock: controller.clock,
+                                                scrubValue: $scrubValue,
+                                                isScrubbing: $isScrubbing) { target in
                                 controller.seek(to: target)
                                 scheduleControlsHide()
                             }
@@ -3292,12 +3378,10 @@ struct MiniPlayerView: View {
                 // 付いてきたシークバーと位置がずれ、差し替えの
                 // 瞬間にガクっと少し下へ跳んで見えていた
                 .overlay(alignment: .bottom) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Rectangle().fill(Color(white: 0.35))
-                            Rectangle().fill(YTColor.red)
-                                .frame(width: geo.size.width * progress)
-                        }
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(Color(white: 0.35))
+                        MiniProgressLineView(controller: controller,
+                                             clock: controller.clock)
                     }
                     .frame(height: 2.5)
                 }
@@ -3398,11 +3482,6 @@ struct MiniPlayerView: View {
                     }
             )
         }
-    }
-
-    private var progress: CGFloat {
-        guard controller.duration > 0 else { return 0 }
-        return min(max(CGFloat(controller.currentTime / controller.duration), 0), 1)
     }
 
     /// 範囲内はそのまま、超えた分はUIScrollViewと同じ式で

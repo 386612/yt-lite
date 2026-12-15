@@ -38,7 +38,9 @@ struct YTLiteApp: App {
                 .task {
                     // 初回再生のマニフェスト取得を速くするため事前接続
                     StreamProxyLoader.preconnect()
-                    if Settings.poTokenEnabled { PoTokenGenerator.shared.warmUp() }
+                    // PO Tokenのウォームアップ（隠しWebView＋BotGuard初期化）は
+                    // 起動時には行わない。初回再生時のmintで初期化される
+                    // （起動直後のメモリ/CPUを減らすため）
                 }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)

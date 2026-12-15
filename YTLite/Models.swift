@@ -252,6 +252,14 @@ enum Settings {
     /// カードに投稿日を表示（デフォルトON）
     static let showPublishedDateKey = "ytlite.showPublishedDate"
 
+    /// 通信量節約（デフォルトOFF）。ONでサムネイルをmaxresdefault
+    /// (1280x720)ではなくhqdefault(480x360)で取得し、DeArrow取得と
+    /// アバター先読みを止める。画質は落ちるが通信量はおおむね半分以下
+    static var dataSaverEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "ytlite.dataSaver") }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.dataSaver") }
+    }
+
     // MARK: SponsorBlock（スポンサー区間の自動スキップ、デフォルトON）
 
     static var sponsorBlockEnabled: Bool {
