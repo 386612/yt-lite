@@ -155,11 +155,16 @@ struct RootView: View {
                     // opacity変化にアニメーションを付けない
                     // （親の.animationが効くとフェードインして
                     // 明滅して見える）
-                    .opacity(session.showsMiniPlayer || session.miniRevealed
-                             ? 1 : 0)
+                    // 消去時はminiClosingでフェードアウトしてから
+                    // 階層から外れる（いきなり消えない）
+                    .opacity((session.showsMiniPlayer || session.miniRevealed)
+                             && !session.miniClosing ? 1 : 0)
                     .animation(nil, value: session.showsMiniPlayer)
                     .animation(nil, value: session.miniRevealed)
-                    .allowsHitTesting(session.showsMiniPlayer)
+                    .animation(.easeOut(duration: 0.25),
+                               value: session.miniClosing)
+                    .allowsHitTesting(session.showsMiniPlayer
+                                      && !session.miniClosing)
                     .transition(.identity)
                     .zIndex(20)
             }

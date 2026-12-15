@@ -657,7 +657,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 上に重ねてから動画ページを取り除くことで、差し替え瞬間の
     /// 黒点滅・位置の跳びを無くす
     @Published private(set) var miniRevealed = false
+    /// ミニプレーヤーの消去フェード中か。閉じる時にいきなり
+    /// 消えず、薄れてから取り除く（RootViewがopacityに使う）
+    @Published private(set) var miniClosing = false
     private var minimizeTask: Task<Void, Never>? = nil
+    private var closeTask: Task<Void, Never>? = nil
     /// カードのサムネイル位置（画面座標）。タップ時にそこから
     /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
     var thumbnailFrames: [String: CGRect] = [:]
@@ -752,6 +756,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
     /// 右下から画面が現れていた。
     func open(_ video: VideoItem, fromMini: Bool = false) {
+        closeTask?.cancel()
+        miniClosing = false
         openCounter += 1
         LocalWatchHistory.record(video)
         let wasPresented = presentedVideo != nil
@@ -811,6 +817,8 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// ダウンロード済みファイルを開く
     func openLocal(video: VideoItem, fileURL: URL) {
+        closeTask?.cancel()
+        miniClosing = false
         openCounter += 1
         minimizeTask?.cancel()
         isMinimizing = false
@@ -836,6 +844,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ最小化でも着地位置が跳ばないようにする。
     func minimize() {
         guard presentedVideo != nil, !isMinimizing else { return }
+        closeTask?.cancel()
+        miniClosing = false
         isMinimizing = true
         miniRevealed = false
         openSourceFrame = nil
@@ -891,12 +901,36 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
-            presentedVideo = nil
-            currentVideo = nil
-            miniBaseOffset = .zero
-            pageDragProgress = 0
+        // ミニプレーヤー表示中はフェードアウトしてから取り除く。
+        // currentVideoを即nilにすると階層から外れて
+        // アニメーションの余地が無く、いきなり消えて見えていた。
+        // ドラッグ消去時は既に薄れている所から更に薄れる
+        if showsMiniPlayer, !miniClosing {
+            player.stop()
+            withAnimation(.easeOut(duration: 0.25)) {
+                miniClosing = true
+            }
+            closeTask?.cancel()
+            closeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 260_000_000)
+                guard let self, !Task.isCancelled,
+                      self.miniClosing else { return }
+                self.finishClose()
+            }
+            return
         }
+        finishClose()
+    }
+
+    /// 消去フェード完了後の後始末（位置リセットは消えた後に行い、
+    /// フェード中にミニプレーヤーが定位置へ跳ばないようにする）
+    private func finishClose() {
+        closeTask?.cancel()
+        presentedVideo = nil
+        currentVideo = nil
+        miniBaseOffset = .zero
+        pageDragProgress = 0
+        miniClosing = false
         player.stop()
     }
 
@@ -1441,6 +1475,18 @@ struct SeekBarView: View {
     /// （公式方式。時間表示・全画面矢印の列とは分けて全幅に置く）
     var flushBottom: Bool = false
     var onSeek: (Double) -> Void
+    /// ドラッグ開始時点の再生位置。公式同様、指の位置へ跳ばず
+    /// ここを基準に指の移動量だけ相対的に動かす
+    @State private var dragBaseTime: Double? = nil
+    /// 横ドラッグと判定してシーク中か。縦プル（最小化・全画面・
+    /// その他の動画欄）でシークバーまで動かないよう、方向を
+    /// 最初に固定する
+    @State private var dragActive = false
+    /// 縦ドラッグと判定して無視中か（離すまでシークしない）
+    @State private var dragIgnored = false
+    /// 横ドラッグ判定時点の横移動量。判定までの移動分で
+    /// シーク位置が一気に跳ばないよう差し引く
+    @State private var dragStartOffset: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -1492,19 +1538,46 @@ struct SeekBarView: View {
                    alignment: flushBottom ? .bottomLeading : .leading)
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 0)
+                // global座標で取る：プル中はプレーヤー自体が拡大・
+                // 移動するため、local座標だと自分の移動がtranslationに
+                // 混ざってシーク位置が勝手に動く
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
-                        guard duration > 0 else { return }
+                        guard duration > 0, !dragIgnored else { return }
+                        if !dragActive {
+                            // 方向が決まるまでは動かさない。縦成分が
+                            // 勝ったらプルとして無視し、離すまで
+                            // シークバーは動かさない
+                            let w = abs(value.translation.width)
+                            let h = abs(value.translation.height)
+                            guard max(w, h) > 6 else { return }
+                            guard w > h else {
+                                dragIgnored = true
+                                return
+                            }
+                            dragActive = true
+                            dragStartOffset = value.translation.width
+                            // 触れた瞬間は現在位置のまま（指の位置へ
+                            // 跳ばない公式方式）。以降は移動量だけ動く
+                            dragBaseTime = min(max(currentTime, 0), duration)
+                            scrubValue = dragBaseTime ?? 0
+                        }
                         isScrubbing = true
-                        let ratio = min(max(value.location.x / width, 0), 1)
-                        scrubValue = ratio * duration
+                        let delta = Double((value.translation.width
+                                            - dragStartOffset) / width)
+                            * duration
+                        scrubValue = min(max((dragBaseTime ?? 0) + delta, 0),
+                                         duration)
                     }
                     .onEnded { _ in
-                        guard duration > 0 else {
-                            isScrubbing = false
-                            return
-                        }
+                        let wasActive = dragActive
+                        dragActive = false
+                        dragIgnored = false
+                        dragStartOffset = 0
+                        dragBaseTime = nil
                         isScrubbing = false
+                        // 縦プル・タップだけではシークしない
+                        guard wasActive, duration > 0 else { return }
                         onSeek(scrubValue)
                     }
             )
@@ -1677,7 +1750,12 @@ struct PlayerView: View {
                         // 全画面側も開始位置・大きさを合わせて繋ぐため、
                         // 切り替え瞬間に一回小さく見えない
                         session.pageDragProgress = 0
-                        fullscreenPull = min(-height / 220, 1)
+                        // 線形＋上限で硬く止まる形だと拡大が硬く感じるため、
+                        // 判定距離10pt分を引いて0から始め、引くほど
+                        // 緩やかになる指数カーブ（ゴムバンド）にする。
+                        // 上限1には漸近するだけで硬い停止が無い
+                        let pullDistance = max(-height - 10, 0)
+                        fullscreenPull = 1 - exp(-pullDistance / 160)
                     }
                 },
                 onVerticalDragEnded: { height, predicted in
@@ -1694,7 +1772,12 @@ struct PlayerView: View {
                         if height < -80 || predicted < -300 {
                             // プルで上がった位置からそのまま横全画面へ
                             session.enterFullscreen(fromPull: fullscreenPull)
-                            fullscreenPull = 0
+                            // 全画面オーバーレイの裏で縮むアニメーションが
+                            // 見えないよう、リセットは即時反映する
+                            withTransaction(Transaction(
+                                animation: nil)) {
+                                fullscreenPull = 0
+                            }
                         } else {
                             withAnimation(.spring(response: 0.38,
                                                   dampingFraction: 0.86)) {
@@ -1834,58 +1917,12 @@ struct PlayerView: View {
                 }
             }
 
-            if isScrubbing {
-                VStack {
-                    Spacer()
-                    VStack(spacing: 2) {
-                        Text(Format.timeLabel(scrubValue)
-                             + " / " + Format.timeLabel(controller.duration))
-                            .font(.headline.monospacedDigit().bold())
-                            .foregroundColor(.white)
-                        if let chapter = controller.chapters.last(
-                            where: { $0.start <= scrubValue }) {
-                            Text(chapter.title)
-                                .font(.caption)
-                                .foregroundColor(.white.opacity(0.85))
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .ytGlassRounded(10,
-                        fallback: Color.black.opacity(0.6))
-                    .padding(.bottom, 66)
-                }
-                .allowsHitTesting(false)
-            }
-
-            // コントロール非表示中も枠の下端に細い進行線だけ残す（公式方式）
-            if !showControls && controller.errorMessage == nil
-                && controller.duration > 0 {
-                VStack(spacing: 0) {
-                    Spacer()
-                    GeometryReader { geo in
-                        let fraction = min(max(
-                            controller.currentTime / controller.duration,
-                            0), 1)
-                        ZStack(alignment: .bottomLeading) {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.35))
-                                .frame(height: 2.5)
-                            Rectangle()
-                                .fill(YTColor.red)
-                                .frame(width: geo.size.width * fraction,
-                                       height: 2.5)
-                        }
-                    }
-                    .frame(height: 2.5)
-                }
-                .allowsHitTesting(false)
-            }
-
-            if showControls && controller.errorMessage == nil {
+            // シークバーはコントロール表示状態によらず同じものを
+            // 常駐させる。非表示時は細い進行線、表示時はシークバーと
+            // 別物に差し替えていたため、表示/非表示のたびに
+            // 点滅して見えていた。フェードするのはシークバー以外
+            if controller.errorMessage == nil {
                 controlsOverlay
-                    .transition(.opacity)
             }
 
             // 最小化遷移の後半からミニプレーヤーのボタン（再生／閉じる）を
@@ -1938,6 +1975,11 @@ struct PlayerView: View {
         .shadow(color: .black.opacity(0.6 * Double(session.pageDragProgress)),
                 radius: 12 * session.pageDragProgress,
                 y: 4 * session.pageDragProgress)
+        // 上プル拡大はタッチサンプル間の動きを短いスプリングで補間し、
+        // 指追従がカクつかず柔らかく付いてくるようにする
+        .animation(.interactiveSpring(response: 0.18,
+                                      dampingFraction: 0.92),
+                   value: fullscreenPull)
         .overlay(alignment: .top) {
             if isBoosting {
                 BoostPillView()
@@ -2047,10 +2089,28 @@ struct PlayerView: View {
         }
     }
 
+    /// プル中のオーバーレイ（シークバー以外）不透明度。
+    /// プルし始めたらフェードで消え、キャンセルで戻ったら
+    /// 再び出す（進行度から求めるので戻りアニメーションにも
+    /// そのまま追従する）。シークバーは枠の下端に付いたまま残す
+    private var overlayPullOpacity: Double {
+        // 進行度を指の移動量（pt）に戻して上下プルで揃える
+        let pullPoints = max(session.pageDragProgress * 460,
+                             fullscreenPull * 220)
+        return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    /// シークバー以外のオーバーレイ不透明度。表示/非表示の
+    /// フェードに加え、プル中もフェードで消える
+    private var controlsOpacity: Double {
+        showControls ? overlayPullOpacity : 0
+    }
+
     private var controlsOverlay: some View {
         ZStack {
             // 背景はタップを通す（下のジェスチャーレイヤーが受ける）
             Color.black.opacity(0.3)
+                .opacity(controlsOpacity)
                 .allowsHitTesting(false)
 
             // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
@@ -2058,6 +2118,8 @@ struct PlayerView: View {
                 controller.togglePlayPause()
                 scheduleControlsHide()
             }
+            .opacity(controlsOpacity)
+            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -2120,6 +2182,17 @@ struct PlayerView: View {
                 // 時間・矢印の列をもう少し下へ（シークバー帯の上部に
                 // 少し重ねる。矢印の判定は十分残る）
                 .offset(y: 6)
+                // シークバーの置き場所（実体は下の常駐レイヤー）。
+                // 高さを確保して時間・矢印の列の位置を変えない
+                Color.clear.frame(height: 18)
+            }
+            .opacity(controlsOpacity)
+            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
+
+            // 常駐シークバー：表示/非表示でもプル中でも消えず、
+            // 枠の下端に付いたまま。操作はコントロール表示中だけ
+            VStack(spacing: 0) {
+                Spacer()
                 SeekBarView(scrubValue: $scrubValue,
                             isScrubbing: $isScrubbing,
                             currentTime: controller.currentTime,
@@ -2131,6 +2204,8 @@ struct PlayerView: View {
                     scheduleControlsHide()
                 }
             }
+            .opacity(controller.duration > 0 ? 1 : 0)
+            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
         }
     }
 
@@ -2210,6 +2285,21 @@ struct FullscreenPlayerView: View {
     private func resetFullscreenDragLock() {
         fullscreenDragDirection = 0
         fullscreenDragPeak = 0
+    }
+
+    /// プル中のオーバーレイ不透明度。プルし始めたらフェードで
+    /// 消え、キャンセルで戻ったら再び出す。横はシークバーも
+    /// プレーヤーの中にあるため一緒に消す（縦は枠下端に残す）
+    private var overlayPullOpacity: Double {
+        let pullPoints = max(abs(session.fullscreenDragOffset),
+                             session.upNextReveal)
+        return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    /// オーバーレイ不透明度（シークバー含む）。表示/非表示の
+    /// フェードに加え、プル中もフェードで消える
+    private var controlsOpacity: Double {
+        showControls ? overlayPullOpacity : 0
     }
 
     private var windowSafeInsets: UIEdgeInsets {
@@ -2340,22 +2430,6 @@ struct FullscreenPlayerView: View {
                                rightSide: seekIndicatorRight)
             }
 
-            if isScrubbing {
-                VStack {
-                    Spacer()
-                    Text(Format.timeLabel(scrubValue)
-                         + " / " + Format.timeLabel(controller.duration))
-                        .font(.headline.monospacedDigit().bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .ytGlassRounded(10,
-                            fallback: Color.black.opacity(0.6))
-                        .padding(.bottom, 64)
-                }
-                .allowsHitTesting(false)
-            }
-
             if controller.isLoading {
                 ProgressView().tint(.white).scaleEffect(1.4)
             }
@@ -2377,14 +2451,22 @@ struct FullscreenPlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            if showControls {
-                ZStack {
+            // コントロールは常駐させ、不透明度だけで出し入れする。
+            // 条件挿入＋transition＋コンテナの.animationが重なると
+            // フェードが二重に駆動され、シークバーが点滅して見えた。
+            // 横はシークバーもプレーヤーの中にあるため、プル中は
+            // 他のオーバーレイと一緒にフェードアウトする
+            ZStack {
                     Color.black.opacity(0.3)
+                        .opacity(controlsOpacity)
                         .allowsHitTesting(false)
                     CenterPlayButton(isPlaying: controller.isPlaying, size: 56) {
                         controller.togglePlayPause()
                         scheduleControlsHide()
                     }
+                    .opacity(controlsOpacity)
+                    .allowsHitTesting(showControls
+                                      && overlayPullOpacity >= 1)
                     VStack {
                         HStack(spacing: 4) {
                             Button { session.exitFullscreen() } label: {
@@ -2411,6 +2493,9 @@ struct FullscreenPlayerView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
+                        .opacity(controlsOpacity)
+                        .allowsHitTesting(showControls
+                                          && overlayPullOpacity >= 1)
                         Spacer()
                         HStack(spacing: 8) {
                             Text(Format.timeLabel(isScrubbing ? scrubValue : controller.currentTime)
@@ -2420,6 +2505,7 @@ struct FullscreenPlayerView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .ytGlassCapsule()
+                                .opacity(controlsOpacity)
                             SeekBarView(scrubValue: $scrubValue,
                                         isScrubbing: $isScrubbing,
                                         currentTime: controller.currentTime,
@@ -2429,6 +2515,14 @@ struct FullscreenPlayerView: View {
                                 controller.seek(to: target)
                                 scheduleControlsHide()
                             }
+                            // プル中は他のオーバーレイと一緒に
+                            // フェードアウト（横はプレーヤーの中）。
+                            // 表示/非表示でも同じフェードに乗り、
+                            // 点滅しない
+                            .opacity(showControls && controller.duration > 0
+                                     ? overlayPullOpacity : 0)
+                            .allowsHitTesting(showControls
+                                              && overlayPullOpacity >= 1)
                             Button { session.exitFullscreen() } label: {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
@@ -2438,6 +2532,9 @@ struct FullscreenPlayerView: View {
                                         fallback: Color.black.opacity(0.65))
                                     .contentShape(Rectangle())
                             }
+                            .opacity(controlsOpacity)
+                            .allowsHitTesting(showControls
+                                              && overlayPullOpacity >= 1)
                         }
                         .padding(.leading, 16)
                         .padding(.trailing, 6)
@@ -2450,8 +2547,6 @@ struct FullscreenPlayerView: View {
                              interfaceLandscape ? windowSafeInsets.left : 0)
                     .padding(.trailing,
                              interfaceLandscape ? windowSafeInsets.right : 0)
-                }
-                .transition(.opacity)
             }
 
             // 上プルで出る「その他の動画」欄（公式方式）。
@@ -2560,7 +2655,6 @@ struct FullscreenPlayerView: View {
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.12), value: showControls)
         // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
         // （解除は回転完了を待たず、遷移開始時点で閉じる）
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
@@ -2889,9 +2983,10 @@ struct MiniPlayerView: View {
                            value.translation.height
                                > abs(value.translation.width),
                            abs(flingX) < 80, abs(flingY) < 80 {
+                            // フェードアウトしてから消える。
+                            // 位置リセットは消えた後にセッション側で
+                            // 行う（ここで戻すとフェード中に跳ぶ）
                             session.close()
-                            dragOffset = .zero
-                            session.miniBaseOffset = .zero
                             return
                         }
                         // 四隅スナップ（右下が原点）。離した位置だけでなく
