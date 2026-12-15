@@ -843,14 +843,14 @@ final class PlaybackSession: NSObject, ObservableObject,
             // 重ねて先に表示する。差し替えと同時にミニを出すと、
             // ミニ側レイヤーの初回フレーム待ちとopacityアニメーションで
             // 黒く点滅して見えるため、重なった状態を数フレーム作る
-            try? await Task.sleep(nanoseconds: 420_000_000)
+            try? await Task.sleep(nanoseconds: 340_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
             var revealTransaction = Transaction()
             revealTransaction.animation = nil
             withTransaction(revealTransaction) {
                 self.miniRevealed = true
             }
-            try? await Task.sleep(nanoseconds: 160_000_000)
+            try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, self.isMinimizing else { return }
             self.isMinimizing = false
             // 着地位置・着地サイズのままミニプレーヤーへ差し替え。
@@ -1187,8 +1187,18 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerUIView, context: Context) {
-        uiView.playerLayer.player = player
-        uiView.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
+        // 同じプレーヤーを毎回再代入しない。遷移アニメーション中は
+        // SwiftUIの更新が毎フレーム来るため、再代入のたびにレイヤーが
+        // フレームを張り直して拡大がガタつき、差し替え瞬間に
+        // 黒く点滅する原因になっていた
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+        let gravity: AVLayerVideoGravity = zoomed
+            ? .resizeAspectFill : .resizeAspect
+        if uiView.playerLayer.videoGravity != gravity {
+            uiView.playerLayer.videoGravity = gravity
+        }
     }
 
     final class PlayerUIView: UIView {
@@ -1439,8 +1449,9 @@ struct SeekBarView: View {
             )
             .animation(.easeOut(duration: 0.15), value: isScrubbing)
         }
-        // 枠沿いでも指判定は上に24pt取る（バー自体は下端）
-        .frame(height: flushBottom ? 24 : 28)
+        // 枠沿いでも指判定は上に18pt取る（バー自体は下端）。
+        // 以前は24ptで、その分だけ時間・矢印の列が上に浮いていた
+        .frame(height: flushBottom ? 18 : 28)
     }
 }
 
@@ -1548,6 +1559,9 @@ struct PlayerView: View {
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
+    /// 横全画面⇄縦の遷移直後だけサムネイルを映像の下に敷く
+    /// （オーバーレイ除去直後の初回フレーム待ちで黒点滅しないため）
+    @State private var transitionUnderlay = false
     @EnvironmentObject private var session: PlaybackSession
 
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -1558,7 +1572,8 @@ struct PlayerView: View {
             // 読み込み中・遷移中はサムネイルを表示したまま繋ぐ
             // （レイヤー差し替え直後の初回フレーム待ちで黒くならない）
             if controller.isLoading || session.pageDragProgress > 0
-                || session.openProgress < 1,
+                || session.openProgress < 1 || transitionUnderlay
+                || session.isFullscreen,
                let thumb = session.currentVideo?.thumbnailURL {
                 CachedImage(url: thumb)
                     .clipped()
@@ -1618,7 +1633,7 @@ struct PlayerView: View {
             )
             // コントロール表示中は下部の時間・矢印列＋枠沿いシークバー帯を
             // ジェスチャー層から外し、ボタン等が確実に押せるようにする
-            .padding(.bottom, showControls ? 60 : 0)
+            .padding(.bottom, showControls ? 54 : 0)
 
             if let danmakuOverlay {
                 danmakuOverlay
@@ -1663,7 +1678,7 @@ struct PlayerView: View {
                         .background(Color.black.opacity(0.75))
                         .cornerRadius(4)
                         .padding(.horizontal, 16)
-                        .padding(.bottom, showControls ? 68 : 12)
+                        .padding(.bottom, showControls ? 62 : 12)
                 }
                 .allowsHitTesting(false)
             }
@@ -1766,7 +1781,7 @@ struct PlayerView: View {
                     .padding(.vertical, 8)
                     .ytGlassRounded(10,
                         fallback: Color.black.opacity(0.6))
-                    .padding(.bottom, 72)
+                    .padding(.bottom, 66)
                 }
                 .allowsHitTesting(false)
             }
@@ -1798,6 +1813,37 @@ struct PlayerView: View {
             if showControls && controller.errorMessage == nil {
                 controlsOverlay
                     .transition(.opacity)
+            }
+
+            // 最小化遷移の後半からミニプレーヤーのボタン（再生／閉じる）を
+            // 先に出す。差し替え完了まで待つと、着地してからボタンが
+            // 遅れて現れて切り替わりが遅く感じられるため。
+            // プレーヤー自体が縮小中なので、ボタンは逆倍率で等倍に戻し、
+            // 差し替え先のミニプレーヤーと大きさ・位置を一致させる
+            if session.isMinimizing {
+                let appear = min(max(
+                    (session.pageDragProgress - 0.45) / 0.3, 0), 1)
+                HStack {
+                    Image(systemName: controller.isPlaying
+                          ? "pause.fill" : "play.fill")
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .frame(width: 30, height: 30)
+                        .ytGlassCircle()
+                        .scaleEffect(1 / playerScale, anchor: .topLeading)
+                    Spacer()
+                    Image(systemName: "xmark")
+                        .font(.footnote.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 30, height: 30)
+                        .ytGlassCircle()
+                        .scaleEffect(1 / playerScale, anchor: .topTrailing)
+                }
+                .padding(6 / playerScale)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .top)
+                .opacity(Double(appear))
+                .allowsHitTesting(false)
             }
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
@@ -1843,6 +1889,12 @@ struct PlayerView: View {
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
             controlsHideTask?.cancel()
             if showControls { setControls(false) }
+            // 遷移直後の黒点滅防止にサムネイル下敷きを短時間残す
+            transitionUnderlay = true
+            Task {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                transitionUnderlay = false
+            }
         }
     }
 
@@ -1980,6 +2032,9 @@ struct PlayerView: View {
                 }
                 .padding(.leading, 12)
                 .padding(.trailing, 2)
+                // 時間・矢印の列をもう少し下へ（シークバー帯の上部に
+                // 少し重ねる。矢印の判定は十分残る）
+                .offset(y: 6)
                 SeekBarView(scrubValue: $scrubValue,
                             isScrubbing: $isScrubbing,
                             currentTime: controller.currentTime,
@@ -2048,6 +2103,13 @@ struct FullscreenPlayerView: View {
     var body: some View {
         ZStack {
             Color.black
+            // 遷移中（進行度が1未満）はサムネイルを下に敷き、
+            // レイヤーの初回フレーム待ちで黒く点滅しないようにする
+            if session.fullscreenProgress < 1,
+               let thumb = session.currentVideo?.thumbnailURL {
+                CachedImage(url: thumb)
+                    .clipped()
+            }
             PlayerLayerView(player: controller.player, zoomed: zoomed)
 
             PlayerGestureLayer(

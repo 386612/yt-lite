@@ -177,6 +177,10 @@ struct RootView: View {
                                       safeTop: geo.safeAreaInsets.top)
                 }
                 .ignoresSafeArea()
+                // 挿入・除去にフェードを付けない（回転アニメーションの
+                // トランザクションに乗ると一回黒く点滅して見える）
+                .transition(.identity)
+                .animation(nil, value: session.isFullscreen)
             }
         }
         .statusBarHidden(session.isFullscreen)
@@ -260,21 +264,22 @@ extension RootView {
         // 上下プル中は回転させず垂直にだけずらす（公式方式）
         let dragOffset = session.fullscreenDragOffset
         let dragAmount = min(abs(dragOffset) / 500, 1)
-        let inlineHeight = min(size.width * 9.0 / 16.0, size.height)
+        // インライン高さは短辺基準で固定する。現在の幅基準だと
+        // 回転途中で幅と高さが入れ替わる瞬間に高さが跳び、
+        // 拡大がガタつき、縦戻りで黒点滅して見えていた
+        let inlineHeight = min(size.width, size.height) * 9.0 / 16.0
         let playerHeight = inlineHeight
             + (size.height - inlineHeight) * progress
         // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
         // 全画面中はステータスバー非表示でその場の値が変わり、
         // インライン位置とずれてワープするため
         let topInset = max(safeTop, session.portraitSafeTop)
-        // 縦向き座標の時だけインライン位置（セーフエリア下）へ繋ぐ。
-        // 横向き座標で縦用の上端オフセットを掛けると、回転の途中で
-        // プレーヤーが下へずれて下端が切れ、ガタついて見える。
+        // 上端オフセットは進行度で消えるため、横向き座標でも
+        // 掛けてよい（進行度1では0になる）。
         // 上プルで入った時は、プルで上がった分（最大60pt）だけ
         // 開始位置も上げ、切り替え瞬間に位置が跳ばないようにする
-        let portraitTop = size.width > size.height
-            ? 0
-            : topInset - session.fullscreenStartPull * 60
+        let portraitTop = topInset
+            - session.fullscreenStartPull * 60
 
         ZStack(alignment: .top) {
             // プル中は少し透けて裏の動画ページが見える。
