@@ -267,6 +267,14 @@ extension RootView {
         // 全画面中はステータスバー非表示でその場の値が変わり、
         // インライン位置とずれてワープするため
         let topInset = max(safeTop, session.portraitSafeTop)
+        // 縦向き座標の時だけインライン位置（セーフエリア下）へ繋ぐ。
+        // 横向き座標で縦用の上端オフセットを掛けると、回転の途中で
+        // プレーヤーが下へずれて下端が切れ、ガタついて見える。
+        // 上プルで入った時は、プルで上がった分（最大60pt）だけ
+        // 開始位置も上げ、切り替え瞬間に位置が跳ばないようにする
+        let portraitTop = size.width > size.height
+            ? 0
+            : topInset - session.fullscreenStartPull * 60
 
         ZStack(alignment: .top) {
             // プル中は少し透けて裏の動画ページが見える。
@@ -278,7 +286,7 @@ extension RootView {
                                  interfaceLandscape: size.width > size.height)
                 .environmentObject(session)
                 .frame(width: size.width, height: playerHeight)
-                .offset(y: topInset * (1 - progress)
+                .offset(y: portraitTop * (1 - progress)
                         + dragOffset * progress)
                 .scaleEffect(1 - dragAmount * 0.08 * progress)
         }

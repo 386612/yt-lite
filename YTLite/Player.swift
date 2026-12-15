@@ -706,6 +706,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ中は回転させず垂直にだけ指追従し、離してから回転して戻る
     /// （公式方式）。以前はドラッグ中から回転・縮小が進んでいた
     @Published var fullscreenDragOffset: CGFloat = 0
+    /// 横全画面⇄縦画面の遷移が始まるたびに増える信号。
+    /// 両プレーヤーがこれを受けてコントロール（オーバーレイ）を閉じる。
+    /// 解除はisFullscreenがfalseになるのが回転完了後で遅いため、
+    /// 遷移開始の時点で閉じられるよう別信号にする
+    @Published private(set) var fullscreenTransitionCounter = 0
     private var fullscreenExitTask: Task<Void, Never>? = nil
     /// 全画面解除の回転中か。解除完了前に再び入る操作が来たら
     /// 解除を取り消してそのまま全画面を継続する
@@ -903,6 +908,8 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard !isFullscreen || fullscreenExiting else { return }
         fullscreenExitTask?.cancel()
         fullscreenExiting = false
+        // 遷移中はオーバーレイを閉じる（縦側・横側とも）
+        fullscreenTransitionCounter += 1
         // UIDeviceOrientation.landscapeLeft（端末の上が左）は
         // インターフェースではlandscapeRight、手動回転は反時計回り
         let deviceLandscapeLeft =
@@ -973,6 +980,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     func exitFullscreen() {
         guard isFullscreen, !fullscreenExiting else { return }
         fullscreenExiting = true
+        // 遷移中はオーバーレイを閉じる（縦側・横側とも）
+        fullscreenTransitionCounter += 1
+        // 入る時のプル量は着地位置に残さない（インライン定位置へ戻す）。
+        // アニメーションで消すと着地直前まで位置がずれるため即時クリア
+        fullscreenStartPull = 0
         // 端末が横向きのまま手動解除した場合は、縦に戻すまで
         // 自動で再び全画面に入らないよう抑止し、縦のみに絞る。
         // 端末が縦向きなら動画ページの間は縦・横両方許可に戻し、
@@ -991,7 +1003,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         withAnimation(.easeInOut(duration: 0.35)) {
             fullscreenProgress = 0
             fullscreenDragOffset = 0
-            fullscreenStartPull = 0
         }
         fullscreenExitTask?.cancel()
         fullscreenExitTask = Task {
@@ -1076,7 +1087,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         let damped = amount <= 240
             ? amount
             : 240 + (amount - 240) * 0.35
-        fullscreenDragOffset = downAmount < 0 ? -damped : damped
+        let newOffset = downAmount < 0 ? -damped : damped
+        if fullscreenDragOffset != newOffset {
+            fullscreenDragOffset = newOffset
+        }
     }
 
     /// 全画面上下プルの終了：勢い・距離で解除かキャンセルか判定。
@@ -1571,7 +1585,9 @@ struct PlayerView: View {
                         fullscreenPull = 0
                         session.pageDragProgress = min(height / 460, 1)
                     } else {
-                        // 上プル: 全画面へ指追従で拡大
+                        // 上プル: 全画面へ。プレーヤーは伸ばさず、
+                        // 上に上がるだけ（拡大すると全画面側の等倍に
+                        // 切り替わる瞬間に一回小さく見えるため）
                         session.pageDragProgress = 0
                         fullscreenPull = min(-height / 220, 1)
                     }
@@ -1588,7 +1604,7 @@ struct PlayerView: View {
                         }
                     } else if height < 0 {
                         if height < -80 || predicted < -300 {
-                            // プル位置からそのまま回転・拡大して横全画面へ
+                            // プルで上がった位置からそのまま横全画面へ
                             session.enterFullscreen(fromPull: fullscreenPull)
                             fullscreenPull = 0
                         } else {
@@ -1786,7 +1802,8 @@ struct PlayerView: View {
         }
         .aspectRatio(16.0 / 9.0, contentMode: .fit)
         .contentShape(Rectangle())
-        // 指追従遷移: 下ドラッグで縮小して下がり、上プルで拡大して上がる。
+        // 指追従遷移: 下ドラッグで縮小して下がり、上プルでは
+        // 伸ばさず上に上がるだけ。
         // clipShapeは必ずscale/offsetより前に付ける：後ろに付けると
         // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
         // 下がったプレーヤーが枠の外で切り取られて、フェード中の
@@ -1822,18 +1839,23 @@ struct PlayerView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
+        .onChange(of: session.fullscreenTransitionCounter) { _, _ in
+            controlsHideTask?.cancel()
+            if showControls { setControls(false) }
+        }
     }
 
     /// ミニプレーヤーの寸法（MiniPlayerViewの幅240＋プログレス線）
     private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0 + 2.5) }
 
     private var playerScale: CGFloat {
-        // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する
+        // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
+        // 上プル（全画面）では拡大しない：等倍のまま上に上がるだけにし、
+        // 全画面オーバーレイへ切り替わる瞬間にサイズが跳ばないようにする
         let screenW = UIScreen.main.bounds.width
         let target = miniSize.width / screenW
-        let minimize = CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
-        let fullscreen = 1 + fullscreenPull * 0.12
-        return minimize * fullscreen
+        return CGFloat(1.0) - session.pageDragProgress * (1.0 - target)
     }
 
     /// 進行度1でプレーヤーがミニプレーヤーの位置（右下・タブバー上）に
@@ -2048,19 +2070,37 @@ struct FullscreenPlayerView: View {
                     }
                 },
                 onVerticalDragChanged: { down in
-                    if down < 0 {
+                    // 1回のドラッグで下→上（または上→下）と方向が
+                    // 変わっても、使わない側のずれを必ず戻す。
+                    // 以前は下プルでずらしたプレーヤーが、離さず上プルへ
+                    // 転じた時に戻らず、その他の動画欄と一緒に
+                    // 下にずれたまま残っていた
+                    if showUpNext {
+                        // 欄表示中は上下どちらでも欄の開閉に追従
+                        upNextReveal = min(
+                            max(upNextPanelHeight - down, 0),
+                            upNextPanelHeight)
+                        session.updateFullscreenDrag(downAmount: 0)
+                    } else if down < 0 {
                         // 上プル：「その他の動画」欄が下から指追従で出る
                         upNextReveal = min(-down, upNextPanelHeight)
-                    } else if showUpNext {
-                        // 欄表示中の下プルは欄を閉じる方向に追従
-                        upNextReveal = max(upNextPanelHeight - down, 0)
+                        session.updateFullscreenDrag(downAmount: 0)
                     } else {
                         // 下プルで垂直に下がり、離すと回転して縦に戻る
+                        upNextReveal = 0
                         session.updateFullscreenDrag(downAmount: down)
                     }
                 },
                 onVerticalDragEnded: { down, predicted in
-                    if down < 0 {
+                    if showUpNext {
+                        let close = down > 70 || predicted > 280
+                        withAnimation(.spring(response: 0.38,
+                                              dampingFraction: 0.86)) {
+                            showUpNext = !close
+                            upNextReveal = close ? 0 : upNextPanelHeight
+                        }
+                        session.updateFullscreenDrag(downAmount: 0)
+                    } else if down < 0 {
                         // 上プル確定で欄を開く（勢い・距離で判定）
                         let open = -down > 70 || -predicted > 280
                         withAnimation(.spring(response: 0.38,
@@ -2068,14 +2108,10 @@ struct FullscreenPlayerView: View {
                             showUpNext = open
                             upNextReveal = open ? upNextPanelHeight : 0
                         }
-                    } else if showUpNext {
-                        let close = down > 70 || predicted > 280
-                        withAnimation(.spring(response: 0.38,
-                                              dampingFraction: 0.86)) {
-                            showUpNext = !close
-                            upNextReveal = close ? 0 : upNextPanelHeight
-                        }
+                        // 下プルから転じた場合のずれを残さない
+                        session.updateFullscreenDrag(downAmount: 0)
                     } else {
+                        upNextReveal = 0
                         session.finishFullscreenDrag(downAmount: down,
                                                      predicted: predicted)
                     }
@@ -2261,17 +2297,18 @@ struct FullscreenPlayerView: View {
                         DragGesture(minimumDistance: 12)
                             .onChanged { value in
                                 let down = value.translation.height
-                                guard down > 0,
-                                      abs(down)
+                                guard abs(down)
                                         > abs(value.translation.width)
                                 else { return }
-                                upNextReveal = max(
-                                    upNextPanelHeight - down, 0)
+                                // 下→上と転じても欄が途中位置で
+                                // 止まらないよう、上下どちらでも追従
+                                upNextReveal = min(
+                                    max(upNextPanelHeight - down, 0),
+                                    upNextPanelHeight)
                             }
                             .onEnded { value in
                                 let down = value.translation.height
-                                guard down > 0,
-                                      abs(down)
+                                guard abs(down)
                                         > abs(value.translation.width)
                                 else { return }
                                 let close = down > 60
@@ -2324,6 +2361,12 @@ struct FullscreenPlayerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.12), value: showControls)
+        // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
+        // （解除は回転完了を待たず、遷移開始時点で閉じる）
+        .onChange(of: session.fullscreenTransitionCounter) { _, _ in
+            controlsHideTask?.cancel()
+            showControls = false
+        }
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
