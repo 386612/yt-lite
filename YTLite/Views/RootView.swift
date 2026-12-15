@@ -268,15 +268,15 @@ extension RootView {
         // 回転途中で幅と高さが入れ替わる瞬間に高さが跳び、
         // 拡大がガタつき、縦戻りで黒点滅して見えていた
         let inlineHeight = min(size.width, size.height) * 9.0 / 16.0
-        var playerHeight = inlineHeight
+        let baseHeight = inlineHeight
             + (size.height - inlineHeight) * progress
-        if session.fullscreenEntering {
-            // 縦→横の間は枠の高さを16:9相当で頭打ちにする。
-            // 枠だけ先に高くなると、映像は幅で頭打ちのまま
-            // 枠の中央へ滑ってから拡大し、一体感が無くなるため。
-            // 横向き到達時は画面高さの方が低いので影響しない
-            playerHeight = min(playerHeight, size.width * 9.0 / 16.0)
-        }
+        // 縦→横の間は枠の高さを16:9相当で頭打ちにする。
+        // 枠だけ先に高くなると、映像は幅で頭打ちのまま
+        // 枠の中央へ滑ってから拡大し、一体感が無くなるため。
+        // 横向き到達時は画面高さの方が低いので影響しない
+        let playerHeight = session.fullscreenEntering
+            ? min(baseHeight, size.width * 9.0 / 16.0)
+            : baseHeight
         // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
         // 全画面中はステータスバー非表示でその場の値が変わり、
         // インライン位置とずれてワープするため
