@@ -169,7 +169,8 @@ struct VideoRowView: View {
             ZStack(alignment: .bottomTrailing) {
                 Rectangle().fill(YTColor.placeholder)
                     .overlay {
-                        CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
+                        CachedImage(url: dearrowThumbnail ?? video.thumbnailURL,
+                                        maxPixelSize: 480)
                     }
                     .frame(width: 160, height: 90)
                 .clipped()

@@ -1947,7 +1947,8 @@ extension ITParse {
 
 
 /// InnerTube読み取り応答の短時間メモリキャッシュ＋同時重複リクエスト合流。
-/// 応答は展開後1MB級あるため件数を絞る（最大24件、古いものから破棄）。
+/// 応答は展開後1MB級でオブジェクト化すると数MB級になり得るため
+/// 件数を絞る（最大12件、古いものから破棄）。
 final class ResponseCache {
     static let shared = ResponseCache()
     private let lock = NSLock()
@@ -1969,7 +1970,7 @@ final class ResponseCache {
         tasks[key] = nil
         if entries[key] == nil { order.append(key) }
         entries[key] = (Date().addingTimeInterval(ttl), json)
-        while order.count > 24 {
+        while order.count > 12 {
             entries[order.removeFirst()] = nil
         }
     }

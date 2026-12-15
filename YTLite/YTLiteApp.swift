@@ -18,10 +18,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct YTLiteApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
-        // 画像等のHTTPキャッシュを拡大（既定は小さく再取得が多い）。
-        // ディスク256MBはサムネイル約20KB換算で1万枚超分。
-        URLCache.shared = URLCache(memoryCapacity: 32 * 1024 * 1024,
-                                   diskCapacity: 256 * 1024 * 1024)
+        // 画像等のHTTPキャッシュ。デコード済み画像はImageCache側で
+        // 持つため、こちらは二重保持を避けて控えめにする
+        // （メモリ16MB／ディスク128MB）。
+        URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024,
+                                   diskCapacity: 128 * 1024 * 1024)
         // バックグラウンド再生用。Info.plist の UIBackgroundModes=audio と対。
         // 有効化（setActive）は再生開始時まで遅らせる。起動時に有効化すると
         // 他アプリで再生中の音楽を止めてしまうため。

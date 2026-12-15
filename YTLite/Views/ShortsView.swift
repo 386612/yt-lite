@@ -534,7 +534,7 @@ private struct ShortPageView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(.white)
                 }
-                CachedImage(url: channelAvatarURL)
+                CachedImage(url: channelAvatarURL, maxPixelSize: 128)
             }
             .frame(width: 36, height: 36)
             .clipShape(RoundedRectangle(cornerRadius: 9))

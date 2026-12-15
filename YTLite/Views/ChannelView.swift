@@ -220,7 +220,7 @@ struct ChannelView: View {
                                 .fill(YTColor.placeholder)
                                 .aspectRatio(9.0 / 16.0, contentMode: .fit)
                                 .overlay {
-                                    CachedImage(url: short.thumbnailURL)
+                                    CachedImage(url: short.thumbnailURL, maxPixelSize: 640)
                                 }
                                 .clipped()
                                 .cornerRadius(8)

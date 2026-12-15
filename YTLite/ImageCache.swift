@@ -5,13 +5,18 @@ import ImageIO
 /// 画像キャッシュ（AsyncImage はキャッシュが弱く再取得が多いため自前で持つ）
 final class ImageCache {
     static let shared = ImageCache()
-    private let cache = NSCache<NSURL, UIImage>()
-    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+    // キーはURL＋デコード寸法。小さいカード用に落とした画像と
+    // 大きいカード用の画像を別々に持つ（小さい表示で1280pxを
+    // デコードしてメモリを浪費しないため）
+    private let cache = NSCache<NSString, UIImage>()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    /// デコード済み画像キャッシュの上限（32MB）
+    static let byteLimit = 32 * 1024 * 1024
     private let lock = NSLock()
 
     private init() {
-        cache.countLimit = 300
-        cache.totalCostLimit = 64 * 1024 * 1024
+        cache.countLimit = 200
+        cache.totalCostLimit = Self.byteLimit
     }
 
     /// デコード済み画像の概算メモリ量（設定画面の容量表示用）
@@ -24,14 +29,27 @@ final class ImageCache {
         lock.unlock()
     }
 
-    func cached(_ url: URL) -> UIImage? {
-        cache.object(forKey: url as NSURL)
+    private func key(_ url: URL, _ maxPixelSize: Int) -> NSString {
+        "\(url.absoluteString)|\(maxPixelSize)" as NSString
     }
 
-    func image(for url: URL) async -> UIImage? {
-        if let hit = cached(url) { return hit }
+    func cached(_ url: URL, maxPixelSize: Int = 1280) -> UIImage? {
+        if let hit = cache.object(forKey: key(url, maxPixelSize)) {
+            return hit
+        }
+        // 小さい表示で大きい画像が既にあればそれを使う
+        // （取り直すより速く、メモリも既に払い済み）
+        if maxPixelSize < 1280 {
+            return cache.object(forKey: key(url, 1280))
+        }
+        return nil
+    }
+
+    func image(for url: URL, maxPixelSize: Int = 1280) async -> UIImage? {
+        if let hit = cached(url, maxPixelSize: maxPixelSize) { return hit }
+        let cacheKey = key(url, maxPixelSize) as String
         lock.lock()
-        if let task = inFlight[url] {
+        if let task = inFlight[cacheKey] {
             lock.unlock()
             return await task.value
         }
@@ -39,7 +57,15 @@ final class ImageCache {
             // maxresdefault が無い動画（404や120x90の代替画像）では
             // sddefault→hqdefault へ順に落とす
             var urls = [url]
-            if Settings.dataSaverEnabled,
+            if maxPixelSize <= 480,
+               url.absoluteString.contains("maxresdefault"),
+               let smaller = URL(string: url.absoluteString
+                    .replacingOccurrences(of: "maxresdefault",
+                                          with: "hqdefault")) {
+                // 小さいカード（横160pt等）は480x360で足りる。
+                // maxresdefault（1280x720）の取得自体を避ける
+                urls = [smaller]
+            } else if Settings.dataSaverEnabled,
                url.absoluteString.contains("maxresdefault"),
                let smaller = URL(string: url.absoluteString
                     .replacingOccurrences(of: "maxresdefault",
@@ -61,7 +87,7 @@ final class ImageCache {
                 guard let (data, response) = try? await URLSession.shared
                         .data(for: request),
                       (response as? HTTPURLResponse)?.statusCode == 200,
-                      let decoded = Self.decode(data) else { continue }
+                      let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else { continue }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
                 if candidate.absoluteString.contains("maxresdefault"),
                    decoded.size.width < 320 { continue }
@@ -70,37 +96,40 @@ final class ImageCache {
             }
             guard let image else { return nil }
             // cost は圧縮後ではなくデコード後の実メモリ量で数える。
-            // 以前は data.count（約20KB）で数えていたため上限64MBが
+            // 以前は data.count（約20KB）で数えていたため上限が
             // ほぼ効かず、デコード済み画像が際限なく溜まっていた
             let cost = (image.cgImage?.bytesPerRow ?? 0)
                 * (image.cgImage?.height ?? 0)
-            cache.setObject(image, forKey: url as NSURL, cost: max(cost, 1))
+            cache.setObject(image, forKey: key(url, maxPixelSize),
+                            cost: max(cost, 1))
             lock.lock()
             currentBytes = min(currentBytes + max(cost, 1),
-                               64 * 1024 * 1024)
+                               Self.byteLimit)
             lock.unlock()
             return image
         }
-        inFlight[url] = task
+        inFlight[cacheKey] = task
         lock.unlock()
         let result = await task.value
         lock.lock()
-        inFlight[url] = nil
+        inFlight[cacheKey] = nil
         lock.unlock()
         return result
     }
 }
 
 extension ImageCache {
-    /// 表示に必要な大きさ（長辺1280px）へ落としてデコードする。
+    /// 表示に必要な大きさ（既定は長辺1280px、小さいカードは
+    /// 呼び出し側が小さい値を渡す）へ落としてデコードする。
     /// DeArrowサムネイル1280x720やチャンネルバナー等の大きい画像を
     /// 原寸デコードするとメモリとデコード時間を浪費するため。
     /// デコード自体もここ（バックグラウンド）で済ませ、描画時の
     /// メインスレッドデコードによるカクつきを避ける。
-    private static func decode(_ data: Data) -> UIImage? {
+    private static func decode(_ data: Data,
+                               maxPixelSize: Int = 1280) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1280,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
@@ -116,6 +145,8 @@ extension ImageCache {
 /// キャッシュ付き画像ビュー
 struct CachedImage: View {
     let url: URL?
+    /// デコードする長辺の上限px。小さいカードは表示寸法×3程度を渡す
+    var maxPixelSize: Int = 1280
     @State private var image: UIImage?
 
     var body: some View {
@@ -130,11 +161,13 @@ struct CachedImage: View {
         .animation(.easeOut(duration: 0.25), value: image != nil)
         .task(id: url) {
             guard let url else { image = nil; return }
-            if let hit = ImageCache.shared.cached(url) {
+            if let hit = ImageCache.shared.cached(
+                url, maxPixelSize: maxPixelSize) {
                 image = hit
                 return
             }
-            image = await ImageCache.shared.image(for: url)
+            image = await ImageCache.shared.image(
+                for: url, maxPixelSize: maxPixelSize)
         }
     }
 }

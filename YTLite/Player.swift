@@ -2328,7 +2328,7 @@ struct PlayerView: View {
                             onOpenNext?(nextVideo)
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
-                                CachedImage(url: nextVideo.thumbnailURL)
+                                CachedImage(url: nextVideo.thumbnailURL, maxPixelSize: 512)
                                     .frame(width: 168, height: 94)
                                     .clipped()
                                     .cornerRadius(8)
@@ -3315,7 +3315,7 @@ struct FullscreenPlayerView: View {
                     Rectangle()
                         .fill(YTColor.placeholder)
                         .overlay {
-                            CachedImage(url: next.thumbnailURL)
+                            CachedImage(url: next.thumbnailURL, maxPixelSize: 1024)
                         }
                         .frame(width: width, height: width * 9.0 / 16.0)
                         .clipped()
@@ -3495,7 +3495,7 @@ struct MiniPlayerView: View {
                         Color.black
                         if showThumbnailUnderlay,
                            let thumb = video.thumbnailURL {
-                            CachedImage(url: thumb)
+                            CachedImage(url: thumb, maxPixelSize: 720)
                                 .clipped()
                         }
                         PlayerLayerView(player: controller.player) { layer in
@@ -3553,9 +3553,12 @@ struct MiniPlayerView: View {
                 // 判定に落ちて反応しなかった
             }
             .frame(width: 240)
-            .cornerRadius(12)
+            // 影の後に.clipped()を付けると影が四角い枠で切れ、
+            // 角丸の外側（四隅）に黒い膜が残って見えていた。
+            // 角丸クリップ→影の順にして、影は枠の外へ自然に
+            // ぼかす（最小化遷移側の影とも同じ形に揃う）
+            .clipShape(RoundedRectangle(cornerRadius: 12))
             .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
-            .clipped()
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(Color.white.opacity(0.18), lineWidth: 1)

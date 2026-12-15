@@ -667,7 +667,7 @@ struct DownloadsView: View {
                 List {
                     ForEach(downloads.items) { item in
                         HStack(spacing: 12) {
-                            CachedImage(url: item.thumbnailURL)
+                            CachedImage(url: item.thumbnailURL, maxPixelSize: 360)
                                 .frame(width: 120, height: 68)
                                 .clipped()
                                 .cornerRadius(8)

@@ -415,7 +415,7 @@ struct AvatarView: View {
                     .font(.system(size: size * 0.42, weight: .bold))
                     .foregroundColor(.white)
             }
-            CachedImage(url: url)
+            CachedImage(url: url, maxPixelSize: size > 64 ? 256 : 128)
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
