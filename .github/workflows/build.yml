@@ -26,6 +26,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Liquid Glass（glassEffect）はXcode 26 SDKでビルドした時だけ入る。
+      # ランナーにXcode 26があれば選び、無ければ既定のまま
+      # （その場合は従来表示でビルドが通る）
+      - name: Select Xcode 26 if available
+        run: |
+          XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE26" ]; then
+            sudo xcode-select -s "$XCODE26"
+          fi
+          xcodebuild -version
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
