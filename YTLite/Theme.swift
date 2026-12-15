@@ -54,6 +54,20 @@ extension EnvironmentValues {
         set { self[YTLiquidGlassKey.self] = newValue }
     }
 }
+
+/// 動画ページ側の自前スタック（RoutePage）の中かどうか。
+/// 自前スタックではRoutePage自身がタイトルバー＋戻るボタンを
+/// 持つため、各ページ側で戻るボタンを二重に出さないための印
+private struct YTInCustomStackKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var ytInCustomStack: Bool {
+        get { self[YTInCustomStackKey.self] }
+        set { self[YTInCustomStackKey.self] = newValue }
+    }
+}
 extension View {
     /// 円形ボタン用ガラス。fallbackは旧iOS／旧SDK／既存デザインでの背景色
     func ytGlassCircle(interactive: Bool = true,
@@ -95,6 +109,117 @@ extension View {
     /// Liquid Glass時はシステム任せ（従来通り）。
     func ytSheetBackground() -> some View {
         modifier(YTSheetBackgroundModifier())
+    }
+
+    /// pushされたページの戻るボタン統一。iOS 26のシステム戻る
+    /// ボタンは既存デザインでもLiquid Glassのまま戻らず、
+    /// スライドで閉じる時にガラスのモーフィングでガタつくため、
+    /// 既存デザインではシステムボタンを隠して素のシェブロンに
+    /// 替える（チャンネルページ・RoutePageと同じ形）。
+    /// Liquid Glass時はシステムのガラスボタンのまま。
+    /// 自前スタック（RoutePage）内ではRoutePage側のバーが
+    /// あるため何もしない
+    func ytLegacyBackButton(path: Binding<[Route]>) -> some View {
+        modifier(YTLegacyBackButtonModifier(path: path))
+    }
+}
+
+private struct YTLegacyBackButtonModifier: ViewModifier {
+    @Binding var path: [Route]
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytInCustomStack) private var inCustomStack
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !liquidGlass && !inCustomStack {
+            content
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            if !path.isEmpty { path.removeLast() }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.body.bold())
+                                .foregroundColor(YTColor.primaryText)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .ytToolbarGlass(liquidGlass)
+                }
+                // 戻るボタンを隠すとスライドで閉じるジェスチャーも
+                // 無効化されるため、UIKit側で再度有効にする
+                .background(InteractivePopEnabler())
+        } else {
+            content
+        }
+    }
+}
+
+/// 戻るボタンを隠したページでも、左端スライドで閉じる
+/// （インタラクティブpop）を効かせるための補助。
+/// SwiftUIでnavigationBarBackButtonHidden(true)にすると
+/// システムがジェスチャー自体を無効化するため、表示中だけ
+/// デリゲートを差し替えて再度有効にする。スタックが1枚だけの
+/// 時は開始させない（ルートで発火すると画面が固まるため）。
+/// 動画ページ側の自前スタックではNavigationControllerが
+/// 無いため何もしない
+struct InteractivePopEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> EnablerViewController {
+        EnablerViewController()
+    }
+
+    func updateUIViewController(_ controller: EnablerViewController,
+                                context: Context) {
+        controller.enableIfVisible()
+    }
+
+    final class EnablerViewController: UIViewController,
+                                       UIGestureRecognizerDelegate {
+        private var isVisible = false
+        private weak var originalDelegate: AnyObject?
+        // pop完了後はnavigationControllerがnilになるため保持しておく
+        private weak var capturedNav: UINavigationController?
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            isVisible = true
+            enableIfVisible()
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            isVisible = false
+            // 次のページ（システム戻るボタンのページ等）へ
+            // 影響を持ち越さないよう元に戻す。スライドを
+            // キャンセルした場合はviewDidDisappearが呼ばれず、
+            // viewWillAppearで再度有効化される
+            if let gesture = (capturedNav ?? navigationController)?
+                .interactivePopGestureRecognizer,
+               (gesture.delegate as AnyObject?) === self {
+                gesture.delegate =
+                    originalDelegate as? UIGestureRecognizerDelegate
+            }
+        }
+
+        func enableIfVisible() {
+            guard isVisible,
+                  let nav = navigationController,
+                  let gesture = nav
+                      .interactivePopGestureRecognizer else { return }
+            capturedNav = nav
+            if (gesture.delegate as AnyObject?) !== self {
+                originalDelegate = gesture.delegate as AnyObject?
+                gesture.delegate = self
+            }
+            gesture.isEnabled = true
+        }
+
+        func gestureRecognizerShouldBegin(
+            _ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            (navigationController?.viewControllers.count ?? 0) > 1
+        }
     }
 }
 

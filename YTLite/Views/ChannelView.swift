@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// チャンネルページ：バナー＋アイコン＋名前＋登録者数＋タブ（ホーム/動画/ショート/ライブ/再生リスト）
 struct ChannelView: View {
@@ -40,8 +41,28 @@ struct ChannelView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(YTColor.background)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
+        // 戻るボタンは自前でバナー上に置く。ホーム等から開いた時は
+        // システムの戻るボタンになり、iOS 26では既存デザインでも
+        // Liquid Glassのまま戻らず、スライドで閉じる（インタラクティブ
+        // pop）時にガラスのモーフィングでボタンがガタついていた。
+        // 自前ボタンなら既存デザインでは半透明黒円になり、ページと
+        // 一緒に滑らかにスライドする。動画ページ側の自前スタック
+        // （RoutePage）でも同じボタンが1つだけ出るよう、ここに集約する
+        .overlay(alignment: .topLeading) {
+            GeometryReader { geo in
+                backButton
+                    .padding(.leading, 8)
+                    // ScrollViewはセーフエリア上端まで広がるため、
+                    // その分を足してダイナミックアイランドを避ける。
+                    // 自前スタック側ではセーフエリア内なので0になる
+                    .padding(.top, geo.safeAreaInsets.top + 8)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        // 戻るボタンを隠すとスライドで閉じるジェスチャーも
+        // 無効化されるため、UIKit側で再度有効にする
+        .background(InteractivePopEnabler())
         .task { await load(tab: .videos) }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
@@ -51,6 +72,25 @@ struct ChannelView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+    }
+
+    /// バナー上の丸い戻るボタン（公式方式）。
+    /// ytGlassCircleはデザイン設定に従うため、既存デザインでは
+    /// 半透明黒円、Liquid Glass時のみガラスになる。
+    /// interactiveの押下モーフィングはスライド中に触れると
+    /// ガタつきの元になるため付けない
+    private var backButton: some View {
+        Button {
+            if !path.isEmpty { path.removeLast() }
+        } label: {
+            Image(systemName: "chevron.left")
+                .font(.body.bold())
+                .foregroundColor(.white)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .padding(12)
+        .ytGlassCircle(interactive: false)
     }
 
     private func header(_ channel: ChannelItem) -> some View {

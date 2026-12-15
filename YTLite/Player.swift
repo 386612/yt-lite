@@ -3578,21 +3578,25 @@ struct MiniPlayerView: View {
                     }
                     .onEnded { value in
                         // 画面下部の消えるゾーン（定位置＝タブバー上より
-                        // 50pt下）まで「運んで」離したら閉じる。上の隅から
+                        // 50pt下）まで運んで離したら閉じる。上の隅から
                         // 少し下げただけでは届かない（公式方式）。
-                        // 下方向が支配的で、かつ離した時の速度が小さい時だけ。
-                        // 素早いスワイプ（上・横・下フリック含む）では閉じない。
-                        // 予測到達点との差が速度の代理
+                        // 以前は離した時の速度が大きいと閉じない条件が
+                        // あり、素早く下げるとゾーン内でも消えなかった。
+                        // 速度は下向きの勢いとして到達予測にだけ使い、
+                        // 素早い下フリックでも閉じられるようにする
+                        // （上・横方向の勢いでは閉じない）
                         let flingX = value.predictedEndTranslation.width
                             - value.translation.width
                         let flingY = value.predictedEndTranslation.height
                             - value.translation.height
                         let totalY = session.miniBaseOffset.height
                             + value.translation.height
-                        if totalY > 50,
+                        let projectedY = totalY
+                            + min(max(flingY, 0), 240) * 0.35
+                        if projectedY > 50,
+                           value.translation.height > 0,
                            value.translation.height
-                               > abs(value.translation.width),
-                           abs(flingX) < 80, abs(flingY) < 80 {
+                               > abs(value.translation.width) {
                             // フェードアウトしてから消える。
                             // 位置リセットは消えた後にセッション側で
                             // 行う（ここで戻すとフェード中に跳ぶ）

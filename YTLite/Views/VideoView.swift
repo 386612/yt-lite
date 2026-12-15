@@ -21,6 +21,7 @@ struct VideoView: View {
 
     @State private var timedToken: String?
     @State private var commentsToken: String?
+    @State private var commentsNextToken: String?
     @State private var createCommentParams: String?
     @State private var liveChatContinuation: String?
     @State private var showSaveSheet = false
@@ -78,6 +79,8 @@ struct VideoView: View {
                                       },
                                       createCommentParams: createCommentParams,
                                       videoID: current.id,
+                                      continuation: commentsNextToken,
+                                      onSeek: { session.player.seek(to: $0) },
                                       defaultHeight: defaultHeight,
                                       maxHeight: defaultHeight,
                                       onClose: {
@@ -395,10 +398,10 @@ struct VideoView: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
-                Text(current.descriptionText)
+                LinkedTextView(text: current.descriptionText,
+                               onSeek: { session.player.seek(to: $0) })
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
-                    .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -548,6 +551,7 @@ struct VideoView: View {
         if let token = page.commentsContinuation,
            let fetched = try? await api.commentsPage(continuation: token) {
             comments = fetched.comments
+            commentsNextToken = fetched.continuation
             if let count = fetched.commentCount {
                 detail?.commentCount = count
             }
@@ -556,19 +560,107 @@ struct VideoView: View {
     }
 }
 
+/// タイムスタンプ（12:34 / 1:02:03）とURLをリンク色にして
+/// タップ可能にするテキスト。タイムスタンプはシーク、URLは
+/// ブラウザで開く。以前は素のTextで真っ白・押せなかった
+struct LinkedTextView: View {
+    let text: String
+    var onSeek: ((Double) -> Void)? = nil
+
+    var body: some View {
+        Text(attributed)
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "ytlite-seek",
+                   let seconds = Double(url.host ?? "") {
+                    onSeek?(seconds)
+                    return .handled
+                }
+                return .systemAction
+            })
+    }
+
+    private var attributed: AttributedString {
+        var result = AttributedString()
+        let ns = text as NSString
+        // URLを先に拾い、その範囲内のタイムスタンプは対象外にする
+        var links: [(range: NSRange, url: URL)] = []
+        let urlPattern = "https?://[^\\s]+|www\\.[^\\s]+"
+        if let regex = try? NSRegularExpression(pattern: urlPattern) {
+            for match in regex.matches(
+                in: text, range: NSRange(location: 0, length: ns.length)) {
+                var raw = ns.substring(with: match.range)
+                // 文末の句読点・括弧はURLに含めない
+                while let last = raw.last,
+                      "。、）)】」".contains(last) {
+                    raw.removeLast()
+                }
+                let href = raw.hasPrefix("www.") ? "https://\(raw)" : raw
+                if let url = URL(string: href) {
+                    links.append((NSRange(location: match.range.location,
+                                          length: (raw as NSString).length),
+                                  url))
+                }
+            }
+        }
+        let timePattern = "(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])"
+        if let regex = try? NSRegularExpression(pattern: timePattern) {
+            for match in regex.matches(
+                in: text, range: NSRange(location: 0, length: ns.length)) {
+                if links.contains(where: {
+                    NSIntersectionRange($0.range, match.range).length > 0
+                }) { continue }
+                let raw = ns.substring(with: match.range)
+                let parts = raw.split(separator: ":").compactMap { Int($0) }
+                guard parts.count == 2 || parts.count == 3 else { continue }
+                let seconds = parts.reduce(0) { $0 * 60 + $1 }
+                if let url = URL(string: "ytlite-seek://\(seconds)") {
+                    links.append((match.range, url))
+                }
+            }
+        }
+        links.sort { $0.range.location < $1.range.location }
+        var cursor = 0
+        for link in links {
+            if link.range.location > cursor {
+                let plain = ns.substring(with: NSRange(
+                    location: cursor,
+                    length: link.range.location - cursor))
+                result += AttributedString(plain)
+            }
+            var segment = AttributedString(ns.substring(with: link.range))
+            segment.link = link.url
+            segment.foregroundColor = YTColor.blue
+            result += segment
+            cursor = link.range.location + link.range.length
+        }
+        if cursor < ns.length {
+            result += AttributedString(ns.substring(from: cursor))
+        }
+        return result
+    }
+}
+
 /// コメント1件の行
 struct CommentRowView: View {
     let comment: CommentItem
     var preview: Bool = false
+    /// 返信として表示中（返信件数・返信欄は出さない）
+    var isReply: Bool = false
+    var onSeek: ((Double) -> Void)? = nil
     @State private var liked = false
     @State private var showReplyField = false
     @State private var replyDraft = ""
     @State private var replySent = false
+    @State private var showReplies = false
+    @State private var replies: [CommentItem] = []
+    @State private var repliesNextToken: String?
+    @State private var loadingReplies = false
     private let api = InnerTubeData()
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            AvatarView(url: comment.authorAvatarURL, size: preview ? 24 : 32)
+            AvatarView(url: comment.authorAvatarURL,
+                       size: preview ? 24 : (isReply ? 24 : 32))
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -582,10 +674,16 @@ struct CommentRowView: View {
                             .foregroundColor(YTColor.secondaryText)
                     }
                 }
-                Text(comment.text)
-                    .font(.footnote)
-                    .foregroundColor(YTColor.primaryText)
-                    .lineLimit(preview ? 2 : nil)
+                if preview {
+                    Text(comment.text)
+                        .font(.footnote)
+                        .foregroundColor(YTColor.primaryText)
+                        .lineLimit(2)
+                } else {
+                    LinkedTextView(text: comment.text, onSeek: onSeek)
+                        .font(.footnote)
+                        .foregroundColor(YTColor.primaryText)
+                }
                 if !preview {
                     HStack(spacing: 18) {
                         Button {
@@ -603,16 +701,32 @@ struct CommentRowView: View {
                         }
                         .buttonStyle(.plain)
                         Image(systemName: "hand.thumbsdown")
-                        Button {
-                            showReplyField.toggle()
-                        } label: {
-                            Image(systemName: "text.bubble")
+                        if !isReply {
+                            Button {
+                                showReplyField.toggle()
+                            } label: {
+                                Image(systemName: "text.bubble")
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        if let replyText = comment.replyCountText {
-                            Text(replyText)
-                        } else if comment.replyCount > 0 {
-                            Text("返信 \(comment.replyCount) 件")
+                        if !isReply,
+                           let replyText = replyCountLabel {
+                            if comment.repliesToken != nil {
+                                Button {
+                                    Task { await toggleReplies() }
+                                } label: {
+                                    HStack(spacing: 2) {
+                                        Text(replyText)
+                                        Image(systemName: showReplies
+                                              ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 9, weight: .bold))
+                                    }
+                                    .foregroundColor(YTColor.blue)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Text(replyText)
+                            }
                         }
                     }
                     .font(.caption2)
@@ -643,9 +757,63 @@ struct CommentRowView: View {
                         .foregroundColor(.green)
                         .padding(.top, 4)
                 }
+                if showReplies {
+                    if loadingReplies && replies.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.top, 8)
+                    }
+                    ForEach(replies) { reply in
+                        CommentRowView(comment: reply, isReply: true,
+                                       onSeek: onSeek)
+                            .padding(.top, 10)
+                    }
+                    if repliesNextToken != nil {
+                        Button {
+                            Task { await loadMoreReplies() }
+                        } label: {
+                            Text(loadingReplies ? "読み込み中…" : "さらに返信を表示")
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.blue)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(loadingReplies)
+                        .padding(.top, 10)
+                    }
+                }
             }
             Spacer(minLength: 0)
         }
+    }
+
+    private var replyCountLabel: String? {
+        if let replyText = comment.replyCountText { return replyText }
+        if comment.replyCount > 0 { return "返信 \(comment.replyCount) 件" }
+        return nil
+    }
+
+    private func toggleReplies() async {
+        if showReplies {
+            showReplies = false
+            return
+        }
+        showReplies = true
+        if replies.isEmpty { await loadMoreReplies(first: true) }
+    }
+
+    private func loadMoreReplies(first: Bool = false) async {
+        guard !loadingReplies else { return }
+        let token = first ? comment.repliesToken : repliesNextToken
+        guard let token else { return }
+        loadingReplies = true
+        if let fetched = try? await api.commentsPage(continuation: token) {
+            let known = Set(replies.map(\.id))
+            replies += fetched.comments.filter { !known.contains($0.id) }
+            repliesNextToken = (fetched.continuation == token
+                                || fetched.comments.isEmpty)
+                ? nil : fetched.continuation
+        }
+        loadingReplies = false
     }
 
     private func sendReply() async {
@@ -666,6 +834,9 @@ struct CommentsSheetView: View {
     var createCommentParams: String? = nil
     /// 投稿パラメータが無い場合の遅延取得用（MWEB取得時は無い）
     var videoID: String? = nil
+    /// 次ページの継続トークン（末尾までスクロールしたら追加取得）
+    var continuation: String? = nil
+    var onSeek: ((Double) -> Void)? = nil
     /// パネル表示時の初期高さ（プレーヤーの下から画面下部まで）。
     /// nil の場合は従来のシート表示として全高を使う
     var defaultHeight: CGFloat? = nil
@@ -682,6 +853,16 @@ struct CommentsSheetView: View {
     @State private var posting = false
     @State private var postError: String?
     @State private var postedTexts: [String] = []
+    /// 継続取得で追加したコメント（初回分は引数のcomments）
+    @State private var extraComments: [CommentItem] = []
+    @State private var nextToken: String?
+    @State private var loadingMore = false
+    @State private var loadMoreFailed = false
+
+    private var allComments: [CommentItem] {
+        var seen = Set<String>()
+        return (comments + extraComments).filter { seen.insert($0.id).inserted }
+    }
     private let api = InnerTubeData()
 
     var body: some View {
@@ -739,8 +920,33 @@ struct CommentsSheetView: View {
                             Spacer()
                         }
                     }
-                    ForEach(comments) { comment in
-                        CommentRowView(comment: comment)
+                    ForEach(allComments) { comment in
+                        CommentRowView(comment: comment, onSeek: onSeek)
+                            .onAppear {
+                                // 末尾付近で次ページを先読みする
+                                // （以前は初回ページだけでコメントが
+                                // 少なく見えていた）
+                                if comment.id == allComments.last?.id {
+                                    Task { await loadMore() }
+                                }
+                            }
+                    }
+                    if loadingMore {
+                        HStack {
+                            Spacer()
+                            ProgressView().controlSize(.small)
+                            Spacer()
+                        }
+                    } else if loadMoreFailed {
+                        Button {
+                            Task { await loadMore() }
+                        } label: {
+                            Text("さらに読み込む")
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.blue)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(16)
@@ -811,6 +1017,27 @@ struct CommentsSheetView: View {
                 keyboardHeight = height
             }
         }
+        .onAppear { if nextToken == nil { nextToken = continuation } }
+        // ショート等、表示後にトークンが届く場合に追従する
+        .onChange(of: continuation) { _, token in
+            if nextToken == nil { nextToken = token }
+        }
+    }
+
+    private func loadMore() async {
+        guard !loadingMore, let token = nextToken else { return }
+        loadingMore = true
+        loadMoreFailed = false
+        if let fetched = try? await api.commentsPage(continuation: token) {
+            let known = Set(allComments.map(\.id))
+            let added = fetched.comments.filter { !known.contains($0.id) }
+            extraComments += added
+            nextToken = (fetched.continuation == token || added.isEmpty)
+                ? nil : fetched.continuation
+        } else {
+            loadMoreFailed = true
+        }
+        loadingMore = false
     }
 
     /// 上のバーのドラッグでだけ高さを変える。

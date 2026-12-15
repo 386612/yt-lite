@@ -364,6 +364,7 @@ struct VideoListView: View {
         }
         .background(YTColor.background)
         .navigationTitle(title)
+        .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await load() }
@@ -532,6 +533,7 @@ struct HistoryView: View {
         }
         .background(YTColor.background)
         .navigationTitle("履歴")
+        .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
@@ -645,6 +647,7 @@ struct HistoryView: View {
 
 /// ダウンロード一覧（オフライン）
 struct DownloadsView: View {
+    @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var downloads = DownloadManager.shared
 
@@ -702,6 +705,7 @@ struct DownloadsView: View {
         }
         .background(YTColor.background)
         .navigationTitle("オフライン")
+        .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -766,6 +770,7 @@ struct SubscribedChannelsView: View {
         }
         .background(YTColor.background)
         .navigationTitle("登録チャンネル")
+        .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await load() }
@@ -853,6 +858,7 @@ struct NotificationsView: View {
         }
         .background(YTColor.background)
         .navigationTitle("通知")
+        .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await load() }

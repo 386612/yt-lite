@@ -447,16 +447,11 @@ struct RoutePage: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(YTColor.background)
-        .overlay(alignment: .topLeading) {
-            // チャンネルページは公式同様バナー上に丸い戻るボタン
-            if isChannel {
-                backButton
-                    .padding(12)
-                    .ytGlassCircle()
-                    .padding(.leading, 8)
-                    .padding(.top, 8)
-            }
-        }
+        // 自前スタック内であることを伝え、各ページ側で戻る
+        // ボタンを二重に出させない（ここのバーが担当する）
+        .environment(\.ytInCustomStack, true)
+        // チャンネルページの戻るボタンはChannelView自身が
+        // バナー上に持つ（ホーム等から開いた時と共通化するため）
     }
 
     private var backButton: some View {
@@ -465,10 +460,13 @@ struct RoutePage: View {
         } label: {
             Image(systemName: "chevron.left")
                 .font(.body.bold())
-                .foregroundColor(isChannel ? .white : YTColor.primaryText)
+                .foregroundColor(YTColor.primaryText)
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
+        // Liquid Glass時のみガラス円、既存デザインでは素のまま
+        // （他ページの戻るボタンと見た目を揃える）
+        .ytGlassCircleOnly(size: 36)
     }
 }
 
@@ -488,7 +486,7 @@ struct RouteDestination: View {
         case .history:
             HistoryView(path: $path)
         case .downloads:
-            DownloadsView()
+            DownloadsView(path: $path)
         case .subscribedChannels:
             SubscribedChannelsView(path: $path)
         }

@@ -1141,6 +1141,7 @@ enum ITParse {
                let replyText = findText(in: viewReplies, key: "text") {
                 item.replyCountText = replyText
             }
+            item.repliesToken = repliesToken(in: thread)
             seen.insert(item.id)
             result.append(item)
         }
@@ -1165,6 +1166,32 @@ enum ITParse {
             result.append(comment)
         }
         return result
+    }
+
+    /// 返信一覧の継続トークン。commentRepliesRenderer.contents の
+    /// continuationItemRenderer を優先し、無ければ viewReplies ボタン
+    /// 配下のトークンを使う（hideReplies 側を拾わないよう範囲を絞る）
+    private static func repliesToken(in thread: JDict) -> String? {
+        if let renderer = dict(findValue(in: thread["replies"],
+                                         key: "commentRepliesRenderer")),
+           let contents = renderer["contents"] {
+            var token: String?
+            walk(contents) { d in
+                guard token == nil,
+                      let item = dict(d["continuationItemRenderer"]),
+                      let endpoint = dict(item["continuationEndpoint"]),
+                      let command = dict(endpoint["continuationCommand"])
+                else { return }
+                token = string(command["token"])
+            }
+            if let token { return token }
+        }
+        if let viewReplies = findValue(in: thread["replies"],
+                                       key: "viewReplies"),
+           let dict = dict(viewReplies) {
+            return feedContinuation(in: dict)
+        }
+        return nil
     }
 
     private static func parseCommentRenderer(_ r: JDict) -> CommentItem? {

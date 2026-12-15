@@ -454,6 +454,8 @@ struct CommentItem: Identifiable, Hashable {
     var replyCount: Int = 0
     var replyCountText: String? = nil
     var replyParams: String? = nil
+    /// 返信一覧の継続トークン（commentThreadRendererのrepliesから）
+    var repliesToken: String? = nil
 }
 
 struct NotificationItem: Identifiable, Hashable {

@@ -228,6 +228,8 @@ private struct ShortPageView: View {
     @State private var showComments = false
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
+    @State private var shortCommentsToken: String?
+    @State private var shortCommentCount: Int64?
     @ObservedObject private var avatarStore = AvatarStore.shared
     private let api = InnerTubeData()
 
@@ -335,21 +337,54 @@ private struct ShortPageView: View {
         .onTapGesture {
             if isCurrent { player.togglePlayPause() }
         }
-        .sheet(isPresented: $showComments) {
-            CommentsSheetView(comments: shortComments,
-                              createCommentParams: shortCreateParams,
-                              videoID: short.id)
-                .ytSheetBackground()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        // コメントは通常動画と同じ下から出るパネル（シートだと
+        // 見た目・操作が通常動画と違っていた）
+        .overlay {
+            if showComments {
+                GeometryReader { geo in
+                    let panelHeight = geo.size.height * 0.65
+                    ZStack(alignment: .bottom) {
+                        Color.black.opacity(0.35)
+                            .ignoresSafeArea()
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showComments = false
+                                }
+                            }
+                        CommentsSheetView(
+                            comments: shortComments,
+                            countText: (shortCommentCount
+                                        ?? short.commentCount).map {
+                                Format.compactCount($0)
+                            },
+                            createCommentParams: shortCreateParams,
+                            videoID: short.id,
+                            continuation: shortCommentsToken,
+                            onSeek: { player.seek(to: $0) },
+                            defaultHeight: panelHeight,
+                            maxHeight: geo.size.height * 0.9,
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showComments = false
+                                }
+                            })
+                        .frame(maxWidth: .infinity)
+                        .ignoresSafeArea(.keyboard, edges: .bottom)
+                        .transition(.move(edge: .bottom))
+                    }
+                }
+            }
         }
         .task(id: showComments) {
             guard showComments, shortComments.isEmpty else { return }
             if let page = try? await api.watch(videoID: short.id) {
                 shortCreateParams = page.createCommentParams
                 if let token = page.commentsContinuation,
-                   let fetched = try? await api.comments(continuation: token) {
-                    shortComments = fetched
+                   let fetched = try? await api.commentsPage(
+                       continuation: token) {
+                    shortComments = fetched.comments
+                    shortCommentsToken = fetched.continuation
+                    shortCommentCount = fetched.commentCount
                 }
             }
         }
