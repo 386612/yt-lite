@@ -710,6 +710,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ中は回転させず垂直にだけ指追従し、離してから回転して戻る
     /// （公式方式）。以前はドラッグ中から回転・縮小が進んでいた
     @Published var fullscreenDragOffset: CGFloat = 0
+    /// 「その他の動画」欄の表示量（0〜欄の高さ）。
+    /// 欄が出る分だけプレーヤー枠も縮めて一体で動かすため、
+    /// FullscreenPlayerView内ではなくセッションで持ち、
+    /// RootViewの枠計算と共有する
+    @Published var upNextReveal: CGFloat = 0
     /// 横全画面⇄縦画面の遷移が始まるたびに増える信号。
     /// 両プレーヤーがこれを受けてコントロール（オーバーレイ）を閉じる。
     /// 解除はisFullscreenがfalseになるのが回転完了後で遅いため、
@@ -880,6 +885,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             manualFullscreenSawLandscape = false
             fullscreenProgress = 0
             fullscreenDragOffset = 0
+            upNextReveal = 0
             fullscreenStartPull = 0
             fullscreenEntering = false
             OrientationController.apply(mask: .portrait, request: .portrait)
@@ -1040,6 +1046,8 @@ final class PlaybackSession: NSObject, ObservableObject,
         withAnimation(.easeInOut(duration: 0.35)) {
             fullscreenProgress = 0
             fullscreenDragOffset = 0
+            // その他の動画欄も回転と一緒に閉じる
+            upNextReveal = 0
         }
         fullscreenExitTask?.cancel()
         fullscreenExitTask = Task {
@@ -1276,6 +1284,10 @@ struct PlayerGestureLayer: View {
     @State private var boostTask: Task<Void, Never>? = nil
     @State private var pinchBaseZoomed = false
     @State private var lastTapDate: Date? = nil
+    /// 縦ドラッグが始まったか。一度縦方向と判定したら、途中で
+    /// 横成分が勝っても追従を止めない（指のぶれでプルが
+    /// 引っかかったり、止まってから跳んだりするのを防ぐ）
+    @State private var verticalDragActive = false
     @State private var pendingHideTask: Task<Void, Never>? = nil
 
     /// ドラッグ量を「プレーヤーにとっての下方向」へ変換する。
@@ -1380,14 +1392,24 @@ struct PlayerGestureLayer: View {
             )
             // 縦ドラッグで指追従遷移（上=全画面 / 下=最小化・全画面解除、公式方式）
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24, coordinateSpace: .global)
+                // 判定距離が長いと、指を動かし始めてからプレーヤーが
+                // 動き出すまで間が空き、その分だけ一気に跳んで
+                // 引っかかったように感じるため短くする
+                DragGesture(minimumDistance: 10, coordinateSpace: .global)
                     .onChanged { value in
-                        guard abs(downAmount(value.translation))
-                                > abs(sideAmount(value.translation))
-                        else { return }
+                        if !verticalDragActive {
+                            guard abs(downAmount(value.translation))
+                                    > abs(sideAmount(value.translation))
+                            else { return }
+                            verticalDragActive = true
+                        }
                         onVerticalDragChanged?(downAmount(value.translation))
                     }
                     .onEnded { value in
+                        // 縦ドラッグとして始まっていないもの（横移動等）で
+                        // 終了処理を走らせない
+                        guard verticalDragActive else { return }
+                        verticalDragActive = false
                         onVerticalDragEnded?(
                             downAmount(value.translation),
                             downAmount(value.predictedEndTranslation))
@@ -1612,12 +1634,23 @@ struct PlayerView: View {
             Color.black
             // 読み込み中・遷移中はサムネイルを表示したまま繋ぐ
             // （レイヤー差し替え直後の初回フレーム待ちで黒くならない）
+            // 全画面中は敷かない：横→縦でオーバーレイが外れる瞬間に
+            // サムネイルが一瞬見えていた。遷移直後だけ短時間敷き、
+            // 映像と同じ16:9の範囲に収める（枠全体に広げると
+            // 黒帯部分にサムネイルがはみ出して見える）
             if controller.isLoading || session.pageDragProgress > 0
-                || session.openProgress < 1 || transitionUnderlay
-                || session.isFullscreen,
+                || session.openProgress < 1 || transitionUnderlay,
                let thumb = session.currentVideo?.thumbnailURL {
-                CachedImage(url: thumb)
-                    .clipped()
+                GeometryReader { geo in
+                    let width = min(geo.size.width,
+                                    geo.size.height * 16.0 / 9.0)
+                    CachedImage(url: thumb)
+                        .frame(width: width, height: width * 9.0 / 16.0)
+                        .clipped()
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity)
+                }
+                .transition(.opacity)
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
@@ -1933,8 +1966,12 @@ struct PlayerView: View {
             // 遷移直後の黒点滅防止にサムネイル下敷きを短時間残す
             transitionUnderlay = true
             Task {
-                try? await Task.sleep(nanoseconds: 800_000_000)
-                transitionUnderlay = false
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                // いきなり消すとサムネイルの消え際が目立つため
+                // 映像へ溶けるようフェードアウトする
+                withAnimation(.easeOut(duration: 0.25)) {
+                    transitionUnderlay = false
+                }
             }
         }
     }
@@ -2131,8 +2168,9 @@ struct FullscreenPlayerView: View {
     @State private var showSettings = false
     /// 上プルで出す「その他の動画」欄（公式方式）
     @State private var showUpNext = false
-    /// 上プル中の指追従量（パネルが下から付いてくる）
-    @State private var upNextReveal: CGFloat = 0
+    /// 欄のドラッグが始まったか（縦判定を一度で固定し、
+    /// 指のぶれで追従が止まらないようにする）
+    @State private var upNextDragActive = false
     private let upNextPanelHeight: CGFloat = 196
 
     private var windowSafeInsets: UIEdgeInsets {
@@ -2146,10 +2184,20 @@ struct FullscreenPlayerView: View {
             Color.black
             // 遷移中（進行度が1未満）はサムネイルを下に敷き、
             // レイヤーの初回フレーム待ちで黒く点滅しないようにする
+            // 入る時だけ敷く。横→縦（解除）でも敷くと、回転途中の
+            // 黒帯部分にサムネイルが一瞬見えていた
             if session.fullscreenProgress < 1,
+               session.fullscreenEntering,
                let thumb = session.currentVideo?.thumbnailURL {
-                CachedImage(url: thumb)
-                    .clipped()
+                GeometryReader { geo in
+                    let width = min(geo.size.width,
+                                    geo.size.height * 16.0 / 9.0)
+                    CachedImage(url: thumb)
+                        .frame(width: width, height: width * 9.0 / 16.0)
+                        .clipped()
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity)
+                }
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed)
 
@@ -2180,17 +2228,17 @@ struct FullscreenPlayerView: View {
                     // 下にずれたまま残っていた
                     if showUpNext {
                         // 欄表示中は上下どちらでも欄の開閉に追従
-                        upNextReveal = min(
+                        session.upNextReveal = min(
                             max(upNextPanelHeight - down, 0),
                             upNextPanelHeight)
                         session.updateFullscreenDrag(downAmount: 0)
                     } else if down < 0 {
                         // 上プル：「その他の動画」欄が下から指追従で出る
-                        upNextReveal = min(-down, upNextPanelHeight)
+                        session.upNextReveal = min(-down, upNextPanelHeight)
                         session.updateFullscreenDrag(downAmount: 0)
                     } else {
                         // 下プルで垂直に下がり、離すと回転して縦に戻る
-                        upNextReveal = 0
+                        session.upNextReveal = 0
                         session.updateFullscreenDrag(downAmount: down)
                     }
                 },
@@ -2200,7 +2248,7 @@ struct FullscreenPlayerView: View {
                         withAnimation(.spring(response: 0.38,
                                               dampingFraction: 0.86)) {
                             showUpNext = !close
-                            upNextReveal = close ? 0 : upNextPanelHeight
+                            session.upNextReveal = close ? 0 : upNextPanelHeight
                         }
                         session.updateFullscreenDrag(downAmount: 0)
                     } else if down < 0 {
@@ -2209,12 +2257,12 @@ struct FullscreenPlayerView: View {
                         withAnimation(.spring(response: 0.38,
                                               dampingFraction: 0.86)) {
                             showUpNext = open
-                            upNextReveal = open ? upNextPanelHeight : 0
+                            session.upNextReveal = open ? upNextPanelHeight : 0
                         }
                         // 下プルから転じた場合のずれを残さない
                         session.updateFullscreenDrag(downAmount: 0)
                     } else {
-                        upNextReveal = 0
+                        session.upNextReveal = 0
                         session.finishFullscreenDrag(downAmount: down,
                                                      predicted: predicted)
                     }
@@ -2362,10 +2410,19 @@ struct FullscreenPlayerView: View {
                 .transition(.opacity)
             }
 
+            // 欄が出るにつれて映像側を少し暗くし、欄だけが浮いて
+            // 見えないようにする
+            if session.upNextReveal > 0 {
+                Color.black
+                    .opacity(0.25 * Double(min(
+                        session.upNextReveal / upNextPanelHeight, 1)))
+                    .allowsHitTesting(false)
+            }
+
             // 上プルで出る「その他の動画」欄（公式方式：下から横スクロール）。
             // 幅は映像の横幅（16:9）に合わせる。全幅に広げると
             // 回転した画面の短辺中央にあるダイナミックアイランドに被る
-            if showUpNext || upNextReveal > 0 {
+            if showUpNext || session.upNextReveal > 0 {
                 GeometryReader { geo in
                     let videoWidth = min(geo.size.width,
                                          geo.size.height * 16.0 / 9.0)
@@ -2377,18 +2434,30 @@ struct FullscreenPlayerView: View {
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = false
-                                    upNextReveal = 0
+                                    session.upNextReveal = 0
                                 }
                             }
                         // 黒帯は画面端まで伸ばし、サムネ列は映像幅内に収める
-                        ZStack {
+                        ZStack(alignment: .top) {
                             Color.black.opacity(0.92)
                             upNextPanel
                                 .frame(width: videoWidth)
+                            // つまみ（ドラッグできる欄であることを示す）
+                            Capsule()
+                                .fill(Color.white.opacity(0.35))
+                                .frame(width: 36, height: 4)
+                                .padding(.top, 6)
                         }
+                        .clipShape(UnevenRoundedRectangle(
+                            topLeadingRadius: 14, bottomLeadingRadius: 0,
+                            bottomTrailingRadius: 0, topTrailingRadius: 14))
                         .frame(width: geo.size.width,
                                height: upNextPanelHeight)
-                        .offset(y: upNextPanelHeight - upNextReveal)
+                        // 枠は欄の表示量の6割だけ縮む（RootView）ため、
+                        // 欄の上端が指の位置（画面下端−表示量）に
+                        // 合うよう残り4割分だけオフセットで補う
+                        .offset(y: upNextPanelHeight
+                                - session.upNextReveal * 0.4)
                     }
                     .frame(width: geo.size.width,
                            height: geo.size.height)
@@ -2397,30 +2466,35 @@ struct FullscreenPlayerView: View {
                     // 届かず、ここで直接受ける（横スクロールと
                     // 競合しないよう縦方向が支配的な時だけ追従）
                     .simultaneousGesture(
-                        DragGesture(minimumDistance: 12)
+                        DragGesture(minimumDistance: 8)
                             .onChanged { value in
                                 let down = value.translation.height
-                                guard abs(down)
-                                        > abs(value.translation.width)
-                                else { return }
+                                // 一度縦ドラッグと判定したら、途中で
+                                // 横成分が勝っても追従を止めない
+                                // （指のぶれで欄が引っかかるため）
+                                if !upNextDragActive {
+                                    guard abs(down)
+                                            > abs(value.translation.width)
+                                    else { return }
+                                    upNextDragActive = true
+                                }
                                 // 下→上と転じても欄が途中位置で
                                 // 止まらないよう、上下どちらでも追従
-                                upNextReveal = min(
+                                session.upNextReveal = min(
                                     max(upNextPanelHeight - down, 0),
                                     upNextPanelHeight)
                             }
                             .onEnded { value in
                                 let down = value.translation.height
-                                guard abs(down)
-                                        > abs(value.translation.width)
-                                else { return }
+                                guard upNextDragActive else { return }
+                                upNextDragActive = false
                                 let close = down > 60
                                     || value.predictedEndTranslation.height
                                         > 260
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = !close
-                                    upNextReveal = close
+                                    session.upNextReveal = close
                                         ? 0 : upNextPanelHeight
                                 }
                             }
@@ -2469,11 +2543,13 @@ struct FullscreenPlayerView: View {
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
             controlsHideTask?.cancel()
             showControls = false
+            // 回転と一緒にその他の動画欄も閉じる
+            showUpNext = false
         }
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
-                upNextReveal = 0
+                session.upNextReveal = 0
             }
         }
     }
@@ -2491,7 +2567,7 @@ struct FullscreenPlayerView: View {
                     withAnimation(.spring(response: 0.38,
                                           dampingFraction: 0.86)) {
                         showUpNext = false
-                        upNextReveal = 0
+                        session.upNextReveal = 0
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -2518,7 +2594,7 @@ struct FullscreenPlayerView: View {
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = false
-                                    upNextReveal = 0
+                                    session.upNextReveal = 0
                                 }
                                 // 全画面のまま次の動画へ切り替え
                                 session.open(next)
