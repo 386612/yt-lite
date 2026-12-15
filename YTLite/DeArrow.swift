@@ -104,11 +104,13 @@ final class DeArrowStore: ObservableObject {
                 for waiter in pendingWaiters {
                     waiter.resume(returning: entry ?? entries[videoID])
                 }
+                // 次の取得を先に開始する。サムネイル先読みの完了待ちで
+                // キューが止まると、並列枠が空いたままになる
+                pump()
                 if entry != nil, let url = thumbnailURL(for: videoID) {
                     // サムネイル画像も先読みして差し替え時のちらつきを減らす
                     _ = await ImageCache.shared.image(for: url)
                 }
-                pump()
             }
         }
     }

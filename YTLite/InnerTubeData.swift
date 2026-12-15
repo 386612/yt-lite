@@ -146,8 +146,9 @@ struct InnerTubeData {
             body["browseId"] = browseID
         }
         let json = try await post("browse", body: body, authenticated: authenticated)
-        return FeedPage(videos: ITParse.videos(in: json),
-                        continuation: ITParse.feedContinuation(in: json))
+        let parsed = ITParse.feedVideos(in: json)
+        return FeedPage(videos: parsed.videos,
+                        continuation: parsed.continuation)
     }
 
     // MARK: - 検索
@@ -163,8 +164,9 @@ struct InnerTubeData {
             if let params { body["params"] = params }
         }
         let json = try await post("search", body: body, lightweight: true)
-        return FeedPage(videos: ITParse.videos(in: json),
-                        continuation: ITParse.feedContinuation(in: json),
+        let parsed = ITParse.feedVideos(in: json)
+        return FeedPage(videos: parsed.videos,
+                        continuation: parsed.continuation,
                         continuationSource: "search:\(query)")
     }
 
@@ -433,6 +435,24 @@ enum ITParse {
         }
     }
 
+    /// 早期終了付き走査。visit が true を返したら打ち切る。
+    /// 見つけた後も全走査していた channelID 取得等で使う
+    /// （カードごとにレンダラー全体を歩いていた）。
+    @discardableResult
+    static func walkUntil(_ node: Any?, _ visit: (JDict) -> Bool) -> Bool {
+        if let d = dict(node) {
+            if visit(d) { return true }
+            for value in d.values {
+                if walkUntil(value, visit) { return true }
+            }
+        } else if let a = node as? [Any] {
+            for value in a {
+                if walkUntil(value, visit) { return true }
+            }
+        }
+        return false
+    }
+
     /// thumbnails / sources 配列から最大幅のURL
     static func imageURL(_ node: Any?) -> URL? {
         var candidates: [JDict] = []
@@ -451,18 +471,27 @@ enum ITParse {
         // Retinaではぼやけるため、i.ytimg.com/vi/ 形式は
         // maxresdefault(1280x720、約63KB)へ書き換える。
         // 存在しない動画では取得側が sddefault→hqdefault へ落とす。
-        let sorted = candidates.sorted {
-            (($0["width"] as? Int) ?? 0) < (($1["width"] as? Int) ?? 0)
+        // 1280幅以下で最大のもの（無ければ最小）。ソートせず1回走査
+        var best: JDict?
+        var smallest: JDict?
+        for candidate in candidates {
+            let width = (candidate["width"] as? Int) ?? 0
+            if width <= 1280,
+               width >= ((best?["width"] as? Int) ?? -1) { best = candidate }
+            if smallest == nil
+                || width < ((smallest?["width"] as? Int) ?? Int.max) {
+                smallest = candidate
+            }
         }
-        let best = sorted.last { (($0["width"] as? Int) ?? 0) <= 1280 }
-            ?? sorted.first
-        guard var urlText = string(best?["url"]) else { return nil }
+        guard var urlText = string((best ?? smallest)?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }
         if urlText.contains("i.ytimg.com/vi/") {
             for name in ["hqdefault", "mqdefault", "sddefault",
                          "hq720", "default"] {
-                urlText = urlText.replacingOccurrences(
-                    of: "/\(name).jpg", with: "/maxresdefault.jpg")
+                if let range = urlText.range(of: "/\(name).jpg") {
+                    urlText.replaceSubrange(range, with: "/maxresdefault.jpg")
+                    break
+                }
             }
         }
         return URL(string: urlText)
@@ -479,8 +508,7 @@ enum ITParse {
     /// runs 内の browseEndpoint からチャンネルID（UC...）を取る
     static func channelID(in node: Any?) -> String? {
         var found: String?
-        walk(node) { d in
-            guard found == nil else { return }
+        walkUntil(node) { d in
             if let browse = dict(d["browseEndpoint"]),
                let id = string(browse["browseId"]), id.hasPrefix("UC") {
                 found = id
@@ -488,6 +516,7 @@ enum ITParse {
                       id.hasPrefix("UC") {
                 found = id
             }
+            return found != nil
         }
         return found
     }
@@ -499,15 +528,56 @@ enum ITParse {
     // MARK: 動画リスト収集
 
     static func videos(in json: JDict) -> [VideoItem] {
+        feedVideos(in: json).videos
+    }
+
+    /// 動画一覧と continuation を1回の走査で取る。
+    /// 以前は videos() と feedContinuation() で応答全体を2回歩いていた。
+    static func feedVideos(in json: JDict)
+        -> (videos: [VideoItem], continuation: String?) {
         var result: [VideoItem] = []
         var seen = Set<String>()
-        collectVideos(node: json, into: &result, seen: &seen)
-        return result
+        var continuation: String?
+        var fallback: String?
+        collectVideos(node: json, into: &result, seen: &seen,
+                      continuation: &continuation, fallback: &fallback)
+        return (result, continuation ?? fallback)
+    }
+
+    /// continuation トークンの拾い方（feedContinuation と同じ優先順位:
+    /// 標準形式の最後のもの、無ければ変形形式の最初のもの）
+    private static func captureContinuation(_ d: JDict,
+                                            continuation: inout String?,
+                                            fallback: inout String?) {
+        if let item = dict(d["continuationItemRenderer"]),
+           let endpoint = dict(item["continuationEndpoint"]),
+           let command = dict(endpoint["continuationCommand"]),
+           let t = string(command["token"]) {
+            continuation = t
+            return
+        }
+        guard fallback == nil else { return }
+        if let command = dict(d["continuationCommand"]),
+           let t = string(command["token"]) {
+            fallback = t
+            return
+        }
+        for key in ["nextContinuationData", "reloadContinuationData"] {
+            if let data = dict(d[key]),
+               let t = string(data["continuation"]) {
+                fallback = t
+                return
+            }
+        }
     }
 
     private static func collectVideos(node: Any?, into result: inout [VideoItem],
-                                      seen: inout Set<String>) {
+                                      seen: inout Set<String>,
+                                      continuation: inout String?,
+                                      fallback: inout String?) {
         if let d = dict(node) {
+            captureContinuation(d, continuation: &continuation,
+                                fallback: &fallback)
             for key in ["videoRenderer", "compactVideoRenderer",
                         "gridVideoRenderer", "playlistVideoRenderer",
                         "videoWithContextRenderer"] {
@@ -534,11 +604,13 @@ enum ITParse {
                 return
             }
             for value in d.values {
-                collectVideos(node: value, into: &result, seen: &seen)
+                collectVideos(node: value, into: &result, seen: &seen,
+                              continuation: &continuation, fallback: &fallback)
             }
         } else if let a = node as? [Any] {
             for value in a {
-                collectVideos(node: value, into: &result, seen: &seen)
+                collectVideos(node: value, into: &result, seen: &seen,
+                              continuation: &continuation, fallback: &fallback)
             }
         }
     }
@@ -808,7 +880,11 @@ enum ITParse {
         var upNext: [VideoItem] = []
         if let secondaryResults = findValue(in: json, key: "secondaryResults") {
             var seen = Set<String>()
-            collectVideos(node: secondaryResults, into: &upNext, seen: &seen)
+            var ignoredContinuation: String?
+            var ignoredFallback: String?
+            collectVideos(node: secondaryResults, into: &upNext, seen: &seen,
+                          continuation: &ignoredContinuation,
+                          fallback: &ignoredFallback)
         }
         if upNext.isEmpty {
             upNext = videos(in: json).filter { $0.id != videoID }
@@ -1052,7 +1128,8 @@ enum ITParse {
 
         let hasChannel = !channel.title.isEmpty || metadata != nil
         // MWEBのチャンネル動画一覧は各動画にチャンネル情報が無いのでヘッダーから補う
-        var pageVideos = videos(in: json)
+        let parsed = feedVideos(in: json)
+        var pageVideos = parsed.videos
         for index in pageVideos.indices {
             if pageVideos[index].channelID.isEmpty {
                 pageVideos[index].channelID = channel.id
@@ -1066,7 +1143,7 @@ enum ITParse {
         }
         return ChannelPage(channel: hasChannel ? channel : nil,
                            videos: pageVideos,
-                           continuation: feedContinuation(in: json))
+                           continuation: parsed.continuation)
     }
 }
 
@@ -1163,8 +1240,9 @@ extension InnerTubeData {
         }
         let needsAuth = ["VLWL", "VLLL", "WL", "LL"].contains(id)
         let json = try await post("browse", body: body, authenticated: needsAuth)
-        return FeedPage(videos: ITParse.videos(in: json),
-                        continuation: ITParse.feedContinuation(in: json))
+        let parsed = ITParse.feedVideos(in: json)
+        return FeedPage(videos: parsed.videos,
+                        continuation: parsed.continuation)
     }
 
     /// チャンネルのタブ別取得（ホーム/動画/ショート/ライブ/再生リスト）

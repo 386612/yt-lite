@@ -264,8 +264,19 @@ final class AvatarStore: ObservableObject {
 
     func requestAll(_ channelIDs: [String]) {
         // 先頭だけ先読み（残りはカード表示時の request で取る）。
-        // アバター取得は1件1.4MB級なので一斉取得は回線を圧迫する
-        for id in channelIDs.prefix(12) { request(id) }
+        // アバター取得は1件1.4MB級なので一斉取得は回線を圧迫する。
+        // 重複・不正ID・取得済みで先読み枠（12件）を浪費しないよう
+        // 先に除いてから数える
+        var seen = Set<String>()
+        var count = 0
+        for id in channelIDs {
+            guard count < 12 else { break }
+            guard ITParse.isValidChannelID(id), urls[id] == nil,
+                  !requested.contains(id), seen.insert(id).inserted
+            else { continue }
+            request(id)
+            count += 1
+        }
     }
 
     private func pump() {
@@ -282,11 +293,13 @@ final class AvatarStore: ObservableObject {
                 }
                 let waiters = avatarWaiters.removeValue(forKey: channelID) ?? []
                 for waiter in waiters { waiter.resume(returning: url) }
+                // 次の取得を先に開始する（画像先読み待ちで
+                // 並列枠が空いたままになるのを防ぐ）
+                pump()
                 if let url {
                     // 画像自体も先読みして表示を速くする
                     _ = await ImageCache.shared.image(for: url)
                 }
-                pump()
             }
         }
     }
