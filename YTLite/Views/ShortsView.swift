@@ -3,6 +3,9 @@ import SwiftUI
 /// ショートタブ：縦スワイプの全画面フィード（公式方式）
 struct ShortsView: View {
     var isActive: Bool
+    /// 既存デザインの自前タブバーの高さ。0なら従来通り全画面。
+    /// safeAreaInsetがTabView内へ伝わらないため、RootViewから渡す
+    var bottomInset: CGFloat = 0
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var shorts: [VideoItem] = []
@@ -16,7 +19,9 @@ struct ShortsView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            // 既存デザインでは下端をタブバー直上で止める
+            // （全方向ignoresSafeAreaだと映像・背景がバーの後ろまで伸びる）
+            Color.black.ignoresSafeArea(edges: bottomInset > 0 ? .top : .all)
 
             if isLoading && shorts.isEmpty {
                 ProgressView().tint(.white)
@@ -46,7 +51,8 @@ struct ShortsView: View {
                         ForEach(shorts) { short in
                             ShortPageView(short: short,
                                           player: player,
-                                          isCurrent: short.id == currentID)
+                                          isCurrent: short.id == currentID,
+                                          bottomInset: bottomInset)
                                 .containerRelativeFrame([.horizontal, .vertical])
                                 .id(short.id)
                                 .onAppear {
@@ -87,6 +93,9 @@ struct ShortsView: View {
                 .allowsHitTesting(false)
             }
         }
+        // 自前タブバーの分だけ画面全体を縮め、ページ下端
+        // （プログレスバー・タイトル・レール）がバーに隠れないようにする
+        .padding(.bottom, bottomInset)
         .task {
             player.sponsorBlockEnabled = false
             player.setRate(1.0)
@@ -208,6 +217,7 @@ private struct ShortPageView: View {
     let short: VideoItem
     @ObservedObject var player: PlayerController
     var isCurrent: Bool
+    var bottomInset: CGFloat = 0
 
     @State private var likeState = 0
     @State private var isSubscribed = false
@@ -250,7 +260,8 @@ private struct ShortPageView: View {
                     }
                 }
             }
-            .ignoresSafeArea()
+            // 既存デザインでは映像・サムネイルもタブバー直上で止める
+            .ignoresSafeArea(edges: bottomInset > 0 ? .top : .all)
             if isCurrent, player.isLoading {
                 ProgressView().tint(.white)
             }

@@ -12,6 +12,8 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    /// 自前従来型タブバーの実測高さ（ショート画面の下端余白に使う）
+    @State private var classicTabBarHeight: CGFloat = 51
 
     /// iOS 26で既存デザインの時だけ、システムの浮遊カプセル型
     /// タブバーを隠して自前の従来型タブバーに替える。
@@ -89,7 +91,13 @@ struct RootView: View {
                     .tag(0)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
-                ShortsView(isActive: selectedTab == 1)
+                // safeAreaInsetはTabView自体に付けてもタブ内コンテンツへ
+                // 伝わらず、自前タブバーが下部に重なる。ショートは
+                // ページ下端にUIが固定されるため、バーの高さ分を
+                // 明示的に空ける
+                ShortsView(isActive: selectedTab == 1,
+                           bottomInset: useClassicTabBar
+                               ? classicTabBarHeight : 0)
                     .tabItem { Label("ショート", systemImage: "bolt.square") }
                     .tag(1)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
@@ -118,6 +126,17 @@ struct RootView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if useClassicTabBar {
                     classicTabBar
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear {
+                                        classicTabBarHeight = geo.size.height
+                                    }
+                                    .onChange(of: geo.size.height) { _, height in
+                                        classicTabBarHeight = height
+                                    }
+                            }
+                        }
                 }
             }
 
