@@ -159,12 +159,14 @@ struct VideoView: View {
         }
         .sheet(isPresented: $showSaveSheet) {
             SaveToPlaylistSheet(video: current)
+                .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showLiveChat) {
             if let liveChatContinuation {
                 LiveChatSheetView(initialContinuation: liveChatContinuation)
+                    .ytSheetBackground()
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }

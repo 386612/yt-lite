@@ -76,6 +76,84 @@ extension View {
         modifier(YTGlassRoundedModifier(radius: radius,
                                         fallback: fallback))
     }
+
+    /// Liquid Glass時だけ円形ガラスを敷く（既存デザイン・旧iOSでは
+    /// 無背景のまま）。プレーヤーの歯車など、既存では素のアイコン
+    /// だった箇所用。fallback付きと違い既存の見た目を変えない。
+    func ytGlassCircleOnly(size: CGFloat = 36) -> some View {
+        modifier(YTGlassCircleOnlyModifier(size: size))
+    }
+
+    /// Liquid Glass時だけ余白付きカプセルガラスを敷く（既存では
+    /// 余白も背景も付けない）。左下の時間表示用。
+    func ytGlassCapsuleOnly() -> some View {
+        modifier(YTGlassCapsuleOnlyModifier())
+    }
+
+    /// シート背景。iOS 26ではシステムがシート自体をガラス化する
+    /// ため、既存デザインでは不透明背景を敷いて戻す。
+    /// Liquid Glass時はシステム任せ（従来通り）。
+    func ytSheetBackground() -> some View {
+        modifier(YTSheetBackgroundModifier())
+    }
+}
+
+private struct YTGlassCircleOnlyModifier: ViewModifier {
+    var size: CGFloat
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            content.background {
+                Color.clear
+                    .frame(width: size, height: size)
+                    .glassEffect(
+                        .regular.tint(.black.opacity(0.3)).interactive(),
+                        in: Circle())
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct YTGlassCapsuleOnlyModifier: ViewModifier {
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            content
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .glassEffect(.regular.tint(.black.opacity(0.3)),
+                             in: Capsule())
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct YTSheetBackgroundModifier: ViewModifier {
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if liquidGlass {
+            content
+        } else {
+            content.presentationBackground(YTColor.background)
+        }
+    }
 }
 
 private struct YTGlassCircleModifier: ViewModifier {
@@ -168,6 +246,23 @@ struct YTTabBarStyle: ViewModifier {
         content
             .toolbarBackground(YTColor.background, for: .tabBar)
             .toolbarBackground(.visible, for: .tabBar)
+        #endif
+    }
+}
+
+extension ToolbarContent {
+    /// iOS 26はツールバー項目に共有ガラス背景が自動で付く。
+    /// 既存デザインではそれを隠して従来の素のボタンに戻す。
+    @ToolbarContentBuilder
+    func ytToolbarGlass(_ liquidGlass: Bool) -> some ToolbarContent {
+        #if compiler(>=6.2)
+        if !liquidGlass, #available(iOS 26.0, *) {
+            self.sharedBackgroundVisibility(.hidden)
+        } else {
+            self
+        }
+        #else
+        self
         #endif
     }
 }

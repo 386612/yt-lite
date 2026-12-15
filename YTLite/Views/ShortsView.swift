@@ -325,6 +325,7 @@ private struct ShortPageView: View {
         .sheet(isPresented: $showComments) {
             CommentsSheetView(comments: shortComments,
                               createCommentParams: shortCreateParams)
+                .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }

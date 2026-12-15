@@ -4,6 +4,7 @@ import SwiftUI
 struct SearchView: View {
     @Binding var path: [Route]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ytLiquidGlass) private var liquidGlass
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var query = ""
@@ -91,6 +92,7 @@ struct SearchView: View {
         }
         .sheet(isPresented: $showFilters) {
             filterSheet
+                .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -348,6 +350,7 @@ struct SearchView: View {
                         Task { await runSearch(query) }
                     }
                 }
+                .ytToolbarGlass(liquidGlass)
             }
         }
     }

@@ -1481,12 +1481,6 @@ struct CenterPlayButton: View {
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.4), radius: 6)
             .frame(width: 110, height: 110)
-            .background {
-                Color.clear
-                    .frame(width: 76, height: 76)
-                    .ytGlassCircle(interactive: false,
-                                   fallback: Color.black.opacity(0.45))
-            }
             .contentShape(Rectangle())
             .scaleEffect(pressed ? 0.88 : 1.0)
             .opacity(pressed ? 0.75 : 1.0)
@@ -1788,6 +1782,7 @@ struct PlayerView: View {
         .sheet(isPresented: $showSettings) {
             PlayerSettingsSheet(controller: controller,
                                 danmakuEnabled: danmakuEnabled)
+                .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
@@ -1876,6 +1871,7 @@ struct PlayerView: View {
                             Image(systemName: "chevron.down")
                                 .foregroundColor(.white)
                                 .frame(width: 44, height: 44)
+                                .ytGlassCircleOnly()
                                 .contentShape(Rectangle())
                         }
                     }
@@ -1904,6 +1900,7 @@ struct PlayerView: View {
                          + " / " + Format.timeLabel(controller.duration))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
+                        .ytGlassCapsuleOnly()
                     SeekBarView(scrubValue: $scrubValue,
                                 isScrubbing: $isScrubbing,
                                 currentTime: controller.currentTime,
@@ -1920,6 +1917,7 @@ struct PlayerView: View {
                             .foregroundColor(.white)
                             .font(.footnote)
                             .frame(width: 44, height: 44)
+                            .ytGlassCircleOnly()
                             .contentShape(Rectangle())
                     }
                 }
@@ -1939,6 +1937,7 @@ struct PlayerView: View {
             Image(systemName: "gearshape")
                 .foregroundColor(.white)
                 .frame(width: 44, height: 44)
+                .ytGlassCircleOnly()
                 .contentShape(Rectangle())
         }
     }
@@ -2118,6 +2117,7 @@ struct FullscreenPlayerView: View {
                                     .foregroundColor(.white)
                                     .font(.title3)
                                     .frame(width: 48, height: 48)
+                                    .ytGlassCircleOnly(size: 40)
                                     .contentShape(Rectangle())
                             }
                             Spacer()
@@ -2130,6 +2130,7 @@ struct FullscreenPlayerView: View {
                                     .foregroundColor(.white)
                                     .font(.title3)
                                     .frame(width: 48, height: 48)
+                                    .ytGlassCircleOnly(size: 40)
                                     .contentShape(Rectangle())
                             }
                         }
@@ -2141,6 +2142,7 @@ struct FullscreenPlayerView: View {
                                  + " / " + Format.timeLabel(controller.duration))
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
+                                .ytGlassCapsuleOnly()
                             SeekBarView(scrubValue: $scrubValue,
                                         isScrubbing: $isScrubbing,
                                         currentTime: controller.currentTime,
@@ -2154,6 +2156,7 @@ struct FullscreenPlayerView: View {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
                                     .frame(width: 48, height: 48)
+                                    .ytGlassCircleOnly(size: 40)
                                     .contentShape(Rectangle())
                             }
                         }
@@ -2796,6 +2799,7 @@ struct PlayerSettingsSheet: View {
     /// シートではなくパネルとして埋め込む時の閉じ方（nilならdismiss）
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     private func close() {
         if let onClose { onClose() } else { dismiss() }
@@ -2827,6 +2831,7 @@ struct PlayerSettingsSheet: View {
                             Image(systemName: "chevron.left")
                         }
                     }
+                    .ytToolbarGlass(liquidGlass)
                 }
             }
         }

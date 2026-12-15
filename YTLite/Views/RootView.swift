@@ -234,6 +234,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $showCreateSheet) {
             CreateSheetView()
+                .ytSheetBackground()
                 .presentationDetents([.height(280)])
                 .presentationDragIndicator(.visible)
         }

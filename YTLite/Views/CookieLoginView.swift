@@ -8,6 +8,7 @@ import WebKit
 /// デスクトップUAを使う。ブロックされた場合は貼り付け方式に誘導する。
 struct CookieLoginView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.ytLiquidGlass) private var liquidGlass
     @State private var status = "Googleアカウントでログインしてください。"
     @State private var blocked = false
     /// 取得したCookie文字列を受け取る
@@ -35,6 +36,7 @@ struct CookieLoginView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("キャンセル") { dismiss() }
                 }
+                .ytToolbarGlass(liquidGlass)
             }
         }
     }

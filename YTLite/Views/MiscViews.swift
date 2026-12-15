@@ -399,6 +399,7 @@ struct VideoListView: View {
 }
 
 struct HistoryView: View {
+    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
     private let api = InnerTubeData()
@@ -555,6 +556,7 @@ struct HistoryView: View {
                         .foregroundColor(YTColor.primaryText)
                 }
             }
+            .ytToolbarGlass(liquidGlass)
         }
     }
 
@@ -964,6 +966,7 @@ struct MyPageView: View {
                 SettingsSheetView {
                     Task { await loadAccount() }
                 }
+                .ytSheetBackground()
             }
             .alert("YTLite", isPresented: Binding(
                 get: { alertMessage != nil },
@@ -1265,6 +1268,7 @@ struct SettingsSheetView: View {
                     Button("完了") { dismiss() }
                         .foregroundColor(YTColor.primaryText)
                 }
+                .ytToolbarGlass(liquidGlass)
             }
             .confirmationDialog("視聴履歴をクリアしますか？",
                                 isPresented: $confirmClearHistory,
@@ -1301,6 +1305,7 @@ struct SettingsSheetView: View {
                 doneMessage = "Cookieを取得して保存しました。"
                 onChange()
             }
+            .ytSheetBackground()
         }
         .onDisappear {
             loginTask?.cancel()
