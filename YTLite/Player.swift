@@ -3475,6 +3475,13 @@ struct MiniPlayerView: View {
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
     /// 16:9でない動画の黒帯に残らないよう短時間で消す）
     @State private var showThumbnailUnderlay = false
+    /// タップ判定用。SwiftUIのonTapGestureには押下時間の上限が無く、
+    /// 長押しして離してもタップとして拡大してしまうため、同時ドラッグ
+    /// （追従開始0ptで触れた瞬間に始まる）で触れた時刻と最大移動量を
+    /// 記録し、0.5秒以内・移動10pt以内の時だけ拡大する
+    @State private var miniTouchStart: Date? = nil
+    @State private var miniTouchMaxMove: CGFloat = 0
+    @State private var miniTouchEnded = true
 
     init(session: PlaybackSession) {
         _controller = ObservedObject(wrappedValue: session.player)
@@ -3538,7 +3545,14 @@ struct MiniPlayerView: View {
                     .frame(height: 2.5)
                 }
                 .contentShape(Rectangle())
-                .onTapGesture { session.open(video, fromMini: true) }
+                .onTapGesture {
+                    // 短いタップの時だけ拡大。長押しして離した時や
+                    // 動かして戻した時は反応しない
+                    guard let start = miniTouchStart,
+                          Date().timeIntervalSince(start) <= 0.5,
+                          miniTouchMaxMove <= 10 else { return }
+                    session.open(video, fromMini: true)
+                }
             }
             .frame(width: 240)
             .cornerRadius(12)
@@ -3572,6 +3586,24 @@ struct MiniPlayerView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
+                        // タップ判定用に触れた時刻と最大移動量を記録。
+                        // 前回が終了済みなら新しいタッチとして取り直す
+                        // （キャンセルでonEndedが来なかった場合の保険に、
+                        // 移動ゼロで前回開始から1秒以上経っていたら
+                        // 新しいタッチとみなす）
+                        if miniTouchEnded
+                            || (value.translation == .zero
+                                && (miniTouchStart.map {
+                                    value.time.timeIntervalSince($0) > 1
+                                } ?? true)) {
+                            miniTouchStart = value.time
+                            miniTouchMaxMove = 0
+                            miniTouchEnded = false
+                        }
+                        miniTouchMaxMove = max(
+                            miniTouchMaxMove,
+                            hypot(value.translation.width,
+                                  value.translation.height))
                         // 指に1:1で追従し、四隅の範囲を超えた分は
                         // 硬く止めずゴムバンドで抵抗させる（公式／
                         // iOS標準の吸い付き感）。ジェスチャーが
@@ -3593,6 +3625,7 @@ struct MiniPlayerView: View {
                                 - session.miniBaseOffset.height)
                     }
                     .onEnded { value in
+                        miniTouchEnded = true
                         // 画面下部の消えるゾーン（定位置＝タブバー上より
                         // 50pt下）まで運んで離したら閉じる。上の隅から
                         // 少し下げただけでは届かない（公式方式）。
