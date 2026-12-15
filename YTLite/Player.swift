@@ -2124,12 +2124,34 @@ struct PlayerView: View {
     /// プル中のオーバーレイ（シークバー以外）不透明度。
     /// プルし始めたらフェードで消え、キャンセルで戻ったら
     /// 再び出す（進行度から求めるので戻りアニメーションにも
-    /// そのまま追従する）。シークバーは枠の下端に付いたまま残す
+    /// そのまま追従する）
     private var overlayPullOpacity: Double {
-        // 進行度を指の移動量（pt）に戻して上下プルで揃える
+        // 進行度を指の移動量（pt）に戻して上下プルで揃える。
+        // 上プルの判定距離10ptは含めない：含めるとプルしていない
+        // 時でも移動量10pt扱いになり、不透明度が0.75に張り付いて
+        // ボタンの判定まで無効になっていた
+        let upPullPoints = fullscreenPull > 0
+            ? -log(max(1 - fullscreenPull, 0.001)) * 95 : 0
         let pullPoints = max(session.pageDragProgress * 460,
-                             -log(max(1 - fullscreenPull, 0.001)) * 95 + 10)
+                             upPullPoints)
         return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    /// 上プル拡大中のシークバー不透明度。拡大に追従して
+    /// 横に伸びて見えないよう、他のオーバーレイと同じく
+    /// プル量に応じてフェードで消す（下プル最小化では残す）
+    private var seekBarPullOpacity: Double {
+        guard fullscreenPull > 0 else { return 1 }
+        let pullPoints = -log(max(1 - fullscreenPull, 0.001)) * 95
+        return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    /// 上プル拡大の逆倍率。プレーヤー全体の拡大にシークバーが
+    /// 含まれると横幅・太さが一緒に伸びてついてくるため、
+    /// シークバーだけ下端基準で逆倍率を掛け、元の枠下端の
+    /// 位置・大きさに留めたままフェードさせる
+    private var seekBarCounterScale: CGFloat {
+        fullscreenPull > 0 ? 1 / playerScale : 1
     }
 
     /// シークバー以外のオーバーレイ不透明度。表示/非表示の
@@ -2221,8 +2243,10 @@ struct PlayerView: View {
             .opacity(controlsOpacity)
             .allowsHitTesting(showControls && overlayPullOpacity >= 1)
 
-            // 常駐シークバー：表示/非表示でもプル中でも消えず、
-            // 枠の下端に付いたまま。操作はコントロール表示中だけ
+            // 常駐シークバー：表示/非表示では消えないが、上プル
+            // 拡大中は拡大についていかないよう、元の枠下端の
+            // 位置・大きさに留めたままフェードで消す。
+            // 操作はコントロール表示中だけ
             VStack(spacing: 0) {
                 Spacer()
                 SeekBarView(scrubValue: $scrubValue,
@@ -2236,7 +2260,9 @@ struct PlayerView: View {
                     scheduleControlsHide()
                 }
             }
-            .opacity(controller.duration > 0 ? seekBarOpacity : 0)
+            .scaleEffect(seekBarCounterScale, anchor: .bottom)
+            .opacity(controller.duration > 0
+                     ? seekBarOpacity * seekBarPullOpacity : 0)
             .allowsHitTesting(showControls && overlayPullOpacity >= 1)
         }
     }
