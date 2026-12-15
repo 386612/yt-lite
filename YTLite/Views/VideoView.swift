@@ -128,10 +128,13 @@ struct VideoView: View {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
             // 情報で先に表示される）
-            // 再生準備が終わるまで（最大2秒）詳細取得を待たせ、
-            // 候補解決・初回セグメントと帯域を取り合わない
+            // 再生が実際に始まるまで（最大2秒）詳細取得を待たせ、
+            // 候補解決・初回セグメントと帯域を取り合わない。
+            // 準備完了（isLoading解除）時点では初回セグメント取得の
+            // 最中なので、そこで始めると競合して開始が遅れる
             for _ in 0..<20 {
-                if !session.player.isLoading { break }
+                if session.player.playbackStarted
+                    || session.player.errorMessage != nil { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled else { return }
             }

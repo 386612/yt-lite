@@ -94,12 +94,20 @@ struct DanmakuOverlayView: View {
     private var clampedFontSize: Double { min(max(fontSize, 10), 30) }
     private var clampedDuration: Double { min(max(flowDuration, 3), 12) }
     private var clampedOpacity: Double { min(max(opacity, 0.2), 1) }
-    private var clampedFPS: Int { fps == 60 ? 60 : 30 }
+    // 倍速時は1フレームの移動量が速度分だけ増えるため、
+    // 設定30fpsでも60fpsで描いて歩幅を通常時に揃える
+    private var clampedFPS: Int {
+        (fps == 60 || player.effectiveRate > 1) ? 60 : 30
+    }
     private var clampedLaneCount: Int { min(max(laneCount, 4), 12) }
 
-    // 補間アンカー: (メディア時刻, その時点の壁時計)
+    // 補間アンカー: (メディア時刻, その時点の壁時計, その時点の実速度)
+    // 実速度は長押し2倍速も含む effectiveRate。選択速度（rate）で
+    // 補間すると倍速中に進みが半分になり、0.25秒ごとの位置補正で
+    // 跳んでガタガタになっていた
     @State private var anchorMedia: Double = 0
     @State private var anchorWall: Date = Date()
+    @State private var anchorRate: Double = 1
 
     var body: some View {
         GeometryReader { geo in
@@ -125,29 +133,42 @@ struct DanmakuOverlayView: View {
         }
         .clipped()
         .onChange(of: clock.currentTime) { _, newValue in
-            // シーク等の大きな跳びは即アンカー更新、通常は緩やかに寄せる
+            // シーク等の大きな跳びは即アンカー更新、通常は緩やかに寄せる。
+            // 補正を強くすると補間との差がそのまま跳びとして見えるため
+            // 寄せは弱め（実速度で補間すれば差自体が小さい）
             let predicted = interpolatedTime(at: Date())
             if abs(newValue - predicted) > 0.6 || !player.isPlaying {
                 anchorMedia = newValue
             } else {
-                anchorMedia = predicted + (newValue - predicted) * 0.5
+                anchorMedia = predicted + (newValue - predicted) * 0.25
             }
             anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onChange(of: player.effectiveRate) { _, newRate in
+            // 速度が変わった瞬間に現在位置でアンカーを取り直す。
+            // 取り直さないと新しい速度がアンカー以降の全経過時間に
+            // 遡って掛かり、位置が一気に跳ぶ
+            anchorMedia = interpolatedTime(at: Date())
+            anchorWall = Date()
+            anchorRate = Double(newRate)
         }
         .onChange(of: player.isPlaying) { _, _ in
             anchorMedia = player.currentTime
             anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
         }
         .onAppear {
             anchorMedia = player.currentTime
             anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
         }
     }
 
     private func interpolatedTime(at date: Date) -> Double {
         guard player.isPlaying else { return player.currentTime }
         let elapsed = date.timeIntervalSince(anchorWall)
-        return anchorMedia + elapsed * Double(player.rate)
+        return anchorMedia + elapsed * anchorRate
     }
 
     private struct Active {

@@ -30,6 +30,7 @@ struct YTLiteApp: App {
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -44,6 +45,14 @@ struct YTLiteApp: App {
                 }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)
+                .onChange(of: scenePhase) { _, phase in
+                    // 接続は放置すると切れるため、前面復帰のたびに
+                    // 事前接続し直して初回タップの解決・マニフェスト
+                    // 取得からDNS+TLSを外す
+                    if phase == .active {
+                        StreamProxyLoader.preconnect()
+                    }
+                }
         }
     }
 }

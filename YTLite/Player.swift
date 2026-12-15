@@ -33,6 +33,14 @@ final class PlayerController: ObservableObject {
     }
     @Published var errorMessage: String?
     @Published var rate: Float = Float(Settings.defaultRate)
+    /// 実際に再生している速度（長押し2倍速中は2.0）。
+    /// rateは選択中の速度で、長押し中も変わらないため、
+    /// 弾幕の補間がこちらを見ないと1倍速で進んで0.25秒ごとに
+    /// 位置補正で跳び、倍速時だけガタガタになっていた
+    @Published private(set) var effectiveRate: Float =
+        Float(Settings.defaultRate)
+    /// 初回フレーム再生が始まったか（詳細取得を遅らせる判定用）
+    @Published private(set) var playbackStarted = false
     @Published var qualities: [InnerTube.QualityOption] = []
     @Published var selectedQualityHeight: Int? =
         Settings.defaultQualityHeight > 0 ? Settings.defaultQualityHeight : nil
@@ -69,8 +77,13 @@ final class PlayerController: ObservableObject {
     private var loadGeneration = 0
     /// 再生開始の段階別計測（設定の再生開始診断用）
     private var loadStartedAt = Date()
+    private var resolveFinishedAt: Date?
+    private var readyAt: Date?
     private var resolveTiming = ""
     private var firstFrameRecorded = false
+    /// 開始直後のビットレート上限を外すタスク（準備完了直後に
+    /// 外すとvariant切替で初回セグメントを取り直し得るため遅らせる）
+    private var uncapTask: Task<Void, Never>?
     @Published private(set) var currentVideoID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
@@ -159,9 +172,18 @@ final class PlayerController: ObservableObject {
                 if playing, !self.firstFrameRecorded,
                    self.currentVideoID != nil {
                     self.firstFrameRecorded = true
+                    self.playbackStarted = true
+                    let resolveSec = self.resolveFinishedAt.map {
+                        $0.timeIntervalSince(self.loadStartedAt)
+                    } ?? 0
+                    let readySec = self.readyAt.map {
+                        $0.timeIntervalSince(self.loadStartedAt)
+                    } ?? 0
                     Settings.playbackDebug = String(
-                        format: "タップ→再生開始 %.2f秒 / 解決: %@",
+                        format: "タップ→再生開始 %.2f秒"
+                            + "（解決%.2f秒/準備%.2f秒）/ 解決: %@",
                         Date().timeIntervalSince(self.loadStartedAt),
+                        resolveSec, readySec,
                         self.resolveTiming)
                 }
                 if playing != self.isPlaying {
@@ -178,7 +200,7 @@ final class PlayerController: ObservableObject {
                    item.status == .readyToPlay,
                    item.isPlaybackLikelyToKeepUp
                        || !item.isPlaybackBufferEmpty {
-                    self.player.playImmediately(atRate: self.rate)
+                    self.player.playImmediately(atRate: self.effectiveRate)
                 }
                 self.updateCaption(at: self.currentTime)
                 if playing { self.skipSponsorIfNeeded(at: now) }
@@ -192,7 +214,7 @@ final class PlayerController: ObservableObject {
                       let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem,
                       self.wantsToPlay else { return }
-                self.player.playImmediately(atRate: self.rate)
+                self.player.playImmediately(atRate: self.effectiveRate)
             }
         }
         endObserver = NotificationCenter.default.addObserver(
@@ -256,8 +278,16 @@ final class PlayerController: ObservableObject {
         candidates = []
         candidateIndex = 0
         loadStartedAt = Date()
+        resolveFinishedAt = nil
+        readyAt = nil
         resolveTiming = ""
         firstFrameRecorded = false
+        playbackStarted = false
+        uncapTask?.cancel()
+        // 解決（playerリクエスト）の待ち時間と重ねてマニフェスト
+        // ホストへ事前接続し、解決後のマニフェスト取得で
+        // DNS+TLSをやり直さないようにする
+        StreamProxyLoader.preconnect(manifestOnly: true)
         loadGeneration += 1
         let generation = loadGeneration
         Task {
@@ -277,6 +307,7 @@ final class PlayerController: ObservableObject {
                 }.value
             }
             resolveTiming = resolution.timing
+            resolveFinishedAt = Date()
             guard generation == loadGeneration, currentVideoID == videoID else { return }
             // 次回の再オープン用に解決結果を保持する
             if !resolution.candidates.isEmpty {
@@ -305,10 +336,13 @@ final class PlayerController: ObservableObject {
             if sponsorBlockEnabled {
                 Task { [weak self] in
                     // 初回セグメント取得と帯域・接続を取り合わないよう
-                    // 再生準備が終わってから取る（最大2秒待ち）
+                    // 再生が実際に始まってから取る（最大2秒待ち）。
+                    // 準備完了（isLoading解除）時点では初回セグメント
+                    // 取得の最中なので、そこで始めると競合する
                     for _ in 0..<20 {
                         guard let self, self.currentVideoID == videoID else { return }
-                        if !self.isLoading { break }
+                        if self.playbackStarted
+                            || self.errorMessage != nil { break }
                         try? await Task.sleep(nanoseconds: 100_000_000)
                     }
                     let segments = await SponsorBlock.segments(videoID: videoID)
@@ -368,9 +402,10 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
-        // 開始直後は短くして初回フレームを早くし、準備完了後に
-        // 長くして安定させる（readyToPlay側で切り替え）
-        item.preferredForwardBufferDuration = 1
+        // 開始直後は短めにして初回フレームを早くし、再生開始後に
+        // 長くして安定させる。1秒まで縮めた回は開始が悪化した
+        // （2.7秒→3.38秒）ため3秒へ戻す
+        item.preferredForwardBufferDuration = 3
         applyQuality(to: item)
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -380,6 +415,7 @@ final class PlayerController: ObservableObject {
                 switch item.status {
                 case .readyToPlay:
                     self.isLoading = false
+                    self.readyAt = Date()
                     Settings.playbackDebug = String(
                         format: "タップ→準備完了 %.2f秒 / 解決: %@",
                         Date().timeIntervalSince(self.loadStartedAt),
@@ -388,12 +424,23 @@ final class PlayerController: ObservableObject {
                     // playImmediatelyはアイテム準備前に呼ぶと開始要求が
                     // 失われることがある（automaticallyWaits=false時）。
                     // 準備完了時点で再生意図があれば確実に開始する
-                    if self.selectedQualityHeight == nil {
-                        item.preferredPeakBitRate = 0
-                    }
-                    item.preferredForwardBufferDuration = 10
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
+                    }
+                    // ビットレート上限とバッファ拡大は再生開始から
+                    // 少し置いてから。準備完了直後に上限を外すと
+                    // 高variantへの切替が初回表示前に走り、取得済みの
+                    // 低variantセグメントを捨てて取り直しになり得る
+                    self.uncapTask?.cancel()
+                    self.uncapTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        guard let self, !Task.isCancelled,
+                              generation == self.loadGeneration,
+                              item === self.player.currentItem else { return }
+                        if self.selectedQualityHeight == nil {
+                            item.preferredPeakBitRate = 0
+                        }
+                        item.preferredForwardBufferDuration = 10
                     }
                 case .failed:
                     self.candidateIndex += 1
@@ -447,10 +494,13 @@ final class PlayerController: ObservableObject {
         } else {
             item.preferredMaximumResolution = .zero
             // 自動画質の開始直後は低めのvariantから始めて初回フレームを
-            // 早くする（readyToPlay後に上限を外す）。上限無しだと
-            // 高ビットレートvariantの初回セグメント待ちが長くなる
-            item.preferredPeakBitRate = item.status == .readyToPlay
-                ? 0 : 800_000
+            // 早くする（再生開始後に上限を外す）。上限無しだと
+            // 高ビットレートvariantの初回セグメント待ちが長くなる。
+            // 800kbpsまで下げた回は開始が悪化した（2.7秒→3.38秒）
+            // ため1.5Mbpsへ戻す。低すぎると開始直後のvariant切替が
+            // 増える分だけ逆効果になり得る
+            item.preferredPeakBitRate = self.playbackStarted
+                ? 0 : 1_500_000
         }
     }
 
@@ -517,6 +567,12 @@ final class PlayerController: ObservableObject {
     func loadFile(url: URL, videoID: String) {
         loadGeneration += 1
         currentVideoID = videoID
+        loadStartedAt = Date()
+        resolveFinishedAt = nil
+        readyAt = nil
+        firstFrameRecorded = false
+        playbackStarted = false
+        uncapTask?.cancel()
         isLoading = false
         errorMessage = nil
         ended = false
@@ -538,6 +594,7 @@ final class PlayerController: ObservableObject {
             player.seek(to: .zero)
         }
         player.playImmediately(atRate: rate)
+        effectiveRate = rate
         isPlaying = true
     }
 
@@ -545,6 +602,18 @@ final class PlayerController: ObservableObject {
         wantsToPlay = false
         player.pause()
         isPlaying = false
+    }
+
+    /// 長押し2倍速の開始・終了。effectiveRateも合わせて更新し、
+    /// 弾幕の補間が実速度に追従できるようにする
+    func setBoosting(_ on: Bool) {
+        if on {
+            player.rate = 2.0
+            effectiveRate = 2.0
+        } else if isPlaying {
+            player.rate = rate
+            effectiveRate = rate
+        }
     }
 
     func togglePlayPause() {
@@ -559,9 +628,11 @@ final class PlayerController: ObservableObject {
     }
 
     private func applyRate() {
-        if rate != 1.0 {
-            player.rate = rate
-        }
+        // 1.0の時も必ず反映する。以前は1.0だと何もせず、
+        // 2倍速から1倍速へ戻しても実速度が2倍のまま残り得た
+        // （弾幕の補間速度と食い違ってガタつく要因にもなる）
+        player.rate = rate
+        effectiveRate = rate
     }
 
     /// SponsorBlock区間に入ったら末尾へ飛ばす
@@ -597,7 +668,7 @@ final class PlayerController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, generation == self.seekGeneration,
                       self.wantsToPlay, !self.ended else { return }
-                self.player.playImmediately(atRate: self.rate)
+                self.player.playImmediately(atRate: self.effectiveRate)
                 self.isPlaying = true
             }
         }
@@ -1612,7 +1683,10 @@ struct PlayerGestureLayer: View {
                         }
                     }
             )
-            // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効
+            // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効。
+            // 判定は100ms（250msでも遅いとの指摘）。タップは通常
+            // それより短く離れるため誤爆しにくく、移動12pt超で
+            // 開始前・開始後とも解除する
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
@@ -1620,14 +1694,18 @@ struct PlayerGestureLayer: View {
                             || abs(value.translation.height) > 12 {
                             boostTask?.cancel()
                             boostTask = nil
+                            if isBoosting {
+                                isBoosting = false
+                                controller.setBoosting(false)
+                            }
                             return
                         }
                         guard boostTask == nil, !isBoosting, !isScrubbing else { return }
                         boostTask = Task {
-                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            try? await Task.sleep(nanoseconds: 100_000_000)
                             guard !Task.isCancelled, !isScrubbing else { return }
                             isBoosting = true
-                            controller.player.rate = 2.0
+                            controller.setBoosting(true)
                         }
                     }
                     .onEnded { _ in
@@ -1635,9 +1713,7 @@ struct PlayerGestureLayer: View {
                         boostTask = nil
                         if isBoosting {
                             isBoosting = false
-                            if controller.isPlaying {
-                                controller.player.rate = controller.rate
-                            }
+                            controller.setBoosting(false)
                         }
                     }
             )
@@ -2352,7 +2428,7 @@ struct PlayerView: View {
                     .transition(.opacity.combined(with: .offset(y: -6)))
             }
         }
-        .animation(.easeOut(duration: 0.18), value: isBoosting)
+        .animation(.easeOut(duration: 0.1), value: isBoosting)
         .overlay {
             if let seekIndicator {
                 SeekRippleView(text: seekIndicator,
@@ -3649,13 +3725,14 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 起動時にmanifestホストへ事前接続しておく（DNS+TLSを先に済ませ、
     /// 初回タップ時のマニフェスト取得を往復1回分だけにする）。
     /// 応答自体は使わない。
-    static func preconnect() {
+    static func preconnect(manifestOnly: Bool = false) {
         if let url = URL(string: "https://manifest.googlevideo.com/") {
             var request = URLRequest(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 5
             session.dataTask(with: request).resume()
         }
+        if manifestOnly { return }
         // playerリクエスト先（www.youtube.com）も事前接続する。
         // URLSession.sharedの接続プールにDNS+TLS済み接続を残し、
         // 初回タップ時の解決を往復1回分だけにする
