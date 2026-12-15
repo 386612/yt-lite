@@ -691,6 +691,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 全画面中はステータスバー非表示でセーフエリアが変わるため、
     /// その場で測ると着地位置がインライン位置とずれてワープする
     @Published var portraitSafeTop: CGFloat = 0
+    /// 縦→横の遷移中か。枠の高さを16:9相当で頭打ちにし、
+    /// 映像が枠の中で上下に滑らず一体で拡大するようにする
+    /// （横→縦は現状で滑らかなため触らない）
+    @Published private(set) var fullscreenEntering = false
 
     /// 縦向き・ステータスバー表示中の上部セーフエリアを記録する
     func capturePortraitSafeTop() {
@@ -877,6 +881,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             fullscreenProgress = 0
             fullscreenDragOffset = 0
             fullscreenStartPull = 0
+            fullscreenEntering = false
             OrientationController.apply(mask: .portrait, request: .portrait)
         }
         minimizeTask?.cancel()
@@ -952,26 +957,57 @@ final class PlaybackSession: NSObject, ObservableObject,
             request = scene.interfaceOrientation == .landscapeLeft
                 ? .landscapeLeft : .landscapeRight
         }
-        // 回転要求をオーバーレイ挿入より先に出す。重い全画面ビューの
-        // 構築がメインスレッドを塞ぐと、その分だけ回転開始が遅れるため
         manualLandscapeMask = request
-        OrientationController.apply(
-            mask: auto ? [.portrait, .landscape] : request,
-            request: request)
-        isFullscreen = true
+        let mask: UIInterfaceOrientationMask =
+            auto ? [.portrait, .landscape] : request
         if alreadyLandscape {
             // 端末回転で自動で入った時は既に横向きなので補間しない
+            OrientationController.apply(mask: mask, request: request)
+            isFullscreen = true
             fullscreenProgress = 1
+            fullscreenEntering = false
+        } else if isFullscreen {
+            // 解除の回転中に再び入る場合：オーバーレイは既にあるため、
+            // 回転要求と進行度を同じタイミングで開始する（解除時と同じ）
+            fullscreenEntering = true
+            OrientationController.apply(mask: mask, request: request)
+            withAnimation(.easeInOut(duration: 0.35)) {
+                fullscreenProgress = 1
+            }
+            scheduleEnteringEnd()
         } else {
-            // オーバーレイ挿入後に進行度を進め、枠がインライン位置から
-            // 全画面へ連続して広がるようにする（回転と同程度の時間）
+            // 先にオーバーレイをインライン位置（進行度0）で挿入し、
+            // 次のフレームで回転要求と進行度アニメーションを同時に
+            // 開始する。以前は回転要求が挿入より先で、進行度も
+            // その後から始まっていたため、回転だけ先に進んで枠の
+            // 拡大が遅れて追い付き、縦→横だけ滑らかでなかった。
+            // 横→縦が滑らかなのは、オーバーレイが既にあり回転要求と
+            // 進行度が同時に始まるためで、その順序に揃える
+            fullscreenEntering = true
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                fullscreenProgress = 0
+                isFullscreen = true
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isFullscreen,
                       !self.fullscreenExiting else { return }
+                OrientationController.apply(mask: mask, request: request)
                 withAnimation(.easeInOut(duration: 0.35)) {
                     self.fullscreenProgress = 1
                 }
+                self.scheduleEnteringEnd()
             }
+        }
+    }
+
+    /// 縦→横の遷移が終わったら枠の高さの頭打ちを外す
+    private func scheduleEnteringEnd() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.isFullscreen,
+                  !self.fullscreenExiting else { return }
+            self.fullscreenEntering = false
         }
     }
 
@@ -980,6 +1016,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     func exitFullscreen() {
         guard isFullscreen, !fullscreenExiting else { return }
         fullscreenExiting = true
+        fullscreenEntering = false
         // 遷移中はオーバーレイを閉じる（縦側・横側とも）
         fullscreenTransitionCounter += 1
         // 入る時のプル量は着地位置に残さない（インライン定位置へ戻す）。
@@ -1420,8 +1457,12 @@ struct SeekBarView: View {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 14, height: 14)
+                        // 枠沿い（flushBottom）はZStackが下端揃えのため、
+                        // そのままだとつまみの中心がバーの中心より
+                        // (14-5)/2=4.5pt上にずれる。バー中心に合わせる
                         .offset(x: min(max(width * fraction - 7, 0),
-                                       width - 14))
+                                       width - 14),
+                                y: flushBottom ? 4.5 : 0)
                 }
             }
             // frameの既定alignmentは.centerのため、指定しないと
