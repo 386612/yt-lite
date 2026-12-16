@@ -44,6 +44,10 @@ struct MusicView: View {
     @State private var likedIDs: Set<String> = []
     @State private var recentTracks: [MusicItem] = []
     @State private var musicSearchHistory: [String] = []
+    @State private var showLyrics = false
+    @State private var lyricsCache: [String: MusicLyrics] = [:]
+    @State private var lyricsLoadingID: String?
+    @State private var lyricsFailedIDs: Set<String> = []
     @State private var sleepMinutes = 0
     @State private var sleepTask: Task<Void, Never>?
 
@@ -118,6 +122,11 @@ struct MusicView: View {
                     didLoadHome = true
                     Task { await loadHome() }
                 }
+            }
+        }
+        .onChange(of: session.currentVideo?.id) { _, _ in
+            if showLyrics, let track = currentTrack {
+                loadLyrics(track)
             }
         }
         .onChange(of: player.ended) { _, ended in
@@ -335,7 +344,8 @@ struct MusicView: View {
             open(item, siblings: items)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
-                CachedImage(url: item.thumbnailURL, maxPixelSize: 544)
+                CachedImage(url: artwork(item.thumbnailURL, size: 720),
+                            maxPixelSize: 720)
                     .frame(width: 150, height: 150)
                     .background(Color(white: 0.15))
                     .cornerRadius(12)
@@ -509,8 +519,10 @@ struct MusicView: View {
                                  siblings: [])
                         } label: {
                             HStack(spacing: 12) {
-                                CachedImage(url: playlist.thumbnailURL,
-                                            maxPixelSize: 256)
+                                CachedImage(
+                                    url: artwork(playlist.thumbnailURL,
+                                                 size: 256),
+                                    maxPixelSize: 256)
                                     .frame(width: 56, height: 56)
                                     .background(Color(white: 0.15))
                                     .cornerRadius(6)
@@ -547,7 +559,8 @@ struct MusicView: View {
     private func listView(_ list: MusicItem) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
-                CachedImage(url: list.thumbnailURL, maxPixelSize: 544)
+                CachedImage(url: artwork(list.thumbnailURL, size: 544),
+                            maxPixelSize: 544)
                     .frame(width: 110, height: 110)
                     .background(Color(white: 0.15))
                     .cornerRadius(8)
@@ -626,7 +639,8 @@ struct MusicView: View {
             open(item, siblings: siblings)
           } label: {
             HStack(spacing: 12) {
-                CachedImage(url: item.thumbnailURL, maxPixelSize: 256)
+                CachedImage(url: artwork(item.thumbnailURL, size: 256),
+                            maxPixelSize: 256)
                     .frame(width: 52, height: 52)
                     .background(Color(white: 0.15))
                     .cornerRadius(6)
@@ -704,7 +718,8 @@ struct MusicView: View {
     private var nowPlayingBar: some View {
         let track = currentTrack
         return HStack(spacing: 10) {
-            CachedImage(url: track?.thumbnailURL, maxPixelSize: 256)
+            CachedImage(url: artwork(track?.thumbnailURL, size: 256),
+                        maxPixelSize: 256)
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
                 .clipped()
@@ -763,8 +778,12 @@ struct MusicView: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
 
+            if showLyrics {
+                lyricsView(track)
+            } else {
             Spacer()
-            CachedImage(url: track.thumbnailURL, maxPixelSize: 1080)
+            CachedImage(url: artwork(track.thumbnailURL, size: 1080),
+                            maxPixelSize: 1080)
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: 340)
                 .background(Color(white: 0.15))
@@ -776,6 +795,7 @@ struct MusicView: View {
                            value: player.isPlaying)
                 .padding(.horizontal, 28)
             Spacer()
+            }
 
             VStack(spacing: 4) {
                 Text(track.title)
@@ -850,6 +870,14 @@ struct MusicView: View {
                                          ? YTColor.red : .gray)
                         .frame(maxWidth: .infinity)
                 }
+                Button {
+                    showLyrics.toggle()
+                    if showLyrics { loadLyrics(track) }
+                } label: {
+                    Image(systemName: "quote.bubble")
+                        .foregroundColor(showLyrics ? YTColor.red : .gray)
+                        .frame(maxWidth: .infinity)
+                }
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
@@ -916,6 +944,37 @@ struct MusicView: View {
 
     // MARK: - キュー／補助
 
+    @ViewBuilder
+    private func lyricsView(_ track: VideoItem) -> some View {
+        if let lyrics = lyricsCache[track.id] {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text(lyrics.text)
+                        .font(.body)
+                        .foregroundColor(.white)
+                        .lineSpacing(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let footer = lyrics.footer {
+                        Text(footer)
+                            .font(.caption).foregroundColor(.gray)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 20)
+            }
+            .frame(maxHeight: .infinity)
+        } else if lyricsFailedIDs.contains(track.id) {
+            Spacer()
+            Text("歌詞がありません")
+                .font(.footnote).foregroundColor(.gray)
+            Spacer()
+        } else {
+            Spacer()
+            ProgressView().tint(.white)
+            Spacer()
+        }
+    }
+
     private var queueView: some View {
         NavigationStack {
             List {
@@ -926,8 +985,9 @@ struct MusicView: View {
                         showQueue = false
                     } label: {
                         HStack(spacing: 12) {
-                            CachedImage(url: video.thumbnailURL,
-                                        maxPixelSize: 256)
+                            CachedImage(
+                                url: artwork(video.thumbnailURL, size: 256),
+                                maxPixelSize: 256)
                                 .frame(width: 44, height: 44)
                                 .background(Color(white: 0.15))
                                 .cornerRadius(6)
@@ -1113,6 +1173,68 @@ struct MusicView: View {
         recentTracks = Array(recentTracks.prefix(20))
         if let data = try? JSONEncoder().encode(recentTracks) {
             UserDefaults.standard.set(data, forKey: Self.recentKey)
+        }
+    }
+
+    /// Musicの画像URLは応答時点で小さい寸法指定になっている
+    /// （検索の曲行は120px、棚は544px。2026-12-17 VM実測）ため、
+    /// そのまま表示するとRetinaでぼやける。googleusercontent系は
+    /// 末尾の寸法指定（=w120-h120-p-l90-rj等）を表示寸法×3程度へ
+    /// 書き換えて取り直す（1080px指定が通ることも実測済み）。
+    /// i.ytimg系は大きい表示の時だけmaxresdefaultへ寄せる
+    private func artwork(_ url: URL?, size: Int) -> URL? {
+        guard let url else { return nil }
+        var text = url.absoluteString
+        if text.contains("googleusercontent.com") {
+            guard let equal = text.lastIndex(of: "="),
+                  !text[text.index(after: equal)...].contains("/") else {
+                return URL(string: text + "=w\(size)-h\(size)-l90-rj")
+            }
+            let head = String(text[...equal])
+            let parts = text[text.index(after: equal)...]
+                .split(separator: "-").map { part -> String in
+                    let part = String(part)
+                    let digits = part.dropFirst()
+                    guard let first = part.first,
+                          "whs".contains(first),
+                          !digits.isEmpty,
+                          digits.allSatisfy(\.isNumber) else {
+                        return part
+                    }
+                    return "\(first)\(size)"
+                }
+            return URL(string: head + parts.joined(separator: "-"))
+        }
+        if size >= 480, text.contains("i.ytimg.com/vi/") {
+            for name in ["hqdefault", "mqdefault", "sddefault",
+                         "hq720", "default"] {
+                if let range = text.range(of: "/\(name).jpg") {
+                    text.replaceSubrange(range, with: "/maxresdefault.jpg")
+                    if let query = text.firstIndex(of: "?") {
+                        text = String(text[..<query])
+                    }
+                    break
+                }
+            }
+            return URL(string: text)
+        }
+        return url
+    }
+
+    private func loadLyrics(_ track: VideoItem) {
+        let id = track.id
+        guard lyricsCache[id] == nil,
+              !lyricsFailedIDs.contains(id),
+              lyricsLoadingID != id else { return }
+        lyricsLoadingID = id
+        Task {
+            let result = await api.lyrics(videoID: id)
+            if let result {
+                lyricsCache[id] = result
+            } else {
+                lyricsFailedIDs.insert(id)
+            }
+            if lyricsLoadingID == id { lyricsLoadingID = nil }
         }
     }
 
@@ -1317,6 +1439,11 @@ struct MusicItem: Identifiable, Hashable, Codable {
     }
 }
 
+struct MusicLyrics {
+    var text: String
+    var footer: String?
+}
+
 struct MusicShelf: Identifiable {
     var id: String { title }
     var title: String
@@ -1367,6 +1494,40 @@ struct MusicAPI {
         return items.sorted {
             ($0.videoID == nil ? 1 : 0) < ($1.videoID == nil ? 1 : 0)
         }
+    }
+
+    /// 公式歌詞。next応答の歌詞タブ（browseIdがMPLYt…）を
+    /// browseするとmusicDescriptionShelfRendererに本文と
+    /// 提供元（Musixmatch等）が入る（ゲスト取得可、2026-12-17
+    /// VM実測）。同期歌詞ではなくプレーンテキストのみ。
+    /// 歌詞が無い曲はnil
+    func lyrics(videoID: String) async -> MusicLyrics? {
+        guard let next = try? await post(
+            "next", body: ["videoId": videoID, "isAudioOnly": true])
+        else { return nil }
+        var browseID: String?
+        Self.walk(next) { dict in
+            if browseID == nil,
+               let id = dict["browseId"] as? String,
+               id.hasPrefix("MPLYt") {
+                browseID = id
+            }
+        }
+        guard let browseID,
+              let json = try? await post(
+                "browse", body: ["browseId": browseID])
+        else { return nil }
+        var result: MusicLyrics?
+        Self.walk(json) { dict in
+            guard result == nil,
+                  let shelf = dict["musicDescriptionShelfRenderer"]
+                      as? [String: Any],
+                  let body = Self.text(shelf["description"])
+            else { return }
+            result = MusicLyrics(text: body,
+                                 footer: Self.text(shelf["footer"]))
+        }
+        return result
     }
 
     func tracks(browseID: String) async -> [MusicItem] {
