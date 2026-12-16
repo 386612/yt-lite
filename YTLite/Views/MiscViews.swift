@@ -952,6 +952,7 @@ struct MyPageView: View {
     @State private var path: [Route] = []
     @State private var account: AccountInfo?
     @State private var historyPreview: [VideoItem] = []
+    @State private var historyLoading = true
     @State private var showSettings = false
     @State private var alertMessage: String?
 
@@ -1081,7 +1082,33 @@ struct MyPageView: View {
             }
             .padding(.horizontal, 16)
 
-            if historyPreview.isEmpty {
+            if historyPreview.isEmpty, historyLoading {
+                // 履歴プレビュー（横スクロールのカード）と同じ寸法の
+                // スケルトン。取得完了時のレイアウト跳ねを小さくする
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 4) {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(YTColor.placeholder)
+                                    .frame(width: 160, height: 90)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(YTColor.placeholder)
+                                    .frame(width: 160, height: 14)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(YTColor.placeholder)
+                                    .frame(width: 120, height: 14)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(YTColor.placeholder)
+                                    .frame(width: 90, height: 11)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            } else if historyPreview.isEmpty {
                 Text("履歴がありません")
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
@@ -1203,6 +1230,9 @@ struct MyPageView: View {
     }
 
     private func loadAccount() async {
+        if Settings.isLoggedIn, historyPreview.isEmpty {
+            historyLoading = true
+        }
         account = await api.account()
         if Settings.isLoggedIn {
             if let page = try? await api.history() {
@@ -1211,6 +1241,7 @@ struct MyPageView: View {
         } else {
             historyPreview = []
         }
+        historyLoading = false
     }
 }
 
