@@ -599,6 +599,12 @@ private struct ShortPageView: View {
                 }
             }
             .frame(height: scrubFraction != nil ? 5 : 2.5)
+            // つまみ中心をバー中心に合わせると下半分（3.5pt）が
+            // ページ下端からはみ出して見切れるため、操作中だけ
+            // バーごと持ち上げてつまみ全体を枠内に収める
+            .offset(y: scrubFraction != nil ? -3.5 : 0)
+            .animation(.easeOut(duration: 0.15),
+                       value: scrubFraction != nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .bottomLeading)
             .contentShape(Rectangle())

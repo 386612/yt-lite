@@ -179,8 +179,14 @@ struct HomeView: View {
             }
             .refreshable { await load(forceReplace: true) }
             .onChange(of: scrollTopSignal) { _, _ in
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo("home-top", anchor: .top)
+                // 別ページを開いた状態でタブを押したらまずルートへ
+                // 戻る（マイページと同じ公式方式）
+                if !path.isEmpty {
+                    path = []
+                } else {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo("home-top", anchor: .top)
+                    }
                 }
             }
             }

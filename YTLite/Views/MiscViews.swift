@@ -209,8 +209,14 @@ struct SubscriptionsView: View {
             }
             .refreshable { await load() }
             .onChange(of: scrollTopSignal) { _, _ in
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo("subs-top", anchor: .top)
+                // 別ページを開いた状態でタブを押したらまずルートへ
+                // 戻る（マイページと同じ公式方式）
+                if !path.isEmpty {
+                    path = []
+                } else {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo("subs-top", anchor: .top)
+                    }
                 }
             }
             }
@@ -613,8 +619,14 @@ struct HistoryView: View {
         isLoading = true
         errorMessage = nil
         continuation = nil
-        // ローカル分は即表示、サーバー履歴で裏更新
-        videos = merged(serverVideos: [])
+        // ローカル分は即表示、サーバー履歴で裏更新。
+        // ただし更新時（既に表示中）にローカル分だけへ戻すと
+        // サーバー分が一瞬消えて一覧が急に変わるため、
+        // 初回表示の時だけ即表示し、更新時は新着が来るまで
+        // 現在の一覧をそのまま残す
+        if videos.isEmpty {
+            videos = merged(serverVideos: [])
+        }
         do {
             let page = try await api.history()
             videos = merged(serverVideos: page.videos)
@@ -957,8 +969,16 @@ struct MyPageView: View {
                 .padding(.bottom, 24)
             }
             .onChange(of: scrollTopSignal) { _, _ in
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo("mypage-top", anchor: .top)
+                // 別ページ（履歴等）を開いた状態でマイページタブを
+                // 押したら、公式同様まずマイページへ戻る。
+                // 以前は裏のルート画面だけスクロールしていて
+                // 戻らなかった
+                if !path.isEmpty {
+                    path = []
+                } else {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo("mypage-top", anchor: .top)
+                    }
                 }
             }
             }

@@ -2012,6 +2012,11 @@ struct SeekBarView: View {
                                 y: flushBottom ? 4.5 : 0)
                 }
             }
+            // 枠沿いではつまみ中心をバー中心に合わせると下半分
+            // （4.5pt）がプレーヤー枠からはみ出し、clipShapeと
+            // 下のコンテンツに隠れて見切れる。操作中だけバーごと
+            // 持ち上げ、つまみ全体を枠内に収める
+            .offset(y: flushBottom && isScrubbing ? -4.5 : 0)
             // frameの既定alignmentは.centerのため、指定しないと
             // 枠沿い指定でもバーが24pt帯の中央に置かれ、オーバーレイ
             // 表示時だけ枠下端から浮いた前の位置に戻って見えていた
@@ -2299,8 +2304,12 @@ struct PlayerView: View {
             // 全画面中は敷かない：横→縦でオーバーレイが外れる瞬間に
             // サムネイルが一瞬見えていた。遷移直後だけ短時間敷き、
             // 映像と同じ16:9の範囲に収める（枠全体に広げると
-            // 黒帯部分にサムネイルがはみ出して見える）
-            if controller.isLoading || session.pageDragProgress > 0
+            // 黒帯部分にサムネイルがはみ出して見える）。
+            // 最小化の進行度では敷かない：再生中のレイヤーは
+            // フレームを持ち続けるため不要で、敷くと16:9でない
+            // 動画の黒帯部分にサムネイルが入り、差し替え後に
+            // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
+            if controller.isLoading
                 || session.openProgress < 1 || transitionUnderlay,
                let thumb = session.currentVideo?.thumbnailURL {
                 GeometryReader { geo in
@@ -2594,13 +2603,29 @@ struct PlayerView: View {
         // 見た目約7ptからミニの12ptへ急に丸くなっていた）
         .clipShape(RoundedRectangle(
             cornerRadius: dragProgress * 12 / max(playerScale, 0.01)))
+        // ミニプレーヤーの白い縁取りも進行度で育てて繋げる
+        // （差し替えの瞬間に縁取りが急に現れないようにする。
+        // 線幅は縮小前の座標系なので倍率で割る）
+        .overlay {
+            RoundedRectangle(
+                cornerRadius: dragProgress * 12 / max(playerScale, 0.01))
+                .stroke(Color.white.opacity(0.18 * Double(dragProgress)),
+                        lineWidth: 1 / max(playerScale, 0.01))
+                .allowsHitTesting(false)
+        }
         // 最小化は上端基準で縮小、上プル拡大は下端基準
         // （下は変えずに上と左右が大きくなる、公式方式）
         .scaleEffect(playerScale,
                      anchor: dragProgress > 0 ? .top : .bottom)
         .offset(x: playerOffsetX, y: playerOffsetY)
-        // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる
-        .shadow(color: .black.opacity(0.6 * Double(dragProgress)),
+        // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる。
+        // 差し替え直前（miniRevealed）はミニ側の影が同じ位置に
+        // 重なるため、こちらは消して二重の影で上下が一瞬
+        // 黒くならないようにする（影の形・位置は同じなので
+        // 切り替わり自体は見えない）
+        .shadow(color: .black.opacity(
+                    session.miniRevealed
+                        ? 0 : 0.6 * Double(dragProgress)),
                 radius: 12 * dragProgress,
                 y: 4 * dragProgress)
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
@@ -3670,14 +3695,24 @@ struct MiniPlayerView: View {
                         Color.black
                         if showThumbnailUnderlay,
                            let thumb = video.thumbnailURL {
+                            // 枠寸法を固定する。寸法指定なしだと
+                            // サムネイルの縦横比（4:3等）で下敷きが
+                            // 枠より高くなり、挿入・除去のたびに
+                            // 枠の高さが揺れて上下に黒い帯が
+                            // 一瞬出て見える余地があった
                             CachedImage(url: thumb, maxPixelSize: 720)
+                                .frame(width: 240, height: 240 * 9.0 / 16.0)
                                 .clipped()
+                                .transition(.opacity)
                         }
                         PlayerLayerView(player: controller.player) { layer in
                             session.registerPiPLayer(layer)
                         }
                     }
-                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    // 高さは遷移側の着地サイズ（幅240の16:9）と
+                    // 寸法固定で一致させる。aspectRatio任せだと
+                    // 子（下敷き等）の寸法で高さが揺れる余地がある
+                    .frame(width: 240, height: 240 * 9.0 / 16.0)
 
                     HStack {
                         Button { controller.togglePlayPause() } label: {
@@ -3748,7 +3783,12 @@ struct MiniPlayerView: View {
                 showThumbnailUnderlay = true
                 Task {
                     try? await Task.sleep(nanoseconds: 500_000_000)
-                    showThumbnailUnderlay = false
+                    // いきなり外すと黒帯部分のサムネイルが
+                    // 急に黒へ切り替わって目立つため、映像へ
+                    // 溶けるようフェードアウトする
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        showThumbnailUnderlay = false
+                    }
                 }
             }
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
