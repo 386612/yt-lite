@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
-/// 左上のロゴ（または戻る）で通常UIへ戻る。
+/// 左上のロゴタップで通常UIへ戻る。
 /// データはWEB_REMIX文脈（music.youtube.com）のInnerTube、
 /// 再生は既存のPlaybackSession／PlayerControllerを流用する
 /// （動画ページは開かず、Music内の再生バー／再生画面で操作）。
@@ -70,7 +70,9 @@ struct MusicView: View {
             if currentTrack != nil, !showNowPlaying {
                 nowPlayingBar
                     .padding(.horizontal, 8)
-                    .padding(.bottom, 64)
+                    // タブバー高さ51＋隙間8（タブバーをYTLite側と
+                    // 同じ高さにしたため、従来の64から詰める）
+                    .padding(.bottom, 59)
             }
             if showNowPlaying, let track = currentTrack {
                 nowPlayingView(track)
@@ -99,8 +101,15 @@ struct MusicView: View {
 
     // MARK: - ヘッダー／タブ
 
+    /// 高さはYTLite側ホーム上部バー（HomeView.topBar）と揃える。
+    /// あちらは最大28pt（アバター）＋上下padding 8ずつで44pt。
+    /// こちらもロゴ円を28ptにし、検索アイコンに36pt枠を付けず
+    /// title3のまま、上下padding 8で同じ44ptにする
+    /// （従来は円30＋検索枠36＋上下10で56ptあり、切り替え時に
+    /// タイトルの位置がずれていた）。
+    /// 戻るのは左上ロゴタップのみ（「YTLiteへ」ボタンは置かない）
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 18) {
             Button {
                 if openedList != nil {
                     openedList = nil
@@ -109,12 +118,12 @@ struct MusicView: View {
                     isPresented = false
                 }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     ZStack {
                         Circle().fill(YTColor.red)
-                            .frame(width: 30, height: 30)
+                            .frame(width: 28, height: 28)
                         Image(systemName: "play.fill")
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                             .foregroundColor(.white)
                             .offset(x: 1)
                     }
@@ -134,56 +143,60 @@ struct MusicView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.title3)
                         .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
-                }
-            }
-            Button {
-                isPresented = false
-            } label: {
-                Text("YTLiteへ")
-                    .font(.footnote.bold())
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(Color.white)
-                    .cornerRadius(16)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(Array([(0, "house.fill", "ホーム"),
-                           (1, "safari.fill", "探す"),
-                           (2, "music.note.list", "ライブラリ")]
-                            .enumerated()),
-                    id: \.offset) { _, entry in
-                let (index, icon, label) = entry
-                Button {
-                    openedList = nil
-                    openedTracks = []
-                    tab = index
-                    if index == 2 {
-                        Task { await loadLibrary() }
-                    }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: icon)
-                            .font(.system(size: 20))
-                        Text(label).font(.system(size: 10))
-                    }
-                    .foregroundColor(tab == index && openedList == nil
-                                     ? .white : .gray)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .background(Color(white: 0.08))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    /// 高さはYTLite側タブバー（RootView.classicTabBar）と揃える。
+    /// あちらは区切り線1＋アイコン枠28＋間隔2＋ラベル10pt＋
+    /// 上padding 6・下2で51pt。こちらも同じ寸法にし、背景は
+    /// ホームインジケータ側まで伸ばす（従来は間隔3＋上下8で
+    /// 約55ptあり、背景もセーフエリア下端で切れていた）
+    private var tabBar: some View {
+        VStack(spacing: 0) {
+            Divider().overlay(Color.white.opacity(0.18))
+            HStack(spacing: 0) {
+                ForEach(Array([(0, "house.fill", "ホーム"),
+                               (1, "safari.fill", "探す"),
+                               (2, "music.note.list", "ライブラリ")]
+                                .enumerated()),
+                        id: \.offset) { _, entry in
+                    let (index, icon, label) = entry
+                    Button {
+                        openedList = nil
+                        openedTracks = []
+                        tab = index
+                        if index == 2 {
+                            Task { await loadLibrary() }
+                        }
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: icon)
+                                .font(.system(size: 20))
+                                .frame(height: 28)
+                            Text(label)
+                                .font(.system(size: 10))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(tab == index && openedList == nil
+                                         ? .white : .gray)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .background {
+            Color(white: 0.08)
+                .ignoresSafeArea(edges: .bottom)
+        }
     }
 
     // MARK: - ホーム
