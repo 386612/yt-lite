@@ -1866,10 +1866,12 @@ final class PlaybackSession: NSObject, ObservableObject,
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var zoomed: Bool = false
+    var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
+        onLayerReady?(view.playerLayer)
         view.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
         // 背景は透明にし、下に敷いた黒／サムネイルを見せる。
         // レイヤー自体が黒いと、差し替え直後の初回フレーム待ちが
