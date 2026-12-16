@@ -71,6 +71,17 @@ final class PlayerController: ObservableObject {
     private var statusObservation: NSKeyValueObservation?
     private var candidates: [InnerTube.StreamCandidate] = []
     private var attempts: [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
+    /// 直接取得が403等で弾かれたら、しばらく中継優先に戻す。
+    /// 毎動画で直接取得の失敗待ちを繰り返さないため。
+    /// メイン／ショートで共有するのでstatic（全てMainActor上）
+    private static var directBlockedUntil = Date.distantPast
+    private static var directBlocked: Bool {
+        Date() < directBlockedUntil
+    }
+    /// 現在試している取得経路（再生開始診断の表示用）
+    private var currentAttemptProxied = true
+    /// 取得経路の切替で再生位置を失わないための復帰位置
+    private var pendingResumeTime: Double = 0
     private var streamLoader: StreamProxyLoader?
     private var lastLoaderStatus: String = ""
     private var candidateIndex = 0
@@ -131,8 +142,12 @@ final class PlayerController: ObservableObject {
                 self.prefetched[videoID] = resolution
                 self.prefetchedAt[videoID] = Date()
                 // 解決だけでなくマニフェスト→variant→初回セグメント
-                // まで温めておく（タップ時の往復を減らす）
-                if let candidate = resolution.candidates.first {
+                // まで温めておく（タップ時の往復を減らす）。
+                // ただし直接取得が使える間は中継キャッシュを使わない
+                // ので、温める通信が無駄になる。直接取得が弾かれて
+                // 中継優先の時だけ温める
+                if Self.directBlocked,
+                   let candidate = resolution.candidates.first {
                     StreamProxyLoader.warmUp(
                         url: candidate.url,
                         userAgent: candidate.userAgent,
@@ -189,9 +204,10 @@ final class PlayerController: ObservableObject {
                     } ?? 0
                     Settings.playbackDebug = String(
                         format: "タップ→再生開始 %.2f秒"
-                            + "（解決%.2f秒/準備%.2f秒）/ 解決: %@",
+                            + "（解決%.2f秒/準備%.2f秒・%@）/ 解決: %@",
                         Date().timeIntervalSince(self.loadStartedAt),
                         resolveSec, readySec,
+                        self.currentAttemptProxied ? "中継" : "直接",
                         self.resolveTiming)
                 }
                 if playing != self.isPlaying {
@@ -341,8 +357,21 @@ final class PlayerController: ObservableObject {
                 return
             }
             candidates = urls
-            // プロキシ経由を全部試してから、直fetchも試す
-            attempts = urls.map { ($0, true) } + urls.map { ($0, false) }
+            pendingResumeTime = 0
+            // 候補ごとに直接取得を先に試し、403等で失敗したら
+            // 同じ候補をプロキシ中継で取り直す。直接取得は
+            // 中継の往復・書き換えが無い分だけ開始が早い想定で、
+            // 弾かれる環境では失敗を覚えて30分中継優先に戻す
+            // （下のstartCandidate参照）
+            if Self.directBlocked {
+                attempts = urls.map { ($0, true) }
+            } else {
+                attempts = urls.flatMap {
+                    candidate -> [(candidate: InnerTube.StreamCandidate,
+                                   proxied: Bool)] in
+                    [(candidate, false), (candidate, true)]
+                }
+            }
             // まず再生開始を走らせる。字幕取得・SponsorBlockの
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
@@ -387,9 +416,10 @@ final class PlayerController: ObservableObject {
             return
         }
         let attempt = attempts[candidateIndex]
+        currentAttemptProxied = attempt.proxied
         let asset: AVURLAsset
         if attempt.proxied {
-            // AVPlayer 直fetchだと googlevideo に弾かれるため、
+            // 直接取得が403等で弾かれた場合の受け皿。
             // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
             let loader = StreamProxyLoader()
             loader.userAgent = attempt.candidate.userAgent
@@ -428,11 +458,22 @@ final class PlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.readyAt = Date()
+                    if !attempt.proxied {
+                        // 直接取得が通ったので中継優先の記憶を消す
+                        Self.directBlockedUntil = .distantPast
+                    }
                     Settings.playbackDebug = String(
-                        format: "タップ→準備完了 %.2f秒 / 解決: %@",
+                        format: "タップ→準備完了 %.2f秒（%@）/ 解決: %@",
                         Date().timeIntervalSince(self.loadStartedAt),
+                        attempt.proxied ? "中継" : "直接",
                         self.resolveTiming)
                     self.errorMessage = nil
+                    if self.pendingResumeTime > 1 {
+                        // 取得経路の切替で頭に戻らないよう位置を復帰
+                        let resume = self.pendingResumeTime
+                        self.pendingResumeTime = 0
+                        self.seek(to: resume)
+                    }
                     // playImmediatelyはアイテム準備前に呼ぶと開始要求が
                     // 失われることがある（automaticallyWaits=false時）。
                     // 準備完了時点で再生意図があれば確実に開始する
@@ -455,6 +496,15 @@ final class PlayerController: ObservableObject {
                         item.preferredForwardBufferDuration = 10
                     }
                 case .failed:
+                    if !attempt.proxied {
+                        // 直接取得が弾かれた（403等）。次からは
+                        // 30分中継優先にして失敗待ちを繰り返さない
+                        Self.directBlockedUntil =
+                            Date().addingTimeInterval(30 * 60)
+                    }
+                    if self.currentTime > 1 {
+                        self.pendingResumeTime = self.currentTime
+                    }
                     self.candidateIndex += 1
                     if self.candidateIndex < self.attempts.count {
                         self.startCandidate(autoplay: autoplay, generation: generation)
@@ -474,13 +524,25 @@ final class PlayerController: ObservableObject {
         }
         player.replaceCurrentItem(with: item)
         if autoplay, wantsToPlay { play() }
-        // 一定時間 readyToPlay にならなければ次の候補を試す
+        // 一定時間 readyToPlay にならなければ次の候補を試す。
+        // 直接取得は失敗（403等）なら即failedになる想定だが、
+        // 応答が返らない形で詰まると切替が遅れるため、
+        // 中継より短めに切って中継へ回す
         Task {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(
+                nanoseconds: attempt.proxied
+                    ? 4_000_000_000 : 2_500_000_000)
             guard generation == loadGeneration,
                   item === player.currentItem,
                   item.status != .readyToPlay,
                   candidateIndex + 1 < attempts.count else { return }
+            if !attempt.proxied {
+                Self.directBlockedUntil =
+                    Date().addingTimeInterval(30 * 60)
+            }
+            if currentTime > 1 {
+                pendingResumeTime = currentTime
+            }
             candidateIndex += 1
             startCandidate(autoplay: autoplay, generation: generation)
         }
