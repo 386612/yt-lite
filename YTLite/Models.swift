@@ -144,10 +144,22 @@ enum Settings {
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
 
-    /// 履歴の一時停止（ローカル表示制御。サーバー側の記録停止は未対応）
+    /// 履歴の一時停止（ONの間はローカル記録もサーバー送信もしない）
     static var historyPaused: Bool {
         get { UserDefaults.standard.bool(forKey: historyPausedKey) }
         set { UserDefaults.standard.set(newValue, forKey: historyPausedKey) }
+    }
+
+    /// サーバー履歴への記録（デフォルトON）。再生自体はVISIONOS
+    /// ゲストのままでも、ログイン認証付きの視聴記録
+    /// （videostats）を送ってYouTube側の履歴に残す。
+    /// 未ログイン時と履歴一時停止中は送らない
+    static var serverHistoryEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.serverHistory") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.serverHistory")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.serverHistory") }
     }
 
     /// ローカルで非表示にした履歴動画ID

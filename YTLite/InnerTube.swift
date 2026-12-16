@@ -69,9 +69,19 @@ enum InnerTube {
         var resolveError: ResolveError
     }
 
+    /// 視聴記録（サーバー履歴）送信用のURL。player応答の
+    /// playbackTrackingから取る。再生候補がVISIONOSゲストでも、
+    /// このURLへログイン認証付きでGETするとアカウントの
+    /// 履歴に残る（yt-dlp --mark-watched / Playletと同じ方式）
+    struct PlaybackTracking {
+        var playbackURL: URL? = nil
+        var watchtimeURL: URL? = nil
+    }
+
     struct PlaybackResolution {
         var candidates: [StreamCandidate] = []
         var info: PlaybackInfo? = nil
+        var tracking: PlaybackTracking? = nil
         var error: Error? = nil
         /// 候補解決の所要時間診断（再生開始が遅い時の切り分け用）
         var timing: String = ""
@@ -215,6 +225,9 @@ enum InnerTube {
                     if collectInfo, pair.0 == .visionOS,
                        resolution.info == nil {
                         resolution.info = parsePlaybackInfo(json)
+                    }
+                    if resolution.tracking == nil {
+                        resolution.tracking = parsePlaybackTracking(json)
                     }
                     resolution.candidates.append(StreamCandidate(
                         url: url, userAgent: pair.0.userAgent,
@@ -636,11 +649,103 @@ enum InnerTube {
     // MARK: - player 取得
 
     /// cpn（client playback nonce）: 公式クライアントが再生ごとに送る
-    /// 16文字のランダム文字列。
-    private static func makeCPN() -> String {
+    /// 16文字のランダム文字列。視聴記録のplayback/watchtimeでも
+    /// 同じcpnを使い回すため、プレーヤー側からも生成できるようにする
+    static func makeCPN() -> String {
         let alphabet = Array(
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
         return String((0..<16).map { _ in alphabet.randomElement()! })
+    }
+
+    // MARK: - 視聴記録（サーバー履歴）
+
+    private static func parsePlaybackTracking(
+        _ json: [String: Any]) -> PlaybackTracking? {
+        guard let tracking = json["playbackTracking"] as? [String: Any]
+        else { return nil }
+        func baseURL(_ key: String) -> URL? {
+            guard let node = tracking[key] as? [String: Any],
+                  let text = node["baseUrl"] as? String else { return nil }
+            return URL(string: text)
+        }
+        let result = PlaybackTracking(
+            playbackURL: baseURL("videostatsPlaybackUrl"),
+            watchtimeURL: baseURL("videostatsWatchtimeUrl"))
+        return result.playbackURL == nil && result.watchtimeURL == nil
+            ? nil : result
+    }
+
+    /// 視聴記録を1回送る。isWatchtime=false は再生開始の記録
+    /// （履歴に載る）、true は視聴位置の記録（途中までの進捗）。
+    /// 再生候補がVISIONOSゲストでも、ここへログイン認証を付ける
+    /// ことでアカウントの履歴に残す。Cookie認証（WEB文脈）を
+    /// 優先し、無ければデバイスコードのOAuth（TV文脈）を使う。
+    /// 失敗しても再生には影響させない（呼び出し側は結果を見ない）
+    static func reportWatchHistory(tracking: PlaybackTracking,
+                                   cpn: String,
+                                   currentTime: Double,
+                                   segmentStart: Double,
+                                   isWatchtime: Bool,
+                                   isFinal: Bool) async {
+        guard Settings.serverHistoryEnabled, !Settings.historyPaused,
+              Settings.isLoggedIn,
+              let base = isWatchtime ? tracking.watchtimeURL
+                  : tracking.playbackURL
+        else { return }
+        // s.youtube.com は www.youtube.com へ寄せる（Playlet方式。
+        // 認証ヘッダーのoriginと揃える）
+        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        if components?.host == "s.youtube.com" {
+            components?.host = "www.youtube.com"
+        }
+        var items = (components?.queryItems ?? []).filter {
+            !["ver", "cpn", "cmt", "st", "et", "final", "c", "cver", "cbrver"]
+                .contains($0.name)
+        }
+        let timeText = String(format: "%.3f", max(currentTime, 0))
+        items.append(URLQueryItem(name: "ver", value: "2"))
+        items.append(URLQueryItem(name: "cpn", value: cpn))
+        items.append(URLQueryItem(name: "cmt", value: timeText))
+        if isWatchtime {
+            items.append(URLQueryItem(
+                name: "st",
+                value: String(format: "%.3f", max(segmentStart, 0))))
+            items.append(URLQueryItem(name: "et", value: timeText))
+        }
+        if isFinal {
+            items.append(URLQueryItem(name: "final", value: "1"))
+        }
+        components?.queryItems = items
+        guard let url = components?.url else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let usedCookie = Auth.applyCookie(to: &request)
+        if usedCookie {
+            request.setValue(Client.web.userAgent,
+                             forHTTPHeaderField: "User-Agent")
+            // クライアント文脈は認証方式に合わせる。元のURLの
+            // c=VISIONOS のままだと認証と文脈が食い違う
+            appendClientParams(&components, client: .web)
+        } else {
+            guard await Auth.applyAsync(to: &request) else { return }
+            request.setValue(Client.tv.userAgent,
+                             forHTTPHeaderField: "User-Agent")
+            appendClientParams(&components, client: .tv)
+        }
+        if let finalURL = components?.url {
+            request.url = finalURL
+        }
+        _ = try? await URLSession.shared.data(for: request)
+    }
+
+    private static func appendClientParams(
+        _ components: inout URLComponents?, client: Client) {
+        var items = components?.queryItems ?? []
+        items.append(URLQueryItem(name: "c", value: client.clientName))
+        items.append(URLQueryItem(name: "cver", value: client.clientVersion))
+        items.append(URLQueryItem(name: "cbrver", value: client.clientVersion))
+        components?.queryItems = items
     }
 
     private static func fetchPlayerJSON(

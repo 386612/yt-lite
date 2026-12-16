@@ -1248,6 +1248,7 @@ struct SettingsSheetView: View {
     @State private var downloadQuality = Settings.downloadQuality
     // 履歴
     @State private var recordHistory = !Settings.historyPaused
+    @State private var serverHistory = Settings.serverHistoryEnabled
     @State private var confirmClearHistory = false
     @State private var confirmClearCache = false
     @State private var cacheSizeText = ""
@@ -1561,11 +1562,16 @@ struct SettingsSheetView: View {
     // MARK: 履歴とプライバシー
 
     private var historySection: some View {
-        Section("履歴とプライバシー") {
+        Section {
             Toggle("視聴履歴を記録", isOn: $recordHistory)
                 .onChange(of: recordHistory) { _, value in
                     Settings.historyPaused = !value
                     onChange()
+                }
+            Toggle("サーバー履歴に記録", isOn: $serverHistory)
+                .disabled(!recordHistory)
+                .onChange(of: serverHistory) { _, value in
+                    Settings.serverHistoryEnabled = value
                 }
             Button("視聴履歴をクリア", role: .destructive) {
                 confirmClearHistory = true
@@ -1574,6 +1580,10 @@ struct SettingsSheetView: View {
                 Settings.searchHistory = []
                 doneMessage = "検索履歴をクリアしました。"
             }
+        } header: {
+            Text("履歴とプライバシー")
+        } footer: {
+            Text("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。OFFでもこのアプリ内の履歴表示は残る。")
         }
     }
 

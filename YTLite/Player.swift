@@ -105,6 +105,15 @@ final class PlayerController: ObservableObject {
     private var prefetching = Set<String>()
     private var prefetchTask: Task<Void, Never>? = nil
     private var lastPrefetchAt = Date.distantPast
+    /// 視聴記録（サーバー履歴）用。解決応答のplaybackTrackingと、
+    /// 再生ごとに固定するcpn。設定OFF・未ログイン時は送らない
+    /// （InnerTube.reportWatchHistory側でも判定する）
+    private var tracking: InnerTube.PlaybackTracking?
+    private var trackingCPN = ""
+    private var trackingReported = false
+    private var trackingTask: Task<Void, Never>? = nil
+    private var lastWatchtimeReportAt = Date.distantPast
+    private var lastWatchtimePosition: Double = 0
 
     /// 次に再生する動画のストリーム候補を事前解決しておく。
     /// botフラグ対策で控えめに: 3秒待ってから（高速スワイプ時は
@@ -209,6 +218,15 @@ final class PlayerController: ObservableObject {
                         resolveSec, readySec,
                         self.currentAttemptProxied ? "中継" : "直接",
                         self.resolveTiming)
+                    if let videoID = self.currentVideoID {
+                        self.scheduleWatchHistoryReport(videoID: videoID)
+                    }
+                }
+                // 視聴位置の記録は30秒ごと（公式のwatchtime相当）。
+                // 毎回の通信は小さいGET1回だけ
+                if playing, self.trackingReported,
+                   Date().timeIntervalSince(self.lastWatchtimeReportAt) >= 30 {
+                    self.reportWatchtime(isFinal: false)
                 }
                 if playing != self.isPlaying {
                     self.isPlaying = playing
@@ -249,9 +267,12 @@ final class PlayerController: ObservableObject {
                       let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem else { return }
                 if self.loopEnabled {
+                    // ループ後は視聴位置記録の区間も頭へ戻す
+                    self.lastWatchtimePosition = 0
                     self.player.seek(to: .zero)
                     self.play()
                 } else {
+                    self.reportWatchtime(isFinal: true)
                     self.ended = true
                     self.wantsToPlay = false
                     self.isPlaying = false
@@ -272,12 +293,73 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    // MARK: - 視聴記録（サーバー履歴）
+
+    /// 初回フレーム後に少し置いて再生開始の記録を送る。
+    /// 誤タップやショートの高速スワイプで一瞬映っただけの動画まで
+    /// 履歴に載せないため、2秒経っても同じ動画で位置が進んで
+    /// いる場合だけ送る
+    private func scheduleWatchHistoryReport(videoID: String) {
+        guard tracking != nil, !trackingReported else { return }
+        trackingTask?.cancel()
+        trackingTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.currentVideoID == videoID,
+                  !self.trackingReported,
+                  let tracking = self.tracking,
+                  self.currentTime >= 1 || self.isPlaying else { return }
+            self.trackingReported = true
+            self.lastWatchtimeReportAt = Date()
+            self.lastWatchtimePosition = self.currentTime
+            let cpn = self.trackingCPN
+            let position = self.currentTime
+            await InnerTube.reportWatchHistory(
+                tracking: tracking, cpn: cpn, currentTime: position,
+                segmentStart: 0, isWatchtime: false, isFinal: false)
+        }
+    }
+
+    /// 視聴位置の記録を送る（30秒ごと／一時停止／終了／切替時）
+    private func reportWatchtime(isFinal: Bool) {
+        guard trackingReported, let tracking else { return }
+        let position = duration > 0 ? min(currentTime, duration) : currentTime
+        guard position > 0,
+              abs(position - lastWatchtimePosition) >= 1 || !isFinal
+        else { return }
+        let segmentStart = lastWatchtimePosition
+        lastWatchtimeReportAt = Date()
+        lastWatchtimePosition = position
+        let cpn = trackingCPN
+        Task {
+            await InnerTube.reportWatchHistory(
+                tracking: tracking, cpn: cpn, currentTime: position,
+                segmentStart: segmentStart, isWatchtime: true,
+                isFinal: isFinal)
+        }
+    }
+
+    /// 動画切替・停止前に、前の動画の視聴位置を確定送信して
+    /// 記録用状態を捨てる。開始記録がまだ送られていない短い
+    /// 視聴は履歴に載せない（schedule側の2秒待ちをキャンセル）
+    private func flushWatchHistory() {
+        trackingTask?.cancel()
+        trackingTask = nil
+        reportWatchtime(isFinal: true)
+        tracking = nil
+        trackingCPN = ""
+        trackingReported = false
+        lastWatchtimeReportAt = .distantPast
+        lastWatchtimePosition = 0
+    }
+
     func load(videoID: String, autoplay: Bool = true) {
         if autoplay { activateAudioSessionEarly() }
         guard currentVideoID != videoID else {
             if autoplay && player.rate == 0 { play() }
             return
         }
+        flushWatchHistory()
         currentVideoID = videoID
         wantsToPlay = autoplay
         prefetchTask?.cancel()
@@ -348,6 +430,10 @@ final class PlayerController: ObservableObject {
                 premiereDate = info.premiereDate
                 isUpcoming = info.isUpcoming
             }
+            // 視聴記録用URLは解決応答からそのまま使う
+            // （追加のplayerリクエストは出さない）
+            tracking = resolution.tracking
+            trackingCPN = InnerTube.makeCPN()
             let urls = resolution.candidates
             guard !urls.isEmpty else {
                 isLoading = false
@@ -652,6 +738,8 @@ final class PlayerController: ObservableObject {
 
     /// ダウンロード済みファイルのオフライン再生
     func loadFile(url: URL, videoID: String) {
+        // オフライン再生はサーバー履歴に送らない
+        flushWatchHistory()
         loadGeneration += 1
         currentVideoID = videoID
         loadStartedAt = Date()
@@ -689,6 +777,8 @@ final class PlayerController: ObservableObject {
         wantsToPlay = false
         player.pause()
         isPlaying = false
+        // 一時停止時点で視聴位置を確定送信する（再開位置の記録用）
+        reportWatchtime(isFinal: true)
     }
 
     /// 長押し2倍速の開始・終了。effectiveRateも合わせて更新し、
@@ -933,6 +1023,7 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        flushWatchHistory()
         wantsToPlay = false
         loadGeneration += 1
         statusObservation?.invalidate()
@@ -1218,17 +1309,22 @@ final class PlaybackSession: NSObject, ObservableObject,
         openProgress = 1
         // damping 1.0: 行き過ぎると着地位置より下（タブバー）へ
         // 侵入してから上へ戻る動きになるため、過減衰で止める
-        withAnimation(.spring(response: 0.42, dampingFraction: 1.0)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
         minimizeTask?.cancel()
         minimizeTask = Task { [weak self] in
-            // 着地直前でミニプレーヤーを動画ページ側プレーヤーの上に
+            // 着地後にミニプレーヤーを動画ページ側プレーヤーの上に
             // 重ねて先に表示する。差し替えと同時にミニを出すと、
             // ミニ側レイヤーの初回フレーム待ちとopacityアニメーションで
-            // 黒く点滅して見えるため、重なった状態を数フレーム作る
-            try? await Task.sleep(nanoseconds: 340_000_000)
+            // 黒く点滅して見えるため、重なった状態を数フレーム作る。
+            // 以前は340msで表示していたが、その時点ではスプリングが
+            // まだ着地しておらず遷移中プレーヤーが最終位置より
+            // 上に残っていたため、最終位置のミニが手前に現れた
+            // 瞬間に下へガタッと跳んで見えていた。残り移動が
+            // 1〜2pt以下になる440msまで待ってから重ねる
+            try? await Task.sleep(nanoseconds: 440_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
             var revealTransaction = Transaction()
             revealTransaction.animation = nil
@@ -2492,8 +2588,12 @@ struct PlayerView: View {
         // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
         // 下がったプレーヤーが枠の外で切り取られて、フェード中の
         // コンテンツに隠れたように見えていた
-        // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）
-        .clipShape(RoundedRectangle(cornerRadius: dragProgress * 12))
+        // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）。
+        // クリップは縮小前の座標系なので、倍率で割って見た目の
+        // 角丸が進行度×12になるようにする（割らないと着地時点で
+        // 見た目約7ptからミニの12ptへ急に丸くなっていた）
+        .clipShape(RoundedRectangle(
+            cornerRadius: dragProgress * 12 / max(playerScale, 0.01)))
         // 最小化は上端基準で縮小、上プル拡大は下端基準
         // （下は変えずに上と左右が大きくなる、公式方式）
         .scaleEffect(playerScale,

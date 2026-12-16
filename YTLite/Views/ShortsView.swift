@@ -90,6 +90,8 @@ struct ShortsView: View {
                         .padding(.bottom, 84)
                 }
                 .transition(.opacity)
+                .animation(.easeInOut(duration: 0.2),
+                           value: toastMessage != nil)
                 .allowsHitTesting(false)
             }
 
@@ -112,6 +114,8 @@ struct ShortsView: View {
                     Spacer()
                 }
                 .transition(.opacity)
+                .animation(.easeInOut(duration: 0.2),
+                           value: player.isPlaying)
                 .allowsHitTesting(false)
             }
         }
@@ -167,8 +171,10 @@ struct ShortsView: View {
             }
         }
         .onDisappear { player.pause() }
-        .animation(.easeInOut(duration: 0.2), value: player.isPlaying)
-        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        // アニメーションは上部アイコン／トースト側に限定する。
+        // ここ全体に付けると再生開始（isPlaying変化）の瞬間に
+        // スクロールのスナップ位置までアニメーション対象になり、
+        // 次のショートが下へガタッとずれて見える
         .task(id: toastToken) {
             guard toastMessage != nil else { return }
             try? await Task.sleep(nanoseconds: 1_600_000_000)
@@ -320,18 +326,25 @@ private struct ShortPageView: View {
             Color.black
 
             // サムネイルを常時下に敷き、この動画の再生が始まるまで
-            // 前の動画のフレームが見えないようにする
+            // 前の動画のフレームが見えないようにする。
+            // 映像はサムネイルのoverlayとして同じ枠に重ねる
+            // （別々に配置すると差し替え時に中心がずれて
+            // 再生開始の瞬間にガタッと動いて見える）
             GeometryReader { geo in
-                ZStack {
-                    CachedImage(url: short.thumbnailURL)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .clipped()
-                    if isCurrent, player.currentVideoID == short.id, !player.isLoading {
-                        // 公式ショートは全画面fill（上下黒帯なし）
-                        PlayerLayerView(player: player.player, zoomed: true)
-                            .frame(width: geo.size.width, height: geo.size.height)
+                CachedImage(url: short.thumbnailURL)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .overlay {
+                        if isCurrent, player.currentVideoID == short.id,
+                           !player.isLoading {
+                            // 公式ショートは全画面fill（上下黒帯なし）
+                            PlayerLayerView(player: player.player,
+                                            zoomed: true)
+                        }
                     }
-                }
+                    // 差し替えにアニメーションを付けない
+                    // （スクロールのスナップと干渉して跳ねる）
+                    .transaction { $0.animation = nil }
             }
             // 既存デザインでは映像・サムネイルもタブバー直上で止める
             .ignoresSafeArea(edges: bottomInset > 0 ? .top : .all)
