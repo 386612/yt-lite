@@ -39,6 +39,102 @@ struct VideoView: View {
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
 
+    /// インライン／横全画面共通の単一プレーヤー。
+    /// 同じPlayerView（＝同じAVPlayerLayer）を常駐させ、
+    /// 全画面時は枠だけ画面いっぱいへ広げる。回転でレイヤーを
+    /// 張り替えないため、黒点滅・サムネイル／静止画の繋ぎが不要で、
+    /// 映像が動きながら回転する（公式方式）。
+    /// 枠の補間（進行度・プル開始位置・上下プル）は従来の
+    /// 全画面オーバーレイと同じ計算を使い、動きを変えない
+    private func unifiedPlayer(geo: GeometryProxy) -> some View {
+        // 画面全体の寸法はウィンドウ実寸から取る。geoはセーフエリア
+        // 内側の寸法で、geo.safeAreaInsetsも内側基準では0になるため
+        // 全画面の枠計算には使えない（横向きで左右が欠ける）
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        let fullSize = window?.bounds.size ?? geo.size
+        let windowTopInset = window?.safeAreaInsets.top ?? 0
+        let origin = geo.frame(in: .global).origin
+
+        // インライン配置（セーフエリア下の16:9）
+        var frameWidth = geo.size.width
+        var frameHeight = geo.size.width * 9.0 / 16.0
+        var frameX: CGFloat = 0
+        var frameY: CGFloat = 0
+        var backdropOpacity: Double = 0
+        var dragScale: CGFloat = 1
+
+        if session.isFullscreen {
+            // 枠の高さ・上端位置は進行度で連続補間する。進行度0では
+            // インライン位置と完全に一致し、1では全面になる
+            let progress = session.fullscreenProgress
+            // 上下プル中は回転させず垂直にだけずらす（公式方式）
+            let dragOffset = session.fullscreenDragOffset
+            let dragAmount = min(abs(dragOffset) / 500, 1)
+            // インライン高さは短辺基準で固定する。現在の幅基準だと
+            // 回転途中で幅と高さが入れ替わる瞬間に高さが跳ぶ
+            let shortSide = min(fullSize.width, fullSize.height)
+            let inlineHeight = shortSide * 9.0 / 16.0
+            let baseHeight = inlineHeight
+                + (fullSize.height - inlineHeight) * progress
+            // 上プルで入った時の開始倍率（インライン側の下端固定拡大
+            // 1+プル量*0.27と一致させる）
+            let pullScale = 1 + session.fullscreenStartPull * 0.27
+            // 縦→横の間、枠の大きさは進行度ではなくインターフェースの
+            // 実寸に追従させる。開始時の大きさを下限にし、実寸が
+            // それを超えた分だけ広げることで、縮む区間を無くす
+            frameWidth = session.fullscreenEntering
+                ? max(fullSize.width, shortSide * pullScale)
+                : fullSize.width
+            frameHeight = max(
+                session.fullscreenEntering
+                    ? min(frameWidth * 9.0 / 16.0,
+                          max(baseHeight, inlineHeight * pullScale))
+                    : baseHeight, 1)
+            // 着地位置はステータスバー表示中に記録したセーフエリアを
+            // 使う。全画面中はステータスバー非表示でその場の値が
+            // 変わり、インライン位置とずれてワープするため
+            let topInset = max(windowTopInset, session.portraitSafeTop)
+            // 縦→横では下端をインラインの下端に固定したまま枠を
+            // 広げる（上プル拡大と同じ下端固定）
+            let portraitTop = topInset
+                - session.fullscreenStartPull * 60
+            let frameTop = session.fullscreenEntering
+                ? max(0, topInset + inlineHeight - frameHeight)
+                : portraitTop * (1 - progress)
+            // 画面座標からgeo座標へ変換（geo原点はセーフエリア内側）
+            frameX = (fullSize.width - frameWidth) / 2 - origin.x
+            frameY = frameTop + dragOffset * progress - origin.y
+            dragScale = 1 - dragAmount * 0.08 * progress
+            // プル中は少し透けて裏の動画ページが見える
+            backdropOpacity = Double(progress)
+                * (1 - Double(dragAmount) * 0.55)
+        }
+
+        return ZStack(alignment: .topLeading) {
+            // 全画面時の黒背景（インライン時は透明＋タッチ透過で
+            // 下のコンテンツを塞がない）
+            Color.black
+                .opacity(backdropOpacity)
+                .frame(width: fullSize.width, height: fullSize.height)
+                .offset(x: -origin.x, y: -origin.y)
+                .allowsHitTesting(session.isFullscreen)
+            PlayerView(
+                controller: session.player,
+                onMinimize: { session.minimize() },
+                nextVideo: upNext.first,
+                onOpenNext: { session.open($0) },
+                danmakuEnabled: $session.danmakuOn,
+                interfaceLandscape: fullSize.width > fullSize.height
+            )
+            .frame(width: frameWidth, height: frameHeight)
+            .offset(x: frameX, y: frameY)
+            .scaleEffect(dragScale)
+        }
+        .frame(width: geo.size.width, height: geo.size.height,
+               alignment: .topLeading)
+    }
+
     var body: some View {
         // スクロール領域はプレーヤーの下だけに限定する。
         // 以前はScrollView自体が画面上端まで広がり、先頭にプレーヤー分の
@@ -110,41 +206,7 @@ struct VideoView: View {
             }
             .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
             .overlay(alignment: .top) {
-                PlayerView(
-                    controller: session.player,
-                    onMinimize: { session.minimize() },
-                    nextVideo: upNext.first,
-                    onOpenNext: { session.open($0) },
-                    danmakuEnabled: $session.danmakuOn,
-                    danmakuOverlay: session.danmakuOn
-                        ? AnyView(DanmakuOverlayView(danmaku: session.danmaku,
-                                                     player: session.player,
-                                                     clock: session.player.clock))
-                        : nil
-                )
-                // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
-                // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
-                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）。
-                // ただし横→縦の解除でインターフェースが縦に戻った後は、
-                // オーバーレイ除去より前にインライン側を表示しておく。
-                // 除去と同時にopacity 0→1にすると、隠れている間に
-                // フレームを描いていなかったインライン側レイヤーの
-                // 初回フレーム待ちで、着地直後に一瞬黒くなっていた。
-                // 縦に戻った時点でオーバーレイの枠はインライン位置を
-                // 完全に覆っているため、先に表示しても二重には見えず、
-                // 除去までの間にレイヤーがフレームを描ける。
-                // 横向きの間はインライン側の寸法が横画面基準で
-                // ずれるため、従来通り隠したままにする
-                .opacity(session.isFullscreen
-                    && !(session.fullscreenExiting
-                         && !session.interfaceIsLandscape) ? 0 : 1)
-                // 回転アニメーションのトランザクションに乗ると
-                // opacity 0→1がゆっくりフェードになり、オーバーレイ
-                // 除去時点でインライン側がまだ半透明で黒く見える。
-                // 表示切替は即時反映にする
-                .animation(nil, value: session.interfaceIsLandscape)
-                .animation(nil, value: session.isFullscreen)
-                .allowsHitTesting(!session.isFullscreen)
+                unifiedPlayer(geo: geo)
             }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内

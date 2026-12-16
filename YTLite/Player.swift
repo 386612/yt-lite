@@ -1,14 +1,12 @@
 import SwiftUI
 import AVFoundation
 import AVKit
-import CoreImage
-import CoreVideo
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
 /// 再生位置だけを持つ小さな購読単位。0.25秒ごとの位置更新で
-/// プレーヤー全体（PlayerView/FullscreenPlayerView/MiniPlayerView）が
+/// プレーヤー全体（PlayerView/MiniPlayerView）が
 /// 再描画されないよう、シークバー・時間表示・プログレスだけが
 /// これを購読する
 @MainActor
@@ -67,12 +65,6 @@ final class PlayerController: ObservableObject {
     private var captionCues: [InnerTube.CaptionCue] = []
 
     let player = AVPlayer()
-    /// 回転遷移の繋ぎに使う現在フレーム取得用。
-    /// サムネイルを映像の上に残すと回転のたびに静止画が
-    /// 一瞬見えてしまうため、実際の現在フレームで繋ぐ
-    private var videoOutput: AVPlayerItemVideoOutput?
-    private var lastFrameImage: UIImage?
-    private static let frameContext = CIContext()
     /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
     /// isPlayingは実rate由来で、読み込み中・stall中はrate=0になり
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
@@ -584,7 +576,6 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
-        attachVideoOutput(to: item)
         // 開始直後は短めにして初回フレームを早くし、再生開始後に
         // 長くして安定させる。1秒まで縮めた回は開始が悪化した
         // （2.7秒→3.38秒）ため3秒へ戻す
@@ -692,47 +683,6 @@ final class PlayerController: ObservableObject {
             candidateIndex += 1
             startCandidate(autoplay: autoplay, generation: generation)
         }
-    }
-
-    /// 現在フレーム取得用の出力をアイテムへ付ける。
-    /// 取得は回転遷移の開始時だけなので、通常再生の
-    /// 負荷にはならない
-    private func attachVideoOutput(to item: AVPlayerItem) {
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String:
-                Int(kCVPixelFormatType_32BGRA),
-        ])
-        item.add(output)
-        videoOutput = output
-        lastFrameImage = nil
-    }
-
-    /// 現在フレームの静止画。回転でプレーヤーレイヤーが
-    /// 張り替わる間、サムネイルではなく実際の映像で繋ぐため。
-    /// 一時停止中の再回転では新しいフレームが無いため、
-    /// 前回取得分を返す
-    func captureCurrentFrame() -> UIImage? {
-        guard playbackStarted, let videoOutput,
-              player.currentItem != nil else { return nil }
-        let time = videoOutput.itemTime(
-            forHostTime: CACurrentMediaTime())
-        if videoOutput.hasNewPixelBuffer(forItemTime: time),
-           let buffer = videoOutput.copyPixelBuffer(
-               forItemTime: time, itemTimeForDisplay: nil) {
-            var image = CIImage(cvPixelBuffer: buffer)
-            // 繋ぎ用の静止画なので最大1280px幅に縮める
-            let maxWidth: CGFloat = 1280
-            if image.extent.width > maxWidth {
-                let scale = maxWidth / image.extent.width
-                image = image.transformed(
-                    by: CGAffineTransform(scaleX: scale, y: scale))
-            }
-            if let cgImage = Self.frameContext.createCGImage(
-                image, from: image.extent) {
-                lastFrameImage = UIImage(cgImage: cgImage)
-            }
-        }
-        return lastFrameImage
     }
 
     func setQuality(height: Int?) {
@@ -855,7 +805,6 @@ final class PlayerController: ObservableObject {
         currentTime = 0
         duration = 0
         let item = AVPlayerItem(url: url)
-        attachVideoOutput(to: item)
         applyQuality(to: item)
         player.replaceCurrentItem(with: item)
         play()
@@ -1241,9 +1190,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var openProgress: CGFloat = 1
     /// 拡大遷移の起点フレーム（nilなら遷移なし）
     @Published var openSourceFrame: CGRect?
-    /// 全画面表示中か（fullScreenCoverは使わず、同一階層のオーバーレイで
-    /// 表示し、インターフェース自体も横向きに回転させる。公式方式。
-    /// 回転が効かない環境ではオーバーレイ側の手動回転がフォールバックになる）
+    /// 全画面表示中か。インラインと全画面は同一のPlayerView／
+    /// AVPlayerLayerを共有し、全画面時はその枠を画面いっぱいへ
+    /// 広げてインターフェース自体も横向きに回転させる（公式方式）。
+    /// レイヤーを張り替えないため回転の繋ぎ（静止画等）は不要
     @Published var isFullscreen = false
     /// インターフェースが実際に横向きになっているか（RootViewが実寸で更新）。
     /// ジェスチャー座標の変換と、全画面解除時のオーバーレイ除去判定に使う
@@ -1269,7 +1219,6 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var portraitSafeTop: CGFloat = 0
     /// 縦→横の遷移中か。枠の高さを16:9相当で頭打ちにし、
     /// 映像が枠の中で上下に滑らず一体で拡大するようにする
-    /// （横→縦は現状で滑らかなため触らない）
     @Published private(set) var fullscreenEntering = false
 
     /// 縦向き・ステータスバー表示中の上部セーフエリアを記録する
@@ -1294,24 +1243,6 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 解除はisFullscreenがfalseになるのが回転完了後で遅いため、
     /// 遷移開始の時点で閉じられるよう別信号にする
     @Published private(set) var fullscreenTransitionCounter = 0
-    /// 回転遷移の開始時点で取得した現在フレーム。
-    /// レイヤー張り替えの間、サムネイルではなく実際の映像の
-    /// 静止画で繋ぐ（サムネイルだと回転のたびに一瞬見える）
-    @Published private(set) var transitionSnapshot: UIImage?
-
-    /// 遷移開始前に現在フレームを取得する。オーバーレイ挿入・
-    /// 除去より前に用意しておかないと、最初の1フレームだけ
-    /// 黒やサムネイルが見えてしまう
-    private func captureTransitionSnapshot() {
-        transitionSnapshot = player.captureCurrentFrame()
-    }
-
-    /// 古い遷移の後始末が新しい遷移の静止画を消さないよう、
-    /// 遷移カウンタが一致する時だけ消す
-    func clearTransitionSnapshot(ifCounter counter: Int) {
-        guard fullscreenTransitionCounter == counter else { return }
-        transitionSnapshot = nil
-    }
     private var fullscreenExitTask: Task<Void, Never>? = nil
     /// 全画面解除の回転中か。解除完了前に再び入る操作が来たら
     /// 解除を取り消してそのまま全画面を継続する
@@ -1560,7 +1491,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard !isFullscreen || fullscreenExiting else { return }
         fullscreenExitTask?.cancel()
         fullscreenExiting = false
-        captureTransitionSnapshot()
         // 遷移中はオーバーレイを閉じる（縦側・横側とも）
         fullscreenTransitionCounter += 1
         // UIDeviceOrientation.landscapeLeft（端末の上が左）は
@@ -1674,7 +1604,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard isFullscreen, !fullscreenExiting else { return }
         fullscreenExiting = true
         fullscreenEntering = false
-        captureTransitionSnapshot()
         // 遷移中はオーバーレイを閉じる（縦側・横側とも）
         fullscreenTransitionCounter += 1
         // 入る時のプル量は着地位置に残さない（インライン定位置へ戻す）。
@@ -2420,14 +2349,21 @@ struct CenterPlayButton: View {
     }
 }
 
-/// 16:9 プレーヤー＋コントロール（公式寄せ：中央再生、右上設定、下部シーク＋全画面）
+/// インライン／横全画面共通の単一プレーヤー＋コントロール
+/// （公式寄せ：中央再生、右上設定、下部シーク＋全画面）。
+/// 枠の大きさ・位置は親（VideoView）が決め、全画面時は同じ
+/// ビュー／AVPlayerLayerのまま枠を画面いっぱいへ広げる。
+/// コントロール配置と縦ドラッグの意味だけモードで切り替えるため、
+/// 回転でレイヤーが張り替わらず映像が途切れない
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
     var onMinimize: (() -> Void)? = nil
     var nextVideo: VideoItem? = nil
     var onOpenNext: ((VideoItem) -> Void)? = nil
     var danmakuEnabled: Binding<Bool>? = nil
-    var danmakuOverlay: AnyView? = nil
+    /// インターフェース自体が横向きか（全画面コントロールの
+    /// セーフエリア回避に使う）
+    var interfaceLandscape: Bool = false
 
     // 再生開始時はコントロールを出さない（公式方式。タップで表示）
     @State private var showControls = false
@@ -2447,11 +2383,27 @@ struct PlayerView: View {
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
-    /// 横→縦の遷移直後だけ現在フレームの静止画を映像の上に残す
-    /// （オーバーレイ除去直後の初回フレーム待ちで黒点滅しないため。
-    /// サムネイルを残すと回転のたびに一瞬見えてしまう）
-    @State private var showTransitionSnapshot = false
-    /// 横→縦の遷移でオーバーレイが外れた直後、シークバーが
+    /// 上プルで出す「その他の動画」欄（横全画面、公式方式）
+    @State private var showUpNext = false
+    /// 欄のドラッグが始まったか（縦判定を一度で固定し、
+    /// 指のぶれで追従が止まらないようにする）
+    @State private var upNextDragActive = false
+    /// 横全画面プルの方向固定（公式方式）：一度のタッチで
+    /// 画面回転（下プル解除）かその他の動画表示（上プル）の
+    /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
+    /// 原点を越えて反対側の動作には移らない
+    @State private var fullscreenDragDirection: CGFloat = 0
+    /// その他の動画欄のチップ選択（すべて／おすすめ）
+    @State private var upNextChip = 0
+    /// その他の動画カード「…」メニューの再生リスト保存先
+    @State private var upNextSaveTarget: VideoItem?
+    /// 「…」メニューの保存結果表示（無反応に見えないように）
+    @State private var upNextNotice: String?
+    @State private var upNextNoticeTask: Task<Void, Never>?
+    /// 欄を開き切るまでのドラッグ量。欄自体は画面全面に
+    /// 半透明で重なるため、これは表示量の基準値
+    private let upNextPanelHeight: CGFloat = 240
+    /// 横→縦の遷移でインライン配置に戻った直後、シークバーが
     /// いきなり現れないようフェードインさせるための不透明度
     @State private var seekBarOpacity: Double = 1
     @EnvironmentObject private var session: PlaybackSession
@@ -2476,39 +2428,58 @@ struct PlayerView: View {
         portraitDragDirection = 0
     }
 
+    /// 横全画面モードか（遷移中含む）。コントロール配置と
+    /// 縦ドラッグの意味の切り替えに使う
+    private var isFullscreenMode: Bool { session.isFullscreen }
+
+    /// 方向固定を適用した横全画面の実効ドラッグ量（下方向が正）
+    private func lockedFullscreenDrag(_ down: CGFloat) -> CGFloat {
+        if fullscreenDragDirection == 0 {
+            guard abs(down) > 4 else { return 0 }
+            fullscreenDragDirection = down > 0 ? 1 : -1
+        }
+        return fullscreenDragDirection > 0
+            ? max(down, 0)
+            : min(down, 0)
+    }
+
+    private func resetFullscreenDragLock() {
+        fullscreenDragDirection = 0
+    }
+
+    /// 横全画面プル中のオーバーレイ不透明度。横はシークバーも
+    /// プレーヤーの中にあるため一緒に消す（縦は枠下端に残す）
+    private var fullscreenOverlayPullOpacity: Double {
+        let pullPoints = max(abs(session.fullscreenDragOffset),
+                             session.upNextReveal)
+        return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    private var fullscreenControlsOpacity: Double {
+        showControls ? fullscreenOverlayPullOpacity : 0
+    }
+
     var body: some View {
         ZStack {
             Color.black
-            // 読み込み中・遷移中はサムネイルを表示したまま繋ぐ
-            // （レイヤー差し替え直後の初回フレーム待ちで黒くならない）
-            // 全画面中は敷かない：横→縦でオーバーレイが外れる瞬間に
-            // サムネイルが一瞬見えていた。遷移直後だけ短時間敷き、
-            // 映像と同じ16:9の範囲に収める（枠全体に広げると
-            // 黒帯部分にサムネイルがはみ出して見える）。
+            // 読み込み中はサムネイルを表示したまま繋ぐ
+            // （初回フレーム待ちで黒くならない。映像と同じ16:9の
+            // 範囲に収める。枠全体に広げると黒帯部分にサムネイルが
+            // はみ出して見える）。
             // 最小化の進行度では敷かない：再生中のレイヤーは
             // フレームを持ち続けるため不要で、敷くと16:9でない
             // 動画の黒帯部分にサムネイルが入り、差し替え後に
-            // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
-            if (!controller.playbackStarted
-                || session.openProgress < 1)
-                && !showTransitionSnapshot,
+            // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた。
+            // 回転ではレイヤーを張り替えないため、遷移用の
+            // 静止画・サムネイルの繋ぎは不要
+            if !controller.playbackStarted
+                || session.openProgress < 1,
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
                 session.registerPiPLayer(layer)
-            }
-            // 横→縦の遷移中だけ現在フレームの静止画を映像レイヤーの
-            // 「上」に残す。下に敷く形では、オーバーレイ除去直後に
-            // インライン側レイヤーが初回フレームまで黒を描いて
-            // 黒点滅になっていた。ただしサムネイルを上に残すと
-            // 回転のたびにサムネイルが一瞬見えるため、実際の
-            // 現在フレームで繋いで短時間でフェードアウトする
-            if showTransitionSnapshot,
-               let snapshot = session.transitionSnapshot {
-                TransitionSnapshotView(image: snapshot, zoomed: zoomed)
-                    .allowsHitTesting(false)
             }
 
             // ジェスチャーはボタンより下のレイヤー（ボタンが確実に押せる）
@@ -2523,6 +2494,10 @@ struct PlayerView: View {
                 onShowControls: { setControls(true) },
                 onHideControls: { setControls(false) },
                 onVerticalDragChanged: { rawHeight in
+                    if isFullscreenMode {
+                        fullscreenDragChanged(rawHeight)
+                        return
+                    }
                     // 方向固定（公式方式）：一度のタッチで拡大か
                     // ミニプレーヤー化のどちらかだけ。指を戻せば
                     // 原点までは戻れるが、反対側には移らない
@@ -2546,6 +2521,10 @@ struct PlayerView: View {
                     }
                 },
                 onVerticalDragEnded: { rawHeight, rawPredicted in
+                    if isFullscreenMode {
+                        fullscreenDragEnded(rawHeight, rawPredicted)
+                        return
+                    }
                     // 判定も方向固定後の実効量で行う（原点まで
                     // 戻して離せばキャンセルになる）。予測量も
                     // 固定した方向側だけを渡し、原点へ戻す勢いで
@@ -2605,10 +2584,13 @@ struct PlayerView: View {
             )
             // コントロール表示中は下部の時間・矢印列＋枠沿いシークバー帯を
             // ジェスチャー層から外し、ボタン等が確実に押せるようにする
-            .padding(.bottom, showControls ? 54 : 0)
+            .padding(.bottom, showControls
+                     ? (isFullscreenMode ? 56 : 54) : 0)
 
-            if let danmakuOverlay {
-                danmakuOverlay
+            if session.danmakuOn {
+                DanmakuOverlayView(danmaku: session.danmaku,
+                                   player: controller,
+                                   clock: controller.clock)
                     .allowsHitTesting(false)
             }
 
@@ -2618,8 +2600,8 @@ struct PlayerView: View {
                     .scaleEffect(1.4)
             }
 
-            // SponsorBlockスキップ通知
-            if let notice = controller.skipNotice {
+            // SponsorBlockスキップ通知（インラインのみ）
+            if !isFullscreenMode, let notice = controller.skipNotice {
                 VStack {
                     HStack {
                         Text(notice)
@@ -2642,21 +2624,24 @@ struct PlayerView: View {
                 VStack {
                     Spacer()
                     Text(caption)
-                        .font(.subheadline.bold())
+                        .font(isFullscreenMode
+                              ? .headline.bold() : .subheadline.bold())
                         .foregroundColor(.white)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, isFullscreenMode ? 10 : 8)
+                        .padding(.vertical, isFullscreenMode ? 4 : 3)
                         .background(Color.black.opacity(0.75))
                         .cornerRadius(4)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, showControls ? 62 : 12)
+                        .padding(.horizontal, isFullscreenMode ? 32 : 16)
+                        .padding(.bottom, showControls
+                                 ? (isFullscreenMode ? 56 : 62)
+                                 : (isFullscreenMode ? 16 : 12))
                 }
                 .allowsHitTesting(false)
             }
 
-            // プレミア待機画面
-            if controller.isUpcoming {
+            // プレミア待機画面（インラインのみ）
+            if !isFullscreenMode, controller.isUpcoming {
                 VStack(spacing: 8) {
                     Image(systemName: "clock")
                         .font(.largeTitle)
@@ -2671,8 +2656,8 @@ struct PlayerView: View {
                 .padding()
             }
 
-            // 終了画面（次の動画カード、公式風）
-            if controller.ended, let nextVideo {
+            // 終了画面（次の動画カード、公式風。インラインのみ）
+            if !isFullscreenMode, controller.ended, let nextVideo {
                 ZStack {
                     Color.black.opacity(0.65)
                     HStack(spacing: 16) {
@@ -2711,7 +2696,7 @@ struct PlayerView: View {
                 }
             }
 
-            if let error = controller.errorMessage {
+            if !isFullscreenMode, let error = controller.errorMessage {
                 // ストリーム解決に全滅したら公式埋め込みプレーヤーで再生する
                 // （bot判定時の最終フォールバック。診断文は下部に小さく残す）
                 ZStack(alignment: .bottom) {
@@ -2738,7 +2723,143 @@ struct PlayerView: View {
             // 別物に差し替えていたため、表示/非表示のたびに
             // 点滅して見えていた。フェードするのはシークバー以外
             if controller.errorMessage == nil {
-                controlsOverlay
+                if isFullscreenMode {
+                    fullscreenControlsOverlay
+                } else {
+                    inlineControlsOverlay
+                }
+            }
+
+            // 横全画面の「その他の動画」欄・保存結果・設定パネル。
+            // 映像レイヤーは共通のまま、オーバーレイだけ重ねる
+            // 上プルで出る「その他の動画」欄（公式方式）。
+            // 映像の上に半透明の暗い幕が全面に重なり、左上に
+            // 「その他の動画」、右上に×、チップ（すべて／おすすめ）、
+            // 大きなカードの横スクロールが並ぶ。映像は縮めず
+            // 幕の後ろに透けて見える
+            if isFullscreenMode, showUpNext || session.upNextReveal > 0 {
+                GeometryReader { geo in
+                    let fraction = min(max(
+                        session.upNextReveal / upNextPanelHeight, 0), 1)
+                    ZStack {
+                        // 半透明の暗い幕（表示量で濃くなる）。
+                        // 欄外タップで閉じる
+                        Color.black
+                            .opacity(0.62 * Double(fraction))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.38,
+                                                      dampingFraction: 0.86)) {
+                                    showUpNext = false
+                                    session.upNextReveal = 0
+                                }
+                            }
+                        upNextPanel(size: geo.size)
+                            // 指追従で下から上がってくる
+                            .offset(y: (1 - fraction) * geo.size.height * 0.55)
+                            .opacity(Double(min(fraction * 1.6, 1)))
+                    }
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
+                    // プルダウンでも閉じる。欄が画面全体を覆うため
+                    // 下のジェスチャー層には届かず、ここで直接受ける
+                    // （横スクロールと競合しないよう縦方向が
+                    // 支配的な時だけ追従。方向固定で、指を戻せば
+                    // 開いた位置までは戻れるが反対側へは行けない）
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 8)
+                            .onChanged { value in
+                                let down = value.translation.height
+                                if !upNextDragActive {
+                                    guard abs(down)
+                                            > abs(value.translation.width)
+                                    else { return }
+                                    upNextDragActive = true
+                                }
+                                let locked = lockedFullscreenDrag(down)
+                                session.upNextReveal = min(
+                                    max(upNextPanelHeight - max(locked, 0), 0),
+                                    upNextPanelHeight)
+                            }
+                            .onEnded { value in
+                                guard upNextDragActive else { return }
+                                upNextDragActive = false
+                                let locked = lockedFullscreenDrag(
+                                    value.translation.height)
+                                let direction = fullscreenDragDirection
+                                resetFullscreenDragLock()
+                                let close = locked > 60
+                                    || (direction > 0
+                                        && value.predictedEndTranslation.height
+                                            > 260)
+                                withAnimation(.spring(response: 0.38,
+                                                      dampingFraction: 0.86)) {
+                                    showUpNext = !close
+                                    session.upNextReveal = close
+                                        ? 0 : upNextPanelHeight
+                                }
+                            }
+                    )
+                }
+                .ignoresSafeArea()
+            }
+            // その他の動画「…」メニューの保存結果
+            if isFullscreenMode, let upNextNotice {
+                VStack {
+                    Spacer()
+                    Text(upNextNotice)
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color.black.opacity(0.8))
+                        .cornerRadius(10)
+                        .padding(.bottom, 28)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
+            // 横全画面の設定はシートではなく右側パネル
+            // （横向きのまま表示される。公式の全画面設定に寄せた形。
+            // インラインでは下のfullScreenCoverボトムパネルを使う）
+            if isFullscreenMode, showSettings {
+                // 暗幕はフェードのみ、パネルだけ右からスライド
+                // （一体でスライドさせると黒幕が画面を横切って見える）
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSettings = false
+                            }
+                        }
+                        .transition(.opacity)
+                    HStack(spacing: 0) {
+                        Spacer()
+                        PlayerSettingsSheet(controller: controller,
+                                            danmakuEnabled: $session.danmakuOn) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showSettings = false
+                            }
+                        }
+                        .frame(width: 380)
+                        .frame(maxHeight: .infinity)
+                        // セーフエリア分だけ内容を内側へ寄せ、
+                        // 背景は上下・右の画面端まで伸ばす
+                        // （端が空いて見えないように）
+                        .padding(.trailing,
+                                 interfaceLandscape ? windowSafeInsets.right : 0)
+                        .padding(.top,
+                                 interfaceLandscape ? windowSafeInsets.top : 0)
+                        .padding(.bottom,
+                                 interfaceLandscape ? windowSafeInsets.bottom : 0)
+                        .background(YTColor.background)
+                    }
+                    .ignoresSafeArea()
+                    .transition(.move(edge: .trailing))
+                }
             }
 
             // 最小化遷移の後半からミニプレーヤーのボタン（再生／閉じる）を
@@ -2746,7 +2867,7 @@ struct PlayerView: View {
             // 遅れて現れて切り替わりが遅く感じられるため。
             // プレーヤー自体が縮小中なので、ボタンは逆倍率で等倍に戻し、
             // 差し替え先のミニプレーヤーと大きさ・位置を一致させる
-            if session.isMinimizing {
+            if !isFullscreenMode, session.isMinimizing {
                 let appear = min(max(
                     (session.pageDragProgress - 0.45) / 0.3, 0), 1)
                 HStack {
@@ -2772,7 +2893,8 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
             }
         }
-        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+        // 枠の大きさは親が決める（インライン16:9／全画面は全面）。
+        // 同じビューのまま枠だけ広げるため回転で跳ばない
         .contentShape(Rectangle())
         // 指追従遷移: 下ドラッグで縮小して下がり、上プルでは
         // 下端固定で上と左右へ拡大する（公式方式）。
@@ -2819,7 +2941,7 @@ struct PlayerView: View {
         .overlay(alignment: .top) {
             if isBoosting {
                 BoostPillView()
-                    .padding(.top, 8)
+                    .padding(.top, isFullscreenMode ? 16 : 8)
             }
         }
         .overlay {
@@ -2833,7 +2955,10 @@ struct PlayerView: View {
         // iOS 26の部分シートは左右・下に余白が空く浮遊形で、
         // 端まで広げる公開APIが無いため、自前ボトムパネルにする
         // （公式の歯車メニュー同様、画面端まで届く形）
-        .fullScreenCover(isPresented: $showSettings) {
+        .fullScreenCover(isPresented: Binding(
+            get: { showSettings && !session.isFullscreen },
+            set: { showSettings = $0 }
+        )) {
             PlayerSettingsBottomPanel(controller: controller,
                                       danmakuEnabled: danmakuEnabled) {
                 showSettings = false
@@ -2854,41 +2979,29 @@ struct PlayerView: View {
             } else {
                 seekBarOpacity = 1
             }
-            // 横→縦の時だけ、現在フレームの静止画をインライン側に
-            // 残す（縦→横は全画面側が同じ静止画で繋ぐ。インライン側は
-            // 全画面中隠れているため、ここで出すと表示切替の瞬間に
-            // 静止画が一瞬見えるだけになる）
-            showTransitionSnapshot = session.fullscreenExiting
-                && session.transitionSnapshot != nil
+            // 回転と一緒にその他の動画欄も閉じる
+            showUpNext = false
         }
-        // 横→縦の遷移完了（オーバーレイ除去）でシークバーを
-        // フェードインさせる
+        // 横→縦の遷移完了（インライン配置へ復帰）でシークバーを
+        // フェードインさせる。映像レイヤーは共通のため、
+        // 静止画などの繋ぎは不要
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
+                showUpNext = false
+                session.upNextReveal = 0
                 if seekBarOpacity < 1 {
                     withAnimation(.easeOut(duration: 0.3)) {
                         seekBarOpacity = 1
                     }
                 }
-                // 静止画は除去後、インライン側レイヤーが
-                // フレームを描くまで短時間残してフェードアウトする。
-                // インライン側は縦に戻った時点でオーバーレイの裏に
-                // 先行表示されているため、長く残す必要はない
-                // （長く残すと静止画が一瞬見える感覚になる）
-                if showTransitionSnapshot {
-                    let counter = session.fullscreenTransitionCounter
-                    Task {
-                        try? await Task.sleep(nanoseconds: 120_000_000)
-                        guard session.fullscreenTransitionCounter == counter,
-                              !session.isFullscreen else { return }
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            showTransitionSnapshot = false
-                        }
-                        try? await Task.sleep(nanoseconds: 220_000_000)
-                        session.clearTransitionSnapshot(ifCounter: counter)
-                    }
-                }
             }
+        }
+        // その他の動画カード「…」→「再生リストに保存」
+        .sheet(item: $upNextSaveTarget) { target in
+            SaveToPlaylistSheet(video: target)
+                .ytSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
     }
 
@@ -2964,8 +3077,11 @@ struct PlayerView: View {
     }
 
     private func setControls(_ visible: Bool) {
-        // 表示は速く（タップ即時）、非表示は少し緩やかに（公式方式）
-        withAnimation(.easeInOut(duration: visible ? 0.12 : 0.08)) {
+        // 表示は速く（タップ即時）、非表示は少し緩やかに（公式方式。
+        // 横全画面の表示は従来通り少しだけ緩やかにする）
+        withAnimation(.easeInOut(duration: visible
+                                 ? (isFullscreenMode ? 0.15 : 0.12)
+                                 : 0.08)) {
             showControls = visible
         }
         scheduleControlsHide()
@@ -2996,7 +3112,7 @@ struct PlayerView: View {
     /// プルし始めたらフェードで消え、キャンセルで戻ったら
     /// 再び出す（進行度から求めるので戻りアニメーションにも
     /// そのまま追従する）
-    private var overlayPullOpacity: Double {
+    private var inlineOverlayPullOpacity: Double {
         // 進行度を指の移動量（pt）に戻して上下プルで揃える。
         // 上プルの判定距離10ptは含めない：含めるとプルしていない
         // 時でも移動量10pt扱いになり、不透明度が0.75に張り付いて
@@ -3027,15 +3143,15 @@ struct PlayerView: View {
 
     /// シークバー以外のオーバーレイ不透明度。表示/非表示の
     /// フェードに加え、プル中もフェードで消える
-    private var controlsOpacity: Double {
-        showControls ? overlayPullOpacity : 0
+    private var inlineControlsOpacity: Double {
+        showControls ? inlineOverlayPullOpacity : 0
     }
 
-    private var controlsOverlay: some View {
+    private var inlineControlsOverlay: some View {
         ZStack {
             // 背景はタップを通す（下のジェスチャーレイヤーが受ける）
             Color.black.opacity(0.3)
-                .opacity(controlsOpacity)
+                .opacity(inlineControlsOpacity)
                 .allowsHitTesting(false)
 
             // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
@@ -3043,8 +3159,8 @@ struct PlayerView: View {
                 controller.togglePlayPause()
                 scheduleControlsHide()
             }
-            .opacity(controlsOpacity)
-            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
+            .opacity(inlineControlsOpacity)
+            .allowsHitTesting(showControls && inlineOverlayPullOpacity >= 1)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -3104,8 +3220,8 @@ struct PlayerView: View {
                 // 高さを確保して時間・矢印の列の位置を変えない
                 Color.clear.frame(height: 18)
             }
-            .opacity(controlsOpacity)
-            .allowsHitTesting(showControls && overlayPullOpacity >= 1)
+            .opacity(inlineControlsOpacity)
+            .allowsHitTesting(showControls && inlineOverlayPullOpacity >= 1)
 
             // 常駐シークバー：表示/非表示では消えないが、上プル
             // 拡大中は拡大についていかないよう、元の枠下端の
@@ -3130,302 +3246,82 @@ struct PlayerView: View {
             .opacity(controller.duration > 0
                      ? seekBarOpacity * seekBarPullOpacity : 0)
             // 非表示中も細い進行線は見えているため、掴めばシークできる
-            .allowsHitTesting(overlayPullOpacity >= 1)
+            .allowsHitTesting(inlineOverlayPullOpacity >= 1)
         }
     }
 
-    // Menu は再生位置の定期更新で再描画され点滅するため、
-    // 公式同様ボトムシートで設定を開く
-    private var settingsMenu: some View {
-        Button {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { showSettings = true }
-        } label: {
-            Image(systemName: "gearshape")
-                .foregroundColor(.white)
-                .frame(width: 44, height: 44)
-                .ytGlassCircleOnly()
-                .contentShape(Rectangle())
+    /// 横全画面の縦ドラッグ追従：下プルで垂直に下がり離すと
+    /// 回転して縦に戻る、上プルで「その他の動画」欄が出る。
+    /// 方向固定で一度のタッチではどちらかだけ（公式方式）
+    private func fullscreenDragChanged(_ rawDown: CGFloat) {
+        let down = lockedFullscreenDrag(rawDown)
+        if showUpNext {
+            // 欄表示中：下プルで閉じる方向にだけ追従
+            session.upNextReveal = min(
+                max(upNextPanelHeight - max(down, 0), 0),
+                upNextPanelHeight)
+            session.updateFullscreenDrag(downAmount: 0)
+        } else if down < 0 {
+            // 上プル：「その他の動画」欄が指追従で出る
+            session.upNextReveal = min(-down, upNextPanelHeight)
+            session.updateFullscreenDrag(downAmount: 0)
+        } else {
+            // 下プルで垂直に下がり、離すと回転して縦に戻る
+            session.upNextReveal = 0
+            session.updateFullscreenDrag(downAmount: down)
         }
     }
 
-    private func speedLabel(_ speed: Float) -> String {
-        speed == 1.0 ? "標準" : String(format: "%g倍", speed)
-    }
-}
-
-/// 回転遷移の繋ぎ用に現在フレームの静止画を表示する。
-/// 映像レイヤーと同じく、通常はアスペクト維持で収め、
-/// ピンチズーム中は全面に広げる
-struct TransitionSnapshotView: View {
-    let image: UIImage
-    var zoomed: Bool = false
-
-    var body: some View {
-        GeometryReader { geo in
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: zoomed ? .fill : .fit)
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipped()
+    private func fullscreenDragEnded(_ rawDown: CGFloat,
+                                     _ predicted: CGFloat) {
+        // 判定も方向固定後の実効量で行う（原点まで
+        // 戻して離せばキャンセルになる）
+        let down = lockedFullscreenDrag(rawDown)
+        let direction = fullscreenDragDirection
+        resetFullscreenDragLock()
+        if showUpNext {
+            let close = down > 70
+                || (direction > 0 && predicted > 280)
+            withAnimation(.spring(response: 0.38,
+                                  dampingFraction: 0.86)) {
+                showUpNext = !close
+                session.upNextReveal = close ? 0 : upNextPanelHeight
+            }
+            session.updateFullscreenDrag(downAmount: 0)
+        } else if down < 0 {
+            // 上プル確定で欄を開く（勢い・距離で判定）
+            let open = -down > 70 || -predicted > 280
+            withAnimation(.spring(response: 0.38,
+                                  dampingFraction: 0.86)) {
+                showUpNext = open
+                session.upNextReveal = open ? upNextPanelHeight : 0
+            }
+            session.updateFullscreenDrag(downAmount: 0)
+        } else {
+            session.upNextReveal = 0
+            session.finishFullscreenDrag(
+                downAmount: down,
+                // 原点へ戻す勢いで解除しないよう、
+                // 下向きの予測だけを渡す
+                predicted: direction > 0
+                    ? max(predicted, 0) : 0)
         }
-        .transition(.opacity)
-    }
-}
-
-/// 横向き全画面プレーヤー。
-/// RootViewのオーバーレイとして置かれ、インターフェース自体が
-/// 横向きに回転する（fullScreenCoverのジャンプは使わない）。
-/// 回転が効くまでの間はコンテナ自体を回転・拡大して繋ぐ。
-/// このビュー自体は横向きの寸法でレイアウトされる前提。
-struct FullscreenPlayerView: View {
-    @ObservedObject var controller: PlayerController
-    /// インターフェース自体が横向きか。falseの間は手動回転フォールバックで
-    /// 表示されているため、ジェスチャー座標の変換が要る
-    var interfaceLandscape: Bool = false
-    @EnvironmentObject private var session: PlaybackSession
-    @State private var showControls = false
-    @State private var controlsHideTask: Task<Void, Never>? = nil
-    @State private var isScrubbing = false
-    @State private var scrubValue: Double = 0
-    @State private var seekIndicator: String? = nil
-    @State private var seekIndicatorRight = true
-    @State private var isBoosting = false
-    @State private var zoomed = false
-    @State private var showSettings = false
-    /// 縦→横の遷移直後だけ現在フレームの静止画を映像の上に残す。
-    /// 挿入直後の最初の描画から出すため初期値はtrueにし、
-    /// レイヤーがフレームを描いた頃にフェードアウトする
-    @State private var showTransitionSnapshot = true
-    /// 上プルで出す「その他の動画」欄（公式方式）
-    @State private var showUpNext = false
-    /// 欄のドラッグが始まったか（縦判定を一度で固定し、
-    /// 指のぶれで追従が止まらないようにする）
-    @State private var upNextDragActive = false
-    /// 横全画面プルの方向固定（公式方式）：一度のタッチで
-    /// 画面回転（下プル解除）かその他の動画表示（上プル）の
-    /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
-    /// 原点を越えて反対側の動作には移らない
-    @State private var fullscreenDragDirection: CGFloat = 0
-    /// その他の動画欄のチップ選択（すべて／おすすめ）
-    @State private var upNextChip = 0
-    /// その他の動画カード「…」メニューの再生リスト保存先
-    @State private var upNextSaveTarget: VideoItem?
-    /// 「…」メニューの保存結果表示（無反応に見えないように）
-    @State private var upNextNotice: String?
-    @State private var upNextNoticeTask: Task<Void, Never>?
-    /// 欄を開き切るまでのドラッグ量。欄自体は画面全面に
-    /// 半透明で重なるため、これは表示量の基準値
-    private let upNextPanelHeight: CGFloat = 240
-
-    /// 方向固定を適用した実効ドラッグ量（下方向が正）。
-    /// 最初の方向を固定し、その方向側の量だけを返す。
-    /// 指を戻せば原点（0）までは戻れるが、原点を越えて
-    /// 反対側へは行けない（公式方式）
-    private func lockedFullscreenDrag(_ down: CGFloat) -> CGFloat {
-        if fullscreenDragDirection == 0 {
-            guard abs(down) > 4 else { return 0 }
-            fullscreenDragDirection = down > 0 ? 1 : -1
-        }
-        return fullscreenDragDirection > 0
-            ? max(down, 0)
-            : min(down, 0)
     }
 
-    private func resetFullscreenDragLock() {
-        fullscreenDragDirection = 0
-    }
-
-    /// プル中のオーバーレイ不透明度。プルし始めたらフェードで
-    /// 消え、キャンセルで戻ったら再び出す。横はシークバーも
-    /// プレーヤーの中にあるため一緒に消す（縦は枠下端に残す）
-    private var overlayPullOpacity: Double {
-        let pullPoints = max(abs(session.fullscreenDragOffset),
-                             session.upNextReveal)
-        return Double(max(0, 1 - pullPoints / 40))
-    }
-
-    /// オーバーレイ不透明度（シークバー含む）。表示/非表示の
-    /// フェードに加え、プル中もフェードで消える
-    private var controlsOpacity: Double {
-        showControls ? overlayPullOpacity : 0
-    }
-
-    private var windowSafeInsets: UIEdgeInsets {
-        UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
-            .first?.safeAreaInsets ?? .zero
-    }
-
-    var body: some View {
-        ZStack {
-            Color.black
-            // サムネイルは再生開始前だけ下に敷く。回転遷移中に
-            // 敷くと、新しいレイヤーの初回フレーム待ちの間
-            // サムネイルが一瞬見えてしまう（遷移の繋ぎは
-            // 現在フレームの静止画で行う）
-            if !controller.playbackStarted,
-               let thumb = session.currentThumbnailURL {
-                GeometryReader { geo in
-                    let width = min(geo.size.width,
-                                    geo.size.height * 16.0 / 9.0)
-                    CachedImage(url: thumb, usesCachedImageOnly: true)
-                        .frame(width: width, height: width * 9.0 / 16.0)
-                        .clipped()
-                        .frame(maxWidth: .infinity,
-                               maxHeight: .infinity)
-                }
-            }
-            PlayerLayerView(player: controller.player, zoomed: zoomed)
-
-            if showTransitionSnapshot,
-               let snapshot = session.transitionSnapshot {
-                TransitionSnapshotView(image: snapshot, zoomed: zoomed)
-                    .allowsHitTesting(false)
-            }
-
-            PlayerGestureLayer(
-                controller: controller,
-                isScrubbing: isScrubbing,
-                zoomed: $zoomed,
-                seekIndicator: $seekIndicator,
-                seekIndicatorRight: $seekIndicatorRight,
-                isBoosting: $isBoosting,
-                controlsVisible: showControls,
-                onShowControls: {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        showControls = true
-                    }
-                    scheduleControlsHide()
-                },
-                onHideControls: {
-                    withAnimation(.easeInOut(duration: 0.08)) {
-                        showControls = false
-                    }
-                },
-                onVerticalDragChanged: { rawDown in
-                    // 方向固定（公式方式）：一度のタッチで解除か
-                    // その他の動画欄のどちらかだけ。指を戻せば
-                    // 原点までは戻れるが、反対側には移らない
-                    let down = lockedFullscreenDrag(rawDown)
-                    if showUpNext {
-                        // 欄表示中：下プルで閉じる方向にだけ追従
-                        session.upNextReveal = min(
-                            max(upNextPanelHeight - max(down, 0), 0),
-                            upNextPanelHeight)
-                        session.updateFullscreenDrag(downAmount: 0)
-                    } else if down < 0 {
-                        // 上プル：「その他の動画」欄が指追従で出る
-                        session.upNextReveal = min(-down, upNextPanelHeight)
-                        session.updateFullscreenDrag(downAmount: 0)
-                    } else {
-                        // 下プルで垂直に下がり、離すと回転して縦に戻る
-                        session.upNextReveal = 0
-                        session.updateFullscreenDrag(downAmount: down)
-                    }
-                },
-                onVerticalDragEnded: { rawDown, predicted in
-                    // 判定も方向固定後の実効量で行う（原点まで
-                    // 戻して離せばキャンセルになる）
-                    let down = lockedFullscreenDrag(rawDown)
-                    let direction = fullscreenDragDirection
-                    resetFullscreenDragLock()
-                    if showUpNext {
-                        let close = down > 70
-                            || (direction > 0 && predicted > 280)
-                        withAnimation(.spring(response: 0.38,
-                                              dampingFraction: 0.86)) {
-                            showUpNext = !close
-                            session.upNextReveal = close ? 0 : upNextPanelHeight
-                        }
-                        session.updateFullscreenDrag(downAmount: 0)
-                    } else if down < 0 {
-                        // 上プル確定で欄を開く（勢い・距離で判定）
-                        let open = -down > 70 || -predicted > 280
-                        withAnimation(.spring(response: 0.38,
-                                              dampingFraction: 0.86)) {
-                            showUpNext = open
-                            session.upNextReveal = open ? upNextPanelHeight : 0
-                        }
-                        session.updateFullscreenDrag(downAmount: 0)
-                    } else {
-                        session.upNextReveal = 0
-                        session.finishFullscreenDrag(
-                            downAmount: down,
-                            // 原点へ戻す勢いで解除しないよう、
-                            // 下向きの予測だけを渡す
-                            predicted: direction > 0
-                                ? max(predicted, 0) : 0)
-                    }
-                },
-                // オーバーレイは手動回転しない（インターフェース回転一本）
-                // ため、座標変換は不要
-                landscapeRotated: false,
-                rotationSign: session.fullscreenRotationSign
-            )
-            // コントロール表示中は下部のシークバー帯をジェスチャー層から
-            // 外し、右下の解除ボタン等が確実に押せるようにする
-            .padding(.bottom, showControls ? 56 : 0)
-
-            if session.danmakuOn {
-                DanmakuOverlayView(danmaku: session.danmaku,
-                                   player: controller,
-                                   clock: controller.clock)
-                    .allowsHitTesting(false)
-            }
-
-            if isBoosting {
-                VStack {
-                    BoostPillView()
-                    Spacer()
-                }
-                .padding(.top, 16)
-                .allowsHitTesting(false)
-            }
-
-            if let seekIndicator {
-                SeekRippleView(text: seekIndicator,
-                               rightSide: seekIndicatorRight)
-            }
-
-            if controller.isBuffering {
-                ProgressView().tint(.white).scaleEffect(1.4)
-            }
-
-            if let caption = controller.currentCaption {
-                VStack {
-                    Spacer()
-                    Text(caption)
-                        .font(.headline.bold())
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(4)
-                        .padding(.horizontal, 32)
-                        .padding(.bottom, showControls ? 56 : 16)
-                }
-                .allowsHitTesting(false)
-            }
-
-            // コントロールは常駐させ、不透明度だけで出し入れする。
-            // 条件挿入＋transition＋コンテナの.animationが重なると
-            // フェードが二重に駆動され、シークバーが点滅して見えた。
-            // 横はシークバーもプレーヤーの中にあるため、プル中は
-            // 他のオーバーレイと一緒にフェードアウトする
+    /// 横全画面のコントロール（常駐させ不透明度だけで出し入れする。
+    /// 条件挿入＋transitionが重なるとシークバーが点滅して見えた）
+    private var fullscreenControlsOverlay: some View {
             ZStack {
                     Color.black.opacity(0.3)
-                        .opacity(controlsOpacity)
+                        .opacity(fullscreenControlsOpacity)
                         .allowsHitTesting(false)
                     CenterPlayButton(isPlaying: controller.isPlaying, size: 56) {
                         controller.togglePlayPause()
                         scheduleControlsHide()
                     }
-                    .opacity(controlsOpacity)
+                    .opacity(fullscreenControlsOpacity)
                     .allowsHitTesting(showControls
-                                      && overlayPullOpacity >= 1)
+                                      && fullscreenOverlayPullOpacity >= 1)
                     VStack {
                         HStack(spacing: 4) {
                             Button { session.exitFullscreen() } label: {
@@ -3452,9 +3348,9 @@ struct FullscreenPlayerView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
-                        .opacity(controlsOpacity)
+                        .opacity(fullscreenControlsOpacity)
                         .allowsHitTesting(showControls
-                                          && overlayPullOpacity >= 1)
+                                          && fullscreenOverlayPullOpacity >= 1)
                         Spacer()
                         HStack(spacing: 8) {
                             PlaybackTimeLabelView(controller: controller,
@@ -3466,7 +3362,7 @@ struct FullscreenPlayerView: View {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .ytGlassCapsule()
-                                .opacity(controlsOpacity)
+                                .opacity(fullscreenControlsOpacity)
                             ObservedSeekBarView(controller: controller,
                                                 clock: controller.clock,
                                                 scrubValue: $scrubValue,
@@ -3474,12 +3370,7 @@ struct FullscreenPlayerView: View {
                                 controller.seek(to: target)
                                 scheduleControlsHide()
                             } onScrubStart: {
-                                if !showControls {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        showControls = true
-                                    }
-                                    scheduleControlsHide()
-                                }
+                                if !showControls { setControls(true) }
                             }
                             // プル中は他のオーバーレイと一緒に
                             // フェードアウト（横はプレーヤーの中）。
@@ -3487,10 +3378,10 @@ struct FullscreenPlayerView: View {
                             // 点滅しない
                             .opacity((showControls || isScrubbing)
                                      && controller.duration > 0
-                                     ? overlayPullOpacity : 0)
+                                     ? fullscreenOverlayPullOpacity : 0)
                             // 非表示中も下端帯を掴めばシーク開始できる
                             // （掴んだ時点でコントロールを表示する）
-                            .allowsHitTesting(overlayPullOpacity >= 1)
+                            .allowsHitTesting(fullscreenOverlayPullOpacity >= 1)
                             Button { session.exitFullscreen() } label: {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
@@ -3500,9 +3391,9 @@ struct FullscreenPlayerView: View {
                                         fallback: Color.black.opacity(0.65))
                                     .contentShape(Rectangle())
                             }
-                            .opacity(controlsOpacity)
+                            .opacity(fullscreenControlsOpacity)
                             .allowsHitTesting(showControls
-                                              && overlayPullOpacity >= 1)
+                                              && fullscreenOverlayPullOpacity >= 1)
                         }
                         .padding(.leading, 16)
                         .padding(.trailing, 6)
@@ -3516,174 +3407,6 @@ struct FullscreenPlayerView: View {
                     .padding(.trailing,
                              interfaceLandscape ? windowSafeInsets.right : 0)
             }
-
-            // 上プルで出る「その他の動画」欄（公式方式）。
-            // 映像の上に半透明の暗い幕が全面に重なり、左上に
-            // 「その他の動画」、右上に×、チップ（すべて／おすすめ）、
-            // 大きなカードの横スクロールが並ぶ。映像は縮めず
-            // 幕の後ろに透けて見える
-            if showUpNext || session.upNextReveal > 0 {
-                GeometryReader { geo in
-                    let fraction = min(max(
-                        session.upNextReveal / upNextPanelHeight, 0), 1)
-                    ZStack {
-                        // 半透明の暗い幕（表示量で濃くなる）。
-                        // 欄外タップで閉じる
-                        Color.black
-                            .opacity(0.62 * Double(fraction))
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                withAnimation(.spring(response: 0.38,
-                                                      dampingFraction: 0.86)) {
-                                    showUpNext = false
-                                    session.upNextReveal = 0
-                                }
-                            }
-                        upNextPanel(size: geo.size)
-                            // 指追従で下から上がってくる
-                            .offset(y: (1 - fraction) * geo.size.height * 0.55)
-                            .opacity(Double(min(fraction * 1.6, 1)))
-                    }
-                    .frame(width: geo.size.width,
-                           height: geo.size.height)
-                    // プルダウンでも閉じる。欄が画面全体を覆うため
-                    // 下のジェスチャー層には届かず、ここで直接受ける
-                    // （横スクロールと競合しないよう縦方向が
-                    // 支配的な時だけ追従。方向固定で、指を戻せば
-                    // 開いた位置までは戻れるが反対側へは行けない）
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 8)
-                            .onChanged { value in
-                                let down = value.translation.height
-                                if !upNextDragActive {
-                                    guard abs(down)
-                                            > abs(value.translation.width)
-                                    else { return }
-                                    upNextDragActive = true
-                                }
-                                let locked = lockedFullscreenDrag(down)
-                                session.upNextReveal = min(
-                                    max(upNextPanelHeight - max(locked, 0), 0),
-                                    upNextPanelHeight)
-                            }
-                            .onEnded { value in
-                                guard upNextDragActive else { return }
-                                upNextDragActive = false
-                                let locked = lockedFullscreenDrag(
-                                    value.translation.height)
-                                let direction = fullscreenDragDirection
-                                resetFullscreenDragLock()
-                                let close = locked > 60
-                                    || (direction > 0
-                                        && value.predictedEndTranslation.height
-                                            > 260)
-                                withAnimation(.spring(response: 0.38,
-                                                      dampingFraction: 0.86)) {
-                                    showUpNext = !close
-                                    session.upNextReveal = close
-                                        ? 0 : upNextPanelHeight
-                                }
-                            }
-                    )
-                }
-                .ignoresSafeArea()
-            }
-
-            // その他の動画「…」メニューの保存結果
-            if let upNextNotice {
-                VStack {
-                    Spacer()
-                    Text(upNextNotice)
-                        .font(.subheadline)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(Color.black.opacity(0.8))
-                        .cornerRadius(10)
-                        .padding(.bottom, 28)
-                }
-                .allowsHitTesting(false)
-                .transition(.opacity)
-            }
-
-            // 設定はシートではなく右側パネル（回転したコンテナ内なので
-            // 横向きのまま表示される。公式の全画面設定に寄せた形）
-            if showSettings {
-                // 暗幕はフェードのみ、パネルだけ右からスライド
-                // （一体でスライドさせると黒幕が画面を横切って見える）
-                ZStack {
-                    Color.black.opacity(0.35)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSettings = false
-                            }
-                        }
-                        .transition(.opacity)
-                    HStack(spacing: 0) {
-                        Spacer()
-                        PlayerSettingsSheet(controller: controller,
-                                            danmakuEnabled: $session.danmakuOn) {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSettings = false
-                            }
-                        }
-                        .frame(width: 380)
-                        .frame(maxHeight: .infinity)
-                        // セーフエリア分だけ内容を内側へ寄せ、
-                        // 背景は上下・右の画面端まで伸ばす
-                        // （端が空いて見えないように）
-                        .padding(.trailing,
-                                 interfaceLandscape ? windowSafeInsets.right : 0)
-                        .padding(.top,
-                                 interfaceLandscape ? windowSafeInsets.top : 0)
-                        .padding(.bottom,
-                                 interfaceLandscape ? windowSafeInsets.bottom : 0)
-                        .background(YTColor.background)
-                    }
-                    .ignoresSafeArea()
-                    .transition(.move(edge: .trailing))
-                }
-            }
-        }
-        // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
-        // （解除は回転完了を待たず、遷移開始時点で閉じる）
-        .task(id: session.fullscreenTransitionCounter) {
-            // 縦→横の時だけ静止画で繋ぎ、レイヤーがフレームを
-            // 描いた頃にフェードアウトする。横→縦では全画面側
-            // レイヤーが既に描いているため静止画は出さない
-            guard session.fullscreenEntering,
-                  session.transitionSnapshot != nil else {
-                showTransitionSnapshot = false
-                return
-            }
-            showTransitionSnapshot = true
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                showTransitionSnapshot = false
-            }
-        }
-        .onChange(of: session.fullscreenTransitionCounter) { _, _ in
-            controlsHideTask?.cancel()
-            showControls = false
-            // 回転と一緒にその他の動画欄も閉じる
-            showUpNext = false
-        }
-        .onChange(of: session.isFullscreen) { _, fullscreen in
-            if !fullscreen {
-                showUpNext = false
-                session.upNextReveal = 0
-            }
-        }
-        // その他の動画カード「…」→「再生リストに保存」
-        .sheet(item: $upNextSaveTarget) { target in
-            SaveToPlaylistSheet(video: target)
-                .ytSheetBackground()
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
     }
 
     /// 「その他の動画」欄（公式レイアウト）：左上タイトル、右上×、
@@ -3909,18 +3632,24 @@ struct FullscreenPlayerView: View {
         return parts.joined(separator: "  ")
     }
 
-    private func scheduleControlsHide() {
-        controlsHideTask?.cancel()
-        guard showControls else { return }
-        controlsHideTask = Task {
-            // 自動非表示は2秒（3秒だとタッチしてから閉じるまで遅く感じる）
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, controller.isPlaying,
-                  !isScrubbing, !showSettings else { return }
-            withAnimation(.easeInOut(duration: 0.08)) {
-                showControls = false
-            }
+    // Menu は再生位置の定期更新で再描画され点滅するため、
+    // 公式同様ボトムシートで設定を開く
+    private var settingsMenu: some View {
+        Button {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { showSettings = true }
+        } label: {
+            Image(systemName: "gearshape")
+                .foregroundColor(.white)
+                .frame(width: 44, height: 44)
+                .ytGlassCircleOnly()
+                .contentShape(Rectangle())
         }
+    }
+
+    private func speedLabel(_ speed: Float) -> String {
+        speed == 1.0 ? "標準" : String(format: "%g倍", speed)
     }
 }
 

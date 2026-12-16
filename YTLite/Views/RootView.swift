@@ -263,22 +263,6 @@ struct RootView: View {
             }
 
         }
-        // 全画面は同一階層のオーバーレイ。インターフェース自体が
-        // 横向きに回転し、解除時は縦に戻る（公式方式。
-        // fullScreenCoverのジャンプは使わない）
-        .overlay {
-            if session.isFullscreen {
-                GeometryReader { geo in
-                    fullscreenOverlay(size: geo.size,
-                                      safeTop: geo.safeAreaInsets.top)
-                }
-                .ignoresSafeArea()
-                // 挿入・除去にフェードを付けない（回転アニメーションの
-                // トランザクションに乗ると一回黒く点滅して見える）
-                .transition(.identity)
-                .animation(nil, value: session.isFullscreen)
-            }
-        }
         .statusBarHidden(session.isFullscreen)
         // インターフェースが実際に横向きかを実寸でセッションへ伝える
         // （ジェスチャー座標変換と全画面解除の完了判定に使う）
@@ -346,84 +330,6 @@ struct RootView: View {
     }
 }
 
-extension RootView {
-    /// 全画面プレーヤー。回転はインターフェース回転一本に統一する。
-    /// 以前は回転アニメーション中を手動回転・拡大補間
-    /// （fullscreenProgress）で繋いでいたが、映像が手動で90度
-    /// 回った後にインターフェースも90度回り、2回回転して見えた。
-    /// オーバーレイは現在の実寸いっぱいに置くだけで、システムの
-    /// 回転アニメーションにそのまま乗る（公式方式）。
-    @ViewBuilder
-    func fullscreenOverlay(size: CGSize, safeTop: CGFloat) -> some View {
-        // 枠の高さ・上端位置は進行度で連続補間する。以前は縦向きか
-        // どうかの二値で切り替えていたため、回転途中で枠が跳び、
-        // プレーヤーがダイナミックアイランドに隠れるくらい上がって
-        // から下がり、最後に定位置へワープして見えた。
-        // 進行度0ではインライン位置（セーフエリア下の16:9）と
-        // 完全に一致し、1では全面になる
-        let progress = session.fullscreenProgress
-        // 上下プル中は回転させず垂直にだけずらす（公式方式）
-        let dragOffset = session.fullscreenDragOffset
-        let dragAmount = min(abs(dragOffset) / 500, 1)
-        // インライン高さは短辺基準で固定する。現在の幅基準だと
-        // 回転途中で幅と高さが入れ替わる瞬間に高さが跳び、
-        // 拡大がガタつき、縦戻りで黒点滅して見えていた
-        let shortSide = min(size.width, size.height)
-        let inlineHeight = shortSide * 9.0 / 16.0
-        let baseHeight = inlineHeight
-            + (size.height - inlineHeight) * progress
-        // 上プルで入った時の開始倍率（インライン側の下端固定拡大
-        // 1+プル量*0.27と一致させる）
-        let pullScale = 1 + session.fullscreenStartPull * 0.27
-        // 縦→横の間、枠の大きさは進行度ではなくインターフェースの
-        // 実寸に追従させる。進行度でプル倍率を消す形だと、回転開始が
-        // 遅れた回だけ進行度が先に進んで枠が一回小さくなってから
-        // 拡大していた。開始時の大きさを下限にし、実寸がそれを
-        // 超えた分だけ広げることで、縮む区間を無くす。
-        // 高さも16:9を保ちつつ開始時の高さを下限にする
-        // その他の動画欄は映像の上に半透明の幕で重なる（公式方式）。
-        // 枠は縮めない：スクショでも映像は全面のまま透けて見える
-        let frameWidth = session.fullscreenEntering
-            ? max(size.width, shortSide * pullScale)
-            : size.width
-        let playerHeight = max(
-            session.fullscreenEntering
-                ? min(frameWidth * 9.0 / 16.0,
-                      max(baseHeight, inlineHeight * pullScale))
-                : baseHeight, 1)
-        // 着地位置はステータスバー表示中に記録したセーフエリアを使う。
-        // 全画面中はステータスバー非表示でその場の値が変わり、
-        // インライン位置とずれてワープするため
-        let topInset = max(safeTop, session.portraitSafeTop)
-        // 縦→横では下端をインラインの下端に固定したまま枠を広げる
-        // （上プル拡大と同じ下端固定）。枠が画面高さを超える分は
-        // 上端0で止まる。進行度でオフセットを消す形だと、回転が
-        // 遅れた回に枠が先に上へ跳んでいた
-        let portraitTop = topInset
-            - session.fullscreenStartPull * 60
-        let frameTop = session.fullscreenEntering
-            ? max(0, topInset + inlineHeight - playerHeight)
-            : portraitTop * (1 - progress)
-
-        ZStack(alignment: .top) {
-            // プル中は少し透けて裏の動画ページが見える。
-            // インライン位置へ戻るにつれて背景も透明になる
-            Color.black
-                .opacity(Double(progress)
-                         * (1 - Double(dragAmount) * 0.55))
-            FullscreenPlayerView(controller: session.player,
-                                 interfaceLandscape: size.width > size.height)
-                .environmentObject(session)
-                .frame(width: frameWidth,
-                       height: playerHeight)
-                .offset(y: frameTop
-                        + dragOffset * progress)
-                .scaleEffect(1 - dragAmount * 0.08 * progress)
-        }
-        .frame(width: size.width, height: size.height)
-    }
-}
-
 /// 動画ページのコンテナ（チャンネル等への遷移は自前スタック）。
 /// NavigationStackで包むと、push遷移で下が透けないようSwiftUIが
 /// 各画面のホスティングビューに不透明背景を敷くため、下ドラッグで
@@ -443,6 +349,12 @@ struct VideoPageContainer: View {
                 RoutePage(route: route, path: $path)
                     .zIndex(Double(index + 1))
                     .transition(.move(edge: .trailing))
+                    // 全画面プレーヤーは動画ページ内の単一プレーヤーの
+                    // 枠拡大で表示するため、そのままでは別ページの下に
+                    // 隠れる。全画面中だけ別ページを隠し、解除で戻す
+                    // （以前はRootのオーバーレイが別ページより手前だった）
+                    .opacity(session.isFullscreen ? 0 : 1)
+                    .allowsHitTesting(!session.isFullscreen)
             }
         }
         .animation(.easeInOut(duration: 0.28), value: path.count)
