@@ -946,7 +946,12 @@ struct MusicView: View {
 
     @ViewBuilder
     private func lyricsView(_ track: VideoItem) -> some View {
-        if let lyrics = lyricsCache[track.id] {
+        if let lyrics = lyricsCache[track.id],
+           !lyrics.lines.isEmpty {
+            SyncedLyricsView(player: player, lines: lyrics.lines,
+                             footer: lyrics.footer)
+                .frame(maxHeight: .infinity)
+        } else if let lyrics = lyricsCache[track.id] {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(lyrics.text)
@@ -1227,8 +1232,12 @@ struct MusicView: View {
               !lyricsFailedIDs.contains(id),
               lyricsLoadingID != id else { return }
         lyricsLoadingID = id
+        let duration = player.duration > 0
+            ? player.duration
+            : Double(track.durationSeconds ?? 0)
         Task {
-            let result = await api.lyrics(videoID: id)
+            let result = await api.lyrics(track: track,
+                                          duration: duration)
             if let result {
                 lyricsCache[id] = result
             } else {
@@ -1439,9 +1448,103 @@ struct MusicItem: Identifiable, Hashable, Codable {
     }
 }
 
+struct SyncedLyricLine: Identifiable {
+    var id: Int
+    var time: Double
+    var text: String
+}
+
 struct MusicLyrics {
     var text: String
     var footer: String?
+    /// 同期歌詞（LRCLIB）。空ならプレーンテキスト表示
+    var lines: [SyncedLyricLine] = []
+}
+
+/// 同期歌詞表示。再生位置の行をハイライトし自動スクロール。
+/// 行タップでその位置へシーク。位置更新はPlaybackClockだけ購読
+private struct SyncedLyricsView: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject private var clock: PlaybackClock
+    let lines: [SyncedLyricLine]
+    let footer: String?
+    /// 手動スクロール直後は自動スクロールを止める（秒）
+    @State private var manualScrollAt: Date?
+
+    init(player: PlayerController, lines: [SyncedLyricLine],
+         footer: String?) {
+        self.player = player
+        _clock = ObservedObject(wrappedValue: player.clock)
+        self.lines = lines
+        self.footer = footer
+    }
+
+    private var currentIndex: Int {
+        // linesは時刻昇順。二分探索で現在行を求める
+        var lo = 0
+        var hi = lines.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if lines[mid].time <= clock.currentTime {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo - 1
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(lines) { line in
+                        let isCurrent = line.id == currentIndex
+                        Text(line.text.isEmpty ? "♪" : line.text)
+                            .font(isCurrent
+                                  ? .title3.bold() : .body)
+                            .foregroundColor(isCurrent
+                                             ? .white
+                                             : Color.white.opacity(0.45))
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                player.seek(to: line.time)
+                                if !player.isPlaying { player.play() }
+                            }
+                            .id(line.id)
+                    }
+                    if let footer {
+                        Text(footer)
+                            .font(.caption).foregroundColor(.gray)
+                            .padding(.top, 8)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8)
+                    .onChanged { _ in manualScrollAt = Date() })
+            .onChange(of: currentIndex) { _, index in
+                guard index >= 0 else { return }
+                if let manualScrollAt,
+                   Date().timeIntervalSince(manualScrollAt) < 5 {
+                    return
+                }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo(index, anchor: .center)
+                }
+            }
+            .onAppear {
+                if currentIndex >= 0 {
+                    proxy.scrollTo(currentIndex, anchor: .center)
+                }
+            }
+        }
+    }
 }
 
 struct MusicShelf: Identifiable {
@@ -1496,12 +1599,237 @@ struct MusicAPI {
         }
     }
 
+    /// 歌詞取得。まず外部の同期歌詞（LRCLIB、BitChord等と
+    /// 同じ方式）を取り、無ければ公式歌詞タブのプレーン
+    /// テキストへフォールバックする。どちらも無ければnil
+    func lyrics(track: VideoItem, duration: Double) async -> MusicLyrics? {
+        let plainCandidate = await syncedLyrics(track: track,
+                                                duration: duration)
+        if let plainCandidate, !plainCandidate.lines.isEmpty {
+            return plainCandidate
+        }
+        if let official = await officialLyrics(videoID: track.id) {
+            return official
+        }
+        return plainCandidate
+    }
+
+    /// LRCLIB（lrclib.net）の同期歌詞。曲名＋アーティスト名で
+    /// 検索し、長さが近い候補のsyncedLyrics（LRC形式）を採用。
+    /// 同期が無い候補しか無ければプレーン歌詞を返す
+    /// （呼び出し側で公式を優先する）
+    private func syncedLyrics(track: VideoItem,
+                              duration: Double) async -> MusicLyrics? {
+        let candidates = Self.titleArtistCandidates(track: track)
+        var plain: MusicLyrics?
+        for (title, artist) in candidates {
+            guard let results = await lrclibSearch(title: title,
+                                                   artist: artist)
+            else { continue }
+            let ranked = results.sorted { a, b in
+                Self.lrclibScore(a, title: title, artist: artist,
+                                 duration: duration)
+                    > Self.lrclibScore(b, title: title, artist: artist,
+                                       duration: duration)
+            }
+            for result in ranked {
+                // 長さが大きく違う候補は別バージョンとして除く
+                if duration > 0,
+                   let length = result["duration"] as? Double,
+                   abs(length - duration) > 15 {
+                    continue
+                }
+                if result["instrumental"] as? Bool == true {
+                    continue
+                }
+                if let synced = result["syncedLyrics"] as? String,
+                   !synced.isEmpty {
+                    let lines = Self.parseLRC(synced)
+                    if lines.count >= 3 {
+                        return MusicLyrics(
+                            text: lines.map(\.text)
+                                .joined(separator: "\n"),
+                            footer: "同期歌詞: LRCLIB",
+                            lines: lines)
+                    }
+                }
+                if plain == nil,
+                   let text = result["plainLyrics"] as? String,
+                   !text.isEmpty {
+                    plain = MusicLyrics(text: text,
+                                        footer: "歌詞: LRCLIB")
+                }
+            }
+            if plain != nil { break }
+        }
+        return plain
+    }
+
+    private func lrclibSearch(title: String,
+                              artist: String) async -> [[String: Any]]? {
+        var components = URLComponents(
+            string: "https://lrclib.net/api/search")
+        var query = [URLQueryItem(name: "track_name", value: title)]
+        if !artist.isEmpty {
+            query.append(URLQueryItem(name: "artist_name",
+                                      value: artist))
+        }
+        components?.queryItems = query
+        guard let url = components?.url else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.setValue("YTLite/0.4.0 (https://github.com/386612/yt-lite)",
+                         forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared
+                .data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data))
+                as? [[String: Any]]
+        else { return nil }
+        return json
+    }
+
+    /// 候補の採点。同期歌詞あり・曲名/アーティスト一致・
+    /// 長さの近さを優先する
+    private static func lrclibScore(_ result: [String: Any],
+                                    title: String, artist: String,
+                                    duration: Double) -> Double {
+        var score = 0.0
+        if let synced = result["syncedLyrics"] as? String,
+           !synced.isEmpty {
+            score += 100
+        }
+        let name = normalize(result["trackName"] as? String ?? "")
+        if name == normalize(title) { score += 30 }
+        else if name.contains(normalize(title))
+                    || normalize(title).contains(name) { score += 10 }
+        let resultArtist = normalize(result["artistName"] as? String ?? "")
+        if !artist.isEmpty {
+            if resultArtist == normalize(artist) { score += 30 }
+            else if resultArtist.contains(normalize(artist))
+                        || normalize(artist).contains(resultArtist) {
+                score += 10
+            }
+        }
+        if duration > 0, let length = result["duration"] as? Double {
+            let diff = abs(length - duration)
+            // 10秒以上ずれていたら別バージョンの可能性が高い
+            score += max(0, 40 - diff * 4)
+            if diff > 15 { score -= 60 }
+        }
+        if result["instrumental"] as? Bool == true { score -= 200 }
+        return score
+    }
+
+    private static func normalize(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics
+                .union(CharacterSet(charactersIn: "ぁ-んァ-ヶ一-龠々ー"))
+                .inverted)
+            .joined()
+    }
+
+    /// 曲名・アーティスト名の候補を作る。タイトルは
+    /// 「アーティスト - 曲名」形式や括弧付き注記を落とし、
+    /// チャンネル名（subtitle）は「•」以降と「- Topic」を落とす
+    private static func titleArtistCandidates(
+        track: VideoItem) -> [(String, String)] {
+        var artist = track.channelTitle
+            .components(separatedBy: "•").first ?? ""
+        artist = artist.trimmingCharacters(in: .whitespaces)
+        if artist.hasSuffix("- Topic") {
+            artist = String(artist.dropLast(8))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let title = cleanTitle(track.title)
+        var candidates: [(String, String)] = []
+        // 「アーティスト - 曲名」形式
+        for separator in [" - ", " – ", " — "] {
+            if let range = title.range(of: separator) {
+                let head = String(title[..<range.lowerBound])
+                    .trimmingCharacters(in: .whitespaces)
+                let tail = String(title[range.upperBound...])
+                    .trimmingCharacters(in: .whitespaces)
+                if !head.isEmpty, !tail.isEmpty {
+                    candidates.append((tail, head))
+                    candidates.append((head, tail))
+                }
+                break
+            }
+        }
+        candidates.append((title, artist))
+        if !artist.isEmpty {
+            candidates.append((title, ""))
+        }
+        // 重複を除く
+        var seen = Set<String>()
+        return candidates.filter {
+            seen.insert($0.0 + "\u{1}" + $0.1).inserted
+        }
+    }
+
+    private static func cleanTitle(_ title: String) -> String {
+        var result = title
+        // 括弧内の注記（Official Video等）を落とす
+        for (open, close) in [("(", ")"), ("[", "]"),
+                              ("【", "】"), ("（", "）")] {
+            while let start = result.range(of: open),
+                  let end = result.range(
+                    of: close,
+                    range: start.upperBound..<result.endIndex) {
+                let inner = result[start.upperBound..<end.lowerBound]
+                    .lowercased()
+                let keywords = ["official", "video", "audio", "mv",
+                                "lyric", "歌詞", "字幕", "hd", "4k",
+                                "full", "ver.", "version", "remaster",
+                                "visualizer", "topic"]
+                if keywords.contains(where: { inner.contains($0) }) {
+                    result.removeSubrange(start.lowerBound..<end.upperBound)
+                } else {
+                    break
+                }
+            }
+        }
+        return result.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// LRC形式（[mm:ss.xx] 本文）をパースする。
+    /// 1行に複数タイムスタンプがある形式にも対応
+    private static func parseLRC(_ text: String) -> [SyncedLyricLine] {
+        var entries: [(Double, String)] = []
+        for rawLine in text.components(separatedBy: "\n") {
+            var rest = Substring(rawLine)
+            var times: [Double] = []
+            while rest.hasPrefix("["),
+                  let close = rest.firstIndex(of: "]") {
+                let tag = rest[rest.index(after: rest.startIndex)..<close]
+                let parts = tag.split(separator: ":")
+                guard parts.count == 2,
+                      let minutes = Double(parts[0]),
+                      let seconds = Double(parts[1]) else { break }
+                times.append(minutes * 60 + seconds)
+                rest = rest[rest.index(after: close)...]
+            }
+            guard !times.isEmpty else { continue }
+            let body = rest.trimmingCharacters(in: .whitespaces)
+            for time in times {
+                entries.append((time, body))
+            }
+        }
+        entries.sort { $0.0 < $1.0 }
+        return entries.enumerated().map { index, entry in
+            SyncedLyricLine(id: index, time: entry.0, text: entry.1)
+        }
+    }
+
     /// 公式歌詞。next応答の歌詞タブ（browseIdがMPLYt…）を
     /// browseするとmusicDescriptionShelfRendererに本文と
     /// 提供元（Musixmatch等）が入る（ゲスト取得可、2026-12-17
     /// VM実測）。同期歌詞ではなくプレーンテキストのみ。
     /// 歌詞が無い曲はnil
-    func lyrics(videoID: String) async -> MusicLyrics? {
+    private func officialLyrics(videoID: String) async -> MusicLyrics? {
+
         guard let next = try? await post(
             "next", body: ["videoId": videoID, "isAudioOnly": true])
         else { return nil }
