@@ -7,6 +7,9 @@ struct ShortsView: View {
     /// 既存デザインの自前タブバーの高さ。0なら従来通り全画面。
     /// safeAreaInsetがTabView内へ伝わらないため、RootViewから渡す
     var bottomInset: CGFloat = 0
+    /// Liquid Glass時だけ下端（シークバー）とタブバーの間に空ける
+    /// 隙間。0なら従来通り（既存デザイン・旧iOS）
+    var tabBarGap: CGFloat = 0
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var shorts: [VideoItem] = []
@@ -56,6 +59,7 @@ struct ShortsView: View {
                                           player: player,
                                           isCurrent: short.id == currentID,
                                           bottomInset: bottomInset,
+                                          tabBarGap: tabBarGap,
                                           onNotInterested: {
                                               markNotInterested(short.id)
                                           })
@@ -120,8 +124,16 @@ struct ShortsView: View {
             }
         }
         // 自前タブバーの分だけ画面全体を縮め、ページ下端
-        // （プログレスバー・タイトル・レール）がバーに隠れないようにする
-        .padding(.bottom, bottomInset)
+        // （プログレスバー・タイトル・レール）がバーに隠れないようにする。
+        // Liquid Glass時はさらに隙間分を縮め、シークバーとタブバーの
+        // 間を少し空ける（映像もタブバーにかからない）
+        .padding(.bottom, bottomInset + tabBarGap)
+        // 隙間とタブバーの後ろは黒（公式方式。映像は伸ばさない）
+        .background {
+            if tabBarGap > 0 {
+                Color.black.ignoresSafeArea()
+            }
+        }
         .task {
             player.sponsorBlockEnabled = false
             player.setRate(1.0)
@@ -289,6 +301,7 @@ private struct ShortPageView: View {
     @ObservedObject var player: PlayerController
     var isCurrent: Bool
     var bottomInset: CGFloat = 0
+    var tabBarGap: CGFloat = 0
     var onNotInterested: () -> Void = {}
 
     @State private var likeState = 0
@@ -346,8 +359,11 @@ private struct ShortPageView: View {
                     // （スクロールのスナップと干渉して跳ねる）
                     .transaction { $0.animation = nil }
             }
-            // 既存デザインでは映像・サムネイルもタブバー直上で止める
-            .ignoresSafeArea(edges: bottomInset > 0 ? .top : .all)
+            // 既存デザインでは映像・サムネイルもタブバー直上で止める。
+            // Liquid Glass時も隙間を空けるためタブバー手前で止める
+            // （後ろは黒背景のみ）
+            .ignoresSafeArea(edges: bottomInset > 0 || tabBarGap > 0
+                             ? .top : .all)
             // 最初の読み込みではサムネイルのまま繋ぎ、くるくるは
             // 途中のバッファ待ちの時だけ出す（通常動画と同じ）
             if isCurrent, player.isBuffering {
@@ -410,7 +426,8 @@ private struct ShortPageView: View {
                     LinearGradient(colors: [.clear, .black.opacity(0.55)],
                                    startPoint: .top, endPoint: .bottom)
                 )
-                // 下端プログレスバー（タブバー直上に隙間なく、公式方式）
+                // 下端プログレスバー（Liquid Glass時はタブバーとの間に
+                // 少し隙間を空ける。既存デザインは従来通り直上）
                 progressBar
             }
         }
@@ -584,11 +601,20 @@ private struct ShortPageView: View {
         // （以前は表示だけでジェスチャーが無く反応しなかった）
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
+            let barHeight: CGFloat = scrubFraction != nil ? 5 : 2.5
+            // バー高さはZStack全体のframeではなく各矩形に直接指定する。
+            // 全体のframeで決めると、操作中に12ptの白丸が入った時点で
+            // ZStack自体が12pt高になり、frame(height: 5)の中央配置で
+            // 上下へ3.5ptずつはみ出して、下の持ち上げ量と合わず
+            // 白丸がバー中心からずれて見えていた（動画ページの
+            // SeekBarViewと同じ作りに統一）
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.white.opacity(0.3))
+                    .frame(height: barHeight)
                 if let scrubFraction {
                     Rectangle().fill(YTColor.red)
-                        .frame(width: width * scrubFraction)
+                        .frame(width: width * scrubFraction,
+                               height: barHeight)
                     Circle().fill(Color.white)
                         .frame(width: 12, height: 12)
                         .offset(x: min(max(width * scrubFraction - 6, 0),
@@ -598,9 +624,9 @@ private struct ShortPageView: View {
                     MiniProgressLineView(controller: player,
                                          clock: player.clock,
                                          isCurrent: isCurrent)
+                        .frame(height: barHeight)
                 }
             }
-            .frame(height: scrubFraction != nil ? 5 : 2.5)
             // つまみ中心をバー中心に合わせると下半分（3.5pt）が
             // ページ下端からはみ出して見切れるため、操作中だけ
             // バーごと持ち上げてつまみ全体を枠内に収める

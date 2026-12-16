@@ -27,6 +27,18 @@ struct RootView: View {
         return false
     }
 
+    /// Liquid Glass（iOS 26の浮遊タブバー）時だけ、ショート下端と
+    /// タブバーの間に空ける隙間。シークバーがタブバーに近すぎて
+    /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0
+    private var shortsTabBarGap: CGFloat {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            return 10
+        }
+        #endif
+        return 0
+    }
+
     private var tabSelection: Binding<Int> {
         Binding(
             get: { selectedTab },
@@ -108,7 +120,8 @@ struct RootView: View {
                 // 明示的に空ける
                 ShortsView(isActive: selectedTab == 1,
                            bottomInset: useClassicTabBar
-                               ? classicTabBarHeight : 0)
+                               ? classicTabBarHeight : 0,
+                           tabBarGap: shortsTabBarGap)
                     .tabItem { Label("ショート", systemImage: "bolt.square") }
                     .tag(1)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
