@@ -4,6 +4,8 @@ import SwiftUI
 /// カテゴリチップは固定クエリ検索で代替。
 struct HomeView: View {
     @Binding var selectedTab: Int
+    /// 左上ロゴタップでMusic専用UIへ切り替える
+    var onLogoTap: () -> Void = {}
     @EnvironmentObject private var session: PlaybackSession
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @State private var account: AccountInfo?
@@ -99,22 +101,29 @@ struct HomeView: View {
 
     private var topBar: some View {
         HStack(spacing: 18) {
-            HStack(spacing: 5) {
-                // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
-                // 中央やや右の白い三角。SFシンボルだと比率が違う
-                ZStack {
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
-                        .frame(width: 30, height: 21)
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white)
-                        .offset(x: 1)
+            // 左上ロゴタップでMusic専用UIへ切り替わる
+            Button {
+                onLogoTap()
+            } label: {
+                HStack(spacing: 5) {
+                    // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
+                    // 中央やや右の白い三角。SFシンボルだと比率が違う
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
+                            .frame(width: 30, height: 21)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white)
+                            .offset(x: 1)
+                    }
+                    Text("YTLite")
+                        .font(.title3.bold())
+                        .foregroundColor(YTColor.primaryText)
                 }
-                Text("YTLite")
-                    .font(.title3.bold())
-                    .foregroundColor(YTColor.primaryText)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             Spacer()
             Button {
                 path.append(.notifications)

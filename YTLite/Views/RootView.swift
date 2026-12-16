@@ -8,6 +8,11 @@ struct RootView: View {
     @State private var selectedTab = 0
     @State private var previousTab = 0
     @State private var showCreateSheet = false
+    /// Music専用UI表示中か（ホーム左上ロゴで切替）
+    @State private var musicMode = false
+    /// 一度でもMusicを開いたら階層に残す（キュー再生の次曲送りを
+    /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）
+    @State private var musicOpened = false
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
@@ -139,7 +144,14 @@ struct RootView: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             TabView(selection: tabSelection) {
-                HomeView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[0])
+                HomeView(selectedTab: $selectedTab,
+                         onLogoTap: {
+                             musicOpened = true
+                             withAnimation(.easeInOut(duration: 0.25)) {
+                                 musicMode = true
+                             }
+                         },
+                         scrollTopSignal: scrollTopSignals[0])
                     .tabItem { Label("ホーム", systemImage: "house") }
                     .tag(0)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
@@ -194,6 +206,17 @@ struct RootView: View {
                 }
             }
 
+            // Music専用UI（ホーム左上ロゴで切替）。一度開いたら
+            // 階層に残し、通常UIへ戻ってもキュー再生を続ける。
+            // 動画ページ（zIndex 10）より下、タブより上に置く
+            if musicOpened {
+                MusicView(isPresented: $musicMode, player: session.player)
+                    .environmentObject(session)
+                    .opacity(musicMode ? 1 : 0)
+                    .allowsHitTesting(musicMode)
+                    .zIndex(5)
+            }
+
             // ミニプレーヤーは動画ページ表示中も階層に残す（表示中は
             // 透明＋操作無効）。最小化・拡大は動画ページ側プレーヤー自体が
             // 進行度補間で実位置まで移動し、着地でこちらへ差し替わる。
@@ -229,14 +252,15 @@ struct RootView: View {
                     // 明滅して見える）
                     // 消去時はminiClosingでフェードアウトしてから
                     // 階層から外れる（いきなり消えない）
+                    // Music表示中はMusic側の再生バーが出るため隠す
                     .opacity((session.showsMiniPlayer || session.miniRevealed)
-                             && !session.miniClosing ? 1 : 0)
+                             && !session.miniClosing && !musicMode ? 1 : 0)
                     .animation(nil, value: session.showsMiniPlayer)
                     .animation(nil, value: session.miniRevealed)
                     .animation(.easeOut(duration: 0.25),
                                value: session.miniClosing)
                     .allowsHitTesting(session.showsMiniPlayer
-                                      && !session.miniClosing)
+                                      && !session.miniClosing && !musicMode)
                     .transition(.identity)
                     .zIndex(20)
             }

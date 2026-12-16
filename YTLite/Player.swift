@@ -1291,6 +1291,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     func open(_ video: VideoItem, fromMini: Bool = false) {
         closeTask?.cancel()
         miniClosing = false
+        // Music再生で切ったSponsorBlockを通常動画では戻す
+        player.sponsorBlockEnabled = true
         openCounter += 1
         LocalWatchHistory.record(video)
         let wasPresented = presentedVideo != nil
