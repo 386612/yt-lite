@@ -52,10 +52,14 @@ struct RootView: View {
         )
     }
 
-    /// 既存デザイン用の従来型タブバー（全幅・不透明・上端に区切り線）。
+    /// 既存デザイン用の従来型タブバー（全幅・上端に区切り線）。
+    /// 常にすりガラスで、後ろのコンテンツがぼけて透ける。
+    /// ショート表示中だけ、すりガラスの後ろは黒にする
+    /// （ショート映像はバーの後ろへ伸ばさず、見えないようにする）。
     /// タップはtabSelection経由で、再タップ最上部スクロールと
     /// ＋の作成シートもシステムタブバー時と同じ挙動になる。
     private var classicTabBar: some View {
+        let isShorts = selectedTab == 1
         let items: [(icon: String, label: String)] = [
             ("house", "ホーム"),
             ("bolt.square", "ショート"),
@@ -64,7 +68,9 @@ struct RootView: View {
             ("person.crop.circle", "マイページ"),
         ]
         return VStack(spacing: 0) {
-            Divider().overlay(YTColor.divider)
+            Divider().overlay(isShorts
+                              ? Color.white.opacity(0.18)
+                              : YTColor.divider)
             HStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     Button {
@@ -80,9 +86,15 @@ struct RootView: View {
                                     .lineLimit(1)
                             }
                         }
-                        .foregroundColor(selectedTab == index
-                                         ? YTColor.primaryText
-                                         : YTColor.secondaryText)
+                        // ショート時は黒地のすりガラス上なので、
+                        // テーマによらず白系で読めるようにする
+                        .foregroundColor(isShorts
+                                         ? (selectedTab == index
+                                            ? Color.white
+                                            : Color.white.opacity(0.6))
+                                         : (selectedTab == index
+                                            ? YTColor.primaryText
+                                            : YTColor.secondaryText))
                         .frame(maxWidth: .infinity)
                         .padding(.top, 6)
                         .padding(.bottom, 2)
@@ -92,7 +104,25 @@ struct RootView: View {
                 }
             }
         }
-        .background(YTColor.background.ignoresSafeArea(edges: .bottom))
+        .background {
+            ZStack {
+                if isShorts {
+                    // ショート時はすりガラスの後ろを黒にする
+                    // （ライトテーマでもショートの黒背景が途切れず、
+                    // 映像はタブバーの手前で止まったまま見えない）
+                    Color.black
+                    Rectangle().fill(.ultraThinMaterial)
+                    Color.black.opacity(0.25)
+                } else {
+                    // すりガラス＋テーマ色の薄い被せ。後ろの
+                    // コンテンツがぼけて透けつつ、文字が読める濃さ
+                    Rectangle().fill(.ultraThinMaterial)
+                    YTColor.background.opacity(0.45)
+                }
+            }
+            .ignoresSafeArea(edges: .bottom)
+            .animation(.easeInOut(duration: 0.2), value: isShorts)
+        }
     }
 
     private func updateMiniRestingFrame(_ frame: CGRect) {

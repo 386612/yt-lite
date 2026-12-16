@@ -5,6 +5,7 @@ import SwiftUI
 struct HomeView: View {
     @Binding var selectedTab: Int
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytLiquidGlass) private var liquidGlass
     @State private var account: AccountInfo?
     @State private var videos: [VideoItem] = FeedCache.load("home")
     @State private var isLoading = false
@@ -35,10 +36,35 @@ struct HomeView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
+            // 上部バーはsafeAreaInsetで浮かせ、フィードがその下を
+            // スクロールする形にする。既存デザインではタブバーと
+            // 同じすりガラスで、後ろのフィードがぼけて透ける。
+            // Liquid Glass時は従来通り不透明背景
             VStack(spacing: 0) {
-                topBar
-                chipsRow
                 content
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    topBar
+                    chipsRow
+                    if !liquidGlass {
+                        Divider().overlay(YTColor.divider)
+                    }
+                }
+                .background {
+                    ZStack {
+                        if liquidGlass {
+                            YTColor.background
+                        } else {
+                            // タブバーと同じすりガラス＋テーマ色の
+                            // 薄い被せ。文字が読める濃さに揃える
+                            Rectangle().fill(.ultraThinMaterial)
+                            YTColor.background.opacity(0.45)
+                        }
+                    }
+                    .ignoresSafeArea(edges: .top)
+                }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)
@@ -80,8 +106,6 @@ struct HomeView: View {
                     .foregroundColor(YTColor.primaryText)
             }
             Spacer()
-            Image(systemName: "airplayvideo")
-                .foregroundColor(YTColor.primaryText)
             Button {
                 path.append(.notifications)
             } label: {

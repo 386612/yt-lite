@@ -350,9 +350,14 @@ private struct ShortPageView: View {
                     .overlay {
                         if isCurrent, player.currentVideoID == short.id,
                            !player.isLoading {
-                            // 公式ショートは全画面fill（上下黒帯なし）
+                            // 公式ショートは全画面fill（上下黒帯なし）。
+                            // 枠はサムネイルと寸法を明示的に一致させる
+                            // （overlay任せだと映像側の寸法がずれ、
+                            // 再生開始の瞬間に位置が跳んで見える）
                             PlayerLayerView(player: player.player,
                                             zoomed: true)
+                                .frame(width: geo.size.width,
+                                       height: geo.size.height)
                         }
                     }
                     // 差し替えにアニメーションを付けない
@@ -628,11 +633,10 @@ private struct ShortPageView: View {
                 }
             }
             // つまみ中心をバー中心に合わせると下半分（3.5pt）が
-            // ページ下端からはみ出して見切れるため、操作中だけ
-            // バーごと持ち上げてつまみ全体を枠内に収める
-            .offset(y: scrubFraction != nil ? -3.5 : 0)
-            .animation(.easeOut(duration: 0.15),
-                       value: scrubFraction != nil)
+            // ページ下端からはみ出して見切れるため、バー自体を
+            // 常に3.5pt上に置く。操作中だけ持ち上げると、シークを
+            // 始めた瞬間にバーが浮き上がって見える
+            .offset(y: -3.5)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .bottomLeading)
             .contentShape(Rectangle())

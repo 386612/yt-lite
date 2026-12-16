@@ -70,7 +70,15 @@ final class ImageCache {
             // maxresdefault が無い動画（404や120x90の代替画像）では
             // sddefault→hqdefault へ順に落とす
             var urls = [url]
-            if maxPixelSize <= 480,
+            if url.absoluteString.contains("oardefault") {
+                // ショート用縦長サムネイルが無い動画は横長へ落とす
+                for name in ["maxresdefault", "sddefault", "hqdefault"] {
+                    if let fallback = URL(string: url.absoluteString
+                        .replacingOccurrences(of: "oardefault", with: name)) {
+                        urls.append(fallback)
+                    }
+                }
+            } else if maxPixelSize <= 480,
                url.absoluteString.contains("maxresdefault"),
                let smaller = URL(string: url.absoluteString
                     .replacingOccurrences(of: "maxresdefault",
@@ -102,7 +110,8 @@ final class ImageCache {
                       (response as? HTTPURLResponse)?.statusCode == 200,
                       let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else { continue }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
-                if candidate.absoluteString.contains("maxresdefault"),
+                if (candidate.absoluteString.contains("maxresdefault")
+                        || candidate.absoluteString.contains("oardefault")),
                    decoded.size.width < 320 { continue }
                 image = decoded
                 break

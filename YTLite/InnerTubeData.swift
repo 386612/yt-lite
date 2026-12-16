@@ -558,6 +558,15 @@ enum ITParse {
         return URL(string: urlText)
     }
 
+    /// ショート用サムネイル。応答内の候補は横長（16:9）画像を
+    /// 拾うことがあり、全画面fillで敷くと縦動画と拡大率・中心が
+    /// 合わず、再生開始の瞬間に位置がずれて見える。縦長（9:16）の
+    /// oardefaultを使い、無い動画は取得側が横長へ落とす
+    /// （ImageCacheのフォールバック）
+    static func shortsThumbnailURL(videoID: String) -> URL? {
+        URL(string: "https://i.ytimg.com/vi/\(videoID)/oardefault.jpg")
+    }
+
     /// "12:34" / "1:02:03" -> 秒
     static func parseDurationText(_ text: String?) -> Int? {
         guard let text else { return nil }
@@ -1751,7 +1760,7 @@ extension ITParse {
             title: text(r["headline"]) ?? "",
             channelID: "",
             channelTitle: "",
-            thumbnailURL: imageURL(r["thumbnail"]),
+            thumbnailURL: shortsThumbnailURL(videoID: videoID),
             viewCountText: text(r["viewCountText"])
         )
     }
@@ -1772,14 +1781,12 @@ extension ITParse {
         let overlay = dict(r["overlayMetadata"])
         let title = text(overlay?["primaryText"]) ?? ""
         let viewText = text(overlay?["secondaryText"])
-        let thumbnailNode = findValue(in: r["thumbnailViewModel"], key: "image")
-            ?? findValue(in: r, key: "thumbnail")
         return VideoItem(
             id: videoID,
             title: title,
             channelID: "",
             channelTitle: "",
-            thumbnailURL: imageURL(thumbnailNode),
+            thumbnailURL: shortsThumbnailURL(videoID: videoID),
             viewCountText: viewText
         )
     }
