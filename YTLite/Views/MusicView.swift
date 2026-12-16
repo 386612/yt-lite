@@ -665,6 +665,7 @@ struct MusicView: View {
         } else {
             Color.clear.frame(width: 14)
         }
+        }
     }
 
     private func trackMenu(_ item: MusicItem) -> some View {
@@ -841,7 +842,6 @@ struct MusicView: View {
                     .padding(.horizontal, 24)
                     .padding(.bottom, 10)
             }
-        }
             HStack(spacing: 0) {
                 Button { toggleLike(track) } label: {
                     Image(systemName: likedIDs.contains(track.id)
