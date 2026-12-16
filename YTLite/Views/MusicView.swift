@@ -44,10 +44,19 @@ struct MusicView: View {
     @State private var queueIndex = 0
     @State private var shuffleOn = false
     @State private var repeatMode = 0 // 0=なし 1=全曲 2=1曲
-    @State private var showNowPlaying = false
-    /// 再生画面を下へプルした時の追従量。閉じる時はリセットせず、
-    /// 次に開く時に0へ戻す（戻すと閉じる途中で跳ねて見える）
-    @State private var nowPlayingDragOffset: CGFloat = 0
+    /// 再生画面の展開度（0=再生バー、1=アートワーク画面）。
+    /// アートワークは単一のオーバーレイが両位置間を補間して移動し、
+    /// 背景・操作系と再生バーはこの値でクロスフェードする。
+    /// 下プル中もこの値を指に追従させるため、閉じる動きが
+    /// そのまま再生バーへ吸い込まれる形になる
+    @State private var nowPlayingProgress: Double = 0
+    /// 再生バー側／再生画面側のアートワーク枠（ルート座標）。
+    /// オーバーレイの補間先として実測する
+    @State private var barArtworkFrame: CGRect = .zero
+    @State private var fullArtworkFrame: CGRect = .zero
+    /// 高解像度アートワークは一度開いてから取得する
+    /// （開かない曲で大きい画像を取りに行かないため）
+    @State private var artworkHighRes = false
     /// プルの方向判定（nil=未判定、true=下プル、false=対象外）。
     /// 最初の動きで固定し、シーク等の横操作を奪わない
     @State private var nowPlayingPullLocked: Bool?
@@ -77,6 +86,7 @@ struct MusicView: View {
     }
 
     var body: some View {
+        GeometryReader { geo in
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 header
@@ -99,20 +109,41 @@ struct MusicView: View {
                     .ignoresSafeArea())
             .foregroundColor(.white)
 
-            if currentTrack != nil, !showNowPlaying {
+            if currentTrack != nil {
                 nowPlayingBar
                     .padding(.horizontal, 8)
                     // タブバー高さ51＋隙間8（タブバーをYTLite側と
                     // 同じ高さにしたため、従来の64から詰める）
                     .padding(.bottom, 59)
+                    // 展開に合わせて早めに消す（アートワークだけが
+                    // オーバーレイで残って大きくなっていく）
+                    .opacity(max(0, 1 - nowPlayingProgress * 2.2))
+                    .allowsHitTesting(nowPlayingProgress < 0.5)
             }
-            if showNowPlaying, let track = currentTrack {
+            if let track = currentTrack {
+                // 常駐させてアートワーク枠を実測しておく。
+                // 表示は展開度でフェードし、閉じている間は
+                // タッチを受けない
                 nowPlayingView(track)
-                    .transition(.move(edge: .bottom))
+                    .opacity(min(1, nowPlayingProgress * 1.6))
+                    .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
+                artworkOverlay(track)
+                    .zIndex(3)
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: showNowPlaying)
+        .onPreferenceChange(MusicArtworkFrameKey.self) { frames in
+            let origin = geo.frame(in: .global).origin
+            if let frame = frames["bar"] {
+                barArtworkFrame = frame.offsetBy(dx: -origin.x,
+                                                 dy: -origin.y)
+            }
+            if let frame = frames["full"] {
+                fullArtworkFrame = frame.offsetBy(dx: -origin.x,
+                                                  dy: -origin.y)
+            }
+        }
+        }
         .overlay(alignment: .bottom) {
             if let toast {
                 Text(toast)
@@ -747,11 +778,17 @@ struct MusicView: View {
     private var nowPlayingBar: some View {
         let track = currentTrack
         return HStack(spacing: 10) {
-            CachedImage(url: artwork(track?.thumbnailURL, size: 256),
-                        maxPixelSize: 256)
+            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ
+            Color(white: 0.15)
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
-                .clipped()
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: MusicArtworkFrameKey.self,
+                            value: ["bar": geo.frame(in: .global)])
+                    }
+                }
             VStack(alignment: .leading, spacing: 2) {
                 Text(track?.title ?? "")
                     .font(.subheadline.bold()).foregroundColor(.white)
@@ -786,11 +823,7 @@ struct MusicView: View {
                 .padding(.bottom, 2)
         }
         .contentShape(Rectangle())
-        .onTapGesture {
-            nowPlayingDragOffset = 0
-            nowPlayingPullLocked = nil
-            showNowPlaying = true
-        }
+        .onTapGesture { openNowPlaying() }
     }
 
     /// 再生画面の下プルで閉じる。指に追従し、一定量下げるか
@@ -810,11 +843,14 @@ struct MusicView: View {
                         && (!showLyrics || value.startLocation.y < 120)
                 }
                 guard nowPlayingPullLocked == true else { return }
+                // 400pt引くと再生バーまで縮む。アートワーク中心の
+                // 移動量が概ね指と一致する距離
                 var transaction = Transaction()
                 transaction.animation = nil
                 withTransaction(transaction) {
-                    nowPlayingDragOffset = max(
-                        value.translation.height - 12, 0)
+                    nowPlayingProgress = min(max(
+                        1 - max(value.translation.height - 12, 0) / 400,
+                        0), 1)
                 }
             }
             .onEnded { value in
@@ -824,11 +860,11 @@ struct MusicView: View {
                 if value.translation.height > 90
                     || (value.translation.height > 40
                         && value.predictedEndTranslation.height > 160) {
-                    showNowPlaying = false
+                    closeNowPlaying()
                 } else {
-                    withAnimation(.spring(response: 0.32,
+                    withAnimation(.spring(response: 0.4,
                                           dampingFraction: 0.86)) {
-                        nowPlayingDragOffset = 0
+                        nowPlayingProgress = 1
                     }
                 }
             }
@@ -838,7 +874,7 @@ struct MusicView: View {
         VStack(spacing: 0) {
             HStack {
                 Button {
-                    showNowPlaying = false
+                    closeNowPlaying()
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.title3.bold()).foregroundColor(.white)
@@ -852,23 +888,24 @@ struct MusicView: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
 
-            if showLyrics {
+            if showLyrics, nowPlayingProgress > 0.01 {
                 lyricsView(track)
+            } else if showLyrics {
+                Spacer()
             } else {
             Spacer()
-            CachedImage(url: artwork(track.thumbnailURL, size: 1080),
-                            maxPixelSize: 1080)
+            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ
+            Color(white: 0.15)
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: 340)
-                .background(Color(white: 0.15))
                 .cornerRadius(16)
-                .clipped()
-                .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
-                .scaleEffect(player.isPlaying ? 1 : 0.94)
-                .animation(.easeInOut(duration: 0.35),
-                           value: player.isPlaying)
-                .contentShape(Rectangle())
-                .onTapGesture { player.togglePlayPause() }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: MusicArtworkFrameKey.self,
+                            value: ["full": geo.frame(in: .global)])
+                    }
+                }
                 .padding(.horizontal, 28)
             Spacer()
             }
@@ -1019,8 +1056,73 @@ struct MusicView: View {
         .task(id: track.id) { await loadArtworkPalette(track) }
         // 下プルで閉じる（ボタン・シーク等の操作は同時判定で残す）
         .contentShape(Rectangle())
-        .offset(y: nowPlayingDragOffset)
         .simultaneousGesture(nowPlayingPullGesture)
+    }
+
+    private func openNowPlaying() {
+        artworkHighRes = true
+        nowPlayingPullLocked = nil
+        withAnimation(.spring(response: 0.55, dampingFraction: 0.92)) {
+            nowPlayingProgress = 1
+        }
+    }
+
+    private func closeNowPlaying() {
+        withAnimation(.spring(response: 0.5, dampingFraction: 0.92)) {
+            nowPlayingProgress = 0
+        }
+    }
+
+    /// 再生バーと再生画面の間を移動する単一のアートワーク。
+    /// 両側で実測した枠の中心・大きさ・角丸・影を展開度で補間する
+    private func artworkOverlay(_ track: VideoItem) -> some View {
+        let progress = nowPlayingProgress
+        let bar = barArtworkFrame == .zero ? fullArtworkFrame
+            : barArtworkFrame
+        let full = fullArtworkFrame == .zero ? barArtworkFrame
+            : fullArtworkFrame
+        let width = bar.width + (full.width - bar.width) * progress
+        let height = bar.height + (full.height - bar.height) * progress
+        let centerX = bar.midX + (full.midX - bar.midX) * progress
+        let centerY = bar.midY + (full.midY - bar.midY) * progress
+        // 一時停止中の縮小は展開している分だけ効かせる
+        let pauseScale = player.isPlaying
+            ? 1.0 : 1.0 - 0.06 * progress
+        return ZStack {
+            CachedImage(url: artwork(track.thumbnailURL, size: 256),
+                        maxPixelSize: 256, fadesIn: false)
+            if artworkHighRes {
+                CachedImage(url: artwork(track.thumbnailURL, size: 1080),
+                            maxPixelSize: 1080)
+            }
+        }
+        .frame(width: max(width, 1), height: max(height, 1))
+        .background(Color(white: 0.15))
+        .clipShape(RoundedRectangle(
+            cornerRadius: 5 + 11 * progress, style: .continuous))
+        .shadow(color: .black.opacity(0.55 * progress),
+                radius: 24 * progress, y: 12 * progress)
+        .scaleEffect(pauseScale)
+        .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+        // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
+        // 枠の実測前は左上に一瞬出ないよう隠す
+        .opacity(barArtworkFrame == .zero || fullArtworkFrame == .zero
+                 ? 0
+                 : showLyrics
+                     ? min(max((0.92 - progress) / 0.25, 0), 1) : 1)
+        .allowsHitTesting(!showLyrics || progress < 0.5)
+        // ジェスチャはpositionより前に付ける（後だと画面全体が
+        // タッチ判定になって操作系を塞ぐ）
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if progress > 0.5 {
+                player.togglePlayPause()
+            } else {
+                openNowPlaying()
+            }
+        }
+        .simultaneousGesture(nowPlayingPullGesture)
+        .position(x: centerX, y: centerY)
     }
 
     /// 再生画面の背景。アートワークの代表色2色から
@@ -2644,5 +2746,15 @@ struct MusicAPI {
             browseID: ids.browseID,
             durationText: duration
                 ?? durationInSubtitle(subtitle))
+    }
+}
+
+
+/// アートワーク枠の実測用（"bar"／"full"→グローバル座標の枠）
+private struct MusicArtworkFrameKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] { [:] }
+    static func reduce(value: inout [String: CGRect],
+                       nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
