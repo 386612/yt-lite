@@ -849,7 +849,7 @@ struct MusicView: View {
                 transaction.animation = nil
                 withTransaction(transaction) {
                     nowPlayingProgress = min(max(
-                        1 - max(value.translation.height - 12, 0) / 400,
+                        1 - max(Double(value.translation.height) - 12, 0) / 400,
                         0), 1)
                 }
             }
