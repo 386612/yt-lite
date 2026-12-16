@@ -8,6 +8,7 @@ struct VideoCardView: View {
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     private var compact: Bool { feedDensity == "compact" }
+    var onVideoTap: (() -> Void)? = nil
     var onChannelTap: ((String) -> Void)? = nil
     // ストア全体を購読すると1件届くたび全カードが再描画されるため、
     // 自分の分だけを個別に待って @State に持つ
@@ -16,8 +17,10 @@ struct VideoCardView: View {
     @State private var resolvedChannelID: String
     @State private var avatarURL: URL?
 
-    init(video: VideoItem, onChannelTap: ((String) -> Void)? = nil) {
+    init(video: VideoItem, onVideoTap: (() -> Void)? = nil,
+         onChannelTap: ((String) -> Void)? = nil) {
         self.video = video
+        self.onVideoTap = onVideoTap
         self.onChannelTap = onChannelTap
         _dearrowTitle = State(initialValue: DeArrowStore.shared.title(for: video.id))
         _dearrowThumbnail = State(
@@ -31,7 +34,15 @@ struct VideoCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            thumbnail
+            // カード全体へ onTapGesture を付けると中の「…」メニューが
+            // 反応しなくなるため、開く操作はサムネイルと情報行の
+            // ボタンに分け、メニューはその外に置く
+            Button {
+                onVideoTap?()
+            } label: {
+                thumbnail
+            }
+            .buttonStyle(.plain)
             infoRow
         }
         .task(id: video.id) {
@@ -100,19 +111,27 @@ struct VideoCardView: View {
             .buttonStyle(.plain)
             .disabled(onChannelTap == nil)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(dearrowTitle ?? video.title)
-                    .font(.subheadline)
-                    .foregroundColor(YTColor.primaryText)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                Text(metaLine)
-                    .font(.caption)
-                    .foregroundColor(YTColor.secondaryText)
-                    .lineLimit(2)
+            Button {
+                onVideoTap?()
+            } label: {
+                HStack(alignment: .top, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(dearrowTitle ?? video.title)
+                            .font(.subheadline)
+                            .foregroundColor(YTColor.primaryText)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(metaLine)
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 0)
+            .buttonStyle(.plain)
 
             Menu {
                 Button {
@@ -130,8 +149,9 @@ struct VideoCardView: View {
                     .rotationEffect(.degrees(90))
                     .foregroundColor(YTColor.primaryText)
                     .font(.footnote)
+                    .frame(width: 36, height: 36, alignment: .top)
                     .padding(.top, 4)
-                    .padding(.leading, 8)
+                    .contentShape(Rectangle())
             }
         }
         .padding(.horizontal, 12)

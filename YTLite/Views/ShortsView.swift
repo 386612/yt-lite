@@ -348,7 +348,9 @@ private struct ShortPageView: View {
             }
             // 既存デザインでは映像・サムネイルもタブバー直上で止める
             .ignoresSafeArea(edges: bottomInset > 0 ? .top : .all)
-            if isCurrent, player.isLoading {
+            // 最初の読み込みではサムネイルのまま繋ぎ、くるくるは
+            // 途中のバッファ待ちの時だけ出す（通常動画と同じ）
+            if isCurrent, player.isBuffering {
                 ProgressView().tint(.white)
             }
             if isCurrent, let error = player.errorMessage {

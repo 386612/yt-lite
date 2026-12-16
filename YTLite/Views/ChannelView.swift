@@ -245,9 +245,8 @@ struct ChannelView: View {
             } else {
                 LazyVStack(spacing: 6) {
                     ForEach(videos) { video in
-                        VideoCardView(video: video)
-                            .contentShape(Rectangle())
-                            .onTapGesture { session.open(video) }
+                        VideoCardView(video: video,
+                                      onVideoTap: { session.open(video) })
                             .onAppear {
                                 if video.id == videos.last?.id {
                                     Task { await loadMore() }

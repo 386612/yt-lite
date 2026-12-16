@@ -183,11 +183,10 @@ struct SubscriptionsView: View {
                     channelAvatarRow
                     filterChipsRow
                     ForEach(filteredVideos) { video in
-                        VideoCardView(video: video) { channelID in
+                        VideoCardView(video: video,
+                                      onVideoTap: { session.open(video) }) { channelID in
                             path.append(.channel(channelID))
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture { session.open(video) }
                         .onAppear {
                             if let index = videos.firstIndex(where: { $0.id == video.id }),
                                index >= videos.count - 5 {

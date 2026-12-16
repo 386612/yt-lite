@@ -158,11 +158,10 @@ struct HomeView: View {
                 LazyVStack(spacing: 6) {
                     Color.clear.frame(height: 1).id("home-top")
                     ForEach(videos) { video in
-                        VideoCardView(video: video) { channelID in
+                        VideoCardView(video: video,
+                                      onVideoTap: { session.open(video) }) { channelID in
                             path.append(.channel(channelID))
                         }
-                        .contentShape(Rectangle())
-                        .onTapGesture { session.open(video) }
                         .onAppear {
                             // 末尾5件以内で先読み（最後の1件だけだと止まりやすい）
                             if let index = videos.firstIndex(where: { $0.id == video.id }),

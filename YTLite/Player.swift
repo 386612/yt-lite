@@ -21,6 +21,11 @@ final class PlaybackClock: ObservableObject {
 final class PlayerController: ObservableObject {
     @Published var isPlaying = false
     @Published var isLoading = false
+    /// 再生開始後のバッファ待ちか（くるくる表示用）。
+    /// サムネタップ直後の最初の読み込みでは表示せず、
+    /// サムネイルを見せたまま繋ぐ（公式方式）。途中で
+    /// バッファが切れた時だけ表示する
+    @Published private(set) var isBuffering = false
     let clock = PlaybackClock()
     var currentTime: Double {
         get { clock.currentTime }
@@ -231,6 +236,7 @@ final class PlayerController: ObservableObject {
                 if playing != self.isPlaying {
                     self.isPlaying = playing
                 }
+                self.refreshBuffering()
                 // 安全網: 再生意図があるのにrateが落ちたまま
                 // （開始直後のstallやシーク後のバッファ待ちで
                 // 開始要求が失われた場合）、データが届いていれば再開する。
@@ -256,6 +262,10 @@ final class PlayerController: ObservableObject {
                       let item = note.object as? AVPlayerItem,
                       item === self.player.currentItem,
                       self.wantsToPlay else { return }
+                // 最初の読み込み中（playbackStarted前）は出さない
+                if self.playbackStarted {
+                    self.isBuffering = true
+                }
                 self.player.playImmediately(atRate: self.effectiveRate)
             }
         }
@@ -276,6 +286,7 @@ final class PlayerController: ObservableObject {
                     self.ended = true
                     self.wantsToPlay = false
                     self.isPlaying = false
+                    self.isBuffering = false
                 }
             }
         }
@@ -353,6 +364,22 @@ final class PlayerController: ObservableObject {
         lastWatchtimePosition = 0
     }
 
+    /// バッファ待ち表示の更新。再生開始前（最初の読み込み）は
+    /// 常にfalseで、サムネイル表示のまま繋ぐ。開始後に
+    /// バッファが空／再生待ちになった時だけtrueにする
+    private func refreshBuffering() {
+        let item = player.currentItem
+        let buffering = playbackStarted && wantsToPlay && !ended
+            && errorMessage == nil && item != nil
+            && (item?.isPlaybackBufferEmpty == true
+                || (player.rate == 0
+                    && player.timeControlStatus
+                        == .waitingToPlayAtSpecifiedRate))
+        if buffering != isBuffering {
+            isBuffering = buffering
+        }
+    }
+
     func load(videoID: String, autoplay: Bool = true) {
         if autoplay { activateAudioSessionEarly() }
         guard currentVideoID != videoID else {
@@ -364,6 +391,7 @@ final class PlayerController: ObservableObject {
         wantsToPlay = autoplay
         prefetchTask?.cancel()
         isLoading = true
+        isBuffering = false
         errorMessage = nil
         currentTime = 0
         duration = 0
@@ -496,6 +524,7 @@ final class PlayerController: ObservableObject {
     private func startCandidate(autoplay: Bool, generation: Int) {
         guard candidateIndex < attempts.count else {
             isLoading = false
+            isBuffering = false
             if errorMessage == nil {
                 errorMessage = "再生できませんでした（ストリーム取得は成功、再生開始に失敗）"
             }
@@ -597,6 +626,7 @@ final class PlayerController: ObservableObject {
                         self.startCandidate(autoplay: autoplay, generation: generation)
                     } else {
                         self.isLoading = false
+                        self.isBuffering = false
                         let nsError = item.error as NSError?
                         self.errorMessage = "再生エラー: "
                             + (item.error?.localizedDescription ?? "不明")
@@ -611,6 +641,9 @@ final class PlayerController: ObservableObject {
         }
         player.replaceCurrentItem(with: item)
         if autoplay, wantsToPlay { play() }
+        // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
+        // 最初の読み込みなら表示しない（refreshBuffering側で判定）
+        refreshBuffering()
         // 一定時間 readyToPlay にならなければ次の候補を試す。
         // 直接取得は失敗（403等）なら即failedになる想定だが、
         // 応答が返らない形で詰まると切替が遅れるため、
@@ -749,6 +782,7 @@ final class PlayerController: ObservableObject {
         playbackStarted = false
         uncapTask?.cancel()
         isLoading = false
+        isBuffering = false
         errorMessage = nil
         ended = false
         currentTime = 0
@@ -771,12 +805,14 @@ final class PlayerController: ObservableObject {
         player.playImmediately(atRate: rate)
         effectiveRate = rate
         isPlaying = true
+        refreshBuffering()
     }
 
     func pause() {
         wantsToPlay = false
         player.pause()
         isPlaying = false
+        isBuffering = false
         // 一時停止時点で視聴位置を確定送信する（再開位置の記録用）
         reportWatchtime(isFinal: true)
     }
@@ -847,6 +883,7 @@ final class PlayerController: ObservableObject {
                       self.wantsToPlay, !self.ended else { return }
                 self.player.playImmediately(atRate: self.effectiveRate)
                 self.isPlaying = true
+                self.refreshBuffering()
             }
         }
         currentTime = seconds
@@ -1033,6 +1070,7 @@ final class PlayerController: ObservableObject {
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
         isPlaying = false
+        isBuffering = false
         errorMessage = nil
     }
 }
@@ -2145,10 +2183,25 @@ struct MiniProgressLineView: View {
 
     var body: some View {
         GeometryReader { geo in
-            Rectangle()
-                .fill(YTColor.red)
-                .frame(width: geo.size.width * progress)
+            ZStack(alignment: .leading) {
+                // 地色・バッファ色はプレーヤーのシークバーと同色
+                // （以前は不透明グレーで、差し替え時に色が変わって
+                // 見えていた）
+                Rectangle()
+                    .fill(Color.white.opacity(0.35))
+                Rectangle()
+                    .fill(Color.white.opacity(0.6))
+                    .frame(width: geo.size.width * buffered)
+                Rectangle()
+                    .fill(YTColor.red)
+                    .frame(width: geo.size.width * progress)
+            }
         }
+    }
+
+    private var buffered: CGFloat {
+        guard isCurrent else { return 0 }
+        return min(max(CGFloat(clock.bufferedFraction), progress), 1)
     }
 
     private var progress: CGFloat {
@@ -2309,7 +2362,7 @@ struct PlayerView: View {
             // フレームを持ち続けるため不要で、敷くと16:9でない
             // 動画の黒帯部分にサムネイルが入り、差し替え後に
             // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
-            if controller.isLoading
+            if !controller.playbackStarted
                 || session.openProgress < 1 || transitionUnderlay,
                let thumb = session.currentVideo?.thumbnailURL {
                 GeometryReader { geo in
@@ -2429,7 +2482,7 @@ struct PlayerView: View {
                     .allowsHitTesting(false)
             }
 
-            if controller.isLoading {
+            if controller.isBuffering {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.4)
@@ -2637,10 +2690,8 @@ struct PlayerView: View {
             if isBoosting {
                 BoostPillView()
                     .padding(.top, 8)
-                    .transition(.opacity.combined(with: .offset(y: -6)))
             }
         }
-        .animation(.easeOut(duration: 0.1), value: isBoosting)
         .overlay {
             if let seekIndicator {
                 SeekRippleView(text: seekIndicator,
@@ -3027,8 +3078,9 @@ struct FullscreenPlayerView: View {
             // レイヤーの初回フレーム待ちで黒く点滅しないようにする
             // 入る時だけ敷く。横→縦（解除）でも敷くと、回転途中の
             // 黒帯部分にサムネイルが一瞬見えていた
-            if session.fullscreenProgress < 1,
-               session.fullscreenEntering,
+            if !controller.playbackStarted
+                || (session.fullscreenProgress < 1
+                    && session.fullscreenEntering),
                let thumb = session.currentVideo?.thumbnailURL {
                 GeometryReader { geo in
                     let width = min(geo.size.width,
@@ -3146,7 +3198,7 @@ struct FullscreenPlayerView: View {
                                rightSide: seekIndicatorRight)
             }
 
-            if controller.isLoading {
+            if controller.isBuffering {
                 ProgressView().tint(.white).scaleEffect(1.4)
             }
 
@@ -3693,7 +3745,8 @@ struct MiniPlayerView: View {
                 ZStack(alignment: .topLeading) {
                     ZStack {
                         Color.black
-                        if showThumbnailUnderlay,
+                        if showThumbnailUnderlay
+                            || !controller.playbackStarted,
                            let thumb = video.thumbnailURL {
                             // 枠寸法を固定する。寸法指定なしだと
                             // サムネイルの縦横比（4:3等）で下敷きが
@@ -3737,7 +3790,7 @@ struct MiniPlayerView: View {
                     // ボタンが指の下に残って誤発火するため）
                     .allowsHitTesting(dragOffset == .zero)
 
-                    if controller.isLoading {
+                    if controller.isBuffering {
                         ProgressView().tint(.white)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -3747,12 +3800,9 @@ struct MiniPlayerView: View {
                 // 付いてきたシークバーと位置がずれ、差し替えの
                 // 瞬間にガクっと少し下へ跳んで見えていた
                 .overlay(alignment: .bottom) {
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(Color(white: 0.35))
-                        MiniProgressLineView(controller: controller,
-                                             clock: controller.clock)
-                    }
-                    .frame(height: 2.5)
+                    MiniProgressLineView(controller: controller,
+                                         clock: controller.clock)
+                        .frame(height: 2.5)
                 }
                 .contentShape(Rectangle())
                 // タップ拡大はonTapGestureではなくドラッグのonEndedで
