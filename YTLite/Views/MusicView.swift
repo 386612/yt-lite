@@ -1155,8 +1155,11 @@ struct MusicView: View {
                 Spacer()
             } else {
             Spacer()
-            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ
-            Color(white: 0.15)
+            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
+            // 色を付けると一時停止でオーバーレイが縮んだ時や
+            // 下プルでオーバーレイが移動・縮小した時に、背後に
+            // 鼠色の枠として残って見えるため透明にする
+            Color.clear
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: 340)
                 .cornerRadius(16)
