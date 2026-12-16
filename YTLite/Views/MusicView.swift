@@ -1462,6 +1462,9 @@ struct MusicLyrics {
 }
 
 /// 同期歌詞表示。再生位置の行をハイライトし自動スクロール。
+/// 現在行は行の開始〜次行の時間から文字位置を推定し、
+/// 歌い終わった分だけ色を進める（BitChord風の文字追従。
+/// LRCLIBは行単位の時刻しか持たないため文字単位は推定）。
 /// 行タップでその位置へシーク。位置更新はPlaybackClockだけ購読
 private struct SyncedLyricsView: View {
     @ObservedObject var player: PlayerController
@@ -1500,12 +1503,25 @@ private struct SyncedLyricsView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(lines) { line in
                         let isCurrent = line.id == currentIndex
-                        Text(line.text.isEmpty ? "♪" : line.text)
-                            .font(isCurrent
-                                  ? .title3.bold() : .body)
-                            .foregroundColor(isCurrent
-                                             ? .white
-                                             : Color.white.opacity(0.45))
+                        Group {
+                            if isCurrent, !line.text.isEmpty {
+                                KaraokeLyricLineView(
+                                    player: player,
+                                    text: line.text,
+                                    start: line.time,
+                                    end: line.id + 1 < lines.count
+                                        ? lines[line.id + 1].time
+                                        : line.time + 4)
+                            } else {
+                                Text(line.text.isEmpty ? "♪" : line.text)
+                                    .font(isCurrent
+                                          ? .title3.bold() : .body)
+                                    .foregroundColor(
+                                        isCurrent
+                                            ? .white
+                                            : Color.white.opacity(0.45))
+                            }
+                        }
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity,
                                    alignment: .leading)
@@ -1544,6 +1560,116 @@ private struct SyncedLyricsView: View {
                 }
             }
         }
+    }
+}
+
+/// 現在行の文字追従。行の開始〜次行開始の時間を文字数で
+/// 割り、再生位置に応じて歌い終わった文字から白くしていく。
+/// 位置は0.25秒ごとのPlaybackClock更新をアンカーに実速度で
+/// 補間し（弾幕と同じ方式）、現在行だけ30fpsで描き直す。
+/// 一時停止中はTimelineViewを止めるので負荷はほぼ無い
+private struct KaraokeLyricLineView: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject private var clock: PlaybackClock
+    let text: String
+    let start: Double
+    let end: Double
+
+    // 補間アンカー: (メディア時刻, その時点の壁時計, 実速度)
+    @State private var anchorMedia: Double = 0
+    @State private var anchorWall: Date = Date()
+    @State private var anchorRate: Double = 1
+
+    init(player: PlayerController, text: String,
+         start: Double, end: Double) {
+        self.player = player
+        _clock = ObservedObject(wrappedValue: player.clock)
+        self.text = text
+        self.start = start
+        self.end = end
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0,
+                                paused: !player.isPlaying)) { context in
+            Text(attributed(at: interpolatedTime(at: context.date)))
+                .font(.title3.bold())
+        }
+        .onChange(of: clock.currentTime) { _, newValue in
+            // シーク等の大きな跳びは即アンカー更新、通常は緩やかに
+            // 寄せる（補正を強くすると色の進みが跳んで見える）
+            let predicted = interpolatedTime(at: Date())
+            if abs(newValue - predicted) > 0.6 || !player.isPlaying {
+                anchorMedia = newValue
+            } else {
+                anchorMedia = predicted + (newValue - predicted) * 0.25
+            }
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onChange(of: player.effectiveRate) { _, newRate in
+            anchorMedia = interpolatedTime(at: Date())
+            anchorWall = Date()
+            anchorRate = Double(newRate)
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onAppear {
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+    }
+
+    private func interpolatedTime(at date: Date) -> Double {
+        guard player.isPlaying else { return player.currentTime }
+        return anchorMedia
+            + date.timeIntervalSince(anchorWall) * anchorRate
+    }
+
+    /// 空白・句読点は短く、通常の文字は1として重み付けする
+    private static func weight(of character: Character) -> Double {
+        if character.isWhitespace { return 0.4 }
+        if "。、！？!?.,…・「」『』（）()".contains(character) {
+            return 0.4
+        }
+        return 1
+    }
+
+    private func attributed(at now: Double) -> AttributedString {
+        let characters = Array(text)
+        let weights = characters.map { Self.weight(of: $0) }
+        let total = weights.reduce(0, +)
+        guard total > 0 else { return AttributedString(text) }
+        // 次行まで間奏等で長く空く行は、文字数から見た上限で
+        // 歌い終わらせる（無音区間を色が這い続けないように）。
+        // 上限より短い行は次行開始までの実時間で割る
+        let span = max(end - start, 0.1)
+        let duration = min(span, max(1.2, total * 0.4))
+        let progress = min(max((now - start) / duration, 0), 1)
+        let filled = progress * total
+        var result = AttributedString()
+        var cursor = 0.0
+        for (character, weight) in zip(characters, weights) {
+            let next = cursor + weight
+            let opacity: Double
+            if next <= filled {
+                opacity = 1
+            } else if cursor >= filled {
+                opacity = 0.45
+            } else {
+                // 境界の文字は進んだ分だけ濃くして滑らかに繋ぐ
+                opacity = 0.45 + 0.55 * (filled - cursor) / weight
+            }
+            var segment = AttributedString(String(character))
+            segment.foregroundColor = Color.white.opacity(opacity)
+            result += segment
+            cursor = next
+        }
+        return result
     }
 }
 
