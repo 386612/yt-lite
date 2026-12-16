@@ -1,5 +1,12 @@
 import Foundation
 
+extension Notification.Name {
+    /// 自動PiP／バックグラウンド再生の設定変更。
+    /// 既に作られたPiPコントローラへ即時反映するために使う
+    static let ytAutoPiPSettingChanged =
+        Notification.Name("ytlite.autoPiPSettingChanged")
+}
+
 // MARK: - 設定
 
 enum Settings {
@@ -299,7 +306,11 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.backgroundPlayback") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.backgroundPlayback")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback")
+            NotificationCenter.default.post(
+                name: .ytAutoPiPSettingChanged, object: nil)
+        }
     }
 
     /// ホームに戻った時の自動PiP（デフォルトON）
@@ -308,7 +319,11 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.autoPiP") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.autoPiP")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP")
+            NotificationCenter.default.post(
+                name: .ytAutoPiPSettingChanged, object: nil)
+        }
     }
 
     /// 字幕をデフォルトで表示（日本語優先）

@@ -11,6 +11,11 @@ struct VideoView: View {
     @State private var channel: ChannelItem?
     @State private var comments: [CommentItem] = []
     @State private var upNext: [VideoItem] = []
+    // 読み込み中表示用。取得が終わるまで動画一覧・コメント欄が
+    // 空欄のままだった（再生開始を優先して詳細取得を遅らせる分、
+    // 空欄の時間も長かった）
+    @State private var detailLoading = true
+    @State private var commentsLoading = true
     @State private var showDescription = false
     @State private var showCommentsSheet = false
 
@@ -119,8 +124,20 @@ struct VideoView: View {
                 )
                 // 全画面中はインライン側を隠す。残すと下プル中・回転遷移中に
                 // 背景が透けて縦画面のプレーヤーと横画面のプレーヤーが
-                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）
-                .opacity(session.isFullscreen ? 0 : 1)
+                // 2つ同時に見えてしまう（映像は常に1つだけ見せる）。
+                // ただし横→縦の解除でインターフェースが縦に戻った後は、
+                // オーバーレイ除去より前にインライン側を表示しておく。
+                // 除去と同時にopacity 0→1にすると、隠れている間に
+                // フレームを描いていなかったインライン側レイヤーの
+                // 初回フレーム待ちで、着地直後に一瞬黒くなっていた。
+                // 縦に戻った時点でオーバーレイの枠はインライン位置を
+                // 完全に覆っているため、先に表示しても二重には見えず、
+                // 除去までの間にレイヤーがフレームを描ける。
+                // 横向きの間はインライン側の寸法が横画面基準で
+                // ずれるため、従来通り隠したままにする
+                .opacity(session.isFullscreen
+                    && !(session.fullscreenExiting
+                         && !session.interfaceIsLandscape) ? 0 : 1)
                 .allowsHitTesting(!session.isFullscreen)
             }
         }
@@ -414,7 +431,50 @@ struct VideoView: View {
 
     @ViewBuilder
     private var commentsBlock: some View {
-        if !comments.isEmpty {
+        if comments.isEmpty, commentsLoading {
+            // 見出しはそのまま出し、取得中のプレビュー1件分だけ
+            // スケルトンにする（CommentRowView previewと同じ寸法で、
+            // 取得完了時のレイアウト跳ねを小さくする）
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("コメント")
+                        .font(.subheadline.bold())
+                        .foregroundColor(YTColor.primaryText)
+                    if let count = current.commentCount {
+                        Text(Format.compactCount(count))
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                HStack(alignment: .top, spacing: 10) {
+                    Circle()
+                        .fill(YTColor.placeholder)
+                        .frame(width: 24, height: 24)
+                    VStack(alignment: .leading, spacing: 6) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(YTColor.placeholder)
+                            .frame(width: 90, height: 12)
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(YTColor.placeholder)
+                            .frame(height: 14)
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(YTColor.placeholder)
+                            .frame(width: 180, height: 14)
+                    }
+                    .padding(.top, 1)
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(12)
+            .background(YTColor.surfaceDim)
+            .cornerRadius(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        } else if !comments.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text("コメント")
@@ -445,7 +505,34 @@ struct VideoView: View {
 
     @ViewBuilder
     private var upNextBlock: some View {
-        if !upNext.isEmpty {
+        if upNext.isEmpty, detailLoading {
+            // 動画一覧のスケルトン（VideoRowViewと同じ寸法で、
+            // 取得完了時のレイアウト跳ねを小さくする）
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(0..<3, id: \.self) { _ in
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(YTColor.placeholder)
+                            .frame(width: 160, height: 90)
+                        VStack(alignment: .leading, spacing: 6) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(height: 14)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(width: 120, height: 14)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(width: 90, height: 11)
+                        }
+                        .padding(.top, 2)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+        } else if !upNext.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(upNext) { next in
                     VideoRowView(video: next)
@@ -497,7 +584,12 @@ struct VideoView: View {
     // MARK: - 読み込み
 
     private func loadDetails() async {
-        guard let page = try? await api.watch(videoID: video.id) else { return }
+        guard let page = try? await api.watch(videoID: video.id) else {
+            // 失敗時も読み込み中表示を残さない
+            detailLoading = false
+            commentsLoading = false
+            return
+        }
         if let fetched = page.video {
             var merged = fetched
             if merged.thumbnailURL == nil { merged.thumbnailURL = video.thumbnailURL }
@@ -515,6 +607,7 @@ struct VideoView: View {
             channel = fetchedChannel
         }
         upNext = page.upNext
+        detailLoading = false
         // 横全画面の上プル「その他の動画」欄用にセッションへ渡す
         if session.currentVideo?.id == video.id {
             session.upNext = page.upNext
@@ -556,6 +649,7 @@ struct VideoView: View {
                 detail?.commentCount = count
             }
         }
+        commentsLoading = false
         await danmakuTask?.value
     }
 }

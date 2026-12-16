@@ -173,14 +173,20 @@ struct CachedImage: View {
     /// 再生開始直後のサムネイル下敷きで、大きい寸法の
     /// 取り直しが初回セグメント取得と競合しないようにする
     var usesCachedImageOnly: Bool = false
+    /// falseだとフェードインしない。アバターのように下に
+    /// プレースホルダ（頭文字）を敷く表示では、フェード中
+    /// それが透けて見えるため即時表示にする
+    var fadesIn: Bool = true
     @State private var image: UIImage?
     @State private var loadedURL: URL?
 
     init(url: URL?, maxPixelSize: Int = 1280,
-         usesCachedImageOnly: Bool = false) {
+         usesCachedImageOnly: Bool = false,
+         fadesIn: Bool = true) {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.usesCachedImageOnly = usesCachedImageOnly
+        self.fadesIn = fadesIn
         // キャッシュ済みなら初回描画から出す。task開始後に
         // 入れると、再生開始直後の下敷きが一瞬真っ黒になる。
         // カード用に小さい寸法で取得済みの場合もそれを使う
@@ -193,15 +199,24 @@ struct CachedImage: View {
     }
 
     var body: some View {
+        // ビューが作り直されて@Stateが空でも、キャッシュ済みなら
+        // task開始を待たず初回描画から出す（プレースホルダが
+        // 一瞬見えるのを防ぐ）
+        let displayed = (loadedURL == url ? image : nil)
+            ?? url.flatMap {
+                ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
+                                         allowSmaller: true)
+            }
         Group {
-            if let image {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: .fill)
+            if let displayed {
+                Image(uiImage: displayed).resizable().aspectRatio(contentMode: .fill)
                     .transition(.opacity)
             } else {
                 Color.clear
             }
         }
-        .animation(.easeOut(duration: 0.25), value: image != nil)
+        .animation(fadesIn ? .easeOut(duration: 0.25) : nil,
+                   value: displayed != nil)
         .task(id: url) {
             guard let url else {
                 image = nil

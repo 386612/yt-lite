@@ -1267,9 +1267,21 @@ final class PlaybackSession: NSObject, ObservableObject,
     private weak var pipPlayerLayer: AVPlayerLayer?
     /// PiPから戻る時に動画ページを開き直すか
     private var restorePresentedOnPiPStop = false
+    private var autoPiPSettingObserver: NSObjectProtocol?
 
     override init() {
         super.init()
+        // 設定で自動PiPをOFFにしても、既に作られたコントローラの
+        // canStartPictureInPictureAutomaticallyFromInline がONのまま
+        // 残り、ホームに戻るとPiPが始まっていた。設定変更を
+        // その場で既存コントローラへ反映する
+        autoPiPSettingObserver = NotificationCenter.default.addObserver(
+            forName: .ytAutoPiPSettingChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAutoPiPSetting()
+            }
+        }
     }
 
     /// fromMini=true はミニプレーヤーのタップ拡大（進行度補間）。
@@ -1723,14 +1735,21 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     // MARK: PiP
 
+    /// 現在の設定を既存のPiPコントローラへ反映する。
+    /// 設定変更時と、アプリが非アクティブ／バックグラウンドへ
+    /// 移る直前に呼ぶ（自動PiPの判定はその時点で効くため）
+    func refreshAutoPiPSetting() {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline =
+            Settings.autoPiP && Settings.backgroundPlayback
+    }
+
     /// 表示中のプレーヤーレイヤーを登録（ボタン開始・自動PiPの起点）。
     /// レイヤーが差し替わったらコントローラを作り直す。
     func registerPiPLayer(_ layer: AVPlayerLayer) {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        if pipPlayerLayer === layer, let pipController {
+        if pipPlayerLayer === layer, pipController != nil {
             // 設定変更を既存コントローラにも反映する
-            pipController.canStartPictureInPictureAutomaticallyFromInline =
-                Settings.autoPiP && Settings.backgroundPlayback
+            refreshAutoPiPSetting()
             return
         }
         pipPlayerLayer = layer
@@ -1757,7 +1776,9 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// アプリがバックグラウンドへ移る時、再生中ならPiP開始（公式方式）
     func startPiPIfPlaying() {
-        guard player.isPlaying else { return }
+        // 設定OFFの時は手動開始もしない（呼び出し側の判定に加えた二重防御）
+        guard Settings.autoPiP, Settings.backgroundPlayback,
+              player.isPlaying else { return }
         startPiP()
     }
 
@@ -2745,7 +2766,7 @@ struct PlayerView: View {
             .presentationBackground(.clear)
         }
         // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
-        .onChange(of: session.fullscreenTransitionCounter) { _, _ in
+        .onChange(of: session.fullscreenTransitionCounter) { _, counter in
             controlsHideTask?.cancel()
             if showControls { setControls(false) }
             // 横→縦では、オーバーレイ除去の瞬間にシークバーが
@@ -2758,23 +2779,50 @@ struct PlayerView: View {
             } else {
                 seekBarOpacity = 1
             }
-            // 遷移直後の黒点滅防止にサムネイル下敷きを短時間残す
+            // 遷移直後の黒点滅防止にサムネイル下敷きを残す。
+            // 横→縦では固定時間で消さない：回転が遅れた回は
+            // オーバーレイ除去より先に下敷きが消えてしまい、
+            // 着地直後の初回フレーム待ちが黒く見えていた。
+            // 除去（isFullscreenがfalse）後に消す形にし、
+            // 縦→横の時だけ従来通り短時間で消す
             transitionUnderlay = true
-            Task {
-                try? await Task.sleep(nanoseconds: 650_000_000)
-                // いきなり消すとサムネイルの消え際が目立つため
-                // 映像へ溶けるようフェードアウトする
-                withAnimation(.easeOut(duration: 0.25)) {
-                    transitionUnderlay = false
+            if !session.fullscreenExiting {
+                Task {
+                    try? await Task.sleep(nanoseconds: 650_000_000)
+                    // 途中で次の遷移が始まっていたら消さない
+                    // （古いタイマーが新しい遷移の下敷きを
+                    // 先に消してしまうため）
+                    guard session.fullscreenTransitionCounter == counter
+                    else { return }
+                    // いきなり消すとサムネイルの消え際が目立つため
+                    // 映像へ溶けるようフェードアウトする
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        transitionUnderlay = false
+                    }
                 }
             }
         }
         // 横→縦の遷移完了（オーバーレイ除去）でシークバーを
         // フェードインさせる
         .onChange(of: session.isFullscreen) { _, fullscreen in
-            if !fullscreen, seekBarOpacity < 1 {
-                withAnimation(.easeOut(duration: 0.3)) {
-                    seekBarOpacity = 1
+            if !fullscreen {
+                if seekBarOpacity < 1 {
+                    withAnimation(.easeOut(duration: 0.3)) {
+                        seekBarOpacity = 1
+                    }
+                }
+                // 下敷きは除去後、インライン側レイヤーが
+                // フレームを描くまで少し残してからフェードアウトする
+                if transitionUnderlay {
+                    let counter = session.fullscreenTransitionCounter
+                    Task {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        guard session.fullscreenTransitionCounter == counter,
+                              !session.isFullscreen else { return }
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            transitionUnderlay = false
+                        }
+                    }
                 }
             }
         }

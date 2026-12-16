@@ -255,6 +255,9 @@ struct SubscriptionsView: View {
                                 .frame(width: 64)
                         }
                     }
+                    // 既定スタイルだと押下時にラベル全体が半透明になり、
+                    // アバター画像の下に敷いた頭文字が透けて一瞬見える
+                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 14)

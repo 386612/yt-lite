@@ -99,29 +99,6 @@ struct ShortsView: View {
                 .allowsHitTesting(false)
             }
 
-            // 上部アイコンは一時停止中のみ表示（公式方式、ロゴは出さない）
-            if !player.isPlaying && !shorts.isEmpty {
-                VStack {
-                    HStack(spacing: 20) {
-                        Spacer()
-                        Image(systemName: "magnifyingglass")
-                            .foregroundColor(.white)
-                            .font(.title3)
-                            .shadow(color: .black.opacity(0.5), radius: 4)
-                        Image(systemName: "camera")
-                            .foregroundColor(.white)
-                            .font(.title3)
-                            .shadow(color: .black.opacity(0.5), radius: 4)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    Spacer()
-                }
-                .transition(.opacity)
-                .animation(.easeInOut(duration: 0.2),
-                           value: player.isPlaying)
-                .allowsHitTesting(false)
-            }
         }
         // 自前タブバーの分だけ画面全体を縮め、ページ下端
         // （プログレスバー・タイトル・レール）がバーに隠れないようにする。
@@ -313,6 +290,7 @@ private struct ShortPageView: View {
     @State private var showComments = false
     @State private var showSaveSheet = false
     @State private var showReportSheet = false
+    @State private var showAudioSheet = false
     @State private var resumeAfterReport = false
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
@@ -412,15 +390,21 @@ private struct ShortPageView: View {
                             .foregroundColor(.white)
                             .lineLimit(2)
                             .shadow(color: .black.opacity(0.6), radius: 3)
-                        HStack(spacing: 6) {
-                            Image(systemName: "music.note")
-                                .font(.caption)
-                            Text("オリジナル音源")
-                                .font(.caption)
-                                .lineLimit(1)
+                        Button {
+                            openAudioSheet()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "music.note")
+                                    .font(.caption)
+                                Text("オリジナル音源")
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(.white)
+                            .shadow(color: .black.opacity(0.6), radius: 3)
+                            .contentShape(Rectangle())
                         }
-                        .foregroundColor(.white)
-                        .shadow(color: .black.opacity(0.6), radius: 3)
+                        .buttonStyle(.plain)
                     }
                     Spacer(minLength: 0)
                     actionRail
@@ -506,6 +490,17 @@ private struct ShortPageView: View {
         }) {
             ShortReportView(videoID: short.id)
         }
+        .sheet(isPresented: $showAudioSheet, onDismiss: {
+            if resumeAfterReport, isCurrent { player.play() }
+            resumeAfterReport = false
+        }) {
+            // 音源ページ（この音源を使ったショート一覧）は
+            // 取得経路の応答に音源の識別子が含まれず自前では
+            // 作れないため、報告と同じく公式ページをシートで開く
+            ShortReportView(videoID: short.id, title: "音源",
+                            message: "公式ページの音源アイコンから、"
+                                + "この音源を使ったショートを見られます。")
+        }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -563,22 +558,30 @@ private struct ShortPageView: View {
                 railLabel(icon: "ellipsis", label: "")
             }
             .buttonStyle(.plain)
-            // レール最下部はチャンネルアバター（角丸四角、公式方式）
-            ZStack {
-                RoundedRectangle(cornerRadius: 9).fill(Color(white: 0.25))
-                if !channelTitle.isEmpty {
-                    Text(String(channelTitle.prefix(1)))
-                        .font(.system(size: 15, weight: .bold))
-                        .foregroundColor(.white)
+            // レール最下部は曲のアイコン（角丸四角、公式方式）。
+            // タップで音源ページを開く（下の音源行と同じ）
+            Button {
+                openAudioSheet()
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(Color(white: 0.25))
+                    if !channelTitle.isEmpty {
+                        Text(String(channelTitle.prefix(1)))
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                    }
+                    CachedImage(url: channelAvatarURL, maxPixelSize: 128)
                 }
-                CachedImage(url: channelAvatarURL, maxPixelSize: 128)
+                .frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+                )
+                .contentShape(Rectangle())
             }
-            .frame(width: 36, height: 36)
-            .clipShape(RoundedRectangle(cornerRadius: 9))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
-            )
+            .buttonStyle(.plain)
         }
     }
 
@@ -606,7 +609,7 @@ private struct ShortPageView: View {
         // （以前は表示だけでジェスチャーが無く反応しなかった）
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let barHeight: CGFloat = scrubFraction != nil ? 5 : 2.5
+            let barHeight: CGFloat = scrubFraction != nil ? 7 : 2.5
             // バー高さはZStack全体のframeではなく各矩形に直接指定する。
             // 全体のframeで決めると、操作中に12ptの白丸が入った時点で
             // ZStack自体が12pt高になり、frame(height: 5)の中央配置で
@@ -621,12 +624,13 @@ private struct ShortPageView: View {
                         .frame(width: width * scrubFraction,
                                height: barHeight)
                     Circle().fill(Color.white)
-                        .frame(width: 12, height: 12)
-                        // 下端をページ下端に揃える。バー中心に合わせると
-                        // 下半分（3.5pt）がタブバー側へはみ出して
-                        // 見切れるため、つまみだけ少し上に置く
-                        .offset(x: min(max(width * scrubFraction - 6, 0),
-                                       width - 12))
+                        .frame(width: 11, height: 11)
+                        // つまみ中心をバー中心に合わせる。下端揃えだと
+                        // 中心がバー中心より上にずれて見えていた。
+                        // はみ出す下半分（2pt）は下の持ち上げで収める
+                        .offset(x: min(max(width * scrubFraction - 5.5, 0),
+                                       width - 11),
+                                y: 2)
                 } else {
                     MiniProgressLineView(controller: player,
                                          clock: player.clock,
@@ -636,9 +640,10 @@ private struct ShortPageView: View {
             }
             // バーの下端はページ下端ぴったりに置く（既存デザインでは
             // タブバー直上、Liquid Glass時は隙間分だけ上）。
-            // 以前はつまみが見切れないようバーごと常時3.5pt持ち上げて
-            // いたが、既存デザインでタブバーとの間に隙間ができていた。
-            // 操作中も下端は動かさず、上方向にだけ太くする
+            // 操作中だけ、つまみ下半分（2pt）が見切れないよう
+            // バーごと2pt持ち上げる（動画ページの枠沿い
+            // シークバーと同じ方式。アニメーションは付けない）
+            .offset(y: scrubFraction != nil ? -2 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .bottomLeading)
             .contentShape(Rectangle())
@@ -674,6 +679,13 @@ private struct ShortPageView: View {
         // 見た目の線は下端のまま、レイアウト高さは従来通り2.5pt分だけ
         // 占有し、判定帯は上へはみ出させる（タイトル位置を変えない）
         .padding(.top, -17.5)
+    }
+
+    private func openAudioSheet() {
+        // 公式ページ側の音声と重ならないよう止めてから開く
+        resumeAfterReport = player.isPlaying
+        player.pause()
+        showAudioSheet = true
     }
 
     private func toggleSubscribe() async {
@@ -811,6 +823,8 @@ enum NotInterestedShorts {
 /// Cookieログイン済みの場合は同じWebViewデータストアを共有する。
 private struct ShortReportView: View {
     let videoID: String
+    var title = "報告"
+    var message = "公式ページの「…」から「報告」を選んでください。"
     @Environment(\.dismiss) private var dismiss
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
@@ -819,13 +833,13 @@ private struct ShortReportView: View {
             VStack(spacing: 0) {
                 ShortReportWebView(videoID: videoID)
                 Divider()
-                Text("公式ページの「…」から「報告」を選んでください。")
+                Text(message)
                     .font(.caption)
                     .foregroundColor(.gray)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
-            .navigationTitle("報告")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

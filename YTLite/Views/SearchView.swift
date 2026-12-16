@@ -103,7 +103,14 @@ struct SearchView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .background(YTColor.background)
+        // キーボード表示で枠が縮むと、背景色がキーボード下まで
+        // 届かず、半透明のキーボード越しにホームのフィードが
+        // 透けて見える（Liquid Glass）。背景だけセーフエリア
+        // （キーボード含む）外まで広げて不透明に覆う
+        .background {
+            YTColor.background
+                .ignoresSafeArea()
+        }
         .onAppear { fieldFocused = true }
     }
 

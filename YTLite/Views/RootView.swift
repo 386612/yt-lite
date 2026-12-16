@@ -322,6 +322,11 @@ struct RootView: View {
             session.handleDeviceOrientation()
         }
         .onChange(of: scenePhase) { _, phase in
+            // 自動PiPの判定が効く前に、現在設定をコントローラへ
+            // 再適用する（設定変更の反映漏れでOFFでも始まっていた）
+            if phase == .inactive || phase == .background {
+                session.refreshAutoPiPSetting()
+            }
             guard phase == .background else { return }
             if !Settings.backgroundPlayback {
                 // バックグラウンド再生OFFなら一時停止
