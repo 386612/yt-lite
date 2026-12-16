@@ -1150,12 +1150,33 @@ enum OrientationController {
     }
 }
 
+/// ミニプレーヤー遷移の進行度だけを持つ状態。
+/// 以前はPlaybackSessionの@Publishedだったため、指追従ドラッグで
+/// 進行度が変わるたびにセッション購読者全員（RootView＝タブ全体・
+/// ホームのカード群・Music画面・動画ページ下部コンテンツまで）が
+/// 再評価され、遷移が重く感じられていた。進行度は遷移に直接
+/// 関わるビュー（プレーヤー・ページのフェード・ミニプレーヤー）
+/// だけが購読する形に分離する
+@MainActor
+final class PageTransitionState: ObservableObject {
+    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）。
+    /// 最小化・拡大遷移もこの値の補間だけで駆動し、枠と映像を一体で運ぶ
+    @Published var pageDragProgress: CGFloat = 0
+    /// サムネイル起点の拡大遷移の進行度 0=サムネ位置 1=動画ページ
+    @Published var openProgress: CGFloat = 1
+    /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
+    /// 遷移の着地／起点を実位置に合わせるため保持する
+    @Published var miniBaseOffset: CGSize = .zero
+}
+
 /// アプリ全体で共有する再生セッション（ミニプレーヤーの要）。
 /// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
 @MainActor
 final class PlaybackSession: NSObject, ObservableObject,
                              AVPictureInPictureControllerDelegate {
     let player = PlayerController()
+    /// ミニプレーヤー遷移の進行度（購読範囲を絞るため別オブジェクト）
+    let transition = PageTransitionState()
     /// 弾幕（インライン/全画面で共有するためセッション側に置く）
     let danmaku = DanmakuController()
     @Published var danmakuOn = Settings.danmakuEnabled
@@ -1190,12 +1211,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
-    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）。
-    /// 最小化・拡大遷移もこの値の補間だけで駆動し、枠と映像を一体で運ぶ
-    @Published var pageDragProgress: CGFloat = 0
-    /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
-    /// 遷移の着地／起点を実位置に合わせるためセッションで保持する
-    @Published var miniBaseOffset: CGSize = .zero
+    /// 進行度・スナップ位置はtransition側が実体（購読範囲を絞るため）。
+    /// ここはセッション内部の読み書き用の転送だけ
+    var pageDragProgress: CGFloat {
+        get { transition.pageDragProgress }
+        set { transition.pageDragProgress = newValue }
+    }
+    var miniBaseOffset: CGSize {
+        get { transition.miniBaseOffset }
+        set { transition.miniBaseOffset = newValue }
+    }
     /// ミニプレーヤー定位置（右下）の実測フレーム（画面座標）。
     /// RootViewが実測して入れる。遷移の着地位置を計算値
     /// （セーフエリア+58pt）で求めると、タブバーの実高さ
@@ -1220,8 +1245,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// カードのサムネイル位置（画面座標）。タップ時にそこから
     /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
     var thumbnailFrames: [String: CGRect] = [:]
-    /// サムネイル起点の拡大遷移の進行度 0=サムネ位置 1=動画ページ
-    @Published var openProgress: CGFloat = 1
+    /// サムネイル起点の拡大遷移の進行度（実体はtransition側）
+    var openProgress: CGFloat {
+        get { transition.openProgress }
+        set { transition.openProgress = newValue }
+    }
     /// 拡大遷移の起点フレーム（nilなら遷移なし）
     @Published var openSourceFrame: CGRect?
     /// 全画面表示中か。インラインと全画面は同一のPlayerView／
@@ -1238,9 +1266,6 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
         }
     }
-    /// 手動回転フォールバックの向き（+1=時計回り90度 / -1=反時計回り90度）。
-    /// 端末の向きに合わせ、インターフェース回転の向きと食い違わないようにする
-    @Published var fullscreenRotationSign: Double = 1
     /// 全画面遷移の進行度 0=インライン位置 1=横全画面。
     /// オーバーレイの枠の高さ・上端位置をこの値で連続補間する。
     /// 以前は縦向きかどうかの二値で枠を切り替えていたため、回転の
@@ -1544,8 +1569,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 回転方向を逆にする（凌の好み）。
         // 自動（端末回転）経路は端末の向きに合わせるため従来通り
         let reversePullRotation = !auto
-        fullscreenRotationSign = (deviceLandscapeLeft ? -1 : 1)
-            * (reversePullRotation ? -1 : 1)
         fullscreenStartPull = pull
         // 回転はインターフェース回転一本に統一する。以前はここで
         // 手動回転補間（progress 0→1で90度）も同時に走らせていたため、
@@ -1807,11 +1830,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         pipController = controller
     }
 
-    func startPiP(playerLayer: AVPlayerLayer) {
-        registerPiPLayer(playerLayer)
-        startPiP()
-    }
-
     func startPiP() {
         guard let pipController, !isMusicTrack,
               !pipController.isPictureInPictureActive,
@@ -1826,10 +1844,6 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard Settings.autoPiP, Settings.backgroundPlayback,
               player.isPlaying else { return }
         startPiP()
-    }
-
-    var isPiPActive: Bool {
-        pipController?.isPictureInPictureActive ?? false
     }
 
     // MARK: AVPictureInPictureControllerDelegate
@@ -1852,7 +1866,6 @@ final class PlaybackSession: NSObject, ObservableObject,
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var zoomed: Bool = false
-    var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
@@ -1863,7 +1876,6 @@ struct PlayerLayerView: UIViewRepresentable {
         // 黒点滅になる（下のサムネイルで繋ぐ）
         view.backgroundColor = .clear
         view.playerLayer.backgroundColor = UIColor.clear.cgColor
-        onLayerReady?(view.playerLayer)
         return view
     }
 
@@ -1918,7 +1930,6 @@ struct PlayerGestureLayer: View {
     @State private var accumulatedSeek: Double = 0
     @State private var seekResetTask: Task<Void, Never>? = nil
     @State private var boostTask: Task<Void, Never>? = nil
-    @State private var pinchBaseZoomed = false
     @State private var lastTapDate: Date? = nil
     /// 縦ドラッグが始まったか。一度縦方向と判定したら、途中で
     /// 横成分が勝っても追従を止めない（指のぶれでプルが
@@ -2403,6 +2414,9 @@ struct CenterPlayButton: View {
 /// 回転でレイヤーが張り替わらず映像が途切れない
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
+    /// ミニプレーヤー遷移の進行度（セッション全体ではなく
+    /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
+    @ObservedObject var transition: PageTransitionState
     var onMinimize: (() -> Void)? = nil
     var nextVideo: VideoItem? = nil
     var onOpenNext: ((VideoItem) -> Void)? = nil
@@ -2519,7 +2533,7 @@ struct PlayerView: View {
             // 回転ではレイヤーを張り替えないため、遷移用の
             // 静止画・サムネイルの繋ぎは不要
             if !controller.playbackStarted
-                || session.openProgress < 1,
+                || transition.openProgress < 1,
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
@@ -2551,13 +2565,13 @@ struct PlayerView: View {
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
                         fullscreenPull = 0
-                        session.pageDragProgress = min(height / 460, 1)
+                        transition.pageDragProgress = min(height / 460, 1)
                     } else {
                         // 上プル: 全画面へ。本家は下端を変えずに
                         // 上と左右へサイズが大きくなる（下端固定で拡大）。
                         // 全画面側も開始位置・大きさを合わせて繋ぐため、
                         // 切り替え瞬間に一回小さく見えない
-                        session.pageDragProgress = 0
+                        transition.pageDragProgress = 0
                         // 線形＋上限で硬く止まる形だと拡大が硬く感じるため、
                         // 判定距離10pt分を引いて0から始め、引くほど
                         // 緩やかになる指数カーブ（ゴムバンド）にする。
@@ -2589,7 +2603,7 @@ struct PlayerView: View {
                         } else {
                             withAnimation(.spring(response: 0.38,
                                                   dampingFraction: 0.86)) {
-                                session.pageDragProgress = 0
+                                transition.pageDragProgress = 0
                             }
                         }
                     } else if height < 0 {
@@ -2622,7 +2636,7 @@ struct PlayerView: View {
                         // 拡大・縮小のどちらも元の位置へ戻す
                         withAnimation(.spring(response: 0.38,
                                               dampingFraction: 0.86)) {
-                            session.pageDragProgress = 0
+                            transition.pageDragProgress = 0
                             fullscreenPull = 0
                         }
                     }
@@ -2915,21 +2929,27 @@ struct PlayerView: View {
             // 差し替え先のミニプレーヤーと大きさ・位置を一致させる
             if !isFullscreenMode, session.isMinimizing {
                 let appear = min(max(
-                    (session.pageDragProgress - 0.45) / 0.3, 0), 1)
+                    (transition.pageDragProgress - 0.45) / 0.3, 0), 1)
+                // 遷移中だけガラスではなく半透明黒円にする。
+                // 逆倍率で等倍に戻しながら動くガラスは、背後の
+                // 映像の屈折を毎フレーム描き直して重かった。
+                // 着地で重なるミニ側ボタンは従来通りガラス
                 HStack {
                     Image(systemName: controller.isPlaying
                           ? "pause.fill" : "play.fill")
                         .font(.footnote)
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .ytGlassCircle()
+                        .background(Color.black.opacity(0.35))
+                        .clipShape(Circle())
                         .scaleEffect(1 / playerScale, anchor: .topLeading)
                     Spacer()
                     Image(systemName: "xmark")
                         .font(.footnote.bold())
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .ytGlassCircle()
+                        .background(Color.black.opacity(0.35))
+                        .clipShape(Circle())
                         .scaleEffect(1 / playerScale, anchor: .topTrailing)
                 }
                 .padding(6 / playerScale)
@@ -2964,21 +2984,12 @@ struct PlayerView: View {
                         lineWidth: 1 / max(playerScale, 0.01))
                 .allowsHitTesting(false)
         }
+        // 縁の影は付けない（凌指示）。影生成の負荷も無くなる
         // 最小化は上端基準で縮小、上プル拡大は下端基準
         // （下は変えずに上と左右が大きくなる、公式方式）
         .scaleEffect(playerScale,
                      anchor: dragProgress > 0 ? .top : .bottom)
         .offset(x: playerOffsetX, y: playerOffsetY)
-        // 影も進行度で育て、ミニプレーヤーの影にそのまま繋げる。
-        // 差し替え直前（miniRevealed）はミニ側の影が同じ位置に
-        // 重なるため、こちらは消して二重の影で上下が一瞬
-        // 黒くならないようにする（影の形・位置は同じなので
-        // 切り替わり自体は見えない）
-        .shadow(color: .black.opacity(
-                    session.miniRevealed
-                        ? 0 : 0.6 * Double(dragProgress)),
-                radius: 12 * dragProgress,
-                y: 4 * dragProgress)
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
         // responseが長いと拡大が指から遅れて硬く感じる
         .animation(.interactiveSpring(response: 0.07,
@@ -3075,7 +3086,7 @@ struct PlayerView: View {
     /// 遷移進行度（スプリングの行き過ぎで1を超えても
     /// 着地位置より下＝タブバーへ侵入しないよう丸める）
     private var dragProgress: CGFloat {
-        min(max(session.pageDragProgress, 0), 1)
+        min(max(transition.pageDragProgress, 0), 1)
     }
 
     private var playerScale: CGFloat {
@@ -3099,7 +3110,7 @@ struct PlayerView: View {
         let restingCenterX = session.miniRestingFrame.width > 0
             ? session.miniRestingFrame.midX
             : screenW - 10 - miniSize.width / 2
-        let miniCenterX = restingCenterX + session.miniBaseOffset.width
+        let miniCenterX = restingCenterX + transition.miniBaseOffset.width
         return dragProgress * (miniCenterX - screenW / 2)
     }
 
@@ -3115,7 +3126,7 @@ struct PlayerView: View {
         let restingTop = session.miniRestingFrame.height > 0
             ? session.miniRestingFrame.minY
             : screen.height - safe.bottom - 58 - miniSize.height
-        let miniTop = restingTop + session.miniBaseOffset.height
+        let miniTop = restingTop + transition.miniBaseOffset.height
         let startTop = safe.top
         // 上プル拡大は下端固定のscaleEffectで上端が上がるため、
         // オフセットでは動かさない（下端が定位置からずれない）
@@ -3165,7 +3176,7 @@ struct PlayerView: View {
         // ボタンの判定まで無効になっていた
         let upPullPoints = fullscreenPull > 0
             ? -log(max(1 - fullscreenPull, 0.001)) * 95 : 0
-        let pullPoints = max(session.pageDragProgress * 460,
+        let pullPoints = max(transition.pageDragProgress * 460,
                              upPullPoints)
         return Double(max(0, 1 - pullPoints / 40))
     }
@@ -3703,7 +3714,8 @@ struct PlayerView: View {
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
-    /// スナップ済み位置はsession.miniBaseOffset（遷移の着地／起点と共有）
+    /// スナップ済み位置はtransition.miniBaseOffset（遷移の着地／起点と共有）
+    @ObservedObject private var transition: PageTransitionState
     @State private var dragOffset: CGSize = .zero
     /// 差し替え直後だけサムネイルを映像の下に敷く
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
@@ -3723,6 +3735,7 @@ struct MiniPlayerView: View {
     init(session: PlaybackSession,
          onMusicTap: @escaping () -> Void = {}) {
         _controller = ObservedObject(wrappedValue: session.player)
+        _transition = ObservedObject(wrappedValue: session.transition)
         self.onMusicTap = onMusicTap
     }
 
@@ -3809,19 +3822,15 @@ struct MiniPlayerView: View {
                 // 判定に落ちて反応しなかった
             }
             .frame(width: 240)
-            // 影の後に.clipped()を付けると影が四角い枠で切れ、
-            // 角丸の外側（四隅）に黒い膜が残って見えていた。
-            // 角丸クリップ→影の順にして、影は枠の外へ自然に
-            // ぼかす（最小化遷移側の影とも同じ形に揃う）
+            // 縁の影は付けない（凌指示）
             .clipShape(RoundedRectangle(cornerRadius: 12))
-            .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(Color.white.opacity(0.18), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .offset(CGSize(width: session.miniBaseOffset.width + dragOffset.width,
-                           height: session.miniBaseOffset.height + dragOffset.height))
+            .offset(CGSize(width: transition.miniBaseOffset.width + dragOffset.width,
+                           height: transition.miniBaseOffset.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
             .onChange(of: session.miniRevealed) { _, revealed in
@@ -3876,15 +3885,15 @@ struct MiniPlayerView: View {
                         // 被らない）
                         let screen = UIScreen.main.bounds
                         let leftX = -(screen.width - 240 - 20)
-                        let totalX = session.miniBaseOffset.width
+                        let totalX = transition.miniBaseOffset.width
                             + value.translation.width
-                        let totalY = session.miniBaseOffset.height
+                        let totalY = transition.miniBaseOffset.height
                             + value.translation.height
                         dragOffset = CGSize(
                             width: rubberBand(totalX, min: leftX, max: 0)
-                                - session.miniBaseOffset.width,
+                                - transition.miniBaseOffset.width,
                             height: rubberBand(totalY, min: topSnapY, max: 160)
-                                - session.miniBaseOffset.height)
+                                - transition.miniBaseOffset.height)
                     }
                     .onEnded { value in
                         // 短いタップ（0.3秒以内・移動10pt以内）の時だけ
@@ -3908,8 +3917,8 @@ struct MiniPlayerView: View {
                             // 再生／閉じるボタン上から始まったタップは
                             // ボタン側に任せて拡大しない
                             let frame = session.miniRestingFrame
-                                .offsetBy(dx: session.miniBaseOffset.width,
-                                          dy: session.miniBaseOffset.height)
+                                .offsetBy(dx: transition.miniBaseOffset.width,
+                                          dy: transition.miniBaseOffset.height)
                             let p = value.startLocation
                             let onButton = frame.width > 0
                                 && p.y < frame.minY + 44
@@ -3939,7 +3948,7 @@ struct MiniPlayerView: View {
                             - value.translation.width
                         let flingY = value.predictedEndTranslation.height
                             - value.translation.height
-                        let totalY = session.miniBaseOffset.height
+                        let totalY = transition.miniBaseOffset.height
                             + value.translation.height
                         let projectedY = totalY
                             + min(max(flingY, 0), 240) * 0.35
@@ -3962,13 +3971,13 @@ struct MiniPlayerView: View {
                         let leftX = -(screen.width - 240 - 20)
                         let projX = min(max(flingX * 0.35, -180), 180)
                         let projY = min(max(flingY * 0.35, -180), 180)
-                        let targetX = session.miniBaseOffset.width
+                        let targetX = transition.miniBaseOffset.width
                             + value.translation.width + projX
-                        let targetY = session.miniBaseOffset.height
+                        let targetY = transition.miniBaseOffset.height
                             + value.translation.height + projY
                         withAnimation(.spring(response: 0.35,
                                               dampingFraction: 0.8)) {
-                            session.miniBaseOffset = CGSize(
+                            transition.miniBaseOffset = CGSize(
                                 width: targetX < leftX / 2 ? leftX : 0,
                                 height: targetY < topSnapY / 2 ? topSnapY : 0)
                             dragOffset = .zero
@@ -4060,7 +4069,7 @@ struct MiniPlayerView: View {
         // 定位置（タブバー上）より10pt下から薄れ始め、
         // 消えるゾーン（50pt下）でかなり薄くなる。上の方で
         // 下げても薄れない（公式方式）
-        let totalY = session.miniBaseOffset.height + dragOffset.height
+        let totalY = transition.miniBaseOffset.height + dragOffset.height
         let down = min(max(totalY - 10, 0) / 40, 1)
         return 1 - down * 0.75
     }

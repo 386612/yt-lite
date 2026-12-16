@@ -86,11 +86,6 @@ enum Format {
         normalizeViewCountText(text) ?? viewCountText(value)
     }
 
-    static func subscriberText(_ value: Int64?) -> String? {
-        guard let value else { return nil }
-        return "チャンネル登録者数 " + compactCount(value) + "人"
-    }
-
     /// "3日前" "2時間前" "5分前" "1年前" など
     static func relativeTime(_ date: Date?) -> String? {
         guard let date else { return nil }

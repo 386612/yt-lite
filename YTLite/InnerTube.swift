@@ -965,15 +965,6 @@ enum InnerTube {
         var isLive: Bool = false
         var isUpcoming: Bool = false
         var premiereDate: Date? = nil
-        var playabilityReason: String? = nil
-    }
-
-    /// VISIONOS 文脈の player 応答から画質・字幕・プレミア情報を取る
-    static func playbackInfo(videoID: String) async -> PlaybackInfo? {
-        guard let (json, _) = try? await fetchPlayerJSON(videoID: videoID,
-                                                    client: .visionOS,
-                                                    auth: .guest) else { return nil }
-        return parsePlaybackInfo(json)
     }
 
     private static func parsePlaybackInfo(_ json: [String: Any]) -> PlaybackInfo {
@@ -983,7 +974,6 @@ enum InnerTube {
             info.isUpcoming = (details["isUpcoming"] as? Bool) ?? false
         }
         if let status = json["playabilityStatus"] as? [String: Any] {
-            info.playabilityReason = status["reason"] as? String
             if let live = status["liveStreamability"] as? [String: Any],
                let renderer = live["liveStreamabilityRenderer"] as? [String: Any] {
                 if let slate = renderer["offlineSlate"] as? [String: Any],

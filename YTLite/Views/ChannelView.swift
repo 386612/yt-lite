@@ -120,14 +120,11 @@ struct ChannelView: View {
                             .foregroundColor(YTColor.secondaryText)
                     }
                     HStack(spacing: 6) {
-                        if let subs = Format.normalizeCountText(channel.subscriberText)
-                            ?? Format.subscriberText(channel.subscriberCount) {
+                        if let subs = Format.normalizeCountText(channel.subscriberText) {
                             Text(subs)
                         }
                         if let countText = channel.videoCountText {
                             Text("• \(countText)")
-                        } else if let count = channel.videoCount {
-                            Text("• \(Format.compactCount(count)) 本の動画")
                         }
                     }
                     .font(.caption)
@@ -200,7 +197,8 @@ struct ChannelView: View {
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 path.append(.playlist(id: playlist.id,
-                                                      title: playlist.title))
+                                                      title: playlist.title,
+                                                      removable: false))
                             }
                     }
                 }

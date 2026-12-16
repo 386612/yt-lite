@@ -67,6 +67,7 @@ struct MusicView: View {
     @State private var nowPlayingPullLocked: Bool?
     @State private var showSettings = false
     @State private var showQueue = false
+    @State private var saveTarget: VideoItem?
     @State private var toast: String?
     @State private var likedIDs: Set<String> = []
     @State private var musicSearchHistory: [String] = []
@@ -167,6 +168,12 @@ struct MusicView: View {
                 .ytSheetBackground()
         }
         .sheet(isPresented: $showQueue) { queueView }
+        .sheet(item: $saveTarget) { target in
+            SaveToPlaylistSheet(video: target)
+                .ytSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
         .onChange(of: isPresented) { _, presented in
             if presented {
                 loadPersisted()
@@ -1005,6 +1012,12 @@ struct MusicView: View {
             } label: {
                 Label("後で見るに保存", systemImage: "clock")
             }
+            Button {
+                saveTarget = item.asVideoItem
+            } label: {
+                Label("再生リストに保存",
+                      systemImage: "list.bullet.rectangle")
+            }
             if let videoID = item.videoID,
                let url = URL(string: "https://music.youtube.com/watch?v=\(videoID)") {
                 ShareLink(item: url) {
@@ -1024,8 +1037,10 @@ struct MusicView: View {
     private var nowPlayingBar: some View {
         let track = currentTrack
         return HStack(spacing: 10) {
-            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ
-            Color(white: 0.15)
+            // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
+            // 色を付けると一時停止でオーバーレイが縮んだ時に
+            // 背後に黒い枠として残って見えるため透明にする
+            Color.clear
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
                 .background {
@@ -1346,8 +1361,8 @@ struct MusicView: View {
         .background(Color(white: 0.15))
         .clipShape(RoundedRectangle(
             cornerRadius: 5 + 11 * progress, style: .continuous))
-        .shadow(color: .black.opacity(0.55 * progress),
-                radius: 24 * progress, y: 12 * progress)
+        .shadow(color: .black.opacity(0.25 * progress),
+                radius: 16 * progress, y: 8 * progress)
         .scaleEffect(pauseScale)
         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
         // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
@@ -1356,11 +1371,13 @@ struct MusicView: View {
                  ? 0
                  : showLyrics
                      ? min(max((0.92 - progress) / 0.25, 0), 1) : 1)
-        .allowsHitTesting(!showLyrics || progress < 0.5)
         // ジェスチャはpositionより前に付ける（後だと画面全体が
         // タッチ判定になって操作系を塞ぐ）
         .contentShape(Rectangle())
         .onTapGesture {
+            // 歌詞表示中は判定を残さない（allowsHitTestingを
+            // 最後に付け直した上で、ここでも二重に防ぐ）
+            if showLyrics, progress > 0.5 { return }
             if progress > 0.5 {
                 player.togglePlayPause()
             } else {
@@ -1369,6 +1386,10 @@ struct MusicView: View {
         }
         .simultaneousGesture(nowPlayingPullGesture)
         .position(x: centerX, y: centerY)
+        // allowsHitTestingは最後に付ける。ジェスチャより前に
+        // 付けると外側のタップ／ドラッグ判定が残り、歌詞表示中も
+        // 見えないアートワークがタッチを奪っていた
+        .allowsHitTesting(!showLyrics || progress < 0.5)
     }
 
     /// 再生画面の背景。アートワークの代表色2色から

@@ -289,7 +289,8 @@ struct RootView: View {
                     .environmentObject(session)
                     // 背景はVideoView側の1枚だけ（ここにも重ねると
                     // フェードしても黒が残り、裏のフィードが透けない）
-                    .modifier(OpenFromThumbnail(session: session))
+                    .modifier(OpenFromThumbnail(session: session,
+                                            transition: session.transition))
                     .transition(.opacity)
                     .zIndex(10)
             }
@@ -408,7 +409,7 @@ struct RoutePage: View {
         switch route {
         case .channel: return ""
         case .notifications: return "通知"
-        case .playlist(_, let title): return title
+        case .playlist(_, let title, _): return title
         case .history: return "履歴"
         case .downloads: return "オフライン"
         case .subscribedChannels: return "登録チャンネル"
@@ -473,8 +474,9 @@ struct RouteDestination: View {
             ChannelView(channelID: channelID, path: $path)
         case .notifications:
             NotificationsView(path: $path)
-        case .playlist(let id, let title):
-            PlaylistView(playlistID: id, title: title, path: $path)
+        case .playlist(let id, let title, let removable):
+            PlaylistView(playlistID: id, title: title,
+                         removable: removable, path: $path)
         case .history:
             HistoryView(path: $path)
         case .downloads:
@@ -490,11 +492,13 @@ struct RouteDestination: View {
 /// 下部コンテンツはVideoView側でフェードインする。
 struct OpenFromThumbnail: ViewModifier {
     @ObservedObject var session: PlaybackSession
+    /// 拡大進行度だけを購読する（セッション全体の再評価を避ける）
+    @ObservedObject var transition: PageTransitionState
 
     func body(content: Content) -> some View {
-        if let frame = session.openSourceFrame, session.openProgress < 1 {
+        if let frame = session.openSourceFrame, transition.openProgress < 1 {
             let screen = UIScreen.main.bounds
-            let progress = session.openProgress
+            let progress = transition.openProgress
             // サムネイル幅＝ページ幅×倍率になる倍率から1へ
             let startScale = frame.width / screen.width
             let scale = startScale + (1 - startScale) * progress

@@ -206,20 +206,6 @@ struct InnerTubeData {
         return ITParse.findText(in: json, key: "createCommentParams")
     }
 
-    func comments(continuation: String) async throws -> [CommentItem] {
-        // コメント継続もMWEBが軽い（VM実測2026-12-15: 展開156KB vs
-        // WEB 557KB）。取れなければWEBへフォールバック
-        if let json = try? await post("next",
-                                      body: ["continuation": continuation],
-                                      lightweight: true,
-                                      mwebCookieAuth: true) {
-            let parsed = ITParse.comments(in: json)
-            if !parsed.isEmpty { return parsed }
-        }
-        let json = try await post("next", body: ["continuation": continuation])
-        return ITParse.comments(in: json)
-    }
-
     /// コメント＋次ページトークン（弾幕の複数ページ取得用）。
     /// コメント数はMWEBのwatch応答に無いため、ここで一緒に返す
     func commentsPage(continuation: String) async throws
@@ -732,7 +718,11 @@ enum ITParse {
             viewCountText: viewText,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
-            isLive: isLive
+            isLive: isLive,
+            // 再生リスト項目の削除用ID。直下に無い形式では
+            // メニューの削除エンドポイント内から拾う
+            playlistSetVideoID: string(r["setVideoId"])
+                ?? string(findValue(in: r["menu"], key: "setVideoId"))
         )
     }
 
@@ -1477,12 +1467,6 @@ extension InnerTubeData {
 
     /// ログイン中アカウントの名前/ハンドル/アバター（取れた場合）
     /// チャンネルアバターだけ取得（登録チャンネルの上部行用）
-    /// 動画IDからチャンネルIDを解決（tile形式等でchannelIDが取れない場合）。
-    /// oEmbedのauthor_url(@handle) → resolve_urlでUC...に変換する。
-    func channelID(forVideo videoID: String) async -> String? {
-        await channelInfo(forVideo: videoID)?.channelID
-    }
-
     /// 動画IDからチャンネルIDとチャンネル名を解決（ショート等、項目に
     /// チャンネル情報が無い形式用）。oEmbedのauthor_name/author_urlを使う。
     func channelInfo(forVideo videoID: String)
@@ -1551,6 +1535,46 @@ extension InnerTubeData {
         ]
         return (try? await post("browse/edit_playlist", body: body,
                                 authenticated: true)) != nil
+    }
+
+    /// 再生リストから動画を削除。成功したら true。
+    /// setVideoIdが取れている項目はそれで、取れていない項目
+    /// （TV文脈のtile形式等）は動画ID指定の削除アクションで消す。
+    /// 高く評価（LL）はいいね取り消しが削除に当たる
+    func removeFromPlaylist(playlistID: String,
+                            video: VideoItem) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        if bareID == "LL" {
+            let ok = await rate(videoID: video.id, action: .remove)
+            if ok { ResponseCache.shared.clearAll() }
+            return ok
+        }
+        let action: [String: Any]
+        if let setVideoID = video.playlistSetVideoID, !setVideoID.isEmpty {
+            action = ["action": "ACTION_REMOVE_VIDEO",
+                      "setVideoId": setVideoID,
+                      "removedVideoId": video.id]
+        } else {
+            action = ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+                      "removedVideoId": video.id]
+        }
+        let body: [String: Any] = [
+            "playlistId": bareID,
+            "actions": [action],
+        ]
+        guard let json = try? await post("browse/edit_playlist",
+                                         body: body,
+                                         authenticated: true)
+        else { return false }
+        // edit_playlistは拒否でもHTTP 200で返り、statusで分かる
+        if (json["status"] as? String) == "STATUS_FAILED" {
+            return false
+        }
+        // 一覧の応答キャッシュ（120秒）に削除済みが残らないように
+        ResponseCache.shared.clearAll()
+        return true
     }
 
     /// 登録チャンネル全一覧

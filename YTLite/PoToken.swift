@@ -76,11 +76,6 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         return result.token
     }
 
-    /// identifier（visitorDataまたはvideoId）に束縛したPO Tokenを発行する。
-    func mint(identifier: String) async -> String? {
-        await mintDetailed(identifier: identifier, kind: "束縛").token
-    }
-
     /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
     /// 解けない」を切り分ける必要があるため、理由を診断文へ出す。
     func mintDetailed(identifier: String, kind: String) async -> MintResult {

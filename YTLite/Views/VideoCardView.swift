@@ -16,6 +16,7 @@ struct VideoCardView: View {
     @State private var dearrowThumbnail: URL?
     @State private var resolvedChannelID: String
     @State private var avatarURL: URL?
+    @State private var showSaveSheet = false
 
     init(video: VideoItem, onVideoTap: (() -> Void)? = nil,
          onChannelTap: ((String) -> Void)? = nil) {
@@ -44,6 +45,12 @@ struct VideoCardView: View {
             }
             .buttonStyle(.plain)
             infoRow
+        }
+        .sheet(isPresented: $showSaveSheet) {
+            SaveToPlaylistSheet(video: video)
+                .ytSheetBackground()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .task(id: video.id) {
             async let dearrowEntry = DeArrowStore.shared.entry(for: video.id)
@@ -138,6 +145,12 @@ struct VideoCardView: View {
                     Task { _ = await InnerTubeData().saveToWatchLater(videoID: video.id) }
                 } label: {
                     Label("後で見るに保存", systemImage: "clock")
+                }
+                Button {
+                    showSaveSheet = true
+                } label: {
+                    Label("再生リストに保存",
+                          systemImage: "list.bullet.rectangle")
                 }
                 if let url = URL(string: "https://www.youtube.com/watch?v=\(video.id)") {
                     ShareLink(item: url) {

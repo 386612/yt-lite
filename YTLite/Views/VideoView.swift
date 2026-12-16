@@ -121,6 +121,7 @@ struct VideoView: View {
                 .allowsHitTesting(session.isFullscreen)
             PlayerView(
                 controller: session.player,
+                transition: session.transition,
                 onMinimize: { session.minimize() },
                 nextVideo: upNext.first,
                 onOpenNext: { session.open($0) },
@@ -162,9 +163,11 @@ struct VideoView: View {
                 }
                 .scrollContentBackground(.hidden)
                 // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
-                // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）
-                .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0)) * Double(session.openProgress))
-                .offset(y: session.pageDragProgress * 60)
+                // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）。
+                // 進行度はモディファイア側だけが購読し、ドラッグのたびに
+                // 下部コンテンツ全体を再評価しない
+                .modifier(PageTransitionFadeModifier(
+                    transition: session.transition))
             }
             .frame(width: geo.size.width, height: geo.size.height)
             // コメント欄は公式同様、プレーヤーの下から出るパネル。
@@ -193,10 +196,9 @@ struct VideoView: View {
                     // 最小化ドラッグに連動してコンテンツと同じくフェードする。
                     // 残したままだとミニプレーヤー遷移中もコメントが残り、
                     // プレーヤーを隠してしまう
-                    .opacity((1.0 - min(session.pageDragProgress * 2.4, 1.0))
-                             * Double(session.openProgress))
-                    .offset(y: session.pageDragProgress * 60)
-                    .allowsHitTesting(session.pageDragProgress == 0)
+                    .modifier(PageTransitionFadeModifier(
+                        transition: session.transition,
+                        hitTestingOnlyAtRest: true))
                     // キーボードでパネル自体が持ち上がって下に背景が
                     // 見えないよう、キーボードのセーフエリアは無視する。
                     // 入力欄の持ち上げはパネル側でキーボード高さ分だけ行う
@@ -204,7 +206,8 @@ struct VideoView: View {
                     .transition(.move(edge: .bottom))
                 }
             }
-            .background(YTColor.background.opacity(1.0 - min(session.pageDragProgress * 3.0, 1.0)))
+            .modifier(PageTransitionBackgroundModifier(
+                transition: session.transition))
             .overlay(alignment: .top) {
                 unifiedPlayer(geo: geo)
             }
@@ -349,7 +352,7 @@ struct VideoView: View {
                             .font(.subheadline.bold())
                             .foregroundColor(YTColor.primaryText)
                             .lineLimit(1)
-                        if let subs = Format.normalizeCountText(channel?.subscriberText) ?? Format.subscriberText(channel?.subscriberCount) {
+                        if let subs = Format.normalizeCountText(channel?.subscriberText) {
                             Text(subs)
                                 .font(.caption2)
                                 .foregroundColor(YTColor.secondaryText)
@@ -719,6 +722,35 @@ struct VideoView: View {
         }
         commentsLoading = false
         await danmakuTask?.value
+    }
+}
+
+/// 最小化ドラッグに連動する下部コンテンツのフェード＋下降。
+/// 進行度（PageTransitionState）はこのモディファイアだけが購読し、
+/// 指追従ドラッグのたびに動画ページ全体（タイトル・関連動画一覧
+/// など）を再評価しないための切り分け。見た目の式は従来通り
+private struct PageTransitionFadeModifier: ViewModifier {
+    @ObservedObject var transition: PageTransitionState
+    /// コメントパネル用：ドラッグ中はタッチを受け付けない
+    var hitTestingOnlyAtRest = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity((1.0 - min(transition.pageDragProgress * 2.4, 1.0))
+                     * Double(transition.openProgress))
+            .offset(y: transition.pageDragProgress * 60)
+            .allowsHitTesting(!hitTestingOnlyAtRest
+                              || transition.pageDragProgress == 0)
+    }
+}
+
+/// 最小化ドラッグに連動する動画ページ背景のフェード（同上）
+private struct PageTransitionBackgroundModifier: ViewModifier {
+    @ObservedObject var transition: PageTransitionState
+
+    func body(content: Content) -> some View {
+        content.background(YTColor.background.opacity(
+            1.0 - min(transition.pageDragProgress * 3.0, 1.0)))
     }
 }
 

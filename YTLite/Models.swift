@@ -140,13 +140,6 @@ enum Settings {
     /// デザイン（true=Liquid Glass / false=既存、デフォルトはLiquid Glass。
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
-    static var liquidGlassEnabled: Bool {
-        get {
-            UserDefaults.standard.object(forKey: liquidGlassKey) == nil
-                || UserDefaults.standard.bool(forKey: liquidGlassKey)
-        }
-        set { UserDefaults.standard.set(newValue, forKey: liquidGlassKey) }
-    }
 
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
@@ -425,6 +418,9 @@ struct VideoItem: Identifiable, Hashable, Codable {
     var durationText: String?
     var descriptionText: String
     var isLive: Bool
+    /// 再生リスト内の項目ID（playlistVideoRendererのsetVideoId）。
+    /// リストから削除する時に使う
+    var playlistSetVideoID: String?
 
     init(id: String, title: String, channelID: String, channelTitle: String,
          thumbnailURL: URL? = nil, channelAvatarURL: URL? = nil,
@@ -434,7 +430,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
          commentCount: Int64? = nil,
          durationSeconds: Int? = nil, durationText: String? = nil,
          descriptionText: String = "",
-         isLive: Bool = false) {
+         isLive: Bool = false, playlistSetVideoID: String? = nil) {
         self.id = id
         self.title = title
         self.channelID = channelID
@@ -452,6 +448,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.durationText = durationText
         self.descriptionText = descriptionText
         self.isLive = isLive
+        self.playlistSetVideoID = playlistSetVideoID
     }
 }
 
@@ -461,11 +458,8 @@ struct ChannelItem: Identifiable, Hashable {
     var descriptionText: String
     var avatarURL: URL? = nil
     var bannerURL: URL? = nil
-    var subscriberCount: Int64? = nil
     var subscriberText: String? = nil
-    var videoCount: Int64? = nil
     var videoCountText: String? = nil
-    var uploadsPlaylistID: String? = nil
     var customURL: String? = nil
 }
 
@@ -512,7 +506,8 @@ struct AccountInfo: Hashable {
 enum Route: Hashable {
     case channel(String) // channelID
     case notifications
-    case playlist(id: String, title: String)
+    /// removable=自分の再生リスト（後で見る等）でスワイプ削除可
+    case playlist(id: String, title: String, removable: Bool)
     case history
     case downloads
     case subscribedChannels

@@ -327,7 +327,11 @@ struct SubscriptionsView: View {
 struct VideoListView: View {
     let title: String
     @Binding var path: [Route]
+    /// 自分の再生リストの時だけ、そのIDを渡すとスワイプ削除可
+    var removablePlaylistID: String? = nil
     var fetch: (String?) async throws -> FeedPage
+    private let api = InnerTubeData()
+    @State private var removeAlert: String?
 
     @EnvironmentObject private var session: PlaybackSession
     @State private var videos: [VideoItem] = []
@@ -352,25 +356,46 @@ struct VideoListView: View {
                     .foregroundColor(YTColor.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        ForEach(videos) { video in
-                            VideoRowView(video: video)
-                                .contentShape(Rectangle())
-                                .onTapGesture { session.open(video) }
-                                .onAppear {
-                                    if video.id == videos.last?.id {
-                                        Task { await loadMore() }
+                // スワイプ削除（swipeActions）はListでしか効かないため
+                // ScrollView+LazyVStackからListへ。見た目は区切り線なし・
+                // 余白を従来に寄せて変えない
+                List {
+                    ForEach(videos) { video in
+                        VideoRowView(video: video)
+                            .contentShape(Rectangle())
+                            .onTapGesture { session.open(video) }
+                            .onAppear {
+                                if video.id == videos.last?.id {
+                                    Task { await loadMore() }
+                                }
+                            }
+                            .listRowInsets(EdgeInsets(
+                                top: 7, leading: 12,
+                                bottom: 7, trailing: 12))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(YTColor.background)
+                            .swipeActions(edge: .trailing,
+                                          allowsFullSwipe: true) {
+                                if removablePlaylistID != nil {
+                                    Button(role: .destructive) {
+                                        remove(video)
+                                    } label: {
+                                        Label("削除",
+                                              systemImage: "trash")
                                     }
                                 }
-                        }
-                        if isLoadingMore {
-                            ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
-                        }
+                            }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    if isLoadingMore {
+                        ProgressView().tint(YTColor.primaryText)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(YTColor.background)
+                    }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
                 .refreshable { await load() }
             }
         }
@@ -379,7 +404,35 @@ struct VideoListView: View {
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .alert("削除できませんでした",
+               isPresented: Binding(
+                   get: { removeAlert != nil },
+                   set: { if !$0 { removeAlert = nil } })) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(removeAlert ?? "")
+        }
         .task { await load() }
+    }
+
+    /// スワイプ削除。先に一覧から消し、サーバー側で失敗したら
+    /// 元の位置へ戻して知らせる
+    private func remove(_ video: VideoItem) {
+        guard let playlistID = removablePlaylistID,
+              let index = videos.firstIndex(where: { $0.id == video.id })
+        else { return }
+        withAnimation { _ = videos.remove(at: index) }
+        Task {
+            let ok = await api.removeFromPlaylist(
+                playlistID: playlistID, video: video)
+            if !ok {
+                withAnimation {
+                    videos.insert(video,
+                                  at: min(index, videos.count))
+                }
+                removeAlert = "再生リストから削除できませんでした。"
+            }
+        }
     }
 
     private func load() async {
@@ -810,11 +863,14 @@ struct SubscribedChannelsView: View {
 struct PlaylistView: View {
     let playlistID: String
     let title: String
+    var removable: Bool = false
     @Binding var path: [Route]
     private let api = InnerTubeData()
 
     var body: some View {
-        VideoListView(title: title, path: $path) { continuation in
+        VideoListView(title: title, path: $path,
+                      removablePlaylistID: removable ? playlistID : nil) {
+            continuation in
             try await api.playlist(id: playlistID, continuation: continuation)
         }
     }
@@ -1176,10 +1232,10 @@ struct MyPageView: View {
                 .padding(.bottom, 4)
 
             libraryRow(icon: "clock", label: "後で見る") {
-                path.append(.playlist(id: "WL", title: "後で見る"))
+                path.append(.playlist(id: "WL", title: "後で見る", removable: true))
             }
             libraryRow(icon: "hand.thumbsup", label: "高く評価した動画") {
-                path.append(.playlist(id: "LL", title: "高く評価した動画"))
+                path.append(.playlist(id: "LL", title: "高く評価した動画", removable: true))
             }
             // 自分で作った再生リスト。以前はここが固定行だけで
             // myPlaylists() を呼んでおらず、「後で見る」等しか
@@ -1231,7 +1287,8 @@ struct MyPageView: View {
     /// 自分の再生リスト行（サムネイル＋名前＋本数）
     private func playlistLibraryRow(_ playlist: PlaylistItem) -> some View {
         Button {
-            path.append(.playlist(id: playlist.id, title: playlist.title))
+            path.append(.playlist(id: playlist.id, title: playlist.title,
+                                removable: true))
         } label: {
             HStack(spacing: 14) {
                 ZStack(alignment: .bottomTrailing) {
