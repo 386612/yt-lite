@@ -38,6 +38,14 @@ struct MusicView: View {
     @State private var shuffleOn = false
     @State private var repeatMode = 0 // 0=なし 1=全曲 2=1曲
     @State private var showNowPlaying = false
+    @State private var showSettings = false
+    @State private var showQueue = false
+    @State private var toast: String?
+    @State private var likedIDs: Set<String> = []
+    @State private var recentTracks: [MusicItem] = []
+    @State private var musicSearchHistory: [String] = []
+    @State private var sleepMinutes = 0
+    @State private var sleepTask: Task<Void, Never>?
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
@@ -64,7 +72,12 @@ struct MusicView: View {
                 }
                 tabBar
             }
-            .background(Color.black)
+            .background(
+                LinearGradient(
+                    colors: [Color(red: 0.16, green: 0.03, blue: 0.05),
+                             Color.black, Color.black],
+                    startPoint: .top, endPoint: .center)
+                    .ignoresSafeArea())
             .foregroundColor(.white)
 
             if currentTrack != nil, !showNowPlaying {
@@ -81,10 +94,30 @@ struct MusicView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: showNowPlaying)
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.footnote.bold()).foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Color(white: 0.22))
+                    .clipShape(Capsule())
+                    .padding(.bottom, currentTrack == nil ? 64 : 132)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toast)
+        .sheet(isPresented: $showSettings) {
+            SettingsSheetView { }
+                .ytSheetBackground()
+        }
+        .sheet(isPresented: $showQueue) { queueView }
         .onChange(of: isPresented) { _, presented in
-            if presented, !didLoadHome {
-                didLoadHome = true
-                Task { await loadHome() }
+            if presented {
+                loadPersisted()
+                if !didLoadHome {
+                    didLoadHome = true
+                    Task { await loadHome() }
+                }
             }
         }
         .onChange(of: player.ended) { _, ended in
@@ -120,7 +153,11 @@ struct MusicView: View {
             } label: {
                 HStack(spacing: 5) {
                     ZStack {
-                        Circle().fill(YTColor.red)
+                        Circle().fill(LinearGradient(
+                            colors: [Color(red: 1, green: 0.25, blue: 0.3),
+                                     YTColor.red],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing))
                             .frame(width: 28, height: 28)
                         Image(systemName: "play.fill")
                             .font(.system(size: 12))
@@ -146,6 +183,15 @@ struct MusicView: View {
                 }
                 .buttonStyle(.plain)
             }
+            // 旧「YTLiteへ」の場所に歯車（設定）
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.title3)
+                    .foregroundColor(.white)
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -184,6 +230,14 @@ struct MusicView: View {
                         }
                         .foregroundColor(tab == index && openedList == nil
                                          ? .white : .gray)
+                        .background {
+                            if tab == index && openedList == nil {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.14))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 1)
+                            }
+                        }
                         .frame(maxWidth: .infinity)
                         .padding(.top, 6)
                         .padding(.bottom, 2)
@@ -204,9 +258,37 @@ struct MusicView: View {
     @ViewBuilder
     private var homeView: some View {
         if isLoadingHome && shelves.isEmpty {
-            Spacer()
-            ProgressView().tint(.white)
-            Spacer()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 26) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        VStack(alignment: .leading, spacing: 12) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.white.opacity(0.12))
+                                .frame(width: 160, height: 20)
+                                .padding(.horizontal, 14)
+                            HStack(spacing: 14) {
+                                ForEach(0..<3, id: \.self) { _ in
+                                    VStack(alignment: .leading,
+                                           spacing: 6) {
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .fill(Color.white.opacity(0.10))
+                                            .frame(width: 150, height: 150)
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color.white.opacity(0.10))
+                                            .frame(width: 120, height: 14)
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(Color.white.opacity(0.08))
+                                            .frame(width: 80, height: 12)
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                        }
+                    }
+                }
+                .padding(.vertical, 14)
+            }
+            .disabled(true)
         } else if shelves.isEmpty {
             Spacer()
             VStack(spacing: 12) {
@@ -223,6 +305,7 @@ struct MusicView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    moodChips
                     ForEach(shelves) { shelf in
                         VStack(alignment: .leading, spacing: 12) {
                             Text(shelf.title)
@@ -255,8 +338,21 @@ struct MusicView: View {
                 CachedImage(url: item.thumbnailURL, maxPixelSize: 544)
                     .frame(width: 150, height: 150)
                     .background(Color(white: 0.15))
-                    .cornerRadius(8)
+                    .cornerRadius(12)
                     .clipped()
+                    .overlay(alignment: .bottomTrailing) {
+                        if item.videoID != nil {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.black)
+                                .frame(width: 34, height: 34)
+                                .background(Color.white)
+                                .clipShape(Circle())
+                                .shadow(color: .black.opacity(0.35),
+                                        radius: 4, y: 2)
+                                .padding(8)
+                        }
+                    }
                 Text(item.title)
                     .font(.subheadline.bold())
                     .foregroundColor(.white)
@@ -308,10 +404,49 @@ struct MusicView: View {
                 ProgressView().tint(.white)
                 Spacer()
             } else if searchResults.isEmpty {
-                Spacer()
-                Text(searchError ?? "曲名やアーティスト名で検索")
-                    .font(.footnote).foregroundColor(.gray)
-                Spacer()
+                if musicSearchHistory.isEmpty {
+                    Spacer()
+                    Text(searchError ?? "曲名やアーティスト名で検索")
+                        .font(.footnote).foregroundColor(.gray)
+                    Spacer()
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                Text("最近の検索")
+                                    .font(.subheadline.bold())
+                                Spacer()
+                                Button("すべて削除") {
+                                    musicSearchHistory = []
+                                    UserDefaults.standard.removeObject(
+                                        forKey: Self.searchHistoryKey)
+                                }
+                                .font(.caption).foregroundColor(.gray)
+                            }
+                            ForEach(musicSearchHistory, id: \.self) { term in
+                                Button {
+                                    query = term
+                                    Task { await runSearch() }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .foregroundColor(.gray)
+                                        Text(term).foregroundColor(.white)
+                                            .lineLimit(1)
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if let searchError {
+                                Text(searchError)
+                                    .font(.footnote).foregroundColor(.gray)
+                            }
+                        }
+                        .padding(14)
+                    }
+                }
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -329,11 +464,11 @@ struct MusicView: View {
 
     @ViewBuilder
     private var libraryView: some View {
-        if isLoadingLibrary && myPlaylists.isEmpty {
+        if isLoadingLibrary && myPlaylists.isEmpty && recentTracks.isEmpty {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if myPlaylists.isEmpty {
+        } else if myPlaylists.isEmpty && recentTracks.isEmpty {
             Spacer()
             Text(Settings.isLoggedIn
                  ? "プレイリストがありません"
@@ -344,7 +479,24 @@ struct MusicView: View {
             Spacer()
         } else {
             ScrollView {
-                LazyVStack(spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !recentTracks.isEmpty {
+                        Text("最近再生した曲")
+                            .font(.title3.bold())
+                            .padding(.horizontal, 14)
+                            .padding(.top, 14)
+                            .padding(.bottom, 6)
+                        ForEach(recentTracks) { item in
+                            trackRow(item, siblings: recentTracks)
+                        }
+                        if !myPlaylists.isEmpty {
+                            Text("プレイリスト")
+                                .font(.title3.bold())
+                                .padding(.horizontal, 14)
+                                .padding(.top, 18)
+                                .padding(.bottom, 6)
+                        }
+                    }
                     ForEach(myPlaylists) { playlist in
                         Button {
                             open(MusicItem(
@@ -469,9 +621,10 @@ struct MusicView: View {
         let isCurrent = item.videoID != nil
             && session.currentVideo?.id == item.videoID
             && currentTrack != nil
-        return Button {
+        return HStack(spacing: 0) {
+          Button {
             open(item, siblings: siblings)
-        } label: {
+          } label: {
             HStack(spacing: 12) {
                 CachedImage(url: item.thumbnailURL, maxPixelSize: 256)
                     .frame(width: 52, height: 52)
@@ -502,11 +655,47 @@ struct MusicView: View {
                     Text(duration).font(.caption).foregroundColor(.gray)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        if item.videoID != nil {
+            trackMenu(item)
+        } else {
+            Color.clear.frame(width: 14)
+        }
+    }
+
+    private func trackMenu(_ item: MusicItem) -> some View {
+        Menu {
+            Button {
+                playNextInQueue(item)
+            } label: {
+                Label("次に再生", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+            Button {
+                addToQueue(item)
+            } label: {
+                Label("キューに追加", systemImage: "text.append")
+            }
+            Button {
+                saveToWatchLater(item)
+            } label: {
+                Label("後で見るに保存", systemImage: "clock")
+            }
+            if let videoID = item.videoID,
+               let url = URL(string: "https://music.youtube.com/watch?v=\(videoID)") {
+                ShareLink(item: url) {
+                    Label("共有", systemImage: "square.and.arrow.up")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .foregroundColor(.gray)
+                .frame(width: 36, height: 44)
+                .contentShape(Rectangle())
+        }
     }
 
     // MARK: - 再生バー／再生画面
@@ -545,8 +734,12 @@ struct MusicView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color(white: 0.16))
-        .cornerRadius(10)
+        .ytGlassRounded(14, fallback: Color(white: 0.16))
+        .overlay(alignment: .bottom) {
+            MusicBarProgress(player: player)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 2)
+        }
         .contentShape(Rectangle())
         .onTapGesture { showNowPlaying = true }
     }
@@ -574,8 +767,12 @@ struct MusicView: View {
                 .aspectRatio(1, contentMode: .fit)
                 .frame(maxWidth: 340)
                 .background(Color(white: 0.15))
-                .cornerRadius(12)
+                .cornerRadius(16)
                 .clipped()
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 12)
+                .scaleEffect(player.isPlaying ? 1 : 0.94)
+                .animation(.easeInOut(duration: 0.35),
+                           value: player.isPlaying)
                 .padding(.horizontal, 28)
             Spacer()
 
@@ -645,8 +842,278 @@ struct MusicView: View {
                     .padding(.bottom, 10)
             }
         }
+            HStack(spacing: 0) {
+                Button { toggleLike(track) } label: {
+                    Image(systemName: likedIDs.contains(track.id)
+                          ? "heart.fill" : "heart")
+                        .foregroundColor(likedIDs.contains(track.id)
+                                         ? YTColor.red : .gray)
+                        .frame(maxWidth: .infinity)
+                }
+                Button { showQueue = true } label: {
+                    Image(systemName: "list.bullet")
+                        .foregroundColor(.gray)
+                        .frame(maxWidth: .infinity)
+                }
+                Menu {
+                    ForEach([15, 30, 45, 60], id: \.self) { minutes in
+                        Button("\(minutes)分") { setSleepTimer(minutes) }
+                    }
+                    if sleepMinutes > 0 {
+                        Button("オフ", role: .destructive) {
+                            setSleepTimer(0)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "moon.zzz")
+                        if sleepMinutes > 0 {
+                            Text("\(sleepMinutes)分").font(.caption)
+                        }
+                    }
+                    .foregroundColor(sleepMinutes > 0
+                                     ? YTColor.red : .gray)
+                    .frame(maxWidth: .infinity)
+                }
+                Menu {
+                    ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0],
+                            id: \.self) { rate in
+                        Button {
+                            player.setRate(rate)
+                        } label: {
+                            if player.rate == rate {
+                                Label(String(format: "%g倍", rate),
+                                      systemImage: "checkmark")
+                            } else {
+                                Text(String(format: "%g倍", rate))
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gauge.with.dots.needle.50percent")
+                        if player.rate != 1 {
+                            Text(String(format: "%g倍", player.rate))
+                                .font(.caption)
+                        }
+                    }
+                    .foregroundColor(player.rate != 1
+                                     ? YTColor.red : .gray)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 18)
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.black)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.18, green: 0.04, blue: 0.06),
+                         Color.black],
+                startPoint: .top, endPoint: .center)
+                .ignoresSafeArea())
+    }
+
+    // MARK: - キュー／補助
+
+    private var queueView: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(queue.enumerated()), id: \.offset) { index, video in
+                    Button {
+                        queueIndex = index
+                        startCurrent()
+                        showQueue = false
+                    } label: {
+                        HStack(spacing: 12) {
+                            CachedImage(url: video.thumbnailURL,
+                                        maxPixelSize: 256)
+                                .frame(width: 44, height: 44)
+                                .background(Color(white: 0.15))
+                                .cornerRadius(6)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(video.title)
+                                    .foregroundColor(index == queueIndex
+                                                     ? YTColor.red : .white)
+                                    .lineLimit(1)
+                                Text(video.channelTitle)
+                                    .font(.caption).foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if index == queueIndex {
+                                Image(systemName: player.isPlaying
+                                      ? "speaker.wave.2.fill" : "pause.fill")
+                                    .foregroundColor(YTColor.red)
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.black)
+                }
+                .onDelete { offsets in
+                    removeFromQueue(at: offsets)
+                }
+            }
+            .listStyle(.plain)
+            .background(Color.black)
+            .scrollContentBackground(.hidden)
+            .navigationTitle("キュー")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("閉じる") { showQueue = false }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private var moodChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(["リラックス", "集中", "ワークアウト", "睡眠",
+                         "ドライブ", "パーティー", "最新ヒット"],
+                        id: \.self) { mood in
+                    Button {
+                        query = mood
+                        tab = 1
+                        Task { await runSearch() }
+                    } label: {
+                        Text(mood)
+                            .font(.subheadline.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    private func showToast(_ message: String) {
+        toast = message
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if toast == message { toast = nil }
+        }
+    }
+
+    private func playNextInQueue(_ item: MusicItem) {
+        guard let video = item.asVideoItem else { return }
+        if currentTrack == nil || queue.isEmpty {
+            playQueue([item], startAt: 0)
+            return
+        }
+        let currentID = queue[queueIndex].id
+        queue.removeAll { $0.id == video.id && $0.id != currentID }
+        queue.insert(video, at: min(queueIndex + 1, queue.count))
+        showToast("次に再生します")
+    }
+
+    private func addToQueue(_ item: MusicItem) {
+        guard let video = item.asVideoItem else { return }
+        if currentTrack == nil || queue.isEmpty {
+            playQueue([item], startAt: 0)
+            return
+        }
+        queue.append(video)
+        showToast("キューに追加しました")
+    }
+
+    private func removeFromQueue(at offsets: IndexSet) {
+        let currentID = queue.indices.contains(queueIndex)
+            ? queue[queueIndex].id : nil
+        queue.remove(atOffsets: offsets)
+        if let currentID,
+           let index = queue.firstIndex(where: { $0.id == currentID }) {
+            queueIndex = index
+        } else if !queue.isEmpty {
+            queueIndex = min(queueIndex, queue.count - 1)
+        }
+    }
+
+    private func saveToWatchLater(_ item: MusicItem) {
+        guard let videoID = item.videoID else { return }
+        guard Settings.isLoggedIn else {
+            showToast("ログインが必要です")
+            return
+        }
+        Task {
+            let ok = await dataAPI.saveToWatchLater(videoID: videoID)
+            showToast(ok ? "後で見るに保存しました" : "保存できませんでした")
+        }
+    }
+
+    private func toggleLike(_ track: VideoItem) {
+        guard Settings.isLoggedIn else {
+            showToast("ログインが必要です")
+            return
+        }
+        let liked = likedIDs.contains(track.id)
+        if liked { likedIDs.remove(track.id) } else { likedIDs.insert(track.id) }
+        UserDefaults.standard.set(Array(likedIDs), forKey: Self.likedKey)
+        Task {
+            let ok = await dataAPI.rate(
+                videoID: track.id, action: liked ? .remove : .like)
+            if !ok {
+                if liked { likedIDs.insert(track.id) }
+                else { likedIDs.remove(track.id) }
+                UserDefaults.standard.set(Array(likedIDs),
+                                          forKey: Self.likedKey)
+                showToast("いいねできませんでした")
+            }
+        }
+    }
+
+    private func setSleepTimer(_ minutes: Int) {
+        sleepTask?.cancel()
+        sleepMinutes = minutes
+        guard minutes > 0 else {
+            showToast("スリープタイマーをオフにしました")
+            return
+        }
+        showToast("\(minutes)分後に停止します")
+        sleepTask = Task {
+            try? await Task.sleep(
+                nanoseconds: UInt64(minutes) * 60 * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            player.pause()
+            sleepMinutes = 0
+        }
+    }
+
+    private static let likedKey = "ytlite.musicLikedIDs"
+    private static let recentKey = "ytlite.musicRecentTracks"
+    private static let searchHistoryKey = "ytlite.musicSearchHistory"
+
+    private func loadPersisted() {
+        likedIDs = Set(UserDefaults.standard.stringArray(
+            forKey: Self.likedKey) ?? [])
+        musicSearchHistory = UserDefaults.standard.stringArray(
+            forKey: Self.searchHistoryKey) ?? []
+        if let data = UserDefaults.standard.data(forKey: Self.recentKey),
+           let items = try? JSONDecoder().decode(
+               [MusicItem].self, from: data) {
+            recentTracks = items
+        }
+    }
+
+    private func recordRecent(_ video: VideoItem) {
+        let item = MusicItem(id: video.id, title: video.title,
+                             subtitle: video.channelTitle,
+                             thumbnailURL: video.thumbnailURL,
+                             videoID: video.id, browseID: nil)
+        recentTracks.removeAll { $0.id == item.id }
+        recentTracks.insert(item, at: 0)
+        recentTracks = Array(recentTracks.prefix(20))
+        if let data = try? JSONEncoder().encode(recentTracks) {
+            UserDefaults.standard.set(data, forKey: Self.recentKey)
+        }
     }
 
     // MARK: - 操作
@@ -689,6 +1156,7 @@ struct MusicView: View {
         player.sponsorBlockEnabled = false
         player.loopEnabled = false
         player.load(videoID: video.id)
+        recordRecent(video)
         // 次曲を先読み（既存の先読み機構を流用）
         if queue.indices.contains(queueIndex + 1) {
             player.prefetch(videoID: queue[queueIndex + 1].id)
@@ -742,6 +1210,11 @@ struct MusicView: View {
         guard !text.isEmpty else { return }
         isSearching = true
         searchError = nil
+        musicSearchHistory.removeAll { $0 == text }
+        musicSearchHistory.insert(text, at: 0)
+        musicSearchHistory = Array(musicSearchHistory.prefix(20))
+        UserDefaults.standard.set(musicSearchHistory,
+                                  forKey: Self.searchHistoryKey)
         searchFocused = false
         do {
             searchResults = try await api.search(text)
@@ -760,6 +1233,30 @@ struct MusicView: View {
         isLoadingLibrary = true
         myPlaylists = await dataAPI.myPlaylists()
         isLoadingLibrary = false
+    }
+}
+
+/// 再生バー下端の細い進捗線（PlaybackClockだけ購読）
+private struct MusicBarProgress: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject private var clock: PlaybackClock
+
+    init(player: PlayerController) {
+        self.player = player
+        _clock = ObservedObject(wrappedValue: player.clock)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let ratio = player.duration > 0
+                ? min(max(clock.currentTime / player.duration, 0), 1) : 0
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.25))
+                Capsule().fill(YTColor.red)
+                    .frame(width: geo.size.width * ratio)
+            }
+        }
+        .frame(height: 2.5)
     }
 }
 
@@ -803,7 +1300,7 @@ private struct MusicSeekBar: View {
 
 // MARK: - Musicデータ
 
-struct MusicItem: Identifiable, Hashable {
+struct MusicItem: Identifiable, Hashable, Codable {
     var id: String
     var title: String
     var subtitle: String
