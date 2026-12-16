@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
 /// 左上のロゴタップで通常UIへ戻る。
@@ -23,6 +24,12 @@ struct MusicView: View {
     @State private var isSearching = false
     @State private var searchError: String?
     @FocusState private var searchFocused: Bool
+    /// 入力中の検索候補（テキスト候補＋曲／アーティスト項目）。
+    /// 検索実行で閉じ、入力を再開したら再び出す
+    @State private var searchSuggestions: [String] = []
+    @State private var suggestionItems: [MusicItem] = []
+    @State private var suggestionsActive = false
+    @State private var suggestionTask: Task<Void, Never>?
 
     @State private var myPlaylists: [PlaylistItem] = []
     @State private var isLoadingLibrary = false
@@ -38,11 +45,16 @@ struct MusicView: View {
     @State private var shuffleOn = false
     @State private var repeatMode = 0 // 0=なし 1=全曲 2=1曲
     @State private var showNowPlaying = false
+    /// 再生画面を下へプルした時の追従量。閉じる時はリセットせず、
+    /// 次に開く時に0へ戻す（戻すと閉じる途中で跳ねて見える）
+    @State private var nowPlayingDragOffset: CGFloat = 0
+    /// プルの方向判定（nil=未判定、true=下プル、false=対象外）。
+    /// 最初の動きで固定し、シーク等の横操作を奪わない
+    @State private var nowPlayingPullLocked: Bool?
     @State private var showSettings = false
     @State private var showQueue = false
     @State private var toast: String?
     @State private var likedIDs: Set<String> = []
-    @State private var recentTracks: [MusicItem] = []
     @State private var musicSearchHistory: [String] = []
     @State private var showLyrics = false
     @State private var lyricsCache: [String: MusicLyrics] = [:]
@@ -50,6 +62,9 @@ struct MusicView: View {
     @State private var lyricsFailedIDs: Set<String> = []
     @State private var sleepMinutes = 0
     @State private var sleepTask: Task<Void, Never>?
+    /// 曲ID→アートワークから抽出した背景色（上・中段のRGB各3値）。
+    /// 再生画面の背景グラデーションを曲ごとに変えるため
+    @State private var artworkPalettes: [String: [Double]] = [:]
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
@@ -125,8 +140,13 @@ struct MusicView: View {
             }
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
-            if showLyrics, let track = currentTrack {
-                loadLyrics(track)
+            if let track = currentTrack {
+                // 再生画面を開いた時に背景色が遅れて切り替わらないよう、
+                // 曲が変わった時点で先に抽出しておく（小さい画像で済む）
+                Task { await loadArtworkPalette(track) }
+                if showLyrics {
+                    loadLyrics(track)
+                }
             }
         }
         .onChange(of: player.ended) { _, ended in
@@ -391,11 +411,22 @@ struct MusicView: View {
                     .foregroundColor(.white)
                     .submitLabel(.search)
                     .focused($searchFocused)
+                    .autocorrectionDisabled()
                     .onSubmit { Task { await runSearch() } }
+                    .onChange(of: query) { _, newValue in
+                        // 履歴／候補タップ等のプログラム的な代入では
+                        // 候補を出さない（フォーカス中＝入力中だけ）
+                        guard searchFocused else { return }
+                        scheduleSuggestions(for: newValue)
+                    }
                 if !query.isEmpty {
                     Button {
                         query = ""
                         searchResults = []
+                        searchSuggestions = []
+                        suggestionItems = []
+                        suggestionsActive = false
+                        suggestionTask?.cancel()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.gray)
@@ -413,6 +444,21 @@ struct MusicView: View {
                 Spacer()
                 ProgressView().tint(.white)
                 Spacer()
+            } else if suggestionsActive,
+                      !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                // 検索候補（テキスト候補→曲／アーティスト項目）
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(searchSuggestions, id: \.self) { term in
+                            suggestionRow(term)
+                        }
+                        ForEach(suggestionItems) { item in
+                            trackRow(item, siblings: suggestionItems)
+                        }
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, currentTrack == nil ? 8 : 80)
+                }
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
                     Spacer()
@@ -474,11 +520,11 @@ struct MusicView: View {
 
     @ViewBuilder
     private var libraryView: some View {
-        if isLoadingLibrary && myPlaylists.isEmpty && recentTracks.isEmpty {
+        if isLoadingLibrary && myPlaylists.isEmpty {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if myPlaylists.isEmpty && recentTracks.isEmpty {
+        } else if myPlaylists.isEmpty {
             Spacer()
             Text(Settings.isLoggedIn
                  ? "プレイリストがありません"
@@ -490,23 +536,6 @@ struct MusicView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if !recentTracks.isEmpty {
-                        Text("最近再生した曲")
-                            .font(.title3.bold())
-                            .padding(.horizontal, 14)
-                            .padding(.top, 14)
-                            .padding(.bottom, 6)
-                        ForEach(recentTracks) { item in
-                            trackRow(item, siblings: recentTracks)
-                        }
-                        if !myPlaylists.isEmpty {
-                            Text("プレイリスト")
-                                .font(.title3.bold())
-                                .padding(.horizontal, 14)
-                                .padding(.top, 18)
-                                .padding(.bottom, 6)
-                        }
-                    }
                     ForEach(myPlaylists) { playlist in
                         Button {
                             open(MusicItem(
@@ -757,7 +786,52 @@ struct MusicView: View {
                 .padding(.bottom, 2)
         }
         .contentShape(Rectangle())
-        .onTapGesture { showNowPlaying = true }
+        .onTapGesture {
+            nowPlayingDragOffset = 0
+            nowPlayingPullLocked = nil
+            showNowPlaying = true
+        }
+    }
+
+    /// 再生画面の下プルで閉じる。指に追従し、一定量下げるか
+    /// 下向きに弾いて離したら閉じ、それ以外は元の位置へ戻る。
+    /// グローバル座標で測る（ローカル座標だと画面自体が下がる分だけ
+    /// 移動量が減って戻り、ガクガク振動するため）。
+    /// 歌詞表示中はスクロールと競合しないよう、上部バー付近から
+    /// 始めたプルだけを対象にする
+    private var nowPlayingPullGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                if nowPlayingPullLocked == nil {
+                    nowPlayingPullLocked =
+                        value.translation.height > 0
+                        && abs(value.translation.height)
+                            > abs(value.translation.width) * 1.2
+                        && (!showLyrics || value.startLocation.y < 120)
+                }
+                guard nowPlayingPullLocked == true else { return }
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) {
+                    nowPlayingDragOffset = max(
+                        value.translation.height - 12, 0)
+                }
+            }
+            .onEnded { value in
+                let wasPulling = nowPlayingPullLocked == true
+                nowPlayingPullLocked = nil
+                guard wasPulling else { return }
+                if value.translation.height > 90
+                    || (value.translation.height > 40
+                        && value.predictedEndTranslation.height > 160) {
+                    showNowPlaying = false
+                } else {
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.86)) {
+                        nowPlayingDragOffset = 0
+                    }
+                }
+            }
     }
 
     private func nowPlayingView(_ track: VideoItem) -> some View {
@@ -793,6 +867,8 @@ struct MusicView: View {
                 .scaleEffect(player.isPlaying ? 1 : 0.94)
                 .animation(.easeInOut(duration: 0.35),
                            value: player.isPlaying)
+                .contentShape(Rectangle())
+                .onTapGesture { player.togglePlayPause() }
                 .padding(.horizontal, 28)
             Spacer()
             }
@@ -807,7 +883,9 @@ struct MusicView: View {
             }
             .padding(.horizontal, 24)
 
-            MusicSeekBar(player: player)
+            MusicSeekBar(player: player,
+                         fallbackDuration: track.durationSeconds
+                             .map(Double.init) ?? 0)
                 .padding(.horizontal, 24)
                 .padding(.top, 18)
 
@@ -934,12 +1012,143 @@ struct MusicView: View {
             .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            LinearGradient(
+        .background(nowPlayingBackground(track).ignoresSafeArea())
+        // 曲が変わる／抽出が終わると背景色が滑らかに移る
+        .animation(.easeInOut(duration: 0.6),
+                   value: artworkPalettes[track.id])
+        .task(id: track.id) { await loadArtworkPalette(track) }
+        // 下プルで閉じる（ボタン・シーク等の操作は同時判定で残す）
+        .contentShape(Rectangle())
+        .offset(y: nowPlayingDragOffset)
+        .simultaneousGesture(nowPlayingPullGesture)
+    }
+
+    /// 再生画面の背景。アートワークの代表色2色から
+    /// 上→中段→黒のグラデーションを作る。
+    /// 抽出前・失敗時は従来の固定の赤グラデーション
+    private func nowPlayingBackground(_ track: VideoItem) -> LinearGradient {
+        guard let palette = artworkPalettes[track.id],
+              palette.count == 6 else {
+            return LinearGradient(
                 colors: [Color(red: 0.18, green: 0.04, blue: 0.06),
                          Color.black],
                 startPoint: .top, endPoint: .center)
-                .ignoresSafeArea())
+        }
+        return LinearGradient(
+            stops: [
+                .init(color: Color(red: palette[0], green: palette[1],
+                                   blue: palette[2]), location: 0),
+                .init(color: Color(red: palette[3], green: palette[4],
+                                   blue: palette[5]), location: 0.45),
+                .init(color: .black, location: 0.85),
+            ],
+            startPoint: .top, endPoint: .bottom)
+    }
+
+    private func loadArtworkPalette(_ track: VideoItem) async {
+        guard artworkPalettes[track.id] == nil,
+              let url = artwork(track.thumbnailURL, size: 256),
+              let image = await ImageCache.shared.image(
+                for: url, maxPixelSize: 256),
+              let palette = Self.extractArtworkPalette(image)
+        else { return }
+        if artworkPalettes.count > 60 {
+            artworkPalettes = [track.id: palette]
+        } else {
+            artworkPalettes[track.id] = palette
+        }
+    }
+
+    /// アートワークを24×24まで縮めて色を集計し、代表色2色を返す。
+    /// 単純平均だと色が濁るため、RGBを粗く丸めたバケットごとに
+    /// 彩度で重み付けして一番目立つ色を選び、2色目はそれと
+    /// 離れた色を選ぶ。白文字が読めるよう明るさは抑えて返す
+    /// （上段は最大成分0.28〜0.48、中段は0.22以下）。
+    /// 戻り値は[上R,上G,上B,中R,中G,中B]
+    private static func extractArtworkPalette(
+        _ image: UIImage) -> [Double]? {
+        guard let cgImage = image.cgImage else { return nil }
+        let side = 24
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let context = CGContext(
+            data: &pixels, width: side, height: side,
+            bitsPerComponent: 8, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .low
+        context.draw(cgImage, in: CGRect(x: 0, y: 0,
+                                         width: side, height: side))
+
+        // バケットキー（RGB各4bit）→ 重み合計と色の重み付き合計
+        var buckets: [Int: (weight: Double, r: Double,
+                            g: Double, b: Double)] = [:]
+        var totalWeight = 0.0
+        var sumR = 0.0, sumG = 0.0, sumB = 0.0
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = Double(pixels[index + 3]) / 255
+            guard alpha > 0.5 else { continue }
+            let r = Double(pixels[index]) / 255 / alpha
+            let g = Double(pixels[index + 1]) / 255 / alpha
+            let b = Double(pixels[index + 2]) / 255 / alpha
+            let maxC = max(r, g, b), minC = min(r, g, b)
+            let saturation = maxC > 0 ? (maxC - minC) / maxC : 0
+            // 鮮やかな色を優先し、真っ黒・真っ白は控えめに数える
+            var weight = 0.25 + saturation * 1.75
+            if maxC < 0.06 || maxC > 0.94 { weight *= 0.35 }
+            totalWeight += weight
+            sumR += r * weight; sumG += g * weight; sumB += b * weight
+            let key = (Int(r * 15) << 8) | (Int(g * 15) << 4)
+                | Int(b * 15)
+            var bucket = buckets[key] ?? (0, 0, 0, 0)
+            bucket.weight += weight
+            bucket.r += r * weight
+            bucket.g += g * weight
+            bucket.b += b * weight
+            buckets[key] = bucket
+        }
+        guard totalWeight > 0, !buckets.isEmpty else { return nil }
+
+        let ranked = buckets.values
+            .map { (weight: $0.weight,
+                    r: $0.r / $0.weight,
+                    g: $0.g / $0.weight,
+                    b: $0.b / $0.weight) }
+            .sorted { $0.weight > $1.weight }
+        // 一番目立つ色がほぼ無彩色なら全体平均を使う
+        // （モノクロのアートワークで変な色を拾わないため）
+        var first = ranked[0]
+        let firstMax = max(first.r, first.g, first.b)
+        let firstMin = min(first.r, first.g, first.b)
+        if firstMax - firstMin < 0.08 {
+            first = (weight: totalWeight, r: sumR / totalWeight,
+                     g: sumG / totalWeight, b: sumB / totalWeight)
+        }
+        // 2色目は1色目と十分離れた色。無ければ1色目を暗くする
+        let second = ranked.first { candidate in
+            let dr = candidate.r - first.r
+            let dg = candidate.g - first.g
+            let db = candidate.b - first.b
+            return dr * dr + dg * dg + db * db > 0.09
+        } ?? (weight: first.weight, r: first.r * 0.5,
+              g: first.g * 0.5, b: first.b * 0.5)
+
+        func adjusted(_ r: Double, _ g: Double, _ b: Double,
+                      targetMax: ClosedRange<Double>) -> [Double] {
+            let maxC = max(r, g, b)
+            guard maxC > 0.01 else {
+                let gray = targetMax.lowerBound * 0.6
+                return [gray, gray, gray]
+            }
+            let scale = min(max(maxC, targetMax.lowerBound),
+                            targetMax.upperBound) / maxC
+            return [min(r * scale, 1), min(g * scale, 1),
+                    min(b * scale, 1)]
+        }
+        return adjusted(first.r, first.g, first.b,
+                        targetMax: 0.28...0.48)
+            + adjusted(second.r, second.g, second.b,
+                       targetMax: 0.10...0.22)
     }
 
     // MARK: - キュー／補助
@@ -1153,7 +1362,6 @@ struct MusicView: View {
     }
 
     private static let likedKey = "ytlite.musicLikedIDs"
-    private static let recentKey = "ytlite.musicRecentTracks"
     private static let searchHistoryKey = "ytlite.musicSearchHistory"
 
     private func loadPersisted() {
@@ -1161,24 +1369,8 @@ struct MusicView: View {
             forKey: Self.likedKey) ?? [])
         musicSearchHistory = UserDefaults.standard.stringArray(
             forKey: Self.searchHistoryKey) ?? []
-        if let data = UserDefaults.standard.data(forKey: Self.recentKey),
-           let items = try? JSONDecoder().decode(
-               [MusicItem].self, from: data) {
-            recentTracks = items
-        }
-    }
-
-    private func recordRecent(_ video: VideoItem) {
-        let item = MusicItem(id: video.id, title: video.title,
-                             subtitle: video.channelTitle,
-                             thumbnailURL: video.thumbnailURL,
-                             videoID: video.id, browseID: nil)
-        recentTracks.removeAll { $0.id == item.id }
-        recentTracks.insert(item, at: 0)
-        recentTracks = Array(recentTracks.prefix(20))
-        if let data = try? JSONEncoder().encode(recentTracks) {
-            UserDefaults.standard.set(data, forKey: Self.recentKey)
-        }
+        UserDefaults.standard.removeObject(
+            forKey: "ytlite.musicRecentTracks")
     }
 
     /// Musicの画像URLは応答時点で小さい寸法指定になっている
@@ -1232,9 +1424,18 @@ struct MusicView: View {
               !lyricsFailedIDs.contains(id),
               lyricsLoadingID != id else { return }
         lyricsLoadingID = id
-        let duration = player.duration > 0
-            ? player.duration
-            : Double(track.durationSeconds ?? 0)
+        // 長さは曲データ側を優先する。キューで曲が変わった
+        // 直後はplayer.durationがまだ前の曲の値で、それで
+        // 候補を選ぶと別バージョンの歌詞を掴んで同期が大きく
+        // ずれる。player側は今の曲のものと確認できた時だけ使う
+        let duration: Double
+        if let seconds = track.durationSeconds, seconds > 0 {
+            duration = Double(seconds)
+        } else if player.currentVideoID == id, player.duration > 0 {
+            duration = player.duration
+        } else {
+            duration = 0
+        }
         Task {
             let result = await api.lyrics(track: track,
                                           duration: duration)
@@ -1287,7 +1488,6 @@ struct MusicView: View {
         player.sponsorBlockEnabled = false
         player.loopEnabled = false
         player.load(videoID: video.id)
-        recordRecent(video)
         // 次曲を先読み（既存の先読み機構を流用）
         if queue.indices.contains(queueIndex + 1) {
             player.prefetch(videoID: queue[queueIndex + 1].id)
@@ -1336,9 +1536,65 @@ struct MusicView: View {
         isLoadingHome = false
     }
 
+    private func suggestionRow(_ term: String) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.white)
+                .frame(width: 22)
+            Text(term)
+                .font(.subheadline.bold())
+                .foregroundColor(.white)
+                .lineLimit(1)
+            Spacer()
+            Image(systemName: "arrow.up.left")
+                .font(.caption)
+                .foregroundColor(.gray)
+                .onTapGesture { query = term }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            query = term
+            Task { await runSearch() }
+        }
+    }
+
+    /// 入力中の検索候補取得（250msデバウンス、通常検索と同じ）。
+    /// Music専用候補が取れない時は通常YouTubeの候補へ落とす
+    private func scheduleSuggestions(for text: String) {
+        suggestionTask?.cancel()
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            searchSuggestions = []
+            suggestionItems = []
+            suggestionsActive = false
+            searchResults = []
+            return
+        }
+        suggestionsActive = true
+        suggestionTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            let fetched = await api.suggestions(trimmed)
+            guard !Task.isCancelled else { return }
+            if fetched.terms.isEmpty && fetched.items.isEmpty {
+                let fallback = await dataAPI.suggestions(query: trimmed)
+                guard !Task.isCancelled else { return }
+                searchSuggestions = fallback
+                suggestionItems = []
+            } else {
+                searchSuggestions = fetched.terms
+                suggestionItems = fetched.items
+            }
+        }
+    }
+
     private func runSearch() async {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
+        suggestionTask?.cancel()
+        suggestionsActive = false
         isSearching = true
         searchError = nil
         musicSearchHistory.removeAll { $0 == text }
@@ -1392,33 +1648,105 @@ private struct MusicBarProgress: View {
 }
 
 /// 再生画面のシークバー（位置更新はPlaybackClockだけを購読し、
-/// 画面全体を再描画しない）
+/// 画面全体を再描画しない）。
+/// SwiftUIのSliderは、再生位置の定期更新（0.25秒）で値が
+/// 書き戻される／親の下プルジェスチャと競合するなどで
+/// 動かしても位置が変わらなかったため、動画ページの
+/// SeekBarViewと同じ自前ドラッグ方式にする。
+/// タップした位置・ドラッグした位置へそのままシークする
+/// （Music方式。動画ページの相対シークとは別）。
+/// 縦方向が勝ったドラッグは無視して下プルで閉じる側に任せる
 private struct MusicSeekBar: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
+    /// player.durationが取れない時の曲の長さ（秒）
+    var fallbackDuration: Double = 0
     @State private var scrubbing: Double?
+    /// 横ドラッグと判定してシーク中か
+    @State private var dragActive = false
+    /// 縦ドラッグと判定して無視中か（離すまでシークしない）
+    @State private var dragIgnored = false
 
-    init(player: PlayerController) {
+    init(player: PlayerController, fallbackDuration: Double = 0) {
         self.player = player
+        self.fallbackDuration = fallbackDuration
         _clock = ObservedObject(wrappedValue: player.clock)
     }
 
     var body: some View {
-        let duration = max(player.duration, 0)
-        let position = scrubbing ?? min(clock.currentTime, duration)
+        let duration = player.duration > 0
+            ? player.duration : max(fallbackDuration, 0)
+        let position = scrubbing
+            ?? (duration > 0 ? min(clock.currentTime, duration)
+                             : clock.currentTime)
+        let fraction = duration > 0
+            ? min(max(position / duration, 0), 1) : 0
         VStack(spacing: 4) {
-            Slider(
-                value: Binding(
-                    get: { duration > 0 ? position / duration : 0 },
-                    set: { scrubbing = $0 * duration }),
-                in: 0...1,
-                onEditingChanged: { editing in
-                    if !editing, let target = scrubbing {
-                        player.seek(to: target)
-                        scrubbing = nil
-                    }
-                })
-                .tint(.white)
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.25))
+                        .frame(height: 4)
+                    Capsule().fill(Color.white)
+                        .frame(width: width * fraction, height: 4)
+                    Circle().fill(Color.white)
+                        .frame(width: scrubbing != nil ? 16 : 12,
+                               height: scrubbing != nil ? 16 : 12)
+                        .offset(x: min(max(width * fraction
+                                           - (scrubbing != nil ? 8 : 6),
+                                           0),
+                                       width
+                                           - (scrubbing != nil ? 16 : 12)))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                // simultaneous: 親の下プル（閉じる）と方向で分ける。
+                // 横判定ならシーク、縦判定ならプル側が動く
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard duration > 0, !dragIgnored
+                            else { return }
+                            if !dragActive {
+                                let w = abs(value.translation.width)
+                                let h = abs(value.translation.height)
+                                // 判定が決まるまでは動かさない。
+                                // タップはonEnded側で処理する
+                                guard max(w, h) > 6 else { return }
+                                guard w > h else {
+                                    dragIgnored = true
+                                    return
+                                }
+                                dragActive = true
+                            }
+                            scrubbing = min(
+                                max(Double(value.location.x / width)
+                                    * duration, 0),
+                                duration)
+                        }
+                        .onEnded { value in
+                            let wasActive = dragActive
+                            let wasIgnored = dragIgnored
+                            dragActive = false
+                            dragIgnored = false
+                            guard duration > 0, !wasIgnored else {
+                                scrubbing = nil
+                                return
+                            }
+                            // ドラッグ終了位置、タップなら
+                            // タップ位置へシークする
+                            let target = wasActive
+                                ? (scrubbing ?? position)
+                                : min(max(Double(value.location.x
+                                                 / width) * duration,
+                                          0),
+                                      duration)
+                            scrubbing = nil
+                            player.seek(to: target)
+                        }
+                )
+            }
+            .frame(height: 28)
             HStack {
                 Text(Format.timeLabel(position))
                 Spacer()
@@ -1444,7 +1772,20 @@ struct MusicItem: Identifiable, Hashable, Codable {
         guard let videoID else { return nil }
         return VideoItem(id: videoID, title: title, channelID: "",
                          channelTitle: subtitle,
-                         thumbnailURL: thumbnailURL)
+                         thumbnailURL: thumbnailURL,
+                         durationSeconds: Self.parseDuration(durationText),
+                         durationText: durationText)
+    }
+
+    /// "3:45"／"1:02:03"形式の長さを秒へ（取れなければnil）。
+    /// 再生画面シークバーの長さフォールバックに使う
+    private static func parseDuration(_ text: String?) -> Int? {
+        guard let text else { return nil }
+        let parts = text.split(separator: ":")
+            .map { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard (2...3).contains(parts.count),
+              parts.allSatisfy({ $0 != nil }) else { return nil }
+        return parts.compactMap { $0 }.reduce(0) { $0 * 60 + $1 }
     }
 }
 
@@ -1725,6 +2066,39 @@ struct MusicAPI {
         }
     }
 
+    /// 検索候補。music/get_search_suggestions（WEB_REMIX、
+    /// ゲスト取得可をVM実測2026-12-17）からテキスト候補と
+    /// 曲／アーティスト項目を取る。失敗時は両方空
+    func suggestions(_ query: String)
+        async -> (terms: [String], items: [MusicItem]) {
+        guard let json = try? await post(
+            "music/get_search_suggestions", body: ["input": query])
+        else { return ([], []) }
+        var terms: [String] = []
+        var items: [MusicItem] = []
+        var seenTerms = Set<String>()
+        var seenItems = Set<String>()
+        Self.walk(json["contents"]) { dict in
+            if let renderer = dict["searchSuggestionRenderer"]
+                as? [String: Any] {
+                let endpoint = (renderer["navigationEndpoint"]
+                    as? [String: Any])?["searchEndpoint"]
+                    as? [String: Any]
+                if let term = endpoint?["query"] as? String,
+                   !term.isEmpty, !seenTerms.contains(term) {
+                    seenTerms.insert(term)
+                    terms.append(term)
+                }
+            }
+            if let item = Self.listItem(dict),
+               !seenItems.contains(item.id) {
+                seenItems.insert(item.id)
+                items.append(item)
+            }
+        }
+        return (terms, items)
+    }
+
     /// 歌詞取得。まず外部の同期歌詞（LRCLIB、BitChord等と
     /// 同じ方式）を取り、無ければ公式歌詞タブのプレーン
     /// テキストへフォールバックする。どちらも無ければnil
@@ -1759,10 +2133,18 @@ struct MusicAPI {
                                        duration: duration)
             }
             for result in ranked {
-                // 長さが大きく違う候補は別バージョンとして除く
+                // 曲名・アーティストが合わない候補は同名の別曲
+                // として除く（検索はあいまいで、同名曲の歌詞を
+                // 掴むと同期が激しくずれる）
+                guard Self.lrclibMatches(result, title: title,
+                                         artist: artist)
+                else { continue }
+                // 長さが数秒以上違う候補は別バージョン（MVの
+                // イントロ付き等）として除く。以前は15秒まで
+                // 許していたため、ずれた版を掴んでいた
                 if duration > 0,
                    let length = result["duration"] as? Double,
-                   abs(length - duration) > 15 {
+                   abs(length - duration) > 4 {
                     continue
                 }
                 if result["instrumental"] as? Bool == true {
@@ -1840,12 +2222,42 @@ struct MusicAPI {
         }
         if duration > 0, let length = result["duration"] as? Double {
             let diff = abs(length - duration)
-            // 10秒以上ずれていたら別バージョンの可能性が高い
-            score += max(0, 40 - diff * 4)
-            if diff > 15 { score -= 60 }
+            // 長さの近さを最優先する（数秒の差でも別版の疑い）
+            score += max(0, 60 - diff * 10)
+            if diff > 4 { score -= 60 }
         }
         if result["instrumental"] as? Bool == true { score -= 200 }
         return score
+    }
+
+    /// LRCLIB候補が探している曲そのものか。曲名が一致し、
+    /// アーティストが分かる場合はそちらも一致するものだけ通す。
+    /// featuring表記等の揺れは包含で許す
+    private static func lrclibMatches(_ result: [String: Any],
+                                      title: String,
+                                      artist: String) -> Bool {
+        func matches(_ a: String, _ b: String) -> Bool {
+            let x = normalize(a)
+            let y = normalize(b)
+            guard !x.isEmpty, !y.isEmpty else { return false }
+            if x == y { return true }
+            // 短すぎる包含は誤判定するので長さの下限を置く
+            let shorter = min(x.count, y.count)
+            return shorter >= 3 && (x.contains(y) || y.contains(x))
+        }
+        guard matches(result["trackName"] as? String ?? "", title)
+        else { return false }
+        if artist.isEmpty { return true }
+        let resultArtist = result["artistName"] as? String ?? ""
+        if matches(resultArtist, artist) { return true }
+        // 「A、B」「A & B」等の複数アーティスト表記は
+        // どれか1つ合えば通す
+        let parts = artist.components(
+            separatedBy: CharacterSet(charactersIn: "、,&／/"))
+        return parts.contains {
+            matches(resultArtist,
+                    $0.trimmingCharacters(in: .whitespaces))
+        }
     }
 
     private static func normalize(_ text: String) -> String {
@@ -1861,9 +2273,38 @@ struct MusicAPI {
     /// チャンネル名（subtitle）は「•」以降と「- Topic」を落とす
     private static func titleArtistCandidates(
         track: VideoItem) -> [(String, String)] {
-        var artist = track.channelTitle
-            .components(separatedBy: "•").first ?? ""
-        artist = artist.trimmingCharacters(in: .whitespaces)
+        // subtitleは「曲 • アーティスト」「アーティスト •
+        // アルバム • 2018年」「アーティスト • 521万回視聴 •
+        // 4:44」等の形式。先頭をそのままアーティストにすると
+        // 「曲」をアーティストとして検索し、結果ゼロ→曲名だけ
+        // 検索で同名の別曲を掴んで同期が激しくずれていた。
+        // 種別ラベル・再生回数・年・長さの要素を落として
+        // 最初に残ったものをアーティストとする
+        let typeLabels: Set<String> = [
+            "曲", "動画", "アルバム", "シングル", "ep",
+            "プレイリスト", "アーティスト", "ポッドキャスト",
+            "song", "video", "album", "single", "playlist",
+            "artist", "podcast",
+        ]
+        var artist = ""
+        for component in track.channelTitle
+            .components(separatedBy: "•") {
+            let part = component
+                .trimmingCharacters(in: .whitespaces)
+            if part.isEmpty { continue }
+            if typeLabels.contains(part.lowercased()) { continue }
+            if part.contains("回視聴") || part.contains("再生回数")
+                || part.contains("月間視聴者数") { continue }
+            // 年（2018年）と長さ（4:44）はアーティストではない
+            let digits = part.filter { $0.isNumber }
+            if part.hasSuffix("年"), digits.count == 4 { continue }
+            if part.contains(":"),
+               part.allSatisfy({ $0.isNumber || $0 == ":" }) {
+                continue
+            }
+            artist = part
+            break
+        }
         if artist.hasSuffix("- Topic") {
             artist = String(artist.dropLast(8))
                 .trimmingCharacters(in: .whitespaces)
@@ -1885,9 +2326,9 @@ struct MusicAPI {
             }
         }
         candidates.append((title, artist))
-        if !artist.isEmpty {
-            candidates.append((title, ""))
-        }
+        // アーティストが分かる時は曲名だけの検索をしない。
+        // 同名の別曲の歌詞を掴む原因になるためで、見つから
+        // なければ公式歌詞へフォールバックする方がまし
         // 重複を除く
         var seen = Set<String>()
         return candidates.filter {
@@ -1924,12 +2365,21 @@ struct MusicAPI {
     /// 1行に複数タイムスタンプがある形式にも対応
     private static func parseLRC(_ text: String) -> [SyncedLyricLine] {
         var entries: [(Double, String)] = []
+        // [offset:+500]（ミリ秒、正で歌詞を早める）の全体ずらし
+        var offset = 0.0
         for rawLine in text.components(separatedBy: "\n") {
             var rest = Substring(rawLine)
             var times: [Double] = []
             while rest.hasPrefix("["),
                   let close = rest.firstIndex(of: "]") {
                 let tag = rest[rest.index(after: rest.startIndex)..<close]
+                if tag.hasPrefix("offset:"),
+                   let ms = Double(tag.dropFirst(7)
+                       .trimmingCharacters(in: .whitespaces)) {
+                    offset = ms / 1000
+                    rest = rest[rest.index(after: close)...]
+                    continue
+                }
                 let parts = tag.split(separator: ":")
                 guard parts.count == 2,
                       let minutes = Double(parts[0]),
@@ -1938,14 +2388,23 @@ struct MusicAPI {
                 rest = rest[rest.index(after: close)...]
             }
             guard !times.isEmpty else { continue }
-            let body = rest.trimmingCharacters(in: .whitespaces)
+            // 拡張LRCの単語時刻タグ<mm:ss.xx>は表示から除く
+            var body = String(rest)
+            while let open = body.firstIndex(of: "<"),
+                  let close = body.firstIndex(of: ">"),
+                  open < close {
+                body.removeSubrange(open...close)
+            }
+            body = body.trimmingCharacters(in: .whitespaces)
             for time in times {
                 entries.append((time, body))
             }
         }
         entries.sort { $0.0 < $1.0 }
         return entries.enumerated().map { index, entry in
-            SyncedLyricLine(id: index, time: entry.0, text: entry.1)
+            SyncedLyricLine(id: index,
+                            time: max(entry.0 - offset, 0),
+                            text: entry.1)
         }
     }
 
@@ -2120,13 +2579,33 @@ struct MusicAPI {
               let title = text(renderer["title"]) else { return nil }
         let ids = endpointIDs(in: renderer)
         guard ids.videoID != nil || ids.browseID != nil else { return nil }
+        let subtitle = text(renderer["subtitle"]) ?? ""
         return MusicItem(
             id: ids.videoID ?? ids.browseID ?? title,
             title: title,
-            subtitle: text(renderer["subtitle"]) ?? "",
+            subtitle: subtitle,
             thumbnailURL: thumbnailURL(in: renderer),
             videoID: ids.videoID,
-            browseID: ids.browseID)
+            browseID: ids.browseID,
+            durationText: durationInSubtitle(subtitle))
+    }
+
+    /// subtitle内の「4:44」形式の長さを取り出す
+    /// （歌詞候補の長さ照合に使う。取れなければnil）
+    private static func durationInSubtitle(
+        _ subtitle: String) -> String? {
+        for component in subtitle.components(separatedBy: "•") {
+            let part = component
+                .trimmingCharacters(in: .whitespaces)
+            let pieces = part.split(separator: ":")
+            if (2...3).contains(pieces.count),
+               pieces.allSatisfy({
+                   !$0.isEmpty && $0.allSatisfy { $0.isNumber }
+               }) {
+                return part
+            }
+        }
+        return nil
     }
 
     private static func listItem(
@@ -2155,13 +2634,15 @@ struct MusicAPI {
                as? [String: Any] {
             duration = text(column["text"])
         }
+        let subtitle = columnText(1) ?? ""
         return MusicItem(
             id: ids.videoID ?? ids.browseID ?? title,
             title: title,
-            subtitle: columnText(1) ?? "",
+            subtitle: subtitle,
             thumbnailURL: thumbnailURL(in: renderer),
             videoID: ids.videoID,
             browseID: ids.browseID,
-            durationText: duration)
+            durationText: duration
+                ?? durationInSubtitle(subtitle))
     }
 }
