@@ -210,7 +210,11 @@ struct CachedImage: View {
         Group {
             if let displayed {
                 Image(uiImage: displayed).resizable().aspectRatio(contentMode: .fill)
-                    .transition(.opacity)
+                    // フェード無効時は挿入トランジションも付けない。
+                    // 親のアニメーション（選択時のリスト差分等）に
+                    // 乗ると、即時表示のはずの画像が一瞬半透明になり
+                    // 下のプレースホルダが透けて見えていた
+                    .transition(fadesIn ? .opacity : .identity)
             } else {
                 Color.clear
             }

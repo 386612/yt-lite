@@ -2417,23 +2417,26 @@ struct PlayerView: View {
             // フレームを持ち続けるため不要で、敷くと16:9でない
             // 動画の黒帯部分にサムネイルが入り、差し替え後に
             // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
-            if !controller.playbackStarted
-                || session.openProgress < 1 || transitionUnderlay,
+            if (!controller.playbackStarted
+                || session.openProgress < 1) && !transitionUnderlay,
                let thumb = session.currentThumbnailURL {
-                GeometryReader { geo in
-                    let width = min(geo.size.width,
-                                    geo.size.height * 16.0 / 9.0)
-                    CachedImage(url: thumb, usesCachedImageOnly: true)
-                        .frame(width: width, height: width * 9.0 / 16.0)
-                        .clipped()
-                        .frame(maxWidth: .infinity,
-                               maxHeight: .infinity)
-                }
-                .transition(.opacity)
+                thumbnailUnderlay(thumb)
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
                 playerLayer = layer
                 session.registerPiPLayer(layer)
+            }
+            // 横→縦の遷移中だけ下敷きを映像レイヤーの「上」に敷く。
+            // 下に敷く形では直らなかった：全画面オーバーレイ除去で
+            // 全画面側レイヤーが外れた直後、インライン側レイヤーは
+            // 初回フレームが来るまで不透明な黒を描くため、下の
+            // サムネイルが覆われて黒点滅になっていた。
+            // 上に敷いて除去後しばらく残し、フェードアウトすれば
+            // レイヤーの張り直し自体が見えなくなる
+            if transitionUnderlay,
+               let thumb = session.currentThumbnailURL {
+                thumbnailUnderlay(thumb)
+                    .allowsHitTesting(false)
             }
 
             // ジェスチャーはボタンより下のレイヤー（ボタンが確実に押せる）
@@ -2812,11 +2815,15 @@ struct PlayerView: View {
                     }
                 }
                 // 下敷きは除去後、インライン側レイヤーが
-                // フレームを描くまで少し残してからフェードアウトする
+                // フレームを描くまで残してからフェードアウトする。
+                // 150msではレイヤーの張り直しが終わらない回があり
+                // 黒点滅が残っていたため、余裕を持って400ms残す
+                // （映像の上にサムネイルが残るだけなので、
+                // 長めでも静止画が少し長く見えるだけ）
                 if transitionUnderlay {
                     let counter = session.fullscreenTransitionCounter
                     Task {
-                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        try? await Task.sleep(nanoseconds: 400_000_000)
                         guard session.fullscreenTransitionCounter == counter,
                               !session.isFullscreen else { return }
                         withAnimation(.easeOut(duration: 0.25)) {
@@ -2826,6 +2833,24 @@ struct PlayerView: View {
                 }
             }
         }
+    }
+
+    /// サムネイル下敷き（映像と同じ16:9の範囲に収める。
+    /// 枠全体に広げると黒帯部分にサムネイルがはみ出して見える）。
+    /// フェードインさせない：挿入時に薄く出ると、その間だけ
+    /// 下の黒が見えて点滅になる
+    private func thumbnailUnderlay(_ thumb: URL) -> some View {
+        GeometryReader { geo in
+            let width = min(geo.size.width,
+                            geo.size.height * 16.0 / 9.0)
+            CachedImage(url: thumb, usesCachedImageOnly: true,
+                        fadesIn: false)
+                .frame(width: width, height: width * 9.0 / 16.0)
+                .clipped()
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+        }
+        .transition(.opacity)
     }
 
     /// ミニプレーヤーの寸法（幅240の16:9。プログレス線は映像下端内側）

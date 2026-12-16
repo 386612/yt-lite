@@ -407,19 +407,41 @@ struct AvatarView: View {
     var size: CGFloat = 36
     var initial: String? = nil
 
+    private var maxPixelSize: Int { size > 64 ? 256 : 128 }
+
     var body: some View {
+        // 画像がキャッシュ済みなら頭文字自体を描かない。
+        // 以前は画像の下に敷いたままだったため、選択時の
+        // 再描画・押下時の半透明化・挿入トランジションの
+        // どれかで画像の不透明度が一瞬下がると、頭文字が
+        // 透けて一瞬見えていた（plainボタン＋フェード無効化
+        // だけでは直らなかった）。描かなければ透けようがない
+        let hasCachedImage = url.map {
+            ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
+                                     allowSmaller: true) != nil
+        } ?? false
         ZStack {
             Circle().fill(Color(white: 0.25))
-            if let initial, !initial.isEmpty {
+            if !hasCachedImage, let initial, !initial.isEmpty {
                 Text(String(initial.prefix(1)))
                     .font(.system(size: size * 0.42, weight: .bold))
                     .foregroundColor(.white)
             }
-            CachedImage(url: url, maxPixelSize: size > 64 ? 256 : 128,
+            CachedImage(url: url, maxPixelSize: maxPixelSize,
                         fadesIn: false)
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+    }
+}
+
+/// 押下時にラベルを半透明にしないボタンスタイル。
+/// 既定／plainでも環境によって押下時に不透明度が下がり、
+/// アバター画像の下のプレースホルダが透けて見えるため、
+/// アバター行ではこれを使う
+struct YTNoDimButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
     }
 }
 

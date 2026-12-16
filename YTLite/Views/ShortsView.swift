@@ -287,6 +287,12 @@ private struct ShortPageView: View {
     @State private var alertMessage: String?
     /// シークバー操作中の位置（0〜1、nilなら通常表示）
     @State private var scrubFraction: Double? = nil
+    /// 相対シークの基準（ドラッグ判定時点の再生位置割合と
+    /// 横移動量）。指の位置へ跳ばず、移動量だけ動かす
+    @State private var scrubBaseFraction: Double = 0
+    @State private var scrubStartOffset: CGFloat = 0
+    /// 縦ドラッグと判定して無視中か（ページ送りを邪魔しない）
+    @State private var scrubIgnored = false
     @State private var showComments = false
     @State private var showSaveSheet = false
     @State private var showReportSheet = false
@@ -606,16 +612,12 @@ private struct ShortPageView: View {
     private var progressBar: some View {
         // 再生位置の更新でページ全体が再描画されないよう分離。
         // 下端の線自体は細いが、判定は上下に広げて掴めるようにする
-        // （以前は表示だけでジェスチャーが無く反応しなかった）
+        // （以前は表示だけでジェスチャーが無く反応しなかった）。
+        // 操作中もバーは太くしない（凌の指示）。白丸だけ出し、
+        // 中心をバーの中心に正確に合わせる
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let barHeight: CGFloat = scrubFraction != nil ? 7 : 2.5
-            // バー高さはZStack全体のframeではなく各矩形に直接指定する。
-            // 全体のframeで決めると、操作中に12ptの白丸が入った時点で
-            // ZStack自体が12pt高になり、frame(height: 5)の中央配置で
-            // 上下へ3.5ptずつはみ出して、下の持ち上げ量と合わず
-            // 白丸がバー中心からずれて見えていた（動画ページの
-            // SeekBarViewと同じ作りに統一）
+            let barHeight: CGFloat = 2.5
             ZStack(alignment: .bottomLeading) {
                 Rectangle().fill(Color.white.opacity(0.3))
                     .frame(height: barHeight)
@@ -625,12 +627,13 @@ private struct ShortPageView: View {
                                height: barHeight)
                     Circle().fill(Color.white)
                         .frame(width: 11, height: 11)
-                        // つまみ中心をバー中心に合わせる。下端揃えだと
-                        // 中心がバー中心より上にずれて見えていた。
-                        // はみ出す下半分（2pt）は下の持ち上げで収める
+                        // 下端揃えのままだと中心がバー中心より
+                        // (11-2.5)/2=4.25pt上にずれる。下へ4.25pt
+                        // ずらして白丸中心＝バー中心に合わせる。
+                        // バー自体は持ち上げない（浮き上がって見える）
                         .offset(x: min(max(width * scrubFraction - 5.5, 0),
                                        width - 11),
-                                y: 2)
+                                y: 4.25)
                 } else {
                     MiniProgressLineView(controller: player,
                                          clock: player.clock,
@@ -640,37 +643,50 @@ private struct ShortPageView: View {
             }
             // バーの下端はページ下端ぴったりに置く（既存デザインでは
             // タブバー直上、Liquid Glass時は隙間分だけ上）。
-            // 操作中だけ、つまみ下半分（2pt）が見切れないよう
-            // バーごと2pt持ち上げる（動画ページの枠沿い
-            // シークバーと同じ方式。アニメーションは付けない）
-            .offset(y: scrubFraction != nil ? -2 : 0)
+            // 操作中も位置は変えない
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .bottomLeading)
             .contentShape(Rectangle())
             // ページ全体のタップ（一時停止切替）より優先させる。
-            // 縦スワイプのページ送りはスクロール側が受けるため、
-            // 横方向が支配的な時だけシークとして扱う
+            // 相対シーク（動画ページと同じ公式方式）：指の位置へ
+            // 跳ばず、触れた時点の再生位置から横移動量だけ動かす。
+            // 縦方向が支配的ならページ送りとして無視する
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
-                        guard isCurrent, player.duration > 0 else { return }
-                        if scrubFraction == nil,
-                           abs(value.translation.height)
-                               > abs(value.translation.width) + 8 {
-                            return
+                        guard isCurrent, player.duration > 0,
+                              !scrubIgnored else { return }
+                        if scrubFraction == nil {
+                            // 方向が決まるまでは動かさない
+                            let w = abs(value.translation.width)
+                            let h = abs(value.translation.height)
+                            guard max(w, h) > 6 else { return }
+                            guard w > h else {
+                                scrubIgnored = true
+                                return
+                            }
+                            scrubStartOffset = value.translation.width
+                            scrubBaseFraction = min(max(
+                                player.clock.currentTime
+                                    / player.duration, 0), 1)
+                            scrubFraction = scrubBaseFraction
                         }
                         scrubFraction = min(max(
-                            Double(value.location.x / width), 0), 1)
+                            scrubBaseFraction
+                                + Double((value.translation.width
+                                          - scrubStartOffset) / width),
+                            0), 1)
                     }
                     .onEnded { _ in
-                        guard let scrubFraction, isCurrent,
-                              player.duration > 0 else {
-                            self.scrubFraction = nil
-                            return
-                        }
-                        self.scrubFraction = nil
+                        let fraction = scrubFraction
+                        scrubFraction = nil
+                        scrubIgnored = false
+                        scrubStartOffset = 0
+                        // タップだけ・縦スワイプではシークしない
+                        guard let fraction, isCurrent,
+                              player.duration > 0 else { return }
                         // 終端ちょうどだと終了判定になるため少し手前へ
-                        player.seek(to: min(scrubFraction * player.duration,
+                        player.seek(to: min(fraction * player.duration,
                                             max(player.duration - 0.1, 0)))
                     }
             )

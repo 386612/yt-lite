@@ -138,6 +138,12 @@ struct VideoView: View {
                 .opacity(session.isFullscreen
                     && !(session.fullscreenExiting
                          && !session.interfaceIsLandscape) ? 0 : 1)
+                // 回転アニメーションのトランザクションに乗ると
+                // opacity 0→1がゆっくりフェードになり、オーバーレイ
+                // 除去時点でインライン側がまだ半透明で黒く見える。
+                // 表示切替は即時反映にする
+                .animation(nil, value: session.interfaceIsLandscape)
+                .animation(nil, value: session.isFullscreen)
                 .allowsHitTesting(!session.isFullscreen)
             }
         }
