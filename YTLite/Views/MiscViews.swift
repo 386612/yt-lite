@@ -1612,16 +1612,19 @@ struct SettingsSheetView: View {
                 Text("ホーム取得診断: \(Settings.homeDebug)")
                     .font(.caption2)
                     .foregroundColor(.gray)
+                    .textSelection(.enabled)
             }
             if !Settings.playbackDebug.isEmpty {
                 Text("再生開始診断: \(Settings.playbackDebug)")
                     .font(.caption2)
                     .foregroundColor(.gray)
+                    .textSelection(.enabled)
             }
             if !Settings.accountDebug.isEmpty {
                 Text("アカウント取得診断: \(Settings.accountDebug)")
                     .font(.caption2)
                     .foregroundColor(.gray)
+                    .textSelection(.enabled)
             }
             Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。個人利用向け。")
                 .font(.caption)

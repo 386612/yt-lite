@@ -492,6 +492,7 @@ final class PlayerController: ObservableObject {
                               item === self.player.currentItem else { return }
                         if self.selectedQualityHeight == nil {
                             item.preferredPeakBitRate = 0
+                            item.preferredMaximumResolution = .zero
                         }
                         item.preferredForwardBufferDuration = 10
                     }
@@ -566,15 +567,27 @@ final class PlayerController: ObservableObject {
                 item.preferredPeakBitRate = 0
             }
         } else {
-            item.preferredMaximumResolution = .zero
             // 自動画質の開始直後は低めのvariantから始めて初回フレームを
-            // 早くする（再生開始後に上限を外す）。上限無しだと
+            // 早くする（再生開始3秒後に上限を外す）。上限無しだと
             // 高ビットレートvariantの初回セグメント待ちが長くなる。
             // 800kbpsまで下げた回は開始が悪化した（2.7秒→3.38秒）
             // ため1.5Mbpsへ戻す。低すぎると開始直後のvariant切替が
-            // 増える分だけ逆効果になり得る
-            item.preferredPeakBitRate = self.playbackStarted
-                ? 0 : 1_500_000
+            // 増える分だけ逆効果になり得る。
+            // 直接取得では中継側の先読みキャッシュが使えず
+            // マスター→variant→初回セグメントが直列になるため、
+            // 解像度も開始直後だけ480pまでに絞って初回セグメント
+            // 自体を小さくする（実測: 解決0.63秒/準備完了1.55秒・直接）。
+            // ショート（sponsorBlockEnabled=false）は短く、画質が上がる前に終わる
+            // ため絞らない
+            if self.playbackStarted {
+                item.preferredMaximumResolution = .zero
+                item.preferredPeakBitRate = 0
+            } else {
+                item.preferredMaximumResolution = !self.sponsorBlockEnabled
+                    ? .zero
+                    : CGSize(width: 854, height: 480)
+                item.preferredPeakBitRate = 1_500_000
+            }
         }
     }
 
