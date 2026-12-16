@@ -1690,7 +1690,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("DeArrow・SponsorBlock")
         } footer: {
-            Text("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。")
+            Text("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。")
         }
     }
 
@@ -1785,7 +1785,7 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
-            Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。個人利用向け。")
+            Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。")
                 .font(.caption)
                 .foregroundColor(.gray)
         }

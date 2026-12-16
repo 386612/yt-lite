@@ -1,11 +1,19 @@
 # YTLite
 
-軽量な iOS 向け YouTube クライアント（個人利用）。SwiftUI 製、サードパーティ依存なし。
+軽量な iOS 向け YouTube / YouTube Music クライアント（非公式・無料・非商用）。
+SwiftUI 製、サードパーティ依存なし。
 バージョン 0.4.0（ビルド番号は CI 実行番号）。
+
+> **非公式アプリです。** YouTube / Google とは無関係で、承認・提携も
+> 受けていません。データ取得・再生には非公式の InnerTube を使用して
+> いるため、YouTube の利用規約への適合は保証されず、仕様変更により
+> 予告なく動作しなくなる場合があります。利用は自己責任です。
 
 - **データ取得・再生**: 全部 InnerTube（非公式）。APIキー不要、公式の広告挿入なし
 - **再生**: AVPlayer（ハードウェアデコード、バックグラウンド再生、自動 PiP）
 - **UI**: 公式アプリの見た目・操作に寄せた構成。テーマ切替、Liquid Glass／既存デザイン切替（設定→表示）
+- **Music**: ホーム左上のロゴで YouTube Music 専用 UI に切替（音声のみ再生、
+  同期歌詞・文字追従、キュー、シャッフル／リピート）
 
 ## できること
 
@@ -34,6 +42,7 @@
   または Cookie 貼り付け。併用可
 
 トークン／Cookie は Keychain に保存（使えない環境では UserDefaults にフォールバック）。
+リポジトリに個人のトークン・Cookie・APIキーは含まれません。
 
 ### リスクについて
 
@@ -55,7 +64,14 @@ xcodegen generate
 open YTLite.xcodeproj
 ```
 
-## 注意
+## ライセンス・出典
 
-- 本アプリは YouTube / Google とは無関係の個人用クライアント。
-- DeArrow／SponsorBlock のデータは CC BY-NC-SA（商用利用不可）。
+- 本体のソースコード: **MIT License**（[LICENSE](LICENSE)）
+- 第三者データ・コンテンツの出典と条件: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+  - DeArrow／SponsorBlock のデータは **CC BY-NC-SA 4.0**（表示・非営利・継承）。
+    **商用利用はできません。** 本アプリは無料・非商用です。
+  - 同期歌詞は [LRCLIB](https://lrclib.net/) から取得し、アプリ内に
+    「同期歌詞: LRCLIB」と表示します。歌詞の著作権は各権利者に帰属します。
+  - 動画・音楽・サムネイル等のコンテンツ、および YouTube / YouTube Music の
+    名称・ロゴの権利は各権利者（Google LLC 等）に帰属します。
+    本リポジトリにコンテンツは同梱していません。

@@ -3,3 +3,13 @@ build/
 Payload/
 *.ipa
 .DS_Store
+
+# 秘密情報・署名素材（公開リポジトリに含めない）
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision
+*.provisionprofile
+credentials*.json
+*secret*.json
