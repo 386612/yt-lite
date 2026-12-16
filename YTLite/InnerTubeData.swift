@@ -1407,7 +1407,12 @@ extension InnerTubeData {
         } else {
             body["browseId"] = id.hasPrefix("VL") ? id : "VL" + id
         }
-        let needsAuth = ["VLWL", "VLLL", "WL", "LL"].contains(id)
+        // 自分で作った再生リストは非公開（createPlaylist が PRIVATE）
+        // なので PL 系もログイン時は認証付きで開く。ゲストだと
+        // 中身が返らない
+        let bareID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
+        let needsAuth = ["WL", "LL"].contains(bareID)
+            || (Settings.isLoggedIn && bareID.hasPrefix("PL"))
         let json = try await post("browse", body: body, authenticated: needsAuth)
         let parsed = ITParse.feedVideos(in: json)
         return FeedPage(videos: parsed.videos,
@@ -1516,7 +1521,8 @@ extension InnerTubeData {
             if let json = try? await post("browse", body: ["browseId": browseID],
                                           authenticated: true) {
                 let items = ITParse.playlists(in: json)
-                    .filter { !["WL", "LL"].contains($0.id) }
+                    .filter { !["WL", "LL"].contains($0.id)
+                        && !$0.title.isEmpty }
                 if !items.isEmpty { return items }
             }
         }
@@ -1872,15 +1878,22 @@ extension ITParse {
         return result.filter { !$0.title.isEmpty }
     }
 
-    /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer / lockup）
+    /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /
+    /// lockup / TV文脈の tileRenderer）
     static func playlists(in json: JDict) -> [PlaylistItem] {
         var result: [PlaylistItem] = []
         var seen = Set<String>()
+        // browseId 形式（VLPL…）で来ても素のID（PL…）に揃える。
+        // 保存先指定など playlistId として使う箇所があるため
+        func normalized(_ id: String) -> String {
+            id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
+        }
         walk(json) { d in
             for key in ["gridPlaylistRenderer", "playlistRenderer"] {
                 guard let r = dict(d[key]),
-                      let playlistID = string(r["playlistId"]),
-                      !seen.contains(playlistID) else { continue }
+                      let rawID = string(r["playlistId"]) else { continue }
+                let playlistID = normalized(rawID)
+                guard !seen.contains(playlistID) else { continue }
                 seen.insert(playlistID)
                 result.append(PlaylistItem(
                     id: playlistID,
@@ -1894,17 +1907,46 @@ extension ITParse {
             if let lockup = dict(d["lockupViewModel"]),
                let contentType = string(lockup["contentType"]),
                contentType.contains("PLAYLIST"),
-               let playlistID = string(lockup["contentId"]),
-               !seen.contains(playlistID) {
-                seen.insert(playlistID)
-                let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
-                result.append(PlaylistItem(
-                    id: playlistID,
-                    title: text(metadata?["title"]) ?? "",
-                    videoCountText: nil,
-                    thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
-                                                      key: "image"))
-                ))
+               let rawID = string(lockup["contentId"]) {
+                let playlistID = normalized(rawID)
+                if !seen.contains(playlistID) {
+                    seen.insert(playlistID)
+                    let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
+                    result.append(PlaylistItem(
+                        id: playlistID,
+                        title: text(metadata?["title"]) ?? "",
+                        videoCountText: nil,
+                        thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
+                                                          key: "image"))
+                    ))
+                }
+            }
+            // TVHTML5 文脈（OAuthログイン時のライブラリ等）は
+            // tileRenderer で返る。以前は拾えず空になっていた
+            if let tile = dict(d["tileRenderer"]),
+               let contentType = string(tile["contentType"]),
+               contentType.contains("PLAYLIST"),
+               let rawID = string(tile["contentId"]) {
+                let playlistID = normalized(rawID)
+                if !seen.contains(playlistID) {
+                    seen.insert(playlistID)
+                    let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
+                    var countText: String?
+                    walk(metadata?["lines"]) { line in
+                        guard countText == nil,
+                              let t = text(line["simpleText"])
+                                ?? text(line["text"]),
+                              t.contains("本") else { return }
+                        countText = t
+                    }
+                    result.append(PlaylistItem(
+                        id: playlistID,
+                        title: text(metadata?["title"]) ?? "",
+                        videoCountText: countText,
+                        thumbnailURL: imageURL(findValue(in: tile["header"],
+                                                          key: "thumbnail"))
+                    ))
+                }
             }
         }
         return result

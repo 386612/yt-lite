@@ -4753,7 +4753,12 @@ struct PlayerSettingsBottomPanel: View {
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                         .gesture(
-                            DragGesture()
+                            // グローバル座標で測る：ローカル座標だと
+                            // パネル自体が指に付いて下がる分だけ
+                            // 移動量が減ってパネルが戻り、戻った分
+                            // 移動量が増えてまた下がる、を繰り返して
+                            // ガクガク振動していた
+                            DragGesture(coordinateSpace: .global)
                                 .onChanged { value in
                                     dragOffset = max(
                                         value.translation.height, 0)

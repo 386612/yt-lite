@@ -953,6 +953,8 @@ struct MyPageView: View {
     @State private var account: AccountInfo?
     @State private var historyPreview: [VideoItem] = []
     @State private var historyLoading = true
+    @State private var myPlaylists: [PlaylistItem] = []
+    @State private var playlistsLoading = true
     @State private var showSettings = false
     @State private var alertMessage: String?
 
@@ -1179,6 +1181,18 @@ struct MyPageView: View {
             libraryRow(icon: "hand.thumbsup", label: "高く評価した動画") {
                 path.append(.playlist(id: "LL", title: "高く評価した動画"))
             }
+            // 自分で作った再生リスト。以前はここが固定行だけで
+            // myPlaylists() を呼んでおらず、「後で見る」等しか
+            // 出ていなかった
+            if myPlaylists.isEmpty, playlistsLoading {
+                ForEach(0..<2, id: \.self) { _ in
+                    playlistSkeletonRow
+                }
+            } else {
+                ForEach(myPlaylists) { playlist in
+                    playlistLibraryRow(playlist)
+                }
+            }
             libraryRow(icon: "arrow.down.to.line", label: "オフライン") {
                 path.append(.downloads)
             }
@@ -1214,6 +1228,77 @@ struct MyPageView: View {
         .buttonStyle(.plain)
     }
 
+    /// 自分の再生リスト行（サムネイル＋名前＋本数）
+    private func playlistLibraryRow(_ playlist: PlaylistItem) -> some View {
+        Button {
+            path.append(.playlist(id: playlist.id, title: playlist.title))
+        } label: {
+            HStack(spacing: 14) {
+                ZStack(alignment: .bottomTrailing) {
+                    AsyncImage(url: playlist.thumbnailURL) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().aspectRatio(contentMode: .fill)
+                        default:
+                            Rectangle().fill(YTColor.placeholder)
+                        }
+                    }
+                    .frame(width: 86, height: 48)
+                    .clipped()
+                    .cornerRadius(6)
+                    Image(systemName: "list.bullet.rectangle.fill")
+                        .foregroundColor(YTColor.primaryText)
+                        .font(.caption2)
+                        .padding(3)
+                        .background(Color.black.opacity(0.7))
+                        .cornerRadius(3)
+                        .padding(3)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(playlist.title)
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.primaryText)
+                        .lineLimit(2)
+                    if let count = playlist.videoCountText {
+                        Text(count)
+                            .font(.caption2)
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 再生リスト行と同じ寸法のスケルトン（取得完了時の跳ね防止）
+    private var playlistSkeletonRow: some View {
+        HStack(spacing: 14) {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(YTColor.placeholder)
+                .frame(width: 86, height: 48)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(YTColor.placeholder)
+                    .frame(width: 160, height: 14)
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(YTColor.placeholder)
+                    .frame(width: 80, height: 11)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     private var settingsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             Divider().background(YTColor.divider)
@@ -1230,10 +1315,15 @@ struct MyPageView: View {
     }
 
     private func loadAccount() async {
-        if Settings.isLoggedIn, historyPreview.isEmpty {
-            historyLoading = true
+        if Settings.isLoggedIn {
+            if historyPreview.isEmpty { historyLoading = true }
+            if myPlaylists.isEmpty { playlistsLoading = true }
         }
-        account = await api.account()
+        // アカウント・自分の再生リストは並行取得（直列だと
+        // マイページ表示がその分遅れる）
+        async let accountTask = api.account()
+        async let playlistsTask = api.myPlaylists()
+        account = await accountTask
         if Settings.isLoggedIn {
             if let page = try? await api.history() {
                 historyPreview = Array(page.videos.prefix(10))
@@ -1242,6 +1332,8 @@ struct MyPageView: View {
             historyPreview = []
         }
         historyLoading = false
+        myPlaylists = await playlistsTask
+        playlistsLoading = false
     }
 }
 
