@@ -239,9 +239,13 @@ struct SubscriptionsView: View {
                                 initial: channel.title
                             )
                             .onAppear { avatarStore.request(channel.id) }
+                            // 公式方式：選択枠はアイコンぴったりではなく少し離して太めに
+                            .frame(width: 64, height: 64)
                             .overlay {
                                 if selectedChannelID == channel.id {
-                                    Circle().stroke(YTColor.primaryText, lineWidth: 2)
+                                    Circle()
+                                        .stroke(YTColor.primaryText, lineWidth: 3)
+                                        .frame(width: 64, height: 64)
                                 }
                             }
                             Text(channel.title)

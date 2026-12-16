@@ -622,9 +622,11 @@ private struct ShortPageView: View {
                                height: barHeight)
                     Circle().fill(Color.white)
                         .frame(width: 12, height: 12)
+                        // 下端をページ下端に揃える。バー中心に合わせると
+                        // 下半分（3.5pt）がタブバー側へはみ出して
+                        // 見切れるため、つまみだけ少し上に置く
                         .offset(x: min(max(width * scrubFraction - 6, 0),
-                                       width - 12),
-                                y: 3.5)
+                                       width - 12))
                 } else {
                     MiniProgressLineView(controller: player,
                                          clock: player.clock,
@@ -632,11 +634,11 @@ private struct ShortPageView: View {
                         .frame(height: barHeight)
                 }
             }
-            // つまみ中心をバー中心に合わせると下半分（3.5pt）が
-            // ページ下端からはみ出して見切れるため、バー自体を
-            // 常に3.5pt上に置く。操作中だけ持ち上げると、シークを
-            // 始めた瞬間にバーが浮き上がって見える
-            .offset(y: -3.5)
+            // バーの下端はページ下端ぴったりに置く（既存デザインでは
+            // タブバー直上、Liquid Glass時は隙間分だけ上）。
+            // 以前はつまみが見切れないようバーごと常時3.5pt持ち上げて
+            // いたが、既存デザインでタブバーとの間に隙間ができていた。
+            // 操作中も下端は動かさず、上方向にだけ太くする
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: .bottomLeading)
             .contentShape(Rectangle())

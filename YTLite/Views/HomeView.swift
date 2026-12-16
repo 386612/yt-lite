@@ -60,7 +60,7 @@ struct HomeView: View {
                             // タブバーと同じすりガラス＋テーマ色の
                             // 薄い被せ。文字が読める濃さに揃える
                             Rectangle().fill(.ultraThinMaterial)
-                            YTColor.background.opacity(0.45)
+                            YTColor.background.opacity(0.65)
                         }
                     }
                     .ignoresSafeArea(edges: .top)
@@ -71,9 +71,19 @@ struct HomeView: View {
             .navigationDestination(for: Route.self) { route in
                 RouteDestination(route: route, path: $path)
             }
-            .fullScreenCover(isPresented: $showSearch) {
-                SearchView(path: $path)
+            // 検索画面は下からスライドさせずパッと出す（公式方式）。
+            // fullScreenCoverの既定遷移だと下から上がってきて
+            // タブバーも覆うため、同一階層のオーバーレイで
+            // アニメーションなしに差し替える。タブバーは残る
+            .overlay {
+                if showSearch {
+                    SearchView(path: $path) {
+                        showSearch = false
+                    }
+                    .transition(.identity)
+                }
             }
+            .animation(nil, value: showSearch)
             .task {
                 // フィードとアカウントは並行取得（直列だとアイコン表示が遅れる）
                 let accountTask: Task<AccountInfo?, Never>? =

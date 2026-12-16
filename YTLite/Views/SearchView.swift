@@ -3,7 +3,13 @@ import SwiftUI
 /// 検索画面（公式寄せ：入力中は候補、未入力時は検索履歴）。InnerTube search。
 struct SearchView: View {
     @Binding var path: [Route]
+    /// オーバーレイ表示時の閉じ方（nilならdismiss）
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+
+    private func close() {
+        if let onClose { onClose() } else { dismiss() }
+    }
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @EnvironmentObject private var session: PlaybackSession
 
@@ -90,6 +96,7 @@ struct SearchView: View {
             }
             content
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(isPresented: $showFilters) {
             filterSheet
                 .ytSheetBackground()
@@ -103,7 +110,7 @@ struct SearchView: View {
     private var searchBar: some View {
         HStack(spacing: 10) {
             Button {
-                dismiss()
+                close()
             } label: {
                 Image(systemName: "chevron.left")
                     .foregroundColor(YTColor.primaryText)
@@ -180,7 +187,7 @@ struct SearchView: View {
                             VideoRowView(video: video)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    dismiss()
+                                    close()
                                     session.open(video)
                                 }
                                 .onAppear {

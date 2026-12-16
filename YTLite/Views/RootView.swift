@@ -112,12 +112,12 @@ struct RootView: View {
                     // 映像はタブバーの手前で止まったまま見えない）
                     Color.black
                     Rectangle().fill(.ultraThinMaterial)
-                    Color.black.opacity(0.25)
+                    Color.black.opacity(0.4)
                 } else {
                     // すりガラス＋テーマ色の薄い被せ。後ろの
                     // コンテンツがぼけて透けつつ、文字が読める濃さ
                     Rectangle().fill(.ultraThinMaterial)
-                    YTColor.background.opacity(0.45)
+                    YTColor.background.opacity(0.65)
                 }
             }
             .ignoresSafeArea(edges: .bottom)
