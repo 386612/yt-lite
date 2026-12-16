@@ -74,6 +74,7 @@ final class PlayerController: ObservableObject {
     private var seekGeneration = 0
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var candidates: [InnerTube.StreamCandidate] = []
     private var attempts: [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
     /// 直接取得が403等で弾かれたら、しばらく中継優先に戻す。
@@ -206,7 +207,12 @@ final class PlayerController: ObservableObject {
                     }
                 }
                 let playing = self.player.rate > 0
-                if playing, !self.firstFrameRecorded,
+                // rateが立っただけでは初回フレームが表示されて
+                // いないことがある。その時点でサムネイル下敷きを
+                // 外すと、フレーム待ちの間だけ真っ暗になり、
+                // バッファ待ちのくるくるまで出てしまっていた。
+                // 再生位置が実際に進むまでは開始扱いにしない
+                if playing, now >= 0.2, !self.firstFrameRecorded,
                    self.currentVideoID != nil {
                     self.firstFrameRecorded = true
                     self.playbackStarted = true
@@ -290,6 +296,17 @@ final class PlayerController: ObservableObject {
                 }
             }
         }
+        // バッファ待ち表示は再生状態の変化でも更新する。
+        // 位置監視（0.25秒ごと）は再生位置が止まっている間
+        // 呼ばれないことがあり、くるくるが残る／出ないままに
+        // なるため、状態変化を直接拾う
+        timeControlObservation = player.observe(
+            \.timeControlStatus, options: [.new]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshBuffering()
+            }
+        }
     }
 
     /// 音声セッションを有効化済みか。初回setActiveは数百msかかることが
@@ -368,13 +385,13 @@ final class PlayerController: ObservableObject {
     /// 常にfalseで、サムネイル表示のまま繋ぐ。開始後に
     /// バッファが空／再生待ちになった時だけtrueにする
     private func refreshBuffering() {
-        let item = player.currentItem
+        // isPlaybackBufferEmptyだけで判定すると、映像が流れて
+        // いる間もtrueのままになる場合があり、くるくるが
+        // 消えずに残っていた。実際に再生待ち状態の時だけ出す
         let buffering = playbackStarted && wantsToPlay && !ended
-            && errorMessage == nil && item != nil
-            && (item?.isPlaybackBufferEmpty == true
-                || (player.rate == 0
-                    && player.timeControlStatus
-                        == .waitingToPlayAtSpecifiedRate))
+            && errorMessage == nil && player.currentItem != nil
+            && player.timeControlStatus
+                == .waitingToPlayAtSpecifiedRate
         if buffering != isBuffering {
             isBuffering = buffering
         }
@@ -1120,6 +1137,15 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var danmakuOn = Settings.danmakuEnabled
     /// 現在再生中（ミニプレーヤー含む）の動画
     @Published var currentVideo: VideoItem?
+    /// 初回フレーム待ちの下敷きに使うサムネイル。
+    /// カードで表示していたDeArrowサムネイルがあればそちらを
+    /// 優先する（通常サムネイルは未取得のことがあり、
+    /// 下敷きが真っ黒になっていた）
+    var currentThumbnailURL: URL? {
+        guard let currentVideo else { return nil }
+        return DeArrowStore.shared.thumbnailURL(for: currentVideo.id)
+            ?? currentVideo.thumbnailURL
+    }
     /// 全面表示中の動画ページ（nil ならミニプレーヤー表示）
     @Published var presentedVideo: VideoItem? {
         didSet { updateOrientationMask() }
@@ -2217,26 +2243,34 @@ struct SeekRippleView: View {
     let rightSide: Bool
 
     var body: some View {
-        HStack(spacing: 0) {
-            if rightSide { Spacer() }
-            ZStack {
-                // 画面端から広がる半円
-                Circle()
-                    .fill(Color.white.opacity(0.18))
-                    .frame(width: 340, height: 340)
-                    .offset(x: rightSide ? 150 : -150)
-                VStack(spacing: 4) {
-                    Image(systemName: rightSide
-                          ? "forward.fill" : "backward.fill")
-                        .font(.title3)
-                    Text(text)
-                        .font(.subheadline.bold())
+        GeometryReader { geo in
+            // 以前は340ptの円で、縦画面（高さ約220pt）では
+            // 白い背景が画面の大部分を覆って大きすぎた。
+            // プレーヤーの高さに合わせて円を小さくし、
+            // 画面端の半円として見える範囲だけを出す
+            let diameter = min(max(geo.size.height * 0.95, 190), 280)
+            HStack(spacing: 0) {
+                if rightSide { Spacer() }
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.15))
+                        .frame(width: diameter, height: diameter)
+                        .offset(x: rightSide
+                                ? diameter * 0.40 : -diameter * 0.40)
+                    VStack(spacing: 4) {
+                        Image(systemName: rightSide
+                              ? "forward.fill" : "backward.fill")
+                            .font(.title3)
+                        Text(text)
+                            .font(.subheadline.bold())
+                    }
+                    .foregroundColor(.white)
                 }
-                .foregroundColor(.white)
+                .frame(width: diameter * 0.42)
+                .clipped()
+                if !rightSide { Spacer() }
             }
-            .frame(width: 150)
-            .clipped()
-            if !rightSide { Spacer() }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .allowsHitTesting(false)
     }
@@ -2364,11 +2398,11 @@ struct PlayerView: View {
             // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
             if !controller.playbackStarted
                 || session.openProgress < 1 || transitionUnderlay,
-               let thumb = session.currentVideo?.thumbnailURL {
+               let thumb = session.currentThumbnailURL {
                 GeometryReader { geo in
                     let width = min(geo.size.width,
                                     geo.size.height * 16.0 / 9.0)
-                    CachedImage(url: thumb)
+                    CachedImage(url: thumb, usesCachedImageOnly: true)
                         .frame(width: width, height: width * 9.0 / 16.0)
                         .clipped()
                         .frame(maxWidth: .infinity,
@@ -3081,11 +3115,11 @@ struct FullscreenPlayerView: View {
             if !controller.playbackStarted
                 || (session.fullscreenProgress < 1
                     && session.fullscreenEntering),
-               let thumb = session.currentVideo?.thumbnailURL {
+               let thumb = session.currentThumbnailURL {
                 GeometryReader { geo in
                     let width = min(geo.size.width,
                                     geo.size.height * 16.0 / 9.0)
-                    CachedImage(url: thumb)
+                    CachedImage(url: thumb, usesCachedImageOnly: true)
                         .frame(width: width, height: width * 9.0 / 16.0)
                         .clipped()
                         .frame(maxWidth: .infinity,
@@ -3747,13 +3781,15 @@ struct MiniPlayerView: View {
                         Color.black
                         if showThumbnailUnderlay
                             || !controller.playbackStarted,
-                           let thumb = video.thumbnailURL {
+                           let thumb = session.currentThumbnailURL
+                               ?? video.thumbnailURL {
                             // 枠寸法を固定する。寸法指定なしだと
                             // サムネイルの縦横比（4:3等）で下敷きが
                             // 枠より高くなり、挿入・除去のたびに
                             // 枠の高さが揺れて上下に黒い帯が
                             // 一瞬出て見える余地があった
-                            CachedImage(url: thumb, maxPixelSize: 720)
+                            CachedImage(url: thumb, maxPixelSize: 720,
+                                        usesCachedImageOnly: true)
                                 .frame(width: 240, height: 240 * 9.0 / 16.0)
                                 .clipped()
                                 .transition(.opacity)

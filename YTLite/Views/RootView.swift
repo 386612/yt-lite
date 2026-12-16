@@ -513,7 +513,8 @@ struct OpenFromThumbnail: ViewModifier {
                 // 拡大中はサムネイル画像をプレーヤー位置に重ね、
                 // 進行に応じて映像へ溶け込ませる（公式のモーフィング）
                 .overlay(alignment: .top) {
-                    CachedImage(url: session.currentVideo?.thumbnailURL)
+                    CachedImage(url: session.currentThumbnailURL,
+                                usesCachedImageOnly: true)
                         .frame(width: screen.width,
                                height: screen.width * 9.0 / 16.0)
                         .clipped()

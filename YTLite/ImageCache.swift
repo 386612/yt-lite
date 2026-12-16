@@ -33,14 +33,27 @@ final class ImageCache {
         "\(url.absoluteString)|\(maxPixelSize)" as NSString
     }
 
-    func cached(_ url: URL, maxPixelSize: Int = 1280) -> UIImage? {
+    func cached(_ url: URL, maxPixelSize: Int = 1280,
+                allowSmaller: Bool = false) -> UIImage? {
         if let hit = cache.object(forKey: key(url, maxPixelSize)) {
             return hit
         }
         // 小さい表示で大きい画像が既にあればそれを使う
         // （取り直すより速く、メモリも既に払い済み）
-        if maxPixelSize < 1280 {
-            return cache.object(forKey: key(url, 1280))
+        if maxPixelSize < 1280,
+           let hit = cache.object(forKey: key(url, 1280)) {
+            return hit
+        }
+        // 下敷き表示では、カード用に小さい寸法で取得済みの
+        // 画像でも即座に出す方が真っ黒よりよい。呼び出し側は
+        // 必要なら後から本来の寸法を取り直す
+        if allowSmaller {
+            for size in [1024, 720, 640, 512, 480, 360, 256, 128]
+            where size != maxPixelSize {
+                if let hit = cache.object(forKey: key(url, size)) {
+                    return hit
+                }
+            }
         }
         return nil
     }
@@ -147,7 +160,28 @@ struct CachedImage: View {
     let url: URL?
     /// デコードする長辺の上限px。小さいカードは表示寸法×3程度を渡す
     var maxPixelSize: Int = 1280
+    /// キャッシュ済み画像がある場合は追加取得しない。
+    /// 再生開始直後のサムネイル下敷きで、大きい寸法の
+    /// 取り直しが初回セグメント取得と競合しないようにする
+    var usesCachedImageOnly: Bool = false
     @State private var image: UIImage?
+    @State private var loadedURL: URL?
+
+    init(url: URL?, maxPixelSize: Int = 1280,
+         usesCachedImageOnly: Bool = false) {
+        self.url = url
+        self.maxPixelSize = maxPixelSize
+        self.usesCachedImageOnly = usesCachedImageOnly
+        // キャッシュ済みなら初回描画から出す。task開始後に
+        // 入れると、再生開始直後の下敷きが一瞬真っ黒になる。
+        // カード用に小さい寸法で取得済みの場合もそれを使う
+        let cached = url.flatMap {
+            ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
+                                     allowSmaller: true)
+        }
+        _image = State(initialValue: cached)
+        _loadedURL = State(initialValue: cached == nil ? nil : url)
+    }
 
     var body: some View {
         Group {
@@ -160,14 +194,33 @@ struct CachedImage: View {
         }
         .animation(.easeOut(duration: 0.25), value: image != nil)
         .task(id: url) {
-            guard let url else { image = nil; return }
+            guard let url else {
+                image = nil
+                loadedURL = nil
+                return
+            }
             if let hit = ImageCache.shared.cached(
                 url, maxPixelSize: maxPixelSize) {
                 image = hit
+                loadedURL = url
                 return
             }
-            image = await ImageCache.shared.image(
+            // 小さい寸法の取得済み画像があれば先に出し、
+            // 本来の寸法は後から差し替える
+            if let smaller = ImageCache.shared.cached(
+                url, maxPixelSize: maxPixelSize, allowSmaller: true) {
+                image = smaller
+                loadedURL = url
+                if usesCachedImageOnly { return }
+            } else if loadedURL != url {
+                image = nil
+                loadedURL = nil
+            }
+            let fetched = await ImageCache.shared.image(
                 for: url, maxPixelSize: maxPixelSize)
+            guard !Task.isCancelled, let fetched else { return }
+            image = fetched
+            loadedURL = url
         }
     }
 }
