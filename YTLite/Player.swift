@@ -1,6 +1,8 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import CoreImage
+import CoreVideo
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
@@ -65,6 +67,12 @@ final class PlayerController: ObservableObject {
     private var captionCues: [InnerTube.CaptionCue] = []
 
     let player = AVPlayer()
+    /// 回転遷移の繋ぎに使う現在フレーム取得用。
+    /// サムネイルを映像の上に残すと回転のたびに静止画が
+    /// 一瞬見えてしまうため、実際の現在フレームで繋ぐ
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private var lastFrameImage: UIImage?
+    private static let frameContext = CIContext()
     /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
     /// isPlayingは実rate由来で、読み込み中・stall中はrate=0になり
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
@@ -576,6 +584,7 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
+        attachVideoOutput(to: item)
         // 開始直後は短めにして初回フレームを早くし、再生開始後に
         // 長くして安定させる。1秒まで縮めた回は開始が悪化した
         // （2.7秒→3.38秒）ため3秒へ戻す
@@ -683,6 +692,47 @@ final class PlayerController: ObservableObject {
             candidateIndex += 1
             startCandidate(autoplay: autoplay, generation: generation)
         }
+    }
+
+    /// 現在フレーム取得用の出力をアイテムへ付ける。
+    /// 取得は回転遷移の開始時だけなので、通常再生の
+    /// 負荷にはならない
+    private func attachVideoOutput(to item: AVPlayerItem) {
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String:
+                Int(kCVPixelFormatType_32BGRA),
+        ])
+        item.add(output)
+        videoOutput = output
+        lastFrameImage = nil
+    }
+
+    /// 現在フレームの静止画。回転でプレーヤーレイヤーが
+    /// 張り替わる間、サムネイルではなく実際の映像で繋ぐため。
+    /// 一時停止中の再回転では新しいフレームが無いため、
+    /// 前回取得分を返す
+    func captureCurrentFrame() -> UIImage? {
+        guard playbackStarted, let videoOutput,
+              player.currentItem != nil else { return nil }
+        let time = videoOutput.itemTime(
+            forHostTime: CACurrentMediaTime())
+        if videoOutput.hasNewPixelBuffer(forItemTime: time),
+           let buffer = videoOutput.copyPixelBuffer(
+               forItemTime: time, itemTimeForDisplay: nil) {
+            var image = CIImage(cvPixelBuffer: buffer)
+            // 繋ぎ用の静止画なので最大1280px幅に縮める
+            let maxWidth: CGFloat = 1280
+            if image.extent.width > maxWidth {
+                let scale = maxWidth / image.extent.width
+                image = image.transformed(
+                    by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+            if let cgImage = Self.frameContext.createCGImage(
+                image, from: image.extent) {
+                lastFrameImage = UIImage(cgImage: cgImage)
+            }
+        }
+        return lastFrameImage
     }
 
     func setQuality(height: Int?) {
@@ -805,6 +855,7 @@ final class PlayerController: ObservableObject {
         currentTime = 0
         duration = 0
         let item = AVPlayerItem(url: url)
+        attachVideoOutput(to: item)
         applyQuality(to: item)
         player.replaceCurrentItem(with: item)
         play()
@@ -1243,6 +1294,24 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 解除はisFullscreenがfalseになるのが回転完了後で遅いため、
     /// 遷移開始の時点で閉じられるよう別信号にする
     @Published private(set) var fullscreenTransitionCounter = 0
+    /// 回転遷移の開始時点で取得した現在フレーム。
+    /// レイヤー張り替えの間、サムネイルではなく実際の映像の
+    /// 静止画で繋ぐ（サムネイルだと回転のたびに一瞬見える）
+    @Published private(set) var transitionSnapshot: UIImage?
+
+    /// 遷移開始前に現在フレームを取得する。オーバーレイ挿入・
+    /// 除去より前に用意しておかないと、最初の1フレームだけ
+    /// 黒やサムネイルが見えてしまう
+    private func captureTransitionSnapshot() {
+        transitionSnapshot = player.captureCurrentFrame()
+    }
+
+    /// 古い遷移の後始末が新しい遷移の静止画を消さないよう、
+    /// 遷移カウンタが一致する時だけ消す
+    func clearTransitionSnapshot(ifCounter counter: Int) {
+        guard fullscreenTransitionCounter == counter else { return }
+        transitionSnapshot = nil
+    }
     private var fullscreenExitTask: Task<Void, Never>? = nil
     /// 全画面解除の回転中か。解除完了前に再び入る操作が来たら
     /// 解除を取り消してそのまま全画面を継続する
@@ -1491,6 +1560,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard !isFullscreen || fullscreenExiting else { return }
         fullscreenExitTask?.cancel()
         fullscreenExiting = false
+        captureTransitionSnapshot()
         // 遷移中はオーバーレイを閉じる（縦側・横側とも）
         fullscreenTransitionCounter += 1
         // UIDeviceOrientation.landscapeLeft（端末の上が左）は
@@ -1604,6 +1674,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard isFullscreen, !fullscreenExiting else { return }
         fullscreenExiting = true
         fullscreenEntering = false
+        captureTransitionSnapshot()
         // 遷移中はオーバーレイを閉じる（縦側・横側とも）
         fullscreenTransitionCounter += 1
         // 入る時のプル量は着地位置に残さない（インライン定位置へ戻す）。
@@ -2376,9 +2447,10 @@ struct PlayerView: View {
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
-    /// 横全画面⇄縦の遷移直後だけサムネイルを映像の下に敷く
-    /// （オーバーレイ除去直後の初回フレーム待ちで黒点滅しないため）
-    @State private var transitionUnderlay = false
+    /// 横→縦の遷移直後だけ現在フレームの静止画を映像の上に残す
+    /// （オーバーレイ除去直後の初回フレーム待ちで黒点滅しないため。
+    /// サムネイルを残すと回転のたびに一瞬見えてしまう）
+    @State private var showTransitionSnapshot = false
     /// 横→縦の遷移でオーバーレイが外れた直後、シークバーが
     /// いきなり現れないようフェードインさせるための不透明度
     @State private var seekBarOpacity: Double = 1
@@ -2418,7 +2490,8 @@ struct PlayerView: View {
             // 動画の黒帯部分にサムネイルが入り、差し替え後に
             // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた
             if (!controller.playbackStarted
-                || session.openProgress < 1) && !transitionUnderlay,
+                || session.openProgress < 1)
+                && !showTransitionSnapshot,
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
@@ -2426,16 +2499,15 @@ struct PlayerView: View {
                 playerLayer = layer
                 session.registerPiPLayer(layer)
             }
-            // 横→縦の遷移中だけ下敷きを映像レイヤーの「上」に敷く。
-            // 下に敷く形では直らなかった：全画面オーバーレイ除去で
-            // 全画面側レイヤーが外れた直後、インライン側レイヤーは
-            // 初回フレームが来るまで不透明な黒を描くため、下の
-            // サムネイルが覆われて黒点滅になっていた。
-            // 上に敷いて除去後しばらく残し、フェードアウトすれば
-            // レイヤーの張り直し自体が見えなくなる
-            if transitionUnderlay,
-               let thumb = session.currentThumbnailURL {
-                thumbnailUnderlay(thumb)
+            // 横→縦の遷移中だけ現在フレームの静止画を映像レイヤーの
+            // 「上」に残す。下に敷く形では、オーバーレイ除去直後に
+            // インライン側レイヤーが初回フレームまで黒を描いて
+            // 黒点滅になっていた。ただしサムネイルを上に残すと
+            // 回転のたびにサムネイルが一瞬見えるため、実際の
+            // 現在フレームで繋いで短時間でフェードアウトする
+            if showTransitionSnapshot,
+               let snapshot = session.transitionSnapshot {
+                TransitionSnapshotView(image: snapshot, zoomed: zoomed)
                     .allowsHitTesting(false)
             }
 
@@ -2782,28 +2854,12 @@ struct PlayerView: View {
             } else {
                 seekBarOpacity = 1
             }
-            // 遷移直後の黒点滅防止にサムネイル下敷きを残す。
-            // 横→縦では固定時間で消さない：回転が遅れた回は
-            // オーバーレイ除去より先に下敷きが消えてしまい、
-            // 着地直後の初回フレーム待ちが黒く見えていた。
-            // 除去（isFullscreenがfalse）後に消す形にし、
-            // 縦→横の時だけ従来通り短時間で消す
-            transitionUnderlay = true
-            if !session.fullscreenExiting {
-                Task {
-                    try? await Task.sleep(nanoseconds: 650_000_000)
-                    // 途中で次の遷移が始まっていたら消さない
-                    // （古いタイマーが新しい遷移の下敷きを
-                    // 先に消してしまうため）
-                    guard session.fullscreenTransitionCounter == counter
-                    else { return }
-                    // いきなり消すとサムネイルの消え際が目立つため
-                    // 映像へ溶けるようフェードアウトする
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        transitionUnderlay = false
-                    }
-                }
-            }
+            // 横→縦の時だけ、現在フレームの静止画をインライン側に
+            // 残す（縦→横は全画面側が同じ静止画で繋ぐ。インライン側は
+            // 全画面中隠れているため、ここで出すと表示切替の瞬間に
+            // 静止画が一瞬見えるだけになる）
+            showTransitionSnapshot = session.fullscreenExiting
+                && session.transitionSnapshot != nil
         }
         // 横→縦の遷移完了（オーバーレイ除去）でシークバーを
         // フェードインさせる
@@ -2814,21 +2870,22 @@ struct PlayerView: View {
                         seekBarOpacity = 1
                     }
                 }
-                // 下敷きは除去後、インライン側レイヤーが
-                // フレームを描くまで残してからフェードアウトする。
-                // 150msではレイヤーの張り直しが終わらない回があり
-                // 黒点滅が残っていたため、余裕を持って400ms残す
-                // （映像の上にサムネイルが残るだけなので、
-                // 長めでも静止画が少し長く見えるだけ）
-                if transitionUnderlay {
+                // 静止画は除去後、インライン側レイヤーが
+                // フレームを描くまで短時間残してフェードアウトする。
+                // インライン側は縦に戻った時点でオーバーレイの裏に
+                // 先行表示されているため、長く残す必要はない
+                // （長く残すと静止画が一瞬見える感覚になる）
+                if showTransitionSnapshot {
                     let counter = session.fullscreenTransitionCounter
                     Task {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        try? await Task.sleep(nanoseconds: 120_000_000)
                         guard session.fullscreenTransitionCounter == counter,
                               !session.isFullscreen else { return }
-                        withAnimation(.easeOut(duration: 0.25)) {
-                            transitionUnderlay = false
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showTransitionSnapshot = false
                         }
+                        try? await Task.sleep(nanoseconds: 220_000_000)
+                        session.clearTransitionSnapshot(ifCounter: counter)
                     }
                 }
             }
@@ -3098,6 +3155,25 @@ struct PlayerView: View {
     }
 }
 
+/// 回転遷移の繋ぎ用に現在フレームの静止画を表示する。
+/// 映像レイヤーと同じく、通常はアスペクト維持で収め、
+/// ピンチズーム中は全面に広げる
+struct TransitionSnapshotView: View {
+    let image: UIImage
+    var zoomed: Bool = false
+
+    var body: some View {
+        GeometryReader { geo in
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: zoomed ? .fill : .fit)
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+        }
+        .transition(.opacity)
+    }
+}
+
 /// 横向き全画面プレーヤー。
 /// RootViewのオーバーレイとして置かれ、インターフェース自体が
 /// 横向きに回転する（fullScreenCoverのジャンプは使わない）。
@@ -3118,6 +3194,10 @@ struct FullscreenPlayerView: View {
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var showSettings = false
+    /// 縦→横の遷移直後だけ現在フレームの静止画を映像の上に残す。
+    /// 挿入直後の最初の描画から出すため初期値はtrueにし、
+    /// レイヤーがフレームを描いた頃にフェードアウトする
+    @State private var showTransitionSnapshot = true
     /// 上プルで出す「その他の動画」欄（公式方式）
     @State private var showUpNext = false
     /// 欄のドラッグが始まったか（縦判定を一度で固定し、
@@ -3181,13 +3261,11 @@ struct FullscreenPlayerView: View {
     var body: some View {
         ZStack {
             Color.black
-            // 遷移中（進行度が1未満）はサムネイルを下に敷き、
-            // レイヤーの初回フレーム待ちで黒く点滅しないようにする
-            // 入る時だけ敷く。横→縦（解除）でも敷くと、回転途中の
-            // 黒帯部分にサムネイルが一瞬見えていた
-            if !controller.playbackStarted
-                || (session.fullscreenProgress < 1
-                    && session.fullscreenEntering),
+            // サムネイルは再生開始前だけ下に敷く。回転遷移中に
+            // 敷くと、新しいレイヤーの初回フレーム待ちの間
+            // サムネイルが一瞬見えてしまう（遷移の繋ぎは
+            // 現在フレームの静止画で行う）
+            if !controller.playbackStarted,
                let thumb = session.currentThumbnailURL {
                 GeometryReader { geo in
                     let width = min(geo.size.width,
@@ -3200,6 +3278,12 @@ struct FullscreenPlayerView: View {
                 }
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed)
+
+            if showTransitionSnapshot,
+               let snapshot = session.transitionSnapshot {
+                TransitionSnapshotView(image: snapshot, zoomed: zoomed)
+                    .allowsHitTesting(false)
+            }
 
             PlayerGestureLayer(
                 controller: controller,
@@ -3565,6 +3649,22 @@ struct FullscreenPlayerView: View {
         }
         // 横全画面⇄縦画面の遷移時はオーバーレイを閉じる
         // （解除は回転完了を待たず、遷移開始時点で閉じる）
+        .task(id: session.fullscreenTransitionCounter) {
+            // 縦→横の時だけ静止画で繋ぎ、レイヤーがフレームを
+            // 描いた頃にフェードアウトする。横→縦では全画面側
+            // レイヤーが既に描いているため静止画は出さない
+            guard session.fullscreenEntering,
+                  session.transitionSnapshot != nil else {
+                showTransitionSnapshot = false
+                return
+            }
+            showTransitionSnapshot = true
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                showTransitionSnapshot = false
+            }
+        }
         .onChange(of: session.fullscreenTransitionCounter) { _, _ in
             controlsHideTask?.cancel()
             showControls = false
