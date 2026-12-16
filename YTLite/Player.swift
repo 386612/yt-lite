@@ -102,6 +102,10 @@ final class PlayerController: ObservableObject {
     /// 外すとvariant切替で初回セグメントを取り直し得るため遅らせる）
     private var uncapTask: Task<Void, Never>?
     @Published private(set) var currentVideoID: String?
+    /// 現在の再生が音声のみか（Music再生）。同じ動画でも
+    /// 通常再生と音声のみでは候補が違うため、切替時は
+    /// 同じIDでも読み直す。先読みキャッシュも分ける
+    @Published private(set) var currentAudioOnly = false
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
@@ -121,14 +125,23 @@ final class PlayerController: ObservableObject {
     private var lastWatchtimeReportAt = Date.distantPast
     private var lastWatchtimePosition: Double = 0
 
+    /// 先読みキャッシュのキー。音声のみ（Music）と通常再生で
+    /// 候補が違うため、同じ動画でも混ざらないようにする
+    private static func prefetchKey(videoID: String,
+                                    audioOnly: Bool) -> String {
+        audioOnly ? videoID + "#audio" : videoID
+    }
+
     /// 次に再生する動画のストリーム候補を事前解決しておく。
     /// botフラグ対策で控えめに: 3秒待ってから（高速スワイプ時は
     /// 次の先読み/再生でキャンセル）、先読み同士は10秒以上空け、
     /// 直近にplayerリクエストを送っていたら見送る。
-    func prefetch(videoID: String) {
+    func prefetch(videoID: String, audioOnly: Bool = false) {
+        let key = Self.prefetchKey(videoID: videoID,
+                                   audioOnly: audioOnly)
         // 先読み抑制OFF時は遅延・間隔ガードを外して即時先読みする
         let suppress = Settings.prefetchSuppressionEnabled
-        guard prefetched[videoID] == nil,
+        guard prefetched[key] == nil,
               prefetching.isEmpty,
               InnerTube.cooldownRemainingMinutes == 0,
               currentVideoID != videoID,
@@ -145,17 +158,18 @@ final class PlayerController: ObservableObject {
                   !suppress
                     || InnerTube.secondsSinceLastPlayerRequest > 5 else { return }
             self.lastPrefetchAt = Date()
-            self.prefetching.insert(videoID)
+            self.prefetching.insert(key)
             let resolution = await InnerTube.resolvePlayback(
-                videoID: videoID, isPrefetch: true)
-            self.prefetching.remove(videoID)
+                videoID: videoID, isPrefetch: true,
+                audioOnly: audioOnly)
+            self.prefetching.remove(key)
             if !resolution.candidates.isEmpty {
                 if self.prefetched.count > 4 {
                     self.prefetched.removeAll()
                     self.prefetchedAt.removeAll()
                 }
-                self.prefetched[videoID] = resolution
-                self.prefetchedAt[videoID] = Date()
+                self.prefetched[key] = resolution
+                self.prefetchedAt[key] = Date()
                 // 解決だけでなくマニフェスト→variant→初回セグメント
                 // まで温めておく（タップ時の往復を減らす）。
                 // ただし直接取得が使える間は中継キャッシュを使わない
@@ -397,14 +411,19 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    func load(videoID: String, autoplay: Bool = true) {
+    /// audioOnly=true はMusic再生（音声のみ形式を取得する）。
+    /// 同じ動画でも通常再生と音声のみの切替では読み直す
+    func load(videoID: String, autoplay: Bool = true,
+              audioOnly: Bool = false) {
         if autoplay { activateAudioSessionEarly() }
-        guard currentVideoID != videoID else {
+        guard currentVideoID != videoID
+                || currentAudioOnly != audioOnly else {
             if autoplay && player.rate == 0 { play() }
             return
         }
         flushWatchHistory()
         currentVideoID = videoID
+        currentAudioOnly = audioOnly
         wantsToPlay = autoplay
         prefetchTask?.cancel()
         isLoading = true
@@ -447,14 +466,17 @@ final class PlayerController: ObservableObject {
             // 解決済み候補は10分間再利用する（同じ動画の再オープンで
             // playerリクエストからやり直さない。URL期限切れ回避のため
             // 長くは保持しない）
-            if let cached = prefetched[videoID],
-               let at = prefetchedAt[videoID],
+            let cacheKey = Self.prefetchKey(videoID: videoID,
+                                            audioOnly: audioOnly)
+            if let cached = prefetched[cacheKey],
+               let at = prefetchedAt[cacheKey],
                Date().timeIntervalSince(at) < 600 {
                 resolution = cached
             } else {
                 // 解決（通信＋JSON解析）をメインスレッドでやらない
                 resolution = await Task.detached(priority: .userInitiated) {
-                    await InnerTube.resolvePlayback(videoID: videoID)
+                    await InnerTube.resolvePlayback(
+                        videoID: videoID, audioOnly: audioOnly)
                 }.value
             }
             resolveTiming = resolution.timing
@@ -466,8 +488,8 @@ final class PlayerController: ObservableObject {
                     prefetched.removeAll()
                     prefetchedAt.removeAll()
                 }
-                prefetched[videoID] = resolution
-                prefetchedAt[videoID] = Date()
+                prefetched[cacheKey] = resolution
+                prefetchedAt[cacheKey] = Date()
             }
             if let info = resolution.info {
                 qualities = info.qualities
@@ -507,7 +529,7 @@ final class PlayerController: ObservableObject {
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
             startCandidate(autoplay: autoplay, generation: generation)
-            if let info = resolution.info,
+            if let info = resolution.info, !audioOnly,
                Settings.captionsDefault, !info.captionTracks.isEmpty {
                 // 字幕デフォルトONなら日本語優先で自動選択
                 let track = info.captionTracks.first {
@@ -792,6 +814,7 @@ final class PlayerController: ObservableObject {
         flushWatchHistory()
         loadGeneration += 1
         currentVideoID = videoID
+        currentAudioOnly = false
         loadStartedAt = Date()
         resolveFinishedAt = nil
         readyAt = nil
@@ -1086,6 +1109,7 @@ final class PlayerController: ObservableObject {
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
+        currentAudioOnly = false
         isPlaying = false
         isBuffering = false
         errorMessage = nil
@@ -1137,6 +1161,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published var danmakuOn = Settings.danmakuEnabled
     /// 現在再生中（ミニプレーヤー含む）の動画
     @Published var currentVideo: VideoItem?
+    /// 現在の再生がMusicの曲か（音声のみ再生）。
+    /// YTLite側ミニプレーヤーは映像の代わりにアートワークを
+    /// 表示し、タップでMusicへ切り替わって再生画面が開く
+    @Published var isMusicTrack = false
+    /// ミニプレーヤータップでMusic再生画面を開く信号
+    /// （MusicViewが受けて展開する）
+    @Published private(set) var musicNowPlayingRequestCounter = 0
+    func requestMusicNowPlaying() {
+        musicNowPlayingRequestCounter += 1
+    }
     /// 初回フレーム待ちの下敷きに使うサムネイル。
     /// カードで表示していたDeArrowサムネイルがあればそちらを
     /// 優先する（通常サムネイルは未取得のことがあり、
@@ -1293,6 +1327,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniClosing = false
         // Music再生で切ったSponsorBlockを通常動画では戻す
         player.sponsorBlockEnabled = true
+        // Musicの曲を通常動画として開く場合は音声のみ再生を
+        // やめて映像付きで読み直す（同じIDでも候補が違う）
+        let wasMusicTrack = isMusicTrack
+        isMusicTrack = false
         openCounter += 1
         LocalWatchHistory.record(video)
         let wasPresented = presentedVideo != nil
@@ -1300,7 +1338,8 @@ final class PlaybackSession: NSObject, ObservableObject,
             currentVideo = video
             upNext = []
             player.load(videoID: video.id)
-        } else if player.currentVideoID == nil {
+        } else if player.currentVideoID == nil || wasMusicTrack
+                    || player.currentAudioOnly {
             player.load(videoID: video.id)
         }
         minimizeTask?.cancel()
@@ -1359,6 +1398,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         isMinimizing = false
         miniRevealed = false
         pageDragProgress = 0
+        isMusicTrack = false
         currentVideo = video
         player.loadFile(url: fileURL, videoID: video.id)
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
@@ -1470,6 +1510,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         closeTask?.cancel()
         presentedVideo = nil
         currentVideo = nil
+        isMusicTrack = false
         miniBaseOffset = .zero
         pageDragProgress = 0
         miniClosing = false
@@ -1741,8 +1782,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 設定変更時と、アプリが非アクティブ／バックグラウンドへ
     /// 移る直前に呼ぶ（自動PiPの判定はその時点で効くため）
     func refreshAutoPiPSetting() {
+        // Musicの曲は音声のみで映像が無いためPiPにしない
         pipController?.canStartPictureInPictureAutomaticallyFromInline =
             Settings.autoPiP && Settings.backgroundPlayback
+            && !isMusicTrack
     }
 
     /// 表示中のプレーヤーレイヤーを登録（ボタン開始・自動PiPの起点）。
@@ -1760,6 +1803,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         // ホームに戻った時に自動でPiPへ（公式方式、iOS 14.2+。設定でOFF可）
         controller?.canStartPictureInPictureAutomaticallyFromInline =
             Settings.autoPiP && Settings.backgroundPlayback
+            && !isMusicTrack
         pipController = controller
     }
 
@@ -1769,7 +1813,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     }
 
     func startPiP() {
-        guard let pipController,
+        guard let pipController, !isMusicTrack,
               !pipController.isPictureInPictureActive,
               player.currentVideoID != nil else { return }
         restorePresentedOnPiPStop = presentedVideo != nil
@@ -3672,9 +3716,14 @@ struct MiniPlayerView: View {
     @State private var miniTouchStart: Date? = nil
     @State private var miniTouchMaxMove: CGFloat = 0
     @State private var miniTouchEnded = true
+    /// Musicの曲のタップ時（Musicへ切り替えて再生画面を開く）。
+    /// RootViewがmusicMode切替と合わせて渡す
+    private let onMusicTap: () -> Void
 
-    init(session: PlaybackSession) {
+    init(session: PlaybackSession,
+         onMusicTap: @escaping () -> Void = {}) {
         _controller = ObservedObject(wrappedValue: session.player)
+        self.onMusicTap = onMusicTap
     }
 
     var body: some View {
@@ -3683,23 +3732,30 @@ struct MiniPlayerView: View {
                 ZStack(alignment: .topLeading) {
                     ZStack {
                         Color.black
-                        if showThumbnailUnderlay
-                            || !controller.playbackStarted,
-                           let thumb = session.currentThumbnailURL
-                               ?? video.thumbnailURL {
-                            // 枠寸法を固定する。寸法指定なしだと
-                            // サムネイルの縦横比（4:3等）で下敷きが
-                            // 枠より高くなり、挿入・除去のたびに
-                            // 枠の高さが揺れて上下に黒い帯が
-                            // 一瞬出て見える余地があった
-                            CachedImage(url: thumb, maxPixelSize: 720,
-                                        usesCachedImageOnly: true)
-                                .frame(width: 240, height: 240 * 9.0 / 16.0)
-                                .clipped()
-                                .transition(.opacity)
-                        }
-                        PlayerLayerView(player: controller.player) { layer in
-                            session.registerPiPLayer(layer)
+                        if session.isMusicTrack {
+                            // Musicの曲は音声のみ再生で映像が無いため、
+                            // アートワーク＋曲名を表示する
+                            musicArtwork(video)
+                        } else {
+                            if showThumbnailUnderlay
+                                || !controller.playbackStarted,
+                               let thumb = session.currentThumbnailURL
+                                   ?? video.thumbnailURL {
+                                // 枠寸法を固定する。寸法指定なしだと
+                                // サムネイルの縦横比（4:3等）で下敷きが
+                                // 枠より高くなり、挿入・除去のたびに
+                                // 枠の高さが揺れて上下に黒い帯が
+                                // 一瞬出て見える余地があった
+                                CachedImage(url: thumb, maxPixelSize: 720,
+                                            usesCachedImageOnly: true)
+                                    .frame(width: 240,
+                                           height: 240 * 9.0 / 16.0)
+                                    .clipped()
+                                    .transition(.opacity)
+                            }
+                            PlayerLayerView(player: controller.player) { layer in
+                                session.registerPiPLayer(layer)
+                            }
                         }
                     }
                     // 高さは遷移側の着地サイズ（幅240の16:9）と
@@ -3861,7 +3917,13 @@ struct MiniPlayerView: View {
                                     || p.x > frame.maxX - 44)
                             if !onButton {
                                 dragOffset = .zero
-                                session.open(video, fromMini: true)
+                                if session.isMusicTrack {
+                                    // Musicの曲は動画ページではなく
+                                    // Musicへ切り替えて再生画面を開く
+                                    onMusicTap()
+                                } else {
+                                    session.open(video, fromMini: true)
+                                }
                                 return
                             }
                         }
@@ -3914,6 +3976,52 @@ struct MiniPlayerView: View {
                     }
             )
         }
+    }
+
+    /// Music曲のミニ表示（左に正方形アートワーク、右に曲名）。
+    /// 枠寸法は通常ミニと同じ240×135に固定する
+    private func musicArtwork(_ video: VideoItem) -> some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Color(white: 0.15)
+                CachedImage(url: video.thumbnailURL,
+                            maxPixelSize: 512, fadesIn: false)
+            }
+            .frame(width: 240 * 9.0 / 16.0, height: 240 * 9.0 / 16.0)
+            .clipped()
+            VStack(alignment: .leading, spacing: 4) {
+                Text(video.title)
+                    .font(.subheadline.bold())
+                    .foregroundColor(.white)
+                    .lineLimit(3)
+                let artist = Self.musicArtist(video.channelTitle)
+                if !artist.isEmpty {
+                    Text(artist)
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.7))
+                        .lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(width: 240, height: 240 * 9.0 / 16.0)
+        .background(Color(white: 0.08))
+    }
+
+    /// Musicのsubtitle（「曲 • アーティスト」形式）から
+    /// アーティスト部分だけを取り出す
+    private static func musicArtist(_ subtitle: String) -> String {
+        var parts = subtitle
+            .components(separatedBy: "•")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if let first = parts.first,
+           ["曲", "動画", "アルバム", "Song", "Video"]
+               .contains(first) {
+            parts.removeFirst()
+        }
+        return parts.joined(separator: " • ")
     }
 
     /// 範囲内はそのまま、超えた分はUIScrollViewと同じ式で

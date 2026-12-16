@@ -15,6 +15,11 @@ struct MusicView: View {
 
     @State private var tab = 0 // 0=ホーム 1=探す 2=ライブラリ
     @State private var shelves: [MusicShelf] = []
+    /// ホーム下部に追加する棚（トップソング／新着リリース）。
+    /// 公式ホームの棚を表示した後、検索経由で後から足す
+    /// （最初の表示を遅らせないため）
+    @State private var extraShelves: [MusicShelf] = []
+    @State private var isLoadingExtraHome = false
     @State private var isLoadingHome = false
     @State private var homeError: String?
     @State private var didLoadHome = false
@@ -80,6 +85,7 @@ struct MusicView: View {
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
+              session.isMusicTrack,
               session.currentVideo?.id == queue[queueIndex].id
         else { return nil }
         return queue[queueIndex]
@@ -178,6 +184,13 @@ struct MusicView: View {
                 if showLyrics {
                     loadLyrics(track)
                 }
+            }
+        }
+        .onChange(of: session.musicNowPlayingRequestCounter) { _, _ in
+            // YTLite側ミニプレーヤーのタップでMusicへ切り替わった時、
+            // そのまま再生画面を開く
+            if currentTrack != nil {
+                openNowPlaying()
             }
         }
         .onChange(of: player.ended) { _, ended in
@@ -290,17 +303,21 @@ struct MusicView: View {
                         }
                         .foregroundColor(tab == index && openedList == nil
                                          ? .white : .gray)
+                        // 選択ピルは列幅いっぱいの枠を決めてから
+                        // 背景に敷く。先に背景を付けるとアイコン＋
+                        // ラベルの細い幅に横paddingが食い込み、
+                        // 縦長の変な形のピルになっていた
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 6)
+                        .padding(.bottom, 2)
                         .background {
                             if tab == index && openedList == nil {
                                 Capsule()
                                     .fill(Color.white.opacity(0.14))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 1)
+                                    .padding(.horizontal, 22)
+                                    .padding(.vertical, 2)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -365,21 +382,28 @@ struct MusicView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    greetingHeader
                     moodChips
-                    ForEach(shelves) { shelf in
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(shelf.title)
-                                .font(.title3.bold())
-                                .padding(.horizontal, 14)
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LazyHStack(alignment: .top, spacing: 14) {
-                                    ForEach(shelf.items) { item in
-                                        shelfCard(item, in: shelf.items)
-                                    }
-                                }
-                                .padding(.horizontal, 14)
-                            }
+                    if !quickPicks.isEmpty {
+                        quickPicksSection
+                    }
+                    if !myPlaylists.isEmpty {
+                        myPlaylistsShelf
+                    }
+                    ForEach(Array(shelves.enumerated()),
+                            id: \.offset) { index, shelf in
+                        shelfSection(shelf, large: index == 0)
+                    }
+                    ForEach(extraShelves) { shelf in
+                        shelfSection(shelf, large: false)
+                    }
+                    if isLoadingExtraHome {
+                        HStack(spacing: 10) {
+                            ProgressView().tint(.white)
+                            Text("もっと読み込み中…")
+                                .font(.footnote).foregroundColor(.gray)
                         }
+                        .padding(.horizontal, 14)
                     }
                 }
                 .padding(.vertical, 14)
@@ -389,17 +413,236 @@ struct MusicView: View {
         }
     }
 
+    /// ホームに並んでいる曲（棚＋追加棚から重複を除いたもの）。
+    /// クイックピックと一括シャッフル再生に使う
+    private var homeSongs: [MusicItem] {
+        var seen = Set<String>()
+        var songs: [MusicItem] = []
+        for shelf in shelves + extraShelves {
+            for item in shelf.items where item.videoID != nil {
+                if seen.insert(item.id).inserted {
+                    songs.append(item)
+                }
+            }
+        }
+        return songs
+    }
+
+    private var quickPicks: [MusicItem] {
+        Array(homeSongs.prefix(6))
+    }
+
+    private var greetingHeader: some View {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let greeting: String
+        switch hour {
+        case 5..<11: greeting = "おはよう"
+        case 11..<17: greeting = "こんにちは"
+        default: greeting = "こんばんは"
+        }
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(greeting)
+                    .font(.title2.bold())
+                    .foregroundColor(.white)
+                Text("今日は何を聴く？")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+            }
+            Spacer()
+            if homeSongs.count > 1 {
+                Button {
+                    // ホームの曲をまとめてシャッフル再生
+                    shuffleOn = false
+                    playQueue(homeSongs.shuffled(), startAt: 0)
+                } label: {
+                    Label("シャッフル再生", systemImage: "shuffle")
+                        .font(.subheadline.bold())
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(Color.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private var quickPicksSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text("クイックピック")
+                    .font(.title3.bold())
+                Spacer()
+                Button {
+                    playQueue(quickPicks, startAt: 0)
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 34, height: 34)
+                        .background(Color.white)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    shuffleOn = true
+                    playQueue(quickPicks,
+                              startAt: Int.random(
+                                in: 0..<quickPicks.count))
+                } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundColor(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color(white: 0.18))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            ForEach(quickPicks) { item in
+                trackRow(item, siblings: quickPicks)
+            }
+        }
+    }
+
+    private var myPlaylistsShelf: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("自分のプレイリスト")
+                    .font(.title3.bold())
+                Spacer()
+                Button("すべて見る") {
+                    tab = 2
+                    Task { await loadLibrary() }
+                }
+                .font(.subheadline.bold())
+                .foregroundColor(.gray)
+            }
+            .padding(.horizontal, 14)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(myPlaylists) { playlist in
+                        Button {
+                            open(MusicItem(
+                                id: "VL\(playlist.id)",
+                                title: playlist.title,
+                                subtitle: playlist.videoCountText ?? "",
+                                thumbnailURL: playlist.thumbnailURL,
+                                videoID: nil,
+                                browseID: "VL\(playlist.id)"),
+                                 siblings: [])
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                CachedImage(
+                                    url: artwork(playlist.thumbnailURL,
+                                                 size: 720),
+                                    maxPixelSize: 720)
+                                    .frame(width: 150, height: 150)
+                                    .background(Color(white: 0.15))
+                                    .cornerRadius(12)
+                                    .clipped()
+                                Text(playlist.title)
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if let count = playlist.videoCountText {
+                                    Text(count)
+                                        .font(.caption)
+                                        .foregroundColor(.gray)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .frame(width: 150, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+    }
+
+    /// 棚1つ分。見出しの右に、その棚の曲だけを再生／
+    /// シャッフル再生するボタンを置く（曲が無い棚では出さない）
+    private func shelfSection(_ shelf: MusicShelf,
+                              large: Bool) -> some View {
+        let songs = shelf.items.filter { $0.videoID != nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(shelf.title)
+                        .font(.title3.bold())
+                        .lineLimit(2)
+                    Text("\(shelf.items.count)件")
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                }
+                Spacer()
+                if !songs.isEmpty {
+                    Button {
+                        playQueue(songs, startAt: 0)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.black)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    if songs.count > 1 {
+                        Button {
+                            shuffleOn = true
+                            playQueue(songs,
+                                      startAt: Int.random(
+                                        in: 0..<songs.count))
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color(white: 0.18))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(shelf.items) { item in
+                        shelfCard(item, in: shelf.items,
+                                  size: large ? 168 : 150)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+    }
+
     private func shelfCard(_ item: MusicItem,
-                           in items: [MusicItem]) -> some View {
-        Button {
+                           in items: [MusicItem],
+                           size: CGFloat = 150) -> some View {
+        // アーティストは円形アートワーク＋中央揃え（本家寄せ）
+        let isArtist = item.videoID == nil
+            && item.subtitle.contains("アーティスト")
+        return Button {
             open(item, siblings: items)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: isArtist ? .center : .leading,
+                   spacing: 6) {
                 CachedImage(url: artwork(item.thumbnailURL, size: 720),
                             maxPixelSize: 720)
-                    .frame(width: 150, height: 150)
+                    .frame(width: size, height: size)
                     .background(Color(white: 0.15))
-                    .cornerRadius(12)
+                    .clipShape(isArtist
+                               ? AnyShape(Circle())
+                               : AnyShape(RoundedRectangle(
+                                    cornerRadius: 12)))
                     .clipped()
                     .overlay(alignment: .bottomTrailing) {
                         if item.videoID != nil {
@@ -418,16 +661,19 @@ struct MusicView: View {
                     .font(.subheadline.bold())
                     .foregroundColor(.white)
                     .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .multilineTextAlignment(isArtist ? .center
+                                            : .leading)
                 if !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.caption)
                         .foregroundColor(.gray)
                         .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                        .multilineTextAlignment(isArtist ? .center
+                                                : .leading)
                 }
             }
-            .frame(width: 150, alignment: .leading)
+            .frame(width: size,
+                   alignment: isArtist ? .center : .leading)
         }
         .buttonStyle(.plain)
     }
@@ -1349,7 +1595,11 @@ struct MusicView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["リラックス", "集中", "ワークアウト", "睡眠",
-                         "ドライブ", "パーティー", "最新ヒット"],
+                         "ドライブ", "パーティー", "最新ヒット",
+                         "邦楽", "洋楽", "K-POP", "アニメ", "ロック",
+                         "ジャズ", "クラシック", "ヒップホップ",
+                         "EDM", "アコースティック", "ピアノ",
+                         "勉強", "朝", "夜"],
                         id: \.self) { mood in
                     Button {
                         query = mood
@@ -1586,13 +1836,16 @@ struct MusicView: View {
         let video = queue[queueIndex]
         session.presentedVideo = nil
         session.currentVideo = video
+        session.isMusicTrack = true
         // 曲にSponsorBlockは不要（区間スキップで曲が飛ばないように）
         player.sponsorBlockEnabled = false
         player.loopEnabled = false
-        player.load(videoID: video.id)
+        // Music再生は音声のみ形式を取得する（映像は取らない）
+        player.load(videoID: video.id, audioOnly: true)
         // 次曲を先読み（既存の先読み機構を流用）
         if queue.indices.contains(queueIndex + 1) {
-            player.prefetch(videoID: queue[queueIndex + 1].id)
+            player.prefetch(videoID: queue[queueIndex + 1].id,
+                            audioOnly: true)
         }
     }
 
@@ -1636,6 +1889,61 @@ struct MusicView: View {
                 ?? error.localizedDescription
         }
         isLoadingHome = false
+        guard !shelves.isEmpty else { return }
+        // 追加棚と自分のプレイリストは、公式ホームの棚を
+        // 出した後に裏で足す（最初の表示を遅らせない）
+        Task { await loadExtraHome() }
+        if Settings.isLoggedIn, myPlaylists.isEmpty {
+            Task { await loadLibrary() }
+        }
+    }
+
+    /// ホーム下部の追加棚。公式ホーム（ゲスト）だけだと
+    /// 棚が少なく単調なため、検索経由でトップソングと
+    /// 新着リリースを足す。1棚ずつ届いた順に表示する
+    private func loadExtraHome() async {
+        guard !isLoadingExtraHome else { return }
+        isLoadingExtraHome = true
+        defer { isLoadingExtraHome = false }
+        // (見出し, 検索語, 曲だけに絞るか)
+        let queries: [(String, String, Bool)] = [
+            ("日本のトップソング", "日本のトップソング", true),
+            ("新着リリース", "最新リリース アルバム", false),
+            ("人気のアーティスト", "人気 アーティスト", false),
+        ]
+        var fetched: [MusicShelf] = []
+        for (title, query, songsOnly) in queries {
+            // 公式ホームに同名の棚があれば重ねない
+            if shelves.contains(where: { $0.title == title }) {
+                continue
+            }
+            guard let items = try? await api.search(query),
+                  !items.isEmpty else { continue }
+            let chosen: [MusicItem]
+            if songsOnly {
+                let songs = items.filter { $0.videoID != nil }
+                chosen = songs.count >= 4 ? songs : items
+            } else if title == "新着リリース" {
+                // アルバム／シングル（browse側）を優先する
+                let albums = items.filter { $0.videoID == nil }
+                chosen = albums.count >= 4 ? albums : items
+            } else {
+                let artists = items.filter {
+                    $0.videoID == nil
+                        && $0.subtitle.contains("アーティスト")
+                }
+                chosen = artists.count >= 4 ? artists : items
+            }
+            var seen = Set<String>()
+            let unique = chosen.filter {
+                seen.insert($0.id).inserted
+            }
+            guard !unique.isEmpty else { continue }
+            fetched.append(MusicShelf(
+                title: title, items: Array(unique.prefix(12))))
+            extraShelves = fetched
+        }
+        extraShelves = fetched
     }
 
     private func suggestionRow(_ term: String) -> some View {

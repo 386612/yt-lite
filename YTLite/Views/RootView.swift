@@ -223,7 +223,15 @@ struct RootView: View {
             // 動画ページ（zIndex 10）より手前に置く：差し替えの
             // クロスフェード中にフェードアウト側へ被って隠れないため
             if session.currentVideo != nil {
-                MiniPlayerView(session: session)
+                MiniPlayerView(session: session, onMusicTap: {
+                    // Musicの曲のミニタップ: Musicへ切り替えて
+                    // 再生画面を開く（展開はMusicView側が信号で受ける）
+                    musicOpened = true
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        musicMode = true
+                    }
+                    session.requestMusicNowPlaying()
+                })
                     // 定位置の実測フレームをセッションへ渡す。
                     // 最小化遷移の着地位置を計算値で求めると
                     // タブバー実高さと食い違い、侵入して戻る動きになる。

@@ -157,8 +157,12 @@ enum InnerTube {
         return Date().timeIntervalSince(lastPlayerRequestAt)
     }
 
+    /// audioOnly=true はMusic再生用。adaptiveFormatsの
+    /// 音声のみ形式（audio/mp4）を選び、映像を取得しない。
+    /// 音声形式が無い応答（ライブ等）では通常候補へ落とす
     static func resolvePlayback(videoID: String,
-                                isPrefetch: Bool = false) async -> PlaybackResolution {
+                                isPrefetch: Bool = false,
+                                audioOnly: Bool = false) async -> PlaybackResolution {
         var resolution = PlaybackResolution()
         // クールダウン中はplayerリクエストを一切送らない
         let cooldown = cooldownRemainingMinutes
@@ -209,7 +213,8 @@ enum InnerTube {
                         videoID: videoID, client: pair.0, auth: pair.1,
                         poToken: effectivePoToken,
                         minInterval: isPrefetch ? 2.0 : 0.3)
-                    let url = try streamURL(from: json, diag: diag)
+                    let url = try streamURL(from: json, diag: diag,
+                                            audioOnly: audioOnly)
                     // playabilityStatus が OK の候補だけ採用する
                     let state = (json["playabilityStatus"]
                         as? [String: Any])?["status"] as? String
@@ -861,7 +866,8 @@ enum InnerTube {
     }
 
     private static func streamURL(from json: [String: Any],
-                                  diag: AttemptDiag) throws -> URL {
+                                  diag: AttemptDiag,
+                                  audioOnly: Bool = false) throws -> URL {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -878,6 +884,29 @@ enum InnerTube {
             var failureDiag = diag
             failureDiag.detail = "streamingData無し"
             throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
+        }
+
+        // Music再生は音声のみ形式を最優先する。AVPlayerで
+        // 再生できるaudio/mp4（AAC）だけを対象にし、
+        // audio/webm（Opus）は除外する。平文URLが無い応答では
+        // 下の通常候補（HLS／プログレッシブ）へ落として、
+        // 少なくとも再生は止めない
+        if audioOnly,
+           let adaptive = streaming["adaptiveFormats"]
+               as? [[String: Any]] {
+            let audio = adaptive.filter {
+                let mime = ($0["mimeType"] as? String) ?? ""
+                return mime.hasPrefix("audio/mp4")
+                    && $0["url"] is String
+            }.max {
+                (($0["bitrate"] as? Int) ?? 0)
+                    < (($1["bitrate"] as? Int) ?? 0)
+            }
+            if let audio,
+               let urlText = audio["url"] as? String,
+               let audioURL = URL(string: urlText) {
+                return audioURL
+            }
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
