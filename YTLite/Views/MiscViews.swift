@@ -89,12 +89,21 @@ struct SubscriptionsView: View {
     }
 
     /// フィードに現れるチャンネル（公式の上部アバター行用、出現順）
-    private var feedChannels: [(id: String, title: String, avatar: URL?)] {
+    private var feedChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
         var seen = Set<String>()
-        var result: [(id: String, title: String, avatar: URL?)] = []
-        for video in videos where !video.channelID.isEmpty && !seen.contains(video.channelID) {
-            seen.insert(video.channelID)
-            result.append((video.channelID, video.channelTitle, video.channelAvatarURL))
+        var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
+        for video in videos where !video.channelID.isEmpty {
+            if seen.contains(video.channelID) {
+                // 後からライブ動画が現れたら、そのチャンネルをライブ中にする
+                if video.isLive,
+                   let index = result.firstIndex(where: { $0.id == video.channelID }) {
+                    result[index].isLive = true
+                }
+            } else {
+                seen.insert(video.channelID)
+                result.append((video.channelID, video.channelTitle,
+                               video.channelAvatarURL, video.isLive))
+            }
         }
         return result
     }
@@ -236,7 +245,8 @@ struct SubscriptionsView: View {
                                 url: channel.avatar
                                     ?? avatarStore.avatarURL(for: channel.id),
                                 size: 56,
-                                initial: channel.title
+                                initial: channel.title,
+                                isLive: channel.isLive
                             )
                             .onAppear { avatarStore.request(channel.id) }
                             // 公式方式：選択枠はアイコンぴったりではなく少し離して太めに

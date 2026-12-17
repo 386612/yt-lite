@@ -14,6 +14,8 @@ struct ChannelView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var isSubscribed = false
+    /// ユーザーが登録ボタンを操作したら、後から届く状態照合で上書きしない
+    @State private var subscribeTouched = false
     @State private var actionBusy = false
     @State private var alertMessage: String?
 
@@ -51,11 +53,14 @@ struct ChannelView: View {
         .overlay(alignment: .topLeading) {
             GeometryReader { geo in
                 backButton
-                    .padding(.leading, 8)
+                    // 他ページの戻るボタン（RoutePage）と中心位置を
+                    // 揃える。円は36ptで、中心が左から28pt・
+                    // セーフエリア上端から22pt（ナビバー中央）に来る
+                    .padding(.leading, 10)
                     // ScrollViewはセーフエリア上端まで広がるため、
                     // その分を足してダイナミックアイランドを避ける。
                     // 自前スタック側ではセーフエリア内なので0になる
-                    .padding(.top, geo.safeAreaInsets.top + 8)
+                    .padding(.top, geo.safeAreaInsets.top + 4)
             }
         }
         .toolbar(.hidden, for: .navigationBar)
@@ -78,18 +83,23 @@ struct ChannelView: View {
     /// ytGlassCircleはデザイン設定に従うため、既存デザインでは
     /// 半透明黒円、Liquid Glass時のみガラスになる。
     /// interactiveの押下モーフィングはスライド中に触れると
-    /// ガタつきの元になるため付けない
+    /// ガタつきの元になるため付けない。
+    /// 円の大きさは他ページの戻るボタンと同じ36pt。以前は
+    /// 32pt枠＋全周12pt余白で56ptの大きな円になり、古く
+    /// 見えるうえ中心も下にずれていた
     private var backButton: some View {
         Button {
             if !path.isEmpty { path.removeLast() }
         } label: {
             Image(systemName: "chevron.left")
-                .font(.body.bold())
+                .font(.system(size: 16, weight: .semibold))
+                // シェブロンは字形の重心が右寄りのため、
+                // 円の中心に合って見えるよう少し左へ寄せる
+                .offset(x: -1)
                 .foregroundColor(.white)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
+                .frame(width: 36, height: 36)
+                .contentShape(Circle())
         }
-        .padding(12)
         .ytGlassCircle(interactive: false)
     }
 
@@ -276,6 +286,7 @@ struct ChannelView: View {
         }
         guard !actionBusy else { return }
         actionBusy = true
+        subscribeTouched = true
         let target = !isSubscribed
         if await api.setSubscribed(channelID: channelID, subscribed: target) {
             isSubscribed = target
@@ -303,8 +314,26 @@ struct ChannelView: View {
             } else {
                 page = try await api.channel(id: channelID, tab: tab)
             }
+            let isInitial = channel == nil
             if let fetched = page.channel {
                 channel = fetched
+            }
+            // 登録状態は初回取得時だけ反映する（タブ切替の再取得で
+            // 操作直後の表示を古い応答に戻さないため）
+            if isInitial, !subscribeTouched {
+                if let state = page.isSubscribed {
+                    isSubscribed = state
+                } else if Settings.isLoggedIn {
+                    // ページ応答から読めなかった（OAuthのみ等）場合は
+                    // 登録チャンネル一覧と照合する。表示は待たせない
+                    Task {
+                        if let state = await api.subscriptionState(
+                            channelID: channelID),
+                           !subscribeTouched {
+                            isSubscribed = state
+                        }
+                    }
+                }
             }
             videos = page.videos
             playlists = page.playlists

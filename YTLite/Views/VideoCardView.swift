@@ -112,7 +112,8 @@ struct VideoCardView: View {
                 AvatarView(
                     url: avatarURL,
                     size: compact ? 28 : 36,
-                    initial: video.channelTitle
+                    initial: video.channelTitle,
+                    isLive: video.isLive
                 )
             }
             .buttonStyle(.plain)

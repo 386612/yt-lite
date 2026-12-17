@@ -42,6 +42,9 @@ struct ChannelPage {
     var videos: [VideoItem]
     var continuation: String?
     var playlists: [PlaylistItem] = []
+    /// 登録状態。認証付き取得でボタン状態が読めた場合のみ入り、
+    /// ゲスト取得や形状不一致では nil（不明）
+    var isSubscribed: Bool? = nil
 }
 
 struct InnerTubeData {
@@ -228,6 +231,12 @@ struct InnerTubeData {
 
     // MARK: - チャンネル
 
+    /// Cookie認証が実際に付く条件（performPostのMWEB分岐と一致させる）。
+    /// 付いていない取得の登録状態はゲスト表示なので信用しない
+    private var mwebCookieAuthApplied: Bool {
+        Settings.hasCookies && Settings.oauthAccessToken.isEmpty
+    }
+
     func channel(id: String, continuation: String? = nil) async throws -> ChannelPage {
         var body: [String: Any] = [:]
         if let continuation {
@@ -237,16 +246,21 @@ struct InnerTubeData {
             // 「動画」タブの params
             body["params"] = "EgZ2aWRlb3PyBgQKAjoA"
         }
-        var json = try await post("browse", body: body, lightweight: true)
+        // 登録状態を取るためCookie認証を付ける（動画ページと同じ方式。
+        // OAuthのみの場合は付かず、状態は不明として返す）
+        var json = try await post("browse", body: body, lightweight: true,
+                                  mwebCookieAuth: true)
         var page = ITParse.channelPage(in: json, channelID: id)
         // 動画タブで取れなければトップ（ホームタブ）で再試行
         if continuation == nil && page.videos.isEmpty {
-            json = try await post("browse", body: ["browseId": id], lightweight: true)
+            json = try await post("browse", body: ["browseId": id],
+                                  lightweight: true, mwebCookieAuth: true)
             let retry = ITParse.channelPage(in: json, channelID: id)
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
             }
         }
+        if !mwebCookieAuthApplied { page.isSubscribed = nil }
         return page
     }
 
@@ -1020,7 +1034,7 @@ enum ITParse {
         return WatchPage(video: video, channel: channel, upNext: upNext,
                          commentsContinuation: commentsToken(in: json),
                          commentsTimedContinuation: timedCommentsToken(in: json),
-                         isSubscribed: subscribedState(in: json),
+                         isSubscribed: subscribedState(in: json) ?? false,
                          likeState: likeState(in: json),
                          createCommentParams: findText(in: json, key: "createCommentParams"),
                          liveChatContinuation: liveChatToken(in: json))
@@ -1043,8 +1057,9 @@ enum ITParse {
         return findText(in: renderer, key: "continuation")
     }
 
-    /// subscribeButtonRenderer の subscribed フラグ
-    private static func subscribedState(in json: JDict) -> Bool {
+    /// subscribeButtonRenderer の subscribed フラグ。
+    /// ボタン自体が見つからなければ nil（不明）
+    private static func subscribedState(in json: JDict) -> Bool? {
         if let button = dict(findValue(in: json, key: "subscribeButtonRenderer")),
            let subscribed = button["subscribed"] as? Bool {
             return subscribed
@@ -1054,7 +1069,7 @@ enum ITParse {
            let subscribed = state["subscribed"] as? Bool {
             return subscribed
         }
-        return false
+        return nil
     }
 
     /// いいね状態（新形式 toggleButtonViewModel の isToggled をベストエフォートで読む）
@@ -1302,7 +1317,8 @@ enum ITParse {
         }
         return ChannelPage(channel: hasChannel ? channel : nil,
                            videos: pageVideos,
-                           continuation: parsed.continuation)
+                           continuation: parsed.continuation,
+                           isSubscribed: subscribedState(in: json))
     }
 }
 
@@ -1419,7 +1435,8 @@ extension InnerTubeData {
             body["browseId"] = id
             if let params = tab.params { body["params"] = params }
         }
-        let json = try await post("browse", body: body, lightweight: true)
+        let json = try await post("browse", body: body, lightweight: true,
+                                  mwebCookieAuth: true)
         var page = ITParse.channelPage(in: json, channelID: id)
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
@@ -1427,6 +1444,7 @@ extension InnerTubeData {
         if tab == .playlists {
             page.playlists = ITParse.playlists(in: json)
         }
+        if !mwebCookieAuthApplied { page.isSubscribed = nil }
         return page
     }
 
@@ -1450,7 +1468,20 @@ extension InnerTubeData {
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
         guard Settings.isLoggedIn, !channelID.isEmpty else { return false }
         let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
-        return (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true)) != nil
+        let ok = (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true)) != nil
+        // 応答キャッシュ（チャンネル/動画ページ最大180秒）に
+        // 変更前の登録状態が残らないようにする
+        if ok { ResponseCache.shared.clearAll() }
+        return ok
+    }
+
+    /// 登録状態の照合（チャンネルページ取得で状態が読めなかった時用。
+    /// OAuthのみログインではMWEBに認証を付けられず状態が取れないため、
+    /// 登録チャンネル一覧に含まれるかで判定する）。取得失敗時は nil
+    func subscriptionState(channelID: String) async -> Bool? {
+        guard Settings.isLoggedIn, !channelID.isEmpty else { return nil }
+        guard let channels = try? await subscribedChannels() else { return nil }
+        return channels.contains { $0.id == channelID }
     }
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
@@ -1491,7 +1522,7 @@ extension InnerTubeData {
         // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
         guard let json = try? await post("browse", body: [
             "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
-        ], lightweight: true) else { return nil }
+        ], lightweight: true, mwebCookieAuth: true) else { return nil }
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }

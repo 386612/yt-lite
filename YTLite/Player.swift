@@ -942,6 +942,17 @@ final class PlayerController: ObservableObject {
         var id: String { label }
     }
 
+    /// 映像の実アスペクト比（幅÷高さ）。未取得ならnil。
+    /// サムネイル下敷きを映像の範囲だけに収めるために使う：
+    /// 正方形アートワーク等の16:9でない動画で下敷きを枠全面に
+    /// 敷くと、黒帯部分にサムネイルの補完色が見え、下敷きが
+    /// 外れた瞬間に黒へ戻って一瞬色が見えていた
+    var videoAspectRatio: CGFloat? {
+        guard let size = player.currentItem?.presentationSize,
+              size.width > 0, size.height > 0 else { return nil }
+        return size.width / size.height
+    }
+
     /// 実際の再生解像度ラベル（例: 1080p）。未取得なら空
     var currentResolutionLabel: String {
         guard let size = player.currentItem?.presentationSize,
@@ -2010,27 +2021,29 @@ struct PlayerGestureLayer: View {
                         }
                     }
             )
-            // 長押しで2倍速（離すと戻る）。シーク中・移動したら無効。
+            // 長押しで2倍速（離すと戻る）。シーク中は無効。
             // 判定は100ms（250msでも遅いとの指摘）。タップは通常
-            // それより短く離れるため誤爆しにくく、移動12pt超で
-            // 開始前・開始後とも解除する
+            // それより短く離れるため誤爆しにくく、開始前の移動
+            // 12pt超で判定を取り消す。開始後は指を動かしても
+            // 解除せず、下の縦プルも受け付けない（倍速中に
+            // プルで最小化・全画面化しないようにする）
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
-                        if abs(value.translation.width) > 12
+                        // 倍速中は移動で解除しない。離すまで倍速のまま
+                        guard !isBoosting else { return }
+                        if verticalDragActive
+                            || abs(value.translation.width) > 12
                             || abs(value.translation.height) > 12 {
                             boostTask?.cancel()
                             boostTask = nil
-                            if isBoosting {
-                                isBoosting = false
-                                controller.setBoosting(false)
-                            }
                             return
                         }
-                        guard boostTask == nil, !isBoosting, !isScrubbing else { return }
+                        guard boostTask == nil, !isScrubbing else { return }
                         boostTask = Task {
                             try? await Task.sleep(nanoseconds: 100_000_000)
-                            guard !Task.isCancelled, !isScrubbing else { return }
+                            guard !Task.isCancelled, !isScrubbing,
+                                  !verticalDragActive else { return }
                             isBoosting = true
                             controller.setBoosting(true)
                         }
@@ -2051,11 +2064,18 @@ struct PlayerGestureLayer: View {
                 // 引っかかったように感じるため短くする
                 DragGesture(minimumDistance: 10, coordinateSpace: .global)
                     .onChanged { value in
+                        // 長押し倍速中はプルを受け付けない。倍速は
+                        // 移動で解除されないため、同じタッチの途中で
+                        // プルが始まって跳ぶこともない
+                        guard !isBoosting else { return }
                         if !verticalDragActive {
                             guard abs(downAmount(value.translation))
                                     > abs(sideAmount(value.translation))
                             else { return }
                             verticalDragActive = true
+                            // プルが先に始まったら倍速判定は取り消す
+                            boostTask?.cancel()
+                            boostTask = nil
                         }
                         onVerticalDragChanged?(downAmount(value.translation))
                     }
@@ -2156,11 +2176,10 @@ struct SeekBarView: View {
                                 y: flushBottom ? 4.5 : 0)
                 }
             }
-            // 枠沿いではつまみ中心をバー中心に合わせると下半分
-            // （4.5pt）がプレーヤー枠からはみ出し、clipShapeと
-            // 下のコンテンツに隠れて見切れる。操作中だけバーごと
-            // 持ち上げ、つまみ全体を枠内に収める
-            .offset(y: flushBottom && isScrubbing ? -4.5 : 0)
+            // バーの下端は操作中も枠の下端に固定する（持ち上げると
+            // シーク開始のたびにバーが上に浮いて見える）。つまみの
+            // 下半分（4.5pt）は枠からはみ出すが、プレーヤー側の
+            // clipShapeを操作中だけ下へ広げて見切れないようにする
             // frameの既定alignmentは.centerのため、指定しないと
             // 枠沿い指定でもバーが24pt帯の中央に置かれ、オーバーレイ
             // 表示時だけ枠下端から浮いた前の位置に戻って見えていた
@@ -2974,8 +2993,12 @@ struct PlayerView: View {
         // クリップは縮小前の座標系なので、倍率で割って見た目の
         // 角丸が進行度×12になるようにする（割らないと着地時点で
         // 見た目約7ptからミニの12ptへ急に丸くなっていた）
+        // 縦画面のシーク中は、枠下端に固定したバーのつまみ下半分
+        // （4.5pt）が枠からはみ出すため、クリップ範囲だけを
+        // 広げてつまみ全体を見せる（バー自体は動かさない）
         .clipShape(RoundedRectangle(
-            cornerRadius: dragProgress * 12 / max(playerScale, 0.01)))
+            cornerRadius: dragProgress * 12 / max(playerScale, 0.01))
+            .inset(by: isScrubbing && !isFullscreenMode ? -4.5 : 0))
         // ミニプレーヤーの白い縁取りも進行度で育てて繋げる
         // （差し替えの瞬間に縁取りが急に現れないようにする。
         // 線幅は縮小前の座標系なので倍率で割る）
@@ -3064,17 +3087,24 @@ struct PlayerView: View {
         }
     }
 
-    /// サムネイル下敷き（映像と同じ16:9の範囲に収める。
-    /// 枠全体に広げると黒帯部分にサムネイルがはみ出して見える）。
+    /// サムネイル下敷き（映像の実アスペクト比の範囲に収める。
+    /// 枠全体に広げると、正方形アートワーク等の16:9でない
+    /// 動画では黒帯部分にサムネイルの補完色がはみ出して見え、
+    /// 下敷きが外れた瞬間に黒へ戻っていた。実寸未取得の
+    /// 読み込み初期だけ16:9扱い。ズーム時は映像が枠全面に
+    /// 広がるため下敷きも全面）。
     /// フェードインさせない：挿入時に薄く出ると、その間だけ
     /// 下の黒が見えて点滅になる
     private func thumbnailUnderlay(_ thumb: URL) -> some View {
         GeometryReader { geo in
+            let aspect = zoomed
+                ? geo.size.width / max(geo.size.height, 1)
+                : (controller.videoAspectRatio ?? 16.0 / 9.0)
             let width = min(geo.size.width,
-                            geo.size.height * 16.0 / 9.0)
+                            geo.size.height * aspect)
             CachedImage(url: thumb, usesCachedImageOnly: true,
                         fadesIn: false)
-                .frame(width: width, height: width * 9.0 / 16.0)
+                .frame(width: width, height: width / aspect)
                 .clipped()
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
@@ -3756,15 +3786,20 @@ struct MiniPlayerView: View {
                                 || !controller.playbackStarted,
                                let thumb = session.currentThumbnailURL
                                    ?? video.thumbnailURL {
-                                // 枠寸法を固定する。寸法指定なしだと
-                                // サムネイルの縦横比（4:3等）で下敷きが
-                                // 枠より高くなり、挿入・除去のたびに
-                                // 枠の高さが揺れて上下に黒い帯が
-                                // 一瞬出て見える余地があった
+                                // 下敷きは映像の実アスペクト比の
+                                // 範囲だけに収める。枠全面（240×135）に
+                                // 敷くと、正方形アートワーク等の
+                                // 16:9でない動画では黒帯部分に
+                                // サムネイルの補完色が見え、0.5秒後に
+                                // 下敷きが外れて黒へ戻るまで一瞬
+                                // 背景色が見えていた。寸法も固定し、
+                                // サムネイルの縦横比で枠の高さが
+                                // 揺れないようにする
+                                let underlay = miniUnderlaySize
                                 CachedImage(url: thumb, maxPixelSize: 720,
                                             usesCachedImageOnly: true)
-                                    .frame(width: 240,
-                                           height: 240 * 9.0 / 16.0)
+                                    .frame(width: underlay.width,
+                                           height: underlay.height)
                                     .clipped()
                                     .transition(.opacity)
                             }
@@ -4050,6 +4085,21 @@ struct MiniPlayerView: View {
 
     /// ミニプレーヤーの高さ（幅240の16:9。プログレス線は映像下端内側）
     private var miniHeight: CGFloat { 240 * 9 / 16 }
+
+    /// サムネイル下敷きの寸法。映像の実アスペクト比で
+    /// 240×135の枠内に収まる大きさ（resizeAspectの映像範囲と
+    /// 一致）。実寸未取得の読み込み初期だけ枠全面
+    private var miniUnderlaySize: CGSize {
+        let frame = CGSize(width: 240, height: miniHeight)
+        guard let aspect = controller.videoAspectRatio,
+              aspect > 0 else { return frame }
+        if frame.width / frame.height > aspect {
+            return CGSize(width: frame.height * aspect,
+                          height: frame.height)
+        }
+        return CGSize(width: frame.width,
+                      height: frame.width / aspect)
+    }
 
     /// 上隅スナップ時のYオフセット（右下の定位置が原点）。
     /// 上端はセーフエリア内（ダイナミックアイランドの下）＋10ptに置く。

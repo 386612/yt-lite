@@ -406,6 +406,8 @@ struct AvatarView: View {
     let url: URL?
     var size: CGFloat = 36
     var initial: String? = nil
+    /// ライブ中は公式同様、アイコンの少し外側に赤い縁を付ける
+    var isLive: Bool = false
 
     private var maxPixelSize: Int { size > 64 ? 256 : 128 }
 
@@ -432,6 +434,14 @@ struct AvatarView: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        // レイアウトをずらさないよう、縁は枠の外側へ重ねるだけにする
+        .overlay {
+            if isLive {
+                Circle()
+                    .stroke(Color.red, lineWidth: max(2, size * 0.055))
+                    .frame(width: size + 6, height: size + 6)
+            }
+        }
     }
 }
 

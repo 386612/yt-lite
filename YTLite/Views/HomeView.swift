@@ -86,6 +86,17 @@ struct HomeView: View {
                 }
             }
             .animation(nil, value: showSearch)
+            // 検索表示中にホームタブを押したら検索を閉じて
+            // ホームフィードへ戻る。検索は同一階層のオーバーレイ
+            // なので、タブ再タップ信号（scrollTopSignal）を受けても
+            // 自分では閉じず、裏のフィードがスクロールするだけだった。
+            // 別タブからホームへ戻った時（selectedTab変化）も閉じる
+            .onChange(of: scrollTopSignal) { _, _ in
+                if showSearch { showSearch = false }
+            }
+            .onChange(of: selectedTab) { _, tab in
+                if tab == 0, showSearch { showSearch = false }
+            }
             .task {
                 // フィードとアカウントは並行取得（直列だとアイコン表示が遅れる）
                 let accountTask: Task<AccountInfo?, Never>? =

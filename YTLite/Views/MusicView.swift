@@ -37,6 +37,9 @@ struct MusicView: View {
     @State private var suggestionTask: Task<Void, Never>?
 
     @State private var myPlaylists: [PlaylistItem] = []
+    /// ライブラリの個人向け棚（いいねした曲／アルバム／
+    /// 登録アーティスト）。Cookieログイン時のみ入る
+    @State private var libraryShelves: [MusicShelf] = []
     @State private var isLoadingLibrary = false
 
     /// 開いているプレイリスト／アルバム
@@ -163,7 +166,14 @@ struct MusicView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: toast)
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: {
+            // 設定でログイン状態が変わっている可能性があるため、
+            // 個人向け表示へ切り替わるよう再取得する
+            Task {
+                await loadHome()
+                await loadLibrary()
+            }
+        }) {
             SettingsSheetView { }
                 .ytSheetBackground()
         }
@@ -391,7 +401,13 @@ struct MusicView: View {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     greetingHeader
                     moodChips
-                    if !quickPicks.isEmpty {
+                    // 個人向けホームに本物のクイックピック棚が
+                    // ある時は、合成したものと重ねない
+                    if !quickPicks.isEmpty,
+                       !shelves.contains(where: {
+                           $0.title.contains("クイック")
+                               || $0.title.contains("Quick")
+                       }) {
                         quickPicksSection
                     }
                     if !myPlaylists.isEmpty {
@@ -804,11 +820,12 @@ struct MusicView: View {
 
     @ViewBuilder
     private var libraryView: some View {
-        if isLoadingLibrary && myPlaylists.isEmpty {
+        if isLoadingLibrary && myPlaylists.isEmpty
+            && libraryShelves.isEmpty {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if myPlaylists.isEmpty {
+        } else if myPlaylists.isEmpty && libraryShelves.isEmpty {
             Spacer()
             Text(Settings.isLoggedIn
                  ? "プレイリストがありません"
@@ -819,7 +836,25 @@ struct MusicView: View {
             Spacer()
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 26) {
+                    // 個人向け棚（いいねした曲等）。Cookie
+                    // ログイン時のみ入る
+                    ForEach(libraryShelves) { shelf in
+                        shelfSection(shelf, large: false)
+                    }
+                    if Settings.isLoggedIn, !Settings.hasCookies {
+                        Text("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です")
+                            .font(.caption).foregroundColor(.gray)
+                            .padding(.horizontal, 14)
+                    }
+                    if !myPlaylists.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            if !libraryShelves.isEmpty {
+                                Text("プレイリスト")
+                                    .font(.title3.bold())
+                                    .padding(.horizontal, 14)
+                                    .padding(.bottom, 6)
+                            }
                     ForEach(myPlaylists) { playlist in
                         Button {
                             open(MusicItem(
@@ -861,7 +896,10 @@ struct MusicView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                        }
+                    }
                 }
+                .padding(.vertical, 14)
                 .padding(.bottom, currentTrack == nil ? 8 : 80)
             }
         }
@@ -2053,6 +2091,8 @@ struct MusicView: View {
         guard !isLoadingLibrary else { return }
         isLoadingLibrary = true
         myPlaylists = await dataAPI.myPlaylists()
+        // 個人向け棚はプレイリスト表示を待たせないよう後から足す
+        libraryShelves = await api.libraryShelves()
         isLoadingLibrary = false
     }
 }
@@ -2456,8 +2496,13 @@ struct MusicShelf: Identifiable {
 
 /// WEB_REMIX文脈のInnerTube（music.youtube.com）。
 /// ゲストでホーム／検索／プレイリストが取れる（VM実測2026-12-16）。
-/// 認証付き（個人向け・ライブラリのMusic側）は未対応で、
-/// ライブラリは既存のmyPlaylists()を流用する。
+/// Cookieログイン時はSAPISIDHASH認証を付け、ホームが個人向け
+/// （よく聴く曲等）になり、ライブラリのいいねした曲／
+/// アルバム／登録アーティストも取れる想定（実アカウント未確認）。
+/// TV用OAuthトークンはWEB_REMIX文脈と組み合わせると400に
+/// なるため付けない（OAuthのみのログインではゲスト取得）。
+/// 認証付きで失敗したらゲストで再試行し、無効Cookieでも
+/// Music自体は使えるようにする。
 struct MusicAPI {
     private static let clientVersion = "1.20241202.01.00"
 
@@ -2465,15 +2510,26 @@ struct MusicAPI {
         let json = try await post("browse", body: ["browseId": "FEmusic_home"])
         var shelves: [MusicShelf] = []
         Self.walk(json) { dict in
-            guard let shelf = dict["musicCarouselShelfRenderer"]
-                    as? [String: Any] else { return }
+            // カルーセル棚と通常棚（個人向けホームで混在し得る）
+            let carousel = dict["musicCarouselShelfRenderer"]
+                as? [String: Any]
+            let plain = dict["musicShelfRenderer"]
+                as? [String: Any]
+            guard let shelf = carousel ?? plain else { return }
             let header = ((shelf["header"] as? [String: Any])?[
                 "musicCarouselShelfBasicHeaderRenderer"]
                 as? [String: Any])
-            let title = Self.text(header?["title"]) ?? ""
+            let title = Self.text(header?["title"])
+                ?? Self.text(shelf["title"]) ?? ""
             var items: [MusicItem] = []
+            var seen = Set<String>()
             Self.walk(shelf["contents"]) { inner in
-                if let item = Self.twoRowItem(inner) {
+                // 棚の中身はカード形式とリスト形式（クイック
+                // ピック等）の両方がある
+                let item = Self.twoRowItem(inner)
+                    ?? Self.listItem(inner)
+                if let item, !seen.contains(item.id) {
+                    seen.insert(item.id)
                     items.append(item)
                 }
             }
@@ -2892,17 +2948,76 @@ struct MusicAPI {
         return items
     }
 
+    /// ライブラリの個人向け棚（いいねした曲／アルバム／
+    /// 登録アーティスト）。Cookieログイン時のみ取得し、
+    /// 取れなかった棚は省く。ゲストではログイン誘導だけが
+    /// 返り項目は無い（VM実測2026-12-17）
+    func libraryShelves() async -> [MusicShelf] {
+        guard Settings.hasCookies else { return [] }
+        let targets: [(String, String)] = [
+            ("いいねした曲", "FEmusic_liked_videos"),
+            ("アルバム", "FEmusic_liked_albums"),
+            ("登録アーティスト",
+             "FEmusic_library_corpus_track_artists"),
+        ]
+        var shelves: [MusicShelf] = []
+        for (title, browseID) in targets {
+            guard let json = try? await post(
+                "browse", body: ["browseId": browseID])
+            else { continue }
+            var items: [MusicItem] = []
+            var seen = Set<String>()
+            Self.walk(json) { dict in
+                let item = Self.listItem(dict)
+                    ?? Self.twoRowItem(dict)
+                if let item, !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    items.append(item)
+                }
+            }
+            if !items.isEmpty {
+                shelves.append(MusicShelf(
+                    title: title, items: Array(items.prefix(30))))
+            }
+        }
+        return shelves
+    }
+
     private func post(_ endpoint: String,
                       body: [String: Any]) async throws -> [String: Any] {
+        do {
+            return try await performPost(endpoint, body: body,
+                                         authenticated: true)
+        } catch let error as InnerTubeData.APIError {
+            // 無効Cookie等で認証付きが弾かれたらゲストで再試行。
+            // 個人向けにはならないがMusic自体は使える
+            guard Settings.hasCookies,
+                  case .http = error else { throw error }
+            return try await performPost(endpoint, body: body,
+                                         authenticated: false)
+        }
+    }
+
+    private func performPost(_ endpoint: String,
+                             body: [String: Any],
+                             authenticated: Bool)
+        async throws -> [String: Any] {
         guard let url = URL(
             string: "https://music.youtube.com/youtubei/v1/\(endpoint)")
         else { throw InnerTubeData.APIError.badResponse }
-        var payload = body
-        payload["context"] = ["client": [
+        var client: [String: Any] = [
             "clientName": "WEB_REMIX",
             "clientVersion": Self.clientVersion,
             "hl": "ja", "gl": "JP",
-        ]]
+        ]
+        // 公式WEB_REMIXは認証時もvisitorDataを併送する。
+        // ゲストでもフィードの一貫性のため付ける
+        if !Settings.visitorData.isEmpty {
+            client["visitorData"] = Settings.visitorData
+        }
+        var payload = body
+        payload["context"] = ["client": client,
+                              "user": ["lockedSafetyMode": false]]
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json",
@@ -2916,6 +3031,11 @@ struct MusicAPI {
                          forHTTPHeaderField: "Origin")
         request.setValue("https://music.youtube.com/",
                          forHTTPHeaderField: "Referer")
+        if authenticated {
+            // 個人向け取得。SAPISIDHASHは接続先originで作る
+            Auth.applyCookie(to: &request,
+                             origin: "https://music.youtube.com")
+        }
         request.httpBody = try? JSONSerialization.data(
             withJSONObject: payload)
         let data: Data
@@ -2931,6 +3051,14 @@ struct MusicAPI {
             throw InnerTubeData.APIError.http(http.statusCode, nil)
         }
         guard let json else { throw InnerTubeData.APIError.badResponse }
+        // visitorDataは最初に取得した1つを使い続ける
+        // （InnerTubeData側と同じ方針）
+        if Settings.visitorData.isEmpty,
+           let visitor = (json["responseContext"]
+               as? [String: Any])?["visitorData"] as? String,
+           !visitor.isEmpty {
+            Settings.visitorData = visitor
+        }
         return json
     }
 

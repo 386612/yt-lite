@@ -27,8 +27,12 @@ enum Auth {
 
     /// Cookie文字列からSAPISIDを取り出してSAPISIDHASH認証を付ける。
     /// 形式: Authorization: SAPISIDHASH <unix秒>_<sha1("<秒> <SAPISID> <origin>")>
+    /// originは接続先に合わせる（Musicはmusic.youtube.comで
+    /// ハッシュを作らないと認証が通らない）
     @discardableResult
-    static func applyCookie(to request: inout URLRequest) -> Bool {
+    static func applyCookie(to request: inout URLRequest,
+                            origin: String? = nil) -> Bool {
+        let origin = origin ?? Self.origin
         let cookies = Settings.cookies
         guard !cookies.isEmpty,
               let sapisid = cookieValue(named: "SAPISID", in: cookies)
