@@ -1014,6 +1014,11 @@ struct NotificationsView: View {
 
 struct MyPageView: View {
     var scrollTopSignal: Int = 0
+    /// 自前従来型タブバーの高さ。safeAreaInsetはTabView内へ
+    /// 伝わらないため、RootViewから渡す（ショートと同じ方式）。
+    /// これが無いと最下部（設定行・バージョン表示）がタブバーの
+    /// 後ろに隠れて、スクロールしても出し切れない
+    var bottomInset: CGFloat = 0
     @EnvironmentObject private var session: PlaybackSession
     @State private var path: [Route] = []
     @State private var account: AccountInfo?
@@ -1045,7 +1050,7 @@ struct MyPageView: View {
                     }
                     settingsSection
                 }
-                .padding(.bottom, 24)
+                .padding(.bottom, 24 + bottomInset)
             }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページ（履歴等）を開いた状態でマイページタブを

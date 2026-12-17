@@ -16,6 +16,18 @@ final class PlaybackClock: ObservableObject {
     @Published var bufferedFraction: Double = 0
 }
 
+/// シークバーのドラッグ中位置だけを持つ小さな購読単位。
+/// PlayerViewの@Stateに置くとドラッグのたびにプレーヤー全体
+/// （ガラス・ジェスチャー層・オーバーレイ）が再評価され、
+/// 指への追従自体が重くなるため、シークバーと時間表示だけが
+/// これを購読する（PlaybackClockと同じ分離）。
+/// PlayerView側は@Stateで参照だけ保持し購読しない。
+/// 触るのはドラッグ処理と表示だけ（メインスレッド）なので
+/// @MainActorは付けない（Viewの初期化から作るため）
+final class ScrubState: ObservableObject {
+    @Published var value: Double = 0
+}
+
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
 final class PlayerController: ObservableObject {
@@ -72,6 +84,12 @@ final class PlayerController: ObservableObject {
     private var wantsToPlay = false
     /// シークの世代。古いシークの完了通知で再開判定しないため
     private var seekGeneration = 0
+    /// 実行中シークの目標位置。完了前に位置監視（0.25秒ごと）が
+    /// シーク前の位置を書き戻すと、バーが一度戻ってから進む
+    /// ように見えて反応が悪く感じられるため、その間は
+    /// 目標位置を保持する
+    private var pendingSeekTarget: Double? = nil
+    private var pendingSeekStartedAt = Date.distantPast
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -371,7 +389,19 @@ final class PlayerController: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let now = time.seconds.isFinite ? time.seconds : 0
-                if abs(now - self.currentTime) > 0.01 {
+                // シーク実行中は目標位置を保持する。完了前は
+                // 監視がシーク前の位置を返し得るため、そのまま
+                // 書くとバーが戻って見える。目標に近づいたか、
+                // 長引いたら通常の位置更新へ戻す
+                if let target = self.pendingSeekTarget {
+                    if abs(now - target) <= 0.5
+                        || Date().timeIntervalSince(
+                            self.pendingSeekStartedAt) > 10 {
+                        self.pendingSeekTarget = nil
+                    }
+                }
+                if self.pendingSeekTarget == nil,
+                   abs(now - self.currentTime) > 0.01 {
                     self.currentTime = now
                 }
                 if let item = self.player.currentItem {
@@ -440,7 +470,11 @@ final class PlayerController: ObservableObject {
                     self.player.playImmediately(atRate: self.effectiveRate)
                 }
                 self.updateCaption(at: self.currentTime)
-                if playing { self.skipSponsorIfNeeded(at: now) }
+                // シーク実行中の旧位置でスポンサー判定すると
+                // 飛ばし直しが重なるため、完了後だけ判定する
+                if playing, self.pendingSeekTarget == nil {
+                    self.skipSponsorIfNeeded(at: now)
+                }
             }
         }
         stallObserver = NotificationCenter.default.addObserver(
@@ -596,6 +630,7 @@ final class PlayerController: ObservableObject {
         currentStreamCandidate = nil
         wantsToPlay = autoplay
         prefetchTask?.cancel()
+        pendingSeekTarget = nil
         isLoading = true
         isBuffering = false
         errorMessage = nil
@@ -1159,7 +1194,8 @@ final class PlayerController: ObservableObject {
         guard sponsorBlockEnabled, !sponsorSegments.isEmpty else { return }
         for segment in sponsorSegments
         where time >= segment.start && time < segment.end - 0.3 {
-            seek(to: segment.end)
+            // 区間内へ戻って再判定しないよう正確に飛ばす
+            seek(to: segment.end, exact: true)
             skipNotice = "\(segment.label)をスキップ"
             skipNoticeTask?.cancel()
             skipNoticeTask = Task { [weak self] in
@@ -1171,26 +1207,55 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    func seek(to seconds: Double) {
+    /// exact=true はフレーム正確に飛ばす（スポンサー区間の
+    /// 末尾など、ずれると再判定になるもの）。通常のシークは
+    /// バッファ済み範囲内なら正確に、未バッファの遠い位置へ
+    /// 飛ぶ時だけ±1秒の許容を付ける：許容ゼロの正確シークは
+    /// セグメント取得に加えて目標フレームまでのデコード待ちが
+    /// 乗り、未バッファ先では体感の反応が大きく落ちる。
+    /// ショート（短い）とMusic（音声のみ・歌詞位置）は
+    /// ずれの影響が大きいため常に正確に飛ばす
+    func seek(to seconds: Double, exact: Bool = false) {
         ended = false
         seekGeneration += 1
         let generation = seekGeneration
+        pendingSeekTarget = seconds
+        pendingSeekStartedAt = Date()
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let buffered = player.currentItem?.loadedTimeRanges.contains {
+            let range = $0.timeRangeValue
+            return seconds >= range.start.seconds - 0.5
+                && seconds <= range.start.seconds
+                    + range.duration.seconds + 0.5
+        } ?? false
+        let tolerance: CMTime = exact || buffered || loopEnabled
+            || currentAudioOnly
+            || abs(seconds - currentTime) <= 2
+            ? .zero
+            : CMTime(seconds: 1, preferredTimescale: 600)
         // automaticallyWaitsToMinimizeStalling=false のため、シーク先が
         // 未バッファだとrateが0に落ちたまま再開しないことがある。
-        // シーク完了時点で再生意図があれば明示的に再開する
-        // （一時停止中のシークでは再開しない。連続シーク時は
-        // 最新のシークの完了だけが再開判定する）。
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) {
+        // 完了通知を待ってから再開すると、データ到着後も完了
+        // 処理の分だけ表示が遅れるため、再生意図があれば
+        // シーク開始時点でrateを立て、届いたらすぐ流れる形にする
+        // （一時停止中のシークでは再開しない）。
+        player.seek(to: time, toleranceBefore: tolerance,
+                    toleranceAfter: tolerance) {
             [weak self] finished in
-            guard finished else { return }
             Task { @MainActor [weak self] in
-                guard let self, generation == self.seekGeneration,
-                      self.wantsToPlay, !self.ended else { return }
+                guard let self,
+                      generation == self.seekGeneration else { return }
+                self.pendingSeekTarget = nil
+                guard finished, self.wantsToPlay,
+                      !self.ended else { return }
                 self.player.playImmediately(atRate: self.effectiveRate)
                 self.isPlaying = true
                 self.refreshBuffering()
             }
+        }
+        if wantsToPlay {
+            player.playImmediately(atRate: effectiveRate)
+            refreshBuffering()
         }
         currentTime = seconds
     }
@@ -1379,6 +1444,7 @@ final class PlayerController: ObservableObject {
     func stop() {
         flushWatchHistory()
         wantsToPlay = false
+        pendingSeekTarget = nil
         loadGeneration += 1
         prefetchTask?.cancel()
         clearStandby()
@@ -2510,18 +2576,22 @@ struct SeekBarView: View {
     }
 }
 
-/// 再生位置の更新でこのビューだけが再描画されるシークバー
+/// 再生位置の更新でこのビューだけが再描画されるシークバー。
+/// ドラッグ中位置もScrubState経由で受け、PlayerView全体が
+/// ドラッグのたびに再評価されないようにする
 struct ObservedSeekBarView: View {
     @ObservedObject var controller: PlayerController
     @ObservedObject var clock: PlaybackClock
-    @Binding var scrubValue: Double
+    @ObservedObject var scrubState: ScrubState
     @Binding var isScrubbing: Bool
     var flushBottom: Bool = false
     var onSeek: (Double) -> Void
     var onScrubStart: () -> Void = {}
 
     var body: some View {
-        SeekBarView(scrubValue: $scrubValue,
+        SeekBarView(scrubValue: Binding(
+                        get: { scrubState.value },
+                        set: { scrubState.value = $0 }),
                     isScrubbing: $isScrubbing,
                     currentTime: clock.currentTime,
                     duration: controller.duration,
@@ -2537,11 +2607,12 @@ struct ObservedSeekBarView: View {
 struct PlaybackTimeLabelView: View {
     @ObservedObject var controller: PlayerController
     @ObservedObject var clock: PlaybackClock
-    var scrubValue: Double
+    @ObservedObject var scrubState: ScrubState
     var isScrubbing: Bool
 
     var body: some View {
-        Text(Format.timeLabel(isScrubbing ? scrubValue : clock.currentTime)
+        Text(Format.timeLabel(isScrubbing ? scrubState.value
+                              : clock.currentTime)
              + " / " + Format.timeLabel(controller.duration))
     }
 }
@@ -2666,12 +2737,16 @@ struct BoostPillView: View {
 /// 一回りだけ広く取り、周囲のタップを拾いすぎないようにする。
 struct CenterPlayButton: View {
     let isPlaying: Bool
+    /// 終了後は三角（再生）ではなく「もう一度見る」の記号にする
+    var isEnded: Bool = false
     var size: CGFloat = 48
     var action: () -> Void
     @State private var pressed = false
 
     var body: some View {
-        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+        Image(systemName: isEnded
+              ? "arrow.counterclockwise"
+              : isPlaying ? "pause.fill" : "play.fill")
             .font(.system(size: size))
             .foregroundColor(.white)
             .shadow(color: .black.opacity(0.4), radius: 6)
@@ -2707,8 +2782,6 @@ struct PlayerView: View {
     /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
     @ObservedObject var transition: PageTransitionState
     var onMinimize: (() -> Void)? = nil
-    var nextVideo: VideoItem? = nil
-    var onOpenNext: ((VideoItem) -> Void)? = nil
     var danmakuEnabled: Binding<Bool>? = nil
     /// インターフェース自体が横向きか（全画面コントロールの
     /// セーフエリア回避に使う）
@@ -2718,7 +2791,10 @@ struct PlayerView: View {
     @State private var showControls = false
     @State private var controlsHideTask: Task<Void, Never>? = nil
     @State private var isScrubbing = false
-    @State private var scrubValue: Double = 0
+    /// ドラッグ中位置。@Stateで参照だけ保持し購読しない
+    /// （購読するとドラッグのたびにプレーヤー全体が再評価
+    /// される。購読するのはシークバーと時間表示だけ）
+    @State private var scrubState = ScrubState()
     /// 全画面プルの進行度 0〜1（指追従）
     @State private var fullscreenPull: CGFloat = 0
     /// 縦画面プルの方向固定（公式方式）：一度のタッチで
@@ -3005,46 +3081,6 @@ struct PlayerView: View {
                 .padding()
             }
 
-            // 終了画面（次の動画カード、公式風。インラインのみ）
-            if !isFullscreenMode, controller.ended, let nextVideo {
-                ZStack {
-                    Color.black.opacity(0.65)
-                    HStack(spacing: 16) {
-                        Button {
-                            controller.play()
-                        } label: {
-                            VStack(spacing: 6) {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.title)
-                                Text("もう一度見る")
-                                    .font(.caption)
-                            }
-                            .foregroundColor(.white)
-                        }
-                        Button {
-                            onOpenNext?(nextVideo)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                CachedImage(url: nextVideo.thumbnailURL, maxPixelSize: 512)
-                                    .frame(width: 168, height: 94)
-                                    .clipped()
-                                    .cornerRadius(8)
-                                Text(nextVideo.title)
-                                    .font(.caption.bold())
-                                    .foregroundColor(.white)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                                Text("次の動画")
-                                    .font(.caption2)
-                                    .foregroundColor(.gray)
-                            }
-                            .frame(width: 168)
-                        }
-                    }
-                    .padding()
-                }
-            }
-
             if !isFullscreenMode, let error = controller.errorMessage {
                 // ストリーム解決に全滅したら公式埋め込みプレーヤーで再生する
                 // （bot判定時の最終フォールバック。診断文は下部に小さく残す）
@@ -3216,29 +3252,33 @@ struct PlayerView: View {
             // 遅れて現れて切り替わりが遅く感じられるため。
             // プレーヤー自体が縮小中なので、ボタンは逆倍率で等倍に戻し、
             // 差し替え先のミニプレーヤーと大きさ・位置を一致させる
-            if !isFullscreenMode, session.isMinimizing {
+            // ミニプレーヤーを重ねて表示した後（miniRevealed）は
+            // こちらを消す。残すとミニ側ボタンと二重に重なって
+            // 背景が濃くなり、動画ページ除去で戻る分だけ
+            // 灰色が一瞬変わって見えていた
+            if !isFullscreenMode, session.isMinimizing,
+               !session.miniRevealed {
                 let appear = min(max(
                     (transition.pageDragProgress - 0.45) / 0.3, 0), 1)
-                // 遷移中だけガラスではなく半透明黒円にする。
-                // 逆倍率で等倍に戻しながら動くガラスは、背後の
-                // 映像の屈折を毎フレーム描き直して重かった。
-                // 着地で重なるミニ側ボタンは従来通りガラス
+                // 背景は着地先のミニ側ボタンと全く同じガラス円にする。
+                // 以前は遷移中だけ半透明黒円（負荷対策）だったが、
+                // 差し替えの瞬間に背景の灰色が変わって見えていた。
+                // ガラスになるのは遷移後半の短時間だけで、着地後は
+                // 従来通りミニ側のガラスが残る
                 HStack {
                     Image(systemName: controller.isPlaying
                           ? "pause.fill" : "play.fill")
                         .font(.footnote)
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .background(Color.black.opacity(0.35))
-                        .clipShape(Circle())
+                        .ytGlassCircle()
                         .scaleEffect(1 / playerScale, anchor: .topLeading)
                     Spacer()
                     Image(systemName: "xmark")
                         .font(.footnote.bold())
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .background(Color.black.opacity(0.35))
-                        .clipShape(Circle())
+                        .ytGlassCircle()
                         .scaleEffect(1 / playerScale, anchor: .topTrailing)
                 }
                 .padding(6 / playerScale)
@@ -3512,12 +3552,19 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
 
             // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
-            CenterPlayButton(isPlaying: controller.isPlaying, size: 48) {
+            // 終了後は関連動画カードは出さず、この中央ボタンが
+            // 「もう一度見る」の記号になって残るだけにする
+            // （コントロール非表示中でも記号だけは出す）
+            CenterPlayButton(isPlaying: controller.isPlaying,
+                             isEnded: controller.ended, size: 48) {
                 controller.togglePlayPause()
                 scheduleControlsHide()
             }
-            .opacity(inlineControlsOpacity)
-            .allowsHitTesting(showControls && inlineOverlayPullOpacity >= 1)
+            .opacity(controller.ended
+                     ? inlineOverlayPullOpacity
+                     : inlineControlsOpacity)
+            .allowsHitTesting((showControls || controller.ended)
+                              && inlineOverlayPullOpacity >= 1)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -3548,7 +3595,7 @@ struct PlayerView: View {
                 HStack(spacing: 8) {
                     PlaybackTimeLabelView(controller: controller,
                                           clock: controller.clock,
-                                          scrubValue: scrubValue,
+                                          scrubState: scrubState,
                                           isScrubbing: isScrubbing)
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
@@ -3588,7 +3635,7 @@ struct PlayerView: View {
                 Spacer()
                 ObservedSeekBarView(controller: controller,
                                     clock: controller.clock,
-                                    scrubValue: $scrubValue,
+                                    scrubState: scrubState,
                                     isScrubbing: $isScrubbing,
                                     flushBottom: true) { target in
                     controller.seek(to: target)
@@ -3672,12 +3719,15 @@ struct PlayerView: View {
                     Color.black.opacity(0.3)
                         .opacity(fullscreenControlsOpacity)
                         .allowsHitTesting(false)
-                    CenterPlayButton(isPlaying: controller.isPlaying, size: 56) {
+                    CenterPlayButton(isPlaying: controller.isPlaying,
+                                     isEnded: controller.ended, size: 56) {
                         controller.togglePlayPause()
                         scheduleControlsHide()
                     }
-                    .opacity(fullscreenControlsOpacity)
-                    .allowsHitTesting(showControls
+                    .opacity(controller.ended
+                             ? fullscreenOverlayPullOpacity
+                             : fullscreenControlsOpacity)
+                    .allowsHitTesting((showControls || controller.ended)
                                       && fullscreenOverlayPullOpacity >= 1)
                     VStack {
                         HStack(spacing: 4) {
@@ -3712,7 +3762,7 @@ struct PlayerView: View {
                         HStack(spacing: 8) {
                             PlaybackTimeLabelView(controller: controller,
                                                   clock: controller.clock,
-                                                  scrubValue: scrubValue,
+                                                  scrubState: scrubState,
                                                   isScrubbing: isScrubbing)
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
@@ -3722,7 +3772,7 @@ struct PlayerView: View {
                                 .opacity(fullscreenControlsOpacity)
                             ObservedSeekBarView(controller: controller,
                                                 clock: controller.clock,
-                                                scrubValue: $scrubValue,
+                                                scrubState: scrubState,
                                                 isScrubbing: $isScrubbing) { target in
                                 controller.seek(to: target)
                                 scheduleControlsHide()
@@ -4426,6 +4476,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// セグメント/プログレッシブは受け取りながら渡す（メモリピークと開始遅延を削減）。
     private struct Pending {
         let loadingRequest: AVAssetResourceLoadingRequest
+        /// キャンセル時に即止めるためのタスク参照。getAllTasks
+        /// 経由だと非同期で、その間も旧位置のセグメント取得が
+        /// 接続と帯域を取り合い、シーク先の取得が遅れる
+        let task: URLSessionDataTask
         let url: URL
         /// pot付与前のURL（先読みキャッシュのキー）
         let cacheKey: String
@@ -4611,7 +4665,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
         let task = session.dataTask(with: request)
         pending[task.taskIdentifier] = Pending(
-            loadingRequest: loadingRequest, url: url, cacheKey: cacheKey,
+            loadingRequest: loadingRequest, task: task,
+            url: url, cacheKey: cacheKey,
             userAgent: userAgent, gvsPoToken: gvsPoToken, loader: loader,
             playlistData: nil, mimeType: nil)
         task.resume()
@@ -4801,9 +4856,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         for (id, entry) in Self.pending
         where entry.loadingRequest === loadingRequest {
             Self.pending[id] = nil
-            Self.session.getAllTasks { tasks in
-                tasks.first { $0.taskIdentifier == id }?.cancel()
-            }
+            // 即座に止める（シークで旧位置の取得が残ると
+            // シーク先セグメントと帯域を取り合う）
+            entry.task.cancel()
         }
         for (id, var prefetch) in Self.prefetches
         where prefetch.waiters.contains(
@@ -5280,7 +5335,7 @@ struct PlayerSettingsSheet: View {
         List {
             ForEach(controller.chapters) { chapter in
                 Button {
-                    controller.seek(to: chapter.start)
+                    controller.seek(to: chapter.start, exact: true)
                     close()
                 } label: {
                     HStack(spacing: 12) {

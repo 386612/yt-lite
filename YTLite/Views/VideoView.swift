@@ -123,8 +123,6 @@ struct VideoView: View {
                 controller: session.player,
                 transition: session.transition,
                 onMinimize: { session.minimize() },
-                nextVideo: upNext.first,
-                onOpenNext: { session.open($0) },
                 danmakuEnabled: $session.danmakuOn,
                 interfaceLandscape: fullSize.width > fullSize.height
             )

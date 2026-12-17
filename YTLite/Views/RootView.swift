@@ -193,7 +193,9 @@ struct RootView: View {
                     .tag(3)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
 
-                MyPageView(scrollTopSignal: scrollTopSignals[4])
+                MyPageView(scrollTopSignal: scrollTopSignals[4],
+                           bottomInset: useClassicTabBar
+                               ? classicTabBarHeight : 0)
                     .tabItem { Label("マイページ", systemImage: "person.crop.circle") }
                     .tag(4)
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))

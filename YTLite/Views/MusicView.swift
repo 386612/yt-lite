@@ -502,6 +502,10 @@ struct MusicView: View {
                     .foregroundColor(selected
                                      ? .white
                                      : Color.white.opacity(0.6))
+                    // 選択時の色変化をフェードさせる
+                    // （指定が無いと即時に切り替わる）
+                    .animation(.easeInOut(duration: 0.2),
+                               value: selected)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 6)
                     .padding(.bottom, 2)
