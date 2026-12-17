@@ -12,6 +12,8 @@ struct MusicView: View {
     /// 公開されるため、セッションとは別に直接購読する
     @ObservedObject var player: PlayerController
     @EnvironmentObject private var session: PlaybackSession
+    /// デザイン設定（タブバーの形をYTLite側と揃えるため）
+    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @State private var tab = 0 // 0=ホーム 1=探す 2=ライブラリ
     @State private var shelves: [MusicShelf] = []
@@ -122,9 +124,8 @@ struct MusicView: View {
             if currentTrack != nil {
                 nowPlayingBar
                     .padding(.horizontal, 8)
-                    // タブバー高さ51＋隙間8（タブバーをYTLite側と
-                    // 同じ高さにしたため、従来の64から詰める）
-                    .padding(.bottom, 59)
+                    // タブバーの占有高さ＋隙間8
+                    .padding(.bottom, tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
                     .opacity(max(0, 1 - nowPlayingProgress * 2.2))
@@ -161,7 +162,8 @@ struct MusicView: View {
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(Color(white: 0.22))
                     .clipShape(Capsule())
-                    .padding(.bottom, currentTrack == nil ? 64 : 132)
+                    .padding(.bottom, tabBarFootprint
+                             + (currentTrack == nil ? 13 : 81))
                     .transition(.opacity)
             }
         }
@@ -287,63 +289,106 @@ struct MusicView: View {
         .padding(.vertical, 8)
     }
 
-    /// 高さはYTLite側タブバー（RootView.classicTabBar）と揃える。
-    /// あちらは区切り線1＋アイコン枠28＋間隔2＋ラベル10pt＋
-    /// 上padding 6・下2で51pt。こちらも同じ寸法にし、背景は
-    /// ホームインジケータ側まで伸ばす（従来は間隔3＋上下8で
-    /// 約55ptあり、背景もセーフエリア下端で切れていた）
+    /// Liquid Glass（iOS 26）時はYTLite側と同じ浮遊カプセル型、
+    /// 既存デザイン・旧iOSでは従来型（全幅・区切り線・すりガラス）。
+    /// 従来はデザイン設定によらず全幅の濃灰＋選択ピルで、
+    /// YTLite側と形が違っていた
+    private var useFloatingTabBar: Bool {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    /// タブバーが画面下端で占有する高さ（再生バー・トーストの
+    /// 位置決め用）。従来型は区切り線1＋アイコン枠28＋間隔2＋
+    /// ラベル10pt＋上padding 6・下2で51pt、浮遊型はカプセル
+    /// 50pt＋下余白8で58pt
+    private var tabBarFootprint: CGFloat {
+        useFloatingTabBar ? 58 : 51
+    }
+
+    @ViewBuilder
     private var tabBar: some View {
-        VStack(spacing: 0) {
-            Divider().overlay(Color.white.opacity(0.18))
-            HStack(spacing: 0) {
-                ForEach(Array([(0, "house.fill", "ホーム"),
-                               (1, "safari.fill", "探す"),
-                               (2, "music.note.list", "ライブラリ")]
-                                .enumerated()),
-                        id: \.offset) { _, entry in
-                    let (index, icon, label) = entry
-                    Button {
-                        openedList = nil
-                        openedTracks = []
-                        tab = index
-                        if index == 2 {
-                            Task { await loadLibrary() }
-                        }
-                    } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: icon)
-                                .font(.system(size: 20))
-                                .frame(height: 28)
-                            Text(label)
-                                .font(.system(size: 10))
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(tab == index && openedList == nil
-                                         ? .white : .gray)
-                        // 選択ピルは列幅いっぱいの枠を決めてから
-                        // 背景に敷く。先に背景を付けるとアイコン＋
-                        // ラベルの細い幅に横paddingが食い込み、
-                        // 縦長の変な形のピルになっていた
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
-                        .background {
-                            if tab == index && openedList == nil {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.14))
-                                    .padding(.horizontal, 22)
-                                    .padding(.vertical, 2)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+        if useFloatingTabBar {
+            tabBarItems
+                .padding(.horizontal, 4)
+                .ytGlassCapsule()
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+        } else {
+            VStack(spacing: 0) {
+                Divider().overlay(Color.white.opacity(0.18))
+                tabBarItems
+            }
+            .background {
+                // YTLite側の従来型タブバーと同じすりガラス＋
+                // テーマ色の薄い被せ（Musicは常時黒地のため黒）。
+                // ホームインジケータ側まで伸ばす
+                ZStack {
+                    Rectangle().fill(.ultraThinMaterial)
+                    Color.black.opacity(0.65)
                 }
+                .ignoresSafeArea(edges: .bottom)
             }
         }
-        .background {
-            Color(white: 0.08)
-                .ignoresSafeArea(edges: .bottom)
+    }
+
+    private var tabBarItems: some View {
+        HStack(spacing: 0) {
+            ForEach(Array([(0, "house", "house.fill", "ホーム"),
+                           (1, "safari", "safari.fill", "探す"),
+                           (2, "music.note.list", "music.note.list",
+                            "ライブラリ")]
+                            .enumerated()),
+                    id: \.offset) { _, entry in
+                let (index, icon, selectedIcon, label) = entry
+                let selected = tab == index && openedList == nil
+                Button {
+                    openedList = nil
+                    openedTracks = []
+                    tab = index
+                    if index == 2 {
+                        Task { await loadLibrary() }
+                    }
+                } label: {
+                    VStack(spacing: 2) {
+                        // 従来型はYTLite側と同じく常時アウトライン、
+                        // 浮遊型（システムタブバー相当）は選択時だけ
+                        // 塗りアイコン
+                        Image(systemName: useFloatingTabBar && selected
+                              ? selectedIcon : icon)
+                            .font(.system(size: 20))
+                            .frame(height: 28)
+                        Text(label)
+                            .font(.system(size: 10))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(selected
+                                     ? .white
+                                     : Color.white.opacity(0.6))
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, useFloatingTabBar ? 4 : 6)
+                    .padding(.bottom, useFloatingTabBar ? 4 : 2)
+                    .background {
+                        // 選択ピルは浮遊型だけ（システムタブバーの
+                        // 選択表示相当）。従来型はYTLite側と同じく
+                        // 色の濃淡だけで示す。列幅いっぱいの枠を
+                        // 決めてから背景に敷く（先に付けると細い幅に
+                        // 横paddingが食い込み縦長のピルになる）
+                        if useFloatingTabBar && selected {
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -818,6 +863,37 @@ struct MusicView: View {
 
     // MARK: - ライブラリ
 
+    /// ライブラリに表示するプレイリスト（曲が無いものは除く）
+    private var visibleLibraryPlaylists: [PlaylistItem] {
+        myPlaylists.filter { !isEmptyPlaylist($0) }
+    }
+
+    /// 件数が0と明示されたプレイリストだけを空とみなす。
+    /// 件数不明（nil）は曲がある可能性を残して表示する
+    private func isEmptyPlaylist(_ playlist: PlaylistItem) -> Bool {
+        guard let raw = playlist.videoCountText else { return false }
+        let text = raw.lowercased()
+            .filter { !$0.isWhitespace && $0 != "," }
+        if text == "0" || text.contains("動画なし")
+            || text.contains("曲なし")
+            || text.contains("novideos")
+            || text.contains("nosongs") {
+            return true
+        }
+        // 「0本」「0曲」「0videos」等。10本等の途中にある0は除く
+        let units = ["本", "曲", "videos", "video", "songs", "song"]
+        let chars = Array(text)
+        for i in chars.indices where chars[i] == "0" {
+            if i > 0, chars[i - 1].isNumber { continue }
+            guard i + 1 < chars.count else { continue }
+            let rest = String(chars[(i + 1)...])
+            if units.contains(where: { rest.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     @ViewBuilder
     private var libraryView: some View {
         if isLoadingLibrary && myPlaylists.isEmpty
@@ -825,7 +901,8 @@ struct MusicView: View {
             Spacer()
             ProgressView().tint(.white)
             Spacer()
-        } else if myPlaylists.isEmpty && libraryShelves.isEmpty {
+        } else if visibleLibraryPlaylists.isEmpty
+            && libraryShelves.isEmpty {
             Spacer()
             Text(Settings.isLoggedIn
                  ? "プレイリストがありません"
@@ -837,6 +914,68 @@ struct MusicView: View {
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    // プレイリストを一番上に置く
+                    if !visibleLibraryPlaylists.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text("プレイリスト")
+                                .font(.title3.bold())
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 6)
+                            ForEach(visibleLibraryPlaylists) { playlist in
+                                HStack(spacing: 12) {
+                                    Button {
+                                        open(MusicItem(
+                                            id: "VL\(playlist.id)",
+                                            title: playlist.title,
+                                            subtitle: playlist.videoCountText ?? "",
+                                            thumbnailURL: playlist.thumbnailURL,
+                                            videoID: nil,
+                                            browseID: "VL\(playlist.id)"),
+                                             siblings: [])
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            CachedImage(
+                                                url: artwork(playlist.thumbnailURL,
+                                                             size: 256),
+                                                maxPixelSize: 256)
+                                                .frame(width: 56, height: 56)
+                                                .background(Color(white: 0.15))
+                                                .cornerRadius(6)
+                                                .clipped()
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(playlist.title)
+                                                    .font(.subheadline.bold())
+                                                    .foregroundColor(.white)
+                                                    .lineLimit(1)
+                                                if let count = playlist.videoCountText {
+                                                    Text(count)
+                                                        .font(.caption)
+                                                        .foregroundColor(.gray)
+                                                }
+                                            }
+                                            Spacer()
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    // 右端は矢印ではなくシャッフル再生
+                                    Button {
+                                        shufflePlayPlaylist(playlist)
+                                    } label: {
+                                        Image(systemName: "shuffle")
+                                            .foregroundColor(.white)
+                                            .frame(width: 36, height: 36)
+                                            .background(Color(white: 0.18))
+                                            .clipShape(Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("シャッフル再生")
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                            }
+                        }
+                    }
                     // 個人向け棚（いいねした曲等）。Cookie
                     // ログイン時のみ入る
                     ForEach(libraryShelves) { shelf in
@@ -846,57 +985,6 @@ struct MusicView: View {
                         Text("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です")
                             .font(.caption).foregroundColor(.gray)
                             .padding(.horizontal, 14)
-                    }
-                    if !myPlaylists.isEmpty {
-                        VStack(alignment: .leading, spacing: 0) {
-                            if !libraryShelves.isEmpty {
-                                Text("プレイリスト")
-                                    .font(.title3.bold())
-                                    .padding(.horizontal, 14)
-                                    .padding(.bottom, 6)
-                            }
-                    ForEach(myPlaylists) { playlist in
-                        Button {
-                            open(MusicItem(
-                                id: "VL\(playlist.id)",
-                                title: playlist.title,
-                                subtitle: playlist.videoCountText ?? "",
-                                thumbnailURL: playlist.thumbnailURL,
-                                videoID: nil,
-                                browseID: "VL\(playlist.id)"),
-                                 siblings: [])
-                        } label: {
-                            HStack(spacing: 12) {
-                                CachedImage(
-                                    url: artwork(playlist.thumbnailURL,
-                                                 size: 256),
-                                    maxPixelSize: 256)
-                                    .frame(width: 56, height: 56)
-                                    .background(Color(white: 0.15))
-                                    .cornerRadius(6)
-                                    .clipped()
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(playlist.title)
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    if let count = playlist.videoCountText {
-                                        Text(count)
-                                            .font(.caption)
-                                            .foregroundColor(.gray)
-                                    }
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption).foregroundColor(.gray)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                        }
                     }
                 }
                 .padding(.vertical, 14)
@@ -1882,6 +1970,22 @@ struct MusicView: View {
                     isLoadingList = false
                 }
             }
+        }
+    }
+
+    /// ライブラリのプレイリストをその場でシャッフル再生する
+    /// （詳細を開かずに曲一覧を取得してランダムな曲から開始）
+    private func shufflePlayPlaylist(_ playlist: PlaylistItem) {
+        Task {
+            let tracks = await api.tracks(browseID: "VL\(playlist.id)")
+            let songs = tracks.filter { $0.videoID != nil }
+            guard !songs.isEmpty else {
+                showToast("曲を取得できませんでした")
+                return
+            }
+            shuffleOn = true
+            playQueue(songs,
+                      startAt: Int.random(in: 0..<songs.count))
         }
     }
 

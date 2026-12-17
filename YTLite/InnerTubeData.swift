@@ -237,6 +237,24 @@ struct InnerTubeData {
         Settings.hasCookies && Settings.oauthAccessToken.isEmpty
     }
 
+    /// チャンネル取得。Cookie認証付きが弾かれたらゲストで取り直す
+    /// （登録状態が取れないだけで、ページ自体は開けるようにする。
+    /// 認証エラーでチャンネルページが開けなくなる事故の再発防止）。
+    /// 戻り値のBoolは登録状態を信用してよいか
+    private func channelBrowse(body: [String: Any])
+        async throws -> (json: [String: Any], cookieAuth: Bool) {
+        do {
+            let json = try await post("browse", body: body,
+                                      lightweight: true,
+                                      mwebCookieAuth: true)
+            return (json, mwebCookieAuthApplied)
+        } catch {
+            let json = try await post("browse", body: body,
+                                      lightweight: true)
+            return (json, false)
+        }
+    }
+
     func channel(id: String, continuation: String? = nil) async throws -> ChannelPage {
         var body: [String: Any] = [:]
         if let continuation {
@@ -248,19 +266,18 @@ struct InnerTubeData {
         }
         // 登録状態を取るためCookie認証を付ける（動画ページと同じ方式。
         // OAuthのみの場合は付かず、状態は不明として返す）
-        var json = try await post("browse", body: body, lightweight: true,
-                                  mwebCookieAuth: true)
+        var (json, cookieAuth) = try await channelBrowse(body: body)
         var page = ITParse.channelPage(in: json, channelID: id)
         // 動画タブで取れなければトップ（ホームタブ）で再試行
         if continuation == nil && page.videos.isEmpty {
-            json = try await post("browse", body: ["browseId": id],
-                                  lightweight: true, mwebCookieAuth: true)
+            (json, cookieAuth) = try await channelBrowse(
+                body: ["browseId": id])
             let retry = ITParse.channelPage(in: json, channelID: id)
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
             }
         }
-        if !mwebCookieAuthApplied { page.isSubscribed = nil }
+        if !cookieAuth { page.isSubscribed = nil }
         return page
     }
 
@@ -332,14 +349,22 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              forceWebAuth: Bool = false,
                              mwebCookieAuth: Bool = false) async throws -> [String: Any] {
-        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/\(endpoint)") else {
-            throw APIError.badResponse
-        }
         let hasOAuth = !Settings.oauthAccessToken.isEmpty
         let useTV = hasOAuth && authenticated && !forceWebAuth
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
         let useMWEB = lightweight && !authenticated
+        // MWEB＋Cookie認証は接続先・Referer・SAPISIDHASHのoriginを
+        // すべてm.youtube.comに揃える。www宛てにmのRefererと
+        // wwwのX-Originを混ぜると "Origin doesn't match Host for
+        // XD3" で弾かれる（チャンネルページで実機発生、2026-12-17）。
+        // ゲストMWEBは従来通りwww宛て（認証が無ければ弾かれない）
+        let mwebCookie = useMWEB && mwebCookieAuth && !hasOAuth
+            && Settings.hasCookies
+        let host = mwebCookie ? "m.youtube.com" : "www.youtube.com"
+        guard let url = URL(string: "https://\(host)/youtubei/v1/\(endpoint)") else {
+            throw APIError.badResponse
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -363,10 +388,14 @@ struct InnerTubeData {
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         }
         if useMWEB {
-            // MWEB＋Cookie認証（動画ページ/コメント用）。OAuthトークンは
-            // WEB/MWEB文脈と組み合わせると400になるため付けない
-            if mwebCookieAuth, !hasOAuth {
-                Auth.applyCookie(to: &request)
+            // MWEB＋Cookie認証（動画ページ/コメント/チャンネル用）。
+            // OAuthトークンはWEB/MWEB文脈と組み合わせると400になる
+            // ため付けない。originは接続先のm.youtube.comに合わせる
+            if mwebCookie {
+                Auth.applyCookie(to: &request,
+                                 origin: "https://m.youtube.com")
+                request.setValue("https://m.youtube.com",
+                                 forHTTPHeaderField: "Origin")
             }
         } else if !hasOAuth || authenticated || forceWebAuth {
             await Auth.applyAsync(to: &request)
@@ -1435,8 +1464,7 @@ extension InnerTubeData {
             body["browseId"] = id
             if let params = tab.params { body["params"] = params }
         }
-        let json = try await post("browse", body: body, lightweight: true,
-                                  mwebCookieAuth: true)
+        let (json, cookieAuth) = try await channelBrowse(body: body)
         var page = ITParse.channelPage(in: json, channelID: id)
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
@@ -1444,7 +1472,7 @@ extension InnerTubeData {
         if tab == .playlists {
             page.playlists = ITParse.playlists(in: json)
         }
-        if !mwebCookieAuthApplied { page.isSubscribed = nil }
+        if !cookieAuth { page.isSubscribed = nil }
         return page
     }
 
@@ -1520,9 +1548,10 @@ extension InnerTubeData {
         guard ITParse.isValidChannelID(id) else { return nil }
         // トップ取得は実測5.5MB/2.3sと重い。動画タブ指定で1.4MB/1.3sに抑える
         // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
-        guard let json = try? await post("browse", body: [
+        guard let result = try? await channelBrowse(body: [
             "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
-        ], lightweight: true, mwebCookieAuth: true) else { return nil }
+        ]) else { return nil }
+        let json = result.json
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }
@@ -1967,10 +1996,20 @@ extension ITParse {
                 if !seen.contains(playlistID) {
                     seen.insert(playlistID)
                     let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
+                    // 件数はメタ行の部品（「12 本の動画」等）から拾う。
+                    // 空プレイリストの判定に使う
+                    var countText: String?
+                    walk(metadata?["metadata"]) { d in
+                        guard countText == nil,
+                              let t = text(d["text"]),
+                              t.contains("本") || t.contains("曲")
+                        else { return }
+                        countText = t
+                    }
                     result.append(PlaylistItem(
                         id: playlistID,
                         title: text(metadata?["title"]) ?? "",
-                        videoCountText: nil,
+                        videoCountText: countText,
                         thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
                                                           key: "image"))
                     ))
@@ -1991,7 +2030,8 @@ extension ITParse {
                         guard countText == nil,
                               let t = text(line["simpleText"])
                                 ?? text(line["text"]),
-                              t.contains("本") else { return }
+                              t.contains("本") || t.contains("曲")
+                        else { return }
                         countText = t
                     }
                     result.append(PlaylistItem(
