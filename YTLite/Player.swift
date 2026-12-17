@@ -106,6 +106,12 @@ final class PlayerController: ObservableObject {
     /// 通常再生と音声のみでは候補が違うため、切替時は
     /// 同じIDでも読み直す。先読みキャッシュも分ける
     @Published private(set) var currentAudioOnly = false
+    /// 現在試している再生候補。Musicのプレイリスト曲
+    /// キャッシュが、解決済みの音声URLをそのまま使って
+    /// 保存するために読む（追加のplayerリクエストを出さない）。
+    /// ローカルファイル再生時はnil
+    @Published private(set) var currentStreamCandidate:
+        InnerTube.StreamCandidate?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
@@ -126,10 +132,13 @@ final class PlayerController: ObservableObject {
     private var lastWatchtimePosition: Double = 0
 
     /// 先読みキャッシュのキー。音声のみ（Music）と通常再生で
-    /// 候補が違うため、同じ動画でも混ざらないようにする
+    /// 候補が違うため、同じ動画でも混ざらないようにする。
+    /// Musicは音質設定を変えたら古い音質の先読みを使わない
     private static func prefetchKey(videoID: String,
                                     audioOnly: Bool) -> String {
-        audioOnly ? videoID + "#audio" : videoID
+        audioOnly
+            ? videoID + "#audio#\(Settings.musicAudioQualityKbps)"
+            : videoID
     }
 
     /// 次に再生する動画のストリーム候補を事前解決しておく。
@@ -424,6 +433,7 @@ final class PlayerController: ObservableObject {
         flushWatchHistory()
         currentVideoID = videoID
         currentAudioOnly = audioOnly
+        currentStreamCandidate = nil
         wantsToPlay = autoplay
         prefetchTask?.cancel()
         isLoading = true
@@ -571,6 +581,7 @@ final class PlayerController: ObservableObject {
         }
         let attempt = attempts[candidateIndex]
         currentAttemptProxied = attempt.proxied
+        currentStreamCandidate = attempt.candidate
         let asset: AVURLAsset
         if attempt.proxied {
             // 直接取得が403等で弾かれた場合の受け皿。
@@ -808,16 +819,38 @@ final class PlayerController: ObservableObject {
         return lo > 0 ? chapters[lo - 1] : nil
     }
 
-    /// ダウンロード済みファイルのオフライン再生
-    func loadFile(url: URL, videoID: String) {
-        // オフライン再生はサーバー履歴に送らない
+    /// ローカルファイルの再生（ダウンロード済み動画／
+    /// Musicのプレイリスト曲キャッシュ）。
+    /// audioOnly=true はMusicキャッシュ（音声のみ）で、
+    /// 同じ曲の通常再生と区別する
+    func loadFile(url: URL, videoID: String,
+                  audioOnly: Bool = false) {
+        // ローカル再生はサーバー履歴に送らない
+        // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
         loadGeneration += 1
+        prefetchTask?.cancel()
         currentVideoID = videoID
-        currentAudioOnly = false
+        currentAudioOnly = audioOnly
+        currentStreamCandidate = nil
+        candidates = []
+        attempts = []
+        candidateIndex = 0
+        statusObservation?.invalidate()
+        streamLoader = nil
+        chapters = []
+        sponsorSegments = []
+        qualities = []
+        captionTracks = []
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = nil
+        premiereDate = nil
+        isUpcoming = false
         loadStartedAt = Date()
         resolveFinishedAt = nil
         readyAt = nil
+        resolveTiming = audioOnly ? "Musicキャッシュ" : "ダウンロード済み"
         firstFrameRecorded = false
         playbackStarted = false
         uncapTask?.cancel()

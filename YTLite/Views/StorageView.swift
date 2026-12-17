@@ -10,6 +10,8 @@ import WebKit
 
 struct StorageSnapshot {
     var downloads: Int64 = 0
+    /// Musicのプレイリスト曲キャッシュ（Documents/MusicCache）
+    var musicCache: Int64 = 0
     var otherDocuments: Int64 = 0
     var caches: Int64 = 0
     var webKit: Int64 = 0
@@ -26,7 +28,7 @@ struct StorageSnapshot {
     var freeBytes: Int64?
 
     var total: Int64 {
-        downloads + otherDocuments + caches + webKit
+        downloads + musicCache + otherDocuments + caches + webKit
             + otherLibrary + temporary
     }
 }
@@ -74,8 +76,12 @@ enum StorageScanner {
             let downloads = documents?
                 .appendingPathComponent("Downloads", isDirectory: true)
             snapshot.downloads = size(of: downloads)
+            let musicCache = documents?
+                .appendingPathComponent("MusicCache", isDirectory: true)
+            snapshot.musicCache = size(of: musicCache)
             snapshot.otherDocuments = max(size(of: documents)
-                                          - snapshot.downloads, 0)
+                                          - snapshot.downloads
+                                          - snapshot.musicCache, 0)
             snapshot.caches = size(of: cachesURL)
             snapshot.webKit = size(of: webKitURL)
             snapshot.otherLibrary = max(size(of: libraryURL)
@@ -144,18 +150,25 @@ enum StorageScanner {
 
 struct StorageManagementView: View {
     @ObservedObject private var downloads = DownloadManager.shared
+    @ObservedObject private var musicCache = MusicCacheStore.shared
+    @AppStorage(Settings.musicCacheEnabledKey)
+    private var musicCacheEnabled = true
+    @AppStorage(Settings.musicCacheLimitMBKey)
+    private var musicCacheLimitMB = 512
     @State private var snapshot: StorageSnapshot?
     @State private var measuring = false
     @State private var busy = false
     @State private var confirm: ConfirmAction?
 
     private enum ConfirmAction: Identifiable {
-        case allCaches, allDownloads, webAll, history
+        case allCaches, allDownloads, allMusicCache, webAll, history
         var id: Int { hashValue }
         var title: String {
             switch self {
             case .allCaches: return "キャッシュをすべてクリアしますか？"
             case .allDownloads: return "ダウンロードをすべて削除しますか？"
+            case .allMusicCache:
+                return "Musicキャッシュをすべて削除しますか？"
             case .webAll: return "Webサイトデータをすべて削除しますか？"
             case .history: return "視聴履歴をクリアしますか？"
             }
@@ -163,9 +176,11 @@ struct StorageManagementView: View {
         var message: String {
             switch self {
             case .allCaches:
-                return "ダウンロード・履歴・設定・ログイン情報は消えません。再表示時に取り直すため一時的に遅くなります。"
+                return "ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えません。再表示時に取り直すため一時的に遅くなります。"
             case .allDownloads:
                 return "保存済みの動画ファイルがすべて消えます。"
+            case .allMusicCache:
+                return "キャッシュ済みのプレイリスト曲がすべて消えます。再生すればまた貯まります。"
             case .webAll:
                 return "Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えませんが、次回のCookie取得時に再ログインが必要になる場合があります。"
             case .history:
@@ -179,6 +194,7 @@ struct StorageManagementView: View {
             totalSection
             diskSection
             downloadsSection
+            musicCacheSection
             memorySection
             appDataSection
             bulkSection
@@ -238,6 +254,9 @@ struct StorageManagementView: View {
         Section("ディスク内訳") {
             row("ダウンロード（\(downloads.items.count)件）",
                 bytes: snapshot?.downloads)
+            row("Musicキャッシュ（プレイリスト曲・"
+                + "\(musicCache.items.count)件）",
+                bytes: snapshot?.musicCache)
             row("その他ドキュメント", bytes: snapshot?.otherDocuments)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
@@ -322,6 +341,81 @@ struct StorageManagementView: View {
                 }
             }
         }
+    }
+
+    // MARK: Musicキャッシュ（プレイリスト曲のみ）
+
+    private var musicCacheSection: some View {
+        Section {
+            Toggle("プレイリスト曲をキャッシュ",
+                   isOn: $musicCacheEnabled)
+            Picker("上限", selection: $musicCacheLimitMB) {
+                Text("256MB").tag(256)
+                Text("512MB").tag(512)
+                Text("1GB").tag(1024)
+                Text("2GB").tag(2048)
+            }
+            .onChange(of: musicCacheLimitMB) { _, _ in
+                // 上限を下げたら超過分を古い順に消す
+                musicCache.enforceLimit()
+                Task { await measure() }
+            }
+            HStack {
+                Text("使用量（\(musicCache.items.count)曲）")
+                Spacer()
+                if !musicCache.downloadingIDs.isEmpty {
+                    Text("取得中\(musicCache.downloadingIDs.count)件")
+                        .font(.caption).foregroundColor(.gray)
+                }
+                Text(Format.fileSize(musicCache.totalBytes)
+                     + " / "
+                     + Format.fileSize(
+                         Settings.musicCacheLimitBytes))
+                    .foregroundColor(.gray)
+            }
+            ForEach(musicCache.items) { item in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title).lineLimit(2)
+                        Text(musicCacheSubtitle(item))
+                            .font(.caption).foregroundColor(.gray)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(Format.fileSize(musicCache.fileSize(for: item)))
+                        .font(.caption).foregroundColor(.gray)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button("削除", role: .destructive) {
+                        musicCache.delete(item)
+                        Task { await measure() }
+                    }
+                }
+            }
+            if musicCache.items.isEmpty {
+                Text("まだキャッシュがありません")
+                    .font(.caption).foregroundColor(.gray)
+            } else {
+                Button("Musicキャッシュをすべて削除",
+                       role: .destructive) {
+                    confirm = .allMusicCache
+                }
+            }
+        } header: {
+            Text("Musicキャッシュ")
+        } footer: {
+            Text("プレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。プレイリスト全曲の一括取得はしない（曲数分のリクエストでbot判定を悪化させるため）。上限を超えたら最後に再生したのが古い順に消す。OFFにすると保存もキャッシュ再生もしない（保存済みは残る）。「キャッシュをすべてクリア」の対象外。")
+        }
+    }
+
+    private func musicCacheSubtitle(
+        _ item: MusicCacheStore.Item) -> String {
+        var parts: [String] = []
+        if !item.artist.isEmpty { parts.append(item.artist) }
+        if !item.playlistTitles.isEmpty {
+            parts.append(item.playlistTitles.joined(separator: "・"))
+        }
+        return parts.joined(separator: " / ")
     }
 
     // MARK: メモリキャッシュ
@@ -419,7 +513,7 @@ struct StorageManagementView: View {
             }
             .disabled(busy)
         } footer: {
-            Text("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・履歴・設定・ログイン情報は消えない。")
+            Text("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えない。")
         }
     }
 
@@ -520,6 +614,9 @@ struct StorageManagementView: View {
         switch action {
         case .allDownloads:
             downloads.deleteAll()
+            Task { await measure() }
+        case .allMusicCache:
+            musicCache.deleteAll()
             Task { await measure() }
         case .history:
             LocalWatchHistory.clear()

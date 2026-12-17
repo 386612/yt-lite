@@ -15,6 +15,8 @@ struct MusicView: View {
     /// ショートカット（App Intents）からの操作の受け口
     @ObservedObject private var shortcutCenter =
         MusicShortcutCenter.shared
+    /// プレイリスト曲キャッシュ（保存済み表示・キャッシュ再生用）
+    @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
@@ -85,6 +87,9 @@ struct MusicView: View {
     @State private var lyricsFailedIDs: Set<String> = []
     @State private var sleepMinutes = 0
     @State private var sleepTask: Task<Void, Never>?
+    /// プレイリスト曲キャッシュの保存予約（再生開始直後の
+    /// 帯域を取り合わないよう少し置いてから取得する）
+    @State private var cacheScheduleTask: Task<Void, Never>?
     /// 曲ID→アートワークから抽出した背景色（上・中段のRGB各3値）。
     /// 再生画面の背景グラデーションを曲ごとに変えるため
     @State private var artworkPalettes: [String: [Double]] = [:]
@@ -232,6 +237,11 @@ struct MusicView: View {
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
             handleShortcutCommand()
+        }
+        .onChange(of: player.playbackStarted) { _, started in
+            // プレイリスト内の曲なら、再生が始まった時点で
+            // キャッシュ保存を予約する（対象判定はストア側）
+            if started { scheduleMusicCache() }
         }
     }
 
@@ -1118,6 +1128,16 @@ struct MusicView: View {
                 if let duration = item.durationText {
                     Text(duration).font(.caption).foregroundColor(.gray)
                 }
+                if let videoID = item.videoID,
+                   musicCache.isCached(videoID) {
+                    // プレイリスト曲キャッシュ済みの目印。
+                    // 右端の「…」のすぐ横に小さく出す
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundColor(.gray)
+                        .padding(.leading, -6)
+                        .accessibilityLabel("キャッシュ済み")
+                }
             }
             .padding(.leading, 14)
             .padding(.vertical, 7)
@@ -1975,6 +1995,9 @@ struct MusicView: View {
             isLoadingList = true
             Task {
                 let tracks = await api.tracks(browseID: browseID)
+                registerPlaylistTracks(browseID: browseID,
+                                       title: item.title,
+                                       tracks: tracks)
                 // 別のリストを開き直していたら古い結果を捨てる
                 if openedList?.id == item.id {
                     openedTracks = tracks
@@ -1984,11 +2007,49 @@ struct MusicView: View {
         }
     }
 
+    /// プレイリスト（いいねした曲を含む）の曲一覧を
+    /// キャッシュ対象として覚える。アルバム／アーティストは
+    /// プレイリストではないため対象にしない
+    private func registerPlaylistTracks(browseID: String,
+                                        title: String,
+                                        tracks: [MusicItem]) {
+        guard browseID.hasPrefix("VL") || browseID.hasPrefix("PL")
+                || browseID.hasPrefix("OLAK")
+                || browseID == "FEmusic_liked_videos" else { return }
+        musicCache.registerPlaylist(
+            id: browseID, title: title,
+            trackIDs: tracks.compactMap { $0.videoID })
+    }
+
+    /// 再生が始まった曲がプレイリスト内ならキャッシュ保存を
+    /// 予約する。開始直後のバッファ取得と帯域を取り合わない
+    /// よう5秒置き、その間に曲が変わっていたらやめる
+    /// （高速に飛ばした曲まで貯めないため）
+    private func scheduleMusicCache() {
+        guard let track = currentTrack,
+              let candidate = player.currentStreamCandidate,
+              candidate.audioOnlyFormat,
+              musicCache.isPlaylistTrack(track.id),
+              !musicCache.isCached(track.id) else { return }
+        cacheScheduleTask?.cancel()
+        cacheScheduleTask = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled,
+                  currentTrack?.id == track.id,
+                  player.currentVideoID == track.id else { return }
+            musicCache.cacheIfEligible(video: track,
+                                       candidate: candidate)
+        }
+    }
+
     /// ライブラリのプレイリストをその場でシャッフル再生する
     /// （詳細を開かずに曲一覧を取得してランダムな曲から開始）
     private func shufflePlayPlaylist(_ playlist: PlaylistItem) {
         Task {
             let tracks = await api.tracks(browseID: "VL\(playlist.id)")
+            registerPlaylistTracks(browseID: "VL\(playlist.id)",
+                                   title: playlist.title,
+                                   tracks: tracks)
             let songs = tracks.filter { $0.videoID != nil }
             guard !songs.isEmpty else {
                 showToast("曲を取得できませんでした")
@@ -2008,12 +2069,20 @@ struct MusicView: View {
         case .playPlaylist(let id, let shuffle):
             Task {
                 let tracks = await api.tracks(browseID: "VL\(id)")
+                registerPlaylistTracks(
+                    browseID: "VL\(id)",
+                    title: myPlaylists.first { $0.id == id }?.title
+                        ?? "プレイリスト",
+                    tracks: tracks)
                 playShortcutTracks(tracks, shuffle: shuffle)
             }
         case .playLikedSongs(let shuffle):
             Task {
                 let tracks = await api.tracks(
                     browseID: "FEmusic_liked_videos")
+                registerPlaylistTracks(
+                    browseID: "FEmusic_liked_videos",
+                    title: "いいねした曲", tracks: tracks)
                 playShortcutTracks(tracks, shuffle: shuffle)
             }
         case .nextTrack:
@@ -2057,10 +2126,21 @@ struct MusicView: View {
         // 曲にSponsorBlockは不要（区間スキップで曲が飛ばないように）
         player.sponsorBlockEnabled = false
         player.loopEnabled = false
-        // Music再生は音声のみ形式を取得する（映像は取らない）
-        player.load(videoID: video.id, audioOnly: true)
-        // 次曲を先読み（既存の先読み機構を流用）
-        if queue.indices.contains(queueIndex + 1) {
+        musicCache.protectedID = video.id
+        if let cachedURL = musicCache.fileURL(for: video.id) {
+            // プレイリスト曲キャッシュがあれば解決なしで再生する
+            // （playerリクエストも通信も出ない）
+            musicCache.touch(video.id)
+            player.loadFile(url: cachedURL, videoID: video.id,
+                            audioOnly: true)
+        } else {
+            // Music再生は音声のみ形式を取得する（映像は取らない）
+            player.load(videoID: video.id, audioOnly: true)
+        }
+        // 次曲を先読み（既存の先読み機構を流用。
+        // キャッシュ済みの次曲は解決が要らないので先読みしない）
+        if queue.indices.contains(queueIndex + 1),
+           !musicCache.isCached(queue[queueIndex + 1].id) {
             player.prefetch(videoID: queue[queueIndex + 1].id,
                             audioOnly: true)
         }
@@ -2248,6 +2328,13 @@ struct MusicView: View {
         myPlaylists = await dataAPI.myPlaylists()
         // 個人向け棚はプレイリスト表示を待たせないよう後から足す
         libraryShelves = await api.libraryShelves()
+        // いいねした曲の棚から再生した曲もキャッシュ対象にする
+        if let liked = libraryShelves.first(
+            where: { $0.title == "いいねした曲" }) {
+            registerPlaylistTracks(
+                browseID: "FEmusic_liked_videos",
+                title: "いいねした曲", tracks: liked.items)
+        }
         isLoadingLibrary = false
     }
 }

@@ -392,6 +392,61 @@ enum Settings {
         get { UserDefaults.standard.string(forKey: "ytlite.downloadQuality") ?? "high" }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.downloadQuality") }
     }
+
+    // MARK: Music音質
+
+    /// Music再生の音声ビットレート上限（kbps）。
+    /// 0=最高（上限なし、デフォルト）。上限以下で最も高い
+    /// 音声形式を選ぶため、曲によっては上限より低い音質になる。
+    /// プレイリスト曲キャッシュもこの音質で保存される
+    /// （保存済みキャッシュはそのまま再生される）
+    static var musicAudioQualityKbps: Int {
+        get {
+            UserDefaults.standard
+                .integer(forKey: "ytlite.musicAudioQualityKbps")
+        }
+        set {
+            UserDefaults.standard.set(max(newValue, 0),
+                                      forKey: "ytlite.musicAudioQualityKbps")
+        }
+    }
+
+    // MARK: Musicキャッシュ（プレイリスト曲のみ）
+
+    static let musicCacheEnabledKey = "ytlite.musicCacheEnabled"
+    static let musicCacheLimitMBKey = "ytlite.musicCacheLimitMB"
+
+    /// プレイリスト内の曲を再生時にキャッシュする（デフォルトON）。
+    /// OFFにすると保存もキャッシュ再生もしない（保存済みは残る）
+    static var musicCacheEnabled: Bool {
+        get {
+            UserDefaults.standard.object(forKey: musicCacheEnabledKey)
+                == nil
+                || UserDefaults.standard.bool(forKey: musicCacheEnabledKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: musicCacheEnabledKey)
+        }
+    }
+
+    /// Musicキャッシュの上限（MB、デフォルト512）。
+    /// 超えたら最後に再生したのが古い順に消す
+    static var musicCacheLimitMB: Int {
+        get {
+            let value = UserDefaults.standard
+                .integer(forKey: musicCacheLimitMBKey)
+            return value > 0 ? value : 512
+        }
+        set {
+            UserDefaults.standard.set(max(newValue, 1),
+                                      forKey: musicCacheLimitMBKey)
+        }
+    }
+
+    static var musicCacheLimitBytes: Int64 {
+        Int64(musicCacheLimitMB) * 1024 * 1024
+    }
 }
 
 // MARK: - ドメインモデル

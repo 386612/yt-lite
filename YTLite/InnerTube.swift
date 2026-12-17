@@ -43,6 +43,10 @@ enum InnerTube {
         /// 再生候補では未設定のまま。
         var qualityLabel: String? = nil
         var estimatedBytes: Int64? = nil
+        /// adaptiveFormatsの音声のみ形式（audio/mp4）か。
+        /// Musicのプレイリスト曲キャッシュはこの形式だけを
+        /// ファイル保存する（HLS／映像一体は保存しない）
+        var audioOnlyFormat: Bool = false
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -213,8 +217,8 @@ enum InnerTube {
                         videoID: videoID, client: pair.0, auth: pair.1,
                         poToken: effectivePoToken,
                         minInterval: isPrefetch ? 2.0 : 0.3)
-                    let url = try streamURL(from: json, diag: diag,
-                                            audioOnly: audioOnly)
+                    let stream = try streamURL(from: json, diag: diag,
+                                               audioOnly: audioOnly)
                     // playabilityStatus が OK の候補だけ採用する
                     let state = (json["playabilityStatus"]
                         as? [String: Any])?["status"] as? String
@@ -235,8 +239,9 @@ enum InnerTube {
                         resolution.tracking = parsePlaybackTracking(json)
                     }
                     resolution.candidates.append(StreamCandidate(
-                        url: url, userAgent: pair.0.userAgent,
-                        gvsPoToken: gvsPoToken))
+                        url: stream.url, userAgent: pair.0.userAgent,
+                        gvsPoToken: gvsPoToken,
+                        audioOnlyFormat: stream.audioOnlyFormat))
                     // GVS用セッション束縛PO Tokenはplayerリクエストと
                     // 並行して発行済み（gvsMintTask）。ここで発行を
                     // 待つと再生開始がその分遅れるため、完了済みの
@@ -865,9 +870,12 @@ enum InnerTube {
         return (json, diag)
     }
 
+    /// audioOnlyFormatはadaptiveFormatsの音声のみ形式を
+    /// 選んだ場合だけtrue（Musicキャッシュ保存の判定用）
     private static func streamURL(from json: [String: Any],
                                   diag: AttemptDiag,
-                                  audioOnly: Bool = false) throws -> URL {
+                                  audioOnly: Bool = false) throws
+        -> (url: URL, audioOnlyFormat: Bool) {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -894,25 +902,35 @@ enum InnerTube {
         if audioOnly,
            let adaptive = streaming["adaptiveFormats"]
                as? [[String: Any]] {
-            let audio = adaptive.filter {
+            // 設定の音質上限（kbps、0=最高）以下で最も高い形式。
+            // bitrate表記は129kbps等と少しずれるため15%の余裕を見る。
+            // 上限以下の形式が無ければ最も低い形式で再生を止めない
+            func audioBitrate(_ format: [String: Any]) -> Int {
+                (format["bitrate"] as? Int)
+                    ?? (format["averageBitrate"] as? Int) ?? 0
+            }
+            let formats = adaptive.filter {
                 let mime = ($0["mimeType"] as? String) ?? ""
                 return mime.hasPrefix("audio/mp4")
                     && $0["url"] is String
-            }.max {
-                (($0["bitrate"] as? Int) ?? 0)
-                    < (($1["bitrate"] as? Int) ?? 0)
-            }
+            }.sorted { audioBitrate($0) < audioBitrate($1) }
+            let capKbps = Settings.musicAudioQualityKbps
+            let audio = capKbps > 0
+                ? (formats.last {
+                       audioBitrate($0) <= capKbps * 1150
+                   } ?? formats.first)
+                : formats.last
             if let audio,
                let urlText = audio["url"] as? String,
                let audioURL = URL(string: urlText) {
-                return audioURL
+                return (audioURL, true)
             }
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
-            return hlsURL
+            return (hlsURL, false)
         }
 
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
@@ -922,7 +940,7 @@ enum InnerTube {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {
-                        return streamURL
+                        return (streamURL, false)
                     }
                 }
             }
@@ -930,7 +948,7 @@ enum InnerTube {
             for format in formats {
                 if let urlText = format["url"] as? String,
                    let streamURL = URL(string: urlText) {
-                    return streamURL
+                    return (streamURL, false)
                 }
             }
         }

@@ -1423,6 +1423,7 @@ struct SettingsSheetView: View {
 
     // 再生
     @State private var defaultQuality = Settings.defaultQualityHeight
+    @State private var musicAudioQuality = Settings.musicAudioQualityKbps
     @State private var defaultRate = Settings.defaultRate
     @State private var autoplayNext = Settings.autoplayNext
     @State private var backgroundPlayback = Settings.backgroundPlayback
@@ -1467,6 +1468,8 @@ struct SettingsSheetView: View {
     @State private var showCookieLogin = false
     // ダウンロード
     @State private var downloadQuality = Settings.downloadQuality
+    @AppStorage(Settings.musicCacheEnabledKey)
+    private var musicCacheEnabled = true
     // 履歴
     @State private var recordHistory = !Settings.historyPaused
     @State private var serverHistory = Settings.serverHistoryEnabled
@@ -1573,6 +1576,15 @@ struct SettingsSheetView: View {
             }
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
+            }
+            Picker("Music音質", selection: $musicAudioQuality) {
+                Text("最高").tag(0)
+                Text("256kbps以下").tag(256)
+                Text("128kbps以下").tag(128)
+                Text("64kbps以下").tag(64)
+            }
+            .onChange(of: musicAudioQuality) { _, value in
+                Settings.musicAudioQualityKbps = value
             }
             Picker("デフォルト速度", selection: $defaultRate) {
                 ForEach(rateOptions, id: \.self) { rate in
@@ -1782,7 +1794,7 @@ struct SettingsSheetView: View {
     // MARK: ダウンロード
 
     private var downloadSection: some View {
-        Section("ダウンロード") {
+        Section {
             Picker("画質", selection: $downloadQuality) {
                 Text("高画質").tag("high")
                 Text("標準").tag("standard")
@@ -1790,6 +1802,12 @@ struct SettingsSheetView: View {
             .onChange(of: downloadQuality) { _, value in
                 Settings.downloadQuality = value
             }
+            Toggle("プレイリスト曲をキャッシュ",
+                   isOn: $musicCacheEnabled)
+        } header: {
+            Text("ダウンロード")
+        } footer: {
+            Text("Musicのプレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。上限・容量・削除は設定→その他→ストレージ管理。")
         }
     }
 
