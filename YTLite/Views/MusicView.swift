@@ -21,6 +21,12 @@ struct MusicView: View {
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
     @State private var tab = 0 // 0=ホーム 1=探す 2=ライブラリ
+    /// 浮遊型TabViewの世代。デザイン切替で従来型⇔浮遊型を
+    /// 往復するとTabViewが作り直され、前回のタブに結び付いた
+    /// 画面（UIViewController）が新しいタブへ再利用されて
+    /// 「cannot be shared between multiple UITab」で落ちるため、
+    /// 浮遊型へ戻るたびに識別子を変えて作り直させる
+    @State private var floatingTabGeneration = 0
     @State private var shelves: [MusicShelf] = []
     /// ホーム下部の追加棚（トップソング／新着リリース／
     /// 人気のアーティスト）。折りたたんで表示し、開いた棚
@@ -218,6 +224,12 @@ struct MusicView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .onChange(of: useFloatingTabBar) { _, floating in
+            // 浮遊型を離れる時に世代を進め、次に戻る時は
+            // TabViewを新しい世代で作り直す
+            // （floatingTabGenerationのコメント参照）
+            if !floating { floatingTabGeneration += 1 }
+        }
         .onChange(of: isPresented) { _, presented in
             if presented {
                 loadPersisted()
@@ -407,10 +419,17 @@ struct MusicView: View {
         )
     }
 
+    /// 詳細（プレイリスト／アルバム）は選択中のタブだけに出す。
+    /// 全タブに同じ詳細画面を入れると、同じ画面
+    /// （UIViewController）が複数のUITabで共有される形になり
+    /// 「cannot be shared between multiple UITab」で落ちる。
+    /// 他タブは自分のコンテンツのまま（見えていない）で、
+    /// タブを押した時点で詳細は閉じる（floatingTabSelection）
     @ViewBuilder
     private func floatingTabContent<Content: View>(
+        _ index: Int,
         @ViewBuilder _ content: () -> Content) -> some View {
-        if let openedList {
+        if let openedList, tab == index {
             listView(openedList)
         } else {
             content()
@@ -419,18 +438,21 @@ struct MusicView: View {
 
     private var floatingTabView: some View {
         TabView(selection: floatingTabSelection) {
-            floatingTabContent { homeView }
+            floatingTabContent(0) { homeView }
                 .tabItem { Label("ホーム", systemImage: "house") }
                 .tag(0)
-            floatingTabContent { searchView }
+            floatingTabContent(1) { searchView }
                 .tabItem { Label("探す", systemImage: "safari") }
                 .tag(1)
-            floatingTabContent { libraryView }
+            floatingTabContent(2) { libraryView }
                 .tabItem {
                     Label("ライブラリ", systemImage: "music.note.list")
                 }
                 .tag(2)
         }
+        // デザイン切替で作り直す時は新しい世代にする
+        // （floatingTabGenerationのコメント参照）
+        .id(floatingTabGeneration)
         // YTLite側はprimaryText（ダークでは白）。Musicは
         // 常時黒地のため白で揃える
         .tint(.white)
