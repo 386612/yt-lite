@@ -116,7 +116,7 @@ final class PlayerController: ObservableObject {
     var loopEnabled = false
     /// 次の動画を読み込んで0秒で停止しておく待機用プレーヤー
     /// （ショート用）。スクロールでその動画になったら、
-    /// アイテムごと本プレーヤーへ移してすぐ再生する。
+    /// 読み込み済みアセットから作り直してすぐ再生する。
     /// 待機中は再生しないので音は出ないが、念のためミュートする
     let standbyPlayer = AVPlayer()
     @Published private(set) var standbyVideoID: String?
@@ -652,8 +652,14 @@ final class PlayerController: ObservableObject {
             currentAttemptProxied = attempt.proxied
             currentStreamCandidate = attempt.candidate
             streamLoader = standbyLoader
-            // アイテムは1つのプレーヤーにしか付けられないため、
-            // 待機側から外してから本プレーヤーへ移す
+            // アイテムは1つのプレーヤーにしか付けられず、待機側
+            // から外して本プレーヤーへ移すと例外で落ちる実機報告が
+            // あったため、アイテム自体は移さない。読み込み済みの
+            // アセットから新しいアイテムを作り直す（アセット側の
+            // 取得済みデータは引き継がれる）
+            let freshItem = AVPlayerItem(asset: item.asset)
+            freshItem.preferredForwardBufferDuration = 3
+            applyQuality(to: freshItem, initial: true)
             standbyStatusObservation?.invalidate()
             standbyStatusObservation = nil
             standbyPlayer.pause()
@@ -666,8 +672,8 @@ final class PlayerController: ObservableObject {
             standbyReady = false
             let d = item.duration.seconds
             if d.isFinite { duration = d }
-            isLoading = item.status != .readyToPlay
-            attach(item: item, attempt: attempt,
+            isLoading = freshItem.status != .readyToPlay
+            attach(item: freshItem, attempt: attempt,
                    autoplay: autoplay, generation: generation)
             startSideTasks(resolution: resolution, videoID: videoID,
                            audioOnly: audioOnly)
