@@ -405,11 +405,7 @@ struct VideoListView: View {
                     }
                 }
                 .listStyle(.plain)
-                .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
-            .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
-            .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
-            .animation(.easeInOut(duration: 0.2), value: recordHistory)
-            .scrollContentBackground(.hidden)
+                .scrollContentBackground(.hidden)
                 .refreshable { await load() }
             }
         }
@@ -1502,6 +1498,10 @@ struct SettingsSheetView: View {
                 historySection
                 otherSection
             }
+            .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
+            .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
+            .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
+            .animation(.easeInOut(duration: 0.2), value: recordHistory)
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
             .tint(YTColor.blue)
