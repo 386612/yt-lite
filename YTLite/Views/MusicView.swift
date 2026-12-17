@@ -50,6 +50,11 @@ struct MusicView: View {
     @State private var suggestionTask: Task<Void, Never>?
 
     @State private var myPlaylists: [PlaylistItem] = []
+    /// 中身を確認して、曲が1件も取れなかったプレイリストと、
+    /// 確認済みのもの（開いても「曲を取得できませんでした」
+    /// になるものは非表示にする）
+    @State private var hiddenPlaylistIDs: Set<String> = []
+    @State private var checkedPlaylistIDs: Set<String> = []
     /// ライブラリの個人向け棚（いいねした曲／アルバム／
     /// 登録アーティスト）。Cookieログイン時のみ入る
     @State private var libraryShelves: [MusicShelf] = []
@@ -569,7 +574,7 @@ struct MusicView: View {
                        }) {
                         quickPicksSection
                     }
-                    if !myPlaylists.isEmpty {
+                    if !visibleMyPlaylists.isEmpty {
                         myPlaylistsShelf
                     }
                     ForEach(Array(shelves.enumerated()),
@@ -711,7 +716,7 @@ struct MusicView: View {
             .padding(.horizontal, 14)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(myPlaylists) { playlist in
+                    ForEach(visibleMyPlaylists) { playlist in
                         Button {
                             open(MusicItem(
                                 id: "VL\(playlist.id)",
@@ -1191,16 +1196,29 @@ struct MusicView: View {
 
     // MARK: - ライブラリ
 
-    /// ライブラリに表示するプレイリスト（曲が無いものは除く）
-    private var visibleLibraryPlaylists: [PlaylistItem] {
-        myPlaylists.filter { !isEmptyPlaylist($0) }
+    /// Musicに表示する自分のプレイリスト（ライブラリと
+    /// ホームの棚で共通）。空のものと、曲が1件も取れない
+    /// ものは除く。通常動画が混ざっていても、曲として
+    /// 取れる項目があれば表示する
+    private var visibleMyPlaylists: [PlaylistItem] {
+        myPlaylists.filter {
+            !isEmptyPlaylist($0)
+                && !hiddenPlaylistIDs.contains($0.id)
+        }
     }
 
-    /// 件数が0と明示されたプレイリストだけを空とみなす。
-    /// 件数不明（nil）は曲がある可能性を残して表示する
+    /// 件数が0と明示されたプレイリストを空とみなす。
+    /// それ以外は loadLibrary で中身を確認し、曲が1件も
+    /// 取れなかったものが hiddenPlaylistIDs に入る
     private func isEmptyPlaylist(_ playlist: PlaylistItem) -> Bool {
         guard let raw = playlist.videoCountText else { return false }
-        let text = raw.lowercased()
+        var normalized = raw
+        for (full, half) in zip("０１２３４５６７８９",
+                                "0123456789") {
+            normalized = normalized.replacingOccurrences(
+                of: String(full), with: String(half))
+        }
+        let text = normalized.lowercased()
             .filter { !$0.isWhitespace && $0 != "," }
         if text == "0" || text.contains("動画なし")
             || text.contains("曲なし")
@@ -1209,7 +1227,10 @@ struct MusicView: View {
             return true
         }
         // 「0本」「0曲」「0videos」等。10本等の途中にある0は除く
-        let units = ["本", "曲", "videos", "video", "songs", "song"]
+        let units = ["本の動画", "videos", "video", "songs",
+                     "song", "tracks", "track", "items",
+                     "item", "episodes", "episode",
+                     "本", "曲", "件", "個"]
         let chars = Array(text)
         for i in chars.indices where chars[i] == "0" {
             if i > 0, chars[i - 1].isNumber { continue }
@@ -1233,7 +1254,7 @@ struct MusicView: View {
                 ProgressView().tint(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 200)
-            } else if visibleLibraryPlaylists.isEmpty
+            } else if visibleMyPlaylists.isEmpty
                 && libraryShelves.isEmpty {
                 Text(Settings.isLoggedIn
                      ? "プレイリストがありません"
@@ -1246,13 +1267,13 @@ struct MusicView: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     // プレイリストを一番上に置く
-                    if !visibleLibraryPlaylists.isEmpty {
+                    if !visibleMyPlaylists.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
                             Text("プレイリスト")
                                 .font(.title3.bold())
                                 .padding(.horizontal, 14)
                                 .padding(.bottom, 6)
-                            ForEach(visibleLibraryPlaylists) { playlist in
+                            ForEach(visibleMyPlaylists) { playlist in
                                 HStack(spacing: 12) {
                                     Button {
                                         open(MusicItem(
@@ -2634,6 +2655,33 @@ struct MusicView: View {
                 browseID: "FEmusic_liked_videos",
                 title: "いいねした曲", tracks: liked.items)
         }
+        // プレイリストの中身を確認し、曲が1件も取れない
+        // もの（開いても「曲を取得できませんでした」になる
+        // ゲーム系等）は非表示にする。曲系の通常動画の
+        // ように曲として取れる項目があれば、通常動画が
+        // 混ざっていても表示する。一覧側の件数だけでは
+        // 取れるかどうか分からない（件数は取れている）ため、
+        // 件数0と明示されたもの以外は全部確認する。確認済み
+        // は保持し、プル更新時だけ再確認する。通信自体の
+        // 取得失敗時は決めつけず表示を残す（一時的な失敗で
+        // 消えたり出たりしないため）。Cookieが無いと非公開
+        // プレイリストの中身が取れず誤判定するため対象外
+        guard Settings.hasCookies else { return }
+        let unchecked = myPlaylists.filter {
+            !isEmptyPlaylist($0)
+                && (forceRefresh
+                    || !checkedPlaylistIDs.contains($0.id))
+        }
+        for playlist in unchecked {
+            guard let tracks = await api.tracksOptional(
+                browseID: "VL\(playlist.id)") else { continue }
+            checkedPlaylistIDs.insert(playlist.id)
+            if tracks.isEmpty {
+                hiddenPlaylistIDs.insert(playlist.id)
+            } else {
+                hiddenPlaylistIDs.remove(playlist.id)
+            }
+        }
     }
 }
 
@@ -3476,10 +3524,27 @@ struct MusicAPI {
     func tracks(browseID: String) async -> [MusicItem] {
         guard let json = try? await post(
             "browse", body: ["browseId": browseID]) else { return [] }
+        return Self.trackItems(in: json)
+    }
+
+    /// プレイリストの曲一覧。取得失敗時は nil（曲が1件も
+    /// 取れない空と区別する）。ライブラリの非表示判定用に
+    /// ゲスト再試行はせず、Cookie認証の結果だけを使う
+    /// （無効Cookieでゲスト取得になると非公開プレイリスト
+    /// が空に見えて誤って非表示になるため）
+    func tracksOptional(browseID: String) async -> [MusicItem]? {
+        guard let json = try? await performPost(
+            "browse", body: ["browseId": browseID],
+            authenticated: true) else { return nil }
+        return Self.trackItems(in: json)
+    }
+
+    private static func trackItems(
+        in json: [String: Any]) -> [MusicItem] {
         var items: [MusicItem] = []
         var seen = Set<String>()
-        Self.walk(json) { dict in
-            if let item = Self.listItem(dict),
+        walk(json) { dict in
+            if let item = listItem(dict),
                item.videoID != nil, !seen.contains(item.id) {
                 seen.insert(item.id)
                 items.append(item)
@@ -3675,6 +3740,12 @@ struct MusicAPI {
                 }
             }
         }
+        // 通常動画（曲でない長編等）の項目は
+        // navigationEndpoint が無く、videoId は
+        // playlistItemData 側にだけ入る（VM実測2026-12-17）。
+        // ここでは拾わず項目ごと除外する（曲として取れる
+        // 項目が1件も無いプレイリストはライブラリで
+        // 非表示になる）
         return (videoID, browseID)
     }
 

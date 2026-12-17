@@ -114,6 +114,24 @@ final class PlayerController: ObservableObject {
         InnerTube.StreamCandidate?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
+    /// 次の動画を読み込んで0秒で停止しておく待機用プレーヤー
+    /// （ショート用）。スクロールでその動画になったら、
+    /// アイテムごと本プレーヤーへ移してすぐ再生する。
+    /// 待機中は再生しないので音は出ないが、念のためミュートする
+    let standbyPlayer = AVPlayer()
+    @Published private(set) var standbyVideoID: String?
+    /// 待機アイテムがreadyToPlayで0秒目のフレームを表示できるか
+    @Published private(set) var standbyReady = false
+    private var standbyItem: AVPlayerItem?
+    private var standbyLoader: StreamProxyLoader?
+    private var standbyResolution: InnerTube.PlaybackResolution?
+    private var standbyAttempts:
+        [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
+    private var standbyStatusObservation: NSKeyValueObservation?
+    /// 準備完了／失敗の処理を済ませたアイテム（待機から引き継いだ
+    /// アイテムは既にreadyで、KVOと手動処理が二重に走り得るため）
+    private weak var readyHandledItem: AVPlayerItem?
+    private weak var failedHandledItem: AVPlayerItem?
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
     private var prefetched: [String: InnerTube.PlaybackResolution] = [:]
     /// 先読み・解決済み候補の取得時刻（再オープンの再利用期限判定）
@@ -145,9 +163,27 @@ final class PlayerController: ObservableObject {
     /// botフラグ対策で控えめに: 3秒待ってから（高速スワイプ時は
     /// 次の先読み/再生でキャンセル）、先読み同士は10秒以上空け、
     /// 直近にplayerリクエストを送っていたら見送る。
-    func prefetch(videoID: String, audioOnly: Bool = false) {
+    /// standby=true（ショートの次の動画）なら、解決後に
+    /// アイテムまで読み込んで0秒で停止しておく
+    func prefetch(videoID: String, audioOnly: Bool = false,
+                  standby: Bool = false) {
         let key = Self.prefetchKey(videoID: videoID,
                                    audioOnly: audioOnly)
+        if standby, !audioOnly {
+            if standbyVideoID == videoID { return }
+            // 前の待機はもう次ではないので捨てる
+            clearStandby()
+            // 解決済みならplayerリクエスト無しで待機アイテムを作れる
+            if let cached = prefetched[key],
+               let at = prefetchedAt[key],
+               Date().timeIntervalSince(at) < 600 {
+                createStandby(videoID: videoID, resolution: cached)
+                return
+            }
+            // 期限切れの解決結果は捨てて取り直す
+            prefetched[key] = nil
+            prefetchedAt[key] = nil
+        }
         // 先読み抑制OFF時は遅延・間隔ガードを外して即時先読みする
         let suppress = Settings.prefetchSuppressionEnabled
         guard prefetched[key] == nil,
@@ -179,13 +215,20 @@ final class PlayerController: ObservableObject {
                 }
                 self.prefetched[key] = resolution
                 self.prefetchedAt[key] = Date()
-                // 解決だけでなくマニフェスト→variant→初回セグメント
-                // まで温めておく（タップ時の往復を減らす）。
-                // ただし直接取得が使える間は中継キャッシュを使わない
-                // ので、温める通信が無駄になる。直接取得が弾かれて
-                // 中継優先の時だけ温める
-                if Self.directBlocked,
+                if standby, !audioOnly, !Task.isCancelled,
+                   self.currentVideoID != videoID,
+                   self.standbyVideoID == nil {
+                    // ショートの次の動画はアイテムまで読み込んで
+                    // 0秒で停止しておく（スクロール時にすぐ再生）
+                    self.createStandby(videoID: videoID,
+                                       resolution: resolution)
+                } else if Self.directBlocked,
                    let candidate = resolution.candidates.first {
+                    // 解決だけでなくマニフェスト→variant→初回セグメント
+                    // まで温めておく（タップ時の往復を減らす）。
+                    // ただし直接取得が使える間は中継キャッシュを使わない
+                    // ので、温める通信が無駄になる。直接取得が弾かれて
+                    // 中継優先の時だけ温める
                     StreamProxyLoader.warmUp(
                         url: candidate.url,
                         userAgent: candidate.userAgent,
@@ -194,6 +237,121 @@ final class PlayerController: ObservableObject {
             }
         }
     }
+    /// 解決済み候補から待機アイテムを作り、0秒で停止したまま
+    /// 読み込ませる。失敗したら待機を捨てるだけで、スクロール時に
+    /// 通常のloadが次の取得経路（中継等）で再生し直す
+    private func createStandby(
+        videoID: String,
+        resolution: InnerTube.PlaybackResolution) {
+        guard !resolution.candidates.isEmpty,
+              currentVideoID != videoID else { return }
+        clearStandby()
+        // 取得経路の試行順はloadと同じ（直接→中継）。
+        // 待機では先頭だけ試し、失敗時の切替は引き継ぎ後に行う
+        let attempts: [(candidate: InnerTube.StreamCandidate,
+                        proxied: Bool)] = Self.directBlocked
+            ? resolution.candidates.map { ($0, true) }
+            : resolution.candidates.flatMap {
+                candidate -> [(candidate: InnerTube.StreamCandidate,
+                               proxied: Bool)] in
+                [(candidate, false), (candidate, true)]
+            }
+        guard let attempt = attempts.first else { return }
+        let (item, loader) = makeItem(attempt: attempt, initial: true)
+        standbyVideoID = videoID
+        standbyReady = false
+        standbyItem = item
+        standbyLoader = loader
+        standbyResolution = resolution
+        standbyAttempts = attempts
+        standbyStatusObservation = item.observe(
+            \.status, options: [.new]
+        ) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, item === self.standbyItem else { return }
+                switch item.status {
+                case .readyToPlay:
+                    // 停止したまま初回セグメントまで読み込ませる。
+                    // prerollはHLSで例外になり得るため使わない
+                    self.standbyReady = true
+                case .failed:
+                    if !attempt.proxied {
+                        // 直接取得が弾かれた。次からは中継優先にする
+                        Self.directBlockedUntil =
+                            Date().addingTimeInterval(30 * 60)
+                    }
+                    self.clearStandby()
+                default:
+                    break
+                }
+            }
+        }
+        standbyPlayer.replaceCurrentItem(with: item)
+        standbyPlayer.pause()
+        // 既にreadyならKVOが来ない場合があるため手動でも拾う
+        if item.status == .readyToPlay {
+            standbyReady = true
+        }
+    }
+
+    private func clearStandby() {
+        standbyStatusObservation?.invalidate()
+        standbyStatusObservation = nil
+        standbyPlayer.pause()
+        standbyPlayer.replaceCurrentItem(with: nil)
+        standbyItem = nil
+        standbyLoader = nil
+        standbyResolution = nil
+        standbyAttempts = []
+        standbyVideoID = nil
+        standbyReady = false
+    }
+
+    /// 候補URLから再生アイテムを作る（直接取得／中継の切替込み）。
+    /// initial=true は開始直後の画質上限を掛ける（待機アイテム用。
+    /// 本プレーヤーのplaybackStartedに引きずられないため）
+    private func makeItem(
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        initial: Bool = false
+    ) -> (AVPlayerItem, StreamProxyLoader?) {
+        let asset: AVURLAsset
+        var loader: StreamProxyLoader?
+        if attempt.proxied {
+            // 直接取得が403等で弾かれた場合の受け皿。
+            // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
+            let proxyLoader = StreamProxyLoader()
+            proxyLoader.userAgent = attempt.candidate.userAgent
+            proxyLoader.gvsPoToken = attempt.candidate.gvsPoToken
+            proxyLoader.onStatus = { [weak self] status in
+                Task { @MainActor [weak self] in
+                    self?.lastLoaderStatus = status
+                }
+            }
+            loader = proxyLoader
+            asset = AVURLAsset(
+                url: StreamProxyLoader.proxied(attempt.candidate.url))
+            asset.resourceLoader.setDelegate(
+                proxyLoader, queue: StreamProxyLoader.queue)
+        } else {
+            asset = AVURLAsset(
+                url: StreamProxyLoader.appendingPoToken(
+                    attempt.candidate.url,
+                    token: attempt.candidate.gvsPoToken),
+                options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": [
+                        "User-Agent": attempt.candidate.userAgent,
+                    ],
+                ])
+        }
+        let item = AVPlayerItem(asset: asset)
+        // 開始直後は短めにして初回フレームを早くし、再生開始後に
+        // 長くして安定させる。1秒まで縮めた回は開始が悪化した
+        // （2.7秒→3.38秒）ため3秒へ戻す
+        item.preferredForwardBufferDuration = 3
+        applyQuality(to: item, initial: initial)
+        return (item, loader)
+    }
+
     private var endObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
 
@@ -201,6 +359,8 @@ final class PlayerController: ObservableObject {
         // バッファが十分になるまで待たず、最初のフレームで再生開始する
         // （trueだと開始が数秒遅れる。止まったらstall通知で再開する）
         player.automaticallyWaitsToMinimizeStalling = false
+        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
+        standbyPlayer.isMuted = true
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
@@ -470,6 +630,51 @@ final class PlayerController: ObservableObject {
         StreamProxyLoader.preconnect(manifestOnly: true)
         loadGeneration += 1
         let generation = loadGeneration
+        // 次の動画として読み込み済みなら、解決も読み込みも
+        // やり直さず待機アイテムを引き継いでそのまま再生する
+        if !audioOnly, standbyVideoID == videoID,
+           let item = standbyItem, let resolution = standbyResolution,
+           let attempt = standbyAttempts.first {
+            candidates = resolution.candidates
+            attempts = standbyAttempts
+            candidateIndex = 0
+            pendingResumeTime = 0
+            resolveTiming = resolution.timing
+            resolveFinishedAt = Date()
+            if let info = resolution.info {
+                qualities = info.qualities
+                captionTracks = info.captionTracks
+                premiereDate = info.premiereDate
+                isUpcoming = info.isUpcoming
+            }
+            tracking = resolution.tracking
+            trackingCPN = InnerTube.makeCPN()
+            currentAttemptProxied = attempt.proxied
+            currentStreamCandidate = attempt.candidate
+            streamLoader = standbyLoader
+            // アイテムは1つのプレーヤーにしか付けられないため、
+            // 待機側から外してから本プレーヤーへ移す
+            standbyStatusObservation?.invalidate()
+            standbyStatusObservation = nil
+            standbyPlayer.pause()
+            standbyPlayer.replaceCurrentItem(with: nil)
+            standbyItem = nil
+            standbyLoader = nil
+            standbyResolution = nil
+            standbyAttempts = []
+            standbyVideoID = nil
+            standbyReady = false
+            let d = item.duration.seconds
+            if d.isFinite { duration = d }
+            isLoading = item.status != .readyToPlay
+            attach(item: item, attempt: attempt,
+                   autoplay: autoplay, generation: generation)
+            startSideTasks(resolution: resolution, videoID: videoID,
+                           audioOnly: audioOnly)
+            return
+        }
+        // 別の動画を開いたら待機はもう次ではないので捨てる
+        if standbyVideoID != nil { clearStandby() }
         Task {
             // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
             let resolution: InnerTube.PlaybackResolution
@@ -539,32 +744,41 @@ final class PlayerController: ObservableObject {
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
             startCandidate(autoplay: autoplay, generation: generation)
-            if let info = resolution.info, !audioOnly,
-               Settings.captionsDefault, !info.captionTracks.isEmpty {
-                // 字幕デフォルトONなら日本語優先で自動選択
-                let track = info.captionTracks.first {
-                    $0.languageCode.hasPrefix("ja") && !$0.isAutoGenerated
-                } ?? info.captionTracks.first {
-                    $0.languageCode.hasPrefix("ja")
-                } ?? info.captionTracks.first
-                if let track { selectCaption(track) }
-            }
-            if sponsorBlockEnabled {
-                Task { [weak self] in
-                    // 初回セグメント取得と帯域・接続を取り合わないよう
-                    // 再生が実際に始まってから取る（最大2秒待ち）。
-                    // 準備完了（isLoading解除）時点では初回セグメント
-                    // 取得の最中なので、そこで始めると競合する
-                    for _ in 0..<20 {
-                        guard let self, self.currentVideoID == videoID else { return }
-                        if self.playbackStarted
-                            || self.errorMessage != nil { break }
-                        try? await Task.sleep(nanoseconds: 100_000_000)
-                    }
-                    let segments = await SponsorBlock.segments(videoID: videoID)
+            startSideTasks(resolution: resolution, videoID: videoID,
+                           audioOnly: audioOnly)
+        }
+    }
+
+    /// 再生開始後に走らせる字幕選択とSponsorBlock取得。
+    /// 再生開始より先にやるとマニフェスト取得と競合するため分ける
+    private func startSideTasks(
+        resolution: InnerTube.PlaybackResolution,
+        videoID: String, audioOnly: Bool) {
+        if let info = resolution.info, !audioOnly,
+           Settings.captionsDefault, !info.captionTracks.isEmpty {
+            // 字幕デフォルトONなら日本語優先で自動選択
+            let track = info.captionTracks.first {
+                $0.languageCode.hasPrefix("ja") && !$0.isAutoGenerated
+            } ?? info.captionTracks.first {
+                $0.languageCode.hasPrefix("ja")
+            } ?? info.captionTracks.first
+            if let track { selectCaption(track) }
+        }
+        if sponsorBlockEnabled {
+            Task { [weak self] in
+                // 初回セグメント取得と帯域・接続を取り合わないよう
+                // 再生が実際に始まってから取る（最大2秒待ち）。
+                // 準備完了（isLoading解除）時点では初回セグメント
+                // 取得の最中なので、そこで始めると競合する
+                for _ in 0..<20 {
                     guard let self, self.currentVideoID == videoID else { return }
-                    self.sponsorSegments = segments
+                    if self.playbackStarted
+                        || self.errorMessage != nil { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
                 }
+                let segments = await SponsorBlock.segments(videoID: videoID)
+                guard let self, self.currentVideoID == videoID else { return }
+                self.sponsorSegments = segments
             }
         }
     }
@@ -582,38 +796,19 @@ final class PlayerController: ObservableObject {
         let attempt = attempts[candidateIndex]
         currentAttemptProxied = attempt.proxied
         currentStreamCandidate = attempt.candidate
-        let asset: AVURLAsset
-        if attempt.proxied {
-            // 直接取得が403等で弾かれた場合の受け皿。
-            // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
-            let loader = StreamProxyLoader()
-            loader.userAgent = attempt.candidate.userAgent
-            loader.gvsPoToken = attempt.candidate.gvsPoToken
-            loader.onStatus = { [weak self] status in
-                Task { @MainActor [weak self] in
-                    self?.lastLoaderStatus = status
-                }
-            }
-            streamLoader = loader
-            asset = AVURLAsset(url: StreamProxyLoader.proxied(attempt.candidate.url))
-            asset.resourceLoader.setDelegate(loader, queue: StreamProxyLoader.queue)
-        } else {
-            streamLoader = nil
-            asset = AVURLAsset(
-                url: StreamProxyLoader.appendingPoToken(
-                    attempt.candidate.url, token: attempt.candidate.gvsPoToken),
-                options: [
-                    "AVURLAssetHTTPHeaderFieldsKey": [
-                        "User-Agent": attempt.candidate.userAgent,
-                    ],
-                ])
-        }
-        let item = AVPlayerItem(asset: asset)
-        // 開始直後は短めにして初回フレームを早くし、再生開始後に
-        // 長くして安定させる。1秒まで縮めた回は開始が悪化した
-        // （2.7秒→3.38秒）ため3秒へ戻す
-        item.preferredForwardBufferDuration = 3
-        applyQuality(to: item)
+        let (item, loader) = makeItem(attempt: attempt)
+        streamLoader = loader
+        attach(item: item, attempt: attempt,
+               autoplay: autoplay, generation: generation)
+    }
+
+    /// アイテムを本プレーヤーに付けて再生開始する。
+    /// 待機アイテムの引き継ぎでも同じ経路を通す（既にreadyなら
+    /// KVOが来ないため、その場で準備完了として扱う）
+    private func attach(
+        item: AVPlayerItem,
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        autoplay: Bool, generation: Int) {
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
@@ -621,76 +816,28 @@ final class PlayerController: ObservableObject {
                       item === self.player.currentItem else { return }
                 switch item.status {
                 case .readyToPlay:
-                    self.isLoading = false
-                    self.readyAt = Date()
-                    if !attempt.proxied {
-                        // 直接取得が通ったので中継優先の記憶を消す
-                        Self.directBlockedUntil = .distantPast
-                    }
-                    Settings.playbackDebug = String(
-                        format: "タップ→準備完了 %.2f秒（%@）/ 解決: %@",
-                        Date().timeIntervalSince(self.loadStartedAt),
-                        attempt.proxied ? "中継" : "直接",
-                        self.resolveTiming)
-                    self.errorMessage = nil
-                    if self.pendingResumeTime > 1 {
-                        // 取得経路の切替で頭に戻らないよう位置を復帰
-                        let resume = self.pendingResumeTime
-                        self.pendingResumeTime = 0
-                        self.seek(to: resume)
-                    }
-                    // playImmediatelyはアイテム準備前に呼ぶと開始要求が
-                    // 失われることがある（automaticallyWaits=false時）。
-                    // 準備完了時点で再生意図があれば確実に開始する
-                    if self.wantsToPlay, self.player.rate == 0 {
-                        self.play()
-                    }
-                    // ビットレート上限とバッファ拡大は再生開始から
-                    // 少し置いてから。準備完了直後に上限を外すと
-                    // 高variantへの切替が初回表示前に走り、取得済みの
-                    // 低variantセグメントを捨てて取り直しになり得る
-                    self.uncapTask?.cancel()
-                    self.uncapTask = Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        guard let self, !Task.isCancelled,
-                              generation == self.loadGeneration,
-                              item === self.player.currentItem else { return }
-                        if self.selectedQualityHeight == nil {
-                            item.preferredPeakBitRate = 0
-                            item.preferredMaximumResolution = .zero
-                        }
-                        item.preferredForwardBufferDuration = 10
-                    }
+                    self.handleItemReady(item: item, attempt: attempt,
+                                         generation: generation)
                 case .failed:
-                    if !attempt.proxied {
-                        // 直接取得が弾かれた（403等）。次からは
-                        // 30分中継優先にして失敗待ちを繰り返さない
-                        Self.directBlockedUntil =
-                            Date().addingTimeInterval(30 * 60)
-                    }
-                    if self.currentTime > 1 {
-                        self.pendingResumeTime = self.currentTime
-                    }
-                    self.candidateIndex += 1
-                    if self.candidateIndex < self.attempts.count {
-                        self.startCandidate(autoplay: autoplay, generation: generation)
-                    } else {
-                        self.isLoading = false
-                        self.isBuffering = false
-                        let nsError = item.error as NSError?
-                        self.errorMessage = "再生エラー: "
-                            + (item.error?.localizedDescription ?? "不明")
-                            + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
-                            + (self.lastLoaderStatus.isEmpty
-                               ? "" : " / 取得: \(self.lastLoaderStatus)")
-                    }
+                    self.handleItemFailed(item: item, attempt: attempt,
+                                          autoplay: autoplay,
+                                          generation: generation)
                 default:
                     break
                 }
             }
         }
         player.replaceCurrentItem(with: item)
-        if autoplay, wantsToPlay { play() }
+        if item.status == .readyToPlay {
+            handleItemReady(item: item, attempt: attempt,
+                            generation: generation)
+        } else if item.status == .failed {
+            handleItemFailed(item: item, attempt: attempt,
+                             autoplay: autoplay, generation: generation)
+            return
+        } else if autoplay, wantsToPlay {
+            play()
+        }
         // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
         // 最初の読み込みなら表示しない（refreshBuffering側で判定）
         refreshBuffering()
@@ -718,6 +865,84 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    private func handleItemReady(
+        item: AVPlayerItem,
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        generation: Int) {
+        guard readyHandledItem !== item else { return }
+        readyHandledItem = item
+        isLoading = false
+        readyAt = Date()
+        if !attempt.proxied {
+            // 直接取得が通ったので中継優先の記憶を消す
+            Self.directBlockedUntil = .distantPast
+        }
+        Settings.playbackDebug = String(
+            format: "タップ→準備完了 %.2f秒（%@）/ 解決: %@",
+            Date().timeIntervalSince(loadStartedAt),
+            attempt.proxied ? "中継" : "直接",
+            resolveTiming)
+        errorMessage = nil
+        if pendingResumeTime > 1 {
+            // 取得経路の切替で頭に戻らないよう位置を復帰
+            let resume = pendingResumeTime
+            pendingResumeTime = 0
+            seek(to: resume)
+        }
+        // playImmediatelyはアイテム準備前に呼ぶと開始要求が
+        // 失われることがある（automaticallyWaits=false時）。
+        // 準備完了時点で再生意図があれば確実に開始する
+        if wantsToPlay, player.rate == 0 {
+            play()
+        }
+        // ビットレート上限とバッファ拡大は再生開始から
+        // 少し置いてから。準備完了直後に上限を外すと
+        // 高variantへの切替が初回表示前に走り、取得済みの
+        // 低variantセグメントを捨てて取り直しになり得る
+        uncapTask?.cancel()
+        uncapTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration,
+                  item === self.player.currentItem else { return }
+            if self.selectedQualityHeight == nil {
+                item.preferredPeakBitRate = 0
+                item.preferredMaximumResolution = .zero
+            }
+            item.preferredForwardBufferDuration = 10
+        }
+    }
+
+    private func handleItemFailed(
+        item: AVPlayerItem,
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        autoplay: Bool, generation: Int) {
+        guard failedHandledItem !== item else { return }
+        failedHandledItem = item
+        if !attempt.proxied {
+            // 直接取得が弾かれた（403等）。次からは
+            // 30分中継優先にして失敗待ちを繰り返さない
+            Self.directBlockedUntil =
+                Date().addingTimeInterval(30 * 60)
+        }
+        if currentTime > 1 {
+            pendingResumeTime = currentTime
+        }
+        candidateIndex += 1
+        if candidateIndex < attempts.count {
+            startCandidate(autoplay: autoplay, generation: generation)
+        } else {
+            isLoading = false
+            isBuffering = false
+            let nsError = item.error as NSError?
+            errorMessage = "再生エラー: "
+                + (item.error?.localizedDescription ?? "不明")
+                + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
+                + (lastLoaderStatus.isEmpty
+                   ? "" : " / 取得: \(lastLoaderStatus)")
+        }
+    }
+
     func setQuality(height: Int?) {
         selectedQualityHeight = height
         if let item = player.currentItem {
@@ -725,7 +950,8 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func applyQuality(to item: AVPlayerItem) {
+    private func applyQuality(to item: AVPlayerItem,
+                              initial: Bool = false) {
         if let height = selectedQualityHeight {
             item.preferredMaximumResolution = CGSize(
                 width: CGFloat(height) * 16.0 / 9.0, height: CGFloat(height))
@@ -748,7 +974,7 @@ final class PlayerController: ObservableObject {
             // 自体を小さくする（実測: 解決0.63秒/準備完了1.55秒・直接）。
             // ショート（sponsorBlockEnabled=false）は短く、画質が上がる前に終わる
             // ため絞らない
-            if self.playbackStarted {
+            if self.playbackStarted && !initial {
                 item.preferredMaximumResolution = .zero
                 item.preferredPeakBitRate = 0
             } else {
@@ -830,6 +1056,7 @@ final class PlayerController: ObservableObject {
         flushWatchHistory()
         loadGeneration += 1
         prefetchTask?.cancel()
+        clearStandby()
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -1147,6 +1374,8 @@ final class PlayerController: ObservableObject {
         flushWatchHistory()
         wantsToPlay = false
         loadGeneration += 1
+        prefetchTask?.cancel()
+        clearStandby()
         statusObservation?.invalidate()
         statusObservation = nil
         candidates = []

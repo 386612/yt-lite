@@ -70,11 +70,24 @@ final class ImageCache {
             // maxresdefault が無い動画（404や120x90の代替画像）では
             // sddefault→hqdefault へ順に落とす
             var urls = [url]
-            if url.absoluteString.contains("oardefault") {
+            if url.absoluteString.contains("/oar1.jpg") {
+                // ショート開始フレームが無い動画はカバー→横長へ落とす。
+                // 置換はファイル名部分だけ（動画IDに同文字列が
+                // 含まれても壊さないため）
+                for name in ["oardefault", "maxresdefault",
+                             "sddefault", "hqdefault"] {
+                    if let fallback = URL(string: url.absoluteString
+                        .replacingOccurrences(of: "/oar1.jpg",
+                                              with: "/\(name).jpg")) {
+                        urls.append(fallback)
+                    }
+                }
+            } else if url.absoluteString.contains("/oardefault.jpg") {
                 // ショート用縦長サムネイルが無い動画は横長へ落とす
                 for name in ["maxresdefault", "sddefault", "hqdefault"] {
                     if let fallback = URL(string: url.absoluteString
-                        .replacingOccurrences(of: "oardefault", with: name)) {
+                        .replacingOccurrences(of: "/oardefault.jpg",
+                                              with: "/\(name).jpg")) {
                         urls.append(fallback)
                     }
                 }
@@ -111,6 +124,7 @@ final class ImageCache {
                       let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else { continue }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
                 if (candidate.absoluteString.contains("maxresdefault")
+                        || candidate.absoluteString.contains("/oar1.jpg")
                         || candidate.absoluteString.contains("oardefault")),
                    decoded.size.width < 320 { continue }
                 image = decoded

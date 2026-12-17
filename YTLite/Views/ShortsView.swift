@@ -214,17 +214,20 @@ struct ShortsView: View {
         isLoading = false
     }
 
-    /// 次の1件だけストリーム＋サムネイルを事前解決する。
+    /// 次の1件だけ読み込んで0秒で再生停止しておく
+    /// （スクロール時にすぐ再生できる形。凌の指示）。
     /// 以前は4件並行でplayerリクエストが飛び、botフラグの
-    /// 原因になった可能性があるため絞った。
+    /// 原因になった可能性があるため1件に絞り、解決の
+    /// bot対策ガード（遅延・間隔）はprefetch側のまま使う。
     private func prefetchNext(after id: String) {
         guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
         for next in shorts.dropFirst(index + 1).prefix(1) {
-            player.prefetch(videoID: next.id)
+            player.prefetch(videoID: next.id, standby: true)
             // ショート項目はチャンネル情報を持たないので先に解決しておく
             AvatarStore.shared.request(videoID: next.id,
                                        channelID: next.channelID)
-            if let url = next.thumbnailURL {
+            // 静止画はカバーではなく開始フレームを先に取っておく
+            if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
                 Task { _ = await ImageCache.shared.image(for: url) }
             }
         }
@@ -322,13 +325,16 @@ private struct ShortPageView: View {
         ZStack {
             Color.black
 
-            // サムネイルを常時下に敷き、この動画の再生が始まるまで
-            // 前の動画のフレームが見えないようにする。
-            // 映像はサムネイルのoverlayとして同じ枠に重ねる
+            // 開始フレームの静止画を常時下に敷き、この動画の再生が
+            // 始まるまで前の動画のフレームが見えないようにする。
+            // カバー画像だと0秒目と絵が違い、差し替えで跳ねて見える。
+            // 映像は静止画のoverlayとして同じ枠に重ねる
             // （別々に配置すると差し替え時に中心がずれて
             // 再生開始の瞬間にガタッと動いて見える）
             GeometryReader { geo in
-                CachedImage(url: short.thumbnailURL)
+                CachedImage(url: ITParse.shortsFirstFrameURL(
+                                videoID: short.id)
+                            ?? short.thumbnailURL)
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
                     .overlay {
@@ -339,6 +345,15 @@ private struct ShortPageView: View {
                             // （overlay任せだと映像側の寸法がずれ、
                             // 再生開始の瞬間に位置が跳んで見える）
                             PlayerLayerView(player: player.player,
+                                            zoomed: true)
+                                .frame(width: geo.size.width,
+                                       height: geo.size.height)
+                        } else if player.standbyVideoID == short.id,
+                                  player.standbyReady {
+                            // 次の動画は読み込み済みで0秒停止中。
+                            // スクロールで覗いた時も静止画ではなく
+                            // 実際の0秒目フレームを見せる
+                            PlayerLayerView(player: player.standbyPlayer,
                                             zoomed: true)
                                 .frame(width: geo.size.width,
                                        height: geo.size.height)

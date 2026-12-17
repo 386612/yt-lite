@@ -596,6 +596,15 @@ enum ITParse {
         URL(string: "https://i.ytimg.com/vi/\(videoID)/oardefault.jpg")
     }
 
+    /// ショート再生開始前の静止画用。oar1は縦長の開始付近
+    /// フレームで、カバー画像（oardefault）より0秒目に近いため、
+    /// スワイプで次が覗いた時や再生開始の差し替えで絵が跳ねにくい。
+    /// 無い動画は取得側がoardefault→横長へ落とす
+    /// （ImageCacheのフォールバック）
+    static func shortsFirstFrameURL(videoID: String) -> URL? {
+        URL(string: "https://i.ytimg.com/vi/\(videoID)/oar1.jpg")
+    }
+
     /// "12:34" / "1:02:03" -> 秒
     static func parseDurationText(_ text: String?) -> Int? {
         guard let text else { return nil }
@@ -1977,24 +1986,125 @@ extension ITParse {
     /// lockup / TV文脈の tileRenderer）
     static func playlists(in json: JDict) -> [PlaylistItem] {
         var result: [PlaylistItem] = []
-        var seen = Set<String>()
+        var indexByID: [String: Int] = [:]
         // browseId 形式（VLPL…）で来ても素のID（PL…）に揃える。
         // 保存先指定など playlistId として使う箇所があるため
         func normalized(_ id: String) -> String {
             id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
         }
+        // 同じプレイリストが複数の形式（lockup／renderer／tile）で
+        // 返ることがあり、件数が片方にしか入っていない場合がある。
+        // 先勝ちで捨てると件数不明のまま空判定できなくなるため、
+        // 欠けている項目だけ後から補う
+        func add(_ item: PlaylistItem) {
+            if let index = indexByID[item.id] {
+                if result[index].title.isEmpty {
+                    result[index].title = item.title
+                }
+                if result[index].videoCountText == nil {
+                    result[index].videoCountText = item.videoCountText
+                }
+                if result[index].thumbnailURL == nil {
+                    result[index].thumbnailURL = item.thumbnailURL
+                }
+            } else {
+                indexByID[item.id] = result.count
+                result.append(item)
+            }
+        }
+        // 「12 本の動画」「0曲」等の件数表現だけを抜き出す。
+        // 数と単位が別々の部品に分かれている形式もあるため、
+        // 呼び出し側で部品を結合してから渡す
+        func countPhrase(in raw: String?) -> String? {
+            guard var text = raw else { return nil }
+            for (full, half) in zip("０１２３４５６７８９",
+                                    "0123456789") {
+                text = text.replacingOccurrences(
+                    of: String(full), with: String(half))
+            }
+            let lower = text.lowercased()
+            if lower.contains("動画なし") || lower.contains("曲なし")
+                || lower.contains("no videos")
+                || lower.contains("no songs") {
+                return text
+            }
+            let units = ["本の動画", "videos", "video", "songs",
+                         "song", "tracks", "track", "items",
+                         "item", "episodes", "episode",
+                         "本", "曲", "件", "個"]
+            let chars = Array(lower)
+            for i in chars.indices where chars[i].isNumber {
+                if i > 0, chars[i - 1].isNumber
+                    || chars[i - 1] == "," { continue }
+                var j = i
+                while j < chars.count,
+                      chars[j].isNumber || chars[j] == "," {
+                    j += 1
+                }
+                var k = j
+                while k < chars.count, chars[k] == " " { k += 1 }
+                guard k < chars.count else { continue }
+                let rest = String(chars[k...])
+                if let unit = units.first(
+                    where: { rest.hasPrefix($0) }) {
+                    return String(chars[i..<j]) + unit
+                }
+            }
+            let trimmed = text.trimmingCharacters(
+                in: .whitespaces)
+            if !trimmed.isEmpty,
+               trimmed.allSatisfy({ $0.isNumber || $0 == "," }) {
+                return trimmed
+            }
+            return nil
+        }
+        // サムネイルのバッジ／オーバーレイに入る件数。
+        // lockup形式では件数はメタ行ではなく
+        // collectionThumbnail のバッジ（「12 本の動画」等）側に
+        // 入るため、メタ行だけ見ていると件数不明になる
+        func badgeCountText(in node: Any?) -> String? {
+            var found: String?
+            walk(node) { d in
+                guard found == nil else { return }
+                if let badge = dict(d["thumbnailBadgeViewModel"]),
+                   let phrase = countPhrase(
+                       in: text(badge["text"])) {
+                    found = phrase
+                } else if let overlay = dict(
+                    d["thumbnailOverlayTimeStatusRenderer"]),
+                    let phrase = countPhrase(
+                        in: text(overlay["text"])) {
+                    found = phrase
+                }
+            }
+            return found
+        }
+        // メタ行の部品テキストを結合して件数を拾う
+        // （数と単位が別部品の形式に対応）
+        func metadataCountText(in node: Any?) -> String? {
+            var parts: [String] = []
+            walk(node) { d in
+                if let t = text(d["text"]) ?? text(d["simpleText"]),
+                   !parts.contains(t) {
+                    parts.append(t)
+                }
+            }
+            return countPhrase(in: parts.joined(separator: " "))
+        }
         walk(json) { d in
             for key in ["gridPlaylistRenderer", "playlistRenderer"] {
                 guard let r = dict(d[key]),
                       let rawID = string(r["playlistId"]) else { continue }
-                let playlistID = normalized(rawID)
-                guard !seen.contains(playlistID) else { continue }
-                seen.insert(playlistID)
-                result.append(PlaylistItem(
-                    id: playlistID,
+                let numericCount = (r["videoCount"] as? Int)
+                    .map { String($0) } ?? string(r["videoCount"])
+                add(PlaylistItem(
+                    id: normalized(rawID),
                     title: text(r["title"]) ?? "",
-                    videoCountText: text(r["videoCountShortText"])
-                        ?? text(r["videoCountText"]),
+                    videoCountText: countPhrase(
+                        in: text(r["videoCountShortText"]))
+                        ?? countPhrase(in: text(r["videoCountText"]))
+                        ?? countPhrase(in: numericCount)
+                        ?? badgeCountText(in: r["thumbnailOverlays"]),
                     thumbnailURL: imageURL(r["thumbnail"])
                         ?? imageURL(findValue(in: r["thumbnails"], key: "thumbnails"))
                 ))
@@ -2003,28 +2113,17 @@ extension ITParse {
                let contentType = string(lockup["contentType"]),
                contentType.contains("PLAYLIST"),
                let rawID = string(lockup["contentId"]) {
-                let playlistID = normalized(rawID)
-                if !seen.contains(playlistID) {
-                    seen.insert(playlistID)
-                    let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
-                    // 件数はメタ行の部品（「12 本の動画」等）から拾う。
-                    // 空プレイリストの判定に使う
-                    var countText: String?
-                    walk(metadata?["metadata"]) { d in
-                        guard countText == nil,
-                              let t = text(d["text"]),
-                              t.contains("本") || t.contains("曲")
-                        else { return }
-                        countText = t
-                    }
-                    result.append(PlaylistItem(
-                        id: playlistID,
-                        title: text(metadata?["title"]) ?? "",
-                        videoCountText: countText,
-                        thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
-                                                          key: "image"))
-                    ))
-                }
+                let metadata = dict(dict(lockup["metadata"])?["lockupMetadataViewModel"])
+                add(PlaylistItem(
+                    id: normalized(rawID),
+                    title: text(metadata?["title"]) ?? "",
+                    videoCountText: badgeCountText(
+                        in: lockup["contentImage"])
+                        ?? metadataCountText(
+                            in: metadata?["metadata"]),
+                    thumbnailURL: imageURL(findValue(in: lockup["contentImage"],
+                                                      key: "image"))
+                ))
             }
             // TVHTML5 文脈（OAuthログイン時のライブラリ等）は
             // tileRenderer で返る。以前は拾えず空になっていた
@@ -2032,27 +2131,18 @@ extension ITParse {
                let contentType = string(tile["contentType"]),
                contentType.contains("PLAYLIST"),
                let rawID = string(tile["contentId"]) {
-                let playlistID = normalized(rawID)
-                if !seen.contains(playlistID) {
-                    seen.insert(playlistID)
-                    let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
-                    var countText: String?
-                    walk(metadata?["lines"]) { line in
-                        guard countText == nil,
-                              let t = text(line["simpleText"])
-                                ?? text(line["text"]),
-                              t.contains("本") || t.contains("曲")
-                        else { return }
-                        countText = t
-                    }
-                    result.append(PlaylistItem(
-                        id: playlistID,
-                        title: text(metadata?["title"]) ?? "",
-                        videoCountText: countText,
-                        thumbnailURL: imageURL(findValue(in: tile["header"],
-                                                          key: "thumbnail"))
-                    ))
-                }
+                let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
+                let header = dict(dict(tile["header"])?["tileHeaderRenderer"])
+                add(PlaylistItem(
+                    id: normalized(rawID),
+                    title: text(metadata?["title"]) ?? "",
+                    videoCountText: badgeCountText(
+                        in: header?["thumbnailOverlays"])
+                        ?? metadataCountText(
+                            in: metadata?["lines"]),
+                    thumbnailURL: imageURL(findValue(in: tile["header"],
+                                                      key: "thumbnail"))
+                ))
             }
         }
         return result
