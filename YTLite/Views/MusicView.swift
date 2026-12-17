@@ -22,11 +22,17 @@ struct MusicView: View {
 
     @State private var tab = 0 // 0=ホーム 1=探す 2=ライブラリ
     @State private var shelves: [MusicShelf] = []
-    /// ホーム下部に追加する棚（トップソング／新着リリース）。
-    /// 公式ホームの棚を表示した後、検索経由で後から足す
-    /// （最初の表示を遅らせないため）
+    /// ホーム下部の追加棚（トップソング／新着リリース／
+    /// 人気のアーティスト）。折りたたんで表示し、開いた棚
+    /// だけを検索経由で取得する（開かなければ通信しない）。
+    /// 取得済みの棚は保持し、再度開いても取り直さない
     @State private var extraShelves: [MusicShelf] = []
-    @State private var isLoadingExtraHome = false
+    @State private var expandedExtraShelfTitles: Set<String> = []
+    @State private var loadingExtraShelfTitles: Set<String> = []
+    @State private var extraShelfErrors: [String: String] = [:]
+    /// ホームの公式棚で開いているもの。自分のプレイリストと
+    /// クイックピック以外は最初は見出しだけの折りたたみにする
+    @State private var expandedHomeShelfKeys: Set<String> = []
     @State private var isLoadingHome = false
     @State private var homeError: String?
     @State private var didLoadHome = false
@@ -466,7 +472,6 @@ struct MusicView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     greetingHeader
-                    moodChips
                     // 個人向けホームに本物のクイックピック棚が
                     // ある時は、合成したものと重ねない
                     if !quickPicks.isEmpty,
@@ -481,18 +486,16 @@ struct MusicView: View {
                     }
                     ForEach(Array(shelves.enumerated()),
                             id: \.offset) { index, shelf in
-                        shelfSection(shelf, large: index == 0)
+                        // 自分のプレイリスト（上）とクイック
+                        // ピック以外は折りたたみ表示にする。
+                        // 公式棚は取得済みなので、開閉で通信は
+                        // 増えない（カード表示だけ止める）
+                        shelfSection(
+                            shelf, large: index == 0,
+                            collapsible: !isQuickPicksShelf(shelf))
                     }
-                    ForEach(extraShelves) { shelf in
-                        shelfSection(shelf, large: false)
-                    }
-                    if isLoadingExtraHome {
-                        HStack(spacing: 10) {
-                            ProgressView().tint(.white)
-                            Text("もっと読み込み中…")
-                                .font(.footnote).foregroundColor(.gray)
-                        }
-                        .padding(.horizontal, 14)
+                    ForEach(extraShelfSpecs) { spec in
+                        extraShelfSection(spec)
                     }
                 }
                 .padding(.vertical, 14)
@@ -519,6 +522,12 @@ struct MusicView: View {
 
     private var quickPicks: [MusicItem] {
         Array(homeSongs.prefix(6))
+    }
+
+    /// 公式ホーム側のクイックピック棚か（折りたたみの例外）
+    private func isQuickPicksShelf(_ shelf: MusicShelf) -> Bool {
+        shelf.title.contains("クイック")
+            || shelf.title.contains("Quick")
     }
 
     private var greetingHeader: some View {
@@ -656,22 +665,64 @@ struct MusicView: View {
     }
 
     /// 棚1つ分。見出しの右に、その棚の曲だけを再生／
-    /// シャッフル再生するボタンを置く（曲が無い棚では出さない）
+    /// シャッフル再生するボタンを置く（曲が無い棚では出さない）。
+    /// collapsibleの棚（ホームの公式棚）は最初は見出しだけを
+    /// 出し、見出しタップで開閉する。ライブラリの個人向け棚は
+    /// 従来通り開いたまま
     private func shelfSection(_ shelf: MusicShelf,
-                              large: Bool) -> some View {
+                              large: Bool,
+                              collapsible: Bool = false)
+        -> some View {
         let songs = shelf.items.filter { $0.videoID != nil }
+        // 同名の棚が並んでも別々に開閉できるよう、先頭の
+        // 項目まで含めてキーにする
+        let key = shelf.title + "|"
+            + (shelf.items.first?.id ?? "")
+        let expanded = !collapsible
+            || expandedHomeShelfKeys.contains(key)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(shelf.title)
-                        .font(.title3.bold())
-                        .lineLimit(2)
-                    Text("\(shelf.items.count)件")
-                        .font(.caption)
-                        .foregroundColor(.gray)
+                if collapsible {
+                    Button {
+                        if expanded {
+                            expandedHomeShelfKeys.remove(key)
+                        } else {
+                            expandedHomeShelfKeys.insert(key)
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading,
+                                   spacing: 2) {
+                                Text(shelf.title)
+                                    .font(.title3.bold())
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(
+                                        .leading)
+                                Text("\(shelf.items.count)件")
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.subheadline.bold())
+                                .foregroundColor(.gray)
+                                .rotationEffect(
+                                    .degrees(expanded ? 180 : 0))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(shelf.title)
+                            .font(.title3.bold())
+                            .lineLimit(2)
+                        Text("\(shelf.items.count)件")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
                 }
                 Spacer()
-                if !songs.isEmpty {
+                if expanded, !songs.isEmpty {
                     Button {
                         playQueue(songs, startAt: 0)
                     } label: {
@@ -701,15 +752,167 @@ struct MusicView: View {
                 }
             }
             .padding(.horizontal, 14)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(shelf.items) { item in
-                        shelfCard(item, in: shelf.items,
-                                  size: large ? 168 : 150)
+            if expanded {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(shelf.items) { item in
+                            shelfCard(item, in: shelf.items,
+                                      size: large ? 168 : 150)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: expanded)
+    }
+
+    /// 追加棚の定義（見出し・検索語・曲だけに絞るか）。
+    /// 公式ホームに同名の棚があるものは重ねない
+    private struct ExtraShelfSpec: Identifiable {
+        let title: String
+        let query: String
+        let songsOnly: Bool
+        var id: String { title }
+    }
+
+    private var extraShelfSpecs: [ExtraShelfSpec] {
+        [
+            ExtraShelfSpec(title: "日本のトップソング",
+                           query: "日本のトップソング",
+                           songsOnly: true),
+            ExtraShelfSpec(title: "新着リリース",
+                           query: "最新リリース アルバム",
+                           songsOnly: false),
+            ExtraShelfSpec(title: "人気のアーティスト",
+                           query: "人気 アーティスト",
+                           songsOnly: false),
+        ].filter { spec in
+            !shelves.contains(where: { $0.title == spec.title })
+        }
+    }
+
+    /// 追加棚1つ分。最初は見出しだけの折りたたみで、
+    /// 開いた時に初めて取得する。取得済みなら通信なしで開く
+    private func extraShelfSection(
+        _ spec: ExtraShelfSpec) -> some View {
+        let shelf = extraShelves.first {
+            $0.title == spec.title
+        }
+        let expanded = expandedExtraShelfTitles
+            .contains(spec.title)
+        let songs = shelf?.items.filter {
+            $0.videoID != nil
+        } ?? []
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Button {
+                    toggleExtraShelf(spec)
+                } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(spec.title)
+                                .font(.title3.bold())
+                                .lineLimit(2)
+                            if let shelf {
+                                Text("\(shelf.items.count)件")
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.subheadline.bold())
+                            .foregroundColor(.gray)
+                            .rotationEffect(
+                                .degrees(expanded ? 180 : 0))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                if expanded, !songs.isEmpty {
+                    Button {
+                        playQueue(songs, startAt: 0)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(.black)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    if songs.count > 1 {
+                        Button {
+                            shuffleOn = true
+                            playQueue(songs,
+                                      startAt: Int.random(
+                                        in: 0..<songs.count))
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 34)
+                                .background(Color(white: 0.18))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 14)
             }
+            .padding(.horizontal, 14)
+            if expanded {
+                if let shelf {
+                    ScrollView(.horizontal,
+                               showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 14) {
+                            ForEach(shelf.items) { item in
+                                shelfCard(item, in: shelf.items,
+                                          size: 150)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                } else if loadingExtraShelfTitles
+                    .contains(spec.title) {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text("読み込み中…")
+                            .font(.footnote)
+                            .foregroundColor(.gray)
+                    }
+                    .padding(.horizontal, 14)
+                } else {
+                    HStack(spacing: 12) {
+                        Text(extraShelfErrors[spec.title]
+                             ?? "取得できませんでした")
+                            .font(.footnote)
+                            .foregroundColor(.gray)
+                        Button("再試行") {
+                            Task {
+                                await loadExtraShelf(spec)
+                            }
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 14)
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: expanded)
+    }
+
+    private func toggleExtraShelf(_ spec: ExtraShelfSpec) {
+        if expandedExtraShelfTitles.contains(spec.title) {
+            expandedExtraShelfTitles.remove(spec.title)
+            return
+        }
+        expandedExtraShelfTitles.insert(spec.title)
+        // 未取得の棚だけ、開いたこのタイミングで取得する
+        if !extraShelves.contains(where: {
+            $0.title == spec.title
+        }) {
+            Task { await loadExtraShelf(spec) }
         }
     }
 
@@ -1772,36 +1975,6 @@ struct MusicView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var moodChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(["リラックス", "集中", "ワークアウト", "睡眠",
-                         "ドライブ", "パーティー", "最新ヒット",
-                         "邦楽", "洋楽", "K-POP", "アニメ", "ロック",
-                         "ジャズ", "クラシック", "ヒップホップ",
-                         "EDM", "アコースティック", "ピアノ",
-                         "勉強", "朝", "夜"],
-                        id: \.self) { mood in
-                    Button {
-                        query = mood
-                        tab = 1
-                        Task { await runSearch() }
-                    } label: {
-                        Text(mood)
-                            .font(.subheadline.bold())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.white.opacity(0.12))
-                            .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 14)
-        }
-    }
-
     private func showToast(_ message: String) {
         toast = message
         Task {
@@ -2187,60 +2360,55 @@ struct MusicView: View {
         }
         isLoadingHome = false
         guard !shelves.isEmpty else { return }
-        // 追加棚と自分のプレイリストは、公式ホームの棚を
-        // 出した後に裏で足す（最初の表示を遅らせない）
-        Task { await loadExtraHome() }
+        // 追加棚は折りたたみ表示で、開いた時だけ取得する
+        // （ホーム表示だけでは追加棚の通信をしない）
         if Settings.isLoggedIn, myPlaylists.isEmpty {
             Task { await loadLibrary() }
         }
     }
 
-    /// ホーム下部の追加棚。公式ホーム（ゲスト）だけだと
-    /// 棚が少なく単調なため、検索経由でトップソングと
-    /// 新着リリースを足す。1棚ずつ届いた順に表示する
-    private func loadExtraHome() async {
-        guard !isLoadingExtraHome else { return }
-        isLoadingExtraHome = true
-        defer { isLoadingExtraHome = false }
-        // (見出し, 検索語, 曲だけに絞るか)
-        let queries: [(String, String, Bool)] = [
-            ("日本のトップソング", "日本のトップソング", true),
-            ("新着リリース", "最新リリース アルバム", false),
-            ("人気のアーティスト", "人気 アーティスト", false),
-        ]
-        var fetched: [MusicShelf] = []
-        for (title, query, songsOnly) in queries {
-            // 公式ホームに同名の棚があれば重ねない
-            if shelves.contains(where: { $0.title == title }) {
-                continue
-            }
-            guard let items = try? await api.search(query),
-                  !items.isEmpty else { continue }
-            let chosen: [MusicItem]
-            if songsOnly {
-                let songs = items.filter { $0.videoID != nil }
-                chosen = songs.count >= 4 ? songs : items
-            } else if title == "新着リリース" {
-                // アルバム／シングル（browse側）を優先する
-                let albums = items.filter { $0.videoID == nil }
-                chosen = albums.count >= 4 ? albums : items
-            } else {
-                let artists = items.filter {
-                    $0.videoID == nil
-                        && $0.subtitle.contains("アーティスト")
-                }
-                chosen = artists.count >= 4 ? artists : items
-            }
-            var seen = Set<String>()
-            let unique = chosen.filter {
-                seen.insert($0.id).inserted
-            }
-            guard !unique.isEmpty else { continue }
-            fetched.append(MusicShelf(
-                title: title, items: Array(unique.prefix(12))))
-            extraShelves = fetched
+    /// 追加棚1つ分の取得。折りたたみを開いた時だけ呼ばれ、
+    /// その棚の検索1回分だけ通信する。取得済みの棚は
+    /// 保持するので、閉じて開き直しても取り直さない
+    private func loadExtraShelf(_ spec: ExtraShelfSpec) async {
+        guard !loadingExtraShelfTitles.contains(spec.title),
+              !extraShelves.contains(where: {
+                  $0.title == spec.title
+              }) else { return }
+        loadingExtraShelfTitles.insert(spec.title)
+        extraShelfErrors[spec.title] = nil
+        defer { loadingExtraShelfTitles.remove(spec.title) }
+        guard let items = try? await api.search(spec.query),
+              !items.isEmpty else {
+            extraShelfErrors[spec.title] = "取得できませんでした"
+            return
         }
-        extraShelves = fetched
+        let chosen: [MusicItem]
+        if spec.songsOnly {
+            let songs = items.filter { $0.videoID != nil }
+            chosen = songs.count >= 4 ? songs : items
+        } else if spec.title == "新着リリース" {
+            // アルバム／シングル（browse側）を優先する
+            let albums = items.filter { $0.videoID == nil }
+            chosen = albums.count >= 4 ? albums : items
+        } else {
+            let artists = items.filter {
+                $0.videoID == nil
+                    && $0.subtitle.contains("アーティスト")
+            }
+            chosen = artists.count >= 4 ? artists : items
+        }
+        var seen = Set<String>()
+        let unique = chosen.filter {
+            seen.insert($0.id).inserted
+        }
+        guard !unique.isEmpty else {
+            extraShelfErrors[spec.title] = "取得できませんでした"
+            return
+        }
+        extraShelves.append(MusicShelf(
+            title: spec.title,
+            items: Array(unique.prefix(12))))
     }
 
     private func suggestionRow(_ term: String) -> some View {
