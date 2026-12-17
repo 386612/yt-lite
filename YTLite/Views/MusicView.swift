@@ -63,6 +63,24 @@ final class MusicState: ObservableObject {
     @Published var artworkPalettes: [String: [Double]] = [:]
     @Published var searchFocusRequest: Int = 0
     @Published var libraryLoadRequest: Int = 0
+    /// 検索の世代。リセットや新しい検索で進め、古い取得が
+    /// 後から結果を書き戻さないようにする
+    var searchGeneration: Int = 0
+
+    /// 最初の検索画面（検索語なし・履歴表示）へ戻す。
+    /// 探すタブの再タップと検索欄の×で使う
+    func resetSearch() {
+        searchGeneration += 1
+        suggestionTask?.cancel()
+        suggestionTask = nil
+        query = ""
+        searchResults = []
+        isSearching = false
+        searchError = nil
+        searchSuggestions = []
+        suggestionItems = []
+        suggestionsActive = false
+    }
 }
 
 struct MusicView: View {
@@ -1178,19 +1196,6 @@ struct MusicView: View {
                                : AnyShape(RoundedRectangle(
                                     cornerRadius: 12)))
                     .clipped()
-                    .overlay(alignment: .bottomTrailing) {
-                        if item.videoID != nil {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(.black)
-                                .frame(width: 34, height: 34)
-                                .background(Color.white)
-                                .clipShape(Circle())
-                                .shadow(color: .black.opacity(0.35),
-                                        radius: 4, y: 2)
-                                .padding(8)
-                        }
-                    }
                 Text(item.title)
                     .font(.subheadline.bold())
                     .foregroundColor(.white)
@@ -1232,12 +1237,7 @@ struct MusicView: View {
                     }
                 if !query.isEmpty {
                     Button {
-                        query = ""
-                        searchResults = []
-                        searchSuggestions = []
-                        suggestionItems = []
-                        suggestionsActive = false
-                        suggestionTask?.cancel()
+                        state.resetSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.gray)
@@ -2756,6 +2756,10 @@ struct MusicView: View {
     private func runSearch() async {
         let text = query.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
+        // 世代を進めて、前の検索やリセット前の取得が
+        // 後から結果を書き戻さないようにする
+        state.searchGeneration += 1
+        let generation = state.searchGeneration
         suggestionTask?.cancel()
         suggestionsActive = false
         isSearching = true
@@ -2767,15 +2771,21 @@ struct MusicView: View {
                                   forKey: Self.searchHistoryKey)
         searchFocused = false
         do {
-            searchResults = try await api.search(text)
+            let results = try await api.search(text)
+            // 取得中にリセット／再検索されていたら捨てる
+            guard generation == state.searchGeneration else { return }
+            searchResults = results
             if searchResults.isEmpty {
                 searchError = "見つかりませんでした"
             }
         } catch {
+            guard generation == state.searchGeneration else { return }
             searchError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        isSearching = false
+        if generation == state.searchGeneration {
+            isSearching = false
+        }
     }
 
     private func loadLibrary(forceRefresh: Bool = false) async {

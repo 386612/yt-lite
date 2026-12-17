@@ -78,10 +78,14 @@ struct RootView: View {
             get: { musicMode ? 5 + musicState.tab : selectedTab },
             set: { newValue in
                 if newValue >= 5 {
-                    // Musicタブを押したら開いている詳細は閉じる
+                    // Musicタブを押したら開いている詳細は閉じる。
+                    // 詳細が無く探すタブの再タップなら、検索結果を
+                    // 消して最初の検索画面（履歴表示）へ戻す
                     if musicState.openedList != nil {
                         musicState.openedList = nil
                         musicState.openedTracks = []
+                    } else if newValue == 6, musicState.tab == 1 {
+                        musicState.resetSearch()
                     }
                     musicState.tab = newValue - 5
                 } else if newValue == selectedTab, newValue != 2 {
@@ -95,9 +99,10 @@ struct RootView: View {
 
     /// 既存デザイン用の従来型タブバー（全幅）。
     /// 常にすりガラスで、後ろのコンテンツがぼけて透ける。
-    /// ショート表示中とMusic表示中は、すりガラスの後ろは
-    /// 黒にする（ショート映像はバーの後ろへ伸ばさず、
-    /// 見えないようにする。Musicは常時黒地のため）。
+    /// ショート表示中だけ、すりガラスの後ろは黒にする
+    /// （ショート映像はバーの後ろへ伸ばさず、
+    /// 見えないようにする）。Musicは常時黒地だが、
+    /// 後ろのコンテンツは透かす。
     /// Music表示中は同じバーのボタンだけが
     /// ホーム／探す／ライブラリに切り替わり、上枠の
     /// 区切り線は付けない（従来のMusic側バーと同じ）。
@@ -107,8 +112,8 @@ struct RootView: View {
         let isShorts = !musicMode && selectedTab == 1
         let dark = isShorts || musicMode
         let items: [(icon: String, label: String)] = musicMode
-            ? [("house", "ホーム"),
-               ("safari", "探す"),
+            ? [("house.fill", "ホーム"),
+               ("safari.fill", "探す"),
                ("music.note.list", "ライブラリ")]
             : [("house", "ホーム"),
                ("bolt.square", "ショート"),
@@ -127,10 +132,15 @@ struct RootView: View {
                     Button {
                         if musicMode {
                             // 詳細は閉じ、ライブラリは取り直す
-                            // （同じタブの再タップでも）
+                            // （同じタブの再タップでも）。詳細が無く
+                            // 探すタブの再タップなら、検索結果を消して
+                            // 最初の検索画面（履歴表示）へ戻す
                             if musicState.openedList != nil {
                                 musicState.openedList = nil
                                 musicState.openedTracks = []
+                            } else if index == 1,
+                                      musicState.tab == 1 {
+                                musicState.resetSearch()
                             }
                             if index == 2 {
                                 musicState.libraryLoadRequest += 1
@@ -142,8 +152,9 @@ struct RootView: View {
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: item.icon)
-                                .font(.system(size: !musicMode && index == 2
-                                              ? 28 : 20))
+                                .font(.system(size: !musicMode
+                                               && index == 2
+                                               ? 28 : 20))
                                 .frame(height: 28)
                             if !item.label.isEmpty {
                                 Text(item.label)
@@ -175,11 +186,15 @@ struct RootView: View {
         .background {
             ZStack {
                 if dark {
-                    // すりガラスの後ろを黒にする
+                    // ショートだけ、すりガラスの後ろを黒にする
                     // （ライトテーマでも黒背景が途切れず、
                     // ショート映像はタブバーの手前で止まったまま
-                    // 見えない。Musicは黒の被せを濃くする）
-                    Color.black
+                    // 見えない）。Musicで黒を敷くと後ろの
+                    // コンテンツが透けず、すりガラスに見えなく
+                    // なるため敷かない（黒の被せだけ濃くする）
+                    if isShorts {
+                        Color.black
+                    }
                     Rectangle().fill(.ultraThinMaterial)
                     Color.black.opacity(musicMode ? 0.65 : 0.4)
                 } else {
@@ -267,6 +282,11 @@ struct RootView: View {
             .modifier(YTHideSystemTabBar(hidden: showClassicBar))
     }
 
+    private func tabLabel(_ title: String,
+                          icon: String) -> some View {
+        Label(title, systemImage: icon)
+    }
+
     /// iOS 18以降のタブ構成。YTLite 5タブとMusic 3タブを
     /// 同じシステムTabViewに持ち、Music表示中はYTLite側を
     /// 隠してボタンだけを切り替える。.hiddenはタブ中身の
@@ -277,39 +297,55 @@ struct RootView: View {
     @available(iOS 18.0, *)
     private var modernTabView: some View {
         TabView(selection: tabSelection) {
-            Tab("ホーム", systemImage: "house", value: 0) {
+            Tab(value: 0) {
                 homeTabContent
+            } label: {
+                tabLabel("ホーム", icon: "house")
             }
             .hidden(musicMode)
-            Tab("ショート", systemImage: "bolt.square", value: 1) {
+            Tab(value: 1) {
                 shortsTabContent
+            } label: {
+                tabLabel("ショート", icon: "bolt.square")
             }
             .hidden(musicMode)
-            Tab("", systemImage: "plus.circle", value: 2) {
+            Tab(value: 2) {
                 createTabContent
+            } label: {
+                tabLabel("", icon: "plus.circle")
             }
             .hidden(musicMode)
-            Tab("登録チャンネル", systemImage: "rectangle.stack",
-                value: 3) {
+            Tab(value: 3) {
                 subscriptionsTabContent
+            } label: {
+                tabLabel("登録チャンネル",
+                         icon: "rectangle.stack")
             }
             .hidden(musicMode)
-            Tab("マイページ", systemImage: "person.crop.circle",
-                value: 4) {
+            Tab(value: 4) {
                 myPageTabContent
+            } label: {
+                tabLabel("マイページ",
+                         icon: "person.crop.circle")
             }
             .hidden(musicMode)
-            Tab("ホーム", systemImage: "house", value: 5) {
+            Tab(value: 5) {
                 musicTabContent(0)
+            } label: {
+                tabLabel("ホーム", icon: "house.fill")
             }
             .hidden(!musicMode)
-            Tab("探す", systemImage: "safari", value: 6) {
+            Tab(value: 6) {
                 musicTabContent(1)
+            } label: {
+                tabLabel("探す", icon: "safari.fill")
             }
             .hidden(!musicMode)
-            Tab("ライブラリ", systemImage: "music.note.list",
-                value: 7) {
+            Tab(value: 7) {
                 musicTabContent(2)
+            } label: {
+                tabLabel("ライブラリ",
+                         icon: "music.note.list")
             }
             .hidden(!musicMode)
         }
@@ -319,22 +355,21 @@ struct RootView: View {
     private var legacyTabView: some View {
         TabView(selection: tabSelection) {
             homeTabContent
-                .tabItem { Label("ホーム", systemImage: "house") }
+                .tabItem { tabLabel("ホーム", icon: "house") }
                 .tag(0)
             shortsTabContent
-                .tabItem { Label("ショート",
-                                 systemImage: "bolt.square") }
+                .tabItem { tabLabel("ショート", icon: "bolt.square") }
                 .tag(1)
             createTabContent
-                .tabItem { Label("", systemImage: "plus.circle") }
+                .tabItem { tabLabel("", icon: "plus.circle") }
                 .tag(2)
             subscriptionsTabContent
-                .tabItem { Label("登録チャンネル",
-                                 systemImage: "rectangle.stack") }
+                .tabItem { tabLabel("登録チャンネル",
+                                 icon: "rectangle.stack") }
                 .tag(3)
             myPageTabContent
-                .tabItem { Label("マイページ",
-                                 systemImage: "person.crop.circle") }
+                .tabItem { tabLabel("マイページ",
+                         icon: "person.crop.circle") }
                 .tag(4)
         }
     }
