@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import NaturalLanguage
 
 /// 動画ページ：上部プレーヤー固定＋下スクロール（公式の構成）
 struct VideoView: View {
@@ -529,10 +530,10 @@ struct VideoView: View {
                             .frame(width: 90, height: 12)
                         RoundedRectangle(cornerRadius: 4)
                             .fill(YTColor.placeholder)
-                            .frame(height: 14)
+                            .frame(height: 16)
                         RoundedRectangle(cornerRadius: 4)
                             .fill(YTColor.placeholder)
-                            .frame(width: 180, height: 14)
+                            .frame(width: 180, height: 16)
                     }
                     .padding(.top, 1)
                     Spacer(minLength: 0)
@@ -847,7 +848,15 @@ struct CommentRowView: View {
     @State private var replies: [CommentItem] = []
     @State private var repliesNextToken: String?
     @State private var loadingReplies = false
+    @State private var translatedText: String?
+    @State private var showTranslated = false
+    @State private var translating = false
     private let api = InnerTubeData()
+
+    /// 表示中の本文（翻訳表示中は日本語訳に置き換わる）
+    private var displayText: String {
+        showTranslated ? (translatedText ?? comment.text) : comment.text
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -868,12 +877,14 @@ struct CommentRowView: View {
                 }
                 if preview {
                     Text(comment.text)
-                        .font(.footnote)
+                        .font(.subheadline)
+                        .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(2)
                 } else {
-                    LinkedTextView(text: comment.text, onSeek: onSeek)
-                        .font(.footnote)
+                    LinkedTextView(text: displayText, onSeek: onSeek)
+                        .font(.subheadline)
+                        .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                 }
                 if !preview {
@@ -900,6 +911,17 @@ struct CommentRowView: View {
                                 Image(systemName: "text.bubble")
                             }
                             .buttonStyle(.plain)
+                        }
+                        if CommentTranslator.isForeign(id: comment.id,
+                                                       text: comment.text) {
+                            Button {
+                                Task { await toggleTranslation() }
+                            } label: {
+                                Text(translating ? "翻訳中…"
+                                     : showTranslated ? "原文を表示" : "翻訳")
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(translating)
                         }
                         if !isReply,
                            let replyText = replyCountLabel {
@@ -1008,6 +1030,21 @@ struct CommentRowView: View {
         loadingReplies = false
     }
 
+    private func toggleTranslation() async {
+        if showTranslated {
+            showTranslated = false
+            return
+        }
+        if translatedText == nil {
+            translating = true
+            translatedText = await CommentTranslator.translate(
+                id: comment.id, text: comment.text)
+            translating = false
+        }
+        // 失敗時は原文のまま（ボタンは「翻訳」のままで再試行できる）
+        if translatedText != nil { showTranslated = true }
+    }
+
     private func sendReply() async {
         let text = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, let params = comment.replyParams else { return }
@@ -1016,6 +1053,77 @@ struct CommentRowView: View {
             replyDraft = ""
             showReplyField = false
         }
+    }
+}
+
+/// 外国語コメントの日本語翻訳。
+/// 判定は端末内の言語識別、翻訳はGoogle翻訳の非公式エンドポイント
+/// （キー不要）。結果はコメントIDで保持し、行の再表示・原文切替で
+/// 再取得しない。
+@MainActor
+enum CommentTranslator {
+    private static var foreignCache: [String: Bool] = [:]
+    private static var translationCache: [String: String] = [:]
+
+    /// 日本語以外らしいコメントか（翻訳ボタンを出すか）
+    static func isForeign(id: String, text: String) -> Bool {
+        if let cached = foreignCache[id] { return cached }
+        let result = detectForeign(text)
+        // 無制限に溜めない（コメントを延々スクロールした場合）
+        if foreignCache.count > 2000 { foreignCache.removeAll() }
+        foreignCache[id] = result
+        return result
+    }
+
+    private static func detectForeign(_ text: String) -> Bool {
+        // URLだけ・絵文字だけ等は対象外
+        let stripped = text.split(whereSeparator: { $0.isWhitespace })
+            .filter { !$0.hasPrefix("http://") && !$0.hasPrefix("https://") }
+            .joined(separator: " ")
+        let letters = stripped.unicodeScalars.filter {
+            CharacterSet.letters.contains($0)
+        }
+        guard letters.count >= 2 else { return false }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(stripped)
+        if let language = recognizer.dominantLanguage {
+            return language != .japanese
+        }
+        // 識別できない短文は、かなを含まなければ外国語とみなす
+        // （漢字だけの中国語コメントも拾う）
+        let hasKana = letters.contains {
+            (0x3040...0x30FF).contains($0.value)
+                || (0x31F0...0x31FF).contains($0.value)
+        }
+        return !hasKana
+    }
+
+    /// 日本語訳を返す。失敗時はnil
+    static func translate(id: String, text: String) async -> String? {
+        if let cached = translationCache[id] { return cached }
+        var request = URLRequest(
+            url: URL(string: "https://translate.googleapis.com/translate_a/single")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded",
+                         forHTTPHeaderField: "Content-Type")
+        let allowed = CharacterSet.alphanumerics
+            .union(CharacterSet(charactersIn: "-._~"))
+        let encoded = text.addingPercentEncoding(withAllowedCharacters: allowed)
+            ?? ""
+        request.httpBody = "client=gtx&sl=auto&tl=ja&dt=t&q=\(encoded)"
+            .data(using: .utf8)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              let segments = root.first as? [Any] else { return nil }
+        // [[["訳文","原文",...],...],null,"en",...] の訳文を連結
+        let translated = segments.compactMap {
+            ($0 as? [Any])?.first as? String
+        }.joined()
+        guard !translated.isEmpty else { return nil }
+        if translationCache.count > 500 { translationCache.removeAll() }
+        translationCache[id] = translated
+        return translated
     }
 }
 

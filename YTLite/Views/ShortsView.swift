@@ -19,6 +19,11 @@ struct ShortsView: View {
     @State private var continuation: String?
     @State private var toastMessage: String?
     @State private var toastToken = 0
+    /// コメントパネルを開いているページのID。開いている間は
+    /// 外側のページングスクロールを止める（コメント欄の最下部で
+    /// さらにスクロールすると、その動きが外側へ伝わって
+    /// 次のショートへ進んでしまうため）
+    @State private var commentsOpenID: String?
     @StateObject private var player = PlayerController()
 
     private let api = InnerTubeData()
@@ -62,6 +67,14 @@ struct ShortsView: View {
                                           tabBarGap: tabBarGap,
                                           onNotInterested: {
                                               markNotInterested(short.id)
+                                          },
+                                          onCommentsChange: { open in
+                                              if open {
+                                                  commentsOpenID = short.id
+                                              } else if commentsOpenID
+                                                            == short.id {
+                                                  commentsOpenID = nil
+                                              }
                                           })
                                 .containerRelativeFrame([.horizontal, .vertical])
                                 .id(short.id)
@@ -78,6 +91,7 @@ struct ShortsView: View {
                 }
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $currentID)
+                .scrollDisabled(commentsOpenID != nil)
                 .ignoresSafeArea(edges: .top)
             }
 
@@ -283,10 +297,11 @@ private struct ShortPageView: View {
     var bottomInset: CGFloat = 0
     var tabBarGap: CGFloat = 0
     var onNotInterested: () -> Void = {}
+    /// コメントパネルの開閉を親へ伝える（開いている間は
+    /// 親のページングスクロールを止めてもらう）
+    var onCommentsChange: (Bool) -> Void = { _ in }
 
     @State private var likeState = 0
-    @State private var isSubscribed = false
-    @State private var subscribeBusy = false
     @State private var alertMessage: String?
     /// シークバー操作中の位置（0〜1、nilなら通常表示）
     @State private var scrubFraction: Double? = nil
@@ -305,6 +320,7 @@ private struct ShortPageView: View {
     @State private var shortCreateParams: String?
     @State private var shortCommentsToken: String?
     @State private var shortCommentCount: Int64?
+    @State private var shortLikeCountText: String?
     @ObservedObject private var avatarStore = AvatarStore.shared
     private let api = InnerTubeData()
 
@@ -404,7 +420,6 @@ private struct ShortPageView: View {
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                                 .shadow(color: .black.opacity(0.6), radius: 3)
-                            subscribePill
                         }
                         Text(short.title)
                             .font(.subheadline)
@@ -443,6 +458,22 @@ private struct ShortPageView: View {
         }
         .task {
             avatarStore.request(videoID: short.id, channelID: short.channelID)
+        }
+        // コメント数といいね数はフィード項目に無いため、表示中に
+        // なった1件だけ取得してアイコン下に出す（高速スワイプ時は
+        // isCurrent変化でタスクがキャンセルされる）
+        .task(id: isCurrent) {
+            guard isCurrent,
+                  (shortCommentCount ?? short.commentCount) == nil
+                    || (shortLikeCountText ?? short.likeCountText) == nil
+            else { return }
+            let counts = await api.shortsCounts(videoID: short.id)
+            if shortCommentCount == nil {
+                shortCommentCount = counts.commentCount
+            }
+            if shortLikeCountText == nil {
+                shortLikeCountText = counts.likeCountText
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture {
@@ -485,6 +516,17 @@ private struct ShortPageView: View {
                     }
                 }
             }
+        }
+        .onChange(of: showComments) { _, open in
+            onCommentsChange(open)
+        }
+        // タブ切替等でページが消えて戻った時も、パネルの開閉と
+        // 親のスクロール停止がずれないようにする
+        .onAppear {
+            if showComments { onCommentsChange(true) }
+        }
+        .onDisappear {
+            if showComments { onCommentsChange(false) }
         }
         .task(id: showComments) {
             guard showComments, shortComments.isEmpty else { return }
@@ -534,16 +576,15 @@ private struct ShortPageView: View {
 
     private var actionRail: some View {
         VStack(spacing: 16) {
-            railButton(icon: likeState == 1 ? "hand.thumbsup.fill" : "hand.thumbsup",
-                       label: Format.normalizeCountText(short.likeCountText) ?? "いいね") {
-                Task { await toggleLike(1) }
-            }
-            railButton(icon: likeState == 2 ? "hand.thumbsdown.fill" : "hand.thumbsdown",
-                       label: "低評価") {
-                Task { await toggleLike(2) }
+            railButton(icon: likeState == 1 ? "heart.fill" : "heart",
+                       label: Format.normalizeCountText(
+                           shortLikeCountText ?? short.likeCountText)
+                           ?? "いいね") {
+                Task { await toggleLike() }
             }
             railButton(icon: "text.bubble.fill",
-                       label: short.commentCount.map { Format.compactCount($0) }
+                       label: (shortCommentCount ?? short.commentCount)
+                           .map { Format.compactCount($0) }
                            ?? "コメント") {
                 showComments = true
             }
@@ -606,23 +647,6 @@ private struct ShortPageView: View {
         }
     }
 
-    private var subscribePill: some View {
-        Button {
-            Task { await toggleSubscribe() }
-        } label: {
-            Text(isSubscribed ? "登録済み" : "チャンネル登録")
-                .font(.caption.bold())
-                .foregroundColor(isSubscribed ? .white : .black)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(isSubscribed
-                            ? Color.white.opacity(0.25) : Color.white)
-                .cornerRadius(18)
-                .opacity(subscribeBusy ? 0.5 : 1)
-        }
-        .buttonStyle(.plain)
-        .disabled(subscribeBusy || resolvedChannelID.isEmpty)
-    }
 
     private var progressBar: some View {
         // 再生位置の更新でページ全体が再描画されないよう分離。
@@ -719,21 +743,6 @@ private struct ShortPageView: View {
         showAudioSheet = true
     }
 
-    private func toggleSubscribe() async {
-        guard Settings.isLoggedIn else {
-            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
-            return
-        }
-        subscribeBusy = true
-        let target = !isSubscribed
-        if await api.setSubscribed(channelID: resolvedChannelID,
-                                   subscribed: target) {
-            isSubscribed = target
-        } else {
-            alertMessage = "操作に失敗しました。"
-        }
-        subscribeBusy = false
-    }
 
     private func railButton(icon: String, label: String,
                             action: @escaping () -> Void) -> some View {
@@ -759,14 +768,14 @@ private struct ShortPageView: View {
         }
     }
 
-    private func toggleLike(_ target: Int) async {
+    private func toggleLike() async {
         guard Settings.isLoggedIn else {
             alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
             return
         }
-        let newState = (likeState == target) ? 0 : target
+        let newState = (likeState == 1) ? 0 : 1
         let action: InnerTubeData.RateAction =
-            newState == 0 ? .remove : (newState == 1 ? .like : .dislike)
+            newState == 0 ? .remove : .like
         if await api.rate(videoID: short.id, action: action) {
             likeState = newState
         } else {

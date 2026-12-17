@@ -306,7 +306,7 @@ struct InnerTubeData {
         var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
-        case "next": ttl = 180
+        case "next", "reel/reel_item_watch": ttl = 180
         case "guide", "account/account_menu": ttl = 600
         default: ttl = 0 // 書き込み系はキャッシュも合流もしない
         }
@@ -1088,6 +1088,36 @@ enum ITParse {
         return Int64(digits)
     }
 
+    /// ショートのコメント数（reel_item_watch応答のコメントボタンから）。
+    /// accessibilityText「5,450 件のコメントを表示」の数字を拾う。
+    /// titleは短縮表記（「1.2万」等）の可能性があるため使わない
+    static func shortsCommentCount(in json: JDict) -> Int64? {
+        var count: Int64?
+        walk(json) { d in
+            guard count == nil,
+                  string(d["accessibilityId"]) == "id.reel_comment_button",
+                  let label = string(d["accessibilityText"])
+            else { return }
+            let digits = label.filter { $0.isNumber }
+            count = Int64(digits)
+        }
+        return count
+    }
+
+    /// ショートのいいね数（reel_item_watch応答のいいねボタンから）。
+    /// titleが表示用表記（「5408」「2.7万」等、VM実測2026-12-17）
+    static func shortsLikeCountText(in json: JDict) -> String? {
+        var title: String?
+        walk(json) { d in
+            guard title == nil,
+                  string(d["accessibilityId"]) == "id.reel_like_button",
+                  let value = string(d["title"]), !value.isEmpty
+            else { return }
+            title = value
+        }
+        return title
+    }
+
     private static func liveChatToken(in json: JDict) -> String? {
         guard let renderer = dict(findValue(in: json, key: "liveChatRenderer")) else {
             return nil
@@ -1404,6 +1434,26 @@ extension InnerTubeData {
         }
         return FeedPage(videos: ITParse.shorts(in: json),
                         continuation: ITParse.feedContinuation(in: json))
+    }
+
+    /// ショートのコメント数といいね数。フィード項目（検索の
+    /// lockup）には件数が無いため、表示中の1件だけ
+    /// reel_item_watchで取る（VM実測2026-12-17: WEB文脈・
+    /// player応答なしで約150KB、コメントボタンの
+    /// accessibilityTextに「368 件のコメントを表示」形式、
+    /// いいねボタンのtitleに「5408」「2.7万」形式で入る。
+    /// MWEB文脈は約666KBと重いため使わない）。
+    /// 取得できない場合はnil（表示は文字のまま）
+    func shortsCounts(videoID: String)
+        async -> (commentCount: Int64?, likeCountText: String?) {
+        guard let json = try? await post(
+            "reel/reel_item_watch",
+            body: ["videoId": videoID,
+                   "playerRequest": ["videoId": videoID],
+                   "disablePlayerResponse": true])
+        else { return (nil, nil) }
+        return (ITParse.shortsCommentCount(in: json),
+                ITParse.shortsLikeCountText(in: json))
     }
 
     // MARK: 通知
