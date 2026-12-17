@@ -5,6 +5,9 @@ import UIKit
 /// 閉じるとフローティングミニプレーヤーになる。
 struct RootView: View {
     @StateObject private var session = PlaybackSession()
+    /// ショートカット（App Intents）からの操作の受け口
+    @ObservedObject private var shortcutCenter =
+        MusicShortcutCenter.shared
     @State private var selectedTab = 0
     @State private var previousTab = 0
     @State private var showCreateSheet = false
@@ -127,6 +130,18 @@ struct RootView: View {
             }
             .ignoresSafeArea(edges: .bottom)
             .animation(.easeInOut(duration: 0.2), value: isShorts)
+        }
+    }
+
+    /// ショートカットの再生コマンドが来ていたらMusic画面を開く。
+    /// コマンドの消費と再生開始はMusicView側が行う
+    /// （次曲／前曲は画面を開かずMusicViewが信号で受ける）
+    private func openMusicForShortcutIfNeeded() {
+        guard let command = shortcutCenter.pending,
+              command.opensMusic else { return }
+        musicOpened = true
+        withAnimation(.easeInOut(duration: 0.25)) {
+            musicMode = true
         }
     }
 
@@ -333,6 +348,15 @@ struct RootView: View {
             // 端末の物理的な向きの変化を受け取る（手動全画面中に
             // 横→縦と回した時の自動解除と、手動解除の抑止解除に使う）
             UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            // ショートカットの再生／一時停止が直接触れるよう登録。
+            // コールド起動でショートカットから開かれた場合は、
+            // 未消費の再生コマンドが残っているのでMusicを開く
+            // （実行自体はMusicView側が表示時に取りに来る）
+            shortcutCenter.session = session
+            openMusicForShortcutIfNeeded()
+        }
+        .onChange(of: shortcutCenter.counter) { _, _ in
+            openMusicForShortcutIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIDevice.orientationDidChangeNotification)) { _ in

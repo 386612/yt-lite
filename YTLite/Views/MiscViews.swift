@@ -1441,6 +1441,11 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dataSaver = Settings.dataSaverEnabled
+    // アプリアイコン（"default" / "circle"。実状態はシステム側が持つ）
+    @State private var appIcon =
+        UIApplication.shared.alternateIconName == "AppIconCircle"
+        ? "circle" : "default"
+    @State private var appIconError: String?
     // ショート
     @State private var shortsAutoScroll = Settings.shortsAutoScroll
     // DeArrow・SponsorBlock
@@ -1466,8 +1471,7 @@ struct SettingsSheetView: View {
     @State private var recordHistory = !Settings.historyPaused
     @State private var serverHistory = Settings.serverHistoryEnabled
     @State private var confirmClearHistory = false
-    @State private var confirmClearCache = false
-    @State private var cacheSizeText = ""
+    @State private var storageSizeText = ""
     @State private var doneMessage: String?
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
@@ -1512,19 +1516,6 @@ struct SettingsSheetView: View {
                 Button("キャンセル", role: .cancel) {}
             } message: {
                 Text("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
-            }
-            .confirmationDialog("キャッシュをクリアしますか？",
-                                isPresented: $confirmClearCache,
-                                titleVisibility: .visible) {
-                Button("クリア", role: .destructive) {
-                    ImageCache.shared.clear()
-                    URLCache.shared.removeAllCachedResponses()
-                    ResponseCache.shared.clearAll()
-                    FeedCache.clear()
-                    doneMessage = "キャッシュをクリアしました。"
-                    cacheSizeText = Self.currentCacheSizeText()
-                }
-                Button("キャンセル", role: .cancel) {}
             }
         }
         .sheet(isPresented: $showCookieLogin) {
@@ -1694,6 +1685,33 @@ struct SettingsSheetView: View {
                 Text("標準").tag("standard")
                 Text("コンパクト").tag("compact")
             }
+            Picker("アプリアイコン", selection: $appIcon) {
+                Text("デフォルト").tag("default")
+                Text("赤丸").tag("circle")
+            }
+            .disabled(!UIApplication.shared.supportsAlternateIcons)
+            .onChange(of: appIcon) { oldValue, value in
+                let name: String? = value == "circle" ? "AppIconCircle" : nil
+                // 失敗時の巻き戻しで再発火しても実状態と一致していれば何もしない
+                guard name != UIApplication.shared.alternateIconName else { return }
+                UIApplication.shared.setAlternateIconName(name) { error in
+                    DispatchQueue.main.async {
+                        if error != nil {
+                            appIcon = oldValue
+                            appIconError = "アイコンを変更できませんでした"
+                        } else {
+                            appIconError = nil
+                        }
+                    }
+                }
+            }
+            if !UIApplication.shared.supportsAlternateIcons {
+                Text("この環境ではアイコンを変更できません")
+                    .font(.caption).foregroundColor(.gray)
+            } else if let appIconError {
+                Text(appIconError)
+                    .font(.caption).foregroundColor(.gray)
+            }
             Toggle("再生回数", isOn: $showViewCount)
             Toggle("投稿日", isOn: $showPublishedDate)
             Toggle("通信量節約", isOn: $dataSaver)
@@ -1805,29 +1823,24 @@ struct SettingsSheetView: View {
 
     // MARK: その他
 
-    /// 現在のキャッシュ容量（HTTPディスク＋メモリ＋画像メモリの概算）
-    private static func currentCacheSizeText() -> String {
-        let bytes = URLCache.shared.currentDiskUsage
-            + URLCache.shared.currentMemoryUsage
-            + ImageCache.shared.currentBytes
-        let mb = Double(bytes) / 1024 / 1024
-        if mb < 0.1 { return "0 MB" }
-        return String(format: "%.1f MB", mb)
-    }
-
     private var otherSection: some View {
         Section("その他") {
-            Button {
-                confirmClearCache = true
+            NavigationLink {
+                StorageManagementView()
             } label: {
                 HStack {
-                    Text("キャッシュをクリア")
+                    Text("ストレージ管理")
                     Spacer()
-                    Text(cacheSizeText)
+                    Text(storageSizeText)
                         .foregroundColor(.gray)
                 }
             }
-            .onAppear { cacheSizeText = Self.currentCacheSizeText() }
+            .task {
+                // 実ファイル走査の合計（以前のHTTP＋メモリのみの
+                // 集計はWebKit分等が漏れて過少だった）
+                storageSizeText = Format.fileSize(
+                    await StorageScanner.totalSize())
+            }
             if let doneMessage {
                 Text(doneMessage)
                     .font(.caption)

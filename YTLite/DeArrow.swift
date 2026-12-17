@@ -149,6 +149,14 @@ final class DeArrowStore: ObservableObject {
         }
     }
 
+    /// ストレージ管理用: 永続キャッシュを消す（次回表示時に再取得）
+    func clearAll() {
+        persistTask?.cancel()
+        entries = [:]
+        requested = []
+        UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+    }
+
     // MARK: - API
 
     private struct Branding: Decodable {

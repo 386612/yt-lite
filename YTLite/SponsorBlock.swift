@@ -24,6 +24,17 @@ enum SponsorBlock {
     private static var cache: [String: [Segment]] = [:]
     private static let lock = NSLock()
 
+    /// ストレージ管理用
+    static var cachedCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return cache.count
+    }
+
+    static func clearCache() {
+        lock.lock(); defer { lock.unlock() }
+        cache.removeAll()
+    }
+
     static func segments(videoID: String) async -> [Segment] {
         let categories = Settings.sponsorBlockCategories
         guard Settings.sponsorBlockEnabled, !categories.isEmpty else { return [] }

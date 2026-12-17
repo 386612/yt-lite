@@ -370,6 +370,19 @@ final class AvatarStore: ObservableObject {
         urls[channelID]
     }
 
+    /// ストレージ管理用: 解決済みアバター／チャンネルの記録を消す
+    func clearAll() {
+        persistTask?.cancel()
+        urls = [:]
+        channelIDByVideo = [:]
+        channelTitleByVideo = [:]
+        requested = []
+        requestedVideos = []
+        UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.videoChannelKey)
+        UserDefaults.standard.removeObject(forKey: Self.videoChannelTitleKey)
+    }
+
     func channelTitle(videoID: String) -> String {
         channelTitleByVideo[videoID] ?? ""
     }

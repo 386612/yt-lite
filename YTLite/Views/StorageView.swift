@@ -1,0 +1,559 @@
+import SwiftUI
+import WebKit
+
+// MARK: - ストレージ実測
+//
+// 以前の設定表示は URLCache.currentDiskUsage＋メモリ分だけを数えており、
+// WebKit（Cookieログイン／公式ページ表示）のデータやキャッシュフォルダの
+// 実ファイル分が漏れて、iOS側の表示（140MB級）と大きくずれていた。
+// ここではアプリコンテナ内の実ファイルを走査して内訳を出す。
+
+struct StorageSnapshot {
+    var downloads: Int64 = 0
+    var otherDocuments: Int64 = 0
+    var caches: Int64 = 0
+    var webKit: Int64 = 0
+    var otherLibrary: Int64 = 0
+    var temporary: Int64 = 0
+    /// Library/Caches 直下の内訳（大きい順）
+    var cacheEntries: [CacheEntry] = []
+
+    struct CacheEntry: Identifiable {
+        var name: String
+        var bytes: Int64
+        var id: String { name }
+    }
+    var freeBytes: Int64?
+
+    var total: Int64 {
+        downloads + otherDocuments + caches + webKit
+            + otherLibrary + temporary
+    }
+}
+
+enum StorageScanner {
+    static var documentsURL: URL? {
+        FileManager.default.urls(for: .documentDirectory,
+                                 in: .userDomainMask).first
+    }
+    static var libraryURL: URL? {
+        FileManager.default.urls(for: .libraryDirectory,
+                                 in: .userDomainMask).first
+    }
+    static var cachesURL: URL? {
+        FileManager.default.urls(for: .cachesDirectory,
+                                 in: .userDomainMask).first
+    }
+    static var webKitURL: URL? {
+        libraryURL?.appendingPathComponent("WebKit", isDirectory: true)
+    }
+
+    /// ディレクトリ配下の実ファイル容量（割り当てサイズ優先）
+    static func size(of url: URL?) -> Int64 {
+        guard let url else { return 0 }
+        let keys: [URLResourceKey] = [.isRegularFileKey,
+                                      .totalFileAllocatedSizeKey,
+                                      .fileAllocatedSizeKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: keys) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true else { continue }
+            total += Int64(values?.totalFileAllocatedSize
+                           ?? values?.fileAllocatedSize
+                           ?? values?.fileSize ?? 0)
+        }
+        return total
+    }
+
+    static func scan() async -> StorageSnapshot {
+        await Task.detached(priority: .utility) {
+            var snapshot = StorageSnapshot()
+            let documents = documentsURL
+            let downloads = documents?
+                .appendingPathComponent("Downloads", isDirectory: true)
+            snapshot.downloads = size(of: downloads)
+            snapshot.otherDocuments = max(size(of: documents)
+                                          - snapshot.downloads, 0)
+            snapshot.caches = size(of: cachesURL)
+            snapshot.webKit = size(of: webKitURL)
+            snapshot.otherLibrary = max(size(of: libraryURL)
+                                        - snapshot.caches
+                                        - snapshot.webKit, 0)
+            snapshot.temporary = size(
+                of: FileManager.default.temporaryDirectory)
+            if let cachesURL,
+               let names = try? FileManager.default
+                   .contentsOfDirectory(atPath: cachesURL.path) {
+                snapshot.cacheEntries = names.map { name in
+                    StorageSnapshot.CacheEntry(
+                        name: name,
+                        bytes: size(of: cachesURL
+                            .appendingPathComponent(name)))
+                }
+                .filter { $0.bytes > 0 }
+                .sorted { $0.bytes > $1.bytes }
+            }
+            if let documents {
+                snapshot.freeBytes = try? documents.resourceValues(
+                    forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    .volumeAvailableCapacityForImportantUsage
+            }
+            return snapshot
+        }.value
+    }
+
+    /// 設定行の合計表示用（内訳なし）
+    static func totalSize() async -> Int64 {
+        await Task.detached(priority: .utility) {
+            size(of: documentsURL) + size(of: libraryURL)
+                + size(of: FileManager.default.temporaryDirectory)
+        }.value
+    }
+
+    /// UserDefaults内の指定キーの概算サイズ（設定ファイル内に含まれる）
+    static func defaultsBytes(keys: [String]) -> Int64 {
+        var total: Int64 = 0
+        for key in keys {
+            guard let value = UserDefaults.standard.object(forKey: key)
+            else { continue }
+            if let data = value as? Data {
+                total += Int64(data.count)
+            } else if let plist = try? PropertyListSerialization.data(
+                fromPropertyList: value, format: .binary, options: 0) {
+                total += Int64(plist.count)
+            }
+        }
+        return total
+    }
+
+    /// ディレクトリの中身だけ消す（フォルダ自体は残す）
+    static func clearContents(of url: URL?) {
+        guard let url,
+              let names = try? FileManager.default
+                  .contentsOfDirectory(atPath: url.path) else { return }
+        for name in names {
+            try? FileManager.default.removeItem(
+                at: url.appendingPathComponent(name))
+        }
+    }
+}
+
+// MARK: - ストレージ管理画面
+
+struct StorageManagementView: View {
+    @ObservedObject private var downloads = DownloadManager.shared
+    @State private var snapshot: StorageSnapshot?
+    @State private var measuring = false
+    @State private var busy = false
+    @State private var confirm: ConfirmAction?
+
+    private enum ConfirmAction: Identifiable {
+        case allCaches, allDownloads, webAll, history
+        var id: Int { hashValue }
+        var title: String {
+            switch self {
+            case .allCaches: return "キャッシュをすべてクリアしますか？"
+            case .allDownloads: return "ダウンロードをすべて削除しますか？"
+            case .webAll: return "Webサイトデータをすべて削除しますか？"
+            case .history: return "視聴履歴をクリアしますか？"
+            }
+        }
+        var message: String {
+            switch self {
+            case .allCaches:
+                return "ダウンロード・履歴・設定・ログイン情報は消えません。再表示時に取り直すため一時的に遅くなります。"
+            case .allDownloads:
+                return "保存済みの動画ファイルがすべて消えます。"
+            case .webAll:
+                return "Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えませんが、次回のCookie取得時に再ログインが必要になる場合があります。"
+            case .history:
+                return "このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"
+            }
+        }
+    }
+
+    var body: some View {
+        Form {
+            totalSection
+            diskSection
+            downloadsSection
+            memorySection
+            appDataSection
+            bulkSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("ストレージ管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .task { await measure() }
+        .confirmationDialog(confirm?.title ?? "",
+                            isPresented: Binding(
+                                get: { confirm != nil },
+                                set: { if !$0 { confirm = nil } }),
+                            titleVisibility: .visible) {
+            Button("削除", role: .destructive) {
+                if let confirm { perform(confirm) }
+                confirm = nil
+            }
+            Button("キャンセル", role: .cancel) { confirm = nil }
+        } message: {
+            Text(confirm?.message ?? "")
+        }
+    }
+
+    // MARK: 合計
+
+    private var totalSection: some View {
+        Section {
+            HStack {
+                Text("使用量（実測）")
+                Spacer()
+                if measuring {
+                    ProgressView()
+                } else {
+                    Text(Format.fileSize(snapshot?.total ?? 0))
+                        .foregroundColor(.gray)
+                }
+            }
+            if let free = snapshot?.freeBytes {
+                LabeledContent("端末の空き容量",
+                               value: Format.fileSize(free))
+            }
+            Button("再計測") {
+                Task { await measure() }
+            }
+            .disabled(measuring || busy)
+        } footer: {
+            Text("アプリ内ファイルの実測値。iOS設定の表示とはアプリ本体分などでずれる。LiveContainer等のゲスト実行ではホスト側の集計と一致しない場合がある。")
+        }
+    }
+
+    // MARK: ディスク内訳
+
+    private var diskSection: some View {
+        Section("ディスク内訳") {
+            row("ダウンロード（\(downloads.items.count)件）",
+                bytes: snapshot?.downloads)
+            row("その他ドキュメント", bytes: snapshot?.otherDocuments)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("キャッシュフォルダ")
+                    Text("画像等のHTTPキャッシュ（上限128MB）")
+                        .font(.caption).foregroundColor(.gray)
+                }
+                Spacer()
+                Text(Format.fileSize(snapshot?.caches ?? 0))
+                    .foregroundColor(.gray)
+                deleteButton { clearCacheFolder() }
+            }
+            ForEach(snapshot?.cacheEntries ?? []) { entry in
+                HStack {
+                    Text(entry.name)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Text(Format.fileSize(entry.bytes))
+                        .font(.caption).foregroundColor(.gray)
+                    deleteButton { clearCacheEntry(entry.name) }
+                }
+                .padding(.leading, 16)
+            }
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Webサイトデータ")
+                    Text("Cookieログイン・公式ページ表示のWebView分")
+                        .font(.caption).foregroundColor(.gray)
+                }
+                Spacer()
+                Text(Format.fileSize(snapshot?.webKit ?? 0))
+                    .foregroundColor(.gray)
+            }
+            Button("Webキャッシュのみ削除") { clearWebCache() }
+                .disabled(busy)
+            Button("Webサイトデータをすべて削除", role: .destructive) {
+                confirm = .webAll
+            }
+            .disabled(busy)
+            HStack {
+                Text("一時ファイル")
+                Spacer()
+                Text(Format.fileSize(snapshot?.temporary ?? 0))
+                    .foregroundColor(.gray)
+                deleteButton { clearTemporary() }
+            }
+            row("その他ライブラリ", bytes: snapshot?.otherLibrary)
+            Text("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。")
+                .font(.caption).foregroundColor(.gray)
+        }
+    }
+
+    // MARK: ダウンロード個別
+
+    @ViewBuilder
+    private var downloadsSection: some View {
+        if !downloads.items.isEmpty {
+            Section("ダウンロード済み") {
+                ForEach(downloads.items) { item in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title).lineLimit(2)
+                            Text(item.channelTitle)
+                                .font(.caption).foregroundColor(.gray)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(Format.fileSize(downloads.fileSize(for: item)))
+                            .font(.caption).foregroundColor(.gray)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button("削除", role: .destructive) {
+                            downloads.delete(item)
+                            Task { await measure() }
+                        }
+                    }
+                }
+                Button("ダウンロードをすべて削除", role: .destructive) {
+                    confirm = .allDownloads
+                }
+            }
+        }
+    }
+
+    // MARK: メモリキャッシュ
+
+    private var memorySection: some View {
+        Section {
+            HStack {
+                Text("画像（デコード済み）")
+                Spacer()
+                Text(Format.fileSize(Int64(ImageCache.shared.currentBytes)))
+                    .foregroundColor(.gray)
+                deleteButton {
+                    ImageCache.shared.clear()
+                    Task { await measure() }
+                }
+            }
+            HStack {
+                Text("HTTPメモリ")
+                Spacer()
+                Text(Format.fileSize(
+                    Int64(URLCache.shared.currentMemoryUsage)))
+                    .foregroundColor(.gray)
+                deleteButton {
+                    URLCache.shared.removeAllCachedResponses()
+                    Task { await measure() }
+                }
+            }
+            HStack {
+                Text("応答キャッシュ（\(ResponseCache.shared.cachedCount)件）")
+                Spacer()
+                deleteButton {
+                    ResponseCache.shared.clearAll()
+                    Task { await measure() }
+                }
+            }
+            HStack {
+                Text("SponsorBlock（\(SponsorBlock.cachedCount)件）")
+                Spacer()
+                deleteButton {
+                    SponsorBlock.clearCache()
+                    Task { await measure() }
+                }
+            }
+        } header: {
+            Text("メモリキャッシュ")
+        } footer: {
+            Text("メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。")
+        }
+    }
+
+    // MARK: アプリ内データ（UserDefaults）
+
+    private var appDataSection: some View {
+        Section {
+            appDataRow("フィードキャッシュ",
+                       keys: ["ytlite.feedCache.home",
+                              "ytlite.feedCache.subscriptions"]) {
+                FeedCache.clear()
+            }
+            appDataRow("アバター解決キャッシュ",
+                       keys: ["ytlite.avatarURLs",
+                              "ytlite.videoChannelIDs",
+                              "ytlite.videoChannelTitles"]) {
+                AvatarStore.shared.clearAll()
+            }
+            appDataRow("DeArrowキャッシュ", keys: ["ytlite.dearrow"]) {
+                DeArrowStore.shared.clearAll()
+            }
+            HStack {
+                Text("視聴履歴")
+                Spacer()
+                Text(Format.fileSize(StorageScanner.defaultsBytes(
+                    keys: ["ytlite.watchHistory",
+                           "ytlite.hiddenHistoryIDs"])))
+                    .foregroundColor(.gray)
+                deleteButton { confirm = .history }
+            }
+            appDataRow("検索履歴", keys: ["ytlite.searchHistory"]) {
+                Settings.searchHistory = []
+            }
+            appDataRow("視聴済みショート", keys: ["ytlite.seenShorts"]) {
+                SeenShorts.clear()
+            }
+        } header: {
+            Text("アプリ内データ")
+        } footer: {
+            Text("設定ファイル内に保存される分で、合計には既に含まれている（二重計上していない）。")
+        }
+    }
+
+    private var bulkSection: some View {
+        Section {
+            Button("キャッシュをすべてクリア", role: .destructive) {
+                confirm = .allCaches
+            }
+            .disabled(busy)
+        } footer: {
+            Text("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・履歴・設定・ログイン情報は消えない。")
+        }
+    }
+
+    // MARK: 部品
+
+    private func row(_ title: String, bytes: Int64?) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(Format.fileSize(bytes ?? 0)).foregroundColor(.gray)
+        }
+    }
+
+    private func appDataRow(_ title: String, keys: [String],
+                            clear: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(Format.fileSize(StorageScanner.defaultsBytes(keys: keys)))
+                .foregroundColor(.gray)
+            deleteButton {
+                clear()
+                Task { await measure() }
+            }
+        }
+    }
+
+    private func deleteButton(_ action: @escaping () -> Void) -> some View {
+        Button(role: .destructive, action: action) {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .disabled(busy)
+    }
+
+    // MARK: 操作
+
+    private func measure() async {
+        measuring = true
+        snapshot = await StorageScanner.scan()
+        measuring = false
+    }
+
+    /// 削除後に少し待って再計測（WebKit等は反映が遅れる）
+    private func remeasureAfterDelay() {
+        // WebKitの完了ハンドラ等、メイン以外から呼ばれる場合がある
+        DispatchQueue.main.async {
+            Task {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                await measure()
+                busy = false
+            }
+        }
+    }
+
+    private func clearCacheFolder() {
+        busy = true
+        URLCache.shared.removeAllCachedResponses()
+        Task.detached(priority: .utility) {
+            StorageScanner.clearContents(of: StorageScanner.cachesURL)
+            await MainActor.run { remeasureAfterDelay() }
+        }
+    }
+
+    private func clearCacheEntry(_ name: String) {
+        busy = true
+        URLCache.shared.removeAllCachedResponses()
+        Task.detached(priority: .utility) {
+            if let url = StorageScanner.cachesURL?
+                .appendingPathComponent(name) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            await MainActor.run { remeasureAfterDelay() }
+        }
+    }
+
+    private func clearTemporary() {
+        busy = true
+        Task.detached(priority: .utility) {
+            StorageScanner.clearContents(
+                of: FileManager.default.temporaryDirectory)
+            await MainActor.run { remeasureAfterDelay() }
+        }
+    }
+
+    private func clearWebCache() {
+        busy = true
+        let types: Set<String> = [WKWebsiteDataTypeDiskCache,
+                                  WKWebsiteDataTypeMemoryCache,
+                                  WKWebsiteDataTypeOfflineWebApplicationCache]
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: types, modifiedSince: .distantPast) {
+            remeasureAfterDelay()
+        }
+    }
+
+    private func perform(_ action: ConfirmAction) {
+        switch action {
+        case .allDownloads:
+            downloads.deleteAll()
+            Task { await measure() }
+        case .history:
+            LocalWatchHistory.clear()
+            Settings.hiddenHistoryIDs = []
+            Task { await measure() }
+        case .webAll:
+            busy = true
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+                modifiedSince: .distantPast) {
+                remeasureAfterDelay()
+            }
+        case .allCaches:
+            busy = true
+            ImageCache.shared.clear()
+            ResponseCache.shared.clearAll()
+            SponsorBlock.clearCache()
+            FeedCache.clear()
+            AvatarStore.shared.clearAll()
+            DeArrowStore.shared.clearAll()
+            URLCache.shared.removeAllCachedResponses()
+            let types: Set<String> = [WKWebsiteDataTypeDiskCache,
+                                      WKWebsiteDataTypeMemoryCache,
+                                      WKWebsiteDataTypeOfflineWebApplicationCache]
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: types, modifiedSince: .distantPast) {
+                Task.detached(priority: .utility) {
+                    StorageScanner.clearContents(
+                        of: StorageScanner.cachesURL)
+                    StorageScanner.clearContents(
+                        of: FileManager.default.temporaryDirectory)
+                    await MainActor.run { remeasureAfterDelay() }
+                }
+            }
+        }
+    }
+}

@@ -300,6 +300,21 @@ final class DownloadManager: ObservableObject {
         persist()
     }
 
+    /// ストレージ管理用
+    func fileSize(for item: Item) -> Int64 {
+        let values = try? fileURL(for: item).resourceValues(
+            forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+        return Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0)
+    }
+
+    func deleteAll() {
+        for item in items {
+            try? FileManager.default.removeItem(at: fileURL(for: item))
+        }
+        items = []
+        persist()
+    }
+
     private func persist() {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: defaultsKey)

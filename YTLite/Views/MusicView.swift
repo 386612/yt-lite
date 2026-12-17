@@ -12,6 +12,9 @@ struct MusicView: View {
     /// 公開されるため、セッションとは別に直接購読する
     @ObservedObject var player: PlayerController
     @EnvironmentObject private var session: PlaybackSession
+    /// ショートカット（App Intents）からの操作の受け口
+    @ObservedObject private var shortcutCenter =
+        MusicShortcutCenter.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
@@ -221,6 +224,14 @@ struct MusicView: View {
             } else {
                 playNext(auto: true)
             }
+        }
+        .onAppear {
+            // ショートカットのコールド起動時は、表示前に
+            // コマンドが入っていることがある
+            handleShortcutCommand()
+        }
+        .onChange(of: shortcutCenter.counter) { _, _ in
+            handleShortcutCommand()
         }
     }
 
@@ -1987,6 +1998,46 @@ struct MusicView: View {
             playQueue(songs,
                       startAt: Int.random(in: 0..<songs.count))
         }
+    }
+
+    /// ショートカット（App Intents）からの操作を実行する。
+    /// 再生系はRootViewがMusic画面を開いた上でここへ来る
+    private func handleShortcutCommand() {
+        guard let command = shortcutCenter.consume() else { return }
+        switch command {
+        case .playPlaylist(let id, let shuffle):
+            Task {
+                let tracks = await api.tracks(browseID: "VL\(id)")
+                playShortcutTracks(tracks, shuffle: shuffle)
+            }
+        case .playLikedSongs(let shuffle):
+            Task {
+                let tracks = await api.tracks(
+                    browseID: "FEmusic_liked_videos")
+                playShortcutTracks(tracks, shuffle: shuffle)
+            }
+        case .nextTrack:
+            // 再生中でなければ捨てる（後でMusicを開いた時に
+            // 遅れて効かないように）
+            guard currentTrack != nil else { return }
+            playNext(auto: false)
+        case .previousTrack:
+            guard currentTrack != nil else { return }
+            playPrevious()
+        }
+    }
+
+    private func playShortcutTracks(_ tracks: [MusicItem],
+                                    shuffle: Bool) {
+        let songs = tracks.filter { $0.videoID != nil }
+        guard !songs.isEmpty else {
+            showToast("曲を取得できませんでした")
+            return
+        }
+        shuffleOn = shuffle
+        playQueue(songs,
+                  startAt: shuffle
+                      ? Int.random(in: 0..<songs.count) : 0)
     }
 
     private func playQueue(_ items: [MusicItem], startAt: Int) {

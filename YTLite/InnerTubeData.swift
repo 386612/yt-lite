@@ -2139,4 +2139,10 @@ final class ResponseCache {
         entries.removeAll()
         order.removeAll()
     }
+
+    /// ストレージ管理用
+    var cachedCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return entries.count
+    }
 }
