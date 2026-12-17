@@ -1495,6 +1495,7 @@ struct SettingsSheetView: View {
                 oauthSection
                 botSection
                 playbackSection
+                lyricsSection
                 danmakuSection
                 displaySection
                 shortsSection
@@ -1625,6 +1626,22 @@ struct SettingsSheetView: View {
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
                 }
+        }
+    }
+
+    // MARK: 歌詞
+
+    private var lyricsSection: some View {
+        Section {
+            NavigationLink {
+                LyricsProviderSettingsView()
+            } label: {
+                Text("歌詞の取得順")
+            }
+        } header: {
+            Text("歌詞")
+        } footer: {
+            Text("Musicの歌詞をどの提供元から取るかの順番と有効/無効。")
         }
     }
 
@@ -2021,5 +2038,75 @@ struct SettingsSheetView: View {
             }
             loginTask = nil
         }
+    }
+}
+
+
+/// 歌詞提供元の取得順・有効/無効。編集ボタンでドラッグ
+/// 並び替え、トグルで有効/無効。変更は即保存され、
+/// 取得済みの歌詞キャッシュは次に歌詞を開いた時に捨てて
+/// 取り直す（MusicView側で設定の署名を見ている）
+struct LyricsProviderSettingsView: View {
+    @State private var providers = Settings.lyricsProviderOrder
+    @State private var disabled = Settings.disabledLyricsProviders
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(providers) { provider in
+                    Toggle(isOn: enabledBinding(provider)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(provider.displayName)
+                                .foregroundColor(
+                                    disabled.contains(provider)
+                                        ? .gray : YTColor.primaryText)
+                            Text(provider.detail)
+                                .font(.caption)
+                                .foregroundColor(.gray)
+                        }
+                    }
+                }
+                .onMove { source, destination in
+                    providers.move(fromOffsets: source,
+                                   toOffset: destination)
+                    Settings.lyricsProviderOrder = providers
+                }
+            } footer: {
+                Text("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。")
+            }
+            Section {
+                Button("デフォルトに戻す") {
+                    Settings.resetLyricsProviders()
+                    providers = Settings.lyricsProviderOrder
+                    disabled = Settings.disabledLyricsProviders
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("歌詞の取得順")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                EditButton()
+                    .foregroundColor(YTColor.primaryText)
+            }
+        }
+    }
+
+    private func enabledBinding(
+        _ provider: LyricsProvider) -> Binding<Bool> {
+        Binding(
+            get: { !disabled.contains(provider) },
+            set: { enabled in
+                if enabled {
+                    disabled.remove(provider)
+                } else {
+                    disabled.insert(provider)
+                }
+                Settings.disabledLyricsProviders = disabled
+            })
     }
 }

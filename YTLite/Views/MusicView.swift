@@ -57,6 +57,16 @@ final class MusicState: ObservableObject {
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
     @Published var lyricsFailedIDs: Set<String> = []
+    @Published var showLyricsProviderPicker: Bool = false
+    /// 手動で選んだ歌詞提供元（曲ID→提供元）。
+    /// 自動に戻すと消える。端末に保存して次回も使う
+    @Published var manualLyricsProviders: [String: LyricsProvider] = [:]
+    /// 歌詞取得の世代（曲IDごと）。提供元を続けて切り替えた
+    /// 時に、古い取得が後から結果を上書きしないようにする
+    var lyricsGenerations: [String: Int] = [:]
+    /// 歌詞キャッシュ取得時の提供元設定。設定が変わったら
+    /// キャッシュを捨てて取り直す
+    var lyricsSettingsSignature: String = ""
     @Published var sleepMinutes: Int = 0
     @Published var sleepTask: Task<Void, Never>?
     @Published var cacheScheduleTask: Task<Void, Never>?
@@ -296,6 +306,14 @@ struct MusicView: View {
         get { state.lyricsFailedIDs }
         nonmutating set { state.lyricsFailedIDs = newValue }
     }
+    private var showLyricsProviderPicker: Bool {
+        get { state.showLyricsProviderPicker }
+        nonmutating set { state.showLyricsProviderPicker = newValue }
+    }
+    private var manualLyricsProviders: [String: LyricsProvider] {
+        get { state.manualLyricsProviders }
+        nonmutating set { state.manualLyricsProviders = newValue }
+    }
     private var sleepMinutes: Int {
         get { state.sleepMinutes }
         nonmutating set { state.sleepMinutes = newValue }
@@ -476,6 +494,9 @@ struct MusicView: View {
                 .ytSheetBackground()
         }
         .sheet(isPresented: $state.showQueue) { queueView }
+        .sheet(isPresented: $state.showLyricsProviderPicker) {
+            lyricsProviderPickerView
+        }
         .sheet(item: $state.saveTarget) { target in
             SaveToPlaylistSheet(video: target)
                 .ytSheetBackground()
@@ -1790,7 +1811,14 @@ struct MusicView: View {
                         .frame(width: 40, height: 40)
                 }
                 Spacer()
-                Text("再生中").font(.subheadline.bold())
+                HStack(spacing: 6) {
+                    Text("再生中").font(.subheadline.bold())
+                    // 歌詞表示中は提供元名を横に出し、押すと
+                    // 手動で提供元を変えられる
+                    if showLyrics {
+                        lyricsProviderChip(track)
+                    }
+                }
                 Spacer()
                 Color.clear.frame(width: 40, height: 40)
             }
@@ -2173,6 +2201,178 @@ struct MusicView: View {
 
     // MARK: - キュー／補助
 
+    /// 再生画面上部「再生中」の横の提供元チップ。
+    /// 取得中・歌詞なしの時も出し、押せば手動で変えられる
+    private func lyricsProviderChip(_ track: VideoItem) -> some View {
+        let loading = lyricsLoadingID == track.id
+        let label = lyricsCache[track.id]?.providerName
+            ?? manualLyricsProviders[track.id]?.shortName
+            ?? (loading ? "取得中…"
+                : lyricsFailedIDs.contains(track.id)
+                    ? "歌詞なし" : "取得中…")
+        return Button {
+            showLyricsProviderPicker = true
+        } label: {
+            HStack(spacing: 3) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(.gray)
+                }
+                Text(label)
+                    .font(.caption)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundColor(Color.white.opacity(0.75))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.12))
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("歌詞の提供元を変更")
+    }
+
+    /// 提供元の手動選択。設定順に全提供元を並べ、設定で
+    /// OFFのものも手動なら取得できる（その旨を表示）。
+    /// 先頭の「自動」で設定順の取得に戻る
+    private var lyricsProviderPickerView: some View {
+        NavigationStack {
+            List {
+                if let track = currentTrack {
+                    let manual = manualLyricsProviders[track.id]
+                    let displayed = lyricsCache[track.id]?.provider
+                    let autoDetail = manual == nil
+                        ? lyricsCache[track.id]?.providerName
+                            .map { "現在: \($0)" }
+                            ?? "設定→歌詞の取得順で取得"
+                        : "設定→歌詞の取得順で取得"
+                    Section {
+                        Button {
+                            selectLyricsProvider(nil, track: track)
+                        } label: {
+                            lyricsProviderRow(
+                                name: "自動（設定順）",
+                                detail: autoDetail,
+                                selected: manual == nil,
+                                displayed: false)
+                        }
+                        .listRowBackground(Color.black)
+                    }
+                    Section("提供元") {
+                        ForEach(Settings.lyricsProviderOrder) {
+                            provider in
+                            Button {
+                                selectLyricsProvider(provider,
+                                                     track: track)
+                            } label: {
+                                lyricsProviderRow(
+                                    name: provider.displayName,
+                                    detail: provider.detail
+                                        + (Settings
+                                            .disabledLyricsProviders
+                                            .contains(provider)
+                                           ? "・設定OFF" : ""),
+                                    selected: manual == provider,
+                                    displayed: manual == nil
+                                        && displayed == provider)
+                            }
+                            .listRowBackground(Color.black)
+                        }
+                    }
+                } else {
+                    Text("再生中の曲がありません")
+                        .foregroundColor(.gray)
+                        .listRowBackground(Color.black)
+                }
+            }
+            .listStyle(.plain)
+            .background(Color.black)
+            .scrollContentBackground(.hidden)
+            .navigationTitle("歌詞の提供元")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("閉じる") {
+                        showLyricsProviderPicker = false
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func lyricsProviderRow(name: String, detail: String,
+                                   selected: Bool,
+                                   displayed: Bool) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).foregroundColor(.white)
+                Text(detail)
+                    .font(.caption).foregroundColor(.gray)
+            }
+            Spacer()
+            if displayed {
+                Text("表示中")
+                    .font(.caption).foregroundColor(.gray)
+            }
+            if selected {
+                Image(systemName: "checkmark")
+                    .font(.body.bold())
+                    .foregroundColor(YTColor.red)
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    /// 提供元を手動で切り替える（nilで自動に戻す）。
+    /// 選択は曲ごとに保存し、次に聴く時もその提供元で取る。
+    /// 切り替え先で見つからなければ今の歌詞を残して知らせる
+    private func selectLyricsProvider(_ provider: LyricsProvider?,
+                                      track: VideoItem) {
+        showLyricsProviderPicker = false
+        let manual = manualLyricsProviders[track.id]
+        if provider == manual {
+            // 同じ選択の再タップは取り直さない。ただし
+            // 取得失敗のままなら再試行する
+            if lyricsCache[track.id] != nil
+                || lyricsLoadingID == track.id {
+                return
+            }
+        }
+        if let provider {
+            manualLyricsProviders[track.id] = provider
+        } else {
+            manualLyricsProviders[track.id] = nil
+        }
+        saveManualLyricsProviders()
+        lyricsFailedIDs.remove(track.id)
+        loadLyrics(track, force: true)
+    }
+
+    private static let lyricsProviderKey =
+        "ytlite.musicLyricsProviders"
+
+    private func saveManualLyricsProviders() {
+        // 無制限に溜めない（超えたら古い分から落とす。
+        // 辞書の順は不定のため、落とす対象は任意）
+        let excess = manualLyricsProviders.count - 300
+        if excess > 0 {
+            for key in Array(manualLyricsProviders.keys
+                .prefix(excess)) {
+                manualLyricsProviders[key] = nil
+            }
+        }
+        UserDefaults.standard.set(
+            manualLyricsProviders.mapValues(\.rawValue),
+            forKey: Self.lyricsProviderKey)
+    }
+
     @ViewBuilder
     private func lyricsView(_ track: VideoItem) -> some View {
         if let lyrics = lyricsCache[track.id],
@@ -2363,6 +2563,11 @@ struct MusicView: View {
             forKey: Self.likedKey) ?? [])
         musicSearchHistory = UserDefaults.standard.stringArray(
             forKey: Self.searchHistoryKey) ?? []
+        let savedProviders = UserDefaults.standard.dictionary(
+            forKey: Self.lyricsProviderKey) as? [String: String]
+            ?? [:]
+        manualLyricsProviders = savedProviders.compactMapValues(
+            LyricsProvider.init(rawValue:))
         UserDefaults.standard.removeObject(
             forKey: "ytlite.musicRecentTracks")
     }
@@ -2413,10 +2618,25 @@ struct MusicView: View {
     }
 
     private func loadLyrics(_ track: VideoItem) {
+        loadLyrics(track, force: false)
+    }
+
+    /// forceは提供元の手動切替時（キャッシュがあっても
+    /// 取り直す）。手動で選んだ提供元があればその提供元
+    /// だけで取り、無ければ設定順の自動取得
+    private func loadLyrics(_ track: VideoItem, force: Bool) {
         let id = track.id
-        guard lyricsCache[id] == nil,
-              !lyricsFailedIDs.contains(id),
-              lyricsLoadingID != id else { return }
+        let signature = Settings.lyricsProviderSignature
+        if state.lyricsSettingsSignature != signature {
+            state.lyricsSettingsSignature = signature
+            lyricsCache = [:]
+            lyricsFailedIDs = []
+        }
+        guard force || (lyricsCache[id] == nil
+              && !lyricsFailedIDs.contains(id)
+              && lyricsLoadingID != id) else { return }
+        let generation = (state.lyricsGenerations[id] ?? 0) + 1
+        state.lyricsGenerations[id] = generation
         lyricsLoadingID = id
         // 長さは曲データ側を優先する。キューで曲が変わった
         // 直後はplayer.durationがまだ前の曲の値で、それで
@@ -2430,13 +2650,44 @@ struct MusicView: View {
         } else {
             duration = 0
         }
+        // YouTube字幕は再生中動画の字幕トラックだけ使う
+        // （追加のplayer取得をしないため）
+        let captionTracks = player.currentVideoID == id
+            ? player.captionTracks : []
+        let manual = manualLyricsProviders[id]
         Task {
-            let result = await api.lyrics(track: track,
-                                          duration: duration)
+            let result: MusicLyrics?
+            if let manual {
+                result = await api.lyrics(
+                    provider: manual, track: track,
+                    duration: duration,
+                    captionTracks: captionTracks)
+            } else {
+                result = await api.lyrics(
+                    track: track, duration: duration,
+                    captionTracks: captionTracks)
+            }
+            // 提供元を続けて切り替えた等で古くなった取得は捨てる
+            guard state.lyricsGenerations[id] == generation
+            else { return }
             if let result {
                 lyricsCache[id] = result
+                lyricsFailedIDs.remove(id)
+            } else if lyricsCache[id] != nil {
+                // 切り替え先で見つからなければ今の歌詞を残す。
+                // 手動選択も戻し、表示と選択を食い違わせない
+                if manual != nil {
+                    manualLyricsProviders[id] = nil
+                    saveManualLyricsProviders()
+                }
+                showToast("\(manual?.shortName ?? "自動")では"
+                          + "歌詞が見つかりませんでした")
             } else {
                 lyricsFailedIDs.insert(id)
+                if let manual {
+                    showToast("\(manual.shortName)では"
+                              + "歌詞が見つかりませんでした")
+                }
             }
             if lyricsLoadingID == id { lyricsLoadingID = nil }
         }
@@ -3020,6 +3271,10 @@ struct MusicLyrics {
     var footer: String?
     /// 同期歌詞（LRCLIB）。空ならプレーンテキスト表示
     var lines: [SyncedLyricLine] = []
+    /// 取得した提供元名（再生画面上部「再生中」の横に表示）
+    var providerName: String?
+    /// 取得した提供元（手動選択画面の「表示中」判定用）
+    var provider: LyricsProvider?
 }
 
 /// 同期歌詞表示。再生位置の行をハイライトし自動スクロール。
@@ -3335,19 +3590,139 @@ struct MusicAPI {
         return (terms, items)
     }
 
-    /// 歌詞取得。まず外部の同期歌詞（LRCLIB、BitChord等と
-    /// 同じ方式）を取り、無ければ公式歌詞タブのプレーン
-    /// テキストへフォールバックする。どちらも無ければnil
-    func lyrics(track: VideoItem, duration: Double) async -> MusicLyrics? {
-        let plainCandidate = await syncedLyrics(track: track,
-                                                duration: duration)
-        if let plainCandidate, !plainCandidate.lines.isEmpty {
-            return plainCandidate
+    /// 歌詞取得。提供元と取得順・有効/無効は設定
+    /// （設定→歌詞）に従う（既定は動画ID一致→単語同期→
+    /// 行同期→YouTube字幕→公式→Genius）。上から4件ずつ
+    /// 並行に問い合わせ、同期歌詞があればその中で最上位の
+    /// ものを採用する。プレーンしか無ければ候補として
+    /// 保持し、後の提供元で同期が見つかればそちらを優先
+    /// する（プレーン同士は最上位を採用）
+    func lyrics(track: VideoItem, duration: Double,
+                captionTracks: [InnerTube.CaptionTrackInfo] = [])
+        async -> MusicLyrics? {
+        let providers = Settings.enabledLyricsProviders
+        guard !providers.isEmpty else { return nil }
+        let candidates = Self.titleArtistCandidates(track: track)
+        guard let primary = candidates.first else {
+            // 曲名・アーティストが引けない時は、検索不要な
+            // 字幕と公式だけを設定順に試す
+            for provider in providers
+            where provider == .youtubeCaptions
+                || provider == .official {
+                if let hit = await lyricsResult(
+                    provider: provider, query: nil, track: track,
+                    duration: duration,
+                    captionTracks: captionTracks) {
+                    return hit
+                }
+            }
+            return nil
         }
-        if let official = await officialLyrics(videoID: track.id) {
-            return official
+        let query = LyricsQuery(title: primary.0,
+                                artist: primary.1,
+                                duration: duration,
+                                videoID: track.id)
+        var plainCandidate: MusicLyrics?
+        var index = 0
+        while index < providers.count {
+            let batch = Array(providers[index..<min(index + 4,
+                                                     providers.count)])
+            index += batch.count
+            let outcome = await raceLyrics(batch.map { provider in
+                { await self.lyricsResult(
+                    provider: provider, query: query, track: track,
+                    duration: duration,
+                    captionTracks: captionTracks) }
+            })
+            if plainCandidate == nil {
+                plainCandidate = outcome.plain
+            }
+            if let hit = outcome.synced { return hit }
         }
         return plainCandidate
+    }
+
+    /// 提供元を1件だけ指定して取得する（再生画面上部の
+    /// 提供元名を押して手動で変えた時）。設定でOFFの
+    /// 提供元でも、手動指定なら取得する
+    func lyrics(provider: LyricsProvider, track: VideoItem,
+                duration: Double,
+                captionTracks: [InnerTube.CaptionTrackInfo] = [])
+        async -> MusicLyrics? {
+        let query = Self.titleArtistCandidates(track: track).first
+            .map { LyricsQuery(title: $0.0, artist: $0.1,
+                               duration: duration,
+                               videoID: track.id) }
+        return await lyricsResult(
+            provider: provider, query: query, track: track,
+            duration: duration, captionTracks: captionTracks)
+    }
+
+    /// 提供元1件分の取得。query が nil の時は検索が要る
+    /// 提供元は取得しない。取得できた場合は提供元名を
+    /// 付けて返す（再生画面上部に表示するため）
+    private func lyricsResult(
+        provider: LyricsProvider, query: LyricsQuery?,
+        track: VideoItem, duration: Double,
+        captionTracks: [InnerTube.CaptionTrackInfo]
+    ) async -> MusicLyrics? {
+        var result = await lyricsResultInner(
+            provider: provider, query: query, track: track,
+            duration: duration, captionTracks: captionTracks)
+        result?.providerName = provider.shortName
+        result?.provider = provider
+        return result
+    }
+
+    private func lyricsResultInner(
+        provider: LyricsProvider, query: LyricsQuery?,
+        track: VideoItem, duration: Double,
+        captionTracks: [InnerTube.CaptionTrackInfo]
+    ) async -> MusicLyrics? {
+        switch provider {
+        case .youtubeCaptions:
+            guard !captionTracks.isEmpty else { return nil }
+            return await captionLyrics(tracks: captionTracks)
+        case .official:
+            return await officialLyrics(videoID: track.id)
+        case .lrclib:
+            guard query != nil else { return nil }
+            return await syncedLyrics(track: track,
+                                      duration: duration)
+        case .unison:
+            guard let query else { return nil }
+            return await unisonLyrics(query)
+        case .simpMusic:
+            guard let query else { return nil }
+            return await simpMusicLyrics(query)
+        case .lrcRed:
+            guard let query else { return nil }
+            return await lrcRedLyrics(query)
+        case .biniLyrics:
+            guard let query else { return nil }
+            return await biniLyrics(query)
+        case .betterLyrics:
+            guard let query else { return nil }
+            return await betterLyrics(query)
+        case .lyricsPlus:
+            guard let query else { return nil }
+            return await lyricsPlusLyrics(query)
+        case .paxSenix:
+            guard let query else { return nil }
+            return await paxSenixLyrics(query)
+        case .musixmatch:
+            guard let query else { return nil }
+            return await musixmatchLyrics(query)
+        case .kuGou:
+            guard let query else { return nil }
+            return await kuGouLyrics(query)
+        case .megalobiz:
+            guard let query else { return nil }
+            return await megalobizLyrics(query)
+        case .genius:
+            guard let query else { return nil }
+            return await geniusLyrics(query)
+        }
     }
 
     /// LRCLIB（lrclib.net）の同期歌詞。曲名＋アーティスト名で
@@ -3496,7 +3871,7 @@ struct MusicAPI {
         }
     }
 
-    private static func normalize(_ text: String) -> String {
+    static func normalize(_ text: String) -> String {
         text.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics
                 .union(CharacterSet(charactersIn: "ぁ-んァ-ヶ一-龠々ー"))
@@ -3599,7 +3974,7 @@ struct MusicAPI {
 
     /// LRC形式（[mm:ss.xx] 本文）をパースする。
     /// 1行に複数タイムスタンプがある形式にも対応
-    private static func parseLRC(_ text: String) -> [SyncedLyricLine] {
+    static func parseLRC(_ text: String) -> [SyncedLyricLine] {
         var entries: [(Double, String)] = []
         // [offset:+500]（ミリ秒、正で歌詞を早める）の全体ずらし
         var offset = 0.0

@@ -14,7 +14,9 @@ SwiftUI 製、サードパーティ依存なし。
 - **UI**: 公式アプリの見た目・操作に寄せた構成。テーマ切替、Liquid Glass／既存デザイン切替、
   アプリアイコン切替（設定→表示）、ストレージ管理（設定→その他、内訳表示・削除）
 - **Music**: ホーム左上のロゴで YouTube Music 専用 UI に切替（音声のみ再生、
-  同期歌詞・文字追従、キュー、シャッフル／リピート）。
+  同期歌詞・文字追従（提供元の取得順・有効/無効は設定→歌詞で変更可、
+  再生画面上部の提供元名を押すと曲ごとに手動切替も可）、
+  キュー、シャッフル／リピート）。
   音質は設定→再生で最高／256／128／64kbps以下から選択可。
   プレイリスト内の曲だけ再生時にキャッシュして次回からキャッシュ再生
   （上限・削除はストレージ管理、デフォルト上限512MB）。
@@ -75,8 +77,11 @@ open YTLite.xcodeproj
 - 第三者データ・コンテンツの出典と条件: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
   - DeArrow／SponsorBlock のデータは **CC BY-NC-SA 4.0**（表示・非営利・継承）。
     **商用利用はできません。** 本アプリは無料・非商用です。
-  - 同期歌詞は [LRCLIB](https://lrclib.net/) から取得し、アプリ内に
-    「同期歌詞: LRCLIB」と表示します。歌詞の著作権は各権利者に帰属します。
+  - 同期歌詞は Unison / SimpMusic / lrc.red / BiniLyrics /
+    BetterLyrics / LyricsPlus / PaxSenix /
+    [LRCLIB](https://lrclib.net/) / Musixmatch / KuGou /
+    Megalobiz / YouTube字幕等から取得し、取得できた提供元名を
+    アプリ内に表示します。歌詞の著作権は各権利者に帰属します。
   - 動画・音楽・サムネイル等のコンテンツ、および YouTube / YouTube Music の
     名称・ロゴの権利は各権利者（Google LLC 等）に帰属します。
     本リポジトリにコンテンツは同梱していません。

@@ -21,15 +21,21 @@ YTLite 本体のソースコードは MIT License（[LICENSE](LICENSE)）です�
   表示（BY）・非営利（NC）・継承（SA）条件に従ってください。
 - アプリ内でも設定画面（DeArrow・SponsorBlock）に同旨を表示しています。
 
-## LRCLIB（同期歌詞）
+## 歌詞提供元（同期・プレーン）
 
-- サービス: [LRCLIB](https://lrclib.net/)（API 利用条件:
-  <https://lrclib.net/developers/terms>）
-- 用途: YouTube Music 再生画面での同期歌詞（行単位・文字追従表示）の取得
-- アプリは User-Agent で自身を識別し、歌詞画面に
-  「同期歌詞: LRCLIB」と出典を表示します。
+- 用途: YouTube Music 再生画面での歌詞（同期・文字追従表示）の取得。
+  取得できた提供元名を歌詞画面の末尾に表示します。
+- 提供元（取得順）: [Unison](https://unison.betterlyrics.org/)
+  （投稿者名も表示）、SimpMusic、[lrc.red](https://lrc.red/)、
+  BiniLyrics、BetterLyrics、LyricsPlus、PaxSenix、
+  [LRCLIB](https://lrclib.net/)（API 利用条件:
+  <https://lrclib.net/developers/terms>）、Musixmatch、KuGou、
+  Megalobiz、YouTube字幕、YouTube Music 公式歌詞、Genius。
+- アプリは User-Agent で自身を識別します（lrc.red の利用条件）。
+- 一部の提供元は非公式の経路で取得しており、仕様変更や
+  アクセス制限により予告なく取得できなくなる場合があります。
 - 歌詞そのものの著作権は各権利者（作者・出版社等）に帰属します。
-  LRCLIB の API 利用許可は歌詞の著作権の許諾を意味しません。
+  各提供元の API 利用許可は歌詞の著作権の許諾を意味しません。
   歌詞の表示・配布等については利用者／配布者が責任を負います。
 - 本リポジトリに歌詞データは同梱していません。
 
