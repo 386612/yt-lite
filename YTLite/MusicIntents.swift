@@ -118,7 +118,8 @@ struct MusicPlaylistQuery: EntityStringQuery {
     /// 自分のプレイリスト一覧（ライブラリと同じ取得経路。
     /// ログインしていないと空になる）
     private func allPlaylists() async -> [MusicPlaylistEntity] {
-        await InnerTubeData().myPlaylists().map {
+        let playlists = (await InnerTubeData().myPlaylists()) ?? []
+        return playlists.map {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)
         }

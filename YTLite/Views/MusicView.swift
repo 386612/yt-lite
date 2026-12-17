@@ -346,13 +346,13 @@ struct MusicView: View {
     }
 
     /// セーフエリア下端からタブバー上端までの高さ
-    /// （再生バー・トーストの位置決め用）。従来型は区切り線1＋
+    /// （再生バー・トーストの位置決め用）。従来型は
     /// アイコン枠28＋間隔2＋ラベル10pt＋上padding 6・下2で
-    /// 51pt。浮遊型はシステムのカプセル（高さ約64pt、下端は
+    /// 50pt。浮遊型はシステムのカプセル（高さ約64pt、下端は
     /// 画面下端から約19pt）で、セーフエリア下端（画面下端から
     /// 34ptの端末）から測ると上端まで約49pt
     private var tabBarFootprint: CGFloat {
-        useFloatingTabBar ? 49 : 51
+        useFloatingTabBar ? 49 : 50
     }
 
     /// スクロール末尾の余白。浮遊型はシステムのTabViewが、
@@ -361,6 +361,26 @@ struct MusicView: View {
     /// 二重になる。どちらもそのまま返す
     private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
         base
+    }
+
+    /// 探すタブのスクロール末尾に足す分。ホーム／ライブラリは
+    /// ScrollViewが直接置かれるためタブバーの後ろをスクロール
+    /// するが、探すは検索欄と並ぶVStack内のScrollViewで、
+    /// そのままではバーの手前で止まり黒帯に見える。従来型では
+    /// ScrollViewにcontainerのセーフエリア下端を無視させて
+    /// バーの後ろまで伸ばす（YTLite側検索画面がタブバーの
+    /// 後ろまで伸びるのと同じ敷き方。キーボード分は無視
+    /// しないため表示時はその上端で止まる）。その分
+    /// セーフエリア経由の末尾余白が無くなるので、タブバー
+    /// 占有高さ＋ホームインジケータ分をここで足す
+    /// （contentBottomPadding側では足していないため二重に
+    /// ならない）。浮遊型では0で、システムTabViewのまま
+    private var searchScrollBottomExtra: CGFloat {
+        guard !useFloatingTabBar else { return 0 }
+        let windowBottom = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets.bottom ?? 0
+        return tabBarFootprint + windowBottom
     }
 
     /// Liquid Glass時のタブ。YTLite側（RootView）と同じ
@@ -429,14 +449,12 @@ struct MusicView: View {
     }
 
     /// 既存デザイン・旧iOS用の従来型タブバー
-    /// （全幅・区切り線・すりガラス）。YTLite側の
+    /// （全幅・すりガラス）。YTLite側の
     /// classicTabBarと同じ形・同じ敷き方
-    /// （safeAreaInsetでコンテンツ上に重ねる）
+    /// （safeAreaInsetでコンテンツ上に重ねる）。
+    /// 上枠の白い区切り線はYTLite側に無いため付けない
     private var tabBar: some View {
-        VStack(spacing: 0) {
-            Divider().overlay(Color.white.opacity(0.18))
-            tabBarItems
-        }
+        tabBarItems
         .background {
             // YTLite側の従来型タブバーと同じすりガラス＋
             // テーマ色の薄い被せ（Musicは常時黒地のため黒）。
@@ -1098,8 +1116,12 @@ struct MusicView: View {
                     }
                     .padding(.top, 4)
                     .padding(.bottom, contentBottomPadding(
-                        currentTrack == nil ? 8 : 80))
+                        currentTrack == nil ? 8 : 80)
+                        + searchScrollBottomExtra)
                 }
+                .ignoresSafeArea(.container,
+                                 edges: useFloatingTabBar
+                                     ? [] : .bottom)
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
                     Spacer()
@@ -1142,8 +1164,12 @@ struct MusicView: View {
                             }
                         }
                         .padding(14)
-                        .padding(.bottom, contentBottomPadding(0))
+                        .padding(.bottom, contentBottomPadding(0)
+                                 + searchScrollBottomExtra)
                     }
+                    .ignoresSafeArea(.container,
+                                     edges: useFloatingTabBar
+                                         ? [] : .bottom)
                 }
             } else {
                 ScrollView {
@@ -1153,8 +1179,12 @@ struct MusicView: View {
                         }
                     }
                     .padding(.bottom, contentBottomPadding(
-                        currentTrack == nil ? 8 : 80))
+                        currentTrack == nil ? 8 : 80)
+                        + searchScrollBottomExtra)
                 }
+                .ignoresSafeArea(.container,
+                                 edges: useFloatingTabBar
+                                     ? [] : .bottom)
             }
         }
     }
@@ -1192,17 +1222,19 @@ struct MusicView: View {
         return false
     }
 
-    @ViewBuilder
+    // ScrollView自体は常駐させ、中身だけ切り替える。
+    // 空／一覧で別々のScrollViewにすると、プル更新の途中で
+    // ビューが差し替わって更新タスクがキャンセルされ、
+    // 取得が失敗して一覧が消える原因になる
     private var libraryView: some View {
-        if isLoadingLibrary && myPlaylists.isEmpty
-            && libraryShelves.isEmpty {
-            Spacer()
-            ProgressView().tint(.white)
-            Spacer()
-        } else if visibleLibraryPlaylists.isEmpty
-            && libraryShelves.isEmpty {
-            // 空の時もプルで更新できるようスクロール可能にする
-            ScrollView {
+        ScrollView {
+            if isLoadingLibrary && myPlaylists.isEmpty
+                && libraryShelves.isEmpty {
+                ProgressView().tint(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 200)
+            } else if visibleLibraryPlaylists.isEmpty
+                && libraryShelves.isEmpty {
                 Text(Settings.isLoggedIn
                      ? "プレイリストがありません"
                      : "ログインすると自分のプレイリストが表示されます")
@@ -1211,10 +1243,7 @@ struct MusicView: View {
                     .padding(.horizontal, 32)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 200)
-            }
-            .refreshable { await loadLibrary(forceRefresh: true) }
-        } else {
-            ScrollView {
+            } else {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     // プレイリストを一番上に置く
                     if !visibleLibraryPlaylists.isEmpty {
@@ -1293,8 +1322,8 @@ struct MusicView: View {
                 .padding(.bottom, contentBottomPadding(
                     currentTrack == nil ? 8 : 80))
             }
-            .refreshable { await loadLibrary(forceRefresh: true) }
         }
+        .refreshable { await loadLibrary(forceRefresh: true) }
     }
 
     // MARK: - プレイリスト／アルバム詳細
@@ -1366,9 +1395,18 @@ struct MusicView: View {
                             trackRow(item, siblings: openedTracks)
                         }
                     }
+                    // ヘッダーと並ぶVStack内のScrollViewのため
+                    // 探すタブと同じ敷き方（searchScrollBottomExtra
+                    // のコメント参照）。従来型ではバーの後ろまで
+                    // 伸ばし、その分を末尾余白に足す。浮遊型では
+                    // 加算0・無視なしでシステムTabViewのまま
                     .padding(.bottom, contentBottomPadding(
-                        currentTrack == nil ? 8 : 80))
+                        currentTrack == nil ? 8 : 80)
+                        + searchScrollBottomExtra)
                 }
+                .ignoresSafeArea(.container,
+                                 edges: useFloatingTabBar
+                                     ? [] : .bottom)
             }
         }
     }
@@ -2574,10 +2612,21 @@ struct MusicView: View {
     private func loadLibrary(forceRefresh: Bool = false) async {
         guard !isLoadingLibrary else { return }
         isLoadingLibrary = true
-        myPlaylists = await dataAPI.myPlaylists(
-            forceRefresh: forceRefresh)
+        defer { isLoadingLibrary = false }
+        // 取得失敗（nil）や、既存の一覧があるのに空が返った
+        // 時は既存の一覧を残す。以前は失敗も空配列で上書き
+        // していたため、プル更新で一覧が消えて再度プルすると
+        // 戻る、という出たり消えたりになった
+        if let fetched = await dataAPI.myPlaylists(
+            forceRefresh: forceRefresh),
+           !fetched.isEmpty || myPlaylists.isEmpty {
+            myPlaylists = fetched
+        }
         // 個人向け棚はプレイリスト表示を待たせないよう後から足す
-        libraryShelves = await api.libraryShelves()
+        if let fetchedShelves = await api.libraryShelves(),
+           !fetchedShelves.isEmpty || libraryShelves.isEmpty {
+            libraryShelves = fetchedShelves
+        }
         // いいねした曲の棚から再生した曲もキャッシュ対象にする
         if let liked = libraryShelves.first(
             where: { $0.title == "いいねした曲" }) {
@@ -2585,7 +2634,6 @@ struct MusicView: View {
                 browseID: "FEmusic_liked_videos",
                 title: "いいねした曲", tracks: liked.items)
         }
-        isLoadingLibrary = false
     }
 }
 
@@ -3443,8 +3491,10 @@ struct MusicAPI {
     /// ライブラリの個人向け棚（いいねした曲／アルバム／
     /// 登録アーティスト）。Cookieログイン時のみ取得し、
     /// 取れなかった棚は省く。ゲストではログイン誘導だけが
-    /// 返り項目は無い（VM実測2026-12-17）
-    func libraryShelves() async -> [MusicShelf] {
+    /// 返り項目は無い（VM実測2026-12-17）。
+    /// 全部の取得に失敗した場合は nil（空と区別し、既存の
+    /// 棚を空で上書きしないため）
+    func libraryShelves() async -> [MusicShelf]? {
         guard Settings.hasCookies else { return [] }
         let targets: [(String, String)] = [
             ("いいねした曲", "FEmusic_liked_videos"),
@@ -3453,10 +3503,12 @@ struct MusicAPI {
              "FEmusic_library_corpus_track_artists"),
         ]
         var shelves: [MusicShelf] = []
+        var anySuccess = false
         for (title, browseID) in targets {
             guard let json = try? await post(
                 "browse", body: ["browseId": browseID])
             else { continue }
+            anySuccess = true
             var items: [MusicItem] = []
             var seen = Set<String>()
             Self.walk(json) { dict in
@@ -3472,7 +3524,7 @@ struct MusicAPI {
                     title: title, items: Array(items.prefix(30))))
             }
         }
-        return shelves
+        return anySuccess ? shelves : nil
     }
 
     private func post(_ endpoint: String,

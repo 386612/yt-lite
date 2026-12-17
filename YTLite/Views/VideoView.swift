@@ -1373,7 +1373,7 @@ struct SaveToPlaylistSheet: View {
         }
         .background(YTColor.background)
         .task {
-            playlists = await api.myPlaylists()
+            playlists = (await api.myPlaylists()) ?? []
             isLoading = false
         }
     }

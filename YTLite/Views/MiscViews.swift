@@ -1403,7 +1403,7 @@ struct MyPageView: View {
             historyPreview = []
         }
         historyLoading = false
-        myPlaylists = await playlistsTask
+        myPlaylists = (await playlistsTask) ?? []
         playlistsLoading = false
     }
 }

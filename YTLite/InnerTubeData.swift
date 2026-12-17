@@ -1560,20 +1560,28 @@ extension InnerTubeData {
 
     /// 自分の再生リスト一覧（ライブラリ）。
     /// forceRefresh時は応答キャッシュ（browse 120秒）を
-    /// 使わず取り直す（プル更新用）
-    func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem] {
+    /// 使わず取り直す（プル更新用）。
+    /// 取得に失敗した場合は nil（空と区別する。プル更新で
+    /// 一覧が消えて再度プルすると戻る問題の対策で、失敗時に
+    /// 既存の一覧を空で上書きしないため）。未ログイン、または
+    /// 両方の取得先が成功して本当に空の場合は [] を返す
+    func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
         guard Settings.isLoggedIn else { return [] }
+        var anyFailure = false
         for browseID in ["FElibrary", "FEplaylist_aggregation"] {
-            if let json = try? await post("browse", body: ["browseId": browseID],
+            do {
+                let json = try await post("browse", body: ["browseId": browseID],
                                           authenticated: true,
-                                          cacheTTL: forceRefresh ? 0 : nil) {
+                                          cacheTTL: forceRefresh ? 0 : nil)
                 let items = ITParse.playlists(in: json)
                     .filter { !["WL", "LL"].contains($0.id)
                         && !$0.title.isEmpty }
                 if !items.isEmpty { return items }
+            } catch {
+                anyFailure = true
             }
         }
-        return []
+        return anyFailure ? nil : []
     }
 
     /// 再生リスト新規作成（動画を1件入れて作る）
