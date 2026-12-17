@@ -201,6 +201,13 @@ struct RootView: View {
                     .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
             }
             .tint(YTColor.primaryText)
+            // デザイン切替（既存⇔Liquid Glass）で各タブの
+            // 中身の型が変わり、前回のタブに結び付いた画面が
+            // 新しいタブへ再利用されると
+            // 「cannot be shared between multiple UITab」で
+            // 落ちるため、TabView自体を作り直す
+            // （Music側floatingTabGenerationと同じ対策）
+            .id(useClassicTabBar)
             // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
             // （映像が透けて茶色っぽくなるのを防ぐ）
             .modifier(YTTabBarStyle(liquidGlass: liquidGlass))

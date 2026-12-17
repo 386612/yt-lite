@@ -424,15 +424,22 @@ struct MusicView: View {
     /// （UIViewController）が複数のUITabで共有される形になり
     /// 「cannot be shared between multiple UITab」で落ちる。
     /// 他タブは自分のコンテンツのまま（見えていない）で、
-    /// タブを押した時点で詳細は閉じる（floatingTabSelection）
+    /// タブを押した時点で詳細は閉じる（floatingTabSelection）。
+    /// さらにタブ切替の瞬間は、選択変更と詳細を閉じる更新の
+    /// 順序次第で詳細画面が旧タブから新タブへ移動する形に
+    /// 評価され得る（#163でも再発）。タブ番号込みの識別子を
+    /// 付け、詳細も通常コンテンツもタブごとに別画面として
+    /// 作り直させることで、画面の移動自体を無くす
     @ViewBuilder
     private func floatingTabContent<Content: View>(
         _ index: Int,
         @ViewBuilder _ content: () -> Content) -> some View {
         if let openedList, tab == index {
             listView(openedList)
+                .id("music-detail-\(index)-\(openedList.id)")
         } else {
             content()
+                .id("music-tab-\(index)")
         }
     }
 
