@@ -116,16 +116,23 @@ struct MusicView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 0) {
                 header
-                if let openedList {
-                    listView(openedList)
+                if useFloatingTabBar {
+                    // Liquid Glass時は自前カプセルを描かず、
+                    // YTLite側と同じシステムのTabViewに任せる。
+                    // 自前描画だと高さ・余白・選択ピル・ガラスの
+                    // 濃さがシステムとずれ、切り替え時に違って見える
+                    floatingTabView
                 } else {
-                    switch tab {
-                    case 1: searchView
-                    case 2: libraryView
-                    default: homeView
-                    }
+                    // 従来型タブバーはVStackに並べず
+                    // safeAreaInsetで重ねる。並べるとコンテンツが
+                    // バーの手前で止まり、すりガラスの後ろが
+                    // 黒背景だけになって不透明な黒帯に見える
+                    // （YTLite側classicTabBarと同じ敷き方）
+                    classicContent
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            tabBar
+                        }
                 }
-                tabBar
             }
             .background(
                 LinearGradient(
@@ -134,6 +141,12 @@ struct MusicView: View {
                     startPoint: .top, endPoint: .center)
                     .ignoresSafeArea())
             .foregroundColor(.white)
+            // 浮遊型の時はTabViewを画面下端まで伸ばし、
+            // システムのカプセルをYTLite側と同じ位置に置く。
+            // キーボード分は避けたままにするため
+            // .containerだけ無視する
+            .ignoresSafeArea(.container,
+                             edges: useFloatingTabBar ? .bottom : [])
 
             if currentTrack != nil {
                 nowPlayingBar
@@ -267,7 +280,10 @@ struct MusicView: View {
                     openedList = nil
                     openedTracks = []
                 } else {
-                    isPresented = false
+                    // 入る時（RootView側）と同じ0.25秒でフェードアウト
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        isPresented = false
+                    }
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -329,49 +345,118 @@ struct MusicView: View {
         return false
     }
 
-    /// タブバーが画面下端で占有する高さ（再生バー・トーストの
-    /// 位置決め用）。従来型は区切り線1＋アイコン枠28＋間隔2＋
-    /// ラベル10pt＋上padding 6・下2で51pt、浮遊型はカプセル
-    /// 50pt＋下余白8で58pt
+    /// セーフエリア下端からタブバー上端までの高さ
+    /// （再生バー・トーストの位置決め用）。従来型は区切り線1＋
+    /// アイコン枠28＋間隔2＋ラベル10pt＋上padding 6・下2で
+    /// 51pt。浮遊型はシステムのカプセル（高さ約64pt、下端は
+    /// 画面下端から約19pt）で、セーフエリア下端（画面下端から
+    /// 34ptの端末）から測ると上端まで約49pt
     private var tabBarFootprint: CGFloat {
-        useFloatingTabBar ? 58 : 51
+        useFloatingTabBar ? 49 : 51
+    }
+
+    /// スクロール末尾の余白。浮遊型はシステムのTabViewが、
+    /// 従来型はsafeAreaInsetが、それぞれタブバー分の
+    /// セーフエリアをコンテンツへ渡すため、ここで足すと
+    /// 二重になる。どちらもそのまま返す
+    private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
+        base
+    }
+
+    /// Liquid Glass時のタブ。YTLite側（RootView）と同じ
+    /// システムのTabViewで描くため、カプセルの形・余白・
+    /// 選択ピル・ガラスの濃さ・押下時の動きまで揃う。
+    /// タブを押したら開いているプレイリスト詳細は閉じる
+    /// （従来型タブバーのボタンと同じ挙動）
+    private var floatingTabSelection: Binding<Int> {
+        Binding(
+            get: { tab },
+            set: { newValue in
+                openedList = nil
+                openedTracks = []
+                tab = newValue
+                if newValue == 2 {
+                    Task { await loadLibrary() }
+                }
+            }
+        )
     }
 
     @ViewBuilder
-    private var tabBar: some View {
-        if useFloatingTabBar {
-            tabBarItems
-                .padding(.horizontal, 4)
-                .ytGlassCapsule()
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
+    private func floatingTabContent<Content: View>(
+        @ViewBuilder _ content: () -> Content) -> some View {
+        if let openedList {
+            listView(openedList)
         } else {
-            VStack(spacing: 0) {
-                Divider().overlay(Color.white.opacity(0.18))
-                tabBarItems
-            }
-            .background {
-                // YTLite側の従来型タブバーと同じすりガラス＋
-                // テーマ色の薄い被せ（Musicは常時黒地のため黒）。
-                // ホームインジケータ側まで伸ばす
-                ZStack {
-                    Rectangle().fill(.ultraThinMaterial)
-                    Color.black.opacity(0.65)
+            content()
+        }
+    }
+
+    private var floatingTabView: some View {
+        TabView(selection: floatingTabSelection) {
+            floatingTabContent { homeView }
+                .tabItem { Label("ホーム", systemImage: "house") }
+                .tag(0)
+            floatingTabContent { searchView }
+                .tabItem { Label("探す", systemImage: "safari") }
+                .tag(1)
+            floatingTabContent { libraryView }
+                .tabItem {
+                    Label("ライブラリ", systemImage: "music.note.list")
                 }
-                .ignoresSafeArea(edges: .bottom)
+                .tag(2)
+        }
+        // YTLite側はprimaryText（ダークでは白）。Musicは
+        // 常時黒地のため白で揃える
+        .tint(.white)
+    }
+
+    /// 既存デザイン・旧iOS時のコンテンツ。
+    /// タブバーはsafeAreaInsetでこの上に重なるため、
+    /// スクロールする中身がバーの後ろを通り、
+    /// すりガラスにぼけて透ける
+    @ViewBuilder
+    private var classicContent: some View {
+        if let openedList {
+            listView(openedList)
+        } else {
+            switch tab {
+            case 1: searchView
+            case 2: libraryView
+            default: homeView
             }
+        }
+    }
+
+    /// 既存デザイン・旧iOS用の従来型タブバー
+    /// （全幅・区切り線・すりガラス）。YTLite側の
+    /// classicTabBarと同じ形・同じ敷き方
+    /// （safeAreaInsetでコンテンツ上に重ねる）
+    private var tabBar: some View {
+        VStack(spacing: 0) {
+            Divider().overlay(Color.white.opacity(0.18))
+            tabBarItems
+        }
+        .background {
+            // YTLite側の従来型タブバーと同じすりガラス＋
+            // テーマ色の薄い被せ（Musicは常時黒地のため黒）。
+            // ホームインジケータ側まで伸ばす
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                Color.black.opacity(0.65)
+            }
+            .ignoresSafeArea(edges: .bottom)
         }
     }
 
     private var tabBarItems: some View {
         HStack(spacing: 0) {
-            ForEach(Array([(0, "house", "house.fill", "ホーム"),
-                           (1, "safari", "safari.fill", "探す"),
-                           (2, "music.note.list", "music.note.list",
-                            "ライブラリ")]
+            ForEach(Array([(0, "house", "ホーム"),
+                           (1, "safari", "探す"),
+                           (2, "music.note.list", "ライブラリ")]
                             .enumerated()),
                     id: \.offset) { _, entry in
-                let (index, icon, selectedIcon, label) = entry
+                let (index, icon, label) = entry
                 let selected = tab == index && openedList == nil
                 Button {
                     openedList = nil
@@ -383,10 +468,8 @@ struct MusicView: View {
                 } label: {
                     VStack(spacing: 2) {
                         // 従来型はYTLite側と同じく常時アウトライン、
-                        // 浮遊型（システムタブバー相当）は選択時だけ
-                        // 塗りアイコン
-                        Image(systemName: useFloatingTabBar && selected
-                              ? selectedIcon : icon)
+                        // 選択は色の濃淡だけで示す
+                        Image(systemName: icon)
                             .font(.system(size: 20))
                             .frame(height: 28)
                         Text(label)
@@ -397,21 +480,8 @@ struct MusicView: View {
                                      ? .white
                                      : Color.white.opacity(0.6))
                     .frame(maxWidth: .infinity)
-                    .padding(.top, useFloatingTabBar ? 4 : 6)
-                    .padding(.bottom, useFloatingTabBar ? 4 : 2)
-                    .background {
-                        // 選択ピルは浮遊型だけ（システムタブバーの
-                        // 選択表示相当）。従来型はYTLite側と同じく
-                        // 色の濃淡だけで示す。列幅いっぱいの枠を
-                        // 決めてから背景に敷く（先に付けると細い幅に
-                        // 横paddingが食い込み縦長のピルになる）
-                        if useFloatingTabBar && selected {
-                            Capsule()
-                                .fill(Color.white.opacity(0.14))
-                                .padding(.horizontal, 22)
-                                .padding(.vertical, 2)
-                        }
-                    }
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -499,7 +569,8 @@ struct MusicView: View {
                     }
                 }
                 .padding(.vertical, 14)
-                .padding(.bottom, currentTrack == nil ? 0 : 72)
+                .padding(.bottom, contentBottomPadding(
+                    currentTrack == nil ? 0 : 72))
             }
             .refreshable { await loadHome() }
         }
@@ -1026,7 +1097,8 @@ struct MusicView: View {
                         }
                     }
                     .padding(.top, 4)
-                    .padding(.bottom, currentTrack == nil ? 8 : 80)
+                    .padding(.bottom, contentBottomPadding(
+                        currentTrack == nil ? 8 : 80))
                 }
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
@@ -1070,6 +1142,7 @@ struct MusicView: View {
                             }
                         }
                         .padding(14)
+                        .padding(.bottom, contentBottomPadding(0))
                     }
                 }
             } else {
@@ -1079,7 +1152,8 @@ struct MusicView: View {
                             trackRow(item, siblings: searchResults)
                         }
                     }
-                    .padding(.bottom, currentTrack == nil ? 8 : 80)
+                    .padding(.bottom, contentBottomPadding(
+                        currentTrack == nil ? 8 : 80))
                 }
             }
         }
@@ -1127,14 +1201,18 @@ struct MusicView: View {
             Spacer()
         } else if visibleLibraryPlaylists.isEmpty
             && libraryShelves.isEmpty {
-            Spacer()
-            Text(Settings.isLoggedIn
-                 ? "プレイリストがありません"
-                 : "ログインすると自分のプレイリストが表示されます")
-                .font(.footnote).foregroundColor(.gray)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            Spacer()
+            // 空の時もプルで更新できるようスクロール可能にする
+            ScrollView {
+                Text(Settings.isLoggedIn
+                     ? "プレイリストがありません"
+                     : "ログインすると自分のプレイリストが表示されます")
+                    .font(.footnote).foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 200)
+            }
+            .refreshable { await loadLibrary(forceRefresh: true) }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
@@ -1162,18 +1240,18 @@ struct MusicView: View {
                                                 url: artwork(playlist.thumbnailURL,
                                                              size: 256),
                                                 maxPixelSize: 256)
-                                                .frame(width: 56, height: 56)
+                                                .frame(width: 64, height: 64)
                                                 .background(Color(white: 0.15))
-                                                .cornerRadius(6)
+                                                .cornerRadius(8)
                                                 .clipped()
-                                            VStack(alignment: .leading, spacing: 3) {
+                                            VStack(alignment: .leading, spacing: 4) {
                                                 Text(playlist.title)
-                                                    .font(.subheadline.bold())
+                                                    .font(.callout.bold())
                                                     .foregroundColor(.white)
                                                     .lineLimit(1)
                                                 if let count = playlist.videoCountText {
                                                     Text(count)
-                                                        .font(.caption)
+                                                        .font(.footnote)
                                                         .foregroundColor(.gray)
                                                 }
                                             }
@@ -1196,7 +1274,7 @@ struct MusicView: View {
                                     .accessibilityLabel("シャッフル再生")
                                 }
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 10)
                             }
                         }
                     }
@@ -1212,8 +1290,10 @@ struct MusicView: View {
                     }
                 }
                 .padding(.vertical, 14)
-                .padding(.bottom, currentTrack == nil ? 8 : 80)
+                .padding(.bottom, contentBottomPadding(
+                    currentTrack == nil ? 8 : 80))
             }
+            .refreshable { await loadLibrary(forceRefresh: true) }
         }
     }
 
@@ -1286,7 +1366,8 @@ struct MusicView: View {
                             trackRow(item, siblings: openedTracks)
                         }
                     }
-                    .padding(.bottom, currentTrack == nil ? 8 : 80)
+                    .padding(.bottom, contentBottomPadding(
+                        currentTrack == nil ? 8 : 80))
                 }
             }
         }
@@ -2490,10 +2571,11 @@ struct MusicView: View {
         isSearching = false
     }
 
-    private func loadLibrary() async {
+    private func loadLibrary(forceRefresh: Bool = false) async {
         guard !isLoadingLibrary else { return }
         isLoadingLibrary = true
-        myPlaylists = await dataAPI.myPlaylists()
+        myPlaylists = await dataAPI.myPlaylists(
+            forceRefresh: forceRefresh)
         // 個人向け棚はプレイリスト表示を待たせないよう後から足す
         libraryShelves = await api.libraryShelves()
         // いいねした曲の棚から再生した曲もキャッシュ対象にする

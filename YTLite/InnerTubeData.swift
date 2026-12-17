@@ -1558,12 +1558,15 @@ extension InnerTubeData {
 
     // MARK: 再生リスト作成・編集 / 登録チャンネル一覧 / コメント投稿 / ライブチャット
 
-    /// 自分の再生リスト一覧（ライブラリ）
-    func myPlaylists() async -> [PlaylistItem] {
+    /// 自分の再生リスト一覧（ライブラリ）。
+    /// forceRefresh時は応答キャッシュ（browse 120秒）を
+    /// 使わず取り直す（プル更新用）
+    func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem] {
         guard Settings.isLoggedIn else { return [] }
         for browseID in ["FElibrary", "FEplaylist_aggregation"] {
             if let json = try? await post("browse", body: ["browseId": browseID],
-                                          authenticated: true) {
+                                          authenticated: true,
+                                          cacheTTL: forceRefresh ? 0 : nil) {
                 let items = ITParse.playlists(in: json)
                     .filter { !["WL", "LL"].contains($0.id)
                         && !$0.title.isEmpty }

@@ -349,6 +349,7 @@ struct StorageManagementView: View {
         Section {
             Toggle("プレイリスト曲をキャッシュ",
                    isOn: $musicCacheEnabled)
+            if musicCacheEnabled {
             Picker("上限", selection: $musicCacheLimitMB) {
                 Text("256MB").tag(256)
                 Text("512MB").tag(512)
@@ -359,6 +360,7 @@ struct StorageManagementView: View {
                 // 上限を下げたら超過分を古い順に消す
                 musicCache.enforceLimit()
                 Task { await measure() }
+            }
             }
             HStack {
                 Text("使用量（\(musicCache.items.count)曲）")

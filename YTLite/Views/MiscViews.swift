@@ -405,7 +405,11 @@ struct VideoListView: View {
                     }
                 }
                 .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
+            .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
+            .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
+            .animation(.easeInOut(duration: 0.2), value: recordHistory)
+            .scrollContentBackground(.hidden)
                 .refreshable { await load() }
             }
         }
@@ -1026,6 +1030,10 @@ struct MyPageView: View {
 
     private let api = InnerTubeData()
 
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
@@ -1373,7 +1381,7 @@ struct MyPageView: View {
             libraryRow(icon: "gearshape", label: "設定") {
                 showSettings = true
             }
-            Text("YTLite 0.3.0 — データ取得・再生ともInnerTube（非公式）の軽量クライアント。個人利用向け。")
+            Text("YTLite \(appVersion) — データ取得・再生ともInnerTube（非公式）の軽量クライアント。個人利用向け。")
                 .font(.caption2)
                 .foregroundColor(YTColor.secondaryText)
                 .padding(.horizontal, 16)
@@ -1602,11 +1610,12 @@ struct SettingsSheetView: View {
                 .onChange(of: backgroundPlayback) { _, value in
                     Settings.backgroundPlayback = value
                 }
-            Toggle("自動PiP", isOn: $autoPiP)
-                .disabled(!backgroundPlayback)
-                .onChange(of: autoPiP) { _, value in
-                    Settings.autoPiP = value
-                }
+            if backgroundPlayback {
+                Toggle("自動PiP", isOn: $autoPiP)
+                    .onChange(of: autoPiP) { _, value in
+                        Settings.autoPiP = value
+                    }
+            }
             Toggle("字幕", isOn: $captionsDefault)
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
@@ -1622,7 +1631,7 @@ struct SettingsSheetView: View {
                 .onChange(of: danmakuDefault) { _, value in
                     Settings.danmakuEnabled = value
                 }
-            Group {
+            if danmakuDefault {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("文字サイズ")
@@ -1672,11 +1681,12 @@ struct SettingsSheetView: View {
                         Settings.danmakuLaneCount = value
                     }
             }
-            .disabled(!danmakuDefault)
         } header: {
             Text("弾幕")
         } footer: {
-            Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。")
+            if danmakuDefault {
+                Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。")
+            }
         }
     }
 
@@ -1764,7 +1774,8 @@ struct SettingsSheetView: View {
                 .onChange(of: sponsorBlock) { _, value in
                     Settings.sponsorBlockEnabled = value
                 }
-            Group {
+            if sponsorBlock {
+              Group {
                 Toggle("スポンサー", isOn: $sbSponsor)
                     .onChange(of: sbSponsor) { _, value in
                         Settings.setSponsorCategory("sponsor", enabled: value)
@@ -1781,9 +1792,9 @@ struct SettingsSheetView: View {
                     .onChange(of: sbIntroOutro) { _, value in
                         Settings.setSponsorCategory("introOutro", enabled: value)
                     }
+              }
+              .padding(.leading, 16)
             }
-            .disabled(!sponsorBlock)
-            .padding(.leading, 16)
         } header: {
             Text("DeArrow・SponsorBlock")
         } footer: {
@@ -1820,11 +1831,12 @@ struct SettingsSheetView: View {
                     Settings.historyPaused = !value
                     onChange()
                 }
-            Toggle("サーバー履歴に記録", isOn: $serverHistory)
-                .disabled(!recordHistory)
-                .onChange(of: serverHistory) { _, value in
-                    Settings.serverHistoryEnabled = value
-                }
+            if recordHistory {
+                Toggle("サーバー履歴に記録", isOn: $serverHistory)
+                    .onChange(of: serverHistory) { _, value in
+                        Settings.serverHistoryEnabled = value
+                    }
+            }
             Button("視聴履歴をクリア", role: .destructive) {
                 confirmClearHistory = true
             }
