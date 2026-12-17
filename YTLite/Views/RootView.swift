@@ -16,6 +16,8 @@ struct RootView: View {
     /// 一度でもMusicを開いたら階層に残す（キュー再生の次曲送りを
     /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）
     @State private var musicOpened = false
+    /// Musicの共有状態（タブ中身と再生バー等で共有）
+    @StateObject private var musicState = MusicState()
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
@@ -35,6 +37,24 @@ struct RootView: View {
         return false
     }
 
+    /// Tab API（タブの表示／非表示切替）が使えるか。
+    /// 使える場合はYTLite 5タブとMusic 3タブを同じ
+    /// システムTabViewに持ち、Music表示中はボタンだけを
+    /// 切り替える。iOS 17では従来通りMusicを重ねて表示し、
+    /// ボタンは従来型タブバーで切り替える
+    private var modernTabs: Bool {
+        if #available(iOS 18.0, *) {
+            return true
+        }
+        return false
+    }
+
+    /// 従来型タブバーを敷くか（既存デザイン、または
+    /// iOS 17でMusic表示中）
+    private var showClassicBar: Bool {
+        useClassicTabBar || (musicMode && !modernTabs)
+    }
+
     /// Liquid Glass（iOS 26の浮遊タブバー）時だけ、ショート下端と
     /// タブバーの間に空ける隙間。シークバーがタブバーに近すぎて
     /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0
@@ -47,11 +67,24 @@ struct RootView: View {
         return 0
     }
 
+    /// TabViewの選択。0〜4がYTLite、5〜7がMusic
+    /// （ホーム／探す／ライブラリ）。Music表示中は
+    /// YTLite側タブを隠してMusic側だけを見せるため、
+    /// 選択もMusic側を指す。表示切替と選択切替が同じ
+    /// 更新で起きるので、隠れたタブが選択されたままに
+    /// ならない
     private var tabSelection: Binding<Int> {
         Binding(
-            get: { selectedTab },
+            get: { musicMode ? 5 + musicState.tab : selectedTab },
             set: { newValue in
-                if newValue == selectedTab, newValue != 2 {
+                if newValue >= 5 {
+                    // Musicタブを押したら開いている詳細は閉じる
+                    if musicState.openedList != nil {
+                        musicState.openedList = nil
+                        musicState.openedTracks = []
+                    }
+                    musicState.tab = newValue - 5
+                } else if newValue == selectedTab, newValue != 2 {
                     scrollTopSignals[newValue] += 1
                 } else {
                     selectedTab = newValue
@@ -60,33 +93,57 @@ struct RootView: View {
         )
     }
 
-    /// 既存デザイン用の従来型タブバー（全幅・上端に区切り線）。
+    /// 既存デザイン用の従来型タブバー（全幅）。
     /// 常にすりガラスで、後ろのコンテンツがぼけて透ける。
-    /// ショート表示中だけ、すりガラスの後ろは黒にする
-    /// （ショート映像はバーの後ろへ伸ばさず、見えないようにする）。
+    /// ショート表示中とMusic表示中は、すりガラスの後ろは
+    /// 黒にする（ショート映像はバーの後ろへ伸ばさず、
+    /// 見えないようにする。Musicは常時黒地のため）。
+    /// Music表示中は同じバーのボタンだけが
+    /// ホーム／探す／ライブラリに切り替わり、上枠の
+    /// 区切り線は付けない（従来のMusic側バーと同じ）。
     /// タップはtabSelection経由で、再タップ最上部スクロールと
     /// ＋の作成シートもシステムタブバー時と同じ挙動になる。
     private var classicTabBar: some View {
-        let isShorts = selectedTab == 1
-        let items: [(icon: String, label: String)] = [
-            ("house", "ホーム"),
-            ("bolt.square", "ショート"),
-            ("plus.circle", ""),
-            ("rectangle.stack", "登録チャンネル"),
-            ("person.crop.circle", "マイページ"),
-        ]
+        let isShorts = !musicMode && selectedTab == 1
+        let dark = isShorts || musicMode
+        let items: [(icon: String, label: String)] = musicMode
+            ? [("house", "ホーム"),
+               ("safari", "探す"),
+               ("music.note.list", "ライブラリ")]
+            : [("house", "ホーム"),
+               ("bolt.square", "ショート"),
+               ("plus.circle", ""),
+               ("rectangle.stack", "登録チャンネル"),
+               ("person.crop.circle", "マイページ")]
+        let selected = musicMode ? musicState.tab : selectedTab
         return VStack(spacing: 0) {
-            Divider().overlay(isShorts
-                              ? Color.white.opacity(0.18)
-                              : YTColor.divider)
+            if !musicMode {
+                Divider().overlay(isShorts
+                                  ? Color.white.opacity(0.18)
+                                  : YTColor.divider)
+            }
             HStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     Button {
-                        tabSelection.wrappedValue = index
+                        if musicMode {
+                            // 詳細は閉じ、ライブラリは取り直す
+                            // （同じタブの再タップでも）
+                            if musicState.openedList != nil {
+                                musicState.openedList = nil
+                                musicState.openedTracks = []
+                            }
+                            if index == 2 {
+                                musicState.libraryLoadRequest += 1
+                            }
+                            musicState.tab = index
+                        } else {
+                            tabSelection.wrappedValue = index
+                        }
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: item.icon)
-                                .font(.system(size: index == 2 ? 28 : 20))
+                                .font(.system(size: !musicMode && index == 2
+                                              ? 28 : 20))
                                 .frame(height: 28)
                             if !item.label.isEmpty {
                                 Text(item.label)
@@ -94,15 +151,18 @@ struct RootView: View {
                                     .lineLimit(1)
                             }
                         }
-                        // ショート時は黒地のすりガラス上なので、
-                        // テーマによらず白系で読めるようにする
-                        .foregroundColor(isShorts
-                                         ? (selectedTab == index
+                        // 黒地のすりガラス上では、テーマによらず
+                        // 白系で読めるようにする。選択時の
+                        // 色変化はフェードさせる
+                        .foregroundColor(dark
+                                         ? (selected == index
                                             ? Color.white
                                             : Color.white.opacity(0.6))
-                                         : (selectedTab == index
+                                         : (selected == index
                                             ? YTColor.primaryText
                                             : YTColor.secondaryText))
+                        .animation(.easeInOut(duration: 0.2),
+                                   value: selected)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 6)
                         .padding(.bottom, 2)
@@ -114,13 +174,14 @@ struct RootView: View {
         }
         .background {
             ZStack {
-                if isShorts {
-                    // ショート時はすりガラスの後ろを黒にする
-                    // （ライトテーマでもショートの黒背景が途切れず、
-                    // 映像はタブバーの手前で止まったまま見えない）
+                if dark {
+                    // すりガラスの後ろを黒にする
+                    // （ライトテーマでも黒背景が途切れず、
+                    // ショート映像はタブバーの手前で止まったまま
+                    // 見えない。Musicは黒の被せを濃くする）
                     Color.black
                     Rectangle().fill(.ultraThinMaterial)
-                    Color.black.opacity(0.4)
+                    Color.black.opacity(musicMode ? 0.65 : 0.4)
                 } else {
                     // すりガラス＋テーマ色の薄い被せ。後ろの
                     // コンテンツがぼけて透けつつ、文字が読める濃さ
@@ -129,7 +190,7 @@ struct RootView: View {
                 }
             }
             .ignoresSafeArea(edges: .bottom)
-            .animation(.easeInOut(duration: 0.2), value: isShorts)
+            .animation(.easeInOut(duration: 0.2), value: dark)
         }
     }
 
@@ -156,65 +217,153 @@ struct RootView: View {
         }
     }
 
+    // MARK: - タブ中身
+
+    private var homeTabContent: some View {
+        HomeView(selectedTab: $selectedTab,
+                 onLogoTap: {
+                     musicOpened = true
+                     withAnimation(.easeInOut(duration: 0.25)) {
+                         musicMode = true
+                     }
+                 },
+                 scrollTopSignal: scrollTopSignals[0])
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    private var shortsTabContent: some View {
+        // safeAreaInsetはTabView自体に付けてもタブ内コンテンツへ
+        // 伝わらず、自前タブバーが下部に重なる。ショートは
+        // ページ下端にUIが固定されるため、バーの高さ分を
+        // 明示的に空ける
+        ShortsView(isActive: !musicMode && selectedTab == 1,
+                   bottomInset: useClassicTabBar
+                       ? classicTabBarHeight : 0,
+                   tabBarGap: shortsTabBarGap)
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    private var createTabContent: some View {
+        Color.clear
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    private var subscriptionsTabContent: some View {
+        SubscriptionsView(selectedTab: $selectedTab,
+                          scrollTopSignal: scrollTopSignals[3])
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    private var myPageTabContent: some View {
+        MyPageView(scrollTopSignal: scrollTopSignals[4],
+                   bottomInset: useClassicTabBar
+                       ? classicTabBarHeight : 0)
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    private func musicTabContent(_ index: Int) -> some View {
+        MusicView(isPresented: $musicMode, player: session.player,
+                  state: musicState, part: .tab(index))
+            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+    }
+
+    /// iOS 18以降のタブ構成。YTLite 5タブとMusic 3タブを
+    /// 同じシステムTabViewに持ち、Music表示中はYTLite側を
+    /// 隠してボタンだけを切り替える。.hiddenはタブ中身の
+    /// 状態を保ったまま表示だけを切り替えるため、タブの
+    /// 追加・削除やTabViewの作り直しは起きず、画面
+    /// （UIViewController）が複数のUITabへ結び付け直される
+    /// こともない
+    @available(iOS 18.0, *)
+    private var modernTabView: some View {
+        TabView(selection: tabSelection) {
+            Tab("ホーム", systemImage: "house", value: 0) {
+                homeTabContent
+            }
+            .hidden(musicMode)
+            Tab("ショート", systemImage: "bolt.square", value: 1) {
+                shortsTabContent
+            }
+            .hidden(musicMode)
+            Tab("", systemImage: "plus.circle", value: 2) {
+                createTabContent
+            }
+            .hidden(musicMode)
+            Tab("登録チャンネル", systemImage: "rectangle.stack",
+                value: 3) {
+                subscriptionsTabContent
+            }
+            .hidden(musicMode)
+            Tab("マイページ", systemImage: "person.crop.circle",
+                value: 4) {
+                myPageTabContent
+            }
+            .hidden(musicMode)
+            Tab("ホーム", systemImage: "house", value: 5) {
+                musicTabContent(0)
+            }
+            .hidden(!musicMode)
+            Tab("探す", systemImage: "safari", value: 6) {
+                musicTabContent(1)
+            }
+            .hidden(!musicMode)
+            Tab("ライブラリ", systemImage: "music.note.list",
+                value: 7) {
+                musicTabContent(2)
+            }
+            .hidden(!musicMode)
+        }
+    }
+
+    /// iOS 17用のタブ構成（Musicは重ねて表示する）
+    private var legacyTabView: some View {
+        TabView(selection: tabSelection) {
+            homeTabContent
+                .tabItem { Label("ホーム", systemImage: "house") }
+                .tag(0)
+            shortsTabContent
+                .tabItem { Label("ショート",
+                                 systemImage: "bolt.square") }
+                .tag(1)
+            createTabContent
+                .tabItem { Label("", systemImage: "plus.circle") }
+                .tag(2)
+            subscriptionsTabContent
+                .tabItem { Label("登録チャンネル",
+                                 systemImage: "rectangle.stack") }
+                .tag(3)
+            myPageTabContent
+                .tabItem { Label("マイページ",
+                                 systemImage: "person.crop.circle") }
+                .tag(4)
+        }
+    }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            TabView(selection: tabSelection) {
-                HomeView(selectedTab: $selectedTab,
-                         onLogoTap: {
-                             musicOpened = true
-                             withAnimation(.easeInOut(duration: 0.25)) {
-                                 musicMode = true
-                             }
-                         },
-                         scrollTopSignal: scrollTopSignals[0])
-                    .tabItem { Label("ホーム", systemImage: "house") }
-                    .tag(0)
-                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
-
-                // safeAreaInsetはTabView自体に付けてもタブ内コンテンツへ
-                // 伝わらず、自前タブバーが下部に重なる。ショートは
-                // ページ下端にUIが固定されるため、バーの高さ分を
-                // 明示的に空ける
-                ShortsView(isActive: selectedTab == 1,
-                           bottomInset: useClassicTabBar
-                               ? classicTabBarHeight : 0,
-                           tabBarGap: shortsTabBarGap)
-                    .tabItem { Label("ショート", systemImage: "bolt.square") }
-                    .tag(1)
-                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
-
-                Color.clear
-                    .tabItem { Label("", systemImage: "plus.circle") }
-                    .tag(2)
-                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
-
-                SubscriptionsView(selectedTab: $selectedTab, scrollTopSignal: scrollTopSignals[3])
-                    .tabItem { Label("登録チャンネル", systemImage: "rectangle.stack") }
-                    .tag(3)
-                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
-
-                MyPageView(scrollTopSignal: scrollTopSignals[4],
-                           bottomInset: useClassicTabBar
-                               ? classicTabBarHeight : 0)
-                    .tabItem { Label("マイページ", systemImage: "person.crop.circle") }
-                    .tag(4)
-                    .modifier(YTHideSystemTabBar(hidden: useClassicTabBar))
+            Group {
+                if #available(iOS 18.0, *) {
+                    modernTabView
+                } else {
+                    legacyTabView
+                }
             }
-            .tint(YTColor.primaryText)
-            // デザイン切替（既存⇔Liquid Glass）で各タブの
-            // 中身の型が変わり、前回のタブに結び付いた画面が
-            // 新しいタブへ再利用されると
-            // 「cannot be shared between multiple UITab」で
-            // 落ちるため、TabView自体を作り直す
-            // （Music側floatingTabGenerationと同じ対策）
-            .id(useClassicTabBar)
+            .tint(musicMode ? Color.white : YTColor.primaryText)
+            // TabViewは作り直さない。識別子を変えて作り直すと、
+            // 前回のタブに結び付いた画面（UIViewController）が
+            // SwiftUIに再利用され、新しいUITabへ結び付け直されて
+            // 「cannot be shared between multiple UITab」で落ちる
+            // （#166の.id(useClassicTabBar)がその形だった）。
+            // デザイン切替・Music切替はタブの表示とタブバーの
+            // 表示・背景の値だけを変える
             // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
             // （映像が透けて茶色っぽくなるのを防ぐ）
             .modifier(YTTabBarStyle(liquidGlass: liquidGlass))
             // 既存デザイン（iOS 26）では自前の従来型タブバーを
-            // 下端に敷き、その分コンテンツのセーフエリアを縮める
+            // 下端に敷き、その分コンテンツのセーフエリアを縮める。
+            // Music表示中は同じバーのボタンだけが切り替わる
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if useClassicTabBar {
+                if showClassicBar {
                     classicTabBar
                         .background {
                             GeometryReader { geo in
@@ -230,11 +379,17 @@ struct RootView: View {
                 }
             }
 
-            // Music専用UI（ホーム左上ロゴで切替）。一度開いたら
-            // 階層に残し、通常UIへ戻ってもキュー再生を続ける。
-            // 動画ページ（zIndex 10）より下、タブより上に置く
+            // Musicの再生バー／再生画面等（ホーム左上ロゴで
+            // 切替）。タブ中身はTabView側にあり、ここは
+            // その上に重ねる分だけ。一度開いたら階層に残し、
+            // 通常UIへ戻ってもキュー再生を続ける。
+            // 動画ページ（zIndex 10）より下、タブより上に置く。
+            // iOS 17ではタブ中身もここに重ねる
             if musicOpened {
-                MusicView(isPresented: $musicMode, player: session.player)
+                MusicView(isPresented: $musicMode,
+                          player: session.player,
+                          state: musicState,
+                          part: modernTabs ? .chrome : .all)
                     .environmentObject(session)
                     .opacity(musicMode ? 1 : 0)
                     .allowsHitTesting(musicMode)

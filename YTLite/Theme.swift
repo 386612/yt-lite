@@ -351,21 +351,22 @@ private struct YTGlassRoundedModifier: ViewModifier {
 struct YTTabBarStyle: ViewModifier {
     var liquidGlass: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
-            content
-        } else {
-            content
-                .toolbarBackground(YTColor.background, for: .tabBar)
-                .toolbarBackground(.visible, for: .tabBar)
-        }
-        #else
+        // 分岐で修飾子の有無を変えるとタブ内コンテンツの型が
+        // 変わり、デザイン切替で画面が作り直されてUITabへの
+        // 結び付け直し（共有クラッシュ）の元になるため、
+        // 修飾子は常時付け、値だけを切り替える
         content
             .toolbarBackground(YTColor.background, for: .tabBar)
-            .toolbarBackground(.visible, for: .tabBar)
+            .toolbarBackground(isLiquidGlass ? .hidden : .visible,
+                               for: .tabBar)
+    }
+
+    private var isLiquidGlass: Bool {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) { return true }
         #endif
+        return false
     }
 }
 
@@ -391,13 +392,10 @@ extension ToolbarContent {
 struct YTHideSystemTabBar: ViewModifier {
     var hidden: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if hidden {
-            content.toolbar(.hidden, for: .tabBar)
-        } else {
-            content
-        }
+        // YTTabBarStyleと同じ理由で、修飾子の有無ではなく
+        // 値だけを切り替える（タブ内コンテンツの型を保つ）
+        content.toolbar(hidden ? .hidden : .visible, for: .tabBar)
     }
 }
 

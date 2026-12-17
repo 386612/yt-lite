@@ -6,6 +6,65 @@ import UIKit
 /// データはWEB_REMIX文脈（music.youtube.com）のInnerTube、
 /// 再生は既存のPlaybackSession／PlayerControllerを流用する
 /// （動画ページは開かず、Music内の再生バー／再生画面で操作）。
+
+/// Music画面の共有状態。タブ中身（Root側TabViewの3タブ）と
+/// 再生バー等のオーバーレイが別々のMusicViewになるため、
+/// 状態はここに置いて全員で共有する
+/// （キュー再生を通常UIへ戻っても続けるためでもある）
+final class MusicState: ObservableObject {
+    @Published var tab: Int = 0
+    @Published var shelves: [MusicShelf] = []
+    @Published var extraShelves: [MusicShelf] = []
+    @Published var expandedExtraShelfTitles: Set<String> = []
+    @Published var loadingExtraShelfTitles: Set<String> = []
+    @Published var extraShelfErrors: [String: String] = [:]
+    @Published var expandedHomeShelfKeys: Set<String> = []
+    @Published var isLoadingHome: Bool = false
+    @Published var homeError: String?
+    @Published var didLoadHome: Bool = false
+    @Published var query: String = ""
+    @Published var searchResults: [MusicItem] = []
+    @Published var isSearching: Bool = false
+    @Published var searchError: String?
+    @Published var searchSuggestions: [String] = []
+    @Published var suggestionItems: [MusicItem] = []
+    @Published var suggestionsActive: Bool = false
+    @Published var suggestionTask: Task<Void, Never>?
+    @Published var myPlaylists: [PlaylistItem] = []
+    @Published var hiddenPlaylistIDs: Set<String> = []
+    @Published var checkedPlaylistIDs: Set<String> = []
+    @Published var libraryShelves: [MusicShelf] = []
+    @Published var isLoadingLibrary: Bool = false
+    @Published var openedList: MusicItem?
+    @Published var openedTracks: [MusicItem] = []
+    @Published var isLoadingList: Bool = false
+    @Published var queue: [VideoItem] = []
+    @Published var queueIndex: Int = 0
+    @Published var shuffleOn: Bool = false
+    @Published var repeatMode: Int = 0
+    @Published var nowPlayingProgress: Double = 0
+    @Published var barArtworkFrame: CGRect = .zero
+    @Published var fullArtworkFrame: CGRect = .zero
+    @Published var artworkHighRes: Bool = false
+    @Published var nowPlayingPullLocked: Bool?
+    @Published var showSettings: Bool = false
+    @Published var showQueue: Bool = false
+    @Published var saveTarget: VideoItem?
+    @Published var toast: String?
+    @Published var likedIDs: Set<String> = []
+    @Published var musicSearchHistory: [String] = []
+    @Published var showLyrics: Bool = false
+    @Published var lyricsCache: [String: MusicLyrics] = [:]
+    @Published var lyricsLoadingID: String?
+    @Published var lyricsFailedIDs: Set<String> = []
+    @Published var sleepMinutes: Int = 0
+    @Published var sleepTask: Task<Void, Never>?
+    @Published var cacheScheduleTask: Task<Void, Never>?
+    @Published var artworkPalettes: [String: [Double]] = [:]
+    @Published var searchFocusRequest: Int = 0
+    @Published var libraryLoadRequest: Int = 0
+}
+
 struct MusicView: View {
     @Binding var isPresented: Bool
     /// 再生状態（isPlaying／ended等）はPlayerController側で
@@ -19,97 +78,231 @@ struct MusicView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    /// タブ中身とオーバーレイで共有する状態
+    @ObservedObject var state: MusicState
+    /// このMusicViewが担う部分
+    let part: Part
 
-    @State private var tab = 0 // 0=ホーム 1=探す 2=ライブラリ
-    /// 浮遊型TabViewの世代。デザイン切替で従来型⇔浮遊型を
-    /// 往復するとTabViewが作り直され、前回のタブに結び付いた
-    /// 画面（UIViewController）が新しいタブへ再利用されて
-    /// 「cannot be shared between multiple UITab」で落ちるため、
-    /// 浮遊型へ戻るたびに識別子を変えて作り直させる
-    @State private var floatingTabGeneration = 0
-    @State private var shelves: [MusicShelf] = []
-    /// ホーム下部の追加棚（トップソング／新着リリース／
-    /// 人気のアーティスト）。折りたたんで表示し、開いた棚
-    /// だけを検索経由で取得する（開かなければ通信しない）。
-    /// 取得済みの棚は保持し、再度開いても取り直さない
-    @State private var extraShelves: [MusicShelf] = []
-    @State private var expandedExtraShelfTitles: Set<String> = []
-    @State private var loadingExtraShelfTitles: Set<String> = []
-    @State private var extraShelfErrors: [String: String] = [:]
-    /// ホームの公式棚で開いているもの。自分のプレイリストと
-    /// クイックピック以外は最初は見出しだけの折りたたみにする
-    @State private var expandedHomeShelfKeys: Set<String> = []
-    @State private var isLoadingHome = false
-    @State private var homeError: String?
-    @State private var didLoadHome = false
+    enum Part {
+        /// Root側TabViewのMusicタブ中身（0=ホーム 1=探す 2=ライブラリ）
+        case tab(Int)
+        /// 再生バー／再生画面／シート等のオーバーレイ
+        case chrome
+        /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
+        case all
+    }
 
-    @State private var query = ""
-    @State private var searchResults: [MusicItem] = []
-    @State private var isSearching = false
-    @State private var searchError: String?
+    private var isAllPart: Bool {
+        if case .all = part { return true }
+        return false
+    }
+
+    // 共有状態への転送（本文側の参照を従来通り保つため）
+    private var tab: Int {
+        get { state.tab }
+        nonmutating set { state.tab = newValue }
+    }
+    private var shelves: [MusicShelf] {
+        get { state.shelves }
+        nonmutating set { state.shelves = newValue }
+    }
+    private var extraShelves: [MusicShelf] {
+        get { state.extraShelves }
+        nonmutating set { state.extraShelves = newValue }
+    }
+    private var expandedExtraShelfTitles: Set<String> {
+        get { state.expandedExtraShelfTitles }
+        nonmutating set { state.expandedExtraShelfTitles = newValue }
+    }
+    private var loadingExtraShelfTitles: Set<String> {
+        get { state.loadingExtraShelfTitles }
+        nonmutating set { state.loadingExtraShelfTitles = newValue }
+    }
+    private var extraShelfErrors: [String: String] {
+        get { state.extraShelfErrors }
+        nonmutating set { state.extraShelfErrors = newValue }
+    }
+    private var expandedHomeShelfKeys: Set<String> {
+        get { state.expandedHomeShelfKeys }
+        nonmutating set { state.expandedHomeShelfKeys = newValue }
+    }
+    private var isLoadingHome: Bool {
+        get { state.isLoadingHome }
+        nonmutating set { state.isLoadingHome = newValue }
+    }
+    private var homeError: String? {
+        get { state.homeError }
+        nonmutating set { state.homeError = newValue }
+    }
+    private var didLoadHome: Bool {
+        get { state.didLoadHome }
+        nonmutating set { state.didLoadHome = newValue }
+    }
+    private var query: String {
+        get { state.query }
+        nonmutating set { state.query = newValue }
+    }
+    private var searchResults: [MusicItem] {
+        get { state.searchResults }
+        nonmutating set { state.searchResults = newValue }
+    }
+    private var isSearching: Bool {
+        get { state.isSearching }
+        nonmutating set { state.isSearching = newValue }
+    }
+    private var searchError: String? {
+        get { state.searchError }
+        nonmutating set { state.searchError = newValue }
+    }
+    private var searchSuggestions: [String] {
+        get { state.searchSuggestions }
+        nonmutating set { state.searchSuggestions = newValue }
+    }
+    private var suggestionItems: [MusicItem] {
+        get { state.suggestionItems }
+        nonmutating set { state.suggestionItems = newValue }
+    }
+    private var suggestionsActive: Bool {
+        get { state.suggestionsActive }
+        nonmutating set { state.suggestionsActive = newValue }
+    }
+    private var suggestionTask: Task<Void, Never>? {
+        get { state.suggestionTask }
+        nonmutating set { state.suggestionTask = newValue }
+    }
+    private var myPlaylists: [PlaylistItem] {
+        get { state.myPlaylists }
+        nonmutating set { state.myPlaylists = newValue }
+    }
+    private var hiddenPlaylistIDs: Set<String> {
+        get { state.hiddenPlaylistIDs }
+        nonmutating set { state.hiddenPlaylistIDs = newValue }
+    }
+    private var checkedPlaylistIDs: Set<String> {
+        get { state.checkedPlaylistIDs }
+        nonmutating set { state.checkedPlaylistIDs = newValue }
+    }
+    private var libraryShelves: [MusicShelf] {
+        get { state.libraryShelves }
+        nonmutating set { state.libraryShelves = newValue }
+    }
+    private var isLoadingLibrary: Bool {
+        get { state.isLoadingLibrary }
+        nonmutating set { state.isLoadingLibrary = newValue }
+    }
+    private var openedList: MusicItem? {
+        get { state.openedList }
+        nonmutating set { state.openedList = newValue }
+    }
+    private var openedTracks: [MusicItem] {
+        get { state.openedTracks }
+        nonmutating set { state.openedTracks = newValue }
+    }
+    private var isLoadingList: Bool {
+        get { state.isLoadingList }
+        nonmutating set { state.isLoadingList = newValue }
+    }
+    private var queue: [VideoItem] {
+        get { state.queue }
+        nonmutating set { state.queue = newValue }
+    }
+    private var queueIndex: Int {
+        get { state.queueIndex }
+        nonmutating set { state.queueIndex = newValue }
+    }
+    private var shuffleOn: Bool {
+        get { state.shuffleOn }
+        nonmutating set { state.shuffleOn = newValue }
+    }
+    private var repeatMode: Int {
+        get { state.repeatMode }
+        nonmutating set { state.repeatMode = newValue }
+    }
+    private var nowPlayingProgress: Double {
+        get { state.nowPlayingProgress }
+        nonmutating set { state.nowPlayingProgress = newValue }
+    }
+    private var barArtworkFrame: CGRect {
+        get { state.barArtworkFrame }
+        nonmutating set { state.barArtworkFrame = newValue }
+    }
+    private var fullArtworkFrame: CGRect {
+        get { state.fullArtworkFrame }
+        nonmutating set { state.fullArtworkFrame = newValue }
+    }
+    private var artworkHighRes: Bool {
+        get { state.artworkHighRes }
+        nonmutating set { state.artworkHighRes = newValue }
+    }
+    private var nowPlayingPullLocked: Bool? {
+        get { state.nowPlayingPullLocked }
+        nonmutating set { state.nowPlayingPullLocked = newValue }
+    }
+    private var showSettings: Bool {
+        get { state.showSettings }
+        nonmutating set { state.showSettings = newValue }
+    }
+    private var showQueue: Bool {
+        get { state.showQueue }
+        nonmutating set { state.showQueue = newValue }
+    }
+    private var saveTarget: VideoItem? {
+        get { state.saveTarget }
+        nonmutating set { state.saveTarget = newValue }
+    }
+    private var toast: String? {
+        get { state.toast }
+        nonmutating set { state.toast = newValue }
+    }
+    private var likedIDs: Set<String> {
+        get { state.likedIDs }
+        nonmutating set { state.likedIDs = newValue }
+    }
+    private var musicSearchHistory: [String] {
+        get { state.musicSearchHistory }
+        nonmutating set { state.musicSearchHistory = newValue }
+    }
+    private var showLyrics: Bool {
+        get { state.showLyrics }
+        nonmutating set { state.showLyrics = newValue }
+    }
+    private var lyricsCache: [String: MusicLyrics] {
+        get { state.lyricsCache }
+        nonmutating set { state.lyricsCache = newValue }
+    }
+    private var lyricsLoadingID: String? {
+        get { state.lyricsLoadingID }
+        nonmutating set { state.lyricsLoadingID = newValue }
+    }
+    private var lyricsFailedIDs: Set<String> {
+        get { state.lyricsFailedIDs }
+        nonmutating set { state.lyricsFailedIDs = newValue }
+    }
+    private var sleepMinutes: Int {
+        get { state.sleepMinutes }
+        nonmutating set { state.sleepMinutes = newValue }
+    }
+    private var sleepTask: Task<Void, Never>? {
+        get { state.sleepTask }
+        nonmutating set { state.sleepTask = newValue }
+    }
+    private var cacheScheduleTask: Task<Void, Never>? {
+        get { state.cacheScheduleTask }
+        nonmutating set { state.cacheScheduleTask = newValue }
+    }
+    private var artworkPalettes: [String: [Double]] {
+        get { state.artworkPalettes }
+        nonmutating set { state.artworkPalettes = newValue }
+    }
+    private var searchFocusRequest: Int {
+        get { state.searchFocusRequest }
+        nonmutating set { state.searchFocusRequest = newValue }
+    }
+    private var libraryLoadRequest: Int {
+        get { state.libraryLoadRequest }
+        nonmutating set { state.libraryLoadRequest = newValue }
+    }
     @FocusState private var searchFocused: Bool
-    /// 入力中の検索候補（テキスト候補＋曲／アーティスト項目）。
-    /// 検索実行で閉じ、入力を再開したら再び出す
-    @State private var searchSuggestions: [String] = []
-    @State private var suggestionItems: [MusicItem] = []
-    @State private var suggestionsActive = false
-    @State private var suggestionTask: Task<Void, Never>?
-
-    @State private var myPlaylists: [PlaylistItem] = []
-    /// 中身を確認して、曲が1件も取れなかったプレイリストと、
-    /// 確認済みのもの（開いても「曲を取得できませんでした」
-    /// になるものは非表示にする）
-    @State private var hiddenPlaylistIDs: Set<String> = []
-    @State private var checkedPlaylistIDs: Set<String> = []
-    /// ライブラリの個人向け棚（いいねした曲／アルバム／
-    /// 登録アーティスト）。Cookieログイン時のみ入る
-    @State private var libraryShelves: [MusicShelf] = []
-    @State private var isLoadingLibrary = false
-
-    /// 開いているプレイリスト／アルバム
-    @State private var openedList: MusicItem?
-    @State private var openedTracks: [MusicItem] = []
-    @State private var isLoadingList = false
-
-    // 再生キュー
-    @State private var queue: [VideoItem] = []
-    @State private var queueIndex = 0
-    @State private var shuffleOn = false
-    @State private var repeatMode = 0 // 0=なし 1=全曲 2=1曲
-    /// 再生画面の展開度（0=再生バー、1=アートワーク画面）。
-    /// アートワークは単一のオーバーレイが両位置間を補間して移動し、
-    /// 背景・操作系と再生バーはこの値でクロスフェードする。
-    /// 下プル中もこの値を指に追従させるため、閉じる動きが
-    /// そのまま再生バーへ吸い込まれる形になる
-    @State private var nowPlayingProgress: Double = 0
-    /// 再生バー側／再生画面側のアートワーク枠（ルート座標）。
-    /// オーバーレイの補間先として実測する
-    @State private var barArtworkFrame: CGRect = .zero
-    @State private var fullArtworkFrame: CGRect = .zero
-    /// 高解像度アートワークは一度開いてから取得する
-    /// （開かない曲で大きい画像を取りに行かないため）
-    @State private var artworkHighRes = false
-    /// プルの方向判定（nil=未判定、true=下プル、false=対象外）。
-    /// 最初の動きで固定し、シーク等の横操作を奪わない
-    @State private var nowPlayingPullLocked: Bool?
-    @State private var showSettings = false
-    @State private var showQueue = false
-    @State private var saveTarget: VideoItem?
-    @State private var toast: String?
-    @State private var likedIDs: Set<String> = []
-    @State private var musicSearchHistory: [String] = []
-    @State private var showLyrics = false
-    @State private var lyricsCache: [String: MusicLyrics] = [:]
-    @State private var lyricsLoadingID: String?
-    @State private var lyricsFailedIDs: Set<String> = []
-    @State private var sleepMinutes = 0
-    @State private var sleepTask: Task<Void, Never>?
-    /// プレイリスト曲キャッシュの保存予約（再生開始直後の
-    /// 帯域を取り合わないよう少し置いてから取得する）
-    @State private var cacheScheduleTask: Task<Void, Never>?
-    /// 曲ID→アートワークから抽出した背景色（上・中段のRGB各3値）。
-    /// 再生画面の背景グラデーションを曲ごとに変えるため
-    @State private var artworkPalettes: [String: [Double]] = [:]
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
@@ -123,42 +316,89 @@ struct MusicView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                header
-                if useFloatingTabBar {
-                    // Liquid Glass時は自前カプセルを描かず、
-                    // YTLite側と同じシステムのTabViewに任せる。
-                    // 自前描画だと高さ・余白・選択ピル・ガラスの
-                    // 濃さがシステムとずれ、切り替え時に違って見える
-                    floatingTabView
-                } else {
-                    // 従来型タブバーはVStackに並べず
-                    // safeAreaInsetで重ねる。並べるとコンテンツが
-                    // バーの手前で止まり、すりガラスの後ろが
-                    // 黒背景だけになって不透明な黒帯に見える
-                    // （YTLite側classicTabBarと同じ敷き方）
-                    classicContent
-                        .safeAreaInset(edge: .bottom, spacing: 0) {
-                            tabBar
-                        }
+        switch part {
+        case .tab(let index):
+            tabBody(index)
+        case .chrome:
+            chromeBody
+        case .all:
+            // iOS 17用。タブ中身の上に再生バー等を重ねる
+            // （ボタンはRoot側の従来型タブバーが担う）
+            ZStack {
+                tabBody(tab)
+                chromeBody
+            }
+        }
+    }
+
+    /// Root側TabViewのMusicタブ中身。タブバーはYTLite側と
+    /// 同じシステムタブバーを共有し、Music表示中はボタンが
+    /// ホーム／探す／ライブラリに切り替わる（RootView側で
+    /// 8タブを持ち、表示する3つ／5つを.hiddenで切り替える）。
+    /// 以前はMusic側にもシステムTabViewを持ち、二つ同時に
+    /// 生きる形で画面（UIViewController）が複数のUITabへ
+    /// 結び付け直されて落ちた（#163・#166でも再発）ため、
+    /// システムTabViewはRoot側の一つだけにした
+    private func tabBody(_ index: Int) -> some View {
+        VStack(spacing: 0) {
+            header
+            ZStack {
+                switch index {
+                case 1: searchView
+                case 2: libraryView
+                default: homeView
+                }
+                // 詳細は開いたタブの中身の上に重ねる。
+                // タブを押すとRoot側で閉じる
+                if index == tab, let openedList {
+                    listView(openedList)
+                        .background(
+                            LinearGradient(
+                                colors: [Color(red: 0.16, green: 0.03,
+                                               blue: 0.05),
+                                         Color.black, Color.black],
+                                startPoint: .top, endPoint: .center)
+                                .ignoresSafeArea())
                 }
             }
-            .background(
-                LinearGradient(
-                    colors: [Color(red: 0.16, green: 0.03, blue: 0.05),
-                             Color.black, Color.black],
-                    startPoint: .top, endPoint: .center)
-                    .ignoresSafeArea())
-            .foregroundColor(.white)
-            // 浮遊型の時はTabViewを画面下端まで伸ばし、
-            // システムのカプセルをYTLite側と同じ位置に置く。
-            // キーボード分は避けたままにするため
-            // .containerだけ無視する
-            .ignoresSafeArea(.container,
-                             edges: useFloatingTabBar ? .bottom : [])
+        }
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.16, green: 0.03, blue: 0.05),
+                         Color.black, Color.black],
+                startPoint: .top, endPoint: .center)
+                .ignoresSafeArea())
+        .foregroundColor(.white)
+        // iOS 17（.all）では従来型バーがこの下に敷かれるため、
+        // その分だけ中身を上げてバーを覆わないようにする
+        .padding(.bottom, isAllPart ? tabBarFootprint : 0)
+        // システムタブバー時はコンテンツを画面下端まで伸ばし、
+        // カプセルの後ろをスクロールさせる。キーボード分は
+        // 避けたままにするため.containerだけ無視する。
+        // 従来型バー（Root側で重ねる）時はセーフエリアのまま
+        // （探す／詳細のスクロールだけ個別に後ろへ伸ばす）
+        .ignoresSafeArea(.container,
+                         edges: useFloatingTabBar ? .bottom : [])
+        .onChange(of: searchFocusRequest) { _, _ in
+            // ヘッダーの検索アイコン（別タブのMusicView）から
+            // 探すタブへ移った時にキーボードを出す
+            if index == 1 {
+                searchFocused = true
+            }
+        }
+        .onChange(of: tab) { _, newTab in
+            if index == 1, newTab != 1 {
+                searchFocused = false
+            }
+        }
+    }
 
+    /// 再生バー／再生画面／トースト／シートのオーバーレイ。
+    /// Root側でタブ中身の上に重ねる。背景を持たないため、
+    /// 再生バー等の無い場所のタッチはタブ中身へ通る
+    private var chromeBody: some View {
+        GeometryReader { geo in
+        ZStack(alignment: .bottom) {
             if currentTrack != nil {
                 nowPlayingBar
                     .padding(.horizontal, 8)
@@ -206,7 +446,7 @@ struct MusicView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: toast)
-        .sheet(isPresented: $showSettings, onDismiss: {
+        .sheet(isPresented: $state.showSettings, onDismiss: {
             // 設定でログイン状態が変わっている可能性があるため、
             // 個人向け表示へ切り替わるよう再取得する
             Task {
@@ -217,18 +457,12 @@ struct MusicView: View {
             SettingsSheetView { }
                 .ytSheetBackground()
         }
-        .sheet(isPresented: $showQueue) { queueView }
-        .sheet(item: $saveTarget) { target in
+        .sheet(isPresented: $state.showQueue) { queueView }
+        .sheet(item: $state.saveTarget) { target in
             SaveToPlaylistSheet(video: target)
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-        }
-        .onChange(of: useFloatingTabBar) { _, floating in
-            // 浮遊型を離れる時に世代を進め、次に戻る時は
-            // TabViewを新しい世代で作り直す
-            // （floatingTabGenerationのコメント参照）
-            if !floating { floatingTabGeneration += 1 }
         }
         .onChange(of: isPresented) { _, presented in
             if presented {
@@ -238,6 +472,16 @@ struct MusicView: View {
                     Task { await loadHome() }
                 }
             }
+        }
+        .onChange(of: tab) { _, newTab in
+            // ライブラリタブへ移るたびに取り直す
+            // （従来のタブボタンと同じ挙動）
+            if newTab == 2 {
+                Task { await loadLibrary() }
+            }
+        }
+        .onChange(of: libraryLoadRequest) { _, _ in
+            Task { await loadLibrary() }
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
             if let track = currentTrack {
@@ -270,6 +514,21 @@ struct MusicView: View {
             // ショートカットのコールド起動時は、表示前に
             // コマンドが入っていることがある
             handleShortcutCommand()
+            // ミニプレーヤータップで初めてMusicを開いた場合、
+            // 信号の変化を取りこぼしても再生画面を開く
+            if currentTrack != nil,
+               session.musicNowPlayingRequestCounter > 0 {
+                openNowPlaying()
+            }
+            // 初回表示時にisPresentedの変化を取りこぼしても
+            // ホームを取得する
+            if isPresented {
+                loadPersisted()
+                if !didLoadHome {
+                    didLoadHome = true
+                    Task { await loadHome() }
+                }
+            }
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
             handleShortcutCommand()
@@ -327,7 +586,9 @@ struct MusicView: View {
             if openedList == nil {
                 Button {
                     tab = 1
-                    searchFocused = true
+                    // 検索欄は探すタブ側のMusicViewにあるため、
+                    // 信号でフォーカスを依頼する
+                    searchFocusRequest += 1
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.title3)
@@ -349,200 +610,54 @@ struct MusicView: View {
         .padding(.vertical, 8)
     }
 
-    /// Liquid Glass（iOS 26）時はYTLite側と同じ浮遊カプセル型、
-    /// 既存デザイン・旧iOSでは従来型（全幅・区切り線・すりガラス）。
-    /// 従来はデザイン設定によらず全幅の濃灰＋選択ピルで、
-    /// YTLite側と形が違っていた
+    /// タブバーがシステム製（YTLite側と共有）かどうか。
+    /// 既存デザイン（iOS 26）だけRoot側の従来型バーに替わり、
+    /// それ以外（Liquid Glass・旧iOS）はシステムタブバーで、
+    /// Music表示中はボタンだけが切り替わる
     private var useFloatingTabBar: Bool {
+        // iOS 17（.all）はシステムバーではなく従来型バー
+        if isAllPart { return false }
         #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
-            return true
+        if !liquidGlass, #available(iOS 26.0, *) {
+            return false
         }
         #endif
-        return false
+        return true
     }
 
     /// セーフエリア下端からタブバー上端までの高さ
     /// （再生バー・トーストの位置決め用）。従来型は
     /// アイコン枠28＋間隔2＋ラベル10pt＋上padding 6・下2で
-    /// 50pt。浮遊型はシステムのカプセル（高さ約64pt、下端は
-    /// 画面下端から約19pt）で、セーフエリア下端（画面下端から
-    /// 34ptの端末）から測ると上端まで約49pt
+    /// 50pt。システム型は浮遊カプセル／従来型とも上端まで
+    /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
-        useFloatingTabBar ? 49 : 50
+        useFloatingTabBar ? 44 : 50
     }
 
-    /// スクロール末尾の余白。浮遊型はシステムのTabViewが、
-    /// 従来型はsafeAreaInsetが、それぞれタブバー分の
-    /// セーフエリアをコンテンツへ渡すため、ここで足すと
-    /// 二重になる。どちらもそのまま返す
+    /// スクロール末尾の余白。システム型はタブバー分の
+    /// セーフエリアがコンテンツへ渡るためそのまま。
+    /// 従来型はRoot側でバーを重ねるだけでセーフエリアが
+    /// タブ中身へ伝わらないため、バー高さ分を足す
+    /// （最下部がバーの後ろに隠れて出し切れなくなるため）
     private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
-        base
+        // .allはtabBody側でバー分を空けているため足さない
+        (useFloatingTabBar || isAllPart)
+            ? base : base + tabBarFootprint
     }
 
-    /// 探すタブのスクロール末尾に足す分。ホーム／ライブラリは
-    /// ScrollViewが直接置かれるためタブバーの後ろをスクロール
-    /// するが、探すは検索欄と並ぶVStack内のScrollViewで、
-    /// そのままではバーの手前で止まり黒帯に見える。従来型では
-    /// ScrollViewにcontainerのセーフエリア下端を無視させて
-    /// バーの後ろまで伸ばす（YTLite側検索画面がタブバーの
-    /// 後ろまで伸びるのと同じ敷き方。キーボード分は無視
-    /// しないため表示時はその上端で止まる）。その分
-    /// セーフエリア経由の末尾余白が無くなるので、タブバー
-    /// 占有高さ＋ホームインジケータ分をここで足す
-    /// （contentBottomPadding側では足していないため二重に
-    /// ならない）。浮遊型では0で、システムTabViewのまま
+    /// 探す／詳細のスクロール末尾に足す分。検索欄等と並ぶ
+    /// VStack内のScrollViewは、そのままではバーの手前で
+    /// 止まり黒帯に見える。従来型ではScrollViewにcontainerの
+    /// セーフエリア下端を無視させてバーの後ろまで伸ばす
+    /// （キーボード分は無視しないため表示時はその上端で
+    /// 止まる）。その分ホームインジケータ分をここで足す
+    /// （バー高さ分はcontentBottomPadding側で足している）。
+    /// システム型では0で、セーフエリアのまま
     private var searchScrollBottomExtra: CGFloat {
-        guard !useFloatingTabBar else { return 0 }
-        let windowBottom = UIApplication.shared.connectedScenes
+        guard !useFloatingTabBar, !isAllPart else { return 0 }
+        return UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets.bottom ?? 0
-        return tabBarFootprint + windowBottom
-    }
-
-    /// Liquid Glass時のタブ。YTLite側（RootView）と同じ
-    /// システムのTabViewで描くため、カプセルの形・余白・
-    /// 選択ピル・ガラスの濃さ・押下時の動きまで揃う。
-    /// タブを押したら開いているプレイリスト詳細は閉じる
-    /// （従来型タブバーのボタンと同じ挙動）
-    private var floatingTabSelection: Binding<Int> {
-        Binding(
-            get: { tab },
-            set: { newValue in
-                openedList = nil
-                openedTracks = []
-                tab = newValue
-                if newValue == 2 {
-                    Task { await loadLibrary() }
-                }
-            }
-        )
-    }
-
-    /// 詳細（プレイリスト／アルバム）は選択中のタブだけに出す。
-    /// 全タブに同じ詳細画面を入れると、同じ画面
-    /// （UIViewController）が複数のUITabで共有される形になり
-    /// 「cannot be shared between multiple UITab」で落ちる。
-    /// 他タブは自分のコンテンツのまま（見えていない）で、
-    /// タブを押した時点で詳細は閉じる（floatingTabSelection）。
-    /// さらにタブ切替の瞬間は、選択変更と詳細を閉じる更新の
-    /// 順序次第で詳細画面が旧タブから新タブへ移動する形に
-    /// 評価され得る（#163でも再発）。タブ番号込みの識別子を
-    /// 付け、詳細も通常コンテンツもタブごとに別画面として
-    /// 作り直させることで、画面の移動自体を無くす
-    @ViewBuilder
-    private func floatingTabContent<Content: View>(
-        _ index: Int,
-        @ViewBuilder _ content: () -> Content) -> some View {
-        if let openedList, tab == index {
-            listView(openedList)
-                .id("music-detail-\(index)-\(openedList.id)")
-        } else {
-            content()
-                .id("music-tab-\(index)")
-        }
-    }
-
-    private var floatingTabView: some View {
-        TabView(selection: floatingTabSelection) {
-            floatingTabContent(0) { homeView }
-                .tabItem { Label("ホーム", systemImage: "house") }
-                .tag(0)
-            floatingTabContent(1) { searchView }
-                .tabItem { Label("探す", systemImage: "safari") }
-                .tag(1)
-            floatingTabContent(2) { libraryView }
-                .tabItem {
-                    Label("ライブラリ", systemImage: "music.note.list")
-                }
-                .tag(2)
-        }
-        // デザイン切替で作り直す時は新しい世代にする
-        // （floatingTabGenerationのコメント参照）
-        .id(floatingTabGeneration)
-        // YTLite側はprimaryText（ダークでは白）。Musicは
-        // 常時黒地のため白で揃える
-        .tint(.white)
-    }
-
-    /// 既存デザイン・旧iOS時のコンテンツ。
-    /// タブバーはsafeAreaInsetでこの上に重なるため、
-    /// スクロールする中身がバーの後ろを通り、
-    /// すりガラスにぼけて透ける
-    @ViewBuilder
-    private var classicContent: some View {
-        if let openedList {
-            listView(openedList)
-        } else {
-            switch tab {
-            case 1: searchView
-            case 2: libraryView
-            default: homeView
-            }
-        }
-    }
-
-    /// 既存デザイン・旧iOS用の従来型タブバー
-    /// （全幅・すりガラス）。YTLite側の
-    /// classicTabBarと同じ形・同じ敷き方
-    /// （safeAreaInsetでコンテンツ上に重ねる）。
-    /// 上枠の白い区切り線はYTLite側に無いため付けない
-    private var tabBar: some View {
-        tabBarItems
-        .background {
-            // YTLite側の従来型タブバーと同じすりガラス＋
-            // テーマ色の薄い被せ（Musicは常時黒地のため黒）。
-            // ホームインジケータ側まで伸ばす
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                Color.black.opacity(0.65)
-            }
-            .ignoresSafeArea(edges: .bottom)
-        }
-    }
-
-    private var tabBarItems: some View {
-        HStack(spacing: 0) {
-            ForEach(Array([(0, "house", "ホーム"),
-                           (1, "safari", "探す"),
-                           (2, "music.note.list", "ライブラリ")]
-                            .enumerated()),
-                    id: \.offset) { _, entry in
-                let (index, icon, label) = entry
-                let selected = tab == index && openedList == nil
-                Button {
-                    openedList = nil
-                    openedTracks = []
-                    tab = index
-                    if index == 2 {
-                        Task { await loadLibrary() }
-                    }
-                } label: {
-                    VStack(spacing: 2) {
-                        // 従来型はYTLite側と同じく常時アウトライン、
-                        // 選択は色の濃淡だけで示す
-                        Image(systemName: icon)
-                            .font(.system(size: 20))
-                            .frame(height: 28)
-                        Text(label)
-                            .font(.system(size: 10))
-                            .lineLimit(1)
-                    }
-                    .foregroundColor(selected
-                                     ? .white
-                                     : Color.white.opacity(0.6))
-                    // 選択時の色変化をフェードさせる
-                    // （指定が無いと即時に切り替わる）
-                    .animation(.easeInOut(duration: 0.2),
-                               value: selected)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 6)
-                    .padding(.bottom, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
     }
 
     // MARK: - ホーム
@@ -1103,7 +1218,7 @@ struct MusicView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundColor(.gray)
-                TextField("曲、アーティスト、アルバムを検索", text: $query)
+                TextField("曲、アーティスト、アルバムを検索", text: $state.query)
                     .foregroundColor(.white)
                     .submitLabel(.search)
                     .focused($searchFocused)
@@ -1158,7 +1273,7 @@ struct MusicView: View {
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar
+                                 edges: useFloatingTabBar || isAllPart
                                      ? [] : .bottom)
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
@@ -1206,7 +1321,7 @@ struct MusicView: View {
                                  + searchScrollBottomExtra)
                     }
                     .ignoresSafeArea(.container,
-                                     edges: useFloatingTabBar
+                                     edges: useFloatingTabBar || isAllPart
                                          ? [] : .bottom)
                 }
             } else {
@@ -1221,7 +1336,7 @@ struct MusicView: View {
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar
+                                 edges: useFloatingTabBar || isAllPart
                                      ? [] : .bottom)
             }
         }
@@ -1453,13 +1568,13 @@ struct MusicView: View {
                     // 探すタブと同じ敷き方（searchScrollBottomExtra
                     // のコメント参照）。従来型ではバーの後ろまで
                     // 伸ばし、その分を末尾余白に足す。浮遊型では
-                    // 加算0・無視なしでシステムTabViewのまま
+                    // 加算0・無視なしでsafeAreaInsetのまま
                     .padding(.bottom, contentBottomPadding(
                         currentTrack == nil ? 8 : 80)
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar
+                                 edges: useFloatingTabBar || isAllPart
                                      ? [] : .bottom)
             }
         }
