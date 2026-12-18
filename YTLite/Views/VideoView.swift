@@ -2,6 +2,113 @@ import SwiftUI
 import UIKit
 import NaturalLanguage
 
+/// 全画面回転・プルで枠を動かすプレーヤーだけを切り出したビュー。
+/// 進行度はFullscreenTransitionStateだけが持ち、このビューと
+/// PlayerViewだけが購読する。動画ページ下部・ホーム・Musicは
+/// ドラッグや回転補間のたびに再評価されず、枠・オフセット・
+/// 不透明度の補間はCore Animation側の変換で進む
+private struct UnifiedPlayerView: View {
+    @EnvironmentObject private var session: PlaybackSession
+    @ObservedObject var fullscreenTransition: FullscreenTransitionState
+    let geo: GeometryProxy
+
+    /// インライン／横全画面共通の単一プレーヤー。
+    /// 同じPlayerView（＝同じAVPlayerLayer）を常駐させ、
+    /// 全画面時は枠だけ画面いっぱいへ広げる。回転でレイヤーを
+    /// 張り替えないため、黒点滅・サムネイル／静止画の繋ぎが不要で、
+    /// 映像が動きながら回転する（公式方式）。
+    /// 枠の補間（進行度・プル開始位置・上下プル）は従来の
+    /// 全画面オーバーレイと同じ計算を使い、動きを変えない
+    var body: some View {
+        // 画面全体の寸法はウィンドウ実寸から取る。geoはセーフエリア
+        // 内側の寸法で、geo.safeAreaInsetsも内側基準では0になるため
+        // 全画面の枠計算には使えない（横向きで左右が欠ける）
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        let fullSize = window?.bounds.size ?? geo.size
+        let windowTopInset = window?.safeAreaInsets.top ?? 0
+        let origin = geo.frame(in: .global).origin
+
+        // インライン配置（セーフエリア下の16:9）
+        var frameWidth = geo.size.width
+        var frameHeight = geo.size.width * 9.0 / 16.0
+        var frameX: CGFloat = 0
+        var frameY: CGFloat = 0
+        var backdropOpacity: Double = 0
+        var dragScale: CGFloat = 1
+
+        if session.isFullscreen {
+            // 枠の高さ・上端位置は進行度で連続補間する。進行度0では
+            // インライン位置と完全に一致し、1では全面になる
+            let progress = fullscreenTransition.progress
+            // 上下プル中は回転させず垂直にだけずらす（公式方式）
+            let dragOffset = fullscreenTransition.dragOffset
+            let dragAmount = min(abs(dragOffset) / 500, 1)
+            // インライン高さは短辺基準で固定する。現在の幅基準だと
+            // 回転途中で幅と高さが入れ替わる瞬間に高さが跳ぶ
+            let shortSide = min(fullSize.width, fullSize.height)
+            let inlineHeight = shortSide * 9.0 / 16.0
+            let baseHeight = inlineHeight
+                + (fullSize.height - inlineHeight) * progress
+            // 上プルで入った時の開始倍率（インライン側の下端固定拡大
+            // 1+プル量*0.27と一致させる）
+            let pullScale = 1 + fullscreenTransition.startPull * 0.27
+            // 縦→横の間、枠の大きさは進行度ではなくインターフェースの
+            // 実寸に追従させる。開始時の大きさを下限にし、実寸が
+            // それを超えた分だけ広げることで、縮む区間を無くす
+            frameWidth = fullscreenTransition.entering
+                ? max(fullSize.width, shortSide * pullScale)
+                : fullSize.width
+            frameHeight = max(
+                fullscreenTransition.entering
+                    ? min(frameWidth * 9.0 / 16.0,
+                          max(baseHeight, inlineHeight * pullScale))
+                    : baseHeight, 1)
+            // 着地位置はステータスバー表示中に記録したセーフエリアを
+            // 使う。全画面中はステータスバー非表示でその場の値が
+            // 変わり、インライン位置とずれてワープするため
+            let topInset = max(windowTopInset, session.portraitSafeTop)
+            // 縦→横では下端をインラインの下端に固定したまま枠を
+            // 広げる（上プル拡大と同じ下端固定）
+            let portraitTop = topInset
+                - fullscreenTransition.startPull * 60
+            let frameTop = fullscreenTransition.entering
+                ? max(0, topInset + inlineHeight - frameHeight)
+                : portraitTop * (1 - progress)
+            // 画面座標からgeo座標へ変換（geo原点はセーフエリア内側）
+            frameX = (fullSize.width - frameWidth) / 2 - origin.x
+            frameY = frameTop + dragOffset * progress - origin.y
+            dragScale = 1 - dragAmount * 0.08 * progress
+            // プル中は少し透けて裏の動画ページが見える
+            backdropOpacity = Double(progress)
+                * (1 - Double(dragAmount) * 0.55)
+        }
+
+        return ZStack(alignment: .topLeading) {
+            // 全画面時の黒背景（インライン時は透明＋タッチ透過で
+            // 下のコンテンツを塞がない）
+            Color.black
+                .opacity(backdropOpacity)
+                .frame(width: fullSize.width, height: fullSize.height)
+                .offset(x: -origin.x, y: -origin.y)
+                .allowsHitTesting(session.isFullscreen)
+            PlayerView(
+                controller: session.player,
+                transition: session.transition,
+                fullscreenTransition: session.fullscreenTransition,
+                onMinimize: { session.minimize() },
+                danmakuEnabled: $session.danmakuOn,
+                interfaceLandscape: fullSize.width > fullSize.height
+            )
+            .frame(width: frameWidth, height: frameHeight)
+            .offset(x: frameX, y: frameY)
+            .scaleEffect(dragScale)
+        }
+        .frame(width: geo.size.width, height: geo.size.height,
+               alignment: .topLeading)
+    }
+}
+
 /// 動画ページ：上部プレーヤー固定＋下スクロール（公式の構成）
 struct VideoView: View {
     let video: VideoItem
@@ -39,101 +146,6 @@ struct VideoView: View {
 
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
-
-    /// インライン／横全画面共通の単一プレーヤー。
-    /// 同じPlayerView（＝同じAVPlayerLayer）を常駐させ、
-    /// 全画面時は枠だけ画面いっぱいへ広げる。回転でレイヤーを
-    /// 張り替えないため、黒点滅・サムネイル／静止画の繋ぎが不要で、
-    /// 映像が動きながら回転する（公式方式）。
-    /// 枠の補間（進行度・プル開始位置・上下プル）は従来の
-    /// 全画面オーバーレイと同じ計算を使い、動きを変えない
-    private func unifiedPlayer(geo: GeometryProxy) -> some View {
-        // 画面全体の寸法はウィンドウ実寸から取る。geoはセーフエリア
-        // 内側の寸法で、geo.safeAreaInsetsも内側基準では0になるため
-        // 全画面の枠計算には使えない（横向きで左右が欠ける）
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
-        let fullSize = window?.bounds.size ?? geo.size
-        let windowTopInset = window?.safeAreaInsets.top ?? 0
-        let origin = geo.frame(in: .global).origin
-
-        // インライン配置（セーフエリア下の16:9）
-        var frameWidth = geo.size.width
-        var frameHeight = geo.size.width * 9.0 / 16.0
-        var frameX: CGFloat = 0
-        var frameY: CGFloat = 0
-        var backdropOpacity: Double = 0
-        var dragScale: CGFloat = 1
-
-        if session.isFullscreen {
-            // 枠の高さ・上端位置は進行度で連続補間する。進行度0では
-            // インライン位置と完全に一致し、1では全面になる
-            let progress = session.fullscreenProgress
-            // 上下プル中は回転させず垂直にだけずらす（公式方式）
-            let dragOffset = session.fullscreenDragOffset
-            let dragAmount = min(abs(dragOffset) / 500, 1)
-            // インライン高さは短辺基準で固定する。現在の幅基準だと
-            // 回転途中で幅と高さが入れ替わる瞬間に高さが跳ぶ
-            let shortSide = min(fullSize.width, fullSize.height)
-            let inlineHeight = shortSide * 9.0 / 16.0
-            let baseHeight = inlineHeight
-                + (fullSize.height - inlineHeight) * progress
-            // 上プルで入った時の開始倍率（インライン側の下端固定拡大
-            // 1+プル量*0.27と一致させる）
-            let pullScale = 1 + session.fullscreenStartPull * 0.27
-            // 縦→横の間、枠の大きさは進行度ではなくインターフェースの
-            // 実寸に追従させる。開始時の大きさを下限にし、実寸が
-            // それを超えた分だけ広げることで、縮む区間を無くす
-            frameWidth = session.fullscreenEntering
-                ? max(fullSize.width, shortSide * pullScale)
-                : fullSize.width
-            frameHeight = max(
-                session.fullscreenEntering
-                    ? min(frameWidth * 9.0 / 16.0,
-                          max(baseHeight, inlineHeight * pullScale))
-                    : baseHeight, 1)
-            // 着地位置はステータスバー表示中に記録したセーフエリアを
-            // 使う。全画面中はステータスバー非表示でその場の値が
-            // 変わり、インライン位置とずれてワープするため
-            let topInset = max(windowTopInset, session.portraitSafeTop)
-            // 縦→横では下端をインラインの下端に固定したまま枠を
-            // 広げる（上プル拡大と同じ下端固定）
-            let portraitTop = topInset
-                - session.fullscreenStartPull * 60
-            let frameTop = session.fullscreenEntering
-                ? max(0, topInset + inlineHeight - frameHeight)
-                : portraitTop * (1 - progress)
-            // 画面座標からgeo座標へ変換（geo原点はセーフエリア内側）
-            frameX = (fullSize.width - frameWidth) / 2 - origin.x
-            frameY = frameTop + dragOffset * progress - origin.y
-            dragScale = 1 - dragAmount * 0.08 * progress
-            // プル中は少し透けて裏の動画ページが見える
-            backdropOpacity = Double(progress)
-                * (1 - Double(dragAmount) * 0.55)
-        }
-
-        return ZStack(alignment: .topLeading) {
-            // 全画面時の黒背景（インライン時は透明＋タッチ透過で
-            // 下のコンテンツを塞がない）
-            Color.black
-                .opacity(backdropOpacity)
-                .frame(width: fullSize.width, height: fullSize.height)
-                .offset(x: -origin.x, y: -origin.y)
-                .allowsHitTesting(session.isFullscreen)
-            PlayerView(
-                controller: session.player,
-                transition: session.transition,
-                onMinimize: { session.minimize() },
-                danmakuEnabled: $session.danmakuOn,
-                interfaceLandscape: fullSize.width > fullSize.height
-            )
-            .frame(width: frameWidth, height: frameHeight)
-            .offset(x: frameX, y: frameY)
-            .scaleEffect(dragScale)
-        }
-        .frame(width: geo.size.width, height: geo.size.height,
-               alignment: .topLeading)
-    }
 
     var body: some View {
         // スクロール領域はプレーヤーの下だけに限定する。
@@ -208,7 +220,9 @@ struct VideoView: View {
             .modifier(PageTransitionBackgroundModifier(
                 transition: session.transition))
             .overlay(alignment: .top) {
-                unifiedPlayer(geo: geo)
+                UnifiedPlayerView(
+                    fullscreenTransition: session.fullscreenTransition,
+                    geo: geo)
             }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内
@@ -760,6 +774,16 @@ struct LinkedTextView: View {
     let text: String
     var onSeek: ((Double) -> Void)? = nil
 
+    /// リンク化結果は本文ごとに保持する。コメントパネルの
+    /// リサイズやスクロールで同じ行が再評価されるたびに
+    /// 正規表現を2本生成して全文走査していたCPU処理を無くす
+    @MainActor private static var attributedCache:
+        [String: AttributedString] = [:]
+    private static let urlRegex = try? NSRegularExpression(
+        pattern: "https?://[^\\s]+|www\\.[^\\s]+")
+    private static let timeRegex = try? NSRegularExpression(
+        pattern: "(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])")
+
     var body: some View {
         Text(attributed)
             .environment(\.openURL, OpenURLAction { url in
@@ -772,13 +796,13 @@ struct LinkedTextView: View {
             })
     }
 
-    private var attributed: AttributedString {
+    @MainActor private var attributed: AttributedString {
+        if let cached = Self.attributedCache[text] { return cached }
         var result = AttributedString()
         let ns = text as NSString
         // URLを先に拾い、その範囲内のタイムスタンプは対象外にする
         var links: [(range: NSRange, url: URL)] = []
-        let urlPattern = "https?://[^\\s]+|www\\.[^\\s]+"
-        if let regex = try? NSRegularExpression(pattern: urlPattern) {
+        if let regex = Self.urlRegex {
             for match in regex.matches(
                 in: text, range: NSRange(location: 0, length: ns.length)) {
                 var raw = ns.substring(with: match.range)
@@ -795,8 +819,7 @@ struct LinkedTextView: View {
                 }
             }
         }
-        let timePattern = "(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])"
-        if let regex = try? NSRegularExpression(pattern: timePattern) {
+        if let regex = Self.timeRegex {
             for match in regex.matches(
                 in: text, range: NSRange(location: 0, length: ns.length)) {
                 if links.contains(where: {
@@ -829,6 +852,10 @@ struct LinkedTextView: View {
         if cursor < ns.length {
             result += AttributedString(ns.substring(from: cursor))
         }
+        if Self.attributedCache.count > 800 {
+            Self.attributedCache.removeAll()
+        }
+        Self.attributedCache[text] = result
         return result
     }
 }
@@ -1127,6 +1154,53 @@ enum CommentTranslator {
     }
 }
 
+/// コメントパネルの高さ・下ずれ。CommentsSheetView本体の
+/// @Stateに置くと、ドラッグのたびにコメント一覧全体が
+/// 再評価されるため、枠を付けるモディファイアだけが購読する
+@MainActor
+private final class CommentPanelLayoutState: ObservableObject {
+    @Published var height: CGFloat? = nil
+    @Published var offset: CGFloat = 0
+}
+
+private struct CommentPanelFrameModifier: ViewModifier {
+    @ObservedObject var layout: CommentPanelLayoutState
+    let defaultHeight: CGFloat?
+    let maxHeight: CGFloat?
+    let keyboardHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        let currentHeight = layout.height ?? defaultHeight
+        content
+            // パネル表示時：キーボードが出たら入力欄だけをその高さ分
+            // 持ち上げる（パネル自体は動かさず、下に背景を見せない）。
+            // キーボードが無い時はホームインジケータ分を空ける
+            .padding(.bottom, defaultHeight == nil ? 0
+                     : (keyboardHeight > 0 ? keyboardHeight : 24))
+            .frame(height: defaultHeight == nil ? nil : currentHeight)
+            .background(alignment: .top) {
+                if let defaultHeight {
+                    // 角丸は上だけ。下まで丸めると画面下端の角に隙間が
+                    // できて背景が見える。背景と影は最大高さで固定し、
+                    // ドラッグ中は形を作り直さず移動だけにする
+                    // （高さに合わせて伸縮させると、大きな影の
+                    // ラスタライズが毎フレーム走っていた）。
+                    // 上端はパネル上端に揃い、下は画面外へ余分に伸びる
+                    UnevenRoundedRectangle(topLeadingRadius: 16,
+                                           topTrailingRadius: 16,
+                                           style: .continuous)
+                        .fill(YTColor.background)
+                        .frame(height: (maxHeight ?? defaultHeight) + 80)
+                        .shadow(color: .black.opacity(0.35),
+                                radius: 12, y: -2)
+                } else {
+                    YTColor.background
+                }
+            }
+            .offset(y: layout.offset)
+    }
+}
+
 /// コメントシート（公式の下から出るコメント欄）
 struct CommentsSheetView: View {
     let comments: [CommentItem]
@@ -1142,10 +1216,9 @@ struct CommentsSheetView: View {
     var defaultHeight: CGFloat? = nil
     var maxHeight: CGFloat? = nil
     var onClose: (() -> Void)? = nil
-    @State private var panelHeight: CGFloat? = nil
-    /// 初期高さより下へ引いた分。パネル全体を下へずらして
-    /// 指に追従させる（高さを縮めるだけだと下限で途中で止まる）
-    @State private var panelOffset: CGFloat = 0
+    /// 高さ・下ずれは専用状態に置き、枠モディファイアだけが
+    /// 購読する（ドラッグでコメント一覧を再評価しない）
+    @StateObject private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
     @State private var keyboardHeight: CGFloat = 0
@@ -1281,28 +1354,11 @@ struct CommentsSheetView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
-        // パネル表示時：キーボードが出たら入力欄だけをその高さ分
-        // 持ち上げる（パネル自体は動かさず、下に背景を見せない）。
-        // キーボードが無い時はホームインジケータ分を空ける
-        .padding(.bottom, defaultHeight == nil ? 0
-                 : (keyboardHeight > 0 ? keyboardHeight : 24))
-        .frame(height: defaultHeight == nil ? nil : (panelHeight ?? defaultHeight))
-        .background(alignment: .top) {
-            if let defaultHeight {
-                // 角丸は上だけ。下まで丸めると画面下端の角に隙間ができて
-                // 背景が見える。背景は下方向へ余分に伸ばし、パネル下端と
-                // 画面下端の間に隙間があっても塞ぐ
-                UnevenRoundedRectangle(topLeadingRadius: 16,
-                                       topTrailingRadius: 16,
-                                       style: .continuous)
-                    .fill(YTColor.background)
-                    .frame(height: (panelHeight ?? defaultHeight) + 80)
-                    .shadow(color: .black.opacity(0.35), radius: 12, y: -2)
-            } else {
-                YTColor.background
-            }
-        }
-        .offset(y: panelOffset)
+        .modifier(CommentPanelFrameModifier(
+            layout: panelLayout,
+            defaultHeight: defaultHeight,
+            maxHeight: maxHeight,
+            keyboardHeight: keyboardHeight))
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard defaultHeight != nil,
@@ -1351,8 +1407,8 @@ struct CommentsSheetView: View {
             .onChanged { value in
                 guard let defaultHeight else { return }
                 if dragStartHeight == nil {
-                    dragStartHeight = panelHeight ?? defaultHeight
-                    dragStartOffset = panelOffset
+                    dragStartHeight = panelLayout.height ?? defaultHeight
+                    dragStartOffset = panelLayout.offset
                 }
                 let base = dragStartHeight ?? defaultHeight
                 let upper = maxHeight ?? defaultHeight
@@ -1366,14 +1422,14 @@ struct CommentsSheetView: View {
                 transaction.animation = nil
                 withTransaction(transaction) {
                     if proposed >= defaultHeight {
-                        panelHeight = min(proposed, upper)
-                        panelOffset = 0
+                        panelLayout.height = min(proposed, upper)
+                        panelLayout.offset = 0
                     } else {
                         // 初期高さより下は高さを縮めず、パネル全体を
                         // 下へずらす。高さの下限で途中で止まらず、
                         // 画面下まで指に追従して閉じられる
-                        panelHeight = defaultHeight
-                        panelOffset = min(defaultHeight - proposed,
+                        panelLayout.height = defaultHeight
+                        panelLayout.offset = min(defaultHeight - proposed,
                                           defaultHeight)
                     }
                 }
@@ -1382,14 +1438,14 @@ struct CommentsSheetView: View {
                 guard defaultHeight != nil else { return }
                 dragStartHeight = nil
                 dragStartOffset = 0
-                if panelOffset > 60 {
-                    // panelOffsetはリセットしない。0に戻すとパネルが
+                if panelLayout.offset > 60 {
+                    // panelLayout.offsetはリセットしない。0に戻すとパネルが
                     // 一瞬元の位置へ跳ねてから閉じるモーションになる。
                     // 閉じればビューごと破棄され、次回は初期位置で開く
                     onClose?()
-                } else if panelOffset > 0 {
+                } else if panelLayout.offset > 0 {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        panelOffset = 0
+                        panelLayout.offset = 0
                     }
                 }
             }

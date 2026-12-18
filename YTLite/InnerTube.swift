@@ -47,6 +47,10 @@ enum InnerTube {
         /// Musicのプレイリスト曲キャッシュはこの形式だけを
         /// ファイル保存する（HLS／映像一体は保存しない）
         var audioOnlyFormat: Bool = false
+        /// 音声のみ形式の実長（秒）。この形式は断片化MP4で、
+        /// AVPlayerが長さを約2倍に誤認して後半を無音で
+        /// 再生し続けることがあるため、表示・終端の補正に使う
+        var expectedDuration: Double? = nil
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -241,7 +245,8 @@ enum InnerTube {
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
                         gvsPoToken: gvsPoToken,
-                        audioOnlyFormat: stream.audioOnlyFormat))
+                        audioOnlyFormat: stream.audioOnlyFormat,
+                        expectedDuration: stream.expectedDuration))
                     // GVS用セッション束縛PO Tokenはplayerリクエストと
                     // 並行して発行済み（gvsMintTask）。ここで発行を
                     // 待つと再生開始がその分遅れるため、完了済みの
@@ -870,12 +875,39 @@ enum InnerTube {
         return (json, diag)
     }
 
+    /// 音声のみ形式の実長（秒）。形式のapproxDurationMsを
+    /// 最優先し、無ければURLのdur、videoDetailsの
+    /// lengthSecondsの順で拾う（取れなければnil）
+    private static func expectedDuration(
+        from json: [String: Any], format: [String: Any],
+        url: URL) -> Double? {
+        if let ms = Int((format["approxDurationMs"] as? String) ?? "")
+            ?? (format["approxDurationMs"] as? Int), ms > 0 {
+            return Double(ms) / 1000
+        }
+        if let components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false),
+           let dur = components.queryItems?
+               .first(where: { $0.name == "dur" })?.value,
+           let seconds = Double(dur), seconds > 0 {
+            return seconds
+        }
+        if let details = json["videoDetails"] as? [String: Any],
+           let seconds = Int((details["lengthSeconds"] as? String) ?? "")
+               ?? (details["lengthSeconds"] as? Int), seconds > 0 {
+            return Double(seconds)
+        }
+        return nil
+    }
+
     /// audioOnlyFormatはadaptiveFormatsの音声のみ形式を
-    /// 選んだ場合だけtrue（Musicキャッシュ保存の判定用）
+    /// 選んだ場合だけtrue（Musicキャッシュ保存の判定用）。
+    /// expectedDurationはその形式の実長（長さ2倍誤認の補正用）
     private static func streamURL(from json: [String: Any],
                                   diag: AttemptDiag,
                                   audioOnly: Bool = false) throws
-        -> (url: URL, audioOnlyFormat: Bool) {
+        -> (url: URL, audioOnlyFormat: Bool,
+            expectedDuration: Double?) {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -923,14 +955,16 @@ enum InnerTube {
             if let audio,
                let urlText = audio["url"] as? String,
                let audioURL = URL(string: urlText) {
-                return (audioURL, true)
+                return (audioURL, true,
+                        expectedDuration(from: json, format: audio,
+                                         url: audioURL))
             }
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
-            return (hlsURL, false)
+            return (hlsURL, false, nil)
         }
 
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
@@ -940,7 +974,7 @@ enum InnerTube {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {
-                        return (streamURL, false)
+                        return (streamURL, false, nil)
                     }
                 }
             }
@@ -948,7 +982,7 @@ enum InnerTube {
             for format in formats {
                 if let urlText = format["url"] as? String,
                    let streamURL = URL(string: urlText) {
-                    return (streamURL, false)
+                    return (streamURL, false, nil)
                 }
             }
         }

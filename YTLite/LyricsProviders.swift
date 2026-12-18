@@ -1073,10 +1073,13 @@ extension MusicAPI {
 
     /// 同じ段階の提供元を並行に問い合わせ、優先順位順で
     /// 最初の同期歌詞を返す。プレーンしか無ければ最初の
-    /// プレーンを候補として返す（後の段階で上書きされ得る）
+    /// プレーンを候補として返す（後の段階で上書きされ得る）。
+    /// failedは取得できなかった提供元の添字（手動選択
+    /// シートで押せなくするために使う）
     func raceLyrics(
         _ providers: [() async -> MusicLyrics?]
-    ) async -> (synced: MusicLyrics?, plain: MusicLyrics?) {
+    ) async -> (synced: MusicLyrics?, plain: MusicLyrics?,
+                failed: [Int]) {
         let results = await withTaskGroup(
             of: (Int, MusicLyrics?).self
         ) { group in
@@ -1089,14 +1092,17 @@ extension MusicAPI {
             }
             return collected.sorted { $0.0 < $1.0 }
         }
+        let failed = results.compactMap {
+            $0.1 == nil ? $0.0 : nil
+        }
         var plain: MusicLyrics?
         for (_, result) in results {
             guard let result else { continue }
             if !result.lines.isEmpty {
-                return (result, plain)
+                return (result, plain, failed)
             }
             if plain == nil { plain = result }
         }
-        return (nil, plain)
+        return (nil, plain, failed)
     }
 }

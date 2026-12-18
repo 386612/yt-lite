@@ -58,12 +58,26 @@ final class MusicState: ObservableObject {
     @Published var lyricsLoadingID: String?
     @Published var lyricsFailedIDs: Set<String> = []
     @Published var showLyricsProviderPicker: Bool = false
+    /// この曲で取得を試して取れなかった歌詞提供元
+    /// （曲ID→提供元）。手動選択シートで押せなくする。
+    /// 未取得（自動取得が成功して下位を試していない等）の
+    /// 提供元は含めない。メモリのみで、自動で取り直せば更新
+    @Published var lyricsUnavailableProviders:
+        [String: Set<LyricsProvider>] = [:]
     /// 手動で選んだ歌詞提供元（曲ID→提供元）。
     /// 自動に戻すと消える。端末に保存して次回も使う
     @Published var manualLyricsProviders: [String: LyricsProvider] = [:]
+    /// 歌詞の誤差調整（曲ID→秒。正で歌詞を早める）。
+    /// 0に戻すと消える。端末に保存して次回も使う
+    @Published var lyricsOffsets: [String: Double] = [:]
     /// 歌詞取得の世代（曲IDごと）。提供元を続けて切り替えた
     /// 時に、古い取得が後から結果を上書きしないようにする
     var lyricsGenerations: [String: Int] = [:]
+    /// 提供元シートで選択して取得待ちの曲ID。取得できた
+    /// 時だけシートを閉じ、失敗したら開いたままにする。
+    /// シートを自分で閉じたら消す（後から成功しても
+    /// 開き直したシートを勝手に閉じないため）
+    var lyricsPickerPendingTrackID: String?
     /// 歌詞キャッシュ取得時の提供元設定。設定が変わったら
     /// キャッシュを捨てて取り直す
     var lyricsSettingsSignature: String = ""
@@ -310,9 +324,20 @@ struct MusicView: View {
         get { state.showLyricsProviderPicker }
         nonmutating set { state.showLyricsProviderPicker = newValue }
     }
+    private var lyricsUnavailableProviders:
+        [String: Set<LyricsProvider>] {
+        get { state.lyricsUnavailableProviders }
+        nonmutating set {
+            state.lyricsUnavailableProviders = newValue
+        }
+    }
     private var manualLyricsProviders: [String: LyricsProvider] {
         get { state.manualLyricsProviders }
         nonmutating set { state.manualLyricsProviders = newValue }
+    }
+    private var lyricsOffsets: [String: Double] {
+        get { state.lyricsOffsets }
+        nonmutating set { state.lyricsOffsets = newValue }
     }
     private var sleepMinutes: Int {
         get { state.sleepMinutes }
@@ -458,14 +483,30 @@ struct MusicView: View {
             }
         }
         .onPreferenceChange(MusicArtworkFrameKey.self) { frames in
+            // 同値でも代入すると共有状態の通知が飛び、タブ中身
+            // 含む全MusicViewが再評価される。遷移中に何度も
+            // 呼ばれるとカクつきの元になるため、実際に
+            // 動いた時だけ書く
             let origin = geo.frame(in: .global).origin
             if let frame = frames["bar"] {
-                barArtworkFrame = frame.offsetBy(dx: -origin.x,
-                                                 dy: -origin.y)
+                let converted = frame.offsetBy(dx: -origin.x,
+                                               dy: -origin.y)
+                if abs(converted.minX - barArtworkFrame.minX) > 0.5
+                    || abs(converted.minY - barArtworkFrame.minY) > 0.5
+                    || abs(converted.width - barArtworkFrame.width) > 0.5
+                    || abs(converted.height - barArtworkFrame.height) > 0.5 {
+                    barArtworkFrame = converted
+                }
             }
             if let frame = frames["full"] {
-                fullArtworkFrame = frame.offsetBy(dx: -origin.x,
-                                                  dy: -origin.y)
+                let converted = frame.offsetBy(dx: -origin.x,
+                                               dy: -origin.y)
+                if abs(converted.minX - fullArtworkFrame.minX) > 0.5
+                    || abs(converted.minY - fullArtworkFrame.minY) > 0.5
+                    || abs(converted.width - fullArtworkFrame.width) > 0.5
+                    || abs(converted.height - fullArtworkFrame.height) > 0.5 {
+                    fullArtworkFrame = converted
+                }
             }
         }
         }
@@ -494,7 +535,10 @@ struct MusicView: View {
                 .ytSheetBackground()
         }
         .sheet(isPresented: $state.showQueue) { queueView }
-        .sheet(isPresented: $state.showLyricsProviderPicker) {
+        .sheet(isPresented: $state.showLyricsProviderPicker,
+               onDismiss: {
+                   state.lyricsPickerPendingTrackID = nil
+               }) {
             lyricsProviderPickerView
         }
         .sheet(item: $state.saveTarget) { target in
@@ -2000,10 +2044,29 @@ struct MusicView: View {
     }
 
     private func openNowPlaying() {
-        artworkHighRes = true
         nowPlayingPullLocked = nil
         withAnimation(.spring(response: 0.55, dampingFraction: 0.92)) {
             nowPlayingProgress = 1
+        }
+        // 高解像度アートワークの取得・デコードと、それに伴う
+        // 共有状態の通知（全MusicView再評価）を遷移と重ねると
+        // 時々カクつく。キャッシュ済みなら即出し、無ければ
+        // 遷移が落ち着いてから取りに行く（それまでは従来通り
+        // 256px側が表示される）
+        if !artworkHighRes {
+            let cached = currentTrack.flatMap {
+                artwork($0.thumbnailURL, size: 1080)
+            }.flatMap {
+                ImageCache.shared.cached($0, maxPixelSize: 1080)
+            }
+            if cached != nil {
+                artworkHighRes = true
+            } else {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    artworkHighRes = true
+                }
+            }
         }
     }
 
@@ -2022,27 +2085,43 @@ struct MusicView: View {
         let full = fullArtworkFrame == .zero ? barArtworkFrame
             : fullArtworkFrame
         let width = bar.width + (full.width - bar.width) * progress
-        let height = bar.height + (full.height - bar.height) * progress
         let centerX = bar.midX + (full.midX - bar.midX) * progress
         let centerY = bar.midY + (full.midY - bar.midY) * progress
         // 一時停止中の縮小は展開している分だけ効かせる
         let pauseScale = player.isPlaying
             ? 1.0 : 1.0 - 0.06 * progress
+        // 枠自体は全画面寸法で固定し、縮小はscaleEffect
+        // （変換）でやる。以前はframeの幅・高さを直接
+        // アニメーションしていたため、毎フレームレイアウトと
+        // 1080px＋256pxの2枚の画像の再サンプリングが走り、
+        // 他の処理（曲切替・歌詞取得・ガラス描画等）と
+        // 重なった時にカクついていた。変換ならGPU側で
+        // 済む。角丸・影は縮小率で割って見た目の寸法を
+        // 従来と合わせる
+        let fullWidth = max(full.width, 1)
+        let fullHeight = max(full.height, 1)
+        let scale = max(width / fullWidth, 0.01)
         return ZStack {
             CachedImage(url: artwork(track.thumbnailURL, size: 256),
                         maxPixelSize: 256, fadesIn: false)
             if artworkHighRes {
                 CachedImage(url: artwork(track.thumbnailURL, size: 1080),
-                            maxPixelSize: 1080)
+                            maxPixelSize: 1080, fadesIn: false)
             }
         }
-        .frame(width: max(width, 1), height: max(height, 1))
+        .frame(width: fullWidth, height: fullHeight)
         .background(Color(white: 0.15))
         .clipShape(RoundedRectangle(
-            cornerRadius: 5 + 11 * progress, style: .continuous))
+            cornerRadius: (5 + 11 * progress) / scale,
+            style: .continuous))
         .shadow(color: .black.opacity(0.25 * progress),
-                radius: 16 * progress, y: 8 * progress)
-        .scaleEffect(pauseScale)
+                radius: 16 * progress / scale,
+                y: 8 * progress / scale)
+        // タッチ判定は縮小前の枠で定義し、scaleEffectで
+        // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
+        // 全画面寸法の判定が残りかねない）
+        .contentShape(Rectangle())
+        .scaleEffect(scale * pauseScale)
         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
         // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
         // 枠の実測前は左上に一瞬出ないよう隠す
@@ -2052,7 +2131,6 @@ struct MusicView: View {
                      ? min(max((0.92 - progress) / 0.25, 0), 1) : 1)
         // ジェスチャはpositionより前に付ける（後だと画面全体が
         // タッチ判定になって操作系を塞ぐ）
-        .contentShape(Rectangle())
         .onTapGesture {
             // 歌詞表示中は判定を残さない（allowsHitTestingを
             // 最後に付け直した上で、ここでも二重に防ぐ）
@@ -2238,7 +2316,8 @@ struct MusicView: View {
 
     /// 提供元の手動選択。設定順に全提供元を並べ、設定で
     /// OFFのものも手動なら取得できる（その旨を表示）。
-    /// 先頭の「自動」で設定順の取得に戻る
+    /// この曲で取得を試して取れなかった提供元は押せない。
+    /// 先頭の「自動」で設定順の取得に戻る（取り直しもここ）
     private var lyricsProviderPickerView: some View {
         NavigationStack {
             List {
@@ -2250,6 +2329,9 @@ struct MusicView: View {
                             .map { "現在: \($0)" }
                             ?? "設定→歌詞の取得順で取得"
                         : "設定→歌詞の取得順で取得"
+                    Section("歌詞の誤差調整") {
+                        lyricsOffsetRow(track)
+                    }
                     Section {
                         Button {
                             selectLyricsProvider(nil, track: track)
@@ -2258,13 +2340,19 @@ struct MusicView: View {
                                 name: "自動（設定順）",
                                 detail: autoDetail,
                                 selected: manual == nil,
-                                displayed: false)
+                                displayed: false,
+                                loading: manual == nil
+                                    && lyricsLoadingID == track.id)
                         }
                         .listRowBackground(Color.black)
                     }
                     Section("提供元") {
                         ForEach(Settings.lyricsProviderOrder) {
                             provider in
+                            let unavailable =
+                                lyricsUnavailableProviders[track.id]?
+                                    .contains(provider) == true
+                                && displayed != provider
                             Button {
                                 selectLyricsProvider(provider,
                                                      track: track)
@@ -2275,11 +2363,19 @@ struct MusicView: View {
                                         + (Settings
                                             .disabledLyricsProviders
                                             .contains(provider)
-                                           ? "・設定OFF" : ""),
+                                           ? "・設定OFF" : "")
+                                        + (unavailable
+                                           ? "・取得できませんでした"
+                                           : ""),
                                     selected: manual == provider,
                                     displayed: manual == nil
-                                        && displayed == provider)
+                                        && displayed == provider,
+                                    unavailable: unavailable,
+                                    loading: manual == provider
+                                        && lyricsLoadingID
+                                            == track.id)
                             }
+                            .disabled(unavailable)
                             .listRowBackground(Color.black)
                         }
                     }
@@ -2307,17 +2403,100 @@ struct MusicView: View {
         .presentationDragIndicator(.visible)
     }
 
+    /// 提供元シート最上層の誤差調整。±0.1秒ずつ、
+    /// 正で歌詞を早め、負で遅らせる。曲ごとに保存する
+    private func lyricsOffsetRow(_ track: VideoItem) -> some View {
+        let offset = lyricsOffsets[track.id] ?? 0
+        let valueText = offset == 0
+            ? "0.0秒"
+            : String(format: "%+.1f秒（%@）", offset,
+                     offset > 0 ? "早める" : "遅らせる")
+        return HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("タイミング").foregroundColor(.white)
+                Text("同期歌詞のずれを直す")
+                    .font(.caption).foregroundColor(.gray)
+            }
+            Spacer()
+            Button {
+                adjustLyricsOffset(track, by: -0.1)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(offset <= -10
+                                     ? .gray : .white)
+            }
+            .buttonStyle(.borderless)
+            .disabled(offset <= -10)
+            .accessibilityLabel("歌詞を0.1秒遅らせる")
+            Text(valueText)
+                .font(.body.monospacedDigit())
+                .foregroundColor(.white)
+                .frame(minWidth: 92)
+            Button {
+                adjustLyricsOffset(track, by: 0.1)
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(offset >= 10
+                                     ? .gray : .white)
+            }
+            .buttonStyle(.borderless)
+            .disabled(offset >= 10)
+            .accessibilityLabel("歌詞を0.1秒早める")
+        }
+        .listRowBackground(Color.black)
+    }
+
+    private func adjustLyricsOffset(_ track: VideoItem,
+                                    by delta: Double) {
+        // 0.1刻みの浮動小数誤差を丸めて±10秒に収める
+        let next = min(max(((lyricsOffsets[track.id] ?? 0)
+                            + delta) * 10).rounded() / 10,
+                       -10), 10)
+        if next == 0 {
+            lyricsOffsets[track.id] = nil
+        } else {
+            lyricsOffsets[track.id] = next
+        }
+        saveLyricsOffsets()
+    }
+
+    private static let lyricsOffsetKey =
+        "ytlite.musicLyricsOffsets"
+
+    private func saveLyricsOffsets() {
+        let excess = lyricsOffsets.count - 300
+        if excess > 0 {
+            for key in Array(lyricsOffsets.keys.prefix(excess)) {
+                lyricsOffsets[key] = nil
+            }
+        }
+        UserDefaults.standard.set(lyricsOffsets,
+                                  forKey: Self.lyricsOffsetKey)
+    }
+
     private func lyricsProviderRow(name: String, detail: String,
                                    selected: Bool,
-                                   displayed: Bool) -> some View {
+                                   displayed: Bool,
+                                   unavailable: Bool = false,
+                                   loading: Bool = false)
+        -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).foregroundColor(.white)
+                Text(name)
+                    .foregroundColor(unavailable ? .gray : .white)
                 Text(detail)
                     .font(.caption).foregroundColor(.gray)
             }
             Spacer()
-            if displayed {
+            if loading {
+                // シートは取得できた時だけ閉じるため、
+                // 待ち時間はここで分かるようにする
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.gray)
+            } else if displayed {
                 Text("表示中")
                     .font(.caption).foregroundColor(.gray)
             }
@@ -2327,23 +2506,38 @@ struct MusicView: View {
                     .foregroundColor(YTColor.red)
             }
         }
+        .opacity(unavailable ? 0.45 : 1)
         .contentShape(Rectangle())
     }
 
     /// 提供元を手動で切り替える（nilで自動に戻す）。
     /// 選択は曲ごとに保存し、次に聴く時もその提供元で取る。
-    /// 切り替え先で見つからなければ今の歌詞を残して知らせる
+    /// シートは押しただけでは閉じず、取得できた時だけ
+    /// 閉じる（loadLyrics側で閉じる）。失敗したら開いた
+    /// ままにして、別の提供元を選び直せるようにする
     private func selectLyricsProvider(_ provider: LyricsProvider?,
                                       track: VideoItem) {
-        showLyricsProviderPicker = false
+        // 取得できなかった提供元は押せない（ボタン側でも
+        // 無効化しているが、表示が古い場合の保険）
+        if let provider,
+           lyricsUnavailableProviders[track.id]?
+               .contains(provider) == true,
+           lyricsCache[track.id]?.provider != provider {
+            return
+        }
         let manual = manualLyricsProviders[track.id]
         if provider == manual {
-            // 同じ選択の再タップは取り直さない。ただし
-            // 取得失敗のままなら再試行する
-            if lyricsCache[track.id] != nil
-                || lyricsLoadingID == track.id {
+            if lyricsLoadingID == track.id {
+                // 取得中なら結果を待つ。成功したら閉じる
+                state.lyricsPickerPendingTrackID = track.id
                 return
             }
+            if lyricsCache[track.id] != nil {
+                // 同じ選択で取得済みなら取り直さず閉じる
+                showLyricsProviderPicker = false
+                return
+            }
+            // 取得失敗のままなら再試行する（下へ落ちる）
         }
         if let provider {
             manualLyricsProviders[track.id] = provider
@@ -2352,6 +2546,7 @@ struct MusicView: View {
         }
         saveManualLyricsProviders()
         lyricsFailedIDs.remove(track.id)
+        state.lyricsPickerPendingTrackID = track.id
         loadLyrics(track, force: true)
     }
 
@@ -2378,7 +2573,8 @@ struct MusicView: View {
         if let lyrics = lyricsCache[track.id],
            !lyrics.lines.isEmpty {
             SyncedLyricsView(player: player, lines: lyrics.lines,
-                             footer: lyrics.footer)
+                             footer: lyrics.footer,
+                             offset: lyricsOffsets[track.id] ?? 0)
                 .frame(maxHeight: .infinity)
         } else if let lyrics = lyricsCache[track.id] {
             ScrollView {
@@ -2568,6 +2764,9 @@ struct MusicView: View {
             ?? [:]
         manualLyricsProviders = savedProviders.compactMapValues(
             LyricsProvider.init(rawValue:))
+        lyricsOffsets = UserDefaults.standard.dictionary(
+            forKey: Self.lyricsOffsetKey) as? [String: Double]
+            ?? [:]
         UserDefaults.standard.removeObject(
             forKey: "ytlite.musicRecentTracks")
     }
@@ -2631,6 +2830,7 @@ struct MusicView: View {
             state.lyricsSettingsSignature = signature
             lyricsCache = [:]
             lyricsFailedIDs = []
+            lyricsUnavailableProviders = [:]
         }
         guard force || (lyricsCache[id] == nil
               && !lyricsFailedIDs.contains(id)
@@ -2657,19 +2857,39 @@ struct MusicView: View {
         let manual = manualLyricsProviders[id]
         Task {
             let result: MusicLyrics?
+            let unavailable: Set<LyricsProvider>
             if let manual {
                 result = await api.lyrics(
                     provider: manual, track: track,
                     duration: duration,
                     captionTracks: captionTracks)
+                unavailable = result == nil ? [manual] : []
             } else {
-                result = await api.lyrics(
+                let outcome = await api.lyrics(
                     track: track, duration: duration,
                     captionTracks: captionTracks)
+                result = outcome.lyrics
+                unavailable = outcome.unavailable
             }
             // 提供元を続けて切り替えた等で古くなった取得は捨てる
             guard state.lyricsGenerations[id] == generation
             else { return }
+            // 取得できなかった提供元を覚え、手動選択シートで
+            // 押せなくする。自動取得では有効な提供元分を
+            // 今回の結果で置き換える（設定OFFで手動失敗した
+            // 分は残す）。手動取得ではその提供元だけ更新する
+            var knownUnavailable =
+                lyricsUnavailableProviders[id] ?? []
+            if manual == nil {
+                knownUnavailable.subtract(
+                    Settings.enabledLyricsProviders)
+            }
+            knownUnavailable.formUnion(unavailable)
+            if let provider = result?.provider {
+                knownUnavailable.remove(provider)
+            }
+            lyricsUnavailableProviders[id] =
+                knownUnavailable.isEmpty ? nil : knownUnavailable
             if let result {
                 lyricsCache[id] = result
                 lyricsFailedIDs.remove(id)
@@ -2687,6 +2907,16 @@ struct MusicView: View {
                 if let manual {
                     showToast("\(manual.shortName)では"
                               + "歌詞が見つかりませんでした")
+                }
+            }
+            // 提供元シートで選んで取得待ちだった場合は、
+            // 取得できた時だけシートを閉じる。失敗したら
+            // 開いたままにして選び直せるようにする
+            // （取れなかった提供元は上の記録で押せなくなる）
+            if state.lyricsPickerPendingTrackID == id {
+                state.lyricsPickerPendingTrackID = nil
+                if result != nil, currentTrack?.id == id {
+                    showLyricsProviderPicker = false
                 }
             }
             if lyricsLoadingID == id { lyricsLoadingID = nil }
@@ -2843,11 +3073,18 @@ struct MusicView: View {
             // プレイリスト曲キャッシュがあれば解決なしで再生する
             // （playerリクエストも通信も出ない）
             musicCache.touch(video.id)
-            player.loadFile(url: cachedURL, videoID: video.id,
-                            audioOnly: true)
+            player.loadFile(
+                url: cachedURL, videoID: video.id,
+                audioOnly: true,
+                expectedDuration: video.durationSeconds
+                    .map(Double.init) ?? 0)
         } else {
-            // Music再生は音声のみ形式を取得する（映像は取らない）
-            player.load(videoID: video.id, audioOnly: true)
+            // Music再生は音声のみ形式を取得する（映像は取らない）。
+            // 曲情報の実長も渡し、長さ2倍誤認の補正予備にする
+            player.load(
+                videoID: video.id, audioOnly: true,
+                expectedDuration: video.durationSeconds
+                    .map(Double.init) ?? 0)
         }
         // 次曲を先読み（既存の先読み機構を流用。
         // キャッシュ済みの次曲は解決が要らないので先読みしない）
@@ -3287,15 +3524,18 @@ private struct SyncedLyricsView: View {
     @ObservedObject private var clock: PlaybackClock
     let lines: [SyncedLyricLine]
     let footer: String?
+    /// 誤差調整（秒）。正で歌詞を早める
+    let offset: Double
     /// 手動スクロール直後は自動スクロールを止める（秒）
     @State private var manualScrollAt: Date?
 
     init(player: PlayerController, lines: [SyncedLyricLine],
-         footer: String?) {
+         footer: String?, offset: Double) {
         self.player = player
         _clock = ObservedObject(wrappedValue: player.clock)
         self.lines = lines
         self.footer = footer
+        self.offset = offset
     }
 
     private var currentIndex: Int {
@@ -3304,7 +3544,7 @@ private struct SyncedLyricsView: View {
         var hi = lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if lines[mid].time <= clock.currentTime {
+            if lines[mid].time <= clock.currentTime + offset {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -3324,10 +3564,10 @@ private struct SyncedLyricsView: View {
                                 KaraokeLyricLineView(
                                     player: player,
                                     text: line.text,
-                                    start: line.time,
-                                    end: line.id + 1 < lines.count
+                                    start: line.time - offset,
+                                    end: (line.id + 1 < lines.count
                                         ? lines[line.id + 1].time
-                                        : line.time + 4)
+                                        : line.time + 4) - offset)
                             } else {
                                 Text(line.text.isEmpty ? "♪" : line.text)
                                     .font(isCurrent
@@ -3343,7 +3583,8 @@ private struct SyncedLyricsView: View {
                                    alignment: .leading)
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                player.seek(to: line.time)
+                                player.seek(
+                                    to: max(line.time - offset, 0))
                                 if !player.isPlaying { player.play() }
                             }
                             .id(line.id)
@@ -3390,6 +3631,11 @@ private struct KaraokeLyricLineView: View {
     let text: String
     let start: Double
     let end: Double
+    /// 文字と重みの累積は行ごとに一度だけ求める。
+    /// 30fpsの再描画で毎回配列化・重み付けし直さない
+    private let characters: [Character]
+    private let cumulativeWeights: [Double]
+    private let totalWeight: Double
 
     // 補間アンカー: (メディア時刻, その時点の壁時計, 実速度)
     @State private var anchorMedia: Double = 0
@@ -3403,6 +3649,17 @@ private struct KaraokeLyricLineView: View {
         self.text = text
         self.start = start
         self.end = end
+        let characters = Array(text)
+        var cumulative: [Double] = []
+        cumulative.reserveCapacity(characters.count)
+        var running = 0.0
+        for character in characters {
+            running += Self.weight(of: character)
+            cumulative.append(running)
+        }
+        self.characters = characters
+        self.cumulativeWeights = cumulative
+        self.totalWeight = running
     }
 
     var body: some View {
@@ -3456,34 +3713,54 @@ private struct KaraokeLyricLineView: View {
     }
 
     private func attributed(at now: Double) -> AttributedString {
-        let characters = Array(text)
-        let weights = characters.map { Self.weight(of: $0) }
-        let total = weights.reduce(0, +)
-        guard total > 0 else { return AttributedString(text) }
+        guard totalWeight > 0 else { return AttributedString(text) }
         // 次行まで間奏等で長く空く行は、文字数から見た上限で
         // 歌い終わらせる（無音区間を色が這い続けないように）。
         // 上限より短い行は次行開始までの実時間で割る
         let span = max(end - start, 0.1)
-        let duration = min(span, max(1.2, total * 0.4))
+        let duration = min(span, max(1.2, totalWeight * 0.4))
         let progress = min(max((now - start) / duration, 0), 1)
-        let filled = progress * total
-        var result = AttributedString()
-        var cursor = 0.0
-        for (character, weight) in zip(characters, weights) {
-            let next = cursor + weight
-            let opacity: Double
-            if next <= filled {
-                opacity = 1
-            } else if cursor >= filled {
-                opacity = 0.45
+        let filled = progress * totalWeight
+        // 色は「歌い終わり=白」「境界の1文字=進んだ分だけ濃く」
+        // 「未了=薄い」の3区間しかない。以前は30fpsで1文字ずつ
+        // AttributedStringを作って連結していたため、行が長いほど
+        // CPU処理が増えていた。境界位置だけ二分探索で求め、
+        // 3区間だけ作る（見た目は従来と同一）
+        var lo = 0
+        var hi = cumulativeWeights.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cumulativeWeights[mid] <= filled {
+                lo = mid + 1
             } else {
-                // 境界の文字は進んだ分だけ濃くして滑らかに繋ぐ
-                opacity = 0.45 + 0.55 * (filled - cursor) / weight
+                hi = mid
             }
-            var segment = AttributedString(String(character))
-            segment.foregroundColor = Color.white.opacity(opacity)
-            result += segment
-            cursor = next
+        }
+        let boundary = lo
+        var result = AttributedString()
+        if boundary > 0 {
+            var sung = AttributedString(
+                String(characters[..<boundary]))
+            sung.foregroundColor = Color.white
+            result += sung
+        }
+        if boundary < characters.count {
+            let cursor = boundary > 0
+                ? cumulativeWeights[boundary - 1] : 0
+            let weight = cumulativeWeights[boundary] - cursor
+            let opacity = weight > 0
+                ? 0.45 + 0.55 * (filled - cursor) / weight
+                : 0.45
+            var current = AttributedString(
+                String(characters[boundary]))
+            current.foregroundColor = Color.white.opacity(opacity)
+            result += current
+        }
+        if boundary + 1 < characters.count {
+            var rest = AttributedString(
+                String(characters[(boundary + 1)...]))
+            rest.foregroundColor = Color.white.opacity(0.45)
+            result += rest
         }
         return result
     }
@@ -3596,16 +3873,24 @@ struct MusicAPI {
     /// 並行に問い合わせ、同期歌詞があればその中で最上位の
     /// ものを採用する。プレーンしか無ければ候補として
     /// 保持し、後の提供元で同期が見つかればそちらを優先
-    /// する（プレーン同士は最上位を採用）
+    /// する（プレーン同士は最上位を採用）。
+    /// unavailableは試して取得できなかった提供元（手動選択
+    /// シートで押せなくする）。成功して下位を試していない
+    /// 提供元は含めない
     func lyrics(track: VideoItem, duration: Double,
                 captionTracks: [InnerTube.CaptionTrackInfo] = [])
-        async -> MusicLyrics? {
+        async -> (lyrics: MusicLyrics?,
+                  unavailable: Set<LyricsProvider>) {
         let providers = Settings.enabledLyricsProviders
-        guard !providers.isEmpty else { return nil }
+        guard !providers.isEmpty else { return (nil, []) }
         let candidates = Self.titleArtistCandidates(track: track)
         guard let primary = candidates.first else {
             // 曲名・アーティストが引けない時は、検索不要な
-            // 字幕と公式だけを設定順に試す
+            // 字幕と公式だけを設定順に試す。検索が要る提供元は
+            // この曲では取得できないためunavailableに入れる
+            var unavailable = Set(providers.filter {
+                $0 != .youtubeCaptions && $0 != .official
+            })
             for provider in providers
             where provider == .youtubeCaptions
                 || provider == .official {
@@ -3613,16 +3898,18 @@ struct MusicAPI {
                     provider: provider, query: nil, track: track,
                     duration: duration,
                     captionTracks: captionTracks) {
-                    return hit
+                    return (hit, unavailable)
                 }
+                unavailable.insert(provider)
             }
-            return nil
+            return (nil, unavailable)
         }
         let query = LyricsQuery(title: primary.0,
                                 artist: primary.1,
                                 duration: duration,
                                 videoID: track.id)
         var plainCandidate: MusicLyrics?
+        var unavailable: Set<LyricsProvider> = []
         var index = 0
         while index < providers.count {
             let batch = Array(providers[index..<min(index + 4,
@@ -3634,12 +3921,16 @@ struct MusicAPI {
                     duration: duration,
                     captionTracks: captionTracks) }
             })
+            unavailable.formUnion(
+                outcome.failed.map { batch[$0] })
             if plainCandidate == nil {
                 plainCandidate = outcome.plain
             }
-            if let hit = outcome.synced { return hit }
+            if let hit = outcome.synced {
+                return (hit, unavailable)
+            }
         }
-        return plainCandidate
+        return (plainCandidate, unavailable)
     }
 
     /// 提供元を1件だけ指定して取得する（再生画面上部の

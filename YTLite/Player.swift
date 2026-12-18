@@ -44,6 +44,24 @@ final class PlayerController: ObservableObject {
         set { clock.currentTime = newValue }
     }
     @Published var duration: Double = 0
+    /// Music音声のみ形式の実長（秒、0=不明）。
+    /// この形式（断片化MP4）はAVPlayerが長さを約2倍に
+    /// 誤認し、曲が終わった後も無音のまま再生し続ける
+    /// ことがあるため、表示長と終端を実長で補正する
+    private var expectedDuration: Double = 0
+    /// load時に曲情報から渡された実長（候補側で取れない時の予備）
+    private var pendingExpectedDuration: Double = 0
+
+    /// AVPlayerが返した長さを実長で補正する。
+    /// 実長の1.5倍を超えていたら2倍誤認とみなして実長を返す
+    private func correctedDuration(_ raw: Double) -> Double {
+        guard raw.isFinite, raw > 0 else { return 0 }
+        if expectedDuration > 0, raw > expectedDuration * 1.5 {
+            return expectedDuration
+        }
+        return raw
+    }
+
     var bufferedFraction: Double {
         get { clock.bufferedFraction }
         set { clock.bufferedFraction = newValue }
@@ -362,6 +380,15 @@ final class PlayerController: ObservableObject {
                 ])
         }
         let item = AVPlayerItem(asset: asset)
+        // 音声のみ形式は長さ2倍誤認で後半が無音再生になる
+        // ため、実長で終端を切る（実長の僅かな切り捨てで
+        // 末尾が欠けないよう0.5秒だけ余裕を持たせる）
+        if attempt.candidate.audioOnlyFormat,
+           let expected = attempt.candidate.expectedDuration,
+           expected > 0 {
+            item.forwardPlaybackEndTime = CMTime(
+                seconds: expected + 0.5, preferredTimescale: 600)
+        }
         // 開始直後は短めにして初回フレームを早くし、再生開始後に
         // 長くして安定させる。1秒まで縮めた回は開始が悪化した
         // （2.7秒→3.38秒）ため3秒へ戻す
@@ -406,7 +433,21 @@ final class PlayerController: ObservableObject {
                 }
                 if let item = self.player.currentItem {
                     let d = item.duration.seconds
-                    let newDuration = d.isFinite ? d : 0
+                    // 音声のみ形式の長さ2倍誤認を実長へ補正する。
+                    // 終端も実長で切らないと、曲の終わりから
+                    // 無音のまま倍の時間まで再生が続いてしまう
+                    // （キャッシュファイル再生はここで切る）
+                    if self.expectedDuration > 0, d.isFinite,
+                       d > self.expectedDuration * 1.5 {
+                        let end = self.expectedDuration + 0.5
+                        let currentEnd =
+                            item.forwardPlaybackEndTime.seconds
+                        if !currentEnd.isFinite || currentEnd > end + 1 {
+                            item.forwardPlaybackEndTime = CMTime(
+                                seconds: end, preferredTimescale: 600)
+                        }
+                    }
+                    let newDuration = self.correctedDuration(d)
                     if newDuration != self.duration {
                         self.duration = newDuration
                     }
@@ -615,9 +656,12 @@ final class PlayerController: ObservableObject {
     }
 
     /// audioOnly=true はMusic再生（音声のみ形式を取得する）。
-    /// 同じ動画でも通常再生と音声のみの切替では読み直す
+    /// 同じ動画でも通常再生と音声のみの切替では読み直す。
+    /// expectedDurationは曲情報側の実長（秒）で、音声のみ
+    /// 形式の長さ2倍誤認を補正する予備に使う
     func load(videoID: String, autoplay: Bool = true,
-              audioOnly: Bool = false) {
+              audioOnly: Bool = false,
+              expectedDuration: Double = 0) {
         if autoplay { activateAudioSessionEarly() }
         guard currentVideoID != videoID
                 || currentAudioOnly != audioOnly else {
@@ -636,6 +680,8 @@ final class PlayerController: ObservableObject {
         errorMessage = nil
         currentTime = 0
         duration = 0
+        self.expectedDuration = 0
+        pendingExpectedDuration = audioOnly ? expectedDuration : 0
         ended = false
         chapters = []
         sponsorSegments = []
@@ -686,6 +732,9 @@ final class PlayerController: ObservableObject {
             trackingCPN = InnerTube.makeCPN()
             currentAttemptProxied = attempt.proxied
             currentStreamCandidate = attempt.candidate
+            self.expectedDuration = attempt.candidate.audioOnlyFormat
+                ? (attempt.candidate.expectedDuration
+                   ?? pendingExpectedDuration) : 0
             streamLoader = standbyLoader
             // アイテムは1つのプレーヤーにしか付けられず、待機側
             // から外して本プレーヤーへ移すと例外で落ちる実機報告が
@@ -705,8 +754,7 @@ final class PlayerController: ObservableObject {
             standbyAttempts = []
             standbyVideoID = nil
             standbyReady = false
-            let d = item.duration.seconds
-            if d.isFinite { duration = d }
+            duration = correctedDuration(item.duration.seconds)
             isLoading = freshItem.status != .readyToPlay
             attach(item: freshItem, attempt: attempt,
                    autoplay: autoplay, generation: generation)
@@ -837,6 +885,16 @@ final class PlayerController: ObservableObject {
         let attempt = attempts[candidateIndex]
         currentAttemptProxied = attempt.proxied
         currentStreamCandidate = attempt.candidate
+        // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
+        // 候補側で実長が取れなければ曲情報側の値を使う
+        expectedDuration = attempt.candidate.audioOnlyFormat
+            ? (attempt.candidate.expectedDuration
+               ?? pendingExpectedDuration) : 0
+        if expectedDuration > 0 {
+            // アイテム準備前から実長を表示する
+            // （2倍の長さが一瞬でも出ないように）
+            duration = expectedDuration
+        }
         let (item, loader) = makeItem(attempt: attempt)
         streamLoader = loader
         attach(item: item, attempt: attempt,
@@ -1091,7 +1149,8 @@ final class PlayerController: ObservableObject {
     /// audioOnly=true はMusicキャッシュ（音声のみ）で、
     /// 同じ曲の通常再生と区別する
     func loadFile(url: URL, videoID: String,
-                  audioOnly: Bool = false) {
+                  audioOnly: Bool = false,
+                  expectedDuration: Double = 0) {
         // ローカル再生はサーバー履歴に送らない
         // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
@@ -1127,7 +1186,12 @@ final class PlayerController: ObservableObject {
         errorMessage = nil
         ended = false
         currentTime = 0
-        duration = 0
+        // キャッシュした音声のみ形式も長さ2倍誤認があり得る。
+        // 曲情報の実長を渡し、表示・終端補正に使う
+        // （終端を切るのは誤認を確認した時だけ。位置監視側）
+        self.expectedDuration = audioOnly ? expectedDuration : 0
+        pendingExpectedDuration = 0
+        duration = self.expectedDuration
         let item = AVPlayerItem(url: url)
         applyQuality(to: item)
         player.replaceCurrentItem(with: item)
@@ -1455,6 +1519,9 @@ final class PlayerController: ObservableObject {
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
         currentAudioOnly = false
+        expectedDuration = 0
+        pendingExpectedDuration = 0
+        duration = 0
         isPlaying = false
         isBuffering = false
         errorMessage = nil
@@ -1514,6 +1581,20 @@ final class PageTransitionState: ObservableObject {
     @Published var miniBaseOffset: CGSize = .zero
 }
 
+/// 全画面回転・上下プル・その他の動画欄の指追従量。
+/// PlaybackSession本体に置くと、ドラッグのたびにセッションを
+/// 購読する全画面（ホーム・Music・動画ページ下部まで）が
+/// 再評価される。実際に枠・不透明度を動かすプレーヤー側だけが
+/// 購読し、補間と移動はSwiftUI/Core Animationの変換に任せる
+@MainActor
+final class FullscreenTransitionState: ObservableObject {
+    @Published var progress: CGFloat = 0
+    @Published var entering = false
+    @Published var startPull: CGFloat = 0
+    @Published var dragOffset: CGFloat = 0
+    @Published var upNextReveal: CGFloat = 0
+}
+
 /// アプリ全体で共有する再生セッション（ミニプレーヤーの要）。
 /// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
 @MainActor
@@ -1522,6 +1603,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     let player = PlayerController()
     /// ミニプレーヤー遷移の進行度（購読範囲を絞るため別オブジェクト）
     let transition = PageTransitionState()
+    /// 全画面回転・プルの進行度（同上）
+    let fullscreenTransition = FullscreenTransitionState()
     /// 弾幕（インライン/全画面で共有するためセッション側に置く）
     let danmaku = DanmakuController()
     @Published var danmakuOn = Settings.danmakuEnabled
@@ -1616,14 +1699,20 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 以前は縦向きかどうかの二値で枠を切り替えていたため、回転の
     /// 途中でレイアウトが跳び、プレーヤーがダイナミックアイランドに
     /// 隠れるくらい上がってから下がり、最後に定位置へワープしていた
-    @Published var fullscreenProgress: CGFloat = 0
+    var fullscreenProgress: CGFloat {
+        get { fullscreenTransition.progress }
+        set { fullscreenTransition.progress = newValue }
+    }
     /// 縦向き時の上部セーフエリア（ステータスバー表示中に記録）。
     /// 全画面中はステータスバー非表示でセーフエリアが変わるため、
     /// その場で測ると着地位置がインライン位置とずれてワープする
     @Published var portraitSafeTop: CGFloat = 0
     /// 縦→横の遷移中か。枠の高さを16:9相当で頭打ちにし、
     /// 映像が枠の中で上下に滑らず一体で拡大するようにする
-    @Published private(set) var fullscreenEntering = false
+    private(set) var fullscreenEntering: Bool {
+        get { fullscreenTransition.entering }
+        set { fullscreenTransition.entering = newValue }
+    }
 
     /// 縦向き・ステータスバー表示中の上部セーフエリアを記録する
     func capturePortraitSafeTop() {
@@ -1634,14 +1723,23 @@ final class PlaybackSession: NSObject, ObservableObject,
         if top > 0 { portraitSafeTop = top }
     }
     /// 上プルから入る時のプル量（開始位置を指の位置に合わせ、跳びを無くす）
-    @Published var fullscreenStartPull: CGFloat = 0
+    var fullscreenStartPull: CGFloat {
+        get { fullscreenTransition.startPull }
+        set { fullscreenTransition.startPull = newValue }
+    }
     /// 全画面で上下プル中の垂直オフセット（横向き座標の下方向が正）。
     /// ドラッグ中は回転させず垂直にだけ指追従し、離してから回転して戻る
     /// （公式方式）。以前はドラッグ中から回転・縮小が進んでいた
-    @Published var fullscreenDragOffset: CGFloat = 0
+    var fullscreenDragOffset: CGFloat {
+        get { fullscreenTransition.dragOffset }
+        set { fullscreenTransition.dragOffset = newValue }
+    }
     /// 「その他の動画」欄の表示量（0〜開き切るまでのドラッグ量）。
     /// 欄は映像の上に半透明で重なる（公式方式）ため枠は縮めない
-    @Published var upNextReveal: CGFloat = 0
+    var upNextReveal: CGFloat {
+        get { fullscreenTransition.upNextReveal }
+        set { fullscreenTransition.upNextReveal = newValue }
+    }
     /// 横全画面⇄縦画面の遷移が始まるたびに増える信号。
     /// 両プレーヤーがこれを受けてコントロール（オーバーレイ）を閉じる。
     /// 解除はisFullscreenがfalseになるのが回転完了後で遅いため、
@@ -2781,6 +2879,9 @@ struct PlayerView: View {
     /// ミニプレーヤー遷移の進行度（セッション全体ではなく
     /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
     @ObservedObject var transition: PageTransitionState
+    /// 全画面プル・その他の動画欄の指追従量（セッション全体ではなく
+    /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
+    @ObservedObject var fullscreenTransition: FullscreenTransitionState
     var onMinimize: (() -> Void)? = nil
     var danmakuEnabled: Binding<Bool>? = nil
     /// インターフェース自体が横向きか（全画面コントロールの
@@ -2875,8 +2976,8 @@ struct PlayerView: View {
     /// 横全画面プル中のオーバーレイ不透明度。横はシークバーも
     /// プレーヤーの中にあるため一緒に消す（縦は枠下端に残す）
     private var fullscreenOverlayPullOpacity: Double {
-        let pullPoints = max(abs(session.fullscreenDragOffset),
-                             session.upNextReveal)
+        let pullPoints = max(abs(fullscreenTransition.dragOffset),
+                             fullscreenTransition.upNextReveal)
         return Double(max(0, 1 - pullPoints / 40))
     }
 
@@ -3122,10 +3223,10 @@ struct PlayerView: View {
             // 「その他の動画」、右上に×、チップ（すべて／おすすめ）、
             // 大きなカードの横スクロールが並ぶ。映像は縮めず
             // 幕の後ろに透けて見える
-            if isFullscreenMode, showUpNext || session.upNextReveal > 0 {
+            if isFullscreenMode, showUpNext || fullscreenTransition.upNextReveal > 0 {
                 GeometryReader { geo in
                     let fraction = min(max(
-                        session.upNextReveal / upNextPanelHeight, 0), 1)
+                        fullscreenTransition.upNextReveal / upNextPanelHeight, 0), 1)
                     ZStack {
                         // 半透明の暗い幕（表示量で濃くなる）。
                         // 欄外タップで閉じる
@@ -3136,7 +3237,7 @@ struct PlayerView: View {
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = false
-                                    session.upNextReveal = 0
+                                    fullscreenTransition.upNextReveal = 0
                                 }
                             }
                         upNextPanel(size: geo.size)
@@ -3162,7 +3263,7 @@ struct PlayerView: View {
                                     upNextDragActive = true
                                 }
                                 let locked = lockedFullscreenDrag(down)
-                                session.upNextReveal = min(
+                                fullscreenTransition.upNextReveal = min(
                                     max(upNextPanelHeight - max(locked, 0), 0),
                                     upNextPanelHeight)
                             }
@@ -3180,7 +3281,7 @@ struct PlayerView: View {
                                 withAnimation(.spring(response: 0.38,
                                                       dampingFraction: 0.86)) {
                                     showUpNext = !close
-                                    session.upNextReveal = close
+                                    fullscreenTransition.upNextReveal = close
                                         ? 0 : upNextPanelHeight
                                 }
                             }
@@ -3378,7 +3479,7 @@ struct PlayerView: View {
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
-                session.upNextReveal = 0
+                fullscreenTransition.upNextReveal = 0
                 if seekBarOpacity < 1 {
                     withAnimation(.easeOut(duration: 0.3)) {
                         seekBarOpacity = 1
@@ -3661,17 +3762,17 @@ struct PlayerView: View {
         let down = lockedFullscreenDrag(rawDown)
         if showUpNext {
             // 欄表示中：下プルで閉じる方向にだけ追従
-            session.upNextReveal = min(
+            fullscreenTransition.upNextReveal = min(
                 max(upNextPanelHeight - max(down, 0), 0),
                 upNextPanelHeight)
             session.updateFullscreenDrag(downAmount: 0)
         } else if down < 0 {
             // 上プル：「その他の動画」欄が指追従で出る
-            session.upNextReveal = min(-down, upNextPanelHeight)
+            fullscreenTransition.upNextReveal = min(-down, upNextPanelHeight)
             session.updateFullscreenDrag(downAmount: 0)
         } else {
             // 下プルで垂直に下がり、離すと回転して縦に戻る
-            session.upNextReveal = 0
+            fullscreenTransition.upNextReveal = 0
             session.updateFullscreenDrag(downAmount: down)
         }
     }
@@ -3689,7 +3790,7 @@ struct PlayerView: View {
             withAnimation(.spring(response: 0.38,
                                   dampingFraction: 0.86)) {
                 showUpNext = !close
-                session.upNextReveal = close ? 0 : upNextPanelHeight
+                fullscreenTransition.upNextReveal = close ? 0 : upNextPanelHeight
             }
             session.updateFullscreenDrag(downAmount: 0)
         } else if down < 0 {
@@ -3698,11 +3799,11 @@ struct PlayerView: View {
             withAnimation(.spring(response: 0.38,
                                   dampingFraction: 0.86)) {
                 showUpNext = open
-                session.upNextReveal = open ? upNextPanelHeight : 0
+                fullscreenTransition.upNextReveal = open ? upNextPanelHeight : 0
             }
             session.updateFullscreenDrag(downAmount: 0)
         } else {
-            session.upNextReveal = 0
+            fullscreenTransition.upNextReveal = 0
             session.finishFullscreenDrag(
                 downAmount: down,
                 // 原点へ戻す勢いで解除しないよう、
@@ -3832,7 +3933,7 @@ struct PlayerView: View {
                     withAnimation(.spring(response: 0.38,
                                           dampingFraction: 0.86)) {
                         showUpNext = false
-                        session.upNextReveal = 0
+                        fullscreenTransition.upNextReveal = 0
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -3993,7 +4094,7 @@ struct PlayerView: View {
         withAnimation(.spring(response: 0.38,
                               dampingFraction: 0.86)) {
             showUpNext = false
-            session.upNextReveal = 0
+            fullscreenTransition.upNextReveal = 0
         }
         // 全画面のまま次の動画へ切り替え
         session.open(next)

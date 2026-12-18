@@ -6,6 +6,14 @@ struct DanmakuComment: Identifiable {
     let id = UUID()
     var time: Double // 動画内の秒
     var text: String
+    /// 移動距離の概算用。毎フレームtext.countを数え直さない
+    let characterCount: Int
+
+    init(time: Double, text: String) {
+        self.time = time
+        self.text = text
+        self.characterCount = text.count
+    }
 }
 
 @MainActor
@@ -117,16 +125,18 @@ struct DanmakuOverlayView: View {
                 let now = interpolatedTime(at: context.date)
                 ZStack(alignment: .topLeading) {
                     ForEach(activeComments(at: now), id: \.comment.id) { item in
-                        Text(item.comment.text)
-                            .font(.system(size: clampedFontSize, weight: .bold))
-                            .foregroundColor(.white)
-                            .shadow(color: .black, radius: 1.5, x: 1, y: 1)
-                            .lineLimit(1)
-                            .fixedSize()
+                        // テキスト＋影は一度だけラスタライズし、
+                        // 毎フレームはoffsetの変換だけにする。
+                        // 影付きTextをそのまま動かすと、移動の
+                        // たびに文字と影の描画がCPU側で走る
+                        DanmakuTextView(text: item.comment.text,
+                                        fontSize: clampedFontSize)
+                            .equatable()
                             .opacity(clampedOpacity)
-                            .offset(x: xPosition(for: item, width: geo.size.width),
+                            .offset(x: xPosition(for: item,
+                                                 width: geo.size.width) - 4,
                                     y: CGFloat(item.lane)
-                                        * CGFloat(clampedFontSize + 7) + 6)
+                                        * CGFloat(clampedFontSize + 7) + 3)
                     }
                 }
             }
@@ -208,9 +218,31 @@ struct DanmakuOverlayView: View {
 
     private func xPosition(for item: Active, width: CGFloat) -> CGFloat {
         // 右端の外から左端の外へ等速移動（文字幅は概算）
-        let textWidth = CGFloat(item.comment.text.count)
+        let textWidth = CGFloat(item.comment.characterCount)
             * CGFloat(clampedFontSize + 1)
         let total = width + textWidth
         return width - total * CGFloat(item.progress)
+    }
+}
+
+/// 弾幕1件分のテキスト。drawingGroupでMetal側のオフスクリーン
+/// 画像に一度だけ描き、以降の移動はその画像の変換だけになる。
+/// Equatableにして、TimelineViewの再評価でも本文・文字サイズが
+/// 同じ間は作り直さない。余白は影が画像の端で切れない分で、
+/// 配置側で同じ分だけ戻して従来の位置に合わせる
+private struct DanmakuTextView: View, Equatable {
+    let text: String
+    let fontSize: Double
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: fontSize, weight: .bold))
+            .foregroundColor(.white)
+            .shadow(color: .black, radius: 1.5, x: 1, y: 1)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .drawingGroup()
     }
 }
