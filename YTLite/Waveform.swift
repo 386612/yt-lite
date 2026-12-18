@@ -142,8 +142,7 @@ final class WaveformAnalyzer: ObservableObject {
             },
             finalize: { _ in },
             prepare: { tap, _, format in
-                guard let storage =
-                    MTAudioProcessingTapGetStorage(tap) else { return }
+                let storage = MTAudioProcessingTapGetStorage(tap)
                 let analyzer = Unmanaged<WaveformAnalyzer>
                     .fromOpaque(storage).takeUnretainedValue()
                 analyzer.prepare(format: format.pointee)
@@ -160,10 +159,8 @@ final class WaveformAnalyzer: ObservableObject {
                     &outFlags, &timeRange, &framesOut)
                 numberFramesOut.pointee = framesOut
                 flagsOut.pointee = outFlags
-                guard status == noErr, framesOut > 0,
-                      let storage =
-                        MTAudioProcessingTapGetStorage(tap)
-                else { return }
+                guard status == noErr, framesOut > 0 else { return }
+                let storage = MTAudioProcessingTapGetStorage(tap)
                 let analyzer = Unmanaged<WaveformAnalyzer>
                     .fromOpaque(storage).takeUnretainedValue()
                 analyzer.process(bufferList: bufferListInOut,
