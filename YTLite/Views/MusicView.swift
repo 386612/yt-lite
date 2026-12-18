@@ -491,9 +491,16 @@ struct MusicView: View {
                    fullArtworkFrame != .zero {
                     CircularWaveformView(
                         style: waveformStyle,
-                        color: waveformColor(track))
-                        .frame(width: fullArtworkFrame.width * 1.27,
-                               height: fullArtworkFrame.width * 1.27)
+                        color: waveformColor(track),
+                        // 閉じている間は60fps描画を止める
+                        isActive: nowPlayingProgress > 0.55)
+                        // アートワークを小さくした分、波形の
+                        // 外側の広がりは従来と同程度に保つ
+                        // （268×1.42≒381）。内側に隙間ができ、
+                        // 膜の内側の波やパーティクルが
+                        // アートワークに隠れず見える
+                        .frame(width: fullArtworkFrame.width * 1.42,
+                               height: fullArtworkFrame.width * 1.42)
                         .position(x: fullArtworkFrame.midX,
                                   y: fullArtworkFrame.midY)
                         .opacity(min(max(
@@ -1918,8 +1925,9 @@ struct MusicView: View {
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
                 // 波形表示中は周りの棒／膜が画面からはみ出さない
-                // ようアートワークを少し小さくする
-                .frame(maxWidth: waveformStyle == .off ? 340 : 300)
+                // ようアートワークを少し小さくする。膜の内側の
+                // 波が見えるよう、波形の内側との間に隙間を取る
+                .frame(maxWidth: waveformStyle == .off ? 340 : 268)
                 .animation(.easeInOut(duration: 0.3),
                            value: waveformStyle)
                 .cornerRadius(16)

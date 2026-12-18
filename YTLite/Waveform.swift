@@ -24,7 +24,11 @@ enum MusicWaveformStyle: Int, CaseIterable {
 /// 再生中の音声をMTAudioProcessingTapで横取りし、vDSPのFFTで
 /// 64帯域のレベルに変換する。音声自体はそのまま通す。
 /// 解析は512サンプルごと（約86〜94回/秒、1024点FFTを
-/// 半分重ねる）、表示への通知は約60fpsに間引く（棒・膜とも）。
+/// 半分重ねる）。ただし音声タップのコールバックは塊で
+/// 届くため、表示への通知は実効約20回/秒しか来ず、その
+/// まま描くと体感20fpsになる（実機報告）。表示側で
+/// 前回値から最新値へ補間し、60fpsで描き直して滑らかに
+/// 見せる（棒・膜とも）。
 /// FFT自体は軽く、常時回しても負荷は小さい
 /// （実機未実測）。
 /// HLS再生ではタップにサンプルが来ないことがあり、その場合は
@@ -39,9 +43,21 @@ final class WaveformAnalyzer: ObservableObject {
     private static let hopSize = 512
     private static let log2n: vDSP_Length = 10
 
-    /// 帯域ごとのレベル0〜1（低音→高音）
+    /// 帯域ごとのレベル0〜1（低音→高音）。解析結果の
+    /// 最新値で、表示はinterpolatedLevels(at:)の補間値を使う
     @Published private(set) var levels: [Float] =
         Array(repeating: 0, count: bandCount)
+
+    // 表示補間用（メインスレッドでのみ触る）。新しい解析値が
+    // 来たら、その時点の表示値から最新値へ、直前の更新間隔
+    // （約46ms想定）をかけて線形に移す
+    private var displayFrom: [Float] =
+        Array(repeating: 0, count: bandCount)
+    private var displayTo: [Float] =
+        Array(repeating: 0, count: bandCount)
+    private var displayStart: Date?
+    private var displayDuration: TimeInterval = 0.05
+    private var lastPublishAt: Date?
 
     private(set) var isEnabled = false
     private weak var attachedItem: AVPlayerItem?
@@ -69,6 +85,38 @@ final class WaveformAnalyzer: ObservableObject {
     }()
 
     private init() {}
+
+    /// 解析結果を公開し、表示補間の目標にする（メイン
+    /// スレッドから呼ぶ）。補間時間は直前の更新間隔に
+    /// 合わせるので、次が来る頃にちょうど最新値へ届く。
+    /// 間隔が極端な時は16〜80msに丸める
+    private func publishLevels(_ newLevels: [Float]) {
+        let now = Date()
+        displayFrom = interpolatedLevels(at: now)
+        if let lastPublishAt {
+            displayDuration = min(
+                max(now.timeIntervalSince(lastPublishAt),
+                    1.0 / 60.0),
+                0.08)
+        }
+        displayTo = newLevels
+        displayStart = now
+        lastPublishAt = now
+        levels = newLevels
+    }
+
+    /// 指定時刻の表示用レベル。前回値→最新値を線形補間する。
+    /// 補間が終わっていれば最新値をそのまま返す
+    func interpolatedLevels(at date: Date) -> [Float] {
+        guard let displayStart else { return displayTo }
+        let progress = date.timeIntervalSince(displayStart)
+            / displayDuration
+        guard progress < 1 else { return displayTo }
+        let fraction = Float(max(progress, 0))
+        return zip(displayFrom, displayTo).map {
+            $0 + ($1 - $0) * fraction
+        }
+    }
 
     /// 表示ON/OFF。OFFにしたらタップを外して解析を止める
     func setEnabled(_ enabled: Bool, currentItem: AVPlayerItem?) {
@@ -117,7 +165,8 @@ final class WaveformAnalyzer: ObservableObject {
         pending.removeAll()
         smoothed = Array(repeating: 0, count: Self.bandCount)
         lock.unlock()
-        levels = Array(repeating: 0, count: Self.bandCount)
+        publishLevels(
+            Array(repeating: 0, count: Self.bandCount))
     }
 
     /// 一時停止時はタップにサンプルが来なくなるため、
@@ -132,7 +181,7 @@ final class WaveformAnalyzer: ObservableObject {
                 self.smoothed = self.smoothed.map { $0 * 0.82 }
                 let current = self.smoothed
                 self.lock.unlock()
-                self.levels = current
+                self.publishLevels(current)
             }
         }
     }
@@ -303,7 +352,7 @@ final class WaveformAnalyzer: ObservableObject {
         lastPublish = now
         let current = smoothed
         DispatchQueue.main.async { [weak self] in
-            self?.levels = current
+            self?.publishLevels(current)
         }
     }
 }
@@ -317,14 +366,44 @@ struct CircularWaveformView: View {
     @ObservedObject private var analyzer = WaveformAnalyzer.shared
     let style: MusicWaveformStyle
     var color: Color = .white
+    /// 再生画面が開いている時だけ60fpsで描き直す。
+    /// 閉じている間（透明）まで回すと無駄な負荷になる
+    var isActive = true
 
     var body: some View {
+        Group {
+            if isActive {
+                // 解析更新は約20回/秒しか来ないため、表示
+                // リフレッシュごとに補間値を描いて60fpsに
+                // 見せる
+                TimelineView(
+                    .animation(minimumInterval: 1.0 / 60.0)
+                ) { timeline in
+                    waveformCanvas(
+                        levels: analyzer.interpolatedLevels(
+                            at: timeline.date),
+                        date: timeline.date)
+                }
+            } else {
+                waveformCanvas(levels: analyzer.levels,
+                               date: Date())
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func waveformCanvas(levels: [Float],
+                                date: Date) -> some View {
         Canvas { context, size in
             let center = CGPoint(x: size.width / 2,
                                  y: size.height / 2)
-            let baseRadius = min(size.width, size.height) * 0.40
-            let maxReach = min(size.width, size.height) * 0.085
-            let levels = analyzer.levels
+            // アートワーク（波形枠の約0.70倍、半径は枠の
+            // 約0.35倍）より内側の波の限界を外に置き、
+            // 膜の内側の波やパーティクルが見える隙間を取る。
+            // 空いた分で棒の最長も従来より長くする
+            // （最大到達半径は枠の約0.48倍で、枠内に収まる）
+            let baseRadius = min(size.width, size.height) * 0.375
+            let maxReach = min(size.width, size.height) * 0.105
             switch style {
             case .off:
                 break
@@ -353,35 +432,34 @@ struct CircularWaveformView: View {
                                            lineCap: .round))
                 }
             case .membrane:
-                // NCS風: 左右対称にし（低音が上、高音が下）、
-                // 膜全体が低音で脈打ち、外側へだけ波打つ。
-                // 単純な滑らかな円にならないよう、帯域の山谷を
-                // ほぼそのまま残し（平滑化は最小限）、帯域を
-                // ずらした波を重ねて細かい凹凸を作る。さらに
-                // ずらし量の違う輪を内側に2枚重ね、波同士が
-                // 交差して複雑に揺れて見えるようにする。
-                // 発光は太い線を薄く重ねて作る（ぼかしより軽い）
+                // NCSのオーディオスペクトラム風（凌提示GIF）:
+                // 外側はほぼ固定の発光する円の縁、内側の縁が
+                // 波打って膜の厚みが場所ごとに変わる液体状の輪。
+                // 低音で輪全体が膨らみ、内側に位相のずれた波を
+                // 重ねて立体感を出し、輪の内側と外側に音で散る
+                // パーティクルを置く。中心は円形アートワークが
+                // 覆うため、波はアートワークの外側で見える範囲
+                // （baseRadius〜外縁）に収める
                 guard levels.count > 2 else { break }
-                // 平滑化はごく弱く（山谷を潰さない）
+                // GIFの波は棘ではなく滑らかな大きなうねりなので
+                // 平滑化は強めに
                 var smoothed: [Float] = []
                 for index in levels.indices {
-                    let prev = levels[(index + levels.count - 1)
-                                      % levels.count]
-                    let next = levels[(index + 1) % levels.count]
-                    smoothed.append(prev * 0.12
-                                    + levels[index] * 0.76
-                                    + next * 0.12)
+                    let count = levels.count
+                    smoothed.append(
+                        levels[(index + count - 2) % count] * 0.08
+                        + levels[(index + count - 1) % count] * 0.18
+                        + levels[index] * 0.48
+                        + levels[(index + 1) % count] * 0.18
+                        + levels[(index + 2) % count] * 0.08)
                 }
-                // 低音の平均で膜全体を脈打たせる。中音でも
-                // わずかに膨らませ、単調な脈動にしない
                 let bass = smoothed.prefix(8).reduce(0, +) / 8
                 let mid = smoothed[8..<24].reduce(0, +) / 16
-                let pulsedBase = baseRadius
-                    * (1 + CGFloat(bass) * 0.045
-                       + CGFloat(mid) * 0.012)
-                // distance 0（上）〜1（下）で帯域を引く。
-                // shift分ずらして折り返すと、同じスペクトラム
-                // から位相の違う波が作れる
+                // 膨らむ動き: 低音で外縁ごと膨らむ
+                let outerRadius = (baseRadius + maxReach * 0.92)
+                    * (1 + CGFloat(bass) * 0.028
+                       + CGFloat(mid) * 0.008)
+                let innerLimit = baseRadius + 2
                 func bandLevel(distance: Double,
                                shift: Double) -> Float {
                     var shifted = distance + shift
@@ -397,12 +475,28 @@ struct CircularWaveformView: View {
                     return smoothed[lower] * (1 - blend)
                         + smoothed[upper] * blend
                 }
-                func membranePath(reachScale: CGFloat,
-                                  shift: Double,
-                                  detail: CGFloat,
-                                  spiky: Bool) -> Path {
-                    // 点を増やして帯域ごとの山谷を拾う
-                    let pointCount = 256
+                // 内側の縁の半径。レベルが高い所ほど内側へ
+                // 膨らんで膜が厚くなる。ずらした波を重ねて
+                // うねりを複雑にする
+                func innerRadius(fraction: Double,
+                                 shift: Double,
+                                 reach: CGFloat) -> CGFloat {
+                    let distance = min(fraction, 1 - fraction) * 2
+                    let level = bandLevel(distance: distance,
+                                          shift: shift) * 0.62
+                        + bandLevel(distance: distance,
+                                    shift: shift + 0.31) * 0.23
+                        + bandLevel(distance: distance,
+                                    shift: shift - 0.17) * 0.15
+                    let shaped = pow(min(max(level, 0), 1), 0.8)
+                    let radius = outerRadius
+                        - maxReach * 0.18
+                        - CGFloat(shaped) * maxReach * reach
+                    return max(radius, innerLimit)
+                }
+                func wavyPath(shift: Double,
+                              reach: CGFloat) -> Path {
+                    let pointCount = 192
                     var points: [CGPoint] = []
                     points.reserveCapacity(pointCount)
                     for index in 0..<pointCount {
@@ -410,37 +504,9 @@ struct CircularWaveformView: View {
                             / Double(pointCount)
                         let angle = -Double.pi / 2
                             + fraction * 2 * Double.pi
-                        // 上を0、下を1として左右対称に帯域を引く
-                        let distance = min(fraction, 1 - fraction)
-                            * 2
-                        let main = bandLevel(distance: distance,
-                                             shift: shift)
-                        // 帯域を大きくずらした波と、逆向きに
-                        // ずらした波を薄く重ね、1本の波では
-                        // 出ない細かい揺れを作る
-                        let overlayA = bandLevel(
-                            distance: distance,
-                            shift: shift + 0.31)
-                        let overlayB = bandLevel(
-                            distance: distance,
-                            shift: shift - 0.17)
-                        var level = main * 0.62
-                            + overlayA * 0.23
-                            + overlayB * 0.15
-                        // 隣帯域との差を強調して棘っぽい
-                        // 山谷を立てる（detail分だけ）
-                        let neighbor = bandLevel(
-                            distance: distance,
-                            shift: shift + 2.0
-                                / Double(smoothed.count))
-                        level += (main - neighbor)
-                            * Float(detail)
-                        level = min(max(level, 0), 1)
-                        // 小さい波も見えるよう持ち上げる
-                        let shaped = pow(level, 0.82)
-                        let radius = pulsedBase
-                            + CGFloat(shaped)
-                            * maxReach * reachScale
+                        let radius = innerRadius(
+                            fraction: fraction, shift: shift,
+                            reach: reach)
                         points.append(CGPoint(
                             x: center.x
                                 + CGFloat(cos(angle)) * radius,
@@ -448,88 +514,150 @@ struct CircularWaveformView: View {
                                 + CGFloat(sin(angle)) * radius))
                     }
                     var path = Path()
-                    if spiky {
-                        // 外側の縁は直線でつないで山谷を
-                        // 丸めない（NCSの棘っぽさ）
-                        path.move(to: points[0])
-                        for point in points.dropFirst() {
-                            path.addLine(to: point)
+                    for index in points.indices {
+                        let current = points[index]
+                        let next = points[(index + 1)
+                                          % points.count]
+                        let midPoint = CGPoint(
+                            x: (current.x + next.x) / 2,
+                            y: (current.y + next.y) / 2)
+                        if index == 0 {
+                            path.move(to: midPoint)
+                        } else {
+                            path.addQuadCurve(to: midPoint,
+                                              control: current)
                         }
-                        path.closeSubpath()
-                    } else {
-                        for index in points.indices {
-                            let current = points[index]
-                            let next = points[(index + 1)
-                                              % points.count]
-                            let mid = CGPoint(
-                                x: (current.x + next.x) / 2,
-                                y: (current.y + next.y) / 2)
-                            if index == 0 {
-                                path.move(to: mid)
-                            } else {
-                                path.addQuadCurve(to: mid,
-                                                  control: current)
-                            }
-                        }
-                        let first = points[0]
-                        let second = points[1]
-                        path.addQuadCurve(
-                            to: CGPoint(
-                                x: (first.x + second.x) / 2,
-                                y: (first.y + second.y) / 2),
-                            control: first)
-                        path.closeSubpath()
                     }
+                    let first = points[0]
+                    let second = points[1]
+                    path.addQuadCurve(
+                        to: CGPoint(
+                            x: (first.x + second.x) / 2,
+                            y: (first.y + second.y) / 2),
+                        control: first)
+                    path.closeSubpath()
                     return path
                 }
-                let path = membranePath(reachScale: 1.12,
-                                        shift: 0,
-                                        detail: 0.55,
-                                        spiky: true)
-                // 発光（外側ほど薄く太く）
-                context.stroke(
-                    path,
-                    with: .color(color.opacity(0.10)),
-                    style: StrokeStyle(lineWidth: 12,
-                                       lineJoin: .round))
-                context.stroke(
-                    path,
-                    with: .color(color.opacity(0.18)),
-                    style: StrokeStyle(lineWidth: 6,
-                                       lineJoin: .round))
-                // 中心が濃く縁で薄れる塗り
+                let outerPath = Path(ellipseIn: CGRect(
+                    x: center.x - outerRadius,
+                    y: center.y - outerRadius,
+                    width: outerRadius * 2,
+                    height: outerRadius * 2))
+                let innerPath = wavyPath(shift: 0, reach: 0.78)
+                // 膜本体: 外円と内側の波の間を塗る。外縁側が
+                // 明るく内側へ薄れる放射グラデーションで
+                // 立体感を出す
+                var membrane = outerPath
+                membrane.addPath(innerPath)
                 context.fill(
-                    path,
+                    membrane,
                     with: .radialGradient(
                         Gradient(colors: [
-                            color.opacity(0.38),
-                            color.opacity(0.10),
+                            color.opacity(0.16),
+                            color.opacity(0.55),
+                            color.opacity(0.95),
                         ]),
                         center: center,
-                        startRadius: pulsedBase * 0.55,
-                        endRadius: pulsedBase + maxReach))
-                // 内側の残響の輪。ずらし量を変えて外側の波と
-                // 交差させ、複雑に揺れて見せる
+                        startRadius: innerLimit,
+                        endRadius: outerRadius),
+                    style: FillStyle(eoFill: true))
+                // 内側の波の残響を2枚、位相をずらして重ねる
                 context.stroke(
-                    membranePath(reachScale: 0.82,
-                                 shift: 0.23,
-                                 detail: 0.4,
-                                 spiky: false),
-                    with: .color(color.opacity(0.45)),
-                    lineWidth: 1.5)
+                    wavyPath(shift: 0.23, reach: 0.62),
+                    with: .color(color.opacity(0.40)),
+                    lineWidth: 1.4)
                 context.stroke(
-                    membranePath(reachScale: 0.55,
-                                 shift: -0.14,
-                                 detail: 0.3,
-                                 spiky: false),
-                    with: .color(color.opacity(0.30)),
-                    lineWidth: 1.2)
-                // 明るい縁
-                context.stroke(path,
-                               with: .color(color.opacity(0.95)),
-                               lineWidth: 2.5)
+                    wavyPath(shift: -0.14, reach: 0.45),
+                    with: .color(color.opacity(0.26)),
+                    lineWidth: 1.1)
+                // 内側の縁の明るい線
+                context.stroke(
+                    innerPath,
+                    with: .color(color.opacity(0.85)),
+                    lineWidth: 1.8)
+                // 外縁の発光と芯。芯は白を混ぜてGIFの明るい
+                // 縁に寄せる
+                context.stroke(
+                    outerPath,
+                    with: .color(color.opacity(0.12)),
+                    style: StrokeStyle(lineWidth: 14,
+                                       lineJoin: .round))
+                context.stroke(
+                    outerPath,
+                    with: .color(color.opacity(0.22)),
+                    style: StrokeStyle(lineWidth: 7,
+                                       lineJoin: .round))
+                context.stroke(
+                    outerPath,
+                    with: .color(color.opacity(0.95)),
+                    lineWidth: 2.6)
+                context.stroke(
+                    outerPath,
+                    with: .color(Color.white.opacity(0.55)),
+                    lineWidth: 1.1)
+                // パーティクル: 輪の内側（アートワークの縁の
+                // すぐ外）と外側に点を散らし、音量で外へ散って
+                // 明るくなる。位置は固定の疑似乱数で決め、
+                // 時間でゆっくり漂わせる。明るさ3段階にまとめて
+                // 描くので負荷は小さい
+                let time = date.timeIntervalSinceReferenceDate
+                var particlePaths = [Path(), Path(), Path()]
+                for index in 0..<150 {
+                    let seed = Double(index) * 12.9898
+                    let hashA = (sin(seed) * 43758.5453)
+                        .truncatingRemainder(dividingBy: 1)
+                    let hashB = (sin(seed * 1.7 + 4.3) * 28001.8384)
+                        .truncatingRemainder(dividingBy: 1)
+                    let unitA = abs(hashA)
+                    let unitB = abs(hashB)
+                    let angle = unitA * 2 * Double.pi
+                        + time * (0.02 + unitB * 0.05)
+                        * (index % 2 == 0 ? 1 : -1)
+                    let fraction = (angle + Double.pi / 2)
+                        / (2 * Double.pi)
+                    let wrapped = fraction
+                        - floor(fraction)
+                    let distance = min(wrapped, 1 - wrapped) * 2
+                    let level = bandLevel(distance: distance,
+                                          shift: 0)
+                    let radius: CGFloat
+                    if index % 3 == 0 {
+                        // 外側: 音で外へ散る
+                        radius = outerRadius + 3
+                            + CGFloat(unitB) * maxReach * 0.10
+                            + CGFloat(level) * maxReach * 0.08
+                    } else {
+                        // 内側: 膜の内側の縁付近に漂う。
+                        // アートワークの縁より内側へ入り込んで
+                        // 隠れない範囲に収める
+                        radius = innerRadius(fraction: wrapped,
+                                             shift: 0,
+                                             reach: 0.78)
+                            - 2 - CGFloat(unitB) * 6
+                            - CGFloat(level) * 2
+                    }
+                    guard radius > innerLimit - 10 else { continue }
+                    let dotRadius = 0.7 + unitB * 1.1
+                        + Double(level) * 0.7
+                    let bucket = min(
+                        2, Int(level * 3 + Float(unitB) * 0.6))
+                    particlePaths[bucket].addEllipse(in: CGRect(
+                        x: center.x + CGFloat(cos(angle)) * radius
+                            - CGFloat(dotRadius),
+                        y: center.y + CGFloat(sin(angle)) * radius
+                            - CGFloat(dotRadius),
+                        width: CGFloat(dotRadius) * 2,
+                        height: CGFloat(dotRadius) * 2))
+                }
+                let particleOpacities = [0.18, 0.38, 0.70]
+                for bucket in particlePaths.indices {
+                    context.fill(
+                        particlePaths[bucket],
+                        with: .color(color.opacity(
+                            particleOpacities[bucket]
+                            * (0.55 + 0.45 * Double(bass) + 0.2))))
+                }
             }
         }
-        .allowsHitTesting(false)
     }
 }
