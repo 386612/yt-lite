@@ -927,6 +927,11 @@ final class PlayerController: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
+        // Musicの円形波形用。音声のみ再生の時だけ解析タップを
+        // 付ける（表示OFFの間はAnalyzer側で何もしない）
+        if currentAudioOnly {
+            WaveformAnalyzer.shared.itemChanged(item)
+        }
         if item.status == .readyToPlay {
             handleItemReady(item: item, attempt: attempt,
                             generation: generation)
@@ -1195,6 +1200,9 @@ final class PlayerController: ObservableObject {
         let item = AVPlayerItem(url: url)
         applyQuality(to: item)
         player.replaceCurrentItem(with: item)
+        if audioOnly {
+            WaveformAnalyzer.shared.itemChanged(item)
+        }
         play()
     }
 

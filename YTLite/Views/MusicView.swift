@@ -53,6 +53,8 @@ final class MusicState: ObservableObject {
     @Published var toast: String?
     @Published var likedIDs: Set<String> = []
     @Published var musicSearchHistory: [String] = []
+    /// 円形波形表示（オフ／棒／膜）。端末に保存して次回も使う
+    @Published var waveformStyle: MusicWaveformStyle = .bars
     @Published var showLyrics: Bool = false
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
@@ -304,6 +306,10 @@ struct MusicView: View {
         get { state.musicSearchHistory }
         nonmutating set { state.musicSearchHistory = newValue }
     }
+    private var waveformStyle: MusicWaveformStyle {
+        get { state.waveformStyle }
+        nonmutating set { state.waveformStyle = newValue }
+    }
     private var showLyrics: Bool {
         get { state.showLyrics }
         nonmutating set { state.showLyrics = newValue }
@@ -478,6 +484,20 @@ struct MusicView: View {
                     .opacity(min(1, nowPlayingProgress * 1.6))
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
+                // 円形波形はアートワークの背後（背景グラデーション
+                // の上）に重ねる。展開しきる頃にフェードイン
+                if waveformStyle != .off, !showLyrics,
+                   fullArtworkFrame != .zero {
+                    CircularWaveformView(style: waveformStyle)
+                        .frame(width: fullArtworkFrame.width * 1.27,
+                               height: fullArtworkFrame.width * 1.27)
+                        .position(x: fullArtworkFrame.midX,
+                                  y: fullArtworkFrame.midY)
+                        .opacity(min(max(
+                            (nowPlayingProgress - 0.6) / 0.4, 0), 1))
+                        .allowsHitTesting(false)
+                        .zIndex(2.5)
+                }
                 artworkOverlay(track)
                     .zIndex(3)
             }
@@ -581,6 +601,12 @@ struct MusicView: View {
             // そのまま再生画面を開く
             if currentTrack != nil {
                 openNowPlaying()
+            }
+        }
+        .onChange(of: player.isPlaying) { _, playing in
+            // 一時停止中は波形が固まらないよう畳む
+            if !playing, waveformStyle != .off {
+                WaveformAnalyzer.shared.decayToZero()
             }
         }
         .onChange(of: player.ended) { _, ended in
@@ -1858,9 +1884,12 @@ struct MusicView: View {
                 HStack(spacing: 6) {
                     Text("再生中").font(.subheadline.bold())
                     // 歌詞表示中は提供元名を横に出し、押すと
-                    // 手動で提供元を変えられる
+                    // 手動で提供元を変えられる。歌詞を出して
+                    // いない時は同じ場所に波形の切替チップを出す
                     if showLyrics {
                         lyricsProviderChip(track)
+                    } else {
+                        waveformChip
                     }
                 }
                 Spacer()
@@ -1881,7 +1910,11 @@ struct MusicView: View {
             // 鼠色の枠として残って見えるため透明にする
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
-                .frame(maxWidth: 340)
+                // 波形表示中は周りの棒／膜が画面からはみ出さない
+                // ようアートワークを少し小さくする
+                .frame(maxWidth: waveformStyle == .off ? 340 : 300)
+                .animation(.easeInOut(duration: 0.3),
+                           value: waveformStyle)
                 .cornerRadius(16)
                 .background {
                     GeometryReader { geo in
@@ -2312,6 +2345,51 @@ struct MusicView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("歌詞の提供元を変更")
+    }
+
+    /// 再生画面上部「再生中」の横の波形チップ（歌詞表示中は
+    /// 提供元チップに替わる）。押すとオフ／棒／膜をすぐ変えられる
+    private var waveformChip: some View {
+        Menu {
+            ForEach(MusicWaveformStyle.allCases, id: \.self) { style in
+                Button {
+                    setWaveformStyle(style)
+                } label: {
+                    if waveformStyle == style {
+                        Label(style.label, systemImage: "checkmark")
+                    } else {
+                        Text(style.label)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "waveform")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(waveformStyle.label)
+                    .font(.caption)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundColor(Color.white.opacity(0.75))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.white.opacity(0.12))
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+        }
+        .accessibilityLabel("波形表示を変更")
+    }
+
+    private static let waveformStyleKey = "ytlite.musicWaveformStyle"
+
+    private func setWaveformStyle(_ style: MusicWaveformStyle) {
+        waveformStyle = style
+        UserDefaults.standard.set(style.rawValue,
+                                  forKey: Self.waveformStyleKey)
+        WaveformAnalyzer.shared.setEnabled(
+            style != .off, currentItem: player.player.currentItem)
     }
 
     /// 提供元の手動選択。設定順に全提供元を並べ、設定で
@@ -2766,6 +2844,14 @@ struct MusicView: View {
         lyricsOffsets = UserDefaults.standard.dictionary(
             forKey: Self.lyricsOffsetKey) as? [String: Double]
             ?? [:]
+        if let saved = UserDefaults.standard.object(
+            forKey: Self.waveformStyleKey) as? Int,
+           let style = MusicWaveformStyle(rawValue: saved) {
+            waveformStyle = style
+        }
+        WaveformAnalyzer.shared.setEnabled(
+            waveformStyle != .off,
+            currentItem: player.player.currentItem)
         UserDefaults.standard.removeObject(
             forKey: "ytlite.musicRecentTracks")
     }
