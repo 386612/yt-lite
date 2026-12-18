@@ -56,6 +56,10 @@ final class MusicState: ObservableObject {
     /// 円形波形表示（オフ／棒／膜）。初期値はオフ。
     /// 端末に保存して次回も使う
     @Published var waveformStyle: MusicWaveformStyle = .off
+    /// 波形（棒／膜）の時にアートワークを出すか。
+    /// オフでもミニ表示のアートワークは従来通り出る。
+    /// 端末に保存して次回も使う
+    @Published var waveformArtworkOn: Bool = true
     @Published var showLyrics: Bool = false
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
@@ -311,6 +315,10 @@ struct MusicView: View {
         get { state.waveformStyle }
         nonmutating set { state.waveformStyle = newValue }
     }
+    private var waveformArtworkOn: Bool {
+        get { state.waveformArtworkOn }
+        nonmutating set { state.waveformArtworkOn = newValue }
+    }
     private var showLyrics: Bool {
         get { state.showLyrics }
         nonmutating set { state.showLyrics = newValue }
@@ -492,6 +500,9 @@ struct MusicView: View {
                     CircularWaveformView(
                         style: waveformStyle,
                         color: waveformColor(track),
+                        // アートワークを消す時は膜の内側の波と
+                        // 格子ドットを中心まで広げる
+                        showsArtwork: waveformArtworkOn,
                         // 閉じている間は60fps描画を止める
                         isActive: nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
@@ -2157,6 +2168,13 @@ struct MusicView: View {
             ? 16 : fullWidth / 2
         let cornerRadius = (5 + (fullCornerRadius - 5)
                             * progress) / scale
+        // 波形（棒／膜）でアートワークをオフにした時は、
+        // 展開に合わせて消して波形だけ残す。ミニ表示では
+        // 従来通りアートワークを出す
+        let waveformHidesArtwork = waveformStyle != .off
+            && !waveformArtworkOn && !showLyrics
+        let expandedOpacity = waveformHidesArtwork
+            ? min(max((1 - progress) / 0.4, 0), 1) : 1
         return ZStack {
             CachedImage(url: artwork(track.thumbnailURL, size: 256),
                         maxPixelSize: 256, fadesIn: false)
@@ -2182,12 +2200,16 @@ struct MusicView: View {
         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
         // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
         .animation(.easeInOut(duration: 0.3), value: waveformStyle)
+        // アートワークのオン／オフも滑らかに移る
+        .animation(.easeInOut(duration: 0.3),
+                   value: waveformArtworkOn)
         // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
         // 枠の実測前は左上に一瞬出ないよう隠す
         .opacity(barArtworkFrame == .zero || fullArtworkFrame == .zero
                  ? 0
                  : showLyrics
-                     ? min(max((0.92 - progress) / 0.25, 0), 1) : 1)
+                     ? min(max((0.92 - progress) / 0.25, 0), 1)
+                     : expandedOpacity)
         // ジェスチャはpositionより前に付ける（後だと画面全体が
         // タッチ判定になって操作系を塞ぐ）
         .onTapGesture {
@@ -2205,7 +2227,11 @@ struct MusicView: View {
         // allowsHitTestingは最後に付ける。ジェスチャより前に
         // 付けると外側のタップ／ドラッグ判定が残り、歌詞表示中も
         // 見えないアートワークがタッチを奪っていた
-        .allowsHitTesting(!showLyrics || progress < 0.5)
+        // アートワークを消している間は見えない判定を残さない
+        // （下プルは再生画面全体のジェスチャで受ける）
+        .allowsHitTesting((!showLyrics || progress < 0.5)
+                          && !(waveformHidesArtwork
+                               && progress > 0.5))
     }
 
     /// 再生画面の背景。アートワークの代表色2色から
@@ -2394,7 +2420,8 @@ struct MusicView: View {
     }
 
     /// 再生画面上部「再生中」の横の波形チップ（歌詞表示中は
-    /// 提供元チップに替わる）。押すとオフ／棒／膜をすぐ変えられる
+    /// 提供元チップに替わる）。押すとオフ／棒／膜と、
+    /// 棒／膜の時のアートワークのオン／オフをすぐ変えられる
     private var waveformChip: some View {
         Menu {
             ForEach(MusicWaveformStyle.allCases, id: \.self) { style in
@@ -2408,6 +2435,10 @@ struct MusicView: View {
                     }
                 }
             }
+            Divider()
+            Toggle("アートワーク", isOn: Binding(
+                get: { waveformArtworkOn },
+                set: { setWaveformArtworkOn($0) }))
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "waveform")
@@ -2429,6 +2460,8 @@ struct MusicView: View {
     }
 
     private static let waveformStyleKey = "ytlite.musicWaveformStyle"
+    private static let waveformArtworkKey =
+        "ytlite.musicWaveformArtworkOn"
 
     private func setWaveformStyle(_ style: MusicWaveformStyle) {
         waveformStyle = style
@@ -2436,6 +2469,12 @@ struct MusicView: View {
                                   forKey: Self.waveformStyleKey)
         WaveformAnalyzer.shared.setEnabled(
             style != .off, currentItem: player.player.currentItem)
+    }
+
+    private func setWaveformArtworkOn(_ on: Bool) {
+        waveformArtworkOn = on
+        UserDefaults.standard.set(on,
+                                  forKey: Self.waveformArtworkKey)
     }
 
     /// 提供元の手動選択。設定順に全提供元を並べ、設定で
@@ -2894,6 +2933,10 @@ struct MusicView: View {
             forKey: Self.waveformStyleKey) as? Int,
            let style = MusicWaveformStyle(rawValue: saved) {
             waveformStyle = style
+        }
+        if let savedArtwork = UserDefaults.standard.object(
+            forKey: Self.waveformArtworkKey) as? Bool {
+            waveformArtworkOn = savedArtwork
         }
         WaveformAnalyzer.shared.setEnabled(
             waveformStyle != .off,
