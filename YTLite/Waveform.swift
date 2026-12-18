@@ -98,7 +98,7 @@ final class WaveformAnalyzer: ObservableObject {
             self.tap = tap
             let params = AVMutableAudioMixInputParameters(
                 track: track)
-            params.setAudioTapProcessor(tap)
+            params.audioTapProcessor = tap
             let mix = AVMutableAudioMix()
             mix.inputParameters = [params]
             item.audioMix = mix
@@ -134,23 +134,24 @@ final class WaveformAnalyzer: ObservableObject {
     }
 
     private func makeTap() -> MTAudioProcessingTap? {
-        var callbacks = MTAudioProcessingTapCallbacks()
-        callbacks.version = kMTAudioProcessingTapCallbacksVersion_0
-        callbacks.clientInfo =
-            Unmanaged.passUnretained(self).toOpaque()
-        callbacks.`init` = { _, clientInfo, tapStorageOut in
-            tapStorageOut.pointee = clientInfo
-        }
-        callbacks.prepare = { tap, _, format in
-            guard let storage =
-                MTAudioProcessingTapGetStorage(tap) else { return }
-            let analyzer = Unmanaged<WaveformAnalyzer>
-                .fromOpaque(storage).takeUnretainedValue()
-            analyzer.prepare(format: format.pointee)
-        }
-        callbacks.process = { tap, numberFrames, flags,
-                              bufferListInOut, numberFramesOut,
-                              flagsOut in
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passUnretained(self).toOpaque(),
+            init: { _, clientInfo, tapStorageOut in
+                tapStorageOut.pointee = clientInfo
+            },
+            finalize: { _ in },
+            prepare: { tap, _, format in
+                guard let storage =
+                    MTAudioProcessingTapGetStorage(tap) else { return }
+                let analyzer = Unmanaged<WaveformAnalyzer>
+                    .fromOpaque(storage).takeUnretainedValue()
+                analyzer.prepare(format: format.pointee)
+            },
+            unprepare: { _ in },
+            process: { tap, numberFrames, _,
+                       bufferListInOut, numberFramesOut,
+                       flagsOut in
                 var outFlags: MTAudioProcessingTapFlags = 0
                 var timeRange = CMTimeRange()
                 var framesOut: CMItemCount = 0
@@ -165,9 +166,9 @@ final class WaveformAnalyzer: ObservableObject {
                 else { return }
                 let analyzer = Unmanaged<WaveformAnalyzer>
                     .fromOpaque(storage).takeUnretainedValue()
-            analyzer.process(bufferList: bufferListInOut,
-                             frames: Int(framesOut))
-        }
+                analyzer.process(bufferList: bufferListInOut,
+                                 frames: Int(framesOut))
+            })
         var tap: MTAudioProcessingTap?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks,
