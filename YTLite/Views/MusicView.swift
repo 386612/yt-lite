@@ -53,8 +53,9 @@ final class MusicState: ObservableObject {
     @Published var toast: String?
     @Published var likedIDs: Set<String> = []
     @Published var musicSearchHistory: [String] = []
-    /// 円形波形表示（オフ／棒／膜）。端末に保存して次回も使う
-    @Published var waveformStyle: MusicWaveformStyle = .bars
+    /// 円形波形表示（オフ／棒／膜）。初期値はオフ。
+    /// 端末に保存して次回も使う
+    @Published var waveformStyle: MusicWaveformStyle = .off
     @Published var showLyrics: Bool = false
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
@@ -488,13 +489,19 @@ struct MusicView: View {
                 // の上）に重ねる。展開しきる頃にフェードイン
                 if waveformStyle != .off, !showLyrics,
                    fullArtworkFrame != .zero {
-                    CircularWaveformView(style: waveformStyle)
+                    CircularWaveformView(
+                        style: waveformStyle,
+                        color: waveformColor(track))
                         .frame(width: fullArtworkFrame.width * 1.27,
                                height: fullArtworkFrame.width * 1.27)
                         .position(x: fullArtworkFrame.midX,
                                   y: fullArtworkFrame.midY)
                         .opacity(min(max(
                             (nowPlayingProgress - 0.6) / 0.4, 0), 1))
+                        // 曲が変わる／抽出が終わると波形の色も
+                        // 背景と同じ速さで滑らかに移る
+                        .animation(.easeInOut(duration: 0.6),
+                                   value: artworkPalettes[track.id])
                         .allowsHitTesting(false)
                         .zIndex(2.5)
                 }
@@ -2134,6 +2141,14 @@ struct MusicView: View {
         let fullWidth = max(full.width, 1)
         let fullHeight = max(full.height, 1)
         let scale = max(width / fullWidth, 0.01)
+        // 波形（棒／膜）の時だけ、展開しきったアートワークを
+        // 円形にして波形の内側に合わせる。ミニ表示は従来通り
+        // 角丸四角のままで、プル遷移中は角丸を補間して
+        // 円形のまま縮んでいき、ミニで四角に戻る
+        let fullCornerRadius = waveformStyle == .off
+            ? 16 : fullWidth / 2
+        let cornerRadius = (5 + (fullCornerRadius - 5)
+                            * progress) / scale
         return ZStack {
             CachedImage(url: artwork(track.thumbnailURL, size: 256),
                         maxPixelSize: 256, fadesIn: false)
@@ -2145,7 +2160,7 @@ struct MusicView: View {
         .frame(width: fullWidth, height: fullHeight)
         .background(Color(white: 0.15))
         .clipShape(RoundedRectangle(
-            cornerRadius: (5 + 11 * progress) / scale,
+            cornerRadius: cornerRadius,
             style: .continuous))
         .shadow(color: .black.opacity(0.25 * progress),
                 radius: 16 * progress / scale,
@@ -2153,9 +2168,12 @@ struct MusicView: View {
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
-        .contentShape(Rectangle())
+        .contentShape(RoundedRectangle(
+            cornerRadius: cornerRadius, style: .continuous))
         .scaleEffect(scale * pauseScale)
         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+        // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
+        .animation(.easeInOut(duration: 0.3), value: waveformStyle)
         // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
         // 枠の実測前は左上に一瞬出ないよう隠す
         .opacity(barArtworkFrame == .zero || fullArtworkFrame == .zero
@@ -2202,6 +2220,26 @@ struct MusicView: View {
                 .init(color: .black, location: 0.85),
             ],
             startPoint: .top, endPoint: .bottom)
+    }
+
+    /// 円形波形の色。アートワークの代表色（背景グラデーション
+    /// 上段の色。白文字が読めるよう暗く抑えてある）を、
+    /// 色味はそのままに最大成分0.95まで明るくし、白を少し
+    /// 混ぜて背景に埋もれないようにする。
+    /// モノクロのアートワークでは明るいグレーになる。
+    /// 抽出前・失敗時は従来の白
+    private func waveformColor(_ track: VideoItem) -> Color {
+        guard let palette = artworkPalettes[track.id],
+              palette.count == 6 else { return .white }
+        let maxC = max(palette[0], palette[1], palette[2])
+        guard maxC > 0.01 else { return .white }
+        let scale = 0.95 / maxC
+        func brightened(_ component: Double) -> Double {
+            min(component * scale * 0.85 + 0.15, 1)
+        }
+        return Color(red: brightened(palette[0]),
+                     green: brightened(palette[1]),
+                     blue: brightened(palette[2]))
     }
 
     private func loadArtworkPalette(_ track: VideoItem) async {
