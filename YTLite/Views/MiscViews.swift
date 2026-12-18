@@ -136,13 +136,19 @@ struct SubscriptionsView: View {
 
     /// 横並びアイコン用。フィードに現れるチャンネルを出現順で先に
     /// （ライブ中表示のため）、残りの登録チャンネルを一覧順に足して
-    /// 全部出す
+    /// 全部出す。ただしフィード（FEsubscriptions）にはおすすめ等の
+    /// 未登録チャンネルの動画が混ざることがあり、無条件に並べると
+    /// 登録してないチャンネルのアイコンが出てしまうため、登録一覧が
+    /// 取れている時は一覧に含まれるチャンネルだけを出す。
+    /// 一覧取得に失敗した時だけ従来通りフィード分で表示する
     private var displayChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
         let listed = Dictionary(allChannels.map { ($0.id, $0) },
                                 uniquingKeysWith: { first, _ in first })
+        let filterByList = allChannelsLoaded && !allChannels.isEmpty
         var seen = Set<String>()
         var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
         for channel in feedChannels {
+            if filterByList && listed[channel.id] == nil { continue }
             seen.insert(channel.id)
             let item = listed[channel.id]
             result.append((channel.id,
@@ -150,7 +156,12 @@ struct SubscriptionsView: View {
                            channel.avatar ?? item?.avatarURL,
                            channel.isLive))
         }
-        for item in allChannels where !item.id.isEmpty && !seen.contains(item.id) {
+        // タイトルが取れない項目はID照合用に含めているだけなので、
+        // アイコン行には出さない（フィード側で名前が取れていれば
+        // 上のループで出る）
+        for item in allChannels
+        where !item.id.isEmpty && !item.title.isEmpty
+            && !seen.contains(item.id) {
             seen.insert(item.id)
             result.append((item.id, item.title, item.avatarURL, false))
         }
@@ -315,7 +326,7 @@ struct SubscriptionsView: View {
                 }
                 .padding(.bottom, 16)
             }
-            .refreshable { await load() }
+            .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
                 // 戻る（マイページと同じ公式方式）
@@ -417,16 +428,23 @@ struct SubscriptionsView: View {
         }
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         isLoading = true
         errorMessage = nil
         continuation = nil
         bottomLoadStalled = false
         // 登録チャンネル全一覧はフィードと並行に取る。
         // 失敗してもフィード分だけで表示を続ける
-        let channelsTask = Task { try? await api.subscribedChannels() }
+        // タイトルが取れない登録チャンネルもID照合に使うため含める
+        // （含めないと、そのチャンネルがフィードにあっても
+        // 未登録扱いでアイコン行から消えてしまう）
+        let channelsTask = Task {
+            try? await api.subscribedChannels(
+                includeTitleless: true, forceRefresh: forceRefresh)
+        }
         do {
-            let page = try await api.subscriptions()
+            let page = try await api.subscriptions(
+                forceRefresh: forceRefresh)
             withAnimation(.easeOut(duration: 0.3)) {
                 videos = page.videos
             }
@@ -440,10 +458,16 @@ struct SubscriptionsView: View {
         if let channels = await channelsTask.value {
             allChannels = channels
             allChannelsLoaded = true
+            // 選択中チャンネルが登録一覧に無ければ絞り込みを外す
+            // （アイコンが消えたまま絞り込みだけ残らないように）
+            if let selectedChannelID, !channels.isEmpty,
+               !channels.contains(where: { $0.id == selectedChannelID }) {
+                self.selectedChannelID = nil
+            }
         }
         isLoading = false
         // プル更新時は選択中チャンネルの動画も取り直す
-        if let selectedChannelID {
+        if forceRefresh, let selectedChannelID {
             await loadChannelVideos(selectedChannelID, force: true)
         }
     }
@@ -456,9 +480,12 @@ struct SubscriptionsView: View {
         if loadingChannelIDs.contains(channelID) { return }
         loadingChannelIDs.insert(channelID)
         channelLoadFailed.remove(channelID)
-        let videosTask = Task { try? await api.channel(id: channelID) }
+        let videosTask = Task {
+            try? await api.channel(id: channelID, forceRefresh: force)
+        }
         let liveTask = Task {
-            try? await api.channel(id: channelID, tab: .live)
+            try? await api.channel(id: channelID, tab: .live,
+                                   forceRefresh: force)
         }
         let page = await videosTask.value
         let livePage = await liveTask.value
@@ -536,7 +563,7 @@ struct VideoListView: View {
     @Binding var path: [Route]
     /// 自分の再生リストの時だけ、そのIDを渡すとスワイプ削除可
     var removablePlaylistID: String? = nil
-    var fetch: (String?) async throws -> FeedPage
+    var fetch: (String?, Bool) async throws -> FeedPage
     private let api = InnerTubeData()
     @State private var removeAlert: String?
 
@@ -603,7 +630,7 @@ struct VideoListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
-                .refreshable { await load() }
+                .refreshable { await load(forceRefresh: true) }
             }
         }
         .background(YTColor.background)
@@ -642,12 +669,12 @@ struct VideoListView: View {
         }
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         isLoading = true
         errorMessage = nil
         continuation = nil
         do {
-            let page = try await fetch(nil)
+            let page = try await fetch(nil, forceRefresh)
             videos = page.videos
             continuation = page.continuation
         } catch {
@@ -660,7 +687,7 @@ struct VideoListView: View {
     private func loadMore() async {
         guard let token = continuation, !isLoadingMore, !isLoading else { return }
         isLoadingMore = true
-        if let page = try? await fetch(token) {
+        if let page = try? await fetch(token, false) {
             let known = Set(videos.map(\.id))
             videos += page.videos.filter { !known.contains($0.id) }
             continuation = page.continuation
@@ -799,7 +826,7 @@ struct HistoryView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
                     }
-                    .refreshable { await load() }
+                    .refreshable { await load(forceRefresh: true) }
                 }
             }
         }
@@ -881,7 +908,7 @@ struct HistoryView: View {
         return result
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         isLoading = true
         errorMessage = nil
         continuation = nil
@@ -894,7 +921,7 @@ struct HistoryView: View {
             videos = merged(serverVideos: [])
         }
         do {
-            let page = try await api.history()
+            let page = try await api.history(forceRefresh: forceRefresh)
             videos = merged(serverVideos: page.videos)
             continuation = page.continuation
         } catch {
@@ -1043,7 +1070,7 @@ struct SubscribedChannelsView: View {
                         }
                     }
                 }
-                .refreshable { await load() }
+                .refreshable { await load(forceRefresh: true) }
             }
         }
         .background(YTColor.background)
@@ -1054,11 +1081,12 @@ struct SubscribedChannelsView: View {
         .task { await load() }
     }
 
-    private func load() async {
+    private func load(forceRefresh: Bool = false) async {
         isLoading = true
         errorMessage = nil
         do {
-            channels = try await api.subscribedChannels()
+            channels = try await api.subscribedChannels(
+                forceRefresh: forceRefresh)
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -1077,8 +1105,10 @@ struct PlaylistView: View {
     var body: some View {
         VideoListView(title: title, path: $path,
                       removablePlaylistID: removable ? playlistID : nil) {
-            continuation in
-            try await api.playlist(id: playlistID, continuation: continuation)
+            continuation, forceRefresh in
+            try await api.playlist(id: playlistID,
+                                   continuation: continuation,
+                                   forceRefresh: forceRefresh)
         }
     }
 }
@@ -1905,7 +1935,7 @@ struct SettingsSheetView: View {
             Text("弾幕")
         } footer: {
             if danmakuDefault {
-                Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。")
+                Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。ライブ／チャットリプレイでも流れ、ライブは一気に流れないよう少しずつ表示する。")
             }
         }
     }

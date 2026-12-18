@@ -928,8 +928,9 @@ final class PlayerController: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
-        // Musicの円形波形用。音声のみ再生の時だけ解析タップを
-        // 付ける（表示OFFの間はAnalyzer側で何もしない）
+        // Musicの円形波形用。音声のみ再生の時は表示の
+        // オン／オフに関わらず解析タップを常時付ける
+        // （FFT解析は波形が見えている時だけ、それ以外は素通り）
         if currentAudioOnly {
             WaveformAnalyzer.shared.itemChanged(item)
         }

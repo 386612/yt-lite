@@ -35,6 +35,17 @@ struct WatchPage {
     var createCommentParams: String? = nil
     /// ライブチャット継続トークン（ライブ時のみ）
     var liveChatContinuation: String? = nil
+    /// 「トップチャット」／「すべてのチャット」切替用トークン
+    /// （応答の表示モードメニューから取れた場合のみ）
+    var liveChatTopContinuation: String? = nil
+    var liveChatAllContinuation: String? = nil
+    /// 初期表示モードがトップチャットかどうか（メニューで判定できた場合）
+    var liveChatStartsWithTop: Bool? = nil
+    /// チャット投稿用パラメータ（取れた場合のみ）
+    var liveChatSendParams: String? = nil
+    /// 配信終了後のチャットリプレイかどうか
+    /// （liveChatRenderer.isReplay。終了済みライブのみ true）
+    var liveChatIsReplay: Bool = false
 }
 
 struct ChannelPage {
@@ -78,7 +89,8 @@ struct InnerTubeData {
     // MARK: - フィード
 
     func home(continuation: String? = nil,
-              source: String? = nil) async throws -> FeedPage {
+              source: String? = nil,
+              forceRefresh: Bool = false) async throws -> FeedPage {
         // 前回成功した取得元を覚えて、無駄なフォールバック連鎖を省く。
         // 実測(2026-12-14 VM): guest browse 0.5s(空) / search 1.3s・1.1MB。
         // ゲストの FEwhat_to_watch は空が確定しているので最初から検索へ。
@@ -86,7 +98,8 @@ struct InnerTubeData {
         if continuation != nil, source == "tv" {
             let tvPage = try await feed(browseID: "FEwhat_to_watch",
                                         continuation: continuation,
-                                        authenticated: true)
+                                        authenticated: true,
+                                        forceRefresh: forceRefresh)
             return FeedPage(videos: tvPage.videos.filter { !$0.title.isEmpty },
                             continuation: tvPage.continuation,
                             continuationSource: "tv")
@@ -96,7 +109,8 @@ struct InnerTubeData {
             if Settings.isLoggedIn && last != "search" {
                 if let tvPage = try? await feed(browseID: "FEwhat_to_watch",
                                                 continuation: nil,
-                                                authenticated: true) {
+                                                authenticated: true,
+                                                forceRefresh: forceRefresh) {
                     let usable = tvPage.videos.filter { !$0.title.isEmpty }
                     Settings.homeDebug = "TVホーム: 取得\(tvPage.videos.count)件 有効\(usable.count)件"
                     if !usable.isEmpty {
@@ -120,35 +134,40 @@ struct InnerTubeData {
             }
             // ゲスト / TVが空だった場合は検索フィード直行
             // （従来の guest browse 0.5s 分の空振りを削除）
-            return try await search(query: "人気動画")
+            return try await search(query: "人気動画",
+                                    forceRefresh: forceRefresh)
         }
         // continuation（guest/search以外）: 従来経路
         let page = try await feed(browseID: "FEwhat_to_watch",
                                   continuation: continuation,
-                                  authenticated: false)
+                                  authenticated: false,
+                                  forceRefresh: forceRefresh)
         return FeedPage(videos: page.videos.filter { !$0.title.isEmpty },
                         continuation: page.continuation,
                         continuationSource: "guest")
     }
 
-    func subscriptions(continuation: String? = nil) async throws -> FeedPage {
+    func subscriptions(continuation: String? = nil,
+                       forceRefresh: Bool = false) async throws -> FeedPage {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
-        return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true)
+        return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
     }
 
-    func history(continuation: String? = nil) async throws -> FeedPage {
+    func history(continuation: String? = nil,
+                 forceRefresh: Bool = false) async throws -> FeedPage {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
-        return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true)
+        return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
     }
 
-    private func feed(browseID: String, continuation: String?, authenticated: Bool = false) async throws -> FeedPage {
+    private func feed(browseID: String, continuation: String?, authenticated: Bool = false, forceRefresh: Bool = false) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
         } else {
             body["browseId"] = browseID
         }
-        let json = try await post("browse", body: body, authenticated: authenticated)
+        let json = try await post("browse", body: body, authenticated: authenticated,
+                                  forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
@@ -158,7 +177,8 @@ struct InnerTubeData {
 
     /// params は検索フィルタ（例: ライブのみ "EgJAAQ=="）。通常は nil。
     func search(query: String, params: String? = nil,
-                continuation: String? = nil) async throws -> FeedPage {
+                continuation: String? = nil,
+                forceRefresh: Bool = false) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -166,7 +186,8 @@ struct InnerTubeData {
             body["query"] = query
             if let params { body["params"] = params }
         }
-        let json = try await post("search", body: body, lightweight: true)
+        let json = try await post("search", body: body, lightweight: true,
+                                  forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation,
@@ -183,21 +204,48 @@ struct InnerTubeData {
     /// createCommentParamsはMWEB応答に無いため、投稿時に
     /// createCommentParams(videoID:) で遅延取得する
     func watch(videoID: String) async throws -> WatchPage {
+        var mwebPage: WatchPage?
         if let json = try? await post("next", body: ["videoId": videoID],
                                       lightweight: true,
                                       mwebCookieAuth: true) {
             let page = ITParse.watchPage(in: json, videoID: videoID)
+            mwebPage = page
             let title = page.video?.title ?? ""
-            let isLive = page.video?.viewCountText?.contains("視聴中") ?? false
-            // ライブでチャットトークンが取れない場合はWEBで取り直す
-            // （ライブチャットを失わないため）
+            // ライブ判定は視聴中表記だけでなく配信開始表記も見る
+            // （形状によって視聴中が取れないライブがあるため）
+            let looksLive =
+                (page.video?.viewCountText?.contains("視聴中") ?? false)
+                || (page.video?.publishedText?.contains("配信開始") ?? false)
+            // 配信終了後のアーカイブ（「◯◯ にライブ配信」
+            // 「◯時間前 に配信済み」）もMWEB応答にはチャット
+            // リプレイ（liveChatRenderer）が含まれない
+            // （VM実測2026-12-19）。コメント欄をスライドして
+            // リプレイを出す公式方式のため、WEBで取り直す
+            let published = page.video?.publishedText ?? ""
+            let looksEndedLive =
+                published.contains("にライブ配信")
+                || published.contains("に配信済み")
+                || published.contains("Streamed live")
+            // MWEBのライブ応答にはライブチャットもコメント欄も
+            // 含まれない（VM実測2026-12-19）。チャットトークンが
+            // ある場合か、ライブらしくなくコメントトークンがある
+            // 場合だけMWEBで確定し、それ以外はWEBで取り直す
+            // （コメント無効の通常動画も一度だけWEB取得になる）
             if !title.isEmpty, !page.upNext.isEmpty,
-               !isLive || page.liveChatContinuation != nil {
+               page.liveChatContinuation != nil
+                || (!looksLive && !looksEndedLive
+                    && page.commentsContinuation != nil) {
                 return page
             }
         }
         let json = try await post("next", body: ["videoId": videoID])
-        return ITParse.watchPage(in: json, videoID: videoID)
+        let page = ITParse.watchPage(in: json, videoID: videoID)
+        // WEB側が空振りしたらMWEBで取れていた分を返す
+        if (page.video?.title ?? "").isEmpty, let mwebPage,
+           !(mwebPage.video?.title ?? "").isEmpty {
+            return mwebPage
+        }
+        return page
     }
 
     /// コメント投稿用パラメータの遅延取得（WEB文脈）。
@@ -241,21 +289,25 @@ struct InnerTubeData {
     /// （登録状態が取れないだけで、ページ自体は開けるようにする。
     /// 認証エラーでチャンネルページが開けなくなる事故の再発防止）。
     /// 戻り値のBoolは登録状態を信用してよいか
-    private func channelBrowse(body: [String: Any])
+    private func channelBrowse(body: [String: Any],
+                               forceRefresh: Bool = false)
         async throws -> (json: [String: Any], cookieAuth: Bool) {
         do {
             let json = try await post("browse", body: body,
                                       lightweight: true,
-                                      mwebCookieAuth: true)
+                                      mwebCookieAuth: true,
+                                      forceRefresh: forceRefresh)
             return (json, mwebCookieAuthApplied)
         } catch {
             let json = try await post("browse", body: body,
-                                      lightweight: true)
+                                      lightweight: true,
+                                      forceRefresh: forceRefresh)
             return (json, false)
         }
     }
 
-    func channel(id: String, continuation: String? = nil) async throws -> ChannelPage {
+    func channel(id: String, continuation: String? = nil,
+                 forceRefresh: Bool = false) async throws -> ChannelPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -266,12 +318,13 @@ struct InnerTubeData {
         }
         // 登録状態を取るためCookie認証を付ける（動画ページと同じ方式。
         // OAuthのみの場合は付かず、状態は不明として返す）
-        var (json, cookieAuth) = try await channelBrowse(body: body)
+        var (json, cookieAuth) = try await channelBrowse(
+            body: body, forceRefresh: forceRefresh)
         var page = ITParse.channelPage(in: json, channelID: id)
         // 動画タブで取れなければトップ（ホームタブ）で再試行
         if continuation == nil && page.videos.isEmpty {
             (json, cookieAuth) = try await channelBrowse(
-                body: ["browseId": id])
+                body: ["browseId": id], forceRefresh: forceRefresh)
             let retry = ITParse.channelPage(in: json, channelID: id)
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
@@ -302,7 +355,8 @@ struct InnerTubeData {
                       lightweight: Bool = false,
                       forceWebAuth: Bool = false,
                       mwebCookieAuth: Bool = false,
-                      cacheTTL: TimeInterval? = nil) async throws -> [String: Any] {
+                      cacheTTL: TimeInterval? = nil,
+                      forceRefresh: Bool = false) async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
@@ -322,9 +376,14 @@ struct InnerTubeData {
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
         let key = "\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
             + String(data: bodyData, encoding: .utf8)!
-        if let hit = ResponseCache.shared.get(key) { return hit }
-        if let task = ResponseCache.shared.inFlight(key) {
-            return try await task.value
+        // プル更新時はキャッシュを読まず取り直す。取得結果は
+        // 下でキャッシュへ書き戻すので、直後の通常表示も
+        // 古い応答に戻らない
+        if !forceRefresh {
+            if let hit = ResponseCache.shared.get(key) { return hit }
+            if let task = ResponseCache.shared.inFlight(key) {
+                return try await task.value
+            }
         }
         let task = Task<[String: Any], Error> {
             try await performPost(endpoint, body: body,
@@ -1069,13 +1128,19 @@ enum ITParse {
             video?.commentCount = commentCount(in: json)
         }
 
+        let chat = liveChatInfo(in: json)
         return WatchPage(video: video, channel: channel, upNext: upNext,
                          commentsContinuation: commentsToken(in: json),
                          commentsTimedContinuation: timedCommentsToken(in: json),
                          isSubscribed: subscribedState(in: json) ?? false,
                          likeState: likeState(in: json),
                          createCommentParams: findText(in: json, key: "createCommentParams"),
-                         liveChatContinuation: liveChatToken(in: json))
+                         liveChatContinuation: chat.continuation,
+                         liveChatTopContinuation: chat.top,
+                         liveChatAllContinuation: chat.all,
+                         liveChatStartsWithTop: chat.startsWithTop,
+                         liveChatSendParams: chat.sendParams,
+                         liveChatIsReplay: chat.isReplay)
     }
 
     /// コメント数（commentsHeaderRendererのcountTextから）
@@ -1118,11 +1183,44 @@ enum ITParse {
         return title
     }
 
-    private static func liveChatToken(in json: JDict) -> String? {
+    /// ライブチャットの継続トークン・表示モード切替トークン・
+    /// 投稿用パラメータを liveChatRenderer からまとめて読む。
+    /// 形状が合わない部分は nil のまま劣化させる
+    private static func liveChatInfo(in json: JDict)
+        -> (continuation: String?, top: String?, all: String?,
+            startsWithTop: Bool?, sendParams: String?,
+            isReplay: Bool) {
         guard let renderer = dict(findValue(in: json, key: "liveChatRenderer")) else {
-            return nil
+            return (nil, nil, nil, nil, nil, false)
         }
-        return findText(in: renderer, key: "continuation")
+        var top: String?
+        var all: String?
+        var startsWithTop: Bool?
+        // ヘッダーの表示モードメニュー（トップチャット／すべてのチャット）
+        walk(renderer) { d in
+            guard let item = dict(d["sortFilterSubMenuItemRenderer"]),
+                  let title = text(item["title"]),
+                  let token = findText(in: item, key: "continuation")
+            else { return }
+            let isTop = title.contains("トップ") || title.contains("Top")
+            let isAll = title.contains("すべて") || title.contains("All")
+                || title.contains("ライブチャット")
+                || title.contains("Live chat")
+            if isTop, top == nil { top = token }
+            if isAll, !isTop, all == nil { all = token }
+            if item["selected"] as? Bool == true {
+                if isTop { startsWithTop = true }
+                if isAll, !isTop { startsWithTop = false }
+            }
+        }
+        var sendParams: String?
+        if let endpoint = dict(findValue(
+            in: renderer, key: "sendLiveChatMessageEndpoint")) {
+            sendParams = string(endpoint["params"])
+        }
+        return (findText(in: renderer, key: "continuation"),
+                top, all, startsWithTop, sendParams,
+                renderer["isReplay"] as? Bool ?? false)
     }
 
     /// subscribeButtonRenderer の subscribed フラグ。
@@ -1494,7 +1592,8 @@ extension InnerTubeData {
 
     // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）
 
-    func playlist(id: String, continuation: String? = nil) async throws -> FeedPage {
+    func playlist(id: String, continuation: String? = nil,
+                  forceRefresh: Bool = false) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -1507,7 +1606,8 @@ extension InnerTubeData {
         let bareID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
         let needsAuth = ["WL", "LL"].contains(bareID)
             || (Settings.isLoggedIn && bareID.hasPrefix("PL"))
-        let json = try await post("browse", body: body, authenticated: needsAuth)
+        let json = try await post("browse", body: body, authenticated: needsAuth,
+                                  forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
@@ -1515,7 +1615,8 @@ extension InnerTubeData {
 
     /// チャンネルのタブ別取得（ホーム/動画/ショート/ライブ/再生リスト）
     func channel(id: String, tab: ChannelTab,
-                 continuation: String? = nil) async throws -> ChannelPage {
+                 continuation: String? = nil,
+                 forceRefresh: Bool = false) async throws -> ChannelPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -1523,7 +1624,8 @@ extension InnerTubeData {
             body["browseId"] = id
             if let params = tab.params { body["params"] = params }
         }
-        let (json, cookieAuth) = try await channelBrowse(body: body)
+        let (json, cookieAuth) = try await channelBrowse(
+            body: body, forceRefresh: forceRefresh)
         var page = ITParse.channelPage(in: json, channelID: id)
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
@@ -1546,7 +1648,21 @@ extension InnerTubeData {
         case .dislike: endpoint = "like/dislike"
         case .remove: endpoint = "like/removelike"
         }
-        return (try? await post(endpoint, body: ["target": ["videoId": videoID]], authenticated: true)) != nil
+        guard let json = try? await post(
+            endpoint, body: ["target": ["videoId": videoID]],
+            authenticated: true) else { return false }
+        // 拒否でもHTTP 200で返る場合がある（edit_playlistで
+        // 確認済み）ため、応答内の STATUS_FAILED も失敗扱い
+        var failed = false
+        ITParse.walk(json) { dict in
+            if (dict["status"] as? String) == "STATUS_FAILED" {
+                failed = true
+            }
+        }
+        if failed { return false }
+        // 一覧の応答キャッシュ（120秒）に変更前が残らないように
+        ResponseCache.shared.clearAll()
+        return true
     }
 
     enum RateAction { case like, dislike, remove }
@@ -1634,7 +1750,7 @@ extension InnerTubeData {
             do {
                 let json = try await post("browse", body: ["browseId": browseID],
                                           authenticated: true,
-                                          cacheTTL: forceRefresh ? 0 : nil)
+                                          forceRefresh: forceRefresh)
                 let items = ITParse.playlists(in: json)
                     .filter { !["WL", "LL"].contains($0.id)
                         && !$0.title.isEmpty }
@@ -1712,11 +1828,13 @@ extension InnerTubeData {
 
     /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、
     /// タイトルが取れない項目もID照合のため残す
-    func subscribedChannels(includeTitleless: Bool = false)
+    func subscribedChannels(includeTitleless: Bool = false,
+                            forceRefresh: Bool = false)
         async throws -> [ChannelItem] {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
         let json = try await post("browse", body: ["browseId": "FEchannels"],
-                                  authenticated: true)
+                                  authenticated: true,
+                                  forceRefresh: forceRefresh)
         return ITParse.channels(in: json,
                                 requireTitle: !includeTitleless)
     }
@@ -1756,6 +1874,9 @@ extension InnerTubeData {
         var author: String
         var text: String
         var avatarURL: URL?
+        /// チャットリプレイでの動画内時刻（ミリ秒）。
+        /// ライブ中のメッセージでは nil
+        var offsetMs: Int64? = nil
     }
 
     /// ライブチャット取得（継続トークンでポーリング）
@@ -1790,6 +1911,67 @@ extension InnerTubeData {
             }
         }
         return (messages, next, timeout)
+    }
+
+    /// チャットリプレイ取得（配信終了後のアーカイブ用）。
+    /// ライブ中とは別エンドポイントで、再生位置（playerOffsetMs）を
+    /// 渡すとその前後のメッセージが動画内時刻付きで返る
+    /// （VM実測2026-12-19: 位置0で約52秒分、続きトークンで
+    /// 次の塊が取れる。get_live_chat では400になる）。
+    /// シーク時は初期トークン＋新しい位置で取り直せる
+    func liveChatReplay(continuation: String, offsetMs: Int64) async
+        -> (messages: [LiveChatMessage], continuation: String?) {
+        let body: [String: Any] = [
+            "continuation": continuation,
+            "currentPlayerState": ["playerOffsetMs": String(offsetMs)],
+        ]
+        guard let json = try? await post("live_chat/get_live_chat_replay",
+                                         body: body)
+        else { return ([], nil) }
+        var messages: [LiveChatMessage] = []
+        ITParse.walk(json) { d in
+            guard let action = ITParse.dict(d["replayChatItemAction"])
+            else { return }
+            let offset = Int64(ITParse.string(
+                action["videoOffsetTimeMsec"]) ?? "")
+            ITParse.walk(action) { inner in
+                guard let r = ITParse.dict(
+                    inner["liveChatTextMessageRenderer"]) else { return }
+                messages.append(LiveChatMessage(
+                    id: ITParse.string(r["id"]) ?? UUID().uuidString,
+                    author: ITParse.text(r["authorName"]) ?? "",
+                    text: ITParse.text(r["message"]) ?? "",
+                    avatarURL: ITParse.imageURL(r["authorPhoto"]),
+                    offsetMs: offset))
+            }
+        }
+        var next: String?
+        if let contents = ITParse.dict(json["continuationContents"]),
+           let chat = ITParse.dict(contents["liveChatContinuation"]),
+           let continuations = chat["continuations"] as? [[String: Any]] {
+            for entry in continuations {
+                if let data = ITParse.dict(
+                    entry["liveChatReplayContinuationData"]) {
+                    next = ITParse.string(data["continuation"]) ?? next
+                }
+            }
+        }
+        return (messages, next)
+    }
+
+    /// ライブチャット投稿。投稿用パラメータは動画ページ応答の
+    /// liveChatRenderer から取れた場合のみ使える。認証はWEB文脈＋
+    /// Cookie（TV文脈のOAuthトークンでは送れない）
+    func sendLiveChat(params: String, text: String) async -> Bool {
+        guard Settings.hasCookies else { return false }
+        let body: [String: Any] = [
+            "params": params,
+            "clientMessageId": UUID().uuidString,
+            "richMessage": ["textSegments": [["text": text]]],
+        ]
+        return (try? await post("live_chat/send_message", body: body,
+                                authenticated: true,
+                                forceWebAuth: true)) != nil
     }
 
     func account() async -> AccountInfo? {
@@ -2011,7 +2193,11 @@ extension ITParse {
         var seen = Set<String>()
         walk(json) { d in
             for key in ["channelRenderer", "gridChannelRenderer"] {
+                // 応答全体を歩くため、おすすめ等の棚に混ざった
+                // 未登録チャンネルも拾ってしまう。登録ボタンの状態が
+                // 明示的に未登録のものは除く（不明なものは残す）
                 guard let r = dict(d[key]),
+                      subscribedState(in: r) != false,
                       let id = string(r["channelId"]) ?? channelID(in: r),
                       !seen.contains(id) else { continue }
                 seen.insert(id)
@@ -2024,6 +2210,7 @@ extension ITParse {
                         ?? text(r["videoCountText"])))
             }
             if let tile = dict(d["tileRenderer"]),
+               subscribedState(in: tile) != false,
                let contentType = string(tile["contentType"]),
                contentType.contains("CHANNEL"),
                let id = string(tile["contentId"]),

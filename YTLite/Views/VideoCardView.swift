@@ -99,6 +99,12 @@ struct VideoCardView: View {
                     .padding(6)
             }
         }
+        // 16:9でないサムネイル（sddefault/hqdefaultの4:3等）は
+        // fill表示で画像の実フレームが枠より縦に大きくなり、
+        // clipped()で見た目は切れても当たり判定が上下の黒い
+        // 余白へはみ出していた。判定を表示枠（16:9）に一致させる
+        .clipped()
+        .contentShape(Rectangle())
     }
 
     private var infoRow: some View {
@@ -231,6 +237,10 @@ struct VideoRowView: View {
                         .padding(4)
                 }
             }
+            // 大カードと同じく、fillではみ出した画像の当たり判定を
+            // 表示枠（160x90）に一致させる
+            .clipped()
+            .contentShape(Rectangle())
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(dearrowTitle ?? video.title)

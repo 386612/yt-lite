@@ -138,8 +138,24 @@ struct VideoView: View {
     @State private var commentsNextToken: String?
     @State private var createCommentParams: String?
     @State private var liveChatContinuation: String?
+    @State private var liveChatTopContinuation: String?
+    @State private var liveChatAllContinuation: String?
+    @State private var liveChatStartsWithTop: Bool?
+    @State private var liveChatSendParams: String?
+    // 配信終了後のチャットリプレイかどうか。公式同様、終了後は
+    // コメント欄が先に出て、左へスライドすると
+    // 「チャットのリプレイ」が出てくる
+    @State private var liveChatIsReplay = false
+    @State private var chatReplayShown = false
+    @State private var commentSwipeOffset: CGFloat = 0
+    @State private var commentSwipeMoved = false
+    @State private var commentSwipeEndedAt: Date?
+    // 公式同様、縦画面ではチャットが動画下に最初から出て、
+    // ヘッダーの×でその配信だけ非表示にできる
+    @State private var liveChatHidden = false
+    // 横全画面ではチャットアイコンで右側パネルを開く（公式方式）
+    @State private var fullscreenChatOpen = false
     @State private var showSaveSheet = false
-    @State private var showLiveChat = false
     @State private var downloadPlan: DownloadManager.Plan?
     @State private var preparingDownload = false
     @ObservedObject private var downloads = DownloadManager.shared
@@ -168,7 +184,8 @@ struct VideoView: View {
                         channelRow
                         actionRow
                         descriptionBlock
-                        commentsBlock
+                        commentsBlock(
+                            availableHeight: geo.size.height - playerHeight)
                         upNextBlock
                     }
                     .padding(.bottom, 24)
@@ -225,6 +242,44 @@ struct VideoView: View {
                     fullscreenTransition: session.fullscreenTransition,
                     geo: geo)
             }
+            // 横全画面のライブチャット（公式同様、右上のチャット
+            // アイコンで右側パネルを開閉する）
+            .overlay(alignment: .trailing) {
+                if session.isFullscreen, fullscreenChatOpen,
+                   let liveChatContinuation {
+                    LiveChatView(
+                        initialContinuation: liveChatContinuation,
+                        topContinuation: liveChatTopContinuation,
+                        allContinuation: liveChatAllContinuation,
+                        startsWithTop: liveChatStartsWithTop,
+                        sendParams: liveChatSendParams,
+                        isReplay: liveChatIsReplay,
+                        player: session.player,
+                        onHide: { fullscreenChatOpen = false })
+                        .frame(width: min(340, geo.size.width * 0.42))
+                        .frame(maxHeight: .infinity)
+                        .background(Color.black.opacity(0.85))
+                        .transition(.move(edge: .trailing))
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if session.isFullscreen, !fullscreenChatOpen,
+                   liveChatContinuation != nil {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            fullscreenChatOpen = true
+                        }
+                    } label: {
+                        Image(systemName: "text.bubble")
+                            .foregroundColor(.white)
+                            .font(.title3)
+                            .frame(width: 48, height: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .padding(.trailing, 64)
+                    .padding(.top, 8)
+                }
+            }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内
         .ignoresSafeArea(.container, edges: .bottom)
@@ -263,10 +318,16 @@ struct VideoView: View {
             Settings.danmakuEnabled = on
             if on {
                 Task {
-                    await session.danmaku.load(videoID: video.id,
-                                       timedToken: timedToken,
-                                       fallbackToken: commentsToken)
+                    await session.danmaku.load(
+                        videoID: video.id,
+                        timedToken: timedToken,
+                        fallbackToken: commentsToken,
+                        liveChatContinuation: liveChatContinuation,
+                        isReplay: liveChatIsReplay,
+                        player: session.player)
                 }
+            } else {
+                session.danmaku.stop()
             }
         }
         .sheet(isPresented: $showSaveSheet) {
@@ -274,14 +335,6 @@ struct VideoView: View {
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showLiveChat) {
-            if let liveChatContinuation {
-                LiveChatSheetView(initialContinuation: liveChatContinuation)
-                    .ytSheetBackground()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
@@ -423,6 +476,8 @@ struct VideoView: View {
                 .background(YTColor.surface)
                 .cornerRadius(18)
 
+                // ライブチャットは公式同様アクション行には無く、
+                // 動画下に最初から表示される（commentsBlock）
                 if let url = URL(string: "https://www.youtube.com/watch?v=\(current.id)") {
                     ShareLink(item: url) {
                         pillLabel(icon: "arrowshape.turn.up.right", label: "共有")
@@ -459,13 +514,6 @@ struct VideoView: View {
                         label: preparingDownload ? "確認中…"
                             : downloads.downloadingIDs.contains(current.id)
                             ? "保存中…" : "オフライン")
-                }
-                if liveChatContinuation != nil {
-                    Button {
-                        showLiveChat = true
-                    } label: {
-                        pillLabel(icon: "text.bubble", label: "ライブチャット")
-                    }
                 }
                 Button {
                     alertMessage = "報告は未対応です。"
@@ -514,77 +562,245 @@ struct VideoView: View {
         }
     }
 
+    /// 配信終了後でチャットリプレイが使えるか
+    private var hasChatReplay: Bool {
+        liveChatIsReplay && liveChatContinuation != nil
+    }
+
+    private func showChatReplay() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            chatReplayShown = true
+            commentSwipeOffset = 0
+        }
+    }
+
+    /// 公式同様、配信終了後はコメント欄を左へスライドすると
+    /// 「チャットのリプレイ」が出てくる。深くスライドしたら
+    /// そのまま切り替え、浅い場合は出てきた項目をタップで切替
     @ViewBuilder
-    private var commentsBlock: some View {
-        if comments.isEmpty, commentsLoading {
-            // 見出しはそのまま出し、取得中のプレビュー1件分だけ
-            // スケルトンにする（CommentRowView previewと同じ寸法で、
-            // 取得完了時のレイアウト跳ねを小さくする）
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("コメント")
+    private func commentSwipeContainer<Content: View>(
+        @ViewBuilder content: () -> Content) -> some View {
+        if hasChatReplay {
+            ZStack(alignment: .trailing) {
+                Button {
+                    showChatReplay()
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "text.bubble")
+                            .font(.title3)
+                        Text("チャットのリプレイ")
+                            .font(.caption.bold())
+                            .multilineTextAlignment(.center)
+                    }
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 108)
+                    .frame(maxHeight: .infinity)
+                    .background(YTColor.surface)
+                    .cornerRadius(12)
+                }
+                .padding(.trailing, 12)
+                .padding(.vertical, 6)
+                content()
+                    .offset(x: commentSwipeOffset)
+            }
+            .gesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { value in
+                        // 縦スクロールを邪魔しないよう横優位の時だけ追従
+                        guard abs(value.translation.width)
+                                > abs(value.translation.height) else {
+                            return
+                        }
+                        commentSwipeMoved = true
+                        commentSwipeOffset = min(
+                            0, max(-120, value.translation.width))
+                    }
+                    .onEnded { value in
+                        if commentSwipeMoved {
+                            commentSwipeEndedAt = Date()
+                        }
+                        commentSwipeMoved = false
+                        if value.translation.width < -90
+                            || value.predictedEndTranslation.width < -160 {
+                            showChatReplay()
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                commentSwipeOffset =
+                                    value.translation.width < -40 ? -120 : 0
+                            }
+                        }
+                    })
+        } else {
+            content()
+        }
+    }
+
+    @ViewBuilder
+    private func commentsBlock(availableHeight: CGFloat) -> some View {
+        if let liveChatContinuation, !liveChatIsReplay,
+           current.isLive || (comments.isEmpty && !commentsLoading) {
+            if liveChatHidden {
+                // 公式同様、非表示中は「チャットを表示」で戻せる
+                HStack {
+                    Text("ライブチャット")
                         .font(.subheadline.bold())
                         .foregroundColor(YTColor.primaryText)
-                    if let count = current.commentCount {
-                        Text(Format.compactCount(count))
+                    Spacer()
+                    Button("チャットを表示") {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            liveChatHidden = false
+                        }
+                    }
+                    .font(.footnote.bold())
+                    .foregroundColor(YTColor.primaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(YTColor.surface)
+                    .cornerRadius(18)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            } else {
+                // 公式同様、縦画面では動画下（タイトル・チャンネル・
+                // アクション行の下）に全幅で最初から表示され、
+                // 画面下端までを占める。関連動画はその下に続く
+                LiveChatView(
+                    initialContinuation: liveChatContinuation,
+                    topContinuation: liveChatTopContinuation,
+                    allContinuation: liveChatAllContinuation,
+                    startsWithTop: liveChatStartsWithTop,
+                    sendParams: liveChatSendParams,
+                    player: session.player,
+                    onHide: {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            liveChatHidden = true
+                        }
+                    })
+                    .frame(height: max(320, availableHeight - 168))
+                    .id(liveChatContinuation)
+            }
+        } else if hasChatReplay, chatReplayShown,
+                  let liveChatContinuation {
+            // チャットリプレイ表示中。×でコメント欄へ戻る
+            LiveChatView(
+                initialContinuation: liveChatContinuation,
+                isReplay: true,
+                player: session.player,
+                onHide: {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        chatReplayShown = false
+                        commentSwipeOffset = 0
+                    }
+                })
+                .frame(height: max(320, availableHeight - 168))
+                .id("replay-" + liveChatContinuation)
+        } else if comments.isEmpty, commentsLoading {
+            commentSwipeContainer {
+                // 見出しはそのまま出し、取得中のプレビュー1件分だけ
+                // スケルトンにする（CommentRowView previewと同じ寸法で、
+                // 取得完了時のレイアウト跳ねを小さくする）
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("コメント")
+                            .font(.subheadline.bold())
+                            .foregroundColor(YTColor.primaryText)
+                        if let count = current.commentCount {
+                            Text(Format.compactCount(count))
+                                .font(.caption)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
                             .font(.caption)
                             .foregroundColor(YTColor.secondaryText)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption)
-                        .foregroundColor(YTColor.secondaryText)
-                }
-                HStack(alignment: .top, spacing: 10) {
-                    Circle()
-                        .fill(YTColor.placeholder)
-                        .frame(width: 24, height: 24)
-                    VStack(alignment: .leading, spacing: 6) {
-                        RoundedRectangle(cornerRadius: 4)
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle()
                             .fill(YTColor.placeholder)
-                            .frame(width: 90, height: 12)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(YTColor.placeholder)
-                            .frame(height: 16)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(YTColor.placeholder)
-                            .frame(width: 180, height: 16)
+                            .frame(width: 24, height: 24)
+                        VStack(alignment: .leading, spacing: 6) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(width: 90, height: 12)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(height: 16)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(YTColor.placeholder)
+                                .frame(width: 180, height: 16)
+                        }
+                        .padding(.top, 1)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.top, 1)
-                    Spacer(minLength: 0)
                 }
+                .padding(12)
+                .background(YTColor.surfaceDim)
+                .cornerRadius(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
             }
-            .padding(12)
-            .background(YTColor.surfaceDim)
-            .cornerRadius(12)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
         } else if !comments.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("コメント")
-                        .font(.subheadline.bold())
-                        .foregroundColor(YTColor.primaryText)
-                    if let count = current.commentCount {
-                        Text(Format.compactCount(count))
+            commentSwipeContainer {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("コメント")
+                            .font(.subheadline.bold())
+                            .foregroundColor(YTColor.primaryText)
+                        if let count = current.commentCount {
+                            Text(Format.compactCount(count))
+                                .font(.caption)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down")
                             .font(.caption)
                             .foregroundColor(YTColor.secondaryText)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption)
-                        .foregroundColor(YTColor.secondaryText)
+                    // 公式はプレビュー1件＋タップでシート
+                    CommentRowView(comment: comments[0], preview: true)
                 }
-                // 公式はプレビュー1件＋タップでシート
-                CommentRowView(comment: comments[0], preview: true)
+                .padding(12)
+                .background(YTColor.surfaceDim)
+                .cornerRadius(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    // スライド直後のタップ判定でシートが開かないように
+                    if let endedAt = commentSwipeEndedAt,
+                       Date().timeIntervalSince(endedAt) < 0.35 {
+                        return
+                    }
+                    if commentSwipeOffset != 0 {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            commentSwipeOffset = 0
+                        }
+                        return
+                    }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        showCommentsSheet = true
+                    }
+                }
             }
+        } else if hasChatReplay {
+            // コメントが無い終了済みライブはリプレイ入口だけ出す
+            HStack(spacing: 8) {
+                Image(systemName: "text.bubble")
+                Text("チャットのリプレイ")
+                    .font(.subheadline.bold())
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+            .foregroundColor(YTColor.primaryText)
             .padding(12)
             .background(YTColor.surfaceDim)
             .cornerRadius(12)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
-            .onTapGesture { withAnimation(.easeInOut(duration: 0.25)) { showCommentsSheet = true } }
+            .onTapGesture { showChatReplay() }
         }
     }
 
@@ -736,12 +952,23 @@ struct VideoView: View {
         timedToken = page.commentsTimedContinuation
         createCommentParams = page.createCommentParams
         liveChatContinuation = page.liveChatContinuation
+        liveChatTopContinuation = page.liveChatTopContinuation
+        liveChatAllContinuation = page.liveChatAllContinuation
+        liveChatStartsWithTop = page.liveChatStartsWithTop
+        liveChatSendParams = page.liveChatSendParams
+        liveChatIsReplay = page.liveChatIsReplay
+        chatReplayShown = false
+        commentSwipeOffset = 0
         // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
         let danmakuTask: Task<Void, Never>? = session.danmakuOn
             ? Task {
-                await session.danmaku.load(videoID: video.id,
-                                           timedToken: timedToken,
-                                           fallbackToken: commentsToken)
+                await session.danmaku.load(
+                    videoID: video.id,
+                    timedToken: timedToken,
+                    fallbackToken: commentsToken,
+                    liveChatContinuation: liveChatContinuation,
+                    isReplay: liveChatIsReplay,
+                    player: session.player)
             }
             : nil
         if let token = page.commentsContinuation,
@@ -1605,57 +1832,306 @@ struct SaveToPlaylistSheet: View {
     }
 }
 
-/// ライブチャット欄（公式のチャット表示）
-struct LiveChatSheetView: View {
+/// ライブチャット欄（公式方式）。
+/// 縦画面では動画下に全幅で最初から表示され、ヘッダー左の
+/// 表示モード（トップチャット／すべてのチャット）切替と
+/// 右の×（その配信だけ非表示）、下部の投稿欄を持つ。
+/// 横全画面では右側パネルとして同じものを出す
+struct LiveChatView: View {
     let initialContinuation: String
+    var topContinuation: String? = nil
+    var allContinuation: String? = nil
+    var startsWithTop: Bool? = nil
+    var sendParams: String? = nil
+    /// 配信終了後のチャットリプレイ（再生位置に合わせて表示し、
+    /// 投稿欄は出さない）
+    var isReplay: Bool = false
+    /// リプレイの再生位置同期用
+    var player: PlayerController? = nil
+    var onHide: (() -> Void)? = nil
     @State private var messages: [InnerTubeData.LiveChatMessage] = []
+    /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
+    @State private var replayVisibleCount: Int = 0
     @State private var continuation: String?
+    @State private var modeToken: String?
+    @State private var showingTop: Bool?
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var sendFailed = false
     private let api = InnerTubeData()
+
+    private var canSwitchMode: Bool {
+        topContinuation != nil && allContinuation != nil
+    }
+
+    private var headerTitle: String {
+        if isReplay { return "チャットのリプレイ" }
+        if canSwitchMode {
+            return (showingTop ?? startsWithTop ?? true)
+                ? "トップチャット" : "すべてのチャット"
+        }
+        return "ライブチャット"
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("ライブチャット")
-                    .font(.headline)
-                    .foregroundColor(YTColor.primaryText)
+            HStack(spacing: 4) {
+                if canSwitchMode {
+                    Menu {
+                        Button {
+                            switchMode(top: true)
+                        } label: {
+                            if showingTop ?? startsWithTop ?? true {
+                                Label("トップチャット", systemImage: "checkmark")
+                            } else {
+                                Text("トップチャット")
+                            }
+                        }
+                        Button {
+                            switchMode(top: false)
+                        } label: {
+                            if !(showingTop ?? startsWithTop ?? true) {
+                                Label("すべてのチャット", systemImage: "checkmark")
+                            } else {
+                                Text("すべてのチャット")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(headerTitle)
+                                .font(.subheadline.bold())
+                                .foregroundColor(YTColor.primaryText)
+                            Image(systemName: "chevron.down")
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.primaryText)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                } else {
+                    Text(headerTitle)
+                        .font(.subheadline.bold())
+                        .foregroundColor(YTColor.primaryText)
+                }
                 Spacer()
+                if let onHide {
+                    Button {
+                        onHide()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline)
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 4)
             Divider().background(YTColor.divider)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(messages) { message in
+                        if messages.isEmpty {
+                            Text("チャットを取得中…")
+                                .font(.footnote)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
+                        ForEach(isReplay
+                                ? Array(messages.prefix(replayVisibleCount))
+                                : messages) { message in
+                            // 公式同様、アバターの横に名前＋本文を
+                            // 1つの段落として流す
                             HStack(alignment: .top, spacing: 8) {
                                 AvatarView(url: message.avatarURL, size: 24,
                                            initial: message.author)
-                                Text(message.author)
-                                    .font(.caption.bold())
+                                (Text(message.author + "  ")
+                                    .font(.footnote.bold())
                                     .foregroundColor(YTColor.secondaryText)
-                                Text(message.text)
+                                 + Text(message.text)
                                     .font(.footnote)
-                                    .foregroundColor(YTColor.primaryText)
-                                Spacer(minLength: 0)
+                                    .foregroundColor(YTColor.primaryText))
+                                    .frame(maxWidth: .infinity,
+                                           alignment: .leading)
                             }
                             .id(message.id)
                         }
                     }
-                    .padding(16)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                 }
                 .onChange(of: messages.count) { _, _ in
-                    if let last = messages.last {
+                    if !isReplay, let last = messages.last {
                         withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
+                .onChange(of: replayVisibleCount) { _, count in
+                    if count > 0, count <= messages.count {
+                        withAnimation {
+                            proxy.scrollTo(messages[count - 1].id,
+                                           anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            if !isReplay {
+                Divider().background(YTColor.divider)
+                inputBar
             }
         }
         .background(YTColor.background)
-        .task { await poll() }
+        .task(id: modeToken ?? initialContinuation) {
+            if isReplay {
+                await pollReplay()
+            } else {
+                await poll(from: modeToken ?? initialContinuation)
+            }
+        }
+        .alert("チャットを送信できませんでした",
+               isPresented: $sendFailed) {
+            Button("OK", role: .cancel) { sendFailed = false }
+        }
     }
 
-    private func poll() async {
-        var token: String? = initialContinuation
+    /// 下部の投稿欄（公式同様チャット下端に固定）。
+    /// Cookieログイン＋投稿用パラメータが取れた場合のみ送信できる
+    private var inputBar: some View {
+        HStack(spacing: 8) {
+            if Settings.hasCookies, sendParams != nil {
+                TextField("チャット…", text: $draft)
+                    .font(.footnote)
+                    .foregroundColor(YTColor.primaryText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(YTColor.surface)
+                    .cornerRadius(18)
+                    .onSubmit { send() }
+                Button {
+                    send()
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .foregroundColor(
+                            draft.trimmingCharacters(in: .whitespaces).isEmpty
+                                ? YTColor.secondaryText : YTColor.primaryText)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .disabled(sending
+                          || draft.trimmingCharacters(
+                              in: .whitespaces).isEmpty)
+            } else {
+                Text(Settings.hasCookies
+                     ? "この配信ではチャットに投稿できません"
+                     : "ログインするとチャットに参加できます")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(YTColor.surface)
+                    .cornerRadius(18)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func switchMode(top: Bool) {
+        guard let token = top ? topContinuation : allContinuation,
+              token != (modeToken ?? initialContinuation) else {
+            showingTop = top
+            return
+        }
+        showingTop = top
+        messages = []
+        modeToken = token
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespaces)
+        guard let sendParams, !text.isEmpty, !sending else { return }
+        sending = true
+        Task {
+            let ok = await api.sendLiveChat(params: sendParams, text: text)
+            sending = false
+            if ok {
+                draft = ""
+            } else {
+                sendFailed = true
+            }
+        }
+    }
+
+    /// チャットリプレイ：再生位置に合わせてメッセージを表示する。
+    /// 取得は位置の少し先まで先読みし、シーク（前後への大きな
+    /// 移動）では初期トークン＋新しい位置で取り直す
+    private func pollReplay() async {
+        var token: String? = nil
+        var started = false
+        var lastPosition: Double = -1
+        var fetching = false
+        while !Task.isCancelled {
+            let position = player?.currentTime ?? 0
+            let positionMs = Int64(max(position, 0) * 1000)
+            // シーク判定：後方へ戻った／取得済み範囲を大きく
+            // 超えて進んだ場合は取り直す
+            let bufferedEnd = messages.last?.offsetMs ?? 0
+            let seeked = lastPosition >= 0
+                && (position < lastPosition - 10
+                    || (position > lastPosition + 10
+                        && positionMs > bufferedEnd + 60_000))
+            if !started || seeked {
+                started = true
+                if seeked {
+                    messages = []
+                    replayVisibleCount = 0
+                }
+                let result = await api.liveChatReplay(
+                    continuation: initialContinuation,
+                    offsetMs: positionMs)
+                let known = Set(messages.map(\.id))
+                messages += result.messages.filter {
+                    !known.contains($0.id)
+                }
+                messages.sort {
+                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
+                }
+                token = result.continuation
+            } else if let current = token,
+                      bufferedEnd - positionMs < 15_000, !fetching {
+                // 先読みが残り15秒分を切ったら次の塊を取る
+                fetching = true
+                let result = await api.liveChatReplay(
+                    continuation: current, offsetMs: positionMs)
+                let known = Set(messages.map(\.id))
+                messages += result.messages.filter {
+                    !known.contains($0.id)
+                }
+                messages.sort {
+                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
+                }
+                token = result.continuation
+                fetching = false
+            }
+            // 古い分は捨てる（後方シーク時は取り直すため問題ない）
+            if messages.count > 600 {
+                let drop = messages.count - 600
+                messages = Array(messages.dropFirst(drop))
+                replayVisibleCount = max(0, replayVisibleCount - drop)
+            }
+            let visible = messages.prefix {
+                ($0.offsetMs ?? 0) <= positionMs
+            }.count
+            if visible != replayVisibleCount {
+                replayVisibleCount = visible
+            }
+            lastPosition = position
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+
+    private func poll(from start: String) async {
+        var token: String? = start
         while !Task.isCancelled, let current = token {
             let result = await api.liveChat(continuation: current)
             let known = Set(messages.map(\.id))

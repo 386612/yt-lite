@@ -34,6 +34,11 @@ final class MusicState: ObservableObject {
     @Published var hiddenPlaylistIDs: Set<String> = []
     @Published var checkedPlaylistIDs: Set<String> = []
     @Published var libraryShelves: [MusicShelf] = []
+    /// 自分のプレイリスト（いいねした曲を含む）内の曲ID。
+    /// クイックピックから既に持っている曲を除くため。
+    /// プレイリストID→曲ID一覧で、端末に保存して
+    /// 起動直後から除外に使う（loadLibraryで更新）
+    @Published var ownPlaylistTrackIDs: [String: [String]] = [:]
     @Published var isLoadingLibrary: Bool = false
     @Published var openedList: MusicItem?
     @Published var openedTracks: [MusicItem] = []
@@ -241,6 +246,10 @@ struct MusicView: View {
     private var libraryShelves: [MusicShelf] {
         get { state.libraryShelves }
         nonmutating set { state.libraryShelves = newValue }
+    }
+    private var ownPlaylistTrackIDs: [String: [String]] {
+        get { state.ownPlaylistTrackIDs }
+        nonmutating set { state.ownPlaylistTrackIDs = newValue }
     }
     private var isLoadingLibrary: Bool {
         get { state.isLoadingLibrary }
@@ -896,10 +905,16 @@ struct MusicView: View {
                         // 自分のプレイリスト（上）とクイック
                         // ピック以外は折りたたみ表示にする。
                         // 公式棚は取得済みなので、開閉で通信は
-                        // 増えない（カード表示だけ止める）
-                        shelfSection(
-                            shelf, large: index == 0,
-                            collapsible: !isQuickPicksShelf(shelf))
+                        // 増えない（カード表示だけ止める）。
+                        // 公式クイックピック棚は自分のプレイ
+                        // リスト内の曲を除き、残らなければ出さない
+                        if !isQuickPicksShelf(shelf)
+                            || !excludingOwnPlaylistTracks(
+                                shelf.items).isEmpty {
+                            shelfSection(
+                                shelf, large: index == 0,
+                                collapsible: !isQuickPicksShelf(shelf))
+                        }
                     }
                     ForEach(extraShelfSpecs) { spec in
                         extraShelfSection(spec)
@@ -909,7 +924,7 @@ struct MusicView: View {
                 .padding(.bottom, contentBottomPadding(
                     currentTrack == nil ? 0 : 72))
             }
-            .refreshable { await loadHome() }
+            .refreshable { await loadHome(forceRefresh: true) }
         }
     }
 
@@ -928,8 +943,21 @@ struct MusicView: View {
         return songs
     }
 
+    /// 自分のプレイリスト（いいねした曲を含む）内の曲を
+    /// 除く。クイックピックは既に持っている曲ではなく
+    /// 個人向けの新しい曲を出すため
+    private func excludingOwnPlaylistTracks(
+        _ items: [MusicItem]) -> [MusicItem] {
+        let owned = Set(ownPlaylistTrackIDs.values.flatMap { $0 })
+        guard !owned.isEmpty else { return items }
+        return items.filter { item in
+            guard let videoID = item.videoID else { return true }
+            return !owned.contains(videoID)
+        }
+    }
+
     private var quickPicks: [MusicItem] {
-        Array(homeSongs.prefix(6))
+        Array(excludingOwnPlaylistTracks(homeSongs).prefix(6))
     }
 
     /// 公式ホーム側のクイックピック棚か（折りたたみの例外）
@@ -1081,7 +1109,12 @@ struct MusicView: View {
                               large: Bool,
                               collapsible: Bool = false)
         -> some View {
-        let songs = shelf.items.filter { $0.videoID != nil }
+        // 公式クイックピック棚だけ、自分のプレイリスト内の
+        // 曲を除いて表示・再生する（他の棚は従来通り）
+        let items = isQuickPicksShelf(shelf)
+            ? excludingOwnPlaylistTracks(shelf.items)
+            : shelf.items
+        let songs = items.filter { $0.videoID != nil }
         // 同名の棚が並んでも別々に開閉できるよう、先頭の
         // 項目まで含めてキーにする
         let key = shelf.title + "|"
@@ -1106,7 +1139,7 @@ struct MusicView: View {
                                     .lineLimit(2)
                                     .multilineTextAlignment(
                                         .leading)
-                                Text("\(shelf.items.count)件")
+                                Text("\(items.count)件")
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
@@ -1124,7 +1157,7 @@ struct MusicView: View {
                         Text(shelf.title)
                             .font(.title3.bold())
                             .lineLimit(2)
-                        Text("\(shelf.items.count)件")
+                        Text("\(items.count)件")
                             .font(.caption)
                             .foregroundColor(.gray)
                     }
@@ -1163,8 +1196,8 @@ struct MusicView: View {
             if expanded {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
-                        ForEach(shelf.items) { item in
-                            shelfCard(item, in: shelf.items,
+                        ForEach(items) { item in
+                            shelfCard(item, in: items,
                                       size: large ? 168 : 150)
                         }
                     }
@@ -1877,7 +1910,6 @@ struct MusicView: View {
         .overlay(alignment: .bottom) {
             MusicBarProgress(player: player)
                 .padding(.horizontal, 14)
-                .padding(.bottom, 2)
         }
         .contentShape(Rectangle())
         .onTapGesture { openNowPlaying() }
@@ -2511,13 +2543,20 @@ struct MusicView: View {
         updateWaveformAnalyzer()
     }
 
-    /// 波形が見えている時だけ解析する。ミニ表示・歌詞表示中・
-    /// Musicを離れている間は描画だけでなくFFT解析も止める
+    /// 音声タップは常時付けっぱなしにし（棒→オフでも
+    /// 外さない）、FFT解析だけ波形が見えている時に限る。
+    /// ミニ表示・歌詞表示中・Musicを離れている間は描画と
+    /// 解析を止めるが、audioMixには触らない（再生中に
+    /// 付け外しすると一瞬無音になるため）。通常動画の
+    /// 再生中にそのアイテムへタップを付けないよう、
+    /// Musicの曲が現在の時だけアイテムを渡す
     private func updateWaveformAnalyzer() {
         WaveformAnalyzer.shared.setEnabled(
-            waveformStyle != .off && isPresented && !showLyrics
+            waveformStyle != .off,
+            analyzing: isPresented && !showLyrics
                 && nowPlayingProgress > 0.55,
-            currentItem: player.player.currentItem)
+            currentItem: currentTrack != nil
+                ? player.player.currentItem : nil)
     }
 
     private func setWaveformArtworkOn(_ on: Bool) {
@@ -2966,15 +3005,83 @@ struct MusicView: View {
         if liked { likedIDs.remove(track.id) } else { likedIDs.insert(track.id) }
         UserDefaults.standard.set(Array(likedIDs), forKey: Self.likedKey)
         Task {
-            let ok = await dataAPI.rate(
-                videoID: track.id, action: liked ? .remove : .like)
-            if !ok {
+            // 「いいねした曲」棚はCookie必須でWEB_REMIX＋Cookie
+            // 経路で取るため、付け外しも同じ経路・同じアカウント
+            // で送る。従来は通常YouTube側経路で、OAuthがあると
+            // TV文脈＋Bearerが優先され、解除がMusic側の一覧に
+            // 反映されず残ることがあった（実機報告2026-12-18、
+            // プル更新でも消えなかった）。Cookieが無い時だけ
+            // 従来経路（OAuth）を使う
+            let ok: Bool
+            if Settings.hasCookies {
+                ok = await api.rate(videoID: track.id, liked: !liked)
+            } else {
+                ok = await dataAPI.rate(
+                    videoID: track.id, action: liked ? .remove : .like)
+            }
+            if ok {
+                reflectLikeChange(track: track, liked: !liked)
+            } else {
                 if liked { likedIDs.insert(track.id) }
                 else { likedIDs.remove(track.id) }
                 UserDefaults.standard.set(Array(likedIDs),
                                           forKey: Self.likedKey)
-                showToast("いいねできませんでした")
+                showToast(liked ? "いいねを取り消せませんでした"
+                                : "いいねできませんでした")
             }
+        }
+    }
+
+    /// ハートの付け外し成功をライブラリ表示へ即座に反映する。
+    /// 従来は棚・詳細一覧を更新する処理が無く、再生画面を
+    /// 閉じても古い「いいねした曲」棚が残り続けた。最後の
+    /// 1曲を外した場合は棚自体を消す（取得結果が空の時は
+    /// 既存の棚を残す loadLibrary の仕様で消えないため）
+    private func reflectLikeChange(track: VideoItem, liked: Bool) {
+        // クイックピック除外用の「いいねした曲」分も合わせる
+        var likedTrackIDs =
+            ownPlaylistTrackIDs["FEmusic_liked_videos"] ?? []
+        if liked {
+            if !likedTrackIDs.contains(track.id) {
+                likedTrackIDs.insert(track.id, at: 0)
+            }
+        } else {
+            likedTrackIDs.removeAll { $0 == track.id }
+        }
+        ownPlaylistTrackIDs["FEmusic_liked_videos"] = likedTrackIDs
+        persistOwnPlaylistTrackIDs()
+        var shelves = libraryShelves
+        if let index = shelves.firstIndex(
+            where: { $0.title == "いいねした曲" }) {
+            if liked {
+                if !shelves[index].items.contains(
+                    where: { $0.videoID == track.id }) {
+                    shelves[index].items.insert(
+                        MusicItem(id: track.id, title: track.title,
+                                  subtitle: track.channelTitle,
+                                  thumbnailURL: track.thumbnailURL,
+                                  videoID: track.id, browseID: nil,
+                                  durationText: track.durationText),
+                        at: 0)
+                    // 取得時の上限（30件）に合わせる
+                    shelves[index].items = Array(
+                        shelves[index].items.prefix(30))
+                }
+            } else {
+                shelves[index].items.removeAll {
+                    $0.videoID == track.id
+                }
+                if shelves[index].items.isEmpty {
+                    shelves.remove(at: index)
+                }
+            }
+            libraryShelves = shelves
+        }
+        // いいねした曲の詳細一覧を開いたまま外した場合も消す
+        if !liked, let browseID = openedList?.browseID,
+           browseID == "FEmusic_liked_videos"
+            || browseID == "VLLL" || browseID == "LL" {
+            openedTracks.removeAll { $0.videoID == track.id }
         }
     }
 
@@ -2996,11 +3103,16 @@ struct MusicView: View {
     }
 
     private static let likedKey = "ytlite.musicLikedIDs"
+    private static let ownPlaylistTracksKey =
+        "ytlite.musicOwnPlaylistTracks"
     private static let searchHistoryKey = "ytlite.musicSearchHistory"
 
     private func loadPersisted() {
         likedIDs = Set(UserDefaults.standard.stringArray(
             forKey: Self.likedKey) ?? [])
+        ownPlaylistTrackIDs = UserDefaults.standard.dictionary(
+            forKey: Self.ownPlaylistTracksKey)
+            as? [String: [String]] ?? [:]
         musicSearchHistory = UserDefaults.standard.stringArray(
             forKey: Self.searchHistoryKey) ?? []
         let savedProviders = UserDefaults.standard.dictionary(
@@ -3202,6 +3314,19 @@ struct MusicView: View {
                 registerPlaylistTracks(browseID: browseID,
                                        title: item.title,
                                        tracks: tracks)
+                // 自分のプレイリスト／いいねした曲を開いた
+                // 時は、クイックピック除外用の曲IDも更新する
+                if browseID == "FEmusic_liked_videos" {
+                    recordOwnPlaylistTracks(
+                        playlistID: browseID, tracks: tracks)
+                } else if browseID.hasPrefix("VL"),
+                          myPlaylists.contains(where: {
+                              $0.id == String(browseID.dropFirst(2))
+                          }) {
+                    recordOwnPlaylistTracks(
+                        playlistID: String(browseID.dropFirst(2)),
+                        tracks: tracks)
+                }
                 // 別のリストを開き直していたら古い結果を捨てる
                 if openedList?.id == item.id {
                     openedTracks = tracks
@@ -3209,6 +3334,22 @@ struct MusicView: View {
                 }
             }
         }
+    }
+
+    /// 自分のプレイリスト内の曲IDを覚えて保存する
+    /// （クイックピックの除外用）。一覧取得は続きを
+    /// 取っていないため、続きの分にある曲は除外できない
+    private func recordOwnPlaylistTracks(
+        playlistID: String, tracks: [MusicItem]) {
+        ownPlaylistTrackIDs[playlistID] =
+            tracks.compactMap { $0.videoID }
+        persistOwnPlaylistTrackIDs()
+    }
+
+    private func persistOwnPlaylistTrackIDs() {
+        UserDefaults.standard.set(
+            ownPlaylistTrackIDs,
+            forKey: Self.ownPlaylistTracksKey)
     }
 
     /// プレイリスト（いいねした曲を含む）の曲一覧を
@@ -3254,6 +3395,8 @@ struct MusicView: View {
             registerPlaylistTracks(browseID: "VL\(playlist.id)",
                                    title: playlist.title,
                                    tracks: tracks)
+            recordOwnPlaylistTracks(playlistID: playlist.id,
+                                    tracks: tracks)
             let songs = tracks.filter { $0.videoID != nil }
             guard !songs.isEmpty else {
                 showToast("曲を取得できませんでした")
@@ -3386,9 +3529,17 @@ struct MusicView: View {
         startCurrent()
     }
 
-    private func loadHome() async {
+    private func loadHome(forceRefresh: Bool = false) async {
         isLoadingHome = true
         homeError = nil
+        // プル更新時はライブラリ（自分のプレイリスト棚・
+        // クイックピック除外用の曲ID）も並行に取り直す。
+        // 従来はプレイリストが空の時しか取得せず、ホームの
+        // プルでは古いままだった
+        let libraryTask: Task<Void, Never>? =
+            (forceRefresh && Settings.isLoggedIn)
+            ? Task { await loadLibrary(forceRefresh: true) }
+            : nil
         do {
             shelves = try await api.homeShelves()
             if shelves.isEmpty { homeError = "取得できませんでした" }
@@ -3397,6 +3548,20 @@ struct MusicView: View {
                 ?? error.localizedDescription
         }
         isLoadingHome = false
+        if forceRefresh {
+            // 追加棚は取得済みを保持して開き直しても取り直さない
+            // 仕様のため、プル更新では破棄する。開いている棚だけ
+            // 取り直し、閉じている棚は次に開いた時に取得する
+            let expandedSpecs = extraShelfSpecs.filter {
+                expandedExtraShelfTitles.contains($0.title)
+            }
+            extraShelves = []
+            extraShelfErrors = [:]
+            for spec in expandedSpecs {
+                await loadExtraShelf(spec)
+            }
+        }
+        await libraryTask?.value
         guard !shelves.isEmpty else { return }
         // 追加棚は折りたたみ表示で、開いた時だけ取得する
         // （ホーム表示だけでは追加棚の通信をしない）
@@ -3551,6 +3716,16 @@ struct MusicView: View {
            !fetched.isEmpty || myPlaylists.isEmpty {
             myPlaylists = fetched
         }
+        // 削除されたプレイリスト分の除外用曲IDを掃除する
+        // （いいねした曲分は残す）
+        if !myPlaylists.isEmpty {
+            let currentIDs = Set(myPlaylists.map { $0.id })
+                .union(["FEmusic_liked_videos"])
+            ownPlaylistTrackIDs = ownPlaylistTrackIDs.filter {
+                currentIDs.contains($0.key)
+            }
+            persistOwnPlaylistTrackIDs()
+        }
         // 個人向け棚はプレイリスト表示を待たせないよう後から足す
         if let fetchedShelves = await api.libraryShelves(),
            !fetchedShelves.isEmpty || libraryShelves.isEmpty {
@@ -3562,6 +3737,9 @@ struct MusicView: View {
             registerPlaylistTracks(
                 browseID: "FEmusic_liked_videos",
                 title: "いいねした曲", tracks: liked.items)
+            recordOwnPlaylistTracks(
+                playlistID: "FEmusic_liked_videos",
+                tracks: liked.items)
         }
         // プレイリストの中身を確認し、曲が1件も取れない
         // もの（開いても「曲を取得できませんでした」になる
@@ -3575,6 +3753,11 @@ struct MusicView: View {
         // 消えたり出たりしないため）。Cookieが無いと非公開
         // プレイリストの中身が取れず誤判定するため対象外
         guard Settings.hasCookies else { return }
+        // 件数0のプレイリストは除外用曲IDも空にする
+        for playlist in myPlaylists where isEmptyPlaylist(playlist) {
+            ownPlaylistTrackIDs[playlist.id] = []
+        }
+        persistOwnPlaylistTrackIDs()
         let unchecked = myPlaylists.filter {
             !isEmptyPlaylist($0)
                 && (forceRefresh
@@ -3584,6 +3767,10 @@ struct MusicView: View {
             guard let tracks = await api.tracksOptional(
                 browseID: "VL\(playlist.id)") else { continue }
             checkedPlaylistIDs.insert(playlist.id)
+            // 中身確認で取れた曲IDをクイックピック除外用に
+            // 覚える（追加の通信はしない）
+            recordOwnPlaylistTracks(playlistID: playlist.id,
+                                    tracks: tracks)
             if tracks.isEmpty {
                 hiddenPlaylistIDs.insert(playlist.id)
             } else {
@@ -4681,6 +4868,28 @@ struct MusicAPI {
             }
         }
         return anySuccess ? shelves : nil
+    }
+
+    /// いいね／取り消し。「いいねした曲」棚と同じ
+    /// WEB_REMIX＋Cookie経路で送る（通常YouTube側経路は
+    /// OAuthがあるとTV文脈が優先され、解除がMusic側の
+    /// 一覧に反映されないことがあった）。書き込みなので
+    /// post() のゲスト再試行は使わず、認証付きで失敗したら
+    /// そのまま失敗にする。拒否でもHTTP 200で返る場合が
+    /// あるため、応答内の STATUS_FAILED も失敗として扱う
+    func rate(videoID: String, liked: Bool) async -> Bool {
+        guard Settings.hasCookies else { return false }
+        let endpoint = liked ? "like/like" : "like/removelike"
+        guard let json = try? await performPost(
+            endpoint, body: ["target": ["videoId": videoID]],
+            authenticated: true) else { return false }
+        var failed = false
+        Self.walk(json) { dict in
+            if (dict["status"] as? String) == "STATUS_FAILED" {
+                failed = true
+            }
+        }
+        return !failed
     }
 
     private func post(_ endpoint: String,

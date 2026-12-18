@@ -34,7 +34,13 @@ enum MusicWaveformStyle: Int, CaseIterable {
 /// 前回値から最新値へ補間し、60fpsで描き直して滑らかに
 /// 見せる（棒・膜とも）。
 /// FFT自体は軽く、常時回しても負荷は小さい
-/// （実機未実測）。
+/// （実機未実測）。ただし解析は波形が見えている時だけ
+/// 行い、見えていない間はタップのコールバックを素通り
+/// させる。タップ自体は波形がオンの間付けっぱなしに
+/// する。再生中にaudioMixを付け外しすると音声経路が
+/// 再構成されて一瞬無音になるため（ミニ化・歌詞表示の
+/// たびに曲が一瞬止まる実機報告、#198）、可視性の変化
+/// ではaudioMixに一切触らない
 /// HLS再生ではタップにサンプルが来ないことがあり、その場合は
 /// 波形が平らなままになる（Musicの音声のみ形式と
 /// プレイリスト曲キャッシュはファイル形式なので取れる想定）
@@ -63,8 +69,16 @@ final class WaveformAnalyzer: ObservableObject {
     private var displayDuration: TimeInterval = 0.05
     private var lastPublishAt: Date?
 
-    private(set) var isEnabled = false
+    /// FFT解析を実行するか。波形が見えている時だけtrue。
+    /// オーディオスレッドのprocessが読むためlockで守る
+    private var isAnalyzing = false
     private weak var attachedItem: AVPlayerItem?
+    /// attachの非同期処理が進行中のアイテム（同じアイテム
+    /// への二重attachでaudioMixを二度設定しないため）
+    private weak var attachingItem: AVPlayerItem?
+    /// attachの世代。古い非同期処理が後から
+    /// audioMixを設定しないようにする
+    private var attachGeneration = 0
     private var tap: MTAudioProcessingTap?
 
     private let lock = NSLock()
@@ -122,34 +136,63 @@ final class WaveformAnalyzer: ObservableObject {
         }
     }
 
-    /// 表示ON/OFF。OFFにしたらタップを外して解析を止める
-    func setEnabled(_ enabled: Bool, currentItem: AVPlayerItem?) {
-        isEnabled = enabled
-        if enabled {
-            if let currentItem { attach(to: currentItem) }
-        } else {
-            detach()
+    /// 波形のオン／オフと解析の可否を受ける。タップ自体は
+    /// Musicの音声のみアイテムへ常時付けっぱなしにし、
+    /// 棒→オフでも外さない（再生中にaudioMixを付け外し
+    /// すると一瞬無音になるため）。FFT解析だけを波形が
+    /// 見えている時に限り、それ以外はタップのコールバックを
+    /// 素通りさせる
+    func setEnabled(_ waveformOn: Bool, analyzing: Bool,
+                    currentItem: AVPlayerItem?) {
+        let shouldAnalyze = waveformOn && analyzing
+        lock.lock()
+        let wasAnalyzing = isAnalyzing
+        isAnalyzing = shouldAnalyze
+        if wasAnalyzing, !shouldAnalyze {
+            // 古いサンプルを持ち越さない。次に解析を再開
+            // した時は0から立ち上がる
+            pending.removeAll()
+            smoothed = Array(repeating: 0,
+                             count: Self.bandCount)
         }
+        lock.unlock()
+        if wasAnalyzing, !shouldAnalyze {
+            publishLevels(
+                Array(repeating: 0,
+                      count: Self.bandCount))
+        }
+        if let currentItem { attach(to: currentItem) }
     }
 
-    /// 再生アイテムが変わった時にPlayerControllerから呼ばれる。
-    /// OFFの間は何もしない（タップを付けないので再生経路に
-    /// 一切触らない）
+    /// 再生アイテムが変わった時にPlayerControllerから呼ばれる
+    /// （Musicの音声のみ再生の時だけ）。波形のオン／オフや
+    /// ミニ・歌詞表示に関わらず常時付ける（再生開始前なので
+    /// 無音は出ない想定）
     func itemChanged(_ item: AVPlayerItem) {
-        guard isEnabled else { return }
         attach(to: item)
     }
 
     private func attach(to item: AVPlayerItem) {
-        if attachedItem === item, tap != nil { return }
+        if attachedItem === item,
+           tap != nil || attachingItem === item { return }
         attachedItem = item
+        attachingItem = item
+        // 前のアイテムのタップを持ち越さない（失敗時に
+        // 再試行できるようにする。旧アイテム側のaudioMixは
+        // そのまま残るが、再生対象ではない）
+        tap = nil
+        attachGeneration += 1
+        let generation = attachGeneration
         Task { @MainActor [weak self] in
-            guard let self, self.isEnabled,
+            guard let self,
+                  self.attachGeneration == generation,
                   self.attachedItem === item else { return }
             let tracks = try? await item.asset.loadTracks(
                 withMediaType: .audio)
-            guard self.isEnabled, self.attachedItem === item,
-                  let track = tracks?.first,
+            guard self.attachGeneration == generation,
+                  self.attachedItem === item else { return }
+            self.attachingItem = nil
+            guard let track = tracks?.first,
                   let tap = self.makeTap() else { return }
             self.tap = tap
             let params = AVMutableAudioMixInputParameters(
@@ -159,18 +202,6 @@ final class WaveformAnalyzer: ObservableObject {
             mix.inputParameters = [params]
             item.audioMix = mix
         }
-    }
-
-    private func detach() {
-        attachedItem?.audioMix = nil
-        attachedItem = nil
-        tap = nil
-        lock.lock()
-        pending.removeAll()
-        smoothed = Array(repeating: 0, count: Self.bandCount)
-        lock.unlock()
-        publishLevels(
-            Array(repeating: 0, count: Self.bandCount))
     }
 
     /// 一時停止時はタップにサンプルが来なくなるため、
@@ -250,7 +281,9 @@ final class WaveformAnalyzer: ObservableObject {
         frames: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard isEnabled, isFloat else { return }
+        // 波形が見えていない間は解析せず素通りする
+        // （タップ自体は付けっぱなし）
+        guard isAnalyzing, isFloat else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !buffers.isEmpty else { return }
         if isInterleaved {

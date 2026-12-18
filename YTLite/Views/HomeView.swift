@@ -230,7 +230,7 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 16)
             }
-            .refreshable { await load(forceReplace: true) }
+            .refreshable { await load(forceReplace: true, forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
                 // 戻る（マイページと同じ公式方式）
@@ -246,13 +246,15 @@ struct HomeView: View {
         }
     }
 
-    private func load(forceReplace: Bool = false) async {
+    private func load(forceReplace: Bool = false,
+                      forceRefresh: Bool = false) async {
         if videos.isEmpty { isLoading = true }
         errorMessage = nil
         continuation = nil
         continuationSource = nil
         do {
-            let page = try await fetchPage(continuation: nil)
+            let page = try await fetchPage(continuation: nil,
+                                           forceRefresh: forceRefresh)
             if forceReplace || videos.isEmpty || selectedChip != "すべて" {
                 withAnimation(.easeOut(duration: 0.3)) {
                     videos = page.videos
@@ -305,26 +307,31 @@ struct HomeView: View {
         isLoadingMore = false
     }
 
-    private func fetchPage(continuation: String?) async throws -> FeedPage {
+    private func fetchPage(continuation: String?,
+                           forceRefresh: Bool = false) async throws -> FeedPage {
         let query = chips.first { $0.name == selectedChip }?.query ?? nil
         if let query {
             if query == "live" {
                 // ライブ絞り込みフィルタ
                 return try await api.search(query: "ライブ配信",
                                             params: "EgJAAQ==",
-                                            continuation: continuation)
+                                            continuation: continuation,
+                                            forceRefresh: forceRefresh)
             }
-            return try await api.search(query: query, continuation: continuation)
+            return try await api.search(query: query, continuation: continuation,
+                                        forceRefresh: forceRefresh)
         }
         // 検索フォールバックのトークンは search エンドポイントで使う
         if let continuation, let source = continuationSource,
            source.hasPrefix("search:") {
             return try await api.search(
                 query: String(source.dropFirst("search:".count)),
-                continuation: continuation)
+                continuation: continuation,
+                forceRefresh: forceRefresh)
         }
         return try await api.home(continuation: continuation,
-                                  source: continuationSource)
+                                  source: continuationSource,
+                                  forceRefresh: forceRefresh)
     }
 }
 
