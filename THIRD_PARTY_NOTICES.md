@@ -67,6 +67,45 @@ YTLite 本体のソースコードは MIT License（[LICENSE](LICENSE)）です�
   （アプリ内では Keychain 等に保存され、外部へ送信されるのは
   YouTube / Google への認証用途のみです）。
 
+## NCS4JS
+
+- プロジェクト: [NCS4JS](https://github.com/androidprod/NCS4JS)
+  （androidprod、MIT License）
+- 用途: Music再生画面の円形波形表示「膜」。WebGL2で
+  NCS風ビジュアライザを再現する `ncs-visualizer.js` の
+  方式と定義値（Perlinフラクタルノイズでずらした
+  322×322個の粒子を球面へ投影し、分離ガウスぼかしと
+  合成する描画、低音振幅の重み付けとスプリング）を
+  Metal Shading Languageへ移植しています。入力
+  （帯域レベル）と色（アートワークの代表色）は本アプリの
+  ものを使います。
+- MIT License の条件に従い、ここに出典とライセンスを
+  表示します。
+
+> MIT License
+>
+> Permission is hereby granted, free of charge, to any person
+> obtaining a copy of this software and associated
+> documentation files (the "Software"), to deal in the
+> Software without restriction, including without limitation
+> the rights to use, copy, modify, merge, publish, distribute,
+> sublicense, and/or sell copies of the Software, and to
+> permit persons to whom the Software is furnished to do so,
+> subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall
+> be included in all copies or substantial portions of the
+> Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+> KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+> WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+> PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS
+> OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+> OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+> OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+> SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## 参考にしたプロジェクト
 
 - [Flow](https://github.com/Flow-Tube/Flow)（GPL-3.0）:

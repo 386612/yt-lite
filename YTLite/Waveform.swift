@@ -2,6 +2,10 @@ import SwiftUI
 import AVFoundation
 import Accelerate
 import MediaToolbox
+import Metal
+import MetalKit
+import QuartzCore
+import UIKit
 
 /// Music再生画面の円形波形表示の種類。
 /// 歌詞提供元チップと同じ位置のチップでいつでも切り替えられる
@@ -361,13 +365,17 @@ final class WaveformAnalyzer: ObservableObject {
 /// ものを渡す（背景グラデーションは同じ代表色を暗くした
 /// ものなので、明るくすれば埋もれない）。
 /// アートワークの背後に重ねる。
-/// 棒は円の周りへ伸び、膜は半径が波打つ円を塗る
+/// 棒はSwiftUI Canvasで円の周りへ伸ばし、膜は
+/// NCS4JS（https://github.com/androidprod/NCS4JS、MIT）の
+/// WebGL2方式をMetalへ移植したNCSMembraneViewで描く
 struct CircularWaveformView: View {
     @ObservedObject private var analyzer = WaveformAnalyzer.shared
     let style: MusicWaveformStyle
     var color: Color = .white
-    /// 中心のアートワークを出すか。消す時は膜の内側の波と
-    /// 格子ドットを中心まで広げて、輪だけにならないようにする
+    /// 中心のアートワークを出すか。膜はNCS4JS方式の粒子場が
+    /// 中心まで広がるため、アートワークのオン／オフで
+    /// 描画自体は変えず、アートワークが上に重なるかどうか
+    /// だけが変わる（オフで中心の粒子が見える）
     var showsArtwork = true
     /// 再生画面が開いている時だけ60fpsで描き直す。
     /// 閉じている間（透明）まで回すと無駄な負荷になる
@@ -375,336 +383,839 @@ struct CircularWaveformView: View {
 
     var body: some View {
         Group {
-            if isActive {
+            if style == .membrane {
+                NCSMembraneView(color: color,
+                                isActive: isActive)
+            } else if isActive {
                 // 解析更新は約20回/秒しか来ないため、表示
                 // リフレッシュごとに補間値を描いて60fpsに
                 // 見せる
                 TimelineView(
                     .animation(minimumInterval: 1.0 / 60.0)
                 ) { timeline in
-                    waveformCanvas(
+                    barsCanvas(
                         levels: analyzer.interpolatedLevels(
-                            at: timeline.date),
-                        date: timeline.date)
+                            at: timeline.date))
                 }
             } else {
-                waveformCanvas(levels: analyzer.levels,
-                               date: Date())
+                barsCanvas(levels: analyzer.levels)
             }
         }
         .allowsHitTesting(false)
     }
 
-    private func waveformCanvas(levels: [Float],
-                                date: Date) -> some View {
+    private func barsCanvas(levels: [Float]) -> some View {
         Canvas { context, size in
+            guard style == .bars else { return }
             let center = CGPoint(x: size.width / 2,
                                  y: size.height / 2)
             // アートワーク（波形枠の約0.70倍、半径は枠の
-            // 約0.35倍）より内側の波の限界を外に置き、
-            // 膜の内側の波や格子ドットが見える隙間を取る。
-            // 空いた分で棒の最長も従来より長くする
-            // （最大到達半径は枠の約0.48倍で、枠内に収まる）
+            // 約0.35倍）の外側に棒の根元を置く。最大到達半径は
+            // 枠の約0.48倍で、枠内に収まる
             let baseRadius = min(size.width, size.height) * 0.375
             let maxReach = min(size.width, size.height) * 0.105
-            switch style {
-            case .off:
-                break
-            case .bars:
-                for (index, level) in levels.enumerated() {
-                    let angle = -Double.pi / 2
-                        + Double(index) / Double(levels.count)
-                        * 2 * Double.pi
-                    let length = 3 + CGFloat(level) * maxReach
-                    let start = CGPoint(
-                        x: center.x + CGFloat(cos(angle)) * baseRadius,
-                        y: center.y + CGFloat(sin(angle)) * baseRadius)
-                    let end = CGPoint(
-                        x: center.x
-                            + CGFloat(cos(angle)) * (baseRadius + length),
-                        y: center.y
-                            + CGFloat(sin(angle)) * (baseRadius + length))
-                    var path = Path()
-                    path.move(to: start)
-                    path.addLine(to: end)
-                    context.stroke(
-                        path,
-                        with: .color(color.opacity(
-                            0.35 + 0.6 * Double(level))),
-                        style: StrokeStyle(lineWidth: 3,
-                                           lineCap: .round))
-                }
-            case .membrane:
-                // NCSのオーディオスペクトラム風（凌提示GIF）:
-                // 外側はほぼ固定の発光する円の縁、内側の縁が
-                // 波打って膜の厚みが場所ごとに変わる液体状の輪。
-                // 低音で輪全体が膨らみ、内側に位相のずれた波を
-                // 重ねて立体感を出し、円の内側に格子状の
-                // ドットを置く。中心は円形アートワークが
-                // 覆うため、波はアートワークの外側で見える範囲
-                // （baseRadius〜外縁）に収める
-                guard levels.count > 2 else { break }
-                // GIFの波は棘ではなく滑らかな大きなうねりなので
-                // 平滑化は強めに
-                var smoothed: [Float] = []
-                for index in levels.indices {
-                    let count = levels.count
-                    smoothed.append(
-                        levels[(index + count - 2) % count] * 0.04
-                        + levels[(index + count - 1) % count] * 0.14
-                        + levels[index] * 0.64
-                        + levels[(index + 1) % count] * 0.14
-                        + levels[(index + 2) % count] * 0.04)
-                }
-                let bass = smoothed.prefix(8).reduce(0, +) / 8
-                let mid = smoothed[8..<24].reduce(0, +) / 16
-                // 膨らむ動き: 低音で外縁ごと膨らむ
-                let meanLevel = smoothed.reduce(0, +)
-                    / Float(smoothed.count)
-                let outerRadius = (baseRadius + maxReach * 0.92)
-                    * (1 + CGFloat(bass) * 0.045
-                       + CGFloat(mid) * 0.012)
-                // アートワークを消す時は内側の波を中心寄りまで
-                // 入れ込めるようにする
-                let innerLimit = showsArtwork
-                    ? baseRadius + 2 : baseRadius * 0.45
-                let innerReach: CGFloat = showsArtwork ? 0.48 : 1.5
-                let echoReach1: CGFloat = showsArtwork ? 0.72 : 1.8
-                let echoReach2: CGFloat = showsArtwork ? 0.90 : 2.1
-                func bandLevel(distance: Double,
-                               shift: Double) -> Float {
-                    var shifted = distance + shift
-                    shifted -= floor(shifted / 2) * 2
-                    if shifted > 1 { shifted = 2 - shifted }
-                    let bandPosition = shifted
-                        * Double(smoothed.count - 1)
-                    let lower = Int(bandPosition)
-                    let upper = min(lower + 1,
-                                    smoothed.count - 1)
-                    let blend = Float(bandPosition
-                                      - Double(lower))
-                    return smoothed[lower] * (1 - blend)
-                        + smoothed[upper] * blend
-                }
-                // 内側の縁の半径。レベルが高い所ほど内側へ
-                // 膨らんで膜が厚くなる。ずらした波を重ねて
-                // うねりを複雑にする
-                func innerRadius(fraction: Double,
-                                 shift: Double,
-                                 reach: CGFloat) -> CGFloat {
-                    let distance = min(fraction, 1 - fraction) * 2
-                    let level = bandLevel(distance: distance,
-                                          shift: shift) * 0.62
-                        + bandLevel(distance: distance,
-                                    shift: shift + 0.31) * 0.23
-                        + bandLevel(distance: distance,
-                                    shift: shift - 0.17) * 0.15
-                    // 全帯域が高めでも形が変わるよう、平均との
-                    // 差を拡大してうねりを作る（実機で形がほぼ
-                    // 変わらなかったため）。静かな時は全体を薄く
-                    let contrast = min(
-                        max(0.30 + (level - meanLevel) * 2.6, 0), 1)
-                    let energy = min(
-                        max(0.35 + meanLevel * 0.9, 0.35), 1)
-                    let shaped = contrast * energy
-                    // 膜はGIF並みに細く（基礎の厚みを小さく）
-                    let radius = outerRadius
-                        - maxReach * 0.07
-                        - CGFloat(shaped) * maxReach * reach
-                    return max(radius, innerLimit)
-                }
-                func wavyPath(shift: Double,
-                              reach: CGFloat) -> Path {
-                    let pointCount = 192
-                    var points: [CGPoint] = []
-                    points.reserveCapacity(pointCount)
-                    for index in 0..<pointCount {
-                        let fraction = Double(index)
-                            / Double(pointCount)
-                        let angle = -Double.pi / 2
-                            + fraction * 2 * Double.pi
-                        let radius = innerRadius(
-                            fraction: fraction, shift: shift,
-                            reach: reach)
-                        points.append(CGPoint(
-                            x: center.x
-                                + CGFloat(cos(angle)) * radius,
-                            y: center.y
-                                + CGFloat(sin(angle)) * radius))
-                    }
-                    var path = Path()
-                    for index in points.indices {
-                        let current = points[index]
-                        let next = points[(index + 1)
-                                          % points.count]
-                        let midPoint = CGPoint(
-                            x: (current.x + next.x) / 2,
-                            y: (current.y + next.y) / 2)
-                        if index == 0 {
-                            path.move(to: midPoint)
-                        } else {
-                            path.addQuadCurve(to: midPoint,
-                                              control: current)
-                        }
-                    }
-                    let first = points[0]
-                    let second = points[1]
-                    path.addQuadCurve(
-                        to: CGPoint(
-                            x: (first.x + second.x) / 2,
-                            y: (first.y + second.y) / 2),
-                        control: first)
-                    path.closeSubpath()
-                    return path
-                }
-                let outerPath = Path(ellipseIn: CGRect(
-                    x: center.x - outerRadius,
-                    y: center.y - outerRadius,
-                    width: outerRadius * 2,
-                    height: outerRadius * 2))
-                let innerPath = wavyPath(shift: 0, reach: innerReach)
-                // 膜本体: 外円と内側の波の間を塗る。外縁側が
-                // 明るく内側へ薄れる放射グラデーションで
-                // 立体感を出す
-                var membrane = outerPath
-                membrane.addPath(innerPath)
-                context.fill(
-                    membrane,
-                    with: .radialGradient(
-                        Gradient(colors: [
-                            color.opacity(0.10),
-                            color.opacity(0.45),
-                            color.opacity(0.98),
-                        ]),
-                        center: center,
-                        startRadius: innerLimit,
-                        endRadius: outerRadius),
-                    style: FillStyle(eoFill: true))
-                // 内側の波の残響を2枚、位相をずらして重ねる
-                // 残響は膜より内側（暗い隙間）へ出して目立たせる
+            for (index, level) in levels.enumerated() {
+                let angle = -Double.pi / 2
+                    + Double(index) / Double(levels.count)
+                    * 2 * Double.pi
+                let length = 3 + CGFloat(level) * maxReach
+                let start = CGPoint(
+                    x: center.x + CGFloat(cos(angle)) * baseRadius,
+                    y: center.y + CGFloat(sin(angle)) * baseRadius)
+                let end = CGPoint(
+                    x: center.x
+                        + CGFloat(cos(angle)) * (baseRadius + length),
+                    y: center.y
+                        + CGFloat(sin(angle)) * (baseRadius + length))
+                var path = Path()
+                path.move(to: start)
+                path.addLine(to: end)
                 context.stroke(
-                    wavyPath(shift: 0.23, reach: echoReach1),
-                    with: .color(color.opacity(0.60)),
-                    lineWidth: 1.7)
-                context.stroke(
-                    wavyPath(shift: -0.14, reach: echoReach2),
-                    with: .color(color.opacity(0.38)),
-                    lineWidth: 1.3)
-                // 内側の縁の発光と明るい線
-                context.stroke(
-                    innerPath,
-                    with: .color(color.opacity(0.28)),
-                    style: StrokeStyle(lineWidth: 7,
-                                       lineJoin: .round))
-                context.stroke(
-                    innerPath,
-                    with: .color(color.opacity(0.95)),
-                    lineWidth: 2.0)
-                // 外縁の発光と芯。芯は白を混ぜてGIFの明るい
-                // 縁に寄せる
-                context.stroke(
-                    outerPath,
-                    with: .color(color.opacity(0.18)),
-                    style: StrokeStyle(lineWidth: 22,
-                                       lineJoin: .round))
-                context.stroke(
-                    outerPath,
-                    with: .color(color.opacity(0.32)),
-                    style: StrokeStyle(lineWidth: 11,
-                                       lineJoin: .round))
-                context.stroke(
-                    outerPath,
-                    with: .color(color.opacity(0.50)),
-                    style: StrokeStyle(lineWidth: 5,
-                                       lineJoin: .round))
-                context.stroke(
-                    outerPath,
-                    with: .color(color.opacity(0.98)),
-                    lineWidth: 2.8)
-                context.stroke(
-                    outerPath,
-                    with: .color(Color.white.opacity(0.80)),
-                    lineWidth: 1.4)
-                // パーティクル: GIFと同じく、ランダムに散る点
-                // ではなく円の内側に規則正しく並ぶ格子状の
-                // ドット。点自体は格子の位置から大きく動かず、
-                // 波の山が通る所だけ明るくなって少し外へ寄る
-                // ことで、点の列が波の等高線のように見える。
-                // 中心は円形アートワークに隠れるため、描くのは
-                // アートワークの縁から膜の内側の波までの
-                // 輪の部分だけ（格子の並びは全体で共通）。
-                // 明るさ3段階にまとめて描くので負荷は小さい
-                let time = date.timeIntervalSinceReferenceDate
-                let spacing = max(
-                    5, min(size.width, size.height) * 0.022)
-                let steps = Int(outerRadius / spacing)
-                var particlePaths = [Path(), Path(), Path()]
-                for row in -steps...steps {
-                    for col in -steps...steps {
-                        let offsetX = CGFloat(col) * spacing
-                        let offsetY = CGFloat(row) * spacing
-                        let radius = hypot(offsetX, offsetY)
-                        // アートワークを消す時は中心まで格子を描く
-                        let dotInnerLimit = showsArtwork
-                            ? baseRadius - spacing * 1.6 : 0
-                        guard radius > dotInnerLimit,
-                              radius < outerRadius else { continue }
-                        let angle = atan2(Double(offsetY),
-                                          Double(offsetX))
-                        var fraction = (angle + Double.pi / 2)
-                            / (2 * Double.pi)
-                        fraction -= floor(fraction)
-                        // 膜の内側の波より内側だけに置く
-                        guard radius < innerRadius(
-                            fraction: fraction, shift: 0,
-                            reach: innerReach) - 2 else { continue }
-                        let distance = min(fraction,
-                                           1 - fraction) * 2
-                        let level = bandLevel(distance: distance,
-                                              shift: 0)
-                        // 半径方向へ進む波の山。低音が強いほど
-                        // 速く進み、帯域レベルが高い方向ほど
-                        // 明るくなる
-                        let phase = Double(radius / spacing)
-                            * (Double.pi / 2)
-                            - time * (1.4 + Double(bass) * 2.4)
-                            + sin(angle * 3) * 0.7
-                        let crest = 0.5 + 0.5 * sin(phase)
-                        let intensity = crest * 0.62
-                            + Double(level) * 0.38
-                        // 山の所だけ点が少し外へ寄る（格子が
-                        // 波打って見える程度に留める）
-                        let shiftedRadius = radius
-                            + CGFloat(crest - 0.5)
-                            * (1.5 + CGFloat(level) * 3)
-                        let sparse = row % 4 == 0 && col % 4 == 0
-                        let bucket = sparse ? 2
-                            : min(2, Int(intensity * 3))
-                        let dotRadius = 0.5 + intensity * 0.55
-                            + (sparse ? 0.25 : 0)
-                        particlePaths[bucket].addEllipse(
-                            in: CGRect(
-                                x: center.x
-                                    + CGFloat(cos(angle))
-                                    * shiftedRadius
-                                    - CGFloat(dotRadius),
-                                y: center.y
-                                    + CGFloat(sin(angle))
-                                    * shiftedRadius
-                                    - CGFloat(dotRadius),
-                                width: CGFloat(dotRadius) * 2,
-                                height: CGFloat(dotRadius) * 2))
-                    }
-                }
-                let particleOpacities = [0.08, 0.20, 0.42]
-                for bucket in particlePaths.indices {
-                    context.fill(
-                        particlePaths[bucket],
-                        with: .color(color.opacity(
-                            particleOpacities[bucket]
-                            * (0.65 + 0.35 * Double(bass)))))
-                }
+                    path,
+                    with: .color(color.opacity(
+                        0.35 + 0.6 * Double(level))),
+                    style: StrokeStyle(lineWidth: 3,
+                                       lineCap: .round))
             }
         }
     }
+}
+
+// MARK: - 膜（NCS4JS方式のMetal移植）
+
+/// NCS4JS（androidprod、MIT License）のWebGL2
+/// ビジュアライザをMetalへ移植したもの。方式と定義値は
+/// ncs-visualizer.jsに合わせる:
+/// 1. 粒子計算: 322×322の格子点ごとにPerlinフラクタル
+///    ノイズ（3オクターブ、gain 0.5、lacunarity 1.5）で
+///    位置をずらし、球面（半径0.675＋振幅×0.225）へ
+///    投影してRG32Fテクスチャへ書く（compute）
+/// 2. ドット描画: 322×322個のドットをインスタンシングで
+///    R8テクスチャへ描く（中心ほど薄く、MAXブレンド）
+/// 3. 分離ガウスぼかし: 半径は描画サイズの1%を横→縦の
+///    2パスで掛ける
+/// 4. 合成: max(ぼかし, 元ドット) × 色で画面へ出す
+/// 入力はWeb AudioのAnalyserNodeの代わりに既存の
+/// WaveformAnalyzerの帯域レベルから低音振幅を作る
+/// （20〜150Hzを70Hz中心のガウス重みでRMS化し、
+/// バネ定数220・減衰14のスプリングで滑らかにする点も
+/// 元に合わせる）。色はアートワーク代表色を渡す。
+/// 球の最大半径（0.9）が従来の膜の外縁（枠の約0.47倍
+/// 半径）に合うよう、座標を1.05倍して描く
+private struct NCSMembraneView: UIViewRepresentable {
+    var color: Color
+    var isActive: Bool
+
+    func makeCoordinator() -> NCSMembraneRenderer? {
+        guard let device = MTLCreateSystemDefaultDevice()
+        else { return nil }
+        return NCSMembraneRenderer(device: device)
+    }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView(frame: .zero,
+                           device: context.coordinator?.device)
+        view.delegate = context.coordinator
+        view.colorPixelFormat = .bgra8Unorm
+        view.clearColor = MTLClearColor(red: 0, green: 0,
+                                        blue: 0, alpha: 0)
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.layer.isOpaque = false
+        view.preferredFramesPerSecond = 60
+        view.enableSetNeedsDisplay = false
+        view.isPaused = !isActive
+        context.coordinator?.setColor(color, snap: true)
+        return view
+    }
+
+    func updateUIView(_ view: MTKView, context: Context) {
+        context.coordinator?.setColor(color, snap: false)
+        if view.isPaused == isActive {
+            view.isPaused = !isActive
+            if isActive {
+                // 止まっていた間の時間をノイズの進みに
+                // 持ち込まない
+                context.coordinator?.resetClock()
+            }
+        }
+    }
+}
+
+private final class NCSMembraneRenderer: NSObject,
+    MTKViewDelegate {
+    /// NCS4JSのデフォルトdotCount。点は322×322個
+    private static let dotCount = 322
+    /// 球座標から画面座標への倍率（最大半径0.9×1.05で
+    /// 枠の約0.47倍半径＝従来の膜の外縁に合わせる）
+    private static let scale: Float = 1.05
+    /// ドット／ぼかしの内部解像度の上限。発光する点の
+    /// 見た目に対して十分で、ぼかしの負荷を抑える
+    private static let maxTextureSize = 1024
+
+    let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let particlePipeline: MTLComputePipelineState
+    private let dotPipeline: MTLRenderPipelineState
+    private let blurPipeline: MTLRenderPipelineState
+    private let finalPipeline: MTLRenderPipelineState
+    private let sampler: MTLSamplerState
+    private let quadBuffer: MTLBuffer
+    private let particleTexture: MTLTexture
+    private var dotTexture: MTLTexture?
+    private var blurXTexture: MTLTexture?
+    private var blurYTexture: MTLTexture?
+    private var textureSize = 0
+
+    private var targetColor = SIMD3<Float>(1, 1, 1)
+    private var displayedColor = SIMD3<Float>(1, 1, 1)
+    private var lastFrameTime: CFTimeInterval?
+    private var elapsed: Float = 0
+    private var amplitudeIntegral: Float = 0
+    private var smoothAmp: Float = 0
+    private var ampVelocity: Float = 0
+    private var smoothBass: Float = 0
+
+    init?(device: MTLDevice) {
+        self.device = device
+        guard let queue = device.makeCommandQueue(),
+              let library = try? device.makeLibrary(
+                source: Self.shaderSource, options: nil),
+              let particleFunction = library.makeFunction(
+                name: "ncsParticleKernel"),
+              let particlePipeline = try? device
+                .makeComputePipelineState(
+                    function: particleFunction)
+        else { return nil }
+        self.queue = queue
+        self.particlePipeline = particlePipeline
+
+        func renderPipeline(
+            vertex: String, fragment: String,
+            pixelFormat: MTLPixelFormat,
+            maxBlend: Bool) -> MTLRenderPipelineState? {
+            guard let vertexFunction = library.makeFunction(
+                    name: vertex),
+                  let fragmentFunction = library.makeFunction(
+                    name: fragment)
+            else { return nil }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunction
+            descriptor.fragmentFunction = fragmentFunction
+            let attachment = descriptor.colorAttachments[0]
+            attachment.pixelFormat = pixelFormat
+            if maxBlend {
+                attachment.isBlendingEnabled = true
+                attachment.rgbBlendOperation = .max
+                attachment.alphaBlendOperation = .max
+                attachment.sourceRGBBlendFactor = .one
+                attachment.destinationRGBBlendFactor = .one
+                attachment.sourceAlphaBlendFactor = .one
+                attachment.destinationAlphaBlendFactor = .one
+            }
+            return try? device.makeRenderPipelineState(
+                descriptor: descriptor)
+        }
+        guard let dotPipeline = renderPipeline(
+                vertex: "ncsDotVertex",
+                fragment: "ncsDotFragment",
+                pixelFormat: .r8Unorm, maxBlend: true),
+              let blurPipeline = renderPipeline(
+                vertex: "ncsQuadVertex",
+                fragment: "ncsBlurFragment",
+                pixelFormat: .r8Unorm, maxBlend: false),
+              let finalPipeline = renderPipeline(
+                vertex: "ncsQuadVertex",
+                fragment: "ncsFinalFragment",
+                pixelFormat: .bgra8Unorm, maxBlend: false)
+        else { return nil }
+        self.dotPipeline = dotPipeline
+        self.blurPipeline = blurPipeline
+        self.finalPipeline = finalPipeline
+
+        let samplerDescriptor = MTLSamplerDescriptor()
+        samplerDescriptor.minFilter = .linear
+        samplerDescriptor.magFilter = .linear
+        samplerDescriptor.sAddressMode = .clampToEdge
+        samplerDescriptor.tAddressMode = .clampToEdge
+        guard let sampler = device.makeSamplerState(
+            descriptor: samplerDescriptor) else { return nil }
+        self.sampler = sampler
+
+        // ドットの四角形（TRIANGLE_STRIPで描く）
+        let quad: [SIMD2<Float>] = [
+            SIMD2(-1, -1), SIMD2(-1, 1),
+            SIMD2(1, 1), SIMD2(1, -1),
+        ]
+        guard let quadBuffer = device.makeBuffer(
+            bytes: quad,
+            length: MemoryLayout<SIMD2<Float>>.stride
+                * quad.count,
+            options: .storageModeShared)
+        else { return nil }
+        self.quadBuffer = quadBuffer
+
+        let particleDescriptor = MTLTextureDescriptor
+            .texture2DDescriptor(
+                pixelFormat: .rg32Float,
+                width: Self.dotCount,
+                height: Self.dotCount,
+                mipmapped: false)
+        particleDescriptor.usage = [.shaderWrite, .shaderRead]
+        particleDescriptor.storageMode = .private
+        guard let particleTexture = device.makeTexture(
+            descriptor: particleDescriptor) else { return nil }
+        self.particleTexture = particleTexture
+        super.init()
+    }
+
+    func setColor(_ color: Color, snap: Bool) {
+        var red: CGFloat = 1
+        var green: CGFloat = 1
+        var blue: CGFloat = 1
+        var alpha: CGFloat = 1
+        if UIColor(color).getRed(&red, green: &green,
+                                 blue: &blue, alpha: &alpha) {
+            targetColor = SIMD3(Float(red), Float(green),
+                                Float(blue))
+        } else {
+            targetColor = SIMD3(1, 1, 1)
+        }
+        if snap { displayedColor = targetColor }
+    }
+
+    func resetClock() {
+        lastFrameTime = nil
+    }
+
+    func mtkView(_ view: MTKView,
+                 drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard let drawable = view.currentDrawable,
+              let commandBuffer = queue.makeCommandBuffer()
+        else { return }
+        let drawableWidth = Int(view.drawableSize.width)
+        let drawableHeight = Int(view.drawableSize.height)
+        guard drawableWidth > 0, drawableHeight > 0
+        else { return }
+        let size = min(min(drawableWidth, drawableHeight),
+                       Self.maxTextureSize)
+        guard ensureTextures(size: size),
+              let dotTexture, let blurXTexture,
+              let blurYTexture
+        else { return }
+
+        // 時間と低音振幅（NCS4JSの_render/_getBassAmplitude
+        // に対応）
+        let now = CACurrentMediaTime()
+        let rawDt = lastFrameTime.map { Float(now - $0) }
+            ?? Float(1.0 / 60.0)
+        lastFrameTime = now
+        let dt = min(max(rawDt, 0), 0.1)
+        let amplitude = updateAmplitude(dt: dt)
+        elapsed += dt
+        amplitudeIntegral += amplitude * dt * 3
+        let noiseOffset = (0.5 * elapsed
+                           + amplitudeIntegral) * 0.75
+        // 色は曲が変わった時に滑らかに移す（背景と同じ
+        // 0.6秒程度）
+        let colorBlend = 1 - exp(-dt / 0.18)
+        displayedColor += (targetColor - displayedColor)
+            * colorBlend
+
+        // 1. 粒子計算
+        var particleUniforms = ParticleUniforms(
+            noiseOffset: noiseOffset,
+            amplitude: amplitude,
+            seed: 0,
+            dotSpacing: 0.9,
+            dotOffset: -0.45,
+            sphereRadius: 0.675 + amplitude * 0.225,
+            feather: (amplitude + 3) * (amplitude + 3)
+                * (45.0 / 1568.0),
+            noiseFrequency: 4,
+            noiseAmplitude: 0.288,
+            centerPush: 0.45)
+        if let encoder = commandBuffer
+            .makeComputeCommandEncoder() {
+            encoder.setComputePipelineState(particlePipeline)
+            encoder.setTexture(particleTexture, index: 0)
+            encoder.setBytes(
+                &particleUniforms,
+                length: MemoryLayout<ParticleUniforms>.stride,
+                index: 0)
+            let threadgroup = MTLSize(width: 16, height: 16,
+                                      depth: 1)
+            let groups = MTLSize(
+                width: (Self.dotCount + 15) / 16,
+                height: (Self.dotCount + 15) / 16,
+                depth: 1)
+            encoder.dispatchThreadgroups(
+                groups, threadsPerThreadgroup: threadgroup)
+            encoder.endEncoding()
+        }
+
+        // 2. ドット描画
+        let dotRadius = 0.9 / Float(Self.dotCount)
+        var dotUniforms = DotUniforms(
+            dotCount: Int32(Self.dotCount),
+            dotRadius: dotRadius,
+            dotRadiusPX: dotRadius * Self.scale
+                * 0.5 * Float(size),
+            aspectRatio: 1,
+            centerFade: 0.2,
+            scale: Self.scale)
+        encodePass(commandBuffer: commandBuffer,
+                   texture: dotTexture, size: size) { encoder in
+            encoder.setRenderPipelineState(dotPipeline)
+            encoder.setVertexBuffer(quadBuffer, offset: 0,
+                                    index: 0)
+            encoder.setVertexBytes(
+                &dotUniforms,
+                length: MemoryLayout<DotUniforms>.stride,
+                index: 1)
+            encoder.setVertexTexture(particleTexture, index: 0)
+            encoder.drawPrimitives(
+                type: .triangleStrip, vertexStart: 0,
+                vertexCount: 4,
+                instanceCount: Self.dotCount * Self.dotCount)
+        }
+
+        // 3. 分離ガウスぼかし（横→縦）
+        let blur = blurUniforms(size: size)
+        var blurX = blur
+        blurX.direction = SIMD2(1 / Float(size), 0)
+        encodePass(commandBuffer: commandBuffer,
+                   texture: blurXTexture, size: size) { encoder in
+            encoder.setRenderPipelineState(blurPipeline)
+            encoder.setFragmentBytes(
+                &blurX,
+                length: MemoryLayout<BlurUniforms>.stride,
+                index: 0)
+            encoder.setFragmentTexture(dotTexture, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangle,
+                                   vertexStart: 0,
+                                   vertexCount: 3)
+        }
+        var blurY = blur
+        blurY.direction = SIMD2(0, 1 / Float(size))
+        encodePass(commandBuffer: commandBuffer,
+                   texture: blurYTexture, size: size) { encoder in
+            encoder.setRenderPipelineState(blurPipeline)
+            encoder.setFragmentBytes(
+                &blurY,
+                length: MemoryLayout<BlurUniforms>.stride,
+                index: 0)
+            encoder.setFragmentTexture(blurXTexture, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangle,
+                                   vertexStart: 0,
+                                   vertexCount: 3)
+        }
+
+        // 4. 合成して画面へ
+        if let descriptor = view.currentRenderPassDescriptor,
+           let encoder = commandBuffer
+            .makeRenderCommandEncoder(descriptor: descriptor) {
+            let side = Double(min(drawableWidth,
+                                  drawableHeight))
+            encoder.setViewport(MTLViewport(
+                originX: (Double(drawableWidth) - side) / 2,
+                originY: (Double(drawableHeight) - side) / 2,
+                width: side, height: side,
+                znear: 0, zfar: 1))
+            encoder.setRenderPipelineState(finalPipeline)
+            var finalUniforms = FinalUniforms(
+                color: displayedColor)
+            encoder.setFragmentBytes(
+                &finalUniforms,
+                length: MemoryLayout<FinalUniforms>.stride,
+                index: 0)
+            encoder.setFragmentTexture(blurYTexture, index: 0)
+            encoder.setFragmentTexture(dotTexture, index: 1)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangle,
+                                   vertexStart: 0,
+                                   vertexCount: 3)
+            encoder.endEncoding()
+        }
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    /// 低音振幅。帯域レベル（40Hz〜16kHz対数64帯域）から
+    /// 20〜150Hzを70Hz中心・σ40Hzのガウス重みでRMS化し、
+    /// 立ち上がりを強調して、スプリングで滑らかにする
+    private func updateAmplitude(dt: Float) -> Float {
+        let levels = WaveformAnalyzer.shared
+            .interpolatedLevels(at: Date())
+        var sumSq: Float = 0
+        var weightSum: Float = 0
+        for band in levels.indices {
+            let hz = 40 * pow(400.0,
+                              (Double(band) + 0.5) / 64)
+            if hz > 150 { break }
+            let dist = hz - 70
+            let weight = Float(exp(-(dist * dist)
+                                   / (2 * 40 * 40)))
+            let value = levels[band]
+            sumSq += value * value * weight
+            weightSum += weight
+        }
+        let bassRMS = weightSum > 0
+            ? sqrt(sumSq / weightSum) : 0
+        smoothBass += (bassRMS - smoothBass) * 0.06
+        let delta = max(0, bassRMS - smoothBass)
+        let rawAmp = min(1, bassRMS * 0.75 + 0.1 + delta * 5)
+        let stiffness: Float = 220
+        let damping: Float = 14
+        let force = stiffness * (rawAmp - smoothAmp)
+            - damping * ampVelocity
+        ampVelocity += force * dt
+        smoothAmp = max(0, smoothAmp + ampVelocity * dt)
+        return smoothAmp
+    }
+
+    /// ガウス係数（NCS4JSのBLUR_VSで計算していたもの）
+    private func blurUniforms(size: Int) -> BlurUniforms {
+        let radius = 0.01 * Float(size)
+        let support = Int32(ceil(1.5 * radius)) * 2
+        var gauss = SIMD3<Float>(
+            1 / (sqrt(2 * Float.pi) * radius),
+            exp(-0.5 / (radius * radius)), 0)
+        gauss.z = gauss.y * gauss.y
+        var total = gauss.x
+        var coefficients = gauss
+        for _ in 1..<max(support, 1) {
+            coefficients.x *= coefficients.y
+            coefficients.y *= coefficients.z
+            total += 2 * coefficients.x
+        }
+        gauss.x /= total
+        return BlurUniforms(direction: .zero,
+                            support: support,
+                            padding: 0, gauss: gauss)
+    }
+
+    private func ensureTextures(size: Int) -> Bool {
+        if textureSize == size, dotTexture != nil {
+            return true
+        }
+        func makeTexture() -> MTLTexture? {
+            let descriptor = MTLTextureDescriptor
+                .texture2DDescriptor(
+                    pixelFormat: .r8Unorm,
+                    width: size, height: size,
+                    mipmapped: false)
+            descriptor.usage = [.renderTarget, .shaderRead]
+            descriptor.storageMode = .private
+            return device.makeTexture(descriptor: descriptor)
+        }
+        guard let dot = makeTexture(),
+              let blurX = makeTexture(),
+              let blurY = makeTexture()
+        else { return false }
+        dotTexture = dot
+        blurXTexture = blurX
+        blurYTexture = blurY
+        textureSize = size
+        return true
+    }
+
+    private func encodePass(
+        commandBuffer: MTLCommandBuffer,
+        texture: MTLTexture, size: Int,
+        encode: (MTLRenderCommandEncoder) -> Void) {
+        let descriptor = MTLRenderPassDescriptor()
+        descriptor.colorAttachments[0].texture = texture
+        descriptor.colorAttachments[0].loadAction = .clear
+        descriptor.colorAttachments[0].clearColor =
+            MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        descriptor.colorAttachments[0].storeAction = .store
+        guard let encoder = commandBuffer
+            .makeRenderCommandEncoder(descriptor: descriptor)
+        else { return }
+        encoder.setViewport(MTLViewport(
+            originX: 0, originY: 0,
+            width: Double(size), height: Double(size),
+            znear: 0, zfar: 1))
+        encode(encoder)
+        encoder.endEncoding()
+    }
+
+    private struct ParticleUniforms {
+        var noiseOffset: Float
+        var amplitude: Float
+        var seed: Int32
+        var dotSpacing: Float
+        var dotOffset: Float
+        var sphereRadius: Float
+        var feather: Float
+        var noiseFrequency: Float
+        var noiseAmplitude: Float
+        var centerPush: Float
+    }
+
+    private struct DotUniforms {
+        var dotCount: Int32
+        var dotRadius: Float
+        var dotRadiusPX: Float
+        var aspectRatio: Float
+        var centerFade: Float
+        var scale: Float
+    }
+
+    private struct BlurUniforms {
+        var direction: SIMD2<Float>
+        var support: Int32
+        var padding: Float
+        var gauss: SIMD3<Float>
+    }
+
+    private struct FinalUniforms {
+        var color: SIMD3<Float>
+    }
+
+    /// NCS4JSのGLSLシェーダをMetal Shading Languageへ
+    /// 移植したもの（MIT License、出典は
+    /// THIRD_PARTY_NOTICES.md）
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct ParticleUniforms {
+        float noiseOffset;
+        float amplitude;
+        int seed;
+        float dotSpacing;
+        float dotOffset;
+        float sphereRadius;
+        float feather;
+        float noiseFrequency;
+        float noiseAmplitude;
+        float centerPush;
+    };
+
+    constant float kGain = 0.5;
+    constant float kLacunarity = 1.5;
+    constant float kFractalBounding = 1.0 / 1.75;
+    constant int3 kPrimes = int3(501125321, 1136930381,
+                                 1720413743);
+    constant float kGradients3D[256] = {
+        0., 1., 1., 0., 0.,-1., 1., 0., 0., 1.,-1., 0.,
+        0.,-1.,-1., 0.,
+        1., 0., 1., 0., -1., 0., 1., 0., 1., 0.,-1., 0.,
+        -1., 0.,-1., 0.,
+        1., 1., 0., 0., -1., 1., 0., 0., 1.,-1., 0., 0.,
+        -1.,-1., 0., 0.,
+        0., 1., 1., 0., 0.,-1., 1., 0., 0., 1.,-1., 0.,
+        0.,-1.,-1., 0.,
+        1., 0., 1., 0., -1., 0., 1., 0., 1., 0.,-1., 0.,
+        -1., 0.,-1., 0.,
+        1., 1., 0., 0., -1., 1., 0., 0., 1.,-1., 0., 0.,
+        -1.,-1., 0., 0.,
+        0., 1., 1., 0., 0.,-1., 1., 0., 0., 1.,-1., 0.,
+        0.,-1.,-1., 0.,
+        1., 0., 1., 0., -1., 0., 1., 0., 1., 0.,-1., 0.,
+        -1., 0.,-1., 0.,
+        1., 1., 0., 0., -1., 1., 0., 0., 1.,-1., 0., 0.,
+        -1.,-1., 0., 0.,
+        0., 1., 1., 0., 0.,-1., 1., 0., 0., 1.,-1., 0.,
+        0.,-1.,-1., 0.,
+        1., 0., 1., 0., -1., 0., 1., 0., 1., 0.,-1., 0.,
+        -1., 0.,-1., 0.,
+        1., 1., 0., 0., -1., 1., 0., 0., 1.,-1., 0., 0.,
+        -1.,-1., 0., 0.,
+        0., 1., 1., 0., 0.,-1., 1., 0., 0., 1.,-1., 0.,
+        0.,-1.,-1., 0.,
+        1., 0., 1., 0., -1., 0., 1., 0., 1., 0.,-1., 0.,
+        -1., 0.,-1., 0.,
+        1., 1., 0., 0., -1., 1., 0., 0., 1.,-1., 0., 0.,
+        -1.,-1., 0., 0.,
+        1., 1., 0., 0., 0.,-1., 1., 0., -1., 1., 0., 0.,
+        0.,-1.,-1., 0.
+    };
+
+    static float smootherStep(float t) {
+        return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    }
+
+    static float3 smootherStep3(float3 coord) {
+        return float3(smootherStep(coord.x),
+                      smootherStep(coord.y),
+                      smootherStep(coord.z));
+    }
+
+    static int hashSeed(int seed, int3 primed) {
+        return (seed ^ primed.x ^ primed.y ^ primed.z)
+            * 0x27d4eb2d;
+    }
+
+    static float gradCoord(int seed, int3 primed, float3 d) {
+        int h = hashSeed(seed, primed);
+        h ^= h >> 15;
+        h &= 63 << 2;
+        return d.x * kGradients3D[h]
+            + d.y * kGradients3D[h | 1]
+            + d.z * kGradients3D[h | 2];
+    }
+
+    static float perlinSingle(int seed, float3 coord) {
+        int3 coord0 = int3(floor(coord));
+        float3 d0 = coord - float3(coord0);
+        float3 d1 = d0 - 1.0;
+        float3 s = smootherStep3(d0);
+        coord0 *= kPrimes;
+        int3 coord1 = coord0 + kPrimes;
+        float xf00 = mix(
+            gradCoord(seed, coord0, d0),
+            gradCoord(seed, int3(coord1.x, coord0.yz),
+                      float3(d1.x, d0.yz)), s.x);
+        float xf10 = mix(
+            gradCoord(seed, int3(coord0.x, coord1.y, coord0.z),
+                      float3(d0.x, d1.y, d0.z)),
+            gradCoord(seed, int3(coord1.xy, coord0.z),
+                      float3(d1.xy, d0.z)), s.x);
+        float xf01 = mix(
+            gradCoord(seed, int3(coord0.xy, coord1.z),
+                      float3(d0.xy, d1.z)),
+            gradCoord(seed, int3(coord1.x, coord0.y, coord1.z),
+                      float3(d1.x, d0.y, d1.z)), s.x);
+        float xf11 = mix(
+            gradCoord(seed, int3(coord0.x, coord1.yz),
+                      float3(d0.x, d1.yz)),
+            gradCoord(seed, coord1, d1), s.x);
+        float yf0 = mix(xf00, xf10, s.y);
+        float yf1 = mix(xf01, xf11, s.y);
+        return mix(yf0, yf1, s.z) * 0.964921414852142333984375;
+    }
+
+    static float fractalNoise(int seed, float3 coord) {
+        return perlinSingle(seed, coord) * kFractalBounding
+            + perlinSingle(seed + 1, coord * kLacunarity)
+                * kFractalBounding * kGain
+            + perlinSingle(seed + 2,
+                           coord * kLacunarity * kLacunarity)
+                * kFractalBounding * kGain * kGain;
+    }
+
+    kernel void ncsParticleKernel(
+        texture2d<float, access::write> outTexture
+            [[texture(0)]],
+        constant ParticleUniforms &u [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= outTexture.get_width()
+            || gid.y >= outTexture.get_height()) {
+            return;
+        }
+        // 元のGLSLは左下原点のUV。Metalのテクスチャは
+        // 左上原点なのでyを反転して合わせる
+        float2 fragUV = float2(
+            (float(gid.x) + 0.5) / float(outTexture.get_width()),
+            1.0 - (float(gid.y) + 0.5)
+                / float(outTexture.get_height()));
+        float noise = fractalNoise(
+            u.seed,
+            float3(fragUV * u.noiseFrequency, u.noiseOffset))
+            * u.noiseAmplitude;
+        float3 dotCenter = float3(
+            fragUV * u.dotSpacing + u.dotOffset + noise,
+            (noise + 0.5 * u.noiseAmplitude)
+                * u.amplitude * 0.4);
+        float radialDist = length(dotCenter.xy);
+        float push = 1.0 + u.centerPush
+            * max(0.0, 1.0 - radialDist / 0.8);
+        dotCenter.xy *= push;
+        float distanceFromCenter = length(dotCenter);
+        dotCenter /= max(distanceFromCenter, 1e-5);
+        distanceFromCenter = min(u.sphereRadius,
+                                 distanceFromCenter);
+        dotCenter *= distanceFromCenter;
+        float featherRadius = u.sphereRadius - u.feather;
+        float featherStrength = 1.0 - clamp(
+            (distanceFromCenter - featherRadius) / u.feather,
+            0.0, 1.0);
+        dotCenter *= featherStrength
+            * (u.sphereRadius
+               / max(distanceFromCenter, 1e-5) - 1.0) + 1.0;
+        dotCenter.y *= -1.0;
+        outTexture.write(float4(dotCenter.xy, 0.0, 0.0), gid);
+    }
+
+    struct DotUniforms {
+        int dotCount;
+        float dotRadius;
+        float dotRadiusPX;
+        float aspectRatio;
+        float centerFade;
+        float scale;
+    };
+
+    struct DotOut {
+        float4 position [[position]];
+        float2 uv;
+        float radiusPX;
+        float alpha;
+    };
+
+    vertex DotOut ncsDotVertex(
+        uint vertexID [[vertex_id]],
+        uint instanceID [[instance_id]],
+        constant float2 *positions [[buffer(0)]],
+        constant DotUniforms &u [[buffer(1)]],
+        texture2d<float> particleTexture [[texture(0)]]) {
+        int2 dotIndex = int2(int(instanceID) % u.dotCount,
+                             int(instanceID) / u.dotCount);
+        float2 dotCenter = particleTexture.read(
+            uint2(dotIndex)).xy;
+        float centerDist = length(dotCenter);
+        float atten = mix(u.centerFade, 1.0,
+                          smoothstep(0.0, 0.5, centerDist));
+        float sizeScale = mix(0.75, 1.0,
+                              smoothstep(0.0, 0.35, centerDist));
+        float2 inPosition = positions[vertexID];
+        float2 pos = dotCenter + inPosition * u.dotRadius
+            * sizeScale * (1.0 + 1.0 / u.dotRadiusPX);
+        pos.x /= u.aspectRatio;
+        pos *= u.scale;
+        DotOut out;
+        out.position = float4(pos, 0.0, 1.0);
+        out.uv = inPosition;
+        out.radiusPX = u.dotRadiusPX + 1.0;
+        out.alpha = atten;
+        return out;
+    }
+
+    fragment float ncsDotFragment(DotOut in [[stage_in]]) {
+        float t = clamp((1.0 - length(in.uv)) * in.radiusPX,
+                        0.0, 1.0);
+        return t * in.alpha;
+    }
+
+    struct QuadOut {
+        float4 position [[position]];
+        float2 uv;
+    };
+
+    vertex QuadOut ncsQuadVertex(uint vertexID [[vertex_id]]) {
+        float2 pos = float2(vertexID == 1 ? 3.0 : -1.0,
+                            vertexID == 2 ? 3.0 : -1.0);
+        QuadOut out;
+        out.position = float4(pos, 0.0, 1.0);
+        // テクスチャは左上原点、NDCは左下原点
+        out.uv = float2(pos.x * 0.5 + 0.5,
+                        1.0 - (pos.y * 0.5 + 0.5));
+        return out;
+    }
+
+    struct BlurUniforms {
+        float2 direction;
+        int support;
+        float padding;
+        float3 gauss;
+    };
+
+    fragment float ncsBlurFragment(
+        QuadOut in [[stage_in]],
+        constant BlurUniforms &u [[buffer(0)]],
+        texture2d<float> inputTexture [[texture(0)]],
+        sampler textureSampler [[sampler(0)]]) {
+        float3 gc = u.gauss;
+        float outColor = gc.x
+            * inputTexture.sample(textureSampler, in.uv).r;
+        for (int i = 1; i < u.support; i += 2) {
+            gc.xy *= gc.yz;
+            float coefficientSum = gc.x;
+            gc.xy *= gc.yz;
+            coefficientSum += gc.x;
+            float pixelRatio = gc.x / coefficientSum;
+            float2 offset = (float(i) + pixelRatio)
+                * u.direction;
+            outColor += coefficientSum * (
+                inputTexture.sample(textureSampler,
+                                    in.uv + offset).r
+                + inputTexture.sample(textureSampler,
+                                      in.uv - offset).r);
+        }
+        return outColor;
+    }
+
+    struct FinalUniforms {
+        float3 color;
+    };
+
+    fragment float4 ncsFinalFragment(
+        QuadOut in [[stage_in]],
+        constant FinalUniforms &u [[buffer(0)]],
+        texture2d<float> blurredTexture [[texture(0)]],
+        texture2d<float> originalTexture [[texture(1)]],
+        sampler textureSampler [[sampler(0)]]) {
+        float value = max(
+            blurredTexture.sample(textureSampler, in.uv).r,
+            originalTexture.sample(textureSampler, in.uv).r);
+        return float4(u.color * value, value);
+    }
+    """
 }

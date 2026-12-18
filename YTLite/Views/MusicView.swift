@@ -500,16 +500,14 @@ struct MusicView: View {
                     CircularWaveformView(
                         style: waveformStyle,
                         color: waveformColor(track),
-                        // アートワークを消す時は膜の内側の波と
-                        // 格子ドットを中心まで広げる
+                        // アートワークを消すと膜の中心の
+                        // 粒子まで見える
                         showsArtwork: waveformArtworkOn,
                         // 閉じている間は60fps描画を止める
                         isActive: nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
                         // 外側の広がりは従来と同程度に保つ
-                        // （268×1.42≒381）。内側に隙間ができ、
-                        // 膜の内側の波やパーティクルが
-                        // アートワークに隠れず見える
+                        // （268×1.42≒381）
                         .frame(width: fullArtworkFrame.width * 1.42,
                                height: fullArtworkFrame.width * 1.42)
                         .position(x: fullArtworkFrame.midX,
