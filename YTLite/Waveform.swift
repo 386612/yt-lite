@@ -562,7 +562,8 @@ private final class NCSMembraneRenderer: NSObject,
             let descriptor = MTLRenderPipelineDescriptor()
             descriptor.vertexFunction = vertexFunction
             descriptor.fragmentFunction = fragmentFunction
-            let attachment = descriptor.colorAttachments[0]
+            guard let attachment =
+                descriptor.colorAttachments[0] else { return nil }
             attachment.pixelFormat = pixelFormat
             if maxBlend {
                 attachment.isBlendingEnabled = true
