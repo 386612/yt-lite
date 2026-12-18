@@ -330,6 +330,14 @@ enum Settings {
     /// フィード表示密度（"standard" / "compact"）
     static let feedDensityKey = "ytlite.feedDensity"
 
+    /// 起動時に開く画面（"ytlite" / "music"、デフォルトYTLite）
+    static let startScreenKey = "ytlite.startScreen"
+
+    /// 起動時にMusic画面を開くか
+    static var startScreenIsMusic: Bool {
+        UserDefaults.standard.string(forKey: startScreenKey) == "music"
+    }
+
     /// カードに再生回数を表示（デフォルトON）
     static let showViewCountKey = "ytlite.showViewCount"
 

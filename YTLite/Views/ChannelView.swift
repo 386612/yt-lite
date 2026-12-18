@@ -160,8 +160,11 @@ struct ChannelView: View {
             .padding(.horizontal, 12)
 
             // タブ（公式の ホーム/動画/ショート/ライブ/再生リスト）
+            // 当たり判定は文字の大きさだけだと押しにくく、真下の
+            // 動画を押してしまうため、見た目の間隔は保ったまま
+            // 上下左右へ広げる（左右8ptずつ＋間隔6ptで従来の22pt）
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 22) {
+                HStack(spacing: 6) {
                     ForEach(ChannelTab.allCases, id: \.self) { tab in
                         Button {
                             guard tab != selectedTab else { return }
@@ -173,19 +176,23 @@ struct ChannelView: View {
                                 .foregroundColor(tab == selectedTab
                                                  ? YTColor.primaryText
                                                  : YTColor.secondaryText)
+                                .padding(.horizontal, 8)
+                                .padding(.top, 12)
                                 .padding(.bottom, 8)
+                                .contentShape(Rectangle())
                                 .overlay(alignment: .bottom) {
                                     if tab == selectedTab {
-                                        Rectangle().fill(YTColor.primaryText).frame(height: 2)
+                                        Rectangle().fill(YTColor.primaryText)
+                                            .frame(height: 2)
+                                            .padding(.horizontal, 8)
                                     }
                                 }
                         }
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 4)
             }
-            .padding(.top, 8)
 
             Divider().background(YTColor.divider)
         }
@@ -245,7 +252,8 @@ struct ChannelView: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 8)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
             }
         } else {
             if videos.isEmpty {
@@ -265,7 +273,8 @@ struct ChannelView: View {
                         ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     }
                 }
-                .padding(.top, 6)
+                // タブ直下に動画が張り付くと誤タップするため少し空ける
+                .padding(.top, 12)
                 .padding(.bottom, 16)
             }
         }
@@ -323,13 +332,20 @@ struct ChannelView: View {
             if isInitial, !subscribeTouched {
                 if let state = page.isSubscribed {
                     isSubscribed = state
-                } else if Settings.isLoggedIn {
-                    // ページ応答から読めなかった（OAuthのみ等）場合は
-                    // 登録チャンネル一覧と照合する。表示は待たせない
+                }
+                if Settings.isLoggedIn, page.isSubscribed != true {
+                    // ページ応答の登録状態は、取得経路（Cookie/OAuth）や
+                    // 応答形状によって登録済みでも false になることがある。
+                    // 登録チャンネル一覧に含まれていれば登録済みとして
+                    // 上書きする。逆に一覧で見つからなくても、一覧側が
+                    // 途中で切れている可能性があるため、ページ応答の
+                    // true は覆さない。ページ応答が不明な場合だけ
+                    // 一覧の有無をそのまま使う。表示は待たせない
                     Task {
                         if let state = await api.subscriptionState(
                             channelID: channelID),
-                           !subscribeTouched {
+                           !subscribeTouched,
+                           state || page.isSubscribed == nil {
                             isSubscribed = state
                         }
                     }

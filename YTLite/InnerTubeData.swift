@@ -1562,12 +1562,15 @@ extension InnerTubeData {
         return ok
     }
 
-    /// 登録状態の照合（チャンネルページ取得で状態が読めなかった時用。
-    /// OAuthのみログインではMWEBに認証を付けられず状態が取れないため、
-    /// 登録チャンネル一覧に含まれるかで判定する）。取得失敗時は nil
+    /// 登録状態の照合（登録チャンネル一覧に含まれるかで判定する）。
+    /// ページ応答の登録状態は取得経路（Cookie/OAuth）や応答形状に
+    /// よって登録済みでも false になることがあるため、チャンネル
+    /// ページ・動画ページの表示を一覧で補正する。タイトルが取れず
+    /// 一覧表示から除かれる項目もIDだけで照合する。取得失敗時は nil
     func subscriptionState(channelID: String) async -> Bool? {
         guard Settings.isLoggedIn, !channelID.isEmpty else { return nil }
-        guard let channels = try? await subscribedChannels() else { return nil }
+        guard let channels = try? await subscribedChannels(
+            includeTitleless: true) else { return nil }
         return channels.contains { $0.id == channelID }
     }
 
@@ -1707,12 +1710,15 @@ extension InnerTubeData {
         return true
     }
 
-    /// 登録チャンネル全一覧
-    func subscribedChannels() async throws -> [ChannelItem] {
+    /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、
+    /// タイトルが取れない項目もID照合のため残す
+    func subscribedChannels(includeTitleless: Bool = false)
+        async throws -> [ChannelItem] {
         guard Settings.isLoggedIn else { throw APIError.loginRequired }
         let json = try await post("browse", body: ["browseId": "FEchannels"],
                                   authenticated: true)
-        return ITParse.channels(in: json)
+        return ITParse.channels(in: json,
+                                requireTitle: !includeTitleless)
     }
 
     /// コメント投稿
@@ -1997,8 +2003,10 @@ extension ITParse {
         }
     }
 
-    /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）
-    static func channels(in json: JDict) -> [ChannelItem] {
+    /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）。
+    /// requireTitle=false は登録状態のID照合用
+    static func channels(in json: JDict,
+                         requireTitle: Bool = true) -> [ChannelItem] {
         var result: [ChannelItem] = []
         var seen = Set<String>()
         walk(json) { d in
@@ -2029,7 +2037,9 @@ extension ITParse {
                     avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"))))
             }
         }
-        return result.filter { !$0.title.isEmpty }
+        return requireTitle
+            ? result.filter { !$0.title.isEmpty }
+            : result
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /

@@ -128,6 +128,7 @@ struct VideoView: View {
     @State private var showCommentsSheet = false
 
     @State private var isSubscribed = false
+    @State private var subscribeTouched = false
     @State private var likeState = 0 // 0=なし 1=いいね 2=低評価
     @State private var actionBusy = false
     @State private var alertMessage: String?
@@ -655,6 +656,7 @@ struct VideoView: View {
         guard requireLogin(), !actionBusy else { return }
         guard !current.channelID.isEmpty else { return }
         actionBusy = true
+        subscribeTouched = true
         let target = !isSubscribed
         if await api.setSubscribed(channelID: current.channelID, subscribed: target) {
             isSubscribed = target
@@ -712,6 +714,23 @@ struct VideoView: View {
             session.player.chapters = Chapter.parse(from: description)
         }
         isSubscribed = page.isSubscribed
+        // 動画ページ応答の登録状態は、取得経路（Cookie/OAuth）や
+        // 応答形状によって登録済みでも false になることがある。
+        // 登録チャンネル一覧に含まれていれば登録済みとして上書きする
+        // （一覧で見つからない場合は、一覧が途中で切れている
+        // 可能性があるため現在の表示を覆さない）
+        let subscribedChannelID = current.channelID
+        if Settings.isLoggedIn, !page.isSubscribed,
+           !subscribedChannelID.isEmpty, !subscribeTouched {
+            Task {
+                if let state = await api.subscriptionState(
+                    channelID: subscribedChannelID),
+                   state, !subscribeTouched,
+                   current.channelID == subscribedChannelID {
+                    isSubscribed = true
+                }
+            }
+        }
         likeState = page.likeState
         commentsToken = page.commentsContinuation
         timedToken = page.commentsTimedContinuation

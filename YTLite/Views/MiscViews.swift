@@ -71,6 +71,26 @@ struct SubscriptionsView: View {
     @State private var path: [Route] = []
     @State private var selectedFilter = "すべて"
     @State private var selectedChannelID: String? = nil
+    /// 続きを読み込んでも絞り込み結果が増えなかった状態。
+    /// 最下部が見えたまま自動で読み込み続けると、該当動画が
+    /// 無いチャンネルで延々と通信してしまうため止め、
+    /// 「続きを読み込む」ボタンで手動に切り替える
+    @State private var bottomLoadStalled = false
+    /// 登録チャンネル全一覧（横並びアイコンを全部出すため。
+    /// フィードに現れるチャンネルだけでは新着が無いチャンネルが
+    /// 出てこなかった）。取得失敗時はフィード分だけで表示する
+    @State private var allChannels: [ChannelItem] = []
+    @State private var allChannelsLoaded = false
+    /// チャンネル選択時にそのチャンネルから直接読み込んだ動画。
+    /// フィードに無いチャンネルでも選べば動画が出るようにする。
+    /// チャンネルIDごとに保持し、再選択時は取り直さない
+    @State private var channelVideos: [String: [VideoItem]] = [:]
+    /// 選択チャンネルのライブ中動画（ライブタブから。動画タブや
+    /// フィードに現れないライブを「ライブ」絞り込みで出すため）
+    @State private var channelLiveVideos: [String: [VideoItem]] = [:]
+    @State private var channelContinuations: [String: String] = [:]
+    @State private var loadingChannelIDs: Set<String> = []
+    @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
 
     private let api = InnerTubeData()
@@ -79,7 +99,13 @@ struct SubscriptionsView: View {
     private var filteredVideos: [VideoItem] {
         var result = videos
         if let selectedChannelID {
-            result = result.filter { $0.channelID == selectedChannelID }
+            // そのチャンネルから直接読み込んだ分（ライブ中→新着順）を
+            // 先に、フィード内にだけある分を後ろに足す
+            var seen = Set<String>()
+            result = ((channelLiveVideos[selectedChannelID] ?? [])
+                + (channelVideos[selectedChannelID] ?? [])
+                + videos.filter { $0.channelID == selectedChannelID })
+                .filter { seen.insert($0.id).inserted }
         }
         switch selectedFilter {
         case "ライブ": return result.filter(\.isLive)
@@ -106,6 +132,38 @@ struct SubscriptionsView: View {
             }
         }
         return result
+    }
+
+    /// 横並びアイコン用。フィードに現れるチャンネルを出現順で先に
+    /// （ライブ中表示のため）、残りの登録チャンネルを一覧順に足して
+    /// 全部出す
+    private var displayChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
+        let listed = Dictionary(allChannels.map { ($0.id, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
+        for channel in feedChannels {
+            seen.insert(channel.id)
+            let item = listed[channel.id]
+            result.append((channel.id,
+                           channel.title.isEmpty ? (item?.title ?? "") : channel.title,
+                           channel.avatar ?? item?.avatarURL,
+                           channel.isLive))
+        }
+        for item in allChannels where !item.id.isEmpty && !seen.contains(item.id) {
+            seen.insert(item.id)
+            result.append((item.id, item.title, item.avatarURL, false))
+        }
+        return result
+    }
+
+    /// 最下部で続きを読み込めるか（選択チャンネルの続き優先）
+    private var hasMoreToLoad: Bool {
+        if let selectedChannelID, selectedFilter != "ライブ",
+           channelContinuations[selectedChannelID] != nil {
+            return true
+        }
+        return continuation != nil
     }
 
     var body: some View {
@@ -139,10 +197,14 @@ struct SubscriptionsView: View {
                 RouteDestination(route: route, path: $path)
             }
             .task {
-                if Settings.isLoggedIn && videos.isEmpty { await load() }
+                if Settings.isLoggedIn
+                    && (videos.isEmpty || (allChannels.isEmpty && !allChannelsLoaded)) {
+                    await load()
+                }
             }
             .onChange(of: selectedTab) { _, tab in
-                if tab == 3 && Settings.isLoggedIn && videos.isEmpty {
+                if tab == 3 && Settings.isLoggedIn
+                    && (videos.isEmpty || (allChannels.isEmpty && !allChannelsLoaded)) {
                     Task { await load() }
                 }
             }
@@ -174,11 +236,11 @@ struct SubscriptionsView: View {
                     .cornerRadius(20)
             }
             Spacer()
-        } else if isLoading && videos.isEmpty {
+        } else if isLoading && videos.isEmpty && allChannels.isEmpty {
             Spacer()
             ProgressView().tint(YTColor.primaryText)
             Spacer()
-        } else if videos.isEmpty && !isLoading {
+        } else if videos.isEmpty && allChannels.isEmpty && !isLoading {
             Spacer()
             ErrorStateView(message: errorMessage ?? "登録チャンネルの動画を取得できませんでした。") {
                 Task { await load() }
@@ -191,27 +253,65 @@ struct SubscriptionsView: View {
                     Color.clear.frame(height: 1).id("subs-top")
                     channelAvatarRow
                     filterChipsRow
-                    ForEach(filteredVideos) { video in
+                    let filtered = filteredVideos
+                    ForEach(filtered) { video in
                         VideoCardView(video: video,
                                       onVideoTap: { session.open(video) }) { channelID in
                             path.append(.channel(channelID))
                         }
                         .onAppear {
-                            if let index = videos.firstIndex(where: { $0.id == video.id }),
-                               index >= videos.count - 5 {
+                            // 絞り込み後の位置で判定する。絞り込み前だと
+                            // チャンネル選択時に該当動画が先頭付近に
+                            // あるだけで最下部でも読み込まれなかった
+                            if let index = filtered.firstIndex(where: { $0.id == video.id }),
+                               index >= filtered.count - 5 {
                                 Task { await loadMore() }
                             }
                         }
                     }
-                    if filteredVideos.isEmpty {
-                        Text("該当する動画がありません")
+                    if filtered.isEmpty && !hasMoreToLoad
+                        && !(selectedChannelID.map {
+                            loadingChannelIDs.contains($0)
+                        } ?? false) {
+                        Text(selectedChannelID != nil
+                             && channelLoadFailed.contains(selectedChannelID!)
+                             ? "このチャンネルの動画を取得できませんでした"
+                             : (selectedChannelID == nil && videos.isEmpty
+                                ? (errorMessage ?? "該当する動画がありません")
+                                : "該当する動画がありません"))
                             .font(.footnote)
                             .foregroundColor(YTColor.secondaryText)
                             .padding(.vertical, 32)
                     }
-                    if isLoadingMore {
+                    if isLoadingMore
+                        || (selectedChannelID.map {
+                            loadingChannelIDs.contains($0)
+                        } ?? false) {
                         ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
+                    } else if bottomLoadStalled && hasMoreToLoad {
+                        Button("続きを読み込む") {
+                            bottomLoadStalled = false
+                            Task { await loadMore(fromBottom: true) }
+                        }
+                        .font(.subheadline.bold())
+                        .foregroundColor(YTColor.primaryText)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(YTColor.surfaceDim)
+                        .cornerRadius(20)
+                        .padding(.vertical, 12)
                     }
+                    // 最下部の目印。絞り込み結果が少なく最下部が
+                    // 最初から見えている場合もここで読み込む。
+                    // idに件数と絞り込み条件を含め、読み込み後や
+                    // 条件変更後にまだ最下部が見えていれば再度発火する
+                    Color.clear.frame(height: 1)
+                        .id("subs-bottom-\(selectedChannelID ?? "all")-\(selectedFilter)-\(videos.count)-\(filtered.count)")
+                        .onAppear {
+                            if !bottomLoadStalled {
+                                Task { await loadMore(fromBottom: true) }
+                            }
+                        }
                 }
                 .padding(.bottom, 16)
             }
@@ -234,11 +334,20 @@ struct SubscriptionsView: View {
     /// 公式方式：上部に登録チャンネルのアバター横スクロール
     private var channelAvatarRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 16) {
-                ForEach(feedChannels, id: \.id) { channel in
+            // 登録チャンネル全部を出すため、画面外まで全部作らない
+            LazyHStack(spacing: 16) {
+                ForEach(displayChannels, id: \.id) { channel in
                     Button {
-                        // 公式方式：タップでそのチャンネルの動画だけに絞り込む
-                        selectedChannelID = selectedChannelID == channel.id ? nil : channel.id
+                        // 公式方式：タップでそのチャンネルの動画だけに絞り込む。
+                        // フィードに無いチャンネルでも、そのチャンネルの
+                        // 動画を直接読み込む
+                        if selectedChannelID == channel.id {
+                            selectedChannelID = nil
+                        } else {
+                            selectedChannelID = channel.id
+                            Task { await loadChannelVideos(channel.id) }
+                        }
+                        bottomLoadStalled = false
                     } label: {
                         VStack(spacing: 4) {
                             AvatarView(
@@ -276,12 +385,18 @@ struct SubscriptionsView: View {
     }
 
     /// 公式方式：絞り込みチップ
+    /// 当たり判定がピルの高さ（約32pt）だけだと押しにくく、
+    /// 真下の動画を押してしまうため、見た目のピルと間隔は
+    /// 保ったまま上下左右へ広げる（左右2ptずつ＋間隔4ptで
+    /// 従来の8pt、上下6ptずつで高さ約44pt）。下余白も
+    /// その分広がり、ピルから動画まで約20pt空く
     private var filterChipsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 ForEach(filters, id: \.self) { filter in
                     Button {
                         selectedFilter = filter
+                        bottomLoadStalled = false
                     } label: {
                         Text(filter)
                             .font(.subheadline.bold())
@@ -291,10 +406,13 @@ struct SubscriptionsView: View {
                             .background(selectedFilter == filter
                                         ? YTColor.primaryText : YTColor.surfaceDim)
                             .cornerRadius(8)
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
                     }
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
         }
     }
@@ -303,6 +421,10 @@ struct SubscriptionsView: View {
         isLoading = true
         errorMessage = nil
         continuation = nil
+        bottomLoadStalled = false
+        // 登録チャンネル全一覧はフィードと並行に取る。
+        // 失敗してもフィード分だけで表示を続ける
+        let channelsTask = Task { try? await api.subscribedChannels() }
         do {
             let page = try await api.subscriptions()
             withAnimation(.easeOut(duration: 0.3)) {
@@ -315,16 +437,91 @@ struct SubscriptionsView: View {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
+        if let channels = await channelsTask.value {
+            allChannels = channels
+            allChannelsLoaded = true
+        }
         isLoading = false
+        // プル更新時は選択中チャンネルの動画も取り直す
+        if let selectedChannelID {
+            await loadChannelVideos(selectedChannelID, force: true)
+        }
     }
 
-    private func loadMore() async {
-        guard let token = continuation, !isLoadingMore, !isLoading else { return }
+    /// 選択したチャンネルの動画（動画タブ＋ライブ中）を直接読み込む。
+    /// フィードに新着が無いチャンネルでも動画が出るようにする
+    private func loadChannelVideos(_ channelID: String,
+                                   force: Bool = false) async {
+        if !force && channelVideos[channelID] != nil { return }
+        if loadingChannelIDs.contains(channelID) { return }
+        loadingChannelIDs.insert(channelID)
+        channelLoadFailed.remove(channelID)
+        let videosTask = Task { try? await api.channel(id: channelID) }
+        let liveTask = Task {
+            try? await api.channel(id: channelID, tab: .live)
+        }
+        let page = await videosTask.value
+        let livePage = await liveTask.value
+        loadingChannelIDs.remove(channelID)
+        guard let page else {
+            channelLoadFailed.insert(channelID)
+            return
+        }
+        var seen = Set<String>()
+        channelVideos[channelID] = page.videos
+            .filter { seen.insert($0.id).inserted }
+        if let token = page.continuation {
+            channelContinuations[channelID] = token
+        } else {
+            channelContinuations.removeValue(forKey: channelID)
+        }
+        channelLiveVideos[channelID] = (livePage?.videos ?? [])
+            .filter(\.isLive)
+    }
+
+    private func loadMore(fromBottom: Bool = false) async {
+        guard !isLoadingMore, !isLoading else { return }
+        // チャンネル選択中はそのチャンネルの続きを先に読み込む
+        // （「ライブ」絞り込み時はフィード側でライブを探す）
+        if let selectedChannelID, selectedFilter != "ライブ",
+           let token = channelContinuations[selectedChannelID] {
+            isLoadingMore = true
+            let filteredCountBefore = filteredVideos.count
+            if let page = try? await api.channel(
+                id: selectedChannelID, continuation: token) {
+                let known = Set((channelVideos[selectedChannelID] ?? [])
+                    .map(\.id))
+                let fresh = page.videos.filter { !known.contains($0.id) }
+                channelVideos[selectedChannelID, default: []] += fresh
+                if fresh.isEmpty && page.continuation == token {
+                    channelContinuations.removeValue(forKey: selectedChannelID)
+                } else if let next = page.continuation {
+                    channelContinuations[selectedChannelID] = next
+                } else {
+                    channelContinuations.removeValue(forKey: selectedChannelID)
+                }
+                bottomLoadStalled = fromBottom
+                    && filteredVideos.count == filteredCountBefore
+            } else {
+                channelContinuations.removeValue(forKey: selectedChannelID)
+                bottomLoadStalled = fromBottom && continuation != nil
+            }
+            isLoadingMore = false
+            return
+        }
+        guard let token = continuation else { return }
         isLoadingMore = true
+        let filteredCountBefore = filteredVideos.count
         if let page = try? await api.subscriptions(continuation: token) {
             let known = Set(videos.map(\.id))
-            videos += page.videos.filter { !known.contains($0.id) }
-            continuation = page.continuation
+            let fresh = page.videos.filter { !known.contains($0.id) }
+            videos += fresh
+            continuation = (fresh.isEmpty && page.continuation == token)
+                ? nil : page.continuation
+            // 絞り込み結果が増えなければ自動読み込みは止める
+            // （最下部の目印が見えたまま連鎖しないように）
+            bottomLoadStalled = fromBottom
+                && filteredVideos.count == filteredCountBefore
         } else {
             continuation = nil
         }
@@ -1448,6 +1645,7 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
+    @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dataSaver = Settings.dataSaverEnabled
@@ -1728,6 +1926,10 @@ struct SettingsSheetView: View {
             Picker("フィード密度", selection: $feedDensity) {
                 Text("標準").tag("standard")
                 Text("コンパクト").tag("compact")
+            }
+            Picker("起動画面", selection: $startScreen) {
+                Text("YTLite").tag("ytlite")
+                Text("Music").tag("music")
             }
             Picker("アプリアイコン", selection: $appIcon) {
                 Text("デフォルト").tag("default")

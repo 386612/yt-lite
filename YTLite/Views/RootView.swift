@@ -11,11 +11,13 @@ struct RootView: View {
     @State private var selectedTab = 0
     @State private var previousTab = 0
     @State private var showCreateSheet = false
-    /// Music専用UI表示中か（ホーム左上ロゴで切替）
-    @State private var musicMode = false
+    /// Music専用UI表示中か（ホーム左上ロゴで切替）。
+    /// 起動時は設定→表示の「起動画面」に従う
+    @State private var musicMode = Settings.startScreenIsMusic
     /// 一度でもMusicを開いたら階層に残す（キュー再生の次曲送りを
-    /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）
-    @State private var musicOpened = false
+    /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）。
+    /// 起動画面がMusicの時は最初から開いた扱いにする
+    @State private var musicOpened = Settings.startScreenIsMusic
     /// Musicの共有状態（タブ中身と再生バー等で共有）
     @StateObject private var musicState = MusicState()
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）

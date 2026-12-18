@@ -80,6 +80,10 @@ final class MusicState: ObservableObject {
     /// 歌詞の誤差調整（曲ID→秒。正で歌詞を早める）。
     /// 0に戻すと消える。端末に保存して次回も使う
     @Published var lyricsOffsets: [String: Double] = [:]
+    /// 単語同期（文字追従）を出すか。オフなら同期歌詞でも
+    /// 現在行全体を光らせる行同期表示にし、プレーン歌詞は
+    /// そのまま出す。端末に保存して次回も使う
+    @Published var lyricsWordSyncOn: Bool = true
     /// 歌詞取得の世代（曲IDごと）。提供元を続けて切り替えた
     /// 時に、古い取得が後から結果を上書きしないようにする
     var lyricsGenerations: [String: Int] = [:]
@@ -361,6 +365,10 @@ struct MusicView: View {
         get { state.lyricsOffsets }
         nonmutating set { state.lyricsOffsets = newValue }
     }
+    private var lyricsWordSyncOn: Bool {
+        get { state.lyricsWordSyncOn }
+        nonmutating set { state.lyricsWordSyncOn = newValue }
+    }
     private var sleepMinutes: Int {
         get { state.sleepMinutes }
         nonmutating set { state.sleepMinutes = newValue }
@@ -599,6 +607,7 @@ struct MusicView: View {
                 .presentationDragIndicator(.visible)
         }
         .onChange(of: isPresented) { _, presented in
+            updateWaveformAnalyzer()
             if presented {
                 loadPersisted()
                 if !didLoadHome {
@@ -639,6 +648,12 @@ struct MusicView: View {
             if !playing, waveformStyle != .off {
                 WaveformAnalyzer.shared.decayToZero()
             }
+        }
+        .onChange(of: showLyrics) { _, _ in
+            updateWaveformAnalyzer()
+        }
+        .onChange(of: nowPlayingProgress > 0.55) { _, _ in
+            updateWaveformAnalyzer()
         }
         .onChange(of: player.ended) { _, ended in
             // Musicのキュー再生中だけ次曲へ（通常動画の終了で
@@ -2493,8 +2508,16 @@ struct MusicView: View {
         waveformStyle = style
         UserDefaults.standard.set(style.rawValue,
                                   forKey: Self.waveformStyleKey)
+        updateWaveformAnalyzer()
+    }
+
+    /// 波形が見えている時だけ解析する。ミニ表示・歌詞表示中・
+    /// Musicを離れている間は描画だけでなくFFT解析も止める
+    private func updateWaveformAnalyzer() {
         WaveformAnalyzer.shared.setEnabled(
-            style != .off, currentItem: player.player.currentItem)
+            waveformStyle != .off && isPresented && !showLyrics
+                && nowPlayingProgress > 0.55,
+            currentItem: player.player.currentItem)
     }
 
     private func setWaveformArtworkOn(_ on: Bool) {
@@ -2524,6 +2547,23 @@ struct MusicView: View {
                             .map { "現在: \($0)" }
                             ?? "設定→歌詞の取得順で取得"
                         : "設定→歌詞の取得順で取得"
+                    Section {
+                        Toggle(isOn: Binding(
+                            get: { lyricsWordSyncOn },
+                            set: { setLyricsWordSyncOn($0) })) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("単語同期")
+                                    .foregroundColor(.white)
+                                Text(lyricsWordSyncOn
+                                     ? "文字ごとに色を進める"
+                                     : "オフ：プレーン／行同期で表示")
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .tint(YTColor.red)
+                        .listRowBackground(Color.black)
+                    }
                     Section("歌詞の誤差調整") {
                         lyricsOffsetRow(track)
                     }
@@ -2670,6 +2710,15 @@ struct MusicView: View {
                                   forKey: Self.lyricsOffsetKey)
     }
 
+    private static let lyricsWordSyncKey =
+        "ytlite.musicLyricsWordSyncOn"
+
+    private func setLyricsWordSyncOn(_ on: Bool) {
+        lyricsWordSyncOn = on
+        UserDefaults.standard.set(on,
+                                  forKey: Self.lyricsWordSyncKey)
+    }
+
     private func lyricsProviderRow(name: String, detail: String,
                                    selected: Bool,
                                    displayed: Bool,
@@ -2768,7 +2817,8 @@ struct MusicView: View {
            !lyrics.lines.isEmpty {
             SyncedLyricsView(player: player, lines: lyrics.lines,
                              footer: lyrics.footer,
-                             offset: lyricsOffsets[track.id] ?? 0)
+                             offset: lyricsOffsets[track.id] ?? 0,
+                             wordSyncOn: lyricsWordSyncOn)
                 .frame(maxHeight: .infinity)
         } else if let lyrics = lyricsCache[track.id] {
             ScrollView {
@@ -2961,6 +3011,10 @@ struct MusicView: View {
         lyricsOffsets = UserDefaults.standard.dictionary(
             forKey: Self.lyricsOffsetKey) as? [String: Double]
             ?? [:]
+        if let savedWordSync = UserDefaults.standard.object(
+            forKey: Self.lyricsWordSyncKey) as? Bool {
+            lyricsWordSyncOn = savedWordSync
+        }
         if let saved = UserDefaults.standard.object(
             forKey: Self.waveformStyleKey) as? Int,
            let style = MusicWaveformStyle(rawValue: saved) {
@@ -2974,9 +3028,7 @@ struct MusicView: View {
             forKey: Self.waveformRainbowKey) as? Bool {
             waveformRainbowOn = savedRainbow
         }
-        WaveformAnalyzer.shared.setEnabled(
-            waveformStyle != .off,
-            currentItem: player.player.currentItem)
+        updateWaveformAnalyzer()
         UserDefaults.standard.removeObject(
             forKey: "ytlite.musicRecentTracks")
     }
@@ -3725,9 +3777,10 @@ struct MusicLyrics {
 }
 
 /// 同期歌詞表示。再生位置の行をハイライトし自動スクロール。
-/// 現在行は行の開始〜次行の時間から文字位置を推定し、
-/// 歌い終わった分だけ色を進める（BitChord風の文字追従。
+/// 単語同期オンでは現在行の行の開始〜次行の時間から文字位置を
+/// 推定し、歌い終わった分だけ色を進める（BitChord風の文字追従。
 /// LRCLIBは行単位の時刻しか持たないため文字単位は推定）。
+/// オフでは文字追従せず、現在行全体を光らせる行同期表示にする。
 /// 行タップでその位置へシーク。位置更新はPlaybackClockだけ購読
 private struct SyncedLyricsView: View {
     @ObservedObject var player: PlayerController
@@ -3736,16 +3789,19 @@ private struct SyncedLyricsView: View {
     let footer: String?
     /// 誤差調整（秒）。正で歌詞を早める
     let offset: Double
+    /// 単語同期（文字追従）。オフなら現在行全体を光らせる
+    let wordSyncOn: Bool
     /// 手動スクロール直後は自動スクロールを止める（秒）
     @State private var manualScrollAt: Date?
 
     init(player: PlayerController, lines: [SyncedLyricLine],
-         footer: String?, offset: Double) {
+         footer: String?, offset: Double, wordSyncOn: Bool) {
         self.player = player
         _clock = ObservedObject(wrappedValue: player.clock)
         self.lines = lines
         self.footer = footer
         self.offset = offset
+        self.wordSyncOn = wordSyncOn
     }
 
     private var currentIndex: Int {
@@ -3770,7 +3826,8 @@ private struct SyncedLyricsView: View {
                     ForEach(lines) { line in
                         let isCurrent = line.id == currentIndex
                         Group {
-                            if isCurrent, !line.text.isEmpty {
+                            if isCurrent, wordSyncOn,
+                               !line.text.isEmpty {
                                 KaraokeLyricLineView(
                                     player: player,
                                     text: line.text,
