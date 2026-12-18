@@ -437,25 +437,45 @@ extension MusicAPI {
     }
 
     /// SimpMusic（api-lyrics.simpmusic.org）。動画ID索引の
-    /// コミュニティ歌詞。読み取りはキー不要
+    /// コミュニティ歌詞。読み取りはキー不要だが、User-Agentが
+    /// SimpMusicLyricsで始まらないと403（「SimpMusicクライアント
+    /// 専用」）になるため、その形式で名乗る（2026-12-18実測）
     func simpMusicLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        let headers = [
+            "User-Agent": "SimpMusicLyrics/1.0 YTLite/0.4.0 "
+                + "(https://github.com/386612/yt-lite)",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        ]
         guard let url = URL(
             string: "https://api-lyrics.simpmusic.org/v1/"
                 + query.videoID),
-              let json = await Self.lyricsJSON(url)
+              let json = await Self.lyricsJSON(url, headers: headers),
+              let tracks = json["data"] as? [[String: Any]],
+              !tracks.isEmpty
         else { return nil }
-        var found: [String: String] = [:]
-        Self.collectStrings(
-            json,
-            keys: ["syncedLyrics", "richSyncLyrics", "plainLyrics",
-                   "lyrics"],
-            into: &found)
-        for key in ["syncedLyrics", "richSyncLyrics", "lyrics",
-                    "plainLyrics"] {
-            guard let body = found[key] else { continue }
-            if let result = Self.lyricsFromText(
-                body, footer: "同期歌詞: SimpMusic") {
-                return result
+        // 同じ動画に複数カットがある時は長さが一番近いものを
+        let ranked = tracks.sorted {
+            let a = ($0["durationSeconds"] as? Double)
+                ?? ($0["duration"] as? Double) ?? 0
+            let b = ($1["durationSeconds"] as? Double)
+                ?? ($1["duration"] as? Double) ?? 0
+            return abs(a - query.duration) < abs(b - query.duration)
+        }
+        // 動画ID一致なので、長さが離れていても捨てずに
+        // 近い順に試す（MV版など長さが違うことがある）
+        for track in ranked {
+            for key in ["richSyncLyrics", "syncedLyrics",
+                        "plainLyric", "plainLyrics", "lyrics"] {
+                guard let body = track[key] as? String,
+                      !body.isEmpty
+                else { continue }
+                // richSyncはHTMLエスケープされて返ることがある
+                if let result = Self.lyricsFromText(
+                    Self.decodeHTMLEntities(body),
+                    footer: "同期歌詞: SimpMusic") {
+                    return result
+                }
             }
         }
         return nil
@@ -713,26 +733,33 @@ extension MusicAPI {
 
     // MARK: - 行同期（Musixmatch / KuGou / Megalobiz）
 
-    /// Musixmatch。公式APIキーは使わず、デスクトップ版の
-    /// 匿名トークン経路で同期歌詞（LRC）を取る
+    /// Musixmatch。公式APIキーは使わず、Android版の匿名
+    /// トークン経路で同期歌詞（LRC）を取る。デスクトップ版
+    /// （apic-desktop / web-desktop-app-v1.0）のtoken.getは
+    /// ゼロ並びのプレースホルダしか返さなくなり、そのトークン
+    /// では無関係な曲が返る。Android版（apic /
+    /// android-player-v1.0）は実トークンが返る（2026-12-18実測）
     func musixmatchLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
         let headers = [
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                + "AppleWebKit/537.36 (KHTML, like Gecko) "
-                + "Chrome/139.0.0.0 Safari/537.36",
+            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; "
+                + "Pixel 8 Build/AP1A.240405.002)",
         ]
         guard let tokenURL = Self.lyricsURL(
-            "https://apic-desktop.musixmatch.com/ws/1.1/token.get",
-            [("user_language", "ja"),
-             ("app_id", "web-desktop-app-v1.0")]),
+            "https://apic.musixmatch.com/ws/1.1/token.get",
+            [("app_id", "android-player-v1.0"),
+             ("guid", UUID().uuidString),
+             ("format", "json")]),
               let tokenJSON = await Self.lyricsJSON(
                   tokenURL, headers: headers),
               let token = (((tokenJSON["message"]
                   as? [String: Any])?["body"]
                   as? [String: Any])?["user_token"] as? String),
               !token.isEmpty,
+              // プレースホルダ（ゼロ並び・UpgradeOnly）は捨てる
+              !token.allSatisfy({ $0 == "0" }),
+              !token.contains("UpgradeOnly"),
               let url = Self.lyricsURL(
-                  "https://apic-desktop.musixmatch.com/ws/1.1/"
+                  "https://apic.musixmatch.com/ws/1.1/"
                       + "macro.subtitles.get", [
                       ("format", "json"),
                       ("namespace", "lyrics_richsynced"),
@@ -742,7 +769,7 @@ extension MusicAPI {
                       ("q_duration", query.duration > 0
                           ? String(Int(query.duration.rounded()))
                           : ""),
-                      ("app_id", "web-desktop-app-v1.0"),
+                      ("app_id", "android-player-v1.0"),
                       ("usertoken", token),
                   ]),
               let json = await Self.lyricsJSON(
@@ -768,11 +795,17 @@ extension MusicAPI {
             return nil
         }
         var found: [String: String] = [:]
-        Self.collectStrings(macroCalls, keys: ["subtitle_body"],
-                            into: &found)
-        guard let body = found["subtitle_body"] else { return nil }
+        Self.collectStrings(
+            macroCalls, keys: ["subtitle_body", "lyrics_body"],
+            into: &found)
+        // 同期が無い曲はプレーン本文だけ返ることがある
+        if let body = found["subtitle_body"] {
+            return Self.lyricsFromText(
+                body, footer: "同期歌詞: Musixmatch")
+        }
+        guard let body = found["lyrics_body"] else { return nil }
         return Self.lyricsFromText(body,
-                                   footer: "同期歌詞: Musixmatch")
+                                   footer: "歌詞: Musixmatch")
     }
 
     /// KuGou。曲検索→歌詞候補→LRCダウンロード（base64）
@@ -849,48 +882,46 @@ extension MusicAPI {
         return ""
     }
 
-    /// Megalobiz。検索ページからLRCページを辿って本文中の
-    /// タイムスタンプ行を拾う（サイト停止時は単に落ちる）
+    /// Megalobiz。旧検索ページ（/search/all）は410 Goneに
+    /// なったため、公式の無料API（キー不要、非商用・出典
+    /// リンク表示が条件）で検索してLRCを取る。
+    /// https://megalobiz.com/developers
     func megalobizLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
-        let headers = [
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X "
-                + "10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
-                + "Chrome/139.0.0.0 Safari/537.36",
-        ]
         guard let searchURL = Self.lyricsURL(
-            "https://www.megalobiz.com/search/all", [
-                ("qry", "\(query.title) \(query.artist)"),
-                ("display", "more"),
+            "https://api.megalobiz.com/api/public/v1/search", [
+                ("title", query.title),
+                ("artist", query.artist),
+                ("duration", query.duration > 0
+                    ? String(Int(query.duration.rounded())) : ""),
+                ("limit", "10"),
             ]),
-              let data = await Self.lyricsHTTP(
-                  searchURL, headers: headers),
-              let html = String(data: data, encoding: .utf8),
-              let regex = try? NSRegularExpression(
-                  pattern: "href=\"(/[^\"]*?/lrc/maker/[^\"]+)\"")
+              let json = await Self.lyricsJSON(searchURL),
+              let results = json["results"] as? [[String: Any]]
         else { return nil }
-        let ns = html as NSString
-        var paths: [String] = []
-        for match in regex.matches(
-            in: html,
-            range: NSRange(location: 0, length: ns.length)) {
-            let path = ns.substring(with: match.range(at: 1))
-            if !paths.contains(path) { paths.append(path) }
-        }
-        // スラッグに曲名が含まれるものを優先する
-        let titleKey = Self.normalize(query.title)
-        let ranked = paths.sorted {
-            (Self.normalize($0).contains(titleKey) ? 0 : 1)
-                < (Self.normalize($1).contains(titleKey) ? 0 : 1)
-        }
-        for path in ranked.prefix(3) {
-            guard let url = URL(
-                string: "https://www.megalobiz.com" + path),
-                  let pageData = await Self.lyricsHTTP(
-                      url, headers: headers),
-                  let page = String(data: pageData,
-                                    encoding: .utf8)
+        // APIは曖昧検索で別曲も返すため、曲名・アーティストと
+        // 長さが合う候補だけを上位から試す
+        var tried = 0
+        for candidate in results {
+            let id = Self.lyricsStringValue(candidate["id"])
+            guard !id.isEmpty,
+                  Self.lyricsNameMatches(
+                      candidateTitle:
+                          candidate["title"] as? String ?? "",
+                      candidateArtist:
+                          candidate["artist"] as? String ?? "",
+                      query: query),
+                  Self.lyricsDurationMatches(
+                      candidate: candidate["duration"] as? Double,
+                      query: query)
             else { continue }
-            let text = Self.stripHTMLTags(page)
+            tried += 1
+            if tried > 3 { break }
+            guard let lrcURL = Self.lyricsURL(
+                "https://api.megalobiz.com/api/public/v1/lrc/"
+                    + id, [("format", "lrc")]),
+                  let data = await Self.lyricsHTTP(lrcURL),
+                  let text = String(data: data, encoding: .utf8)
+            else { continue }
             // [ti:]タグがあれば曲名照合、[length:]があれば
             // 長さ照合をする
             if let titleTag = Self.lrcTagValue(text, tag: "ti"),
@@ -905,9 +936,13 @@ extension MusicAPI {
                                            query: query) {
                 continue
             }
+            var footer = "同期歌詞: Megalobiz"
+            if let pageURL = candidate["url"] as? String,
+               pageURL.hasPrefix("https://megalobiz.com/lrc/") {
+                footer += "\n" + pageURL
+            }
             if let result = Self.syncedLyricsResult(
-                Self.parseLRC(text),
-                footer: "同期歌詞: Megalobiz") {
+                Self.parseLRC(text), footer: footer) {
                 return result
             }
         }
@@ -963,12 +998,17 @@ extension MusicAPI {
     // MARK: - Genius（プレーン）
 
     /// Genius。公式APIキーは使わず、公開検索＋歌詞ページの
-    /// 本文抽出。同期は無いのでプレーンの最終候補
+    /// 本文抽出。同期は無いのでプレーンの最終候補。
+    /// ブラウザを名乗るUser-AgentはTLS指紋と食い違うため
+    /// Cloudflareに403で弾かれやすく、素の名乗りが通りやすい
+    /// （BitChordの実測でも同じ）。ただしデータセンターIP等
+    /// IP側で弾かれる場合はどちらでも403になる
     func geniusLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
         let headers = [
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X "
-                + "10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
-                + "Chrome/139.0.0.0 Safari/537.36",
+            "User-Agent": "YTLite",
+            "Accept": "text/html,application/xhtml+xml,"
+                + "application/xml;q=0.9,application/json,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
         ]
         guard let searchURL = Self.lyricsURL(
             "https://genius.com/api/search/multi", [

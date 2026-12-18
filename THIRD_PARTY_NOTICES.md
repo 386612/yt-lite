@@ -30,8 +30,10 @@ YTLite 本体のソースコードは MIT License（[LICENSE](LICENSE)）です�
   BiniLyrics、BetterLyrics、LyricsPlus、PaxSenix、
   [LRCLIB](https://lrclib.net/)（API 利用条件:
   <https://lrclib.net/developers/terms>）、Musixmatch、KuGou、
-  Megalobiz、YouTube字幕、YouTube Music 公式歌詞、Genius。
-- アプリは User-Agent で自身を識別します（lrc.red の利用条件）。
+  [Megalobiz](https://megalobiz.com/developers)
+  （公式API、非商用・歌詞ページへのリンク表示が条件）、
+  YouTube字幕、YouTube Music 公式歌詞、Genius。
+- アプリは User-Agent で自身を識別します（lrc.red / Megalobiz の利用条件）。
 - 一部の提供元は非公式の経路で取得しており、仕様変更や
   アクセス制限により予告なく取得できなくなる場合があります。
 - 歌詞そのものの著作権は各権利者（作者・出版社等）に帰属します。
