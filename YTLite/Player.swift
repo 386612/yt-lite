@@ -2854,11 +2854,14 @@ struct PlaybackTimeLabelView: View {
     @ObservedObject var clock: PlaybackClock
     @ObservedObject var scrubState: ScrubState
     var isScrubbing: Bool
+    /// ライブ中は終わりが無いので「 / 全体」を出さず現在位置だけ
+    var isLive: Bool = false
 
     var body: some View {
         Text(Format.timeLabel(isScrubbing ? scrubState.value
                               : clock.currentTime)
-             + " / " + Format.timeLabel(controller.duration))
+             + (isLive ? ""
+                : " / " + Format.timeLabel(controller.duration)))
     }
 }
 
@@ -3844,7 +3847,8 @@ struct PlayerView: View {
                     PlaybackTimeLabelView(controller: controller,
                                           clock: controller.clock,
                                           scrubState: scrubState,
-                                          isScrubbing: isScrubbing)
+                                          isScrubbing: isScrubbing,
+                                          isLive: session.currentVideo?.isLive ?? false)
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
@@ -4011,7 +4015,8 @@ struct PlayerView: View {
                             PlaybackTimeLabelView(controller: controller,
                                                   clock: controller.clock,
                                                   scrubState: scrubState,
-                                                  isScrubbing: isScrubbing)
+                                                  isScrubbing: isScrubbing,
+                                                  isLive: session.currentVideo?.isLive ?? false)
                                 .font(.caption.monospacedDigit())
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 10)

@@ -188,8 +188,7 @@ struct VideoView: View {
                         channelRow
                         actionRow
                         descriptionBlock
-                        commentsBlock(
-                            availableHeight: geo.size.height - playerHeight)
+                        commentsBlock
                         upNextBlock
                     }
                     .padding(.bottom, 24)
@@ -245,37 +244,59 @@ struct VideoView: View {
                 if showLiveChatSheet, let liveChatContinuation,
                    !liveChatIsReplay {
                     let panelHeight = max(geo.size.height - playerHeight, 200)
-                    VStack(spacing: 0) {
-                        Capsule()
-                            .fill(YTColor.secondaryText.opacity(0.5))
-                            .frame(width: 36, height: 4)
-                            .padding(.top, 8)
-                            .padding(.bottom, 2)
-                            .frame(maxWidth: .infinity)
-                            .background(YTColor.background)
-                        LiveChatView(
-                            initialContinuation: liveChatContinuation,
-                            topContinuation: liveChatTopContinuation,
-                            allContinuation: liveChatAllContinuation,
-                            startsWithTop: liveChatStartsWithTop,
-                            sendParams: liveChatSendParams,
-                            player: session.player,
-                            onHide: {
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    showLiveChatSheet = false
-                                }
-                            })
-                    }
-                    .frame(height: panelHeight)
-                    .clipShape(UnevenRoundedRectangle(
-                        topLeadingRadius: 16, topTrailingRadius: 16,
-                        style: .continuous))
-                    .shadow(color: .black.opacity(0.35), radius: 12, y: -2)
+                    LiveChatView(
+                        initialContinuation: liveChatContinuation,
+                        topContinuation: liveChatTopContinuation,
+                        allContinuation: liveChatAllContinuation,
+                        startsWithTop: liveChatStartsWithTop,
+                        sendParams: liveChatSendParams,
+                        player: session.player,
+                        defaultHeight: panelHeight,
+                        maxHeight: panelHeight,
+                        onHide: {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                showLiveChatSheet = false
+                            }
+                        })
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottom)
                     .modifier(PageTransitionFadeModifier(
                         transition: session.transition,
                         hitTestingOnlyAtRest: true))
+                    // コメントパネルと同じく、キーボードでパネル自体が
+                    // 持ち上がらないようセーフエリアは無視し、入力欄の
+                    // 持ち上げはパネル側でキーボード高さ分だけ行う
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
+                    .transition(.move(edge: .bottom))
+                }
+            }
+            // チャットリプレイもコメント・ライブチャットと同じく、
+            // プレーヤーの下から出るパネルで開く（リプレイの
+            // カードを押した時だけ。上のバーのプルで下げて閉じられる）
+            .overlay {
+                if chatReplayShown, hasChatReplay,
+                   let liveChatContinuation {
+                    let panelHeight = max(geo.size.height - playerHeight, 200)
+                    LiveChatView(
+                        initialContinuation: liveChatContinuation,
+                        isReplay: true,
+                        player: session.player,
+                        defaultHeight: panelHeight,
+                        maxHeight: panelHeight,
+                        onHide: {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                chatReplayShown = false
+                                commentPagerPage = 0
+                                commentPagerDrag = 0
+                            }
+                        })
+                    .id("replay-" + liveChatContinuation)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottom)
+                    .modifier(PageTransitionFadeModifier(
+                        transition: session.transition,
+                        hitTestingOnlyAtRest: true))
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
                     .transition(.move(edge: .bottom))
                 }
             }
@@ -664,9 +685,10 @@ struct VideoView: View {
         .cornerRadius(12)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        // コメントプレビューと高さを揃える（実測値）
+        // コメントプレビューと高さを揃える（実測値）。
+        // 上端もコメント側と揃える
         .frame(height: commentPagerHeight > 0
-               ? commentPagerHeight : nil)
+               ? commentPagerHeight : nil, alignment: .top)
         .contentShape(Rectangle())
         .onTapGesture {
             // スライド直後のタップ判定で開かないように
@@ -771,13 +793,14 @@ struct VideoView: View {
     }
 
     @ViewBuilder
-    private func commentsBlock(availableHeight: CGFloat) -> some View {
+    private var commentsBlock: some View {
         if liveChatContinuation != nil, !liveChatIsReplay,
            current.isLive || (comments.isEmpty && !commentsLoading) {
             // ライブ中はコメント専用スペースが「ライブ」になり、
             // 押すとコメントと同じパネルでチャットが開く。
-            // 開くまではチャットの取得もしない
-            VStack(alignment: .leading, spacing: 10) {
+            // 開くまではチャットの取得もしない。
+            // 高さはコメントプレビューに合わせて少し詰める
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text("ライブ")
                         .font(.subheadline.bold())
@@ -802,7 +825,8 @@ struct VideoView: View {
                     Spacer(minLength: 0)
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
             .background(YTColor.surfaceDim)
             .cornerRadius(12)
             .padding(.horizontal, 12)
@@ -813,22 +837,6 @@ struct VideoView: View {
                     showLiveChatSheet = true
                 }
             }
-        } else if hasChatReplay, chatReplayShown,
-                  let liveChatContinuation {
-            // チャットリプレイ表示中。×でコメント欄へ戻る
-            LiveChatView(
-                initialContinuation: liveChatContinuation,
-                isReplay: true,
-                player: session.player,
-                onHide: {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        chatReplayShown = false
-                        commentPagerPage = 0
-                        commentPagerDrag = 0
-                    }
-                })
-                .frame(height: max(320, availableHeight - 168))
-                .id("replay-" + liveChatContinuation)
         } else if comments.isEmpty, commentsLoading {
             commentSwipeContainer {
                 // 見出しはそのまま出し、取得中のプレビュー1件分だけ
@@ -1991,10 +1999,25 @@ struct LiveChatView: View {
     var isReplay: Bool = false
     /// リプレイの再生位置同期用
     var player: PlayerController? = nil
+    /// 縦画面パネル表示時の初期高さ（プレーヤーの下から画面下部まで）。
+    /// nil の場合は埋め込み／右側パネルとして枠の高さに従う。
+    /// パネル表示時はコメント欄と同じく上のバー＋ヘッダーの
+    /// ドラッグ（プル）で下げて閉じられる
+    var defaultHeight: CGFloat? = nil
+    var maxHeight: CGFloat? = nil
     var onHide: (() -> Void)? = nil
+    /// 高さ・下ずれはコメントパネルと同じ専用状態に置き、枠
+    /// モディファイアだけが購読する（ドラッグで一覧を再評価しない）
+    @StateObject private var panelLayout = CommentPanelLayoutState()
+    @State private var dragStartHeight: CGFloat? = nil
+    @State private var dragStartOffset: CGFloat = 0
+    @State private var keyboardHeight: CGFloat = 0
     @State private var messages: [InnerTubeData.LiveChatMessage] = []
     /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
     @State private var replayVisibleCount: Int = 0
+    /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
+    /// 隠し、最上部が一瞬見えてから下へ流れるのを防ぐ
+    @State private var initialScrollDone = false
     @State private var continuation: String?
     @State private var modeToken: String?
     @State private var showingTop: Bool?
@@ -2018,7 +2041,16 @@ struct LiveChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            // 上のバー（ハンドル）＋ヘッダー。コメント欄と同じく
+            // ここのドラッグ（プル）でパネルを下げて閉じられる
+            VStack(spacing: 0) {
+                if defaultHeight != nil {
+                    Capsule()
+                        .fill(YTColor.secondaryText.opacity(0.5))
+                        .frame(width: 36, height: 4)
+                        .padding(.top, 8)
+                }
+                HStack(spacing: 4) {
                 if canSwitchMode {
                     Menu {
                         Button {
@@ -2067,10 +2099,13 @@ struct LiveChatView: View {
                             .contentShape(Rectangle())
                     }
                 }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .padding(.vertical, 4)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+            .gesture(panelDragGesture)
             Divider().background(YTColor.divider)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -2103,17 +2138,28 @@ struct LiveChatView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
-                .onChange(of: messages.count) { _, _ in
+                // 初回は最下部に置いてから見せる（最上部から
+                // アニメーションで下へ流れるのを防ぐ）。
+                // 取得中（表示件数0）の間はプレースホルダを見せる
+                .opacity(initialScrollDone
+                         || (isReplay ? replayVisibleCount == 0
+                                      : messages.isEmpty) ? 1 : 0)
+                .onChange(of: messages.count) { _, count in
+                    if count == 0 {
+                        // モード切替・リプレイのシークで空になったら
+                        // 次の初回表示も最下部から始める
+                        initialScrollDone = false
+                        return
+                    }
                     if !isReplay, let last = messages.last {
-                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                        scrollToBottom(proxy, id: last.id)
                     }
                 }
                 .onChange(of: replayVisibleCount) { _, count in
-                    if count > 0, count <= messages.count {
-                        withAnimation {
-                            proxy.scrollTo(messages[count - 1].id,
-                                           anchor: .bottom)
-                        }
+                    if count == 0 {
+                        initialScrollDone = false
+                    } else if count <= messages.count {
+                        scrollToBottom(proxy, id: messages[count - 1].id)
                     }
                 }
             }
@@ -2122,7 +2168,32 @@ struct LiveChatView: View {
                 inputBar
             }
         }
-        .background(YTColor.background)
+        // パネル表示時は枠モディファイア側の角丸背景を使うため、
+        // ここで四角い背景を敷かない（上端の角が四角く残る）
+        .background {
+            if defaultHeight == nil {
+                YTColor.background
+            }
+        }
+        .modifier(CommentPanelFrameModifier(
+            layout: panelLayout,
+            defaultHeight: defaultHeight,
+            maxHeight: maxHeight,
+            keyboardHeight: keyboardHeight))
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard defaultHeight != nil,
+                  let frame = note.userInfo?[
+                    UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            else { return }
+            let screenHeight = UIScreen.main.bounds.height
+            let height = max(0, screenHeight - frame.minY)
+            let duration = note.userInfo?[
+                UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            withAnimation(.easeOut(duration: duration)) {
+                keyboardHeight = height
+            }
+        }
         .task(id: modeToken ?? initialContinuation) {
             if isReplay {
                 await pollReplay()
@@ -2134,6 +2205,53 @@ struct LiveChatView: View {
                isPresented: $sendFailed) {
             Button("OK", role: .cancel) { sendFailed = false }
         }
+    }
+
+    /// 上のバー＋ヘッダーのドラッグ（プル）。コメント欄と同じ挙動で、
+    /// 初期高さより下へ引いた分はパネル全体が指に追従して下がり、
+    /// 大きく下げて離したら閉じる。埋め込み／右側パネルでは無効
+    private var panelDragGesture: some Gesture {
+        // 座標系はglobal必須（コメント欄と同じ理由。ローカルだと
+        // パネルが動くたびに基準も動いて高さが振動する）
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .onChanged { value in
+                guard let defaultHeight else { return }
+                if dragStartHeight == nil {
+                    dragStartHeight = panelLayout.height ?? defaultHeight
+                    dragStartOffset = panelLayout.offset
+                }
+                let base = dragStartHeight ?? defaultHeight
+                let upper = maxHeight ?? defaultHeight
+                let proposed = base - dragStartOffset
+                    - value.translation.height
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) {
+                    if proposed >= defaultHeight {
+                        panelLayout.height = min(proposed, upper)
+                        panelLayout.offset = 0
+                    } else {
+                        panelLayout.height = defaultHeight
+                        panelLayout.offset = min(defaultHeight - proposed,
+                                                  defaultHeight)
+                    }
+                }
+            }
+            .onEnded { _ in
+                guard defaultHeight != nil else { return }
+                dragStartHeight = nil
+                dragStartOffset = 0
+                if panelLayout.offset > 60 {
+                    // offsetはリセットしない（コメント欄と同じ。
+                    // 戻すと一瞬元の位置へ跳ねてから閉じる）。
+                    // 閉じればビューごと破棄され、次回は初期位置で開く
+                    onHide?()
+                } else if panelLayout.offset > 0 {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        panelLayout.offset = 0
+                    }
+                }
+            }
     }
 
     /// 下部の投稿欄（公式同様チャット下端に固定）。
@@ -2177,6 +2295,17 @@ struct LiveChatView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    /// 最下部へスクロールする。初回だけアニメーション無しで
+    /// 置いてから一覧を見せ、以降の新着は滑らかに追従する
+    private func scrollToBottom(_ proxy: ScrollViewProxy, id: String) {
+        if initialScrollDone {
+            withAnimation { proxy.scrollTo(id, anchor: .bottom) }
+        } else {
+            proxy.scrollTo(id, anchor: .bottom)
+            DispatchQueue.main.async { initialScrollDone = true }
+        }
     }
 
     private func switchMode(top: Bool) {
