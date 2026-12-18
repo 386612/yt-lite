@@ -2451,9 +2451,8 @@ struct MusicView: View {
     private func adjustLyricsOffset(_ track: VideoItem,
                                     by delta: Double) {
         // 0.1刻みの浮動小数誤差を丸めて±10秒に収める
-        let next = min(max(((lyricsOffsets[track.id] ?? 0)
-                            + delta) * 10).rounded() / 10,
-                       -10), 10)
+        let raw = ((lyricsOffsets[track.id] ?? 0) + delta) * 10
+        let next = min(max(raw.rounded() / 10, -10), 10)
         if next == 0 {
             lyricsOffsets[track.id] = nil
         } else {
