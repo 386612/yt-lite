@@ -37,7 +37,19 @@ jobs:
           fi
           xcodebuild -version
 
+      # XcodeGenのbottleダウンロードをキャッシュし、次回以降の
+      # brew install（特にIntelランナーで詰まりやすい）を速くする
+      - name: Cache Homebrew downloads (XcodeGen)
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: ${{ runner.os }}-${{ runner.arch }}-xcodegen-brew-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-xcodegen-brew-
+
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: brew install xcodegen
 
       - name: Generate project
