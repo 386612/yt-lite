@@ -143,16 +143,20 @@ struct VideoView: View {
     @State private var liveChatStartsWithTop: Bool?
     @State private var liveChatSendParams: String?
     // 配信終了後のチャットリプレイかどうか。公式同様、終了後は
-    // コメント欄が先に出て、左へスライドすると
-    // 「チャットのリプレイ」が出てくる
+    // コメントプレビューが先に出て、カード全体を横スライドすると
+    // 「チャットのリプレイ」のカードへ切り替わる
+    // （右上の丸印インジケータで現在位置を表示）
     @State private var liveChatIsReplay = false
     @State private var chatReplayShown = false
-    @State private var commentSwipeOffset: CGFloat = 0
+    @State private var commentPagerPage = 0 // 0=コメント 1=チャットリプレイ
+    @State private var commentPagerDrag: CGFloat = 0
+    @State private var commentPagerWidth: CGFloat = 0
+    @State private var commentPagerHeight: CGFloat = 0
     @State private var commentSwipeMoved = false
     @State private var commentSwipeEndedAt: Date?
-    // 公式同様、縦画面ではチャットが動画下に最初から出て、
-    // ヘッダーの×でその配信だけ非表示にできる
-    @State private var liveChatHidden = false
+    // ライブ中はコメント欄のスペースが「ライブ」になり、
+    // 押すとコメントと同じパネルでチャットが開く
+    @State private var showLiveChatSheet = false
     // 横全画面ではチャットアイコンで右側パネルを開く（公式方式）
     @State private var fullscreenChatOpen = false
     @State private var showSaveSheet = false
@@ -232,6 +236,46 @@ struct VideoView: View {
                     // 見えないよう、キーボードのセーフエリアは無視する。
                     // 入力欄の持ち上げはパネル側でキーボード高さ分だけ行う
                     .ignoresSafeArea(.keyboard, edges: .bottom)
+                    .transition(.move(edge: .bottom))
+                }
+            }
+            // ライブチャットもコメントと同じく、プレーヤーの下から
+            // 出るパネルで開く（「ライブ」のスペースを押した時だけ）
+            .overlay {
+                if showLiveChatSheet, let liveChatContinuation,
+                   !liveChatIsReplay {
+                    let panelHeight = max(geo.size.height - playerHeight, 200)
+                    VStack(spacing: 0) {
+                        Capsule()
+                            .fill(YTColor.secondaryText.opacity(0.5))
+                            .frame(width: 36, height: 4)
+                            .padding(.top, 8)
+                            .padding(.bottom, 2)
+                            .frame(maxWidth: .infinity)
+                            .background(YTColor.background)
+                        LiveChatView(
+                            initialContinuation: liveChatContinuation,
+                            topContinuation: liveChatTopContinuation,
+                            allContinuation: liveChatAllContinuation,
+                            startsWithTop: liveChatStartsWithTop,
+                            sendParams: liveChatSendParams,
+                            player: session.player,
+                            onHide: {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showLiveChatSheet = false
+                                }
+                            })
+                    }
+                    .frame(height: panelHeight)
+                    .clipShape(UnevenRoundedRectangle(
+                        topLeadingRadius: 16, topTrailingRadius: 16,
+                        style: .continuous))
+                    .shadow(color: .black.opacity(0.35), radius: 12, y: -2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .bottom)
+                    .modifier(PageTransitionFadeModifier(
+                        transition: session.transition,
+                        hitTestingOnlyAtRest: true))
                     .transition(.move(edge: .bottom))
                 }
             }
@@ -476,8 +520,8 @@ struct VideoView: View {
                 .background(YTColor.surface)
                 .cornerRadius(18)
 
-                // ライブチャットは公式同様アクション行には無く、
-                // 動画下に最初から表示される（commentsBlock）
+                // ライブチャットはアクション行には無く、コメント欄の
+                // スペースが「ライブ」になってそこから開く（commentsBlock）
                 if let url = URL(string: "https://www.youtube.com/watch?v=\(current.id)") {
                     ShareLink(item: url) {
                         pillLabel(icon: "arrowshape.turn.up.right", label: "共有")
@@ -570,38 +614,116 @@ struct VideoView: View {
     private func showChatReplay() {
         withAnimation(.easeInOut(duration: 0.25)) {
             chatReplayShown = true
-            commentSwipeOffset = 0
+            commentPagerDrag = 0
         }
     }
 
-    /// 公式同様、配信終了後はコメント欄を左へスライドすると
-    /// 「チャットのリプレイ」が出てくる。深くスライドしたら
-    /// そのまま切り替え、浅い場合は出てきた項目をタップで切替
+    /// 右上の丸印インジケータ（公式方式）。現在のページだけ
+    /// 横長の丸になり、もう一方は小さい丸
+    private var commentPagerIndicator: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<2, id: \.self) { page in
+                Capsule()
+                    .fill(page == commentPagerPage
+                          ? YTColor.primaryText
+                          : YTColor.secondaryText.opacity(0.5))
+                    .frame(width: page == commentPagerPage ? 16 : 6,
+                           height: 6)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: commentPagerPage)
+    }
+
+    /// チャットリプレイ側のカード。コメントプレビューと
+    /// 同じ寸法・見た目で、押すとリプレイが開く
+    private var chatReplayCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("チャットのリプレイ")
+                    .font(.subheadline.bold())
+                    .foregroundColor(YTColor.primaryText)
+                Spacer()
+            }
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.title3)
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 24, height: 24)
+                Text("この動画のライブ配信時のコメントを見る。")
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .lineLimit(2)
+                    .padding(.top, 3)
+                Spacer(minLength: 0)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(YTColor.surfaceDim)
+        .cornerRadius(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        // コメントプレビューと高さを揃える（実測値）
+        .frame(height: commentPagerHeight > 0
+               ? commentPagerHeight : nil)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // スライド直後のタップ判定で開かないように
+            if let endedAt = commentSwipeEndedAt,
+               Date().timeIntervalSince(endedAt) < 0.35 {
+                return
+            }
+            showChatReplay()
+        }
+    }
+
+    /// 公式同様、配信終了後はコメントプレビューと
+    /// 「チャットのリプレイ」のカードが横並びになっていて、
+    /// カード全体を横スライドして切り替える。
+    /// 右上の丸印インジケータは固定表示
     @ViewBuilder
     private func commentSwipeContainer<Content: View>(
         @ViewBuilder content: () -> Content) -> some View {
         if hasChatReplay {
-            ZStack(alignment: .trailing) {
-                Button {
-                    showChatReplay()
-                } label: {
-                    VStack(spacing: 6) {
-                        Image(systemName: "text.bubble")
-                            .font(.title3)
-                        Text("チャットのリプレイ")
-                            .font(.caption.bold())
-                            .multilineTextAlignment(.center)
-                    }
-                    .foregroundColor(YTColor.primaryText)
-                    .frame(width: 108)
-                    .frame(maxHeight: .infinity)
-                    .background(YTColor.surface)
-                    .cornerRadius(12)
-                }
-                .padding(.trailing, 12)
-                .padding(.vertical, 6)
+            let width = commentPagerWidth > 0
+                ? commentPagerWidth : UIScreen.main.bounds.width
+            let offset = -CGFloat(commentPagerPage) * width
+                + commentPagerDrag
+            ZStack(alignment: .topLeading) {
                 content()
-                    .offset(x: commentSwipeOffset)
+                    .background {
+                        GeometryReader { geo in
+                            Color.clear
+                                .onAppear {
+                                    commentPagerHeight = geo.size.height
+                                }
+                                .onChange(of: geo.size.height) {
+                                    _, newHeight in
+                                    commentPagerHeight = newHeight
+                                }
+                        }
+                    }
+                    .offset(x: offset)
+                chatReplayCard
+                    .offset(x: offset + width)
+            }
+            .clipped()
+            .overlay(alignment: .topTrailing) {
+                commentPagerIndicator
+                    .padding(.top, 24)
+                    .padding(.trailing, 24)
+            }
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            commentPagerWidth = geo.size.width
+                        }
+                        .onChange(of: geo.size.width) { _, newWidth in
+                            commentPagerWidth = newWidth
+                        }
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: 14)
@@ -612,22 +734,35 @@ struct VideoView: View {
                             return
                         }
                         commentSwipeMoved = true
-                        commentSwipeOffset = min(
-                            0, max(-120, value.translation.width))
+                        // 端のページでは外側へ引けないようにする
+                        if commentPagerPage == 0 {
+                            commentPagerDrag = min(
+                                0, max(-width, value.translation.width))
+                        } else {
+                            commentPagerDrag = max(
+                                0, min(width, value.translation.width))
+                        }
                     }
                     .onEnded { value in
                         if commentSwipeMoved {
                             commentSwipeEndedAt = Date()
                         }
                         commentSwipeMoved = false
-                        if value.translation.width < -90
-                            || value.predictedEndTranslation.width < -160 {
-                            showChatReplay()
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                commentSwipeOffset =
-                                    value.translation.width < -40 ? -120 : 0
-                            }
+                        let threshold = width * 0.25
+                        let predicted = value.predictedEndTranslation.width
+                        var target = commentPagerPage
+                        if commentPagerPage == 0,
+                           value.translation.width < -threshold
+                            || predicted < -width * 0.5 {
+                            target = 1
+                        } else if commentPagerPage == 1,
+                                  value.translation.width > threshold
+                                    || predicted > width * 0.5 {
+                            target = 0
+                        }
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            commentPagerPage = target
+                            commentPagerDrag = 0
                         }
                     })
         } else {
@@ -637,47 +772,46 @@ struct VideoView: View {
 
     @ViewBuilder
     private func commentsBlock(availableHeight: CGFloat) -> some View {
-        if let liveChatContinuation, !liveChatIsReplay,
+        if liveChatContinuation != nil, !liveChatIsReplay,
            current.isLive || (comments.isEmpty && !commentsLoading) {
-            if liveChatHidden {
-                // 公式同様、非表示中は「チャットを表示」で戻せる
-                HStack {
-                    Text("ライブチャット")
+            // ライブ中はコメント専用スペースが「ライブ」になり、
+            // 押すとコメントと同じパネルでチャットが開く。
+            // 開くまではチャットの取得もしない
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("ライブ")
                         .font(.subheadline.bold())
                         .foregroundColor(YTColor.primaryText)
                     Spacer()
-                    Button("チャットを表示") {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            liveChatHidden = false
-                        }
-                    }
-                    .font(.footnote.bold())
-                    .foregroundColor(YTColor.primaryText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(YTColor.surface)
-                    .cornerRadius(18)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-            } else {
-                // 公式同様、縦画面では動画下（タイトル・チャンネル・
-                // アクション行の下）に全幅で最初から表示され、
-                // 画面下端までを占める。関連動画はその下に続く
-                LiveChatView(
-                    initialContinuation: liveChatContinuation,
-                    topContinuation: liveChatTopContinuation,
-                    allContinuation: liveChatAllContinuation,
-                    startsWithTop: liveChatStartsWithTop,
-                    sendParams: liveChatSendParams,
-                    player: session.player,
-                    onHide: {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            liveChatHidden = true
-                        }
-                    })
-                    .frame(height: max(320, availableHeight - 168))
-                    .id(liveChatContinuation)
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "text.bubble")
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                        .frame(width: 24, height: 24)
+                        .background(YTColor.surface)
+                        .clipShape(Circle())
+                    Text("ライブチャット")
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                        .lineLimit(2)
+                        .padding(.top, 3)
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(12)
+            .background(YTColor.surfaceDim)
+            .cornerRadius(12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    showLiveChatSheet = true
+                }
             }
         } else if hasChatReplay, chatReplayShown,
                   let liveChatContinuation {
@@ -689,7 +823,8 @@ struct VideoView: View {
                 onHide: {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         chatReplayShown = false
-                        commentSwipeOffset = 0
+                        commentPagerPage = 0
+                        commentPagerDrag = 0
                     }
                 })
                 .frame(height: max(320, availableHeight - 168))
@@ -710,18 +845,19 @@ struct VideoView: View {
                                 .foregroundColor(YTColor.secondaryText)
                         }
                         Spacer()
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption)
-                            .foregroundColor(YTColor.secondaryText)
+                        // リプレイがある時は右上の丸印インジケータに置き換わる
+                        if !hasChatReplay {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
                     }
+                    // プレビューはアイコン＋本文2行（名前・時刻無し）
                     HStack(alignment: .top, spacing: 10) {
                         Circle()
                             .fill(YTColor.placeholder)
                             .frame(width: 24, height: 24)
                         VStack(alignment: .leading, spacing: 6) {
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(YTColor.placeholder)
-                                .frame(width: 90, height: 12)
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(YTColor.placeholder)
                                 .frame(height: 16)
@@ -752,9 +888,12 @@ struct VideoView: View {
                                 .foregroundColor(YTColor.secondaryText)
                         }
                         Spacer()
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption)
-                            .foregroundColor(YTColor.secondaryText)
+                        // リプレイがある時は右上の丸印インジケータに置き換わる
+                        if !hasChatReplay {
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
                     }
                     // 公式はプレビュー1件＋タップでシート
                     CommentRowView(comment: comments[0], preview: true)
@@ -771,9 +910,9 @@ struct VideoView: View {
                        Date().timeIntervalSince(endedAt) < 0.35 {
                         return
                     }
-                    if commentSwipeOffset != 0 {
+                    if commentPagerDrag != 0 {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            commentSwipeOffset = 0
+                            commentPagerDrag = 0
                         }
                         return
                     }
@@ -958,7 +1097,8 @@ struct VideoView: View {
         liveChatSendParams = page.liveChatSendParams
         liveChatIsReplay = page.liveChatIsReplay
         chatReplayShown = false
-        commentSwipeOffset = 0
+        commentPagerPage = 0
+        commentPagerDrag = 0
         // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
         let danmakuTask: Task<Void, Never>? = session.danmakuOn
             ? Task {
@@ -1137,15 +1277,18 @@ struct CommentRowView: View {
                        size: preview ? 24 : (isReply ? 24 : 32))
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(comment.authorName)
-                        .font(.caption.bold())
-                        .foregroundColor(YTColor.secondaryText)
-                        .lineLimit(1)
-                    if let age = comment.publishedText ?? Format.relativeTime(comment.publishedAt) {
-                        Text(age)
-                            .font(.caption2)
+                // プレビューはアイコン＋本文2行だけ（名前・時刻は出さない）
+                if !preview {
+                    HStack(spacing: 6) {
+                        Text(comment.authorName)
+                            .font(.caption.bold())
                             .foregroundColor(YTColor.secondaryText)
+                            .lineLimit(1)
+                        if let age = comment.publishedText ?? Format.relativeTime(comment.publishedAt) {
+                            Text(age)
+                                .font(.caption2)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
                     }
                 }
                 if preview {
@@ -1832,11 +1975,11 @@ struct SaveToPlaylistSheet: View {
     }
 }
 
-/// ライブチャット欄（公式方式）。
-/// 縦画面では動画下に全幅で最初から表示され、ヘッダー左の
-/// 表示モード（トップチャット／すべてのチャット）切替と
-/// 右の×（その配信だけ非表示）、下部の投稿欄を持つ。
-/// 横全画面では右側パネルとして同じものを出す
+/// ライブチャット欄。
+/// 縦画面ではコメント欄のスペース（「ライブ」）を押すと
+/// コメントと同じパネルで開き、ヘッダー左の表示モード
+/// （トップチャット／すべてのチャット）切替と右の×（閉じる）、
+/// 下部の投稿欄を持つ。横全画面では右側パネルとして同じものを出す
 struct LiveChatView: View {
     let initialContinuation: String
     var topContinuation: String? = nil
