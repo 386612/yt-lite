@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVFoundation
 import AVKit
 import UIKit
@@ -1779,6 +1780,24 @@ final class PlaybackSession: NSObject, ObservableObject,
     private var restorePresentedOnPiPStop = false
     private var autoPiPSettingObserver: NSObjectProtocol?
 
+    /// Musicの次曲／前曲（キューはMusicView側が持つため、
+    /// リモート操作の実行先をMusicViewが登録する）
+    var musicNextHandler: (() -> Void)?
+    var musicPreviousHandler: (() -> Void)?
+    /// ショート表示中はNow Playingを出さない。ショートは
+    /// 別プレーヤーで再生するため、そのまま出すと止めた
+    /// 通常動画／曲の表示が残って食い違う
+    var nowPlayingSuppressed = false {
+        didSet {
+            if nowPlayingSuppressed {
+                NowPlayingCenter.shared.clear()
+            } else {
+                refreshNowPlaying(force: true)
+            }
+        }
+    }
+    private var nowPlayingCancellables: Set<AnyCancellable> = []
+
     override init() {
         super.init()
         // 設定で自動PiPをOFFにしても、既に作られたコントローラの
@@ -1792,6 +1811,125 @@ final class PlaybackSession: NSObject, ObservableObject,
                 self?.refreshAutoPiPSetting()
             }
         }
+        setupNowPlaying()
+    }
+
+    // MARK: - Now Playing（ダイナミックアイランド等）／リモート操作
+
+    /// Now Playing表示とリモート操作を登録する。
+    /// Music・通常動画の両方が対象（ショートは対象外で、
+    /// 表示中はnowPlayingSuppressedで消す）。
+    /// LCゲストでシステム表示に出るかは実機未確認
+    private func setupNowPlaying() {
+        let center = NowPlayingCenter.shared
+        center.configureIfNeeded()
+        center.onPlay = { [weak self] in
+            guard let self, self.currentVideo != nil else { return }
+            self.player.play()
+            self.refreshNowPlaying(force: true)
+        }
+        center.onPause = { [weak self] in
+            guard let self, self.currentVideo != nil else { return }
+            self.player.pause()
+            self.refreshNowPlaying(force: true)
+        }
+        center.onTogglePlayPause = { [weak self] in
+            guard let self, self.currentVideo != nil else { return }
+            self.player.togglePlayPause()
+            self.refreshNowPlaying(force: true)
+        }
+        center.onNext = { [weak self] in
+            guard let self, self.currentVideo != nil else { return }
+            if self.isMusicTrack {
+                self.musicNextHandler?()
+            } else if let next = self.upNext.first {
+                self.open(next)
+            }
+        }
+        center.onPrevious = { [weak self] in
+            guard let self, self.currentVideo != nil else { return }
+            if self.isMusicTrack {
+                self.musicPreviousHandler?()
+            } else {
+                // 通常動画は頭出し（前の動画の履歴は持たない）
+                self.player.seek(to: 0)
+                self.refreshNowPlaying(force: true)
+            }
+        }
+        center.onSeek = { [weak self] position in
+            guard let self, self.currentVideo != nil else { return }
+            let duration = self.player.duration
+            let target = duration > 0
+                ? min(max(position, 0), duration)
+                : max(position, 0)
+            self.player.seek(to: target)
+            self.refreshNowPlaying(force: true)
+        }
+        center.onSkip = { [weak self] delta in
+            guard let self, self.currentVideo != nil else { return }
+            self.player.seekBy(delta)
+            self.refreshNowPlaying(force: true)
+        }
+        // 状態変化で表示を更新する。@Publishedは値が入る前に
+        // 通知されるため、receive(on:)で次のメインループまで
+        // 遅らせて確定後の値を読む。位置監視（0.25秒ごと）も
+        // 流すが、書き直しはNowPlayingCenter側で署名と
+        // 補間ずれを見て間引く
+        let triggers: [AnyPublisher<Void, Never>] = [
+            $currentVideo.map { _ in () }.eraseToAnyPublisher(),
+            $isMusicTrack.map { _ in () }.eraseToAnyPublisher(),
+            $upNext.map { _ in () }.eraseToAnyPublisher(),
+            player.$isPlaying.map { _ in () }.eraseToAnyPublisher(),
+            player.$duration.map { _ in () }.eraseToAnyPublisher(),
+            player.$effectiveRate.map { _ in () }
+                .eraseToAnyPublisher(),
+            player.$ended.map { _ in () }.eraseToAnyPublisher(),
+            player.$currentVideoID.map { _ in () }
+                .eraseToAnyPublisher(),
+            player.clock.$currentTime.map { _ in () }
+                .eraseToAnyPublisher(),
+        ]
+        Publishers.MergeMany(triggers)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshNowPlaying()
+            }
+            .store(in: &nowPlayingCancellables)
+    }
+
+    /// 現在の再生内容をNow Playingへ反映する。
+    /// 再生対象が無い（閉じた・停止した）時は表示を消す
+    func refreshNowPlaying(force: Bool = false) {
+        guard !nowPlayingSuppressed,
+              let video = currentVideo,
+              player.currentVideoID == video.id else {
+            NowPlayingCenter.shared.clear()
+            return
+        }
+        let duration = player.duration > 0
+            ? player.duration
+            : Double(video.durationSeconds ?? 0)
+        let elapsed = duration > 0
+            ? min(max(player.currentTime, 0), duration)
+            : max(player.currentTime, 0)
+        NowPlayingCenter.shared.update(
+            videoID: video.id,
+            title: DeArrowStore.shared.title(for: video.id)
+                ?? video.title,
+            artist: video.channelTitle,
+            isMusic: isMusicTrack,
+            isLive: video.isLive,
+            isPlaying: player.isPlaying && !player.ended,
+            rate: Double(player.effectiveRate),
+            duration: duration,
+            elapsed: elapsed,
+            artworkURL: currentThumbnailURL,
+            canNext: isMusicTrack
+                ? musicNextHandler != nil
+                : !upNext.isEmpty,
+            canPrevious: true,
+            canSeek: !video.isLive && duration > 0,
+            force: force)
     }
 
     /// fromMini=true はミニプレーヤーのタップ拡大（進行度補間）。

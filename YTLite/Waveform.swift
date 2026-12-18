@@ -377,6 +377,9 @@ struct CircularWaveformView: View {
     /// 描画自体は変えず、アートワークが上に重なるかどうか
     /// だけが変わる（オフで中心の粒子が見える）
     var showsArtwork = true
+    /// 棒をグラデーションで動くレインボーにするか。
+    /// 膜には効かない（膜はアートワーク代表色のまま）
+    var rainbow = false
     /// 再生画面が開いている時だけ60fpsで描き直す。
     /// 閉じている間（透明）まで回すと無駄な負荷になる
     var isActive = true
@@ -395,7 +398,9 @@ struct CircularWaveformView: View {
                 ) { timeline in
                     barsCanvas(
                         levels: analyzer.interpolatedLevels(
-                            at: timeline.date))
+                            at: timeline.date),
+                        phase: timeline.date
+                            .timeIntervalSinceReferenceDate)
                 }
             } else {
                 barsCanvas(levels: analyzer.levels)
@@ -404,7 +409,9 @@ struct CircularWaveformView: View {
         .allowsHitTesting(false)
     }
 
-    private func barsCanvas(levels: [Float]) -> some View {
+    private func barsCanvas(levels: [Float],
+                            phase: TimeInterval = 0)
+        -> some View {
         Canvas { context, size in
             guard style == .bars else { return }
             let center = CGPoint(x: size.width / 2,
@@ -430,12 +437,40 @@ struct CircularWaveformView: View {
                 var path = Path()
                 path.move(to: start)
                 path.addLine(to: end)
-                context.stroke(
-                    path,
-                    with: .color(color.opacity(
-                        0.35 + 0.6 * Double(level))),
-                    style: StrokeStyle(lineWidth: 3,
-                                       lineCap: .round))
+                let opacity = 0.35 + 0.6 * Double(level)
+                if rainbow {
+                    // 円周方向に虹色を並べ、棒の長さ方向にも
+                    // 色相をずらしたグラデーションにする。
+                    // 位相は時間で回る（約10秒で1周）ので
+                    // 虹が円の周りを流れて見える
+                    let hue = (Double(index)
+                               / Double(levels.count)
+                               + phase * 0.1)
+                        .truncatingRemainder(dividingBy: 1)
+                    let inner = Color(
+                        hue: hue, saturation: 0.85,
+                        brightness: 1, opacity: opacity)
+                    let outer = Color(
+                        hue: (hue + 0.12)
+                            .truncatingRemainder(
+                                dividingBy: 1),
+                        saturation: 0.85, brightness: 1,
+                        opacity: opacity)
+                    context.stroke(
+                        path,
+                        with: .linearGradient(
+                            Gradient(colors: [inner, outer]),
+                            startPoint: start,
+                            endPoint: end),
+                        style: StrokeStyle(lineWidth: 3,
+                                           lineCap: .round))
+                } else {
+                    context.stroke(
+                        path,
+                        with: .color(color.opacity(opacity)),
+                        style: StrokeStyle(lineWidth: 3,
+                                           lineCap: .round))
+                }
             }
         }
     }
@@ -482,6 +517,9 @@ private struct NCSMembraneView: UIViewRepresentable {
         view.isOpaque = false
         view.backgroundColor = .clear
         view.layer.isOpaque = false
+        // LC側でMetal HUDが有効でもこのレイヤーには出さない
+        (view.layer as? CAMetalLayer)?
+            .developerHUDProperties = ["mode": "disabled"]
         view.preferredFramesPerSecond = 60
         view.enableSetNeedsDisplay = false
         view.isPaused = !isActive

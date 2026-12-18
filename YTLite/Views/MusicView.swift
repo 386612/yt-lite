@@ -60,6 +60,9 @@ final class MusicState: ObservableObject {
     /// オフでもミニ表示のアートワークは従来通り出る。
     /// 端末に保存して次回も使う
     @Published var waveformArtworkOn: Bool = true
+    /// 棒をグラデーションで動くレインボーにするか。
+    /// 膜には効かない。端末に保存して次回も使う
+    @Published var waveformRainbowOn: Bool = false
     @Published var showLyrics: Bool = false
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
@@ -319,6 +322,10 @@ struct MusicView: View {
         get { state.waveformArtworkOn }
         nonmutating set { state.waveformArtworkOn = newValue }
     }
+    private var waveformRainbowOn: Bool {
+        get { state.waveformRainbowOn }
+        nonmutating set { state.waveformRainbowOn = newValue }
+    }
     private var showLyrics: Bool {
         get { state.showLyrics }
         nonmutating set { state.showLyrics = newValue }
@@ -503,6 +510,7 @@ struct MusicView: View {
                         // アートワークを消すと膜の中心の
                         // 粒子まで見える
                         showsArtwork: waveformArtworkOn,
+                        rainbow: waveformRainbowOn,
                         // 閉じている間は60fps描画を止める
                         isActive: nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
@@ -643,6 +651,17 @@ struct MusicView: View {
             }
         }
         .onAppear {
+            // Now Playing（ロック画面等）の次曲／前曲は
+            // キューを持つこちらで実行する。状態はMusicState
+            // 共有のため、捕捉したビュー経由でも最新キューを見る
+            session.musicNextHandler = { [self] in
+                guard currentTrack != nil else { return }
+                playNext(auto: false)
+            }
+            session.musicPreviousHandler = { [self] in
+                guard currentTrack != nil else { return }
+                playPrevious()
+            }
             // ショートカットのコールド起動時は、表示前に
             // コマンドが入っていることがある
             handleShortcutCommand()
@@ -2239,17 +2258,20 @@ struct MusicView: View {
         guard let palette = artworkPalettes[track.id],
               palette.count == 6 else {
             return LinearGradient(
-                colors: [Color(red: 0.18, green: 0.04, blue: 0.06),
-                         Color.black],
-                startPoint: .top, endPoint: .center)
+                stops: [
+                    .init(color: Color(red: 0.18, green: 0.04,
+                                       blue: 0.06), location: 0),
+                    .init(color: .black, location: 0.95),
+                ],
+                startPoint: .top, endPoint: .bottom)
         }
         return LinearGradient(
             stops: [
                 .init(color: Color(red: palette[0], green: palette[1],
                                    blue: palette[2]), location: 0),
                 .init(color: Color(red: palette[3], green: palette[4],
-                                   blue: palette[5]), location: 0.45),
-                .init(color: .black, location: 0.85),
+                                   blue: palette[5]), location: 0.6),
+                .init(color: .black, location: 1),
             ],
             startPoint: .top, endPoint: .bottom)
     }
@@ -2419,7 +2441,8 @@ struct MusicView: View {
 
     /// 再生画面上部「再生中」の横の波形チップ（歌詞表示中は
     /// 提供元チップに替わる）。押すとオフ／棒／膜と、
-    /// 棒／膜の時のアートワークのオン／オフをすぐ変えられる
+    /// 棒／膜の時のアートワークのオン／オフ、棒の
+    /// レインボーをすぐ変えられる
     private var waveformChip: some View {
         Menu {
             ForEach(MusicWaveformStyle.allCases, id: \.self) { style in
@@ -2437,6 +2460,9 @@ struct MusicView: View {
             Toggle("アートワーク", isOn: Binding(
                 get: { waveformArtworkOn },
                 set: { setWaveformArtworkOn($0) }))
+            Toggle("棒レインボー", isOn: Binding(
+                get: { waveformRainbowOn },
+                set: { setWaveformRainbowOn($0) }))
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "waveform")
@@ -2460,6 +2486,8 @@ struct MusicView: View {
     private static let waveformStyleKey = "ytlite.musicWaveformStyle"
     private static let waveformArtworkKey =
         "ytlite.musicWaveformArtworkOn"
+    private static let waveformRainbowKey =
+        "ytlite.musicWaveformRainbowOn"
 
     private func setWaveformStyle(_ style: MusicWaveformStyle) {
         waveformStyle = style
@@ -2473,6 +2501,12 @@ struct MusicView: View {
         waveformArtworkOn = on
         UserDefaults.standard.set(on,
                                   forKey: Self.waveformArtworkKey)
+    }
+
+    private func setWaveformRainbowOn(_ on: Bool) {
+        waveformRainbowOn = on
+        UserDefaults.standard.set(on,
+                                  forKey: Self.waveformRainbowKey)
     }
 
     /// 提供元の手動選択。設定順に全提供元を並べ、設定で
@@ -2935,6 +2969,10 @@ struct MusicView: View {
         if let savedArtwork = UserDefaults.standard.object(
             forKey: Self.waveformArtworkKey) as? Bool {
             waveformArtworkOn = savedArtwork
+        }
+        if let savedRainbow = UserDefaults.standard.object(
+            forKey: Self.waveformRainbowKey) as? Bool {
+            waveformRainbowOn = savedRainbow
         }
         WaveformAnalyzer.shared.setEnabled(
             waveformStyle != .off,

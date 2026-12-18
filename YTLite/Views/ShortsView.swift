@@ -126,6 +126,9 @@ struct ShortsView: View {
             }
         }
         .task {
+            // ショートは別プレーヤーのため、Now Playingに
+            // 止めた通常動画／曲の表示を残さない
+            session.nowPlayingSuppressed = isActive
             player.sponsorBlockEnabled = false
             player.setRate(1.0)
             player.loopEnabled = !Settings.shortsAutoScroll
@@ -161,6 +164,7 @@ struct ShortsView: View {
         }
         .onChange(of: isActive) { _, active in
             player.loopEnabled = !Settings.shortsAutoScroll
+            session.nowPlayingSuppressed = active
             if active {
                 session.player.pause()
                 if shorts.isEmpty {
@@ -173,7 +177,10 @@ struct ShortsView: View {
                 player.pause()
             }
         }
-        .onDisappear { player.pause() }
+        .onDisappear {
+            player.pause()
+            session.nowPlayingSuppressed = false
+        }
         // アニメーションは上部アイコン／トースト側に限定する。
         // ここ全体に付けると再生開始（isPlaying変化）の瞬間に
         // スクロールのスナップ位置までアニメーション対象になり、
