@@ -33,6 +33,25 @@ final class ImageCache {
         "\(url.absoluteString)|\(maxPixelSize)" as NSString
     }
 
+    /// Musicアートワークの寸法（再生画面256/544/720/1080、
+    /// ミニ512）。正方形枠で使うため、4:3黒帯入りの
+    /// sddefault/hqdefaultを掴むと上下に黒帯が見える
+    private static let musicArtworkSizes: Set<Int> =
+        [256, 512, 544, 720, 1080]
+
+    /// 別寸法のキャッシュ流用可否。Music寸法では、カード用に
+    /// 取得した4:3黒帯入り（sd/hq由来。通信量節約時や小さい
+    /// カード用にmaxresdefaultのキーで入っている）を流用すると
+    /// 黒帯が復活するため、その縦横比のものだけ弾いて取り直す。
+    /// 正方形アートワーク（1:1）と16:9サムネイルは流用可
+    private func reusable(_ image: UIImage,
+                          for maxPixelSize: Int) -> Bool {
+        guard Self.musicArtworkSizes.contains(maxPixelSize),
+              image.size.height > 0 else { return true }
+        let aspect = image.size.width / image.size.height
+        return !(aspect > 1.2 && aspect < 1.45)
+    }
+
     func cached(_ url: URL, maxPixelSize: Int = 1280,
                 allowSmaller: Bool = false) -> UIImage? {
         if let hit = cache.object(forKey: key(url, maxPixelSize)) {
@@ -41,7 +60,8 @@ final class ImageCache {
         // 小さい表示で大きい画像が既にあればそれを使う
         // （取り直すより速く、メモリも既に払い済み）
         if maxPixelSize < 1280,
-           let hit = cache.object(forKey: key(url, 1280)) {
+           let hit = cache.object(forKey: key(url, 1280)),
+           reusable(hit, for: maxPixelSize) {
             return hit
         }
         // 下敷き表示では、カード用に小さい寸法で取得済みの
@@ -50,7 +70,8 @@ final class ImageCache {
         if allowSmaller {
             for size in [1024, 720, 640, 512, 480, 360, 256, 128]
             where size != maxPixelSize {
-                if let hit = cache.object(forKey: key(url, size)) {
+                if let hit = cache.object(forKey: key(url, size)),
+                   reusable(hit, for: maxPixelSize) {
                     return hit
                 }
             }
@@ -91,6 +112,34 @@ final class ImageCache {
                         urls.append(fallback)
                     }
                 }
+            } else if Self.musicArtworkSizes.contains(maxPixelSize),
+               url.absoluteString.contains("i.ytimg.com/vi/") {
+                // Musicアートワークは全寸法（256/512/544/720/
+                // 1080）で16:9の形式だけを使う。4:3黒帯入りの
+                // sddefault/hqdefaultへは落とさない（正方形枠で
+                // 上下に黒帯が見えるため）。通信量節約や小さい
+                // 寸法の都合でhqdefaultへ寄せる下の分岐より
+                // 先に判定する。256pxはmqdefault（320x180）で
+                // 足りるため大きい形式の取得自体を避け、それ以外は
+                // maxresdefault→hq720→mqdefaultの順
+                let names = maxPixelSize == 256
+                    ? ["mqdefault", "hq720", "maxresdefault"]
+                    : ["maxresdefault", "hq720", "mqdefault"]
+                urls = names.compactMap { name in
+                    for known in ["maxresdefault", "hq720",
+                                  "mqdefault", "sddefault",
+                                  "hqdefault", "default"] {
+                        if url.absoluteString
+                            .contains("/\(known).jpg") {
+                            return URL(string: url.absoluteString
+                                .replacingOccurrences(
+                                    of: "/\(known).jpg",
+                                    with: "/\(name).jpg"))
+                        }
+                    }
+                    return nil
+                }
+                if urls.isEmpty { urls = [url] }
             } else if maxPixelSize <= 480,
                url.absoluteString.contains("maxresdefault"),
                let smaller = URL(string: url.absoluteString
@@ -107,16 +156,11 @@ final class ImageCache {
                 // 通信量節約: 1280x720ではなく480x360で取る
                 urls = [smaller]
             } else if url.absoluteString.contains("maxresdefault") {
-                // Musicアートワーク（544 / 720 / 1080px指定）
-                // だけは黒帯入りの4:3（sd/hq）へ落とさない。
-                // 正方形枠では上下に黒帯が残り、中身が
-                // ずれて見えるため、16:9のhq720→mqdefault
-                // へ落とす（VM実測: maxres/hq720が無い動画
-                // でもmqdefault 320x180は取得できる）
-                let names = [544, 720, 1080].contains(maxPixelSize)
-                    ? ["hq720", "mqdefault", "sddefault", "hqdefault"]
-                    : ["sddefault", "hqdefault"]
-                for name in names {
+                // 通常カード等。maxresdefaultが無い動画は
+                // sddefault→hqdefaultへ落とす（16:9枠では
+                // 黒帯は枠外へ切り抜かれる）。Music寸法は
+                // 上の分岐で処理済みでここへは来ない
+                for name in ["sddefault", "hqdefault"] {
                     if let fallback = URL(string: url.absoluteString
                         .replacingOccurrences(of: "maxresdefault", with: name)) {
                         urls.append(fallback)

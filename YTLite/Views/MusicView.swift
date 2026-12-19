@@ -4015,31 +4015,77 @@ struct MusicView: View {
     /// そのまま表示するとRetinaでぼやける。googleusercontent系は
     /// 末尾の寸法指定（=w120-h120-p-l90-rj等）を表示寸法×3程度へ
     /// 書き換えて取り直す（1080px指定が通ることも実測済み）。
-    /// i.ytimg系は大きい表示の時だけmaxresdefaultへ寄せる
+    /// ただし動画サムネイル（16:9等、正方形でないもの）のw/hを
+    /// 両方とも同じ値にすると、サーバーが正方形へ黒帯で埋めた
+    /// 画像を返し、正方形枠の上下に黒帯が見える。そのため元の
+    /// 縦横比を保ち、横長なら横幅＝指定寸法、縦長なら高さ＝
+    /// 指定寸法になるよう比例させ、埋め草指定（p）も外す。
+    /// 正方形アートワークは従来通り正方形で取る。
+    /// i.ytimg系は全寸法でmaxresdefaultへ寄せる（256pxでも
+    /// hqdefaultの4:3黒帯入りを掴まないため。実際の取得先の
+    /// 振り分けはImageCache側で寸法ごとに行う）
     private func artwork(_ url: URL?, size: Int) -> URL? {
         guard let url else { return nil }
         var text = url.absoluteString
         if text.contains("googleusercontent.com") {
             guard let equal = text.lastIndex(of: "="),
                   !text[text.index(after: equal)...].contains("/") else {
-                return URL(string: text + "=w\(size)-h\(size)-l90-rj")
+                // 縦横比が分からない時は横幅だけ指定し、
+                // 正方形への黒帯埋めを起こさせない
+                return URL(string: text + "=w\(size)-l90-rj")
             }
             let head = String(text[...equal])
-            let parts = text[text.index(after: equal)...]
-                .split(separator: "-").map { part -> String in
-                    let part = String(part)
+            let rawParts = text[text.index(after: equal)...]
+                .split(separator: "-").map(String.init)
+            func dimension(_ key: Character) -> Int? {
+                for part in rawParts where part.first == key {
                     let digits = part.dropFirst()
-                    guard let first = part.first,
-                          "whs".contains(first),
-                          !digits.isEmpty,
-                          digits.allSatisfy(\.isNumber) else {
-                        return part
+                    if !digits.isEmpty,
+                       digits.allSatisfy(\.isNumber) {
+                        return Int(digits)
                     }
-                    return "\(first)\(size)"
                 }
+                return nil
+            }
+            let originalWidth = dimension("w")
+            let originalHeight = dimension("h")
+            let isSquare = originalWidth == nil
+                || originalHeight == nil
+                || originalWidth == originalHeight
+            var targetWidth = size
+            var targetHeight = size
+            if let originalWidth, let originalHeight,
+               originalWidth > 0, originalHeight > 0,
+               originalWidth != originalHeight {
+                if originalWidth > originalHeight {
+                    targetHeight = max(
+                        1, (size * originalHeight
+                            + originalWidth / 2) / originalWidth)
+                } else {
+                    targetWidth = max(
+                        1, (size * originalWidth
+                            + originalHeight / 2) / originalHeight)
+                }
+            }
+            let parts = rawParts.compactMap { part -> String? in
+                let digits = part.dropFirst()
+                guard let first = part.first,
+                      "whs".contains(first),
+                      !digits.isEmpty,
+                      digits.allSatisfy(\.isNumber) else {
+                    // 正方形でない画像では黒帯で埋める
+                    // 指定（p）を外す
+                    return (!isSquare && part == "p") ? nil : part
+                }
+                switch first {
+                case "w": return "w\(targetWidth)"
+                case "h": return "h\(targetHeight)"
+                default: return "s\(size)"
+                }
+            }
             return URL(string: head + parts.joined(separator: "-"))
         }
-        if size >= 480, text.contains("i.ytimg.com/vi/") {
+        if text.contains("i.ytimg.com/vi/") {
             for name in ["hqdefault", "mqdefault", "sddefault",
                          "hq720", "default"] {
                 if let range = text.range(of: "/\(name).jpg") {

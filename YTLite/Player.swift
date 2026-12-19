@@ -91,6 +91,14 @@ final class PlayerController: ObservableObject {
     private var hdrFailed = false
     /// HDR合成アイテム構築の世代（古い構築結果を捨てるため）
     private var hdrBuildGeneration = 0
+    /// HDR先読み制限用に再生位置をローダー側へ渡す箱。
+    /// HDR経路は映像+音声のプログレッシブ取得で、
+    /// preferredForwardBufferDurationを指定しても
+    /// 140秒先まで一気に読む実機報告があったため、
+    /// 取得側（StreamProxyLoader）で再生位置+30秒を
+    /// 超えたらダウンロードを一時停止して制限する
+    private var hdrPlayheadBox: StreamPlayheadBox? = nil
+    static let hdrForwardBufferLimitSeconds: Double = 30
     @Published var selectedQualityHeight: Int? =
         Settings.defaultQualityHeight > 0 ? Settings.defaultQualityHeight : nil
     /// SponsorBlockのスキップ通知（表示用、数秒で消える）
@@ -371,11 +379,12 @@ final class PlayerController: ObservableObject {
     /// 本プレーヤーのplaybackStartedに引きずられないため）
     private func makeAsset(
         url: URL,
-        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool)
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        forceProxy: Bool = false
     ) -> (AVURLAsset, StreamProxyLoader?) {
         let asset: AVURLAsset
         var loader: StreamProxyLoader?
-        if attempt.proxied {
+        if attempt.proxied || forceProxy {
             // 直接取得が403等で弾かれた場合の受け皿。
             // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
             let proxyLoader = StreamProxyLoader()
@@ -435,14 +444,30 @@ final class PlayerController: ObservableObject {
     /// 次の候補（中継→SDRのHLS）へ落とす
     private func makeHDRItem(
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool)
-    ) async -> (AVPlayerItem, [StreamProxyLoader])? {
+    ) async -> (AVPlayerItem, [StreamProxyLoader],
+                StreamPlayheadBox)? {
         guard let audioURL = attempt.candidate.hdrAudioURL
         else { return nil }
+        // 先読み制限は取得側で掛けるため、直接取得の試行でも
+        // 映像・音声ともプロキシローダー経由にする
+        // （取得先は同じgooglevideoで、URLSessionで取る形）
+        let playheadBox = StreamPlayheadBox(
+            initial: pendingResumeTime > 1 ? pendingResumeTime : 0)
         let (videoAsset, videoLoader) = makeAsset(
-            url: attempt.candidate.url, attempt: attempt)
+            url: attempt.candidate.url, attempt: attempt,
+            forceProxy: true)
         let (audioAsset, audioLoader) = makeAsset(
-            url: audioURL, attempt: attempt)
+            url: audioURL, attempt: attempt, forceProxy: true)
         let loaders = [videoLoader, audioLoader].compactMap { $0 }
+        for loader in loaders {
+            loader.forwardBufferLimitSeconds =
+                Self.hdrForwardBufferLimitSeconds
+            loader.playheadBox = playheadBox
+            if let expected = attempt.candidate.expectedDuration,
+               expected > 0 {
+                loader.mediaDurationSeconds = expected
+            }
+        }
         guard let videoTrack = (try? await videoAsset
                 .loadTracks(withMediaType: .video))?.first,
               let audioTrack = (try? await audioAsset
@@ -496,15 +521,25 @@ final class PlayerController: ObservableObject {
         } catch {
             return nil
         }
+        // 実長が候補側で取れなかった場合も、合成に使った
+        // 長さで先読み制限のバイト→秒換算ができるようにする
+        for loader in loaders where loader.mediaDurationSeconds == nil {
+            loader.mediaDurationSeconds = seconds
+        }
         let item = AVPlayerItem(asset: composition)
         if expected > 0 {
             item.forwardPlaybackEndTime = CMTime(
                 seconds: expected + 0.5, preferredTimescale: 600)
         }
         // 固定ビットレートのためABR用の上限は付けない。
-        // バッファは長めにして固定画質の枯渇を避ける
-        item.preferredForwardBufferDuration = 10
-        return (item, loaders)
+        // 先読みは公式並みの30秒までに制限する。この指定だけでは
+        // プログレッシブ取得が止まらなかった（140秒先まで読んだ
+        // 実機報告）ため、実制限はローダー側の一時停止で掛け、
+        // ここは同じ値に揃える。一時停止中も読み進めない
+        item.preferredForwardBufferDuration =
+            Self.hdrForwardBufferLimitSeconds
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        return (item, loaders, playheadBox)
     }
 
     private var endObserver: NSObjectProtocol?
@@ -541,6 +576,11 @@ final class PlayerController: ObservableObject {
                    abs(now - self.currentTime) > 0.01 {
                     self.currentTime = now
                 }
+                // HDR先読み制限へ現在位置を渡す（シーク中は
+                // 目標位置。旧位置で判定するとシーク先の取得が
+                // 制限に掛かって止まるため）
+                self.hdrPlayheadBox?.value =
+                    self.pendingSeekTarget ?? now
                 if let item = self.player.currentItem {
                     let d = item.duration.seconds
                     // 音声のみ形式の長さ2倍誤認を実長へ補正する。
@@ -822,6 +862,7 @@ final class PlayerController: ObservableObject {
         hdrFailed = false
         hdrBuildGeneration += 1
         extraStreamLoaders = []
+        hdrPlayheadBox = nil
         captionTracks = []
         selectedCaptionID = nil
         captionCues = []
@@ -1043,9 +1084,10 @@ final class PlayerController: ObservableObject {
                       buildGeneration == self.hdrBuildGeneration,
                       generation == self.loadGeneration,
                       attemptIndex == self.candidateIndex else { return }
-                if let (item, loaders) = built {
+                if let (item, loaders, playheadBox) = built {
                     self.streamLoader = loaders.first
                     self.extraStreamLoaders = Array(loaders.dropFirst())
+                    self.hdrPlayheadBox = playheadBox
                     self.attach(item: item, attempt: attempt,
                                 autoplay: autoplay,
                                 generation: generation)
@@ -1072,6 +1114,7 @@ final class PlayerController: ObservableObject {
             return
         }
         extraStreamLoaders = []
+        hdrPlayheadBox = nil
         let (item, loader) = makeItem(attempt: attempt)
         streamLoader = loader
         attach(item: item, attempt: attempt,
@@ -1215,7 +1258,10 @@ final class PlayerController: ObservableObject {
                 item.preferredPeakBitRate = 0
                 item.preferredMaximumResolution = .zero
             }
-            item.preferredForwardBufferDuration = 10
+            // HDRは先読み制限（30秒）と揃え、ここで戻さない
+            item.preferredForwardBufferDuration =
+                self.hdrActiveHeight != nil
+                ? Self.hdrForwardBufferLimitSeconds : 10
         }
     }
 
@@ -1250,6 +1296,12 @@ final class PlayerController: ObservableObject {
         !audioOnly && sponsorBlockEnabled
             && !hdrCandidates.isEmpty
             && AVPlayer.eligibleForHDRPlayback
+    }
+
+    /// 画質選択の行に「・HDR」とHDR形式のビットレートを
+    /// 出してよいか（HDR失敗でSDRへ落ちた動画では出さない）
+    var hdrQualityLabelEnabled: Bool {
+        hdrAvailable && hdrEnabled && !hdrFailed
     }
 
     /// 選択画質に合うHDR候補。指定画質以下で最も高いもの、
@@ -1562,6 +1614,8 @@ final class PlayerController: ObservableObject {
         let generation = seekGeneration
         pendingSeekTarget = seconds
         pendingSeekStartedAt = Date()
+        // HDR先読み制限の基準をシーク先へ先に移す
+        hdrPlayheadBox?.value = seconds
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         let buffered = player.currentItem?.loadedTimeRanges.contains {
             let range = $0.timeRangeValue
@@ -1718,7 +1772,9 @@ final class PlayerController: ObservableObject {
         add(L("再生位置"), Format.timeLabel(currentTime)
             + (duration > 0 ? " / " + Format.timeLabel(duration) : ""))
         add(L("再生速度"), String(format: L("%g倍"), rate))
-        add(L("選択画質"), selectedQualityHeight.map { "\($0)p" } ?? L("自動"))
+        add(L("選択画質"), selectedQualityHeight.map { height in
+            qualities.first { $0.height == height }?.label ?? "\(height)p"
+        } ?? L("自動"))
         add(L("HDR表示対応"),
             AVPlayer.eligibleForHDRPlayback ? L("対応") : L("非対応"))
         add(L("HDR再生"), hdrActiveHeight.map { Lf("オン（%@p）", "\($0)") }
@@ -1904,6 +1960,7 @@ final class PlayerController: ObservableObject {
         hdrFailed = false
         hdrBuildGeneration += 1
         extraStreamLoaders = []
+        hdrPlayheadBox = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
@@ -5078,6 +5135,26 @@ struct MiniPlayerView: View {
 }
 
 
+/// 再生位置（秒）をメインスレッドからローダーのキューへ
+/// 渡すための箱。HDR先読み制限の判定に使う
+final class StreamPlayheadBox {
+    private let lock = NSLock()
+    private var stored: Double
+    init(initial: Double) { stored = initial }
+    var value: Double {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
+    }
+}
+
 /// googlevideo のメディア取得を URLSession 経由に差し替えるローダー。
 /// AVPlayer の直fetchは IP/UA の不一致で 403 になることがあるため、
 /// API と同じ経路・同じ UA で取得して AVPlayer に渡す。
@@ -5089,6 +5166,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
     /// GVS用セッション束縛PO Token。googlevideo取得URLへ &pot= で付ける。
     var gvsPoToken: String?
+    /// 先読み制限（HDR用）。再生位置+この秒数を超える分を
+    /// 渡したらダウンロードを一時停止し、位置が進んだら再開する。
+    /// nilなら制限なし（通常のHLS・音声のみ等は従来通り）
+    var forwardBufferLimitSeconds: Double? = nil
+    /// 制限のバイト→秒換算に使うメディア実長（秒）
+    var mediaDurationSeconds: Double? = nil
+    var playheadBox: StreamPlayheadBox? = nil
 
     /// googlevideo URLへ pot= を付与する（既にある場合はそのまま）。
     static func appendingPoToken(_ url: URL, token: String?) -> URL {
@@ -5120,6 +5204,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         weak var loader: StreamProxyLoader?
         var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
         var mimeType: String?
+        /// 先読み制限用。要求開始時点のローダー設定を写す
+        let bufferLimitSeconds: Double?
+        let mediaDurationSeconds: Double?
+        let playheadBox: StreamPlayheadBox?
+        /// メディア本体の大きな要求か。小さい要求（索引・
+        /// メタデータ）は制限に掛けると開始自体が詰まるため除く
+        let isMediaDataRequest: Bool
+        /// AVPlayerへ渡し終えた末尾のバイト位置
+        var deliveredEndOffset: Int64
+        /// リソース全体の長さ（応答で判明したら入る）
+        var totalLength: Int64? = nil
+        var suspendedForBuffer = false
     }
     /// 進行中リクエストはタスクIDで引く。アクセスは全てSelf.queue上
     /// （resourceLoaderデリゲートもURLSessionデリゲートも同じキュー）
@@ -5296,12 +5392,97 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             }
         }
         let task = session.dataTask(with: request)
+        let dataRequest = loadingRequest.dataRequest
         pending[task.taskIdentifier] = Pending(
             loadingRequest: loadingRequest, task: task,
             url: url, cacheKey: cacheKey,
             userAgent: userAgent, gvsPoToken: gvsPoToken, loader: loader,
-            playlistData: nil, mimeType: nil)
+            playlistData: nil, mimeType: nil,
+            bufferLimitSeconds: loader?.forwardBufferLimitSeconds,
+            mediaDurationSeconds: loader?.mediaDurationSeconds,
+            playheadBox: loader?.playheadBox,
+            isMediaDataRequest: dataRequest.map {
+                $0.requestsAllDataToEndOfResource
+                    || $0.requestedLength >= 1_000_000
+            } ?? false,
+            deliveredEndOffset: dataRequest?.requestedOffset ?? 0)
         task.resume()
+    }
+
+    // MARK: 先読み制限（HDR用、Self.queue上でのみ呼ぶ）
+    //
+    // HDRは映像+音声のプログレッシブ取得で、
+    // preferredForwardBufferDurationを指定しても
+    // 140秒先まで一気に読む実機報告があった。渡した
+    // バイト位置を全体長と実長から秒へ換算し（VBRのため
+    // 近似）、再生位置+上限を超えたらタスクを一時停止、
+    // 位置が進んで余裕が戻ったら再開する。換算材料が
+    // 揃わない場合は制限せず従来通り流す（開始を止めない）
+
+    private static var bufferResumeCheckScheduled = false
+
+    /// 渡し終えた末尾が再生位置+上限を超えているか。
+    /// 判定できない場合はnil
+    private static func deliveredSeconds(
+        _ entry: Pending) -> Double? {
+        guard entry.isMediaDataRequest,
+              entry.bufferLimitSeconds != nil,
+              let duration = entry.mediaDurationSeconds,
+              duration > 0,
+              let total = entry.totalLength, total > 0
+        else { return nil }
+        return Double(entry.deliveredEndOffset)
+            / (Double(total) / duration)
+    }
+
+    private static func suspendIfBeyondBufferLimit(taskID: Int) {
+        guard var entry = pending[taskID],
+              !entry.suspendedForBuffer,
+              let limit = entry.bufferLimitSeconds,
+              let delivered = deliveredSeconds(entry),
+              let total = entry.totalLength
+        else { return }
+        // 終端近くは止めても得が無いので流し切る
+        let bytesPerSecond = Double(total)
+            / (entry.mediaDurationSeconds ?? 1)
+        guard entry.deliveredEndOffset
+                < total - Int64(bytesPerSecond * 2)
+        else { return }
+        let playhead = entry.playheadBox?.value ?? 0
+        guard delivered > playhead + limit else { return }
+        entry.suspendedForBuffer = true
+        pending[taskID] = entry
+        entry.task.suspend()
+        scheduleBufferResumeCheck()
+    }
+
+    private static func scheduleBufferResumeCheck() {
+        guard !bufferResumeCheckScheduled else { return }
+        bufferResumeCheckScheduled = true
+        queue.asyncAfter(deadline: .now() + 1) {
+            Self.bufferResumeCheckScheduled = false
+            var stillSuspended = false
+            for taskID in Array(Self.pending.keys) {
+                guard var entry = Self.pending[taskID],
+                      entry.suspendedForBuffer else { continue }
+                let playhead = entry.playheadBox?.value ?? 0
+                // 上限より5秒手前まで戻ったら再開し、
+                // 止める・再開するの小刻みな繰り返しを避ける
+                let limit = entry.bufferLimitSeconds ?? 0
+                if let delivered = Self.deliveredSeconds(entry),
+                   delivered > playhead + limit - 5,
+                   !entry.loadingRequest.isCancelled {
+                    stillSuspended = true
+                    continue
+                }
+                entry.suspendedForBuffer = false
+                Self.pending[taskID] = entry
+                entry.task.resume()
+            }
+            if stillSuspended {
+                Self.scheduleBufferResumeCheck()
+            }
+        }
     }
 
     /// キャッシュ済み全体データで要求範囲を満たせるか
@@ -5489,7 +5670,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         where entry.loadingRequest === loadingRequest {
             Self.pending[id] = nil
             // 即座に止める（シークで旧位置の取得が残ると
-            // シーク先セグメントと帯域を取り合う）
+            // シーク先セグメントと帯域を取り合う）。
+            // 先読み制限で一時停止中でも確実に終わらせる
+            entry.task.resume()
             entry.task.cancel()
         }
         for (id, var prefetch) in Self.prefetches
@@ -5539,6 +5722,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             || (http.mimeType?.contains("mpegurl") ?? false)
         if isPlaylist { entry.playlistData = Data() }
         entry.mimeType = http.mimeType
+        // 先読み制限の換算用に全体長を控える。範囲要求への
+        // 206応答ではContent-Rangeの総量、無ければ
+        // 開始位置+残量。200応答（範囲無視）は応答長が全体
+        if let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let total = range.split(separator: "/").last,
+           let length = Int64(total), length > 0 {
+            entry.totalLength = length
+        } else if http.expectedContentLength > 0, !isPlaylist {
+            entry.totalLength = http.statusCode == 206
+                ? entry.deliveredEndOffset + http.expectedContentLength
+                : http.expectedContentLength
+        }
         Self.pending[dataTask.taskIdentifier] = entry
         if let info = entry.loadingRequest.contentInformationRequest {
             if let mime = http.mimeType,
@@ -5580,6 +5775,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             Self.pending[dataTask.taskIdentifier] = entry
         } else {
             entry.loadingRequest.dataRequest?.respond(with: data)
+            entry.deliveredEndOffset += Int64(data.count)
+            Self.pending[dataTask.taskIdentifier] = entry
+            Self.suspendIfBeyondBufferLimit(
+                taskID: dataTask.taskIdentifier)
         }
     }
 
@@ -5923,7 +6122,11 @@ struct PlayerSettingsSheet: View {
                 close()
             }
             ForEach(controller.qualities) { quality in
-                row(label: quality.label,
+                // 例: 「1080p60・7.5Mbps・HDR」　右端「56 MB/分」
+                row(label: quality.listLabel(
+                        hdr: controller.hdrQualityLabelEnabled),
+                    detail: quality.dataPerMinuteLabel(
+                        hdr: controller.hdrQualityLabelEnabled),
                     selected: controller.selectedQualityHeight == quality.height) {
                     controller.setQuality(height: quality.height)
                     close()
@@ -6015,12 +6218,23 @@ struct PlayerSettingsSheet: View {
         .listStyle(.plain)
     }
 
-    private func row(label: String, selected: Bool,
+    private func row(label: String, detail: String? = nil,
+                     selected: Bool,
                      action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
-                Text(label).foregroundColor(.primary)
+                Text(label)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Spacer()
+                if let detail {
+                    Text(detail)
+                        .foregroundColor(.secondary)
+                        .font(.body.monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize()
+                }
                 if selected {
                     Image(systemName: "checkmark")
                         .foregroundColor(.primary)

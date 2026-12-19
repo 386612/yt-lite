@@ -51,6 +51,7 @@ enum L10n {
         "%@を一時停止": "Pause %@",
         "%@件": "%@ items",
         "%@件）": "%@ items)",
+        "%@ MB/分": "%@ MB/min",
         "%@分": "%@ min",
         "%@分後に停止します": "Will stop in %@ minutes",
         "%@回": "%@ times",

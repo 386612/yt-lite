@@ -432,6 +432,28 @@ enum InnerTube {
         return Int64(bitrate) * Int64(durationMs) / 8000
     }
 
+    /// 形式のフレームレート。`fps`を優先し、無ければ
+    /// qualityLabel（例: "1080p60"、"1080p60 HDR"）の
+    /// 「高さp」の直後の数字から取る。取れなければnil
+    private static func frameRate(_ format: [String: Any],
+                                  height: Int) -> Int? {
+        if let fps = format["fps"] as? Int, fps > 0 { return fps }
+        if let fps = format["fps"] as? Double, fps > 0 {
+            return Int(fps.rounded())
+        }
+        if let text = format["fps"] as? String,
+           let fps = Int(text), fps > 0 { return fps }
+        guard let label = format["qualityLabel"] as? String else {
+            return nil
+        }
+        let prefix = "\(height)p"
+        guard label.hasPrefix(prefix) else { return nil }
+        let digits = label.dropFirst(prefix.count)
+            .prefix { $0.isNumber }
+        guard let fps = Int(digits), fps > 0 else { return nil }
+        return fps
+    }
+
     private static func qualityLabel(_ format: [String: Any]) -> String? {
         if let label = format["qualityLabel"] as? String, !label.isEmpty {
             return label
@@ -1019,9 +1041,67 @@ enum InnerTube {
 
     struct QualityOption: Identifiable, Hashable {
         var height: Int
+        /// SDR形式の最高ビットレート（bps）
         var bitrate: Int
+        /// フレームレート（取れた場合のみ）。画質選択で
+        /// 「1080p60」のように表示する
+        var fps: Int? = nil
+        /// 同じ高さで再生可能なHDR形式（AV1・PQ/HLG・
+        /// 平文URL）の最高ビットレート（bps）。無ければnil
+        var hdrBitrate: Int? = nil
         var id: Int { height }
-        var label: String { "\(height)p" }
+        var label: String {
+            if let fps, fps > 0 { return "\(height)p\(fps)" }
+            return "\(height)p"
+        }
+
+        /// 画質選択の行表示。例: "1080p60・7.5Mbps・HDR"
+        /// （HDRはトグルONかつその高さにHDR形式がある時だけ。
+        /// ビットレートもHDR形式の値に切り替わる）
+        func listLabel(hdr: Bool) -> String {
+            var parts = [label]
+            if let text = Self.bitrateText(effectiveBitrate(hdr: hdr)) {
+                parts.append(text)
+            }
+            if hdr, hdrBitrate != nil {
+                parts.append("HDR")
+            }
+            return parts.joined(separator: "・")
+        }
+
+        /// 画質選択の右端に出す推定通信量。例: "56 MB/分"。
+        /// 映像ビットレートからの換算で、音声分は含まない
+        func dataPerMinuteLabel(hdr: Bool) -> String? {
+            let rate = effectiveBitrate(hdr: hdr)
+            guard rate > 0 else { return nil }
+            let megabytes = Double(rate) * 60 / 8 / 1_000_000
+            let text: String
+            if megabytes >= 10 {
+                text = String(format: "%.0f", megabytes)
+            } else {
+                let formatted = String(format: "%.1f", megabytes)
+                text = formatted.hasSuffix(".0")
+                    ? String(formatted.dropLast(2)) : formatted
+            }
+            return Lf("%@ MB/分", text)
+        }
+
+        private func effectiveBitrate(hdr: Bool) -> Int {
+            if hdr, let hdrBitrate { return hdrBitrate }
+            return bitrate
+        }
+
+        private static func bitrateText(_ bitrate: Int) -> String? {
+            guard bitrate > 0 else { return nil }
+            if bitrate >= 1_000_000 {
+                let mbps = Double(bitrate) / 1_000_000
+                let text = String(format: "%.1f", mbps)
+                let trimmed = text.hasSuffix(".0")
+                    ? String(text.dropLast(2)) : text
+                return "\(trimmed)Mbps"
+            }
+            return "\(bitrate / 1000)kbps"
+        }
     }
 
     struct CaptionTrackInfo: Identifiable, Hashable {
@@ -1134,18 +1214,54 @@ enum InnerTube {
         }
         if let streaming = json["streamingData"] as? [String: Any],
            let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] {
-            var bestByHeight: [Int: Int] = [:]
+            // 高さごとにSDR最高ビットレートと、再生可能な
+            // HDR形式（AV1・PQ/HLG・平文URL。hdrCandidatesと
+            // 同じ条件）の最高ビットレートを分けて持つ。
+            // VP9.2等の再生不可HDR形式はどちらにも入れない
+            var bestByHeight: [Int: QualityOption] = [:]
             for format in adaptive {
                 guard let height = format["height"] as? Int, height > 0,
                       let mime = format["mimeType"] as? String,
                       mime.hasPrefix("video/") else { continue }
-                let bitrate = (format["bitrate"] as? Int) ?? 0
-                if bitrate > (bestByHeight[height] ?? 0) {
-                    bestByHeight[height] = bitrate
+                let bitrate = (format["bitrate"] as? Int)
+                    ?? (format["averageBitrate"] as? Int) ?? 0
+                let fps = frameRate(format, height: height)
+                let transfer = (((format["colorInfo"]
+                    as? [String: Any])?["transferCharacteristics"]
+                    as? String) ?? "").uppercased()
+                let isHDR = transfer.contains("2084")
+                    || transfer.contains("B67")
+                    || transfer.contains("HLG")
+                    || ((format["qualityLabel"] as? String) ?? "")
+                        .contains("HDR")
+                let isPlayableHDR = isHDR
+                    && mime.hasPrefix("video/mp4")
+                    && mime.contains("av01")
+                    && format["url"] is String
+                guard bitrate > 0, !isHDR || isPlayableHDR else {
+                    // ビットレートが取れない形式からはfpsだけ補う
+                    if var best = bestByHeight[height],
+                       best.fps == nil, let fps {
+                        best.fps = fps
+                        bestByHeight[height] = best
+                    }
+                    continue
                 }
+                var option = bestByHeight[height]
+                    ?? QualityOption(height: height, bitrate: 0)
+                if isPlayableHDR {
+                    if bitrate > (option.hdrBitrate ?? 0) {
+                        option.hdrBitrate = bitrate
+                        if let fps { option.fps = fps }
+                    }
+                } else if bitrate > option.bitrate {
+                    option.bitrate = bitrate
+                    if let fps { option.fps = fps }
+                }
+                if option.fps == nil { option.fps = fps }
+                bestByHeight[height] = option
             }
-            info.qualities = bestByHeight
-                .map { QualityOption(height: $0.key, bitrate: $0.value) }
+            info.qualities = bestByHeight.values
                 .sorted { $0.height > $1.height }
         }
         if let captions = json["captions"] as? [String: Any],

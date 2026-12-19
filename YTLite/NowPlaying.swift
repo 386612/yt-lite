@@ -232,26 +232,64 @@ final class NowPlayingCenter {
     }
 
     /// googleusercontent系の寸法指定（=w120-h120-...）を
-    /// 512pxへ書き換える。それ以外はそのまま
+    /// 512pxへ書き換える。それ以外はそのまま。
+    /// 動画サムネイル（16:9等）のw/hを両方512にすると
+    /// 黒帯で埋めた正方形が返るため、元の縦横比を保って
+    /// 長辺を512にし、埋め草指定（p）も外す
     private static func artworkFetchURL(_ url: URL) -> URL {
         let text = url.absoluteString
         guard text.contains("googleusercontent.com"),
               let equal = text.lastIndex(of: "="),
               !text[text.index(after: equal)...].contains("/")
         else { return url }
+        let size = 512
         let head = String(text[...equal])
-        let parts = text[text.index(after: equal)...]
-            .split(separator: "-").map { part -> String in
-                let part = String(part)
+        let rawParts = text[text.index(after: equal)...]
+            .split(separator: "-").map(String.init)
+        func dimension(_ key: Character) -> Int? {
+            for part in rawParts where part.first == key {
                 let digits = part.dropFirst()
-                guard let first = part.first,
-                      "whs".contains(first),
-                      !digits.isEmpty,
-                      digits.allSatisfy(\.isNumber) else {
-                    return part
+                if !digits.isEmpty,
+                   digits.allSatisfy(\.isNumber) {
+                    return Int(digits)
                 }
-                return "\(first)512"
             }
+            return nil
+        }
+        let originalWidth = dimension("w")
+        let originalHeight = dimension("h")
+        let isSquare = originalWidth == nil
+            || originalHeight == nil
+            || originalWidth == originalHeight
+        var targetWidth = size
+        var targetHeight = size
+        if let originalWidth, let originalHeight,
+           originalWidth > 0, originalHeight > 0,
+           originalWidth != originalHeight {
+            if originalWidth > originalHeight {
+                targetHeight = max(
+                    1, (size * originalHeight
+                        + originalWidth / 2) / originalWidth)
+            } else {
+                targetWidth = max(
+                    1, (size * originalWidth
+                        + originalHeight / 2) / originalHeight)
+            }
+        }
+        let parts = rawParts.compactMap { part -> String? in
+            let digits = part.dropFirst()
+            guard let first = part.first,
+                  "whs".contains(first),
+                  !digits.isEmpty,
+                  digits.allSatisfy(\.isNumber) else {
+                return (!isSquare && part == "p") ? nil : part
+            }
+            switch first {
+            case "w": return "w\(targetWidth)"
+            case "h": return "h\(targetHeight)"
+            default: return "s\(size)"
+            }
+        }
         return URL(string: head + parts.joined(separator: "-")) ?? url
     }
 }
