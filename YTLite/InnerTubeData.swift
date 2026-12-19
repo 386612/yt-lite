@@ -455,6 +455,11 @@ struct InnerTubeData {
             request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
             request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
+            // 公式WEBと同じOrigin（末尾スラッシュ無し）。
+            // SAPISIDHASHのoriginと揃える。書き込み系は
+            // Origin不一致で弾かれることがある
+            request.setValue("https://www.youtube.com",
+                             forHTTPHeaderField: "Origin")
         }
         if useMWEB {
             // MWEB＋Cookie認証（動画ページ/コメント/チャンネル用）。
@@ -466,6 +471,12 @@ struct InnerTubeData {
                 request.setValue("https://m.youtube.com",
                                  forHTTPHeaderField: "Origin")
             }
+        } else if forceWebAuth && Settings.hasCookies {
+            // WEB文脈を強制する経路（通知・Musicいいね再送等）は
+            // Cookie認証で送る。applyAsyncはOAuth Bearerを優先
+            // するが、TV発行トークン＋WEB文脈は400になるため、
+            // OAuthとCookieの両方があると再送が必ず失敗していた
+            Auth.applyCookie(to: &request)
         } else if !hasOAuth || authenticated || forceWebAuth {
             await Auth.applyAsync(to: &request)
         }

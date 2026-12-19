@@ -2093,9 +2093,10 @@ struct MusicView: View {
                     // 加算0・無視なしでsafeAreaInsetのまま。
                     // 再生バー（高さ56＋タブバー上の隙間8）より
                     // 大きく取り、最下層の曲がバーに重ならない
-                    // ようにする
-                    .padding(.bottom, contentBottomPadding(
-                        currentTrack == nil ? 8 : 112)
+                    // ようにする。ミニの有無でスクロール限度が
+                    // 変わらないよう常に同じ余白にし、余裕を
+                    // 持たせて144にする
+                    .padding(.bottom, contentBottomPadding(144)
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
@@ -2441,10 +2442,12 @@ struct MusicView: View {
             Spacer()
             // 上下同じSpacerだと、タイトル以下の操作系が
             // 下に寄っている分アートワークが画面上寄りに
-            // 見えるため、上側に固定の余白を足して少し下げる
-            // （実測枠も一緒に下がるのでオーバーレイと
-            // 波形の中心も追従する）
-            Color.clear.frame(height: 32)
+            // 見える。上側に固定の余白を足し、下側Spacerに
+            // 上限を付けて余りを上へ回すことで下げる
+            // （32ptだけでは下げ幅が足りなかった）。
+            // 実測枠も一緒に下がるのでオーバーレイと
+            // 波形の中心も追従する
+            Color.clear.frame(height: 48)
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時や
             // 下プルでオーバーレイが移動・縮小した時に、背後に
@@ -2466,7 +2469,9 @@ struct MusicView: View {
                     }
                 }
                 .padding(.horizontal, 28)
-            Spacer()
+            // 下側はタイトルとの間隔分だけ残し、余りは
+            // 上側Spacerへ回してアートワークを下げる
+            Spacer().frame(maxHeight: 28)
             }
 
             VStack(spacing: 4) {
@@ -2729,12 +2734,21 @@ struct MusicView: View {
             && !waveformArtworkOn && !showLyrics
         let expandedOpacity = waveformHidesArtwork
             ? min(max((1 - progress) / 0.4, 0), 1) : 1
+        // 各層に枠とclippedを直接付けて中央切り抜きを
+        // 確定させる。ZStack全体にだけframeを付けると、
+        // 横長サムネ（16:9）が枠より横に溢れた分だけ
+        // ZStack自体が大きくなり、切り抜き位置が
+        // 層の組み合わせでずれて見える場合がある
         return ZStack {
             CachedImage(url: artwork(track.thumbnailURL, size: 256),
                         maxPixelSize: 256, fadesIn: false)
+                .frame(width: fullWidth, height: fullHeight)
+                .clipped()
             if artworkHighRes {
                 CachedImage(url: artwork(track.thumbnailURL, size: 1080),
                             maxPixelSize: 1080, fadesIn: false)
+                    .frame(width: fullWidth, height: fullHeight)
+                    .clipped()
             }
         }
         .frame(width: fullWidth, height: fullHeight)
@@ -3612,18 +3626,31 @@ struct MusicView: View {
             var ok: Bool
             if Settings.hasCookies {
                 ok = await api.rate(videoID: track.id, liked: !liked)
-                // 取り消しは応答が成功でもサーバー側に残る
-                // ことがある（実機報告2026-12-19）。いいね
-                // した曲の棚を取り直して残っていたら、通常
-                // YouTube側のWEB＋Cookie経路でもう一度送る。
-                // 棚は先頭30件までなので、残っている場合
-                // だけ追加送信する（無ければ成功とみなす）
-                if ok, liked,
-                   let ids = await api.likedVideoIDs(),
-                   ids.contains(track.id) {
-                    ok = await dataAPI.rate(
-                        videoID: track.id, action: .remove,
-                        forceWebAuth: true)
+                // 取り消しは応答が成功でもサーバー側に残り、
+                // 再起動で棚に復活することがある（実機報告
+                // 2026-12-19）。いいねした曲の棚を取り直し、
+                // 残っている／確認できない場合は通常
+                // YouTube側のWEB＋Cookie経路でも送る。
+                // 最後にもう一度棚を確認し、まだ残って
+                // いたら成功扱いにせず失敗として知らせる
+                // （棚は先頭30件までなので、確認できる
+                // 範囲に残っている場合だけ失敗にする）
+                if liked {
+                    var ids = await api.likedVideoIDs()
+                    if ids == nil || ids!.contains(track.id) {
+                        let webOk = await dataAPI.rate(
+                            videoID: track.id, action: .remove,
+                            forceWebAuth: true)
+                        ok = ok || webOk
+                        // サーバー反映の遅れで残って見える
+                        // 場合があるため少し待って確認する
+                        try? await Task.sleep(
+                            nanoseconds: 1_000_000_000)
+                        ids = await api.likedVideoIDs()
+                        if let ids, ids.contains(track.id) {
+                            ok = false
+                        }
+                    }
                 }
             } else {
                 ok = await dataAPI.rate(
@@ -5631,10 +5658,14 @@ struct MusicAPI {
     /// 取り消しがサーバーに反映されたかの確認用。
     /// 取得失敗時は nil（確認できないので成功とみなす）
     func likedVideoIDs() async -> Set<String>? {
+        // post()は認証失敗時にゲストで再試行するため、
+        // 空の一覧が返って「消えた」と誤判定しかねない。
+        // 確認用は認証付きで直接取り、失敗はnilにする
         guard Settings.hasCookies,
-              let json = try? await post(
+              let json = try? await performPost(
                 "browse",
-                body: ["browseId": "FEmusic_liked_videos"])
+                body: ["browseId": "FEmusic_liked_videos"],
+                authenticated: true)
         else { return nil }
         var items: [MusicItem] = []
         if let contents = Self.mainShelfContents(in: json) {
@@ -5721,8 +5752,13 @@ struct MusicAPI {
                              body: [String: Any],
                              authenticated: Bool)
         async throws -> [String: Any] {
+        // 公式WEB_REMIX／ytmusicapiと同じく公開クライアント
+        // キーを付ける。読み取りは無くても通るが、書き込み
+        // 系だけ弾かれる可能性があるため揃える
         guard let url = URL(
-            string: "https://music.youtube.com/youtubei/v1/\(endpoint)")
+            string: "https://music.youtube.com/youtubei/v1/"
+                + "\(endpoint)?alt=json&key="
+                + "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30")
         else { throw InnerTubeData.APIError.badResponse }
         var client: [String: Any] = [
             "clientName": "WEB_REMIX",
@@ -5754,7 +5790,10 @@ struct MusicAPI {
         request.setValue("67", forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(Self.clientVersion,
                          forHTTPHeaderField: "X-Youtube-Client-Version")
-        request.setValue("https://music.youtube.com/",
+        // Originは公式と同じ末尾スラッシュ無しで、
+        // SAPISIDHASHのoriginと揃える（書き込み系は
+        // Origin不一致で弾かれることがある）
+        request.setValue("https://music.youtube.com",
                          forHTTPHeaderField: "Origin")
         request.setValue("https://music.youtube.com/",
                          forHTTPHeaderField: "Referer")
