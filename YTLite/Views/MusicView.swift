@@ -1837,13 +1837,30 @@ struct MusicView: View {
     }
 
     /// キャッシュ済み曲だけの自動プレイリストのID
-    /// （サーバー上のプレイリストではないためbrowseIDは持たない）
-    private static let cachedPlaylistID = "ytlite-cached-playlist"
+    /// （サーバー上のプレイリストではないためbrowseIDは持たない。
+    /// ショートカットのプレイリスト選択と共通）
+    private static let cachedPlaylistID =
+        MusicPlaylistEntity.offlineID
 
     /// キャッシュ済み曲を曲一覧の形にしたもの
     /// （新しい順。キャッシュの追加・削除で即座に変わる）
     private var cachedTracks: [MusicItem] {
         musicCache.items.map {
+            MusicItem(id: $0.id, title: $0.title,
+                      subtitle: $0.artist,
+                      thumbnailURL: $0.thumbnailURL,
+                      videoID: $0.id, browseID: nil,
+                      durationText: Format.duration(
+                          $0.durationSeconds))
+        }
+    }
+
+    /// プレイリスト（いいねした曲を含む）に属する
+    /// キャッシュ済み曲だけを曲一覧の形にしたもの。
+    /// オフラインで一覧を取得できない時の代替用
+    private func cachedTracks(
+        forPlaylistBrowseID browseID: String) -> [MusicItem] {
+        musicCache.cachedItems(forPlaylistID: browseID).map {
             MusicItem(id: $0.id, title: $0.title,
                       subtitle: $0.artist,
                       thumbnailURL: $0.thumbnailURL,
@@ -4183,7 +4200,13 @@ struct MusicView: View {
                 }
                 // 別のリストを開き直していたら古い結果を捨てる
                 if openedList?.id == item.id {
-                    openedTracks = tracks
+                    // オフライン等で取得できなかった
+                    // プレイリスト／いいねした曲は、
+                    // キャッシュ済み曲だけで開く
+                    openedTracks = tracks.isEmpty
+                        ? cachedTracks(
+                            forPlaylistBrowseID: browseID)
+                        : tracks
                     isLoadingList = false
                 }
             }
@@ -4251,7 +4274,13 @@ struct MusicView: View {
                                    tracks: tracks)
             recordOwnPlaylistTracks(playlistID: playlist.id,
                                     tracks: tracks)
-            let songs = tracks.filter { $0.videoID != nil }
+            var songs = tracks.filter { $0.videoID != nil }
+            if songs.isEmpty {
+                // オフライン等で取得できない時は
+                // キャッシュ済み曲だけでシャッフル再生する
+                songs = cachedTracks(
+                    forPlaylistBrowseID: "VL\(playlist.id)")
+            }
             guard !songs.isEmpty else {
                 showToast("曲を取得できませんでした")
                 return
@@ -4268,22 +4297,44 @@ struct MusicView: View {
         guard let command = shortcutCenter.consume() else { return }
         switch command {
         case .playPlaylist(let id, let shuffle, _):
-            Task {
-                let tracks = await api.tracks(browseID: "VL\(id)")
-                registerPlaylistTracks(
-                    browseID: "VL\(id)",
-                    title: myPlaylists.first { $0.id == id }?.title
-                        ?? "プレイリスト",
-                    tracks: tracks)
-                playShortcutTracks(tracks, shuffle: shuffle)
+            if id == Self.cachedPlaylistID {
+                // 「オフライン」はサーバー取得なしで
+                // キャッシュ済み曲をそのまま再生する
+                guard !cachedTracks.isEmpty else {
+                    showToast("キャッシュ済みの曲がありません")
+                    return
+                }
+                playShortcutTracks(cachedTracks, shuffle: shuffle)
+            } else {
+                Task {
+                    var tracks = await api.tracks(browseID: "VL\(id)")
+                    registerPlaylistTracks(
+                        browseID: "VL\(id)",
+                        title: myPlaylists.first { $0.id == id }?.title
+                            ?? "プレイリスト",
+                        tracks: tracks)
+                    if tracks.isEmpty {
+                        // オフライン等で取得できない時は
+                        // キャッシュ済み曲だけで再生する
+                        tracks = cachedTracks(
+                            forPlaylistBrowseID: "VL\(id)")
+                    }
+                    playShortcutTracks(tracks, shuffle: shuffle)
+                }
             }
         case .playLikedSongs(let shuffle, _):
             Task {
-                let tracks = await api.tracks(
+                var tracks = await api.tracks(
                     browseID: "FEmusic_liked_videos")
                 registerPlaylistTracks(
                     browseID: "FEmusic_liked_videos",
                     title: "いいねした曲", tracks: tracks)
+                if tracks.isEmpty {
+                    // オフライン等で取得できない時は
+                    // キャッシュ済み曲だけで再生する
+                    tracks = cachedTracks(
+                        forPlaylistBrowseID: "FEmusic_liked_videos")
+                }
                 playShortcutTracks(tracks, shuffle: shuffle)
             }
         case .nextTrack:
@@ -4311,10 +4362,39 @@ struct MusicView: View {
     }
 
     private func playQueue(_ items: [MusicItem], startAt: Int) {
-        let videos = items.compactMap { $0.asVideoItem }
+        var videos = items.compactMap { $0.asVideoItem }
         guard videos.indices.contains(startAt) else { return }
+        var start = startAt
+        if musicCache.isOffline {
+            // オフライン時は未キャッシュ曲を解決できず
+            // 止まるため、プレイリスト／いいねした曲を
+            // 含めキューをキャッシュ済み曲だけに絞る。
+            // 開始曲が未キャッシュならシャッフル時は
+            // ランダムなキャッシュ済み曲、それ以外は
+            // 最初のキャッシュ済み曲から始める
+            let startID = videos[startAt].id
+            videos = videos.filter {
+                musicCache.fileURL(for: $0.id) != nil
+            }
+            guard !videos.isEmpty else {
+                showToast("オフラインではキャッシュ済みの曲だけ再生できます")
+                return
+            }
+            if let index = videos.firstIndex(
+                where: { $0.id == startID }) {
+                start = index
+            } else {
+                // 選んだ曲が未キャッシュで再生できない
+                // ことを伝える（シャッフル開始時は除く）
+                if !shuffleOn {
+                    showToast("オフラインのためキャッシュ済みの曲を再生します")
+                }
+                start = shuffleOn
+                    ? Int.random(in: 0..<videos.count) : 0
+            }
+        }
         queue = videos
-        queueIndex = startAt
+        queueIndex = start
         startCurrent()
     }
 
@@ -4363,6 +4443,31 @@ struct MusicView: View {
 
     private func playNext(auto: Bool) {
         guard !queue.isEmpty else { return }
+        if musicCache.isOffline {
+            // 再生中にオフラインになった場合も
+            // 未キャッシュ曲で止まらないよう飛ばす
+            let cached = queue.indices.filter {
+                musicCache.fileURL(for: queue[$0].id) != nil
+            }
+            guard !cached.isEmpty else { return }
+            if shuffleOn, cached.count > 1 {
+                var next = queueIndex
+                while next == queueIndex {
+                    next = cached[Int.random(
+                        in: 0..<cached.count)]
+                }
+                queueIndex = next
+            } else if let next = cached.first(
+                where: { $0 > queueIndex }) {
+                queueIndex = next
+            } else if repeatMode == 1 || !auto {
+                queueIndex = cached[0]
+            } else {
+                return // キャッシュ済み曲の末尾で停止
+            }
+            startCurrent()
+            return
+        }
         if shuffleOn, queue.count > 1 {
             var next = queueIndex
             while next == queueIndex {
@@ -4386,7 +4491,22 @@ struct MusicView: View {
             if !player.isPlaying { player.play() }
             return
         }
-        queueIndex -= 1
+        if musicCache.isOffline {
+            // オフライン時は未キャッシュ曲を飛ばして
+            // 直前のキャッシュ済み曲へ戻る
+            guard let previous = queue.indices.last(where: {
+                $0 < queueIndex
+                    && musicCache.fileURL(
+                        for: queue[$0].id) != nil
+            }) else {
+                player.seek(to: 0)
+                if !player.isPlaying { player.play() }
+                return
+            }
+            queueIndex = previous
+        } else {
+            queueIndex -= 1
+        }
         startCurrent()
     }
 
@@ -4576,6 +4696,10 @@ struct MusicView: View {
             forceRefresh: forceRefresh),
            !fetched.isEmpty || myPlaylists.isEmpty {
             myPlaylists = fetched
+            // Siriが新しいプレイリスト名を認識できるよう
+            // 候補一覧を取り直させる（取得結果は
+            // 応答キャッシュに残っているため追加通信なし）
+            SiriShortcutUpdater.refresh()
         }
         // 削除されたプレイリスト分の除外用曲IDを掃除する
         // （いいねした曲分は残す）

@@ -109,6 +109,13 @@ final class PlayerController: ObservableObject {
     /// 目標位置を保持する
     private var pendingSeekTarget: Double? = nil
     private var pendingSeekStartedAt = Date.distantPast
+    /// シーク後の再開監視。automaticallyWaits=falseのため
+    /// 未バッファ位置（10秒戻し等、後方セグメントは破棄
+    /// 済み）へのシークではrateが落ちたまま戻らず、位置
+    /// 監視（0.25秒ごと）は位置が止まると呼ばれないため
+    /// 安全網も効かず止まり続ける。実際に再生状態になる
+    /// まで短時間だけ見張って再開を掛け直す
+    private var seekResumeTask: Task<Void, Never>? = nil
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -695,6 +702,8 @@ final class PlayerController: ObservableObject {
         currentStreamCandidate = nil
         wantsToPlay = autoplay
         prefetchTask?.cancel()
+        seekResumeTask?.cancel()
+        seekResumeTask = nil
         pendingSeekTarget = nil
         isLoading = true
         isBuffering = false
@@ -1296,6 +1305,8 @@ final class PlayerController: ObservableObject {
 
     func pause() {
         wantsToPlay = false
+        seekResumeTask?.cancel()
+        seekResumeTask = nil
         player.pause()
         isPlaying = false
         isBuffering = false
@@ -1386,13 +1397,19 @@ final class PlayerController: ObservableObject {
         // （一時停止中のシークでは再開しない）。
         player.seek(to: time, toleranceBefore: tolerance,
                     toleranceAfter: tolerance) {
-            [weak self] finished in
+            [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self,
                       generation == self.seekGeneration else { return }
                 self.pendingSeekTarget = nil
-                guard finished, self.wantsToPlay,
-                      !self.ended else { return }
+                // finished=falseでも再開を試みる。直後の
+                // playImmediately等でシークが中断扱いになると
+                // finished=falseで返り、ここで諦めるとrateが
+                // 落ちたまま止まり続ける（世代一致＝新しい
+                // シークに置き換わっていないことは確認済み）
+                guard self.wantsToPlay,
+                      !self.ended,
+                      self.player.currentItem != nil else { return }
                 self.player.playImmediately(atRate: self.effectiveRate)
                 self.isPlaying = true
                 self.refreshBuffering()
@@ -1401,8 +1418,57 @@ final class PlayerController: ObservableObject {
         if wantsToPlay {
             player.playImmediately(atRate: effectiveRate)
             refreshBuffering()
+            startSeekResumeWatchdog(generation: generation)
+        } else {
+            seekResumeTask?.cancel()
+            seekResumeTask = nil
         }
         currentTime = seconds
+    }
+
+    /// シーク後に実際に再生が始まるまで見張り、rateが
+    /// 落ちたままなら再開を掛け直す。位置監視の安全網は
+    /// 位置が止まっている間呼ばれないことがあり、未
+    /// バッファ位置へのシーク（10秒戻し等）で止まった
+    /// ままになるため、シーク時だけ最大30秒・0.5秒間隔で
+    /// 確認する（再生状態になれば即終了。一時停止・停止・
+    /// 読み直し・次のシークで打ち切る）
+    private func startSeekResumeWatchdog(generation: Int) {
+        seekResumeTask?.cancel()
+        seekResumeTask = Task { [weak self] in
+            for tick in 0..<60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.seekGeneration else { return }
+                if !self.wantsToPlay || self.ended
+                    || self.errorMessage != nil {
+                    return
+                }
+                guard let item = self.player.currentItem else {
+                    continue
+                }
+                if item.status == .failed { return }
+                guard item.status == .readyToPlay else { continue }
+                if self.player.timeControlStatus == .playing {
+                    return
+                }
+                guard self.player.rate == 0 else { continue }
+                let hasData = item.isPlaybackLikelyToKeepUp
+                    || !item.isPlaybackBufferEmpty
+                // バッファ表示フラグが実データと食い違って
+                // 立たない場合もあるため、シーク完了後2秒
+                // 経っても止まっていたら2秒おきに無条件で
+                // 再開を試みる
+                if hasData
+                    || (tick >= 4 && tick % 4 == 0
+                        && self.pendingSeekTarget == nil) {
+                    self.player.playImmediately(
+                        atRate: self.effectiveRate)
+                    self.isPlaying = true
+                    self.refreshBuffering()
+                }
+            }
+        }
     }
 
     func seekBy(_ delta: Double) {
@@ -1888,6 +1954,8 @@ final class PlayerController: ObservableObject {
     func stop() {
         flushWatchHistory()
         wantsToPlay = false
+        seekResumeTask?.cancel()
+        seekResumeTask = nil
         pendingSeekTarget = nil
         loadGeneration += 1
         prefetchTask?.cancel()
@@ -5763,6 +5831,9 @@ struct PlayerSettingsSheet: View {
         if let onClose { onClose() } else { dismiss() }
     }
     @State private var page: Page = .main
+    /// 自動再生（動画終了後に次の動画へ）。設定に保存され、
+    /// 終了判定側（VideoView）がその都度読み直す
+    @State private var autoplayNext = Settings.autoplayNext
 
     private enum Page { case main, quality, speed, captions, chapters, stats }
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -5827,6 +5898,17 @@ struct PlayerSettingsSheet: View {
             menuRow(icon: "chart.bar", label: "現在の統計情報",
                     value: controller.currentResolutionLabel) {
                 page = .stats
+            }
+            Toggle(isOn: $autoplayNext) {
+                Label {
+                    Text("自動再生")
+                } icon: {
+                    Image(systemName: "play.circle")
+                        .foregroundColor(.primary)
+                }
+            }
+            .onChange(of: autoplayNext) { _, on in
+                Settings.autoplayNext = on
             }
             if let danmakuEnabled {
                 Toggle(isOn: danmakuEnabled) {

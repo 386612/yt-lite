@@ -38,6 +38,10 @@ struct YTLiteApp: App {
             RootView()
                 .environment(\.ytLiquidGlass, liquidGlass)
                 .task {
+                    // Siriのパラメータ付きフレーズ
+                    // （「YTLiteで◯◯を再生」）用に、
+                    // プレイリスト名の候補をシステムへ渡す
+                    SiriShortcutUpdater.refresh()
                     // 初回再生のマニフェスト取得を速くするため事前接続
                     StreamProxyLoader.preconnect()
                     // PO Tokenのウォームアップ（隠しWebView＋BotGuard初期化）は

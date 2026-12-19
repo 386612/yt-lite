@@ -104,7 +104,13 @@ final class MusicShortcutCenter: ObservableObject {
 // MARK: - プレイリスト項目
 
 /// ショートカットのパラメータで選ぶ自分のプレイリスト
+/// （キャッシュ済み曲だけの自動プレイリスト「オフライン」も含む）
 struct MusicPlaylistEntity: AppEntity {
+    /// 自動プレイリスト「オフライン」のID
+    /// （サーバー上のプレイリストではないためbrowseIDは持たない。
+    /// MusicViewのライブラリ表示と共通）
+    static let offlineID = "ytlite-cached-playlist"
+
     var id: String
     var title: String
     var countText: String?
@@ -115,22 +121,43 @@ struct MusicPlaylistEntity: AppEntity {
     static var defaultQuery = MusicPlaylistQuery()
 
     var displayRepresentation: DisplayRepresentation {
+        let icon = id == Self.offlineID
+            ? "arrow.down.circle.fill" : "music.note.list"
+        // 動的なプレイリスト名はstringLiteralで渡す。
+        // 文字列補間で作るとSiri側の名前照合に
+        // 使われない場合があるため
         if let countText, !countText.isEmpty {
             return DisplayRepresentation(
-                title: "\(title)",
-                subtitle: "\(countText)",
-                image: .init(systemName: "music.note.list"))
+                title: LocalizedStringResource(
+                    stringLiteral: title),
+                subtitle: LocalizedStringResource(
+                    stringLiteral: countText),
+                image: .init(systemName: icon))
         }
         return DisplayRepresentation(
-            title: "\(title)",
-            image: .init(systemName: "music.note.list"))
+            title: LocalizedStringResource(
+                stringLiteral: title),
+            image: .init(systemName: icon))
     }
 }
 
 struct MusicPlaylistQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws
         -> [MusicPlaylistEntity] {
-        await allPlaylists().filter { identifiers.contains($0.id) }
+        var entities = await allPlaylists()
+            .filter { identifiers.contains($0.id) }
+        // 保存済みショートカットが「オフライン」を指している
+        // 場合は、キャッシュが空でも解決できるようにする
+        // （実行時は曲が無ければMusicView側で案内を出す）
+        if identifiers.contains(MusicPlaylistEntity.offlineID),
+           !entities.contains(where: {
+               $0.id == MusicPlaylistEntity.offlineID
+           }) {
+            entities.append(MusicPlaylistEntity(
+                id: MusicPlaylistEntity.offlineID,
+                title: "オフライン", countText: nil))
+        }
+        return entities
     }
 
     func entities(matching string: String) async throws
@@ -145,13 +172,26 @@ struct MusicPlaylistQuery: EntityStringQuery {
     }
 
     /// 自分のプレイリスト一覧（ライブラリと同じ取得経路。
-    /// ログインしていないと空になる）
+    /// ログインしていないと空になる）。キャッシュ済み曲が
+    /// 1曲でもあれば、先頭に自動プレイリスト「オフライン」
+    /// を出す（ログイン不要。ライブラリの初期位置と同じ先頭）
     private func allPlaylists() async -> [MusicPlaylistEntity] {
+        let cachedCount = await MainActor.run {
+            MusicCacheStore.shared.items.count
+        }
+        var entities: [MusicPlaylistEntity] = []
+        if cachedCount > 0 {
+            entities.append(MusicPlaylistEntity(
+                id: MusicPlaylistEntity.offlineID,
+                title: "オフライン",
+                countText: "\(cachedCount)曲"))
+        }
         let playlists = (await InnerTubeData().myPlaylists()) ?? []
-        return playlists.map {
+        entities += playlists.map {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)
         }
+        return entities
     }
 }
 
@@ -160,7 +200,7 @@ struct MusicPlaylistQuery: EntityStringQuery {
 struct PlayPlaylistIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "プレイリストを再生"
     static var description = IntentDescription(
-        "選んだプレイリストをMusicで再生します。シャッフルと、アプリを開くかどうかを選べます。")
+        "選んだプレイリストをMusicで再生します。シャッフルと、アプリを開くかどうかを選べます。オフライン時はキャッシュ済みの曲だけを再生します（「オフライン」を選ぶとキャッシュ済みの曲すべてが対象です）。")
     /// 裏で実行する（AudioPlaybackIntentとしてアプリの
     /// プロセスで動き、音声再生を始められる）。前面化は
     /// 「アプリを開く」オンの時だけperform内で行う
@@ -230,7 +270,7 @@ struct ShufflePlayLikedSongsIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource =
         "いいねした曲を再生"
     static var description = IntentDescription(
-        "いいねした曲をMusicで再生します。シャッフルと、アプリを開くかどうかを選べます（Cookieログインが必要です）。")
+        "いいねした曲をMusicで再生します。シャッフルと、アプリを開くかどうかを選べます（Cookieログインが必要です）。オフライン時はキャッシュ済みの曲だけを再生します。")
     /// プレイリスト再生と同じく裏で実行し、前面化は
     /// 「アプリを開く」オンの時だけperform内で行う
     static let openAppWhenRun: Bool = false
@@ -287,7 +327,16 @@ struct ShufflePlayLikedSongsIntent: AudioPlaybackIntent {
 
 // MARK: - 再生中操作（アプリを開かない）
 
-struct ToggleMusicPlaybackIntent: AppIntent {
+struct ToggleMusicPlaybackIntent: AudioPlaybackIntent {
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background]
+    }
+    #endif
+
     static var title: LocalizedStringResource = "Musicの再生／一時停止"
     static var description = IntentDescription(
         "再生中の曲の再生と一時停止を切り替えます。")
@@ -302,10 +351,19 @@ struct ToggleMusicPlaybackIntent: AppIntent {
     }
 }
 
-struct NextMusicTrackIntent: AppIntent {
+struct NextMusicTrackIntent: AudioPlaybackIntent {
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background]
+    }
+    #endif
+
     static var title: LocalizedStringResource = "Musicの次の曲"
     static var description = IntentDescription(
-        "再生中のキューで次の曲へ進みます。")
+        "再生中のキューで次の曲へ進みます。オフライン時はキャッシュ済みの曲だけに進みます。")
 
     func perform() async throws -> some IntentResult {
         await MainActor.run {
@@ -315,10 +373,19 @@ struct NextMusicTrackIntent: AppIntent {
     }
 }
 
-struct PreviousMusicTrackIntent: AppIntent {
+struct PreviousMusicTrackIntent: AudioPlaybackIntent {
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background]
+    }
+    #endif
+
     static var title: LocalizedStringResource = "Musicの前の曲"
     static var description = IntentDescription(
-        "再生中のキューで前の曲へ戻ります。")
+        "再生中のキューで前の曲へ戻ります。オフライン時はキャッシュ済みの曲だけに戻ります。")
 
     func perform() async throws -> some IntentResult {
         await MainActor.run {
@@ -338,7 +405,10 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             intent: PlayPlaylistIntent(),
             phrases: [
                 "\(.applicationName)でプレイリストを再生",
+                "\(.applicationName)のプレイリストを再生",
+                "\(.applicationName)で\(\.$playlist)を再生",
                 "\(.applicationName)の\(\.$playlist)を再生",
+                "\(.applicationName)で\(\.$playlist)をかけて",
             ],
             shortTitle: "プレイリストを再生",
             systemImageName: "music.note.list")
@@ -347,6 +417,8 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             phrases: [
                 "\(.applicationName)でいいねした曲を再生",
                 "\(.applicationName)でいいねした曲をシャッフル再生",
+                "\(.applicationName)でいいねを再生",
+                "\(.applicationName)でいいねした曲をかけて",
             ],
             shortTitle: "いいねした曲を再生",
             systemImageName: "heart.fill")
@@ -354,6 +426,9 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             intent: ToggleMusicPlaybackIntent(),
             phrases: [
                 "\(.applicationName)のMusicを再生／一時停止",
+                "\(.applicationName)を一時停止",
+                "\(.applicationName)の曲を止めて",
+                "\(.applicationName)の再生を再開",
             ],
             shortTitle: "Musicの再生／一時停止",
             systemImageName: "playpause.fill")
@@ -361,6 +436,8 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             intent: NextMusicTrackIntent(),
             phrases: [
                 "\(.applicationName)のMusicで次の曲",
+                "\(.applicationName)で次の曲",
+                "\(.applicationName)の次の曲を再生",
             ],
             shortTitle: "Musicの次の曲",
             systemImageName: "forward.fill")
@@ -368,8 +445,21 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             intent: PreviousMusicTrackIntent(),
             phrases: [
                 "\(.applicationName)のMusicで前の曲",
+                "\(.applicationName)で前の曲",
+                "\(.applicationName)の前の曲を再生",
             ],
             shortTitle: "Musicの前の曲",
             systemImageName: "backward.fill")
+    }
+}
+
+/// Siriがプレイリスト名（パラメータ付きフレーズ）を
+/// 認識できるよう、システム側の候補一覧を取り直させる。
+/// これを呼ばないと「YTLiteで◯◯を再生」の◯◯が
+/// 一致せず、フレーズ自体が通らない。起動時・
+/// プレイリスト取得時・キャッシュ曲数の変化時に呼ぶ
+enum SiriShortcutUpdater {
+    static func refresh() {
+        YTLiteShortcuts.updateAppShortcutParameters()
     }
 }

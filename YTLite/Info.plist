@@ -22,6 +22,21 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>ワイティーライト</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>ワイティーライト</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>YTライト</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>ワイティーライト</string>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

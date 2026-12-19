@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Network
 
 /// Musicの曲キャッシュ。
 ///
@@ -34,8 +35,25 @@ final class MusicCacheStore: ObservableObject {
         var durationSeconds: Int? = nil
     }
 
-    @Published private(set) var items: [Item] = []
+    @Published private(set) var items: [Item] = [] {
+        didSet {
+            // 「オフライン」の有無が変わった時だけ
+            // Siri／ショートカットの候補へ反映する
+            // （曲数だけの変化で毎回取り直させると、
+            // キャッシュ保存のたびに取得が走るため）
+            if (oldValue.isEmpty) != (items.isEmpty) {
+                SiriShortcutUpdater.refresh()
+            }
+        }
+    }
     @Published private(set) var downloadingIDs: Set<String> = []
+    /// 圏外（機内モード等）かどうか。NWPathMonitorで監視し、
+    /// オフライン時はプレイリスト／いいねした曲を
+    /// キャッシュ済み曲だけで再生するために使う。
+    /// 起動直後は判定前でfalseのため、取得失敗時の
+    /// キャッシュ代替（MusicView側）と併用する
+    @Published private(set) var isOffline = false
+    private let pathMonitor = NWPathMonitor()
 
     /// 再生中の曲（上限超過の自動削除で消さない）
     var protectedID: String?
@@ -80,6 +98,13 @@ final class MusicCacheStore: ObservableObject {
         }
         rebuildTrackIDSet()
         backfillDurations()
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status == .unsatisfied
+            Task { @MainActor [weak self] in
+                self?.isOffline = offline
+            }
+        }
+        pathMonitor.start(queue: .main)
     }
 
     /// 実長が無い旧キャッシュ分をファイルから補う。
@@ -158,6 +183,17 @@ final class MusicCacheStore: ObservableObject {
 
     func isPlaylistTrack(_ videoID: String) -> Bool {
         playlistTrackIDs.contains(videoID)
+    }
+
+    /// プレイリスト（いいねした曲を含む）に属する
+    /// キャッシュ済み曲を、覚えた曲順で返す。
+    /// オフラインで曲一覧を取得できない時の代替用。
+    /// 所属はマージのみで覚えているため、プレイリストから
+    /// 外した曲が混ざる場合がある
+    func cachedItems(forPlaylistID id: String) -> [Item] {
+        let byID = Dictionary(items.map { ($0.id, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return (memberships[id] ?? []).compactMap { byID[$0] }
     }
 
     /// キャッシュ済みなら再生用ファイルURLを返す
