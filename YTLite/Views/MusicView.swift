@@ -4267,7 +4267,7 @@ struct MusicView: View {
     private func handleShortcutCommand() {
         guard let command = shortcutCenter.consume() else { return }
         switch command {
-        case .playPlaylist(let id, let shuffle):
+        case .playPlaylist(let id, let shuffle, _):
             Task {
                 let tracks = await api.tracks(browseID: "VL\(id)")
                 registerPlaylistTracks(
@@ -4277,7 +4277,7 @@ struct MusicView: View {
                     tracks: tracks)
                 playShortcutTracks(tracks, shuffle: shuffle)
             }
-        case .playLikedSongs(let shuffle):
+        case .playLikedSongs(let shuffle, _):
             Task {
                 let tracks = await api.tracks(
                     browseID: "FEmusic_liked_videos")

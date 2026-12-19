@@ -226,13 +226,17 @@ struct RootView: View {
         }
     }
 
-    /// ショートカットの再生コマンドが来ていたらMusic画面を開く。
-    /// コマンドの消費と再生開始はMusicView側が行う
-    /// （次曲／前曲は画面を開かずMusicViewが信号で受ける）
+    /// ショートカットの再生コマンドが来ていたら、Musicの
+    /// 実行系を階層に入れる（コマンドの消費と再生開始は
+    /// MusicView側が行う。次曲／前曲は画面を開かず
+    /// MusicViewが信号で受ける）。「アプリを開く」が
+    /// オフの再生ではMusic画面へは切り替えず、実行系だけ
+    /// 入れて裏で再生を始める（表示はYTLite側のまま）
     private func openMusicForShortcutIfNeeded() {
         guard let command = shortcutCenter.pending,
-              command.opensMusic else { return }
+              command.needsMusicExecution else { return }
         musicOpened = true
+        guard command.opensMusic else { return }
         withAnimation(.easeInOut(duration: 0.25)) {
             musicMode = true
         }

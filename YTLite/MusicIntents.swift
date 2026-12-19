@@ -4,11 +4,14 @@ import Foundation
 /// iOSショートカット（App Intents）連携。Music関連の操作を
 /// 純正ショートカットアプリ／Siriへ出す。
 ///
-/// 再生系はアプリを開いて実行する（openAppWhenRun）。
-/// 完全に閉じた状態から音だけ鳴らすことはできないため、
-/// 実行するとYTLiteが開いてMusic画面で再生が始まる。
-/// 再生／一時停止・次曲・前曲はアプリを開かずに実行する
-/// （再生中でプロセスが生きている場合のみ効く）。
+/// プレイリスト／いいねした曲の再生は
+/// AudioPlaybackIntentとして裏で実行し、
+/// 「アプリを開く」トグルがオンの時だけ前面へ出す
+/// （iOS 26のsupportedModes＋continueInForeground。
+/// それより前では前面化できず、次にアプリを開いた時に
+/// Music画面へ切り替わる）。再生／一時停止・次曲・前曲は
+/// アプリを開かずに実行する（再生中でプロセスが
+/// 生きている場合のみ効く）。
 ///
 /// LiveContainer等のゲスト実行では、システムがゲストアプリの
 /// App Intentsを登録しない可能性があり、その場合は
@@ -18,13 +21,24 @@ import Foundation
 /// キューはMusicViewの@Stateにあるため、ここでは
 /// 「何を再生するか」だけを保持し、実行はMusicView側で行う
 enum MusicShortcutCommand: Equatable {
-    case playPlaylist(id: String, shuffle: Bool)
-    case playLikedSongs(shuffle: Bool)
+    case playPlaylist(id: String, shuffle: Bool, opensMusic: Bool)
+    case playLikedSongs(shuffle: Bool, opensMusic: Bool)
     case nextTrack
     case previousTrack
 
-    /// Music画面を開く必要がある操作か
+    /// Music画面へ切り替える操作か
     var opensMusic: Bool {
+        switch self {
+        case .playPlaylist(_, _, let opensMusic): return opensMusic
+        case .playLikedSongs(_, let opensMusic): return opensMusic
+        case .nextTrack, .previousTrack: return false
+        }
+    }
+
+    /// Musicの実行系（キューを持つMusicView）を階層に
+    /// 入れる必要がある操作か。アプリを開かない再生でも、
+    /// 実行系が無いとコマンドが消費されず再生が始まらない
+    var needsMusicExecution: Bool {
         switch self {
         case .playPlaylist, .playLikedSongs: return true
         case .nextTrack, .previousTrack: return false
@@ -69,6 +83,21 @@ final class MusicShortcutCenter: ObservableObject {
               session.currentVideo != nil else { return false }
         session.player.togglePlayPause()
         return true
+    }
+
+    /// Musicの再生が始まるまで待つ（最大約10秒）。
+    /// アプリを開かないショートカットでは、performが
+    /// すぐ戻ると曲取得の途中でプロセスが止められ得るため、
+    /// 再生開始（＝音声セッション有効化）まで実行を保持する。
+    /// 既に再生中なら即戻る（音声再生中は止められない）
+    func waitForMusicPlaybackStart() async {
+        for _ in 0..<50 {
+            if let session, session.isMusicTrack,
+               session.player.isPlaying {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
     }
 }
 
@@ -128,66 +157,131 @@ struct MusicPlaylistQuery: EntityStringQuery {
 
 // MARK: - 再生系
 
-struct ShufflePlayPlaylistIntent: AppIntent {
-    static var title: LocalizedStringResource =
-        "プレイリストをシャッフル再生"
-    static var description = IntentDescription(
-        "選んだプレイリストをMusicでシャッフル再生します。")
-    static let openAppWhenRun: Bool = true
-
-    @Parameter(title: "プレイリスト")
-    var playlist: MusicPlaylistEntity
-
-    static var parameterSummary: some ParameterSummary {
-        Summary("「\(\.$playlist)」をシャッフル再生")
-    }
-
-    func perform() async throws -> some IntentResult {
-        let id = playlist.id
-        await MainActor.run {
-            MusicShortcutCenter.shared.enqueue(
-                .playPlaylist(id: id, shuffle: true))
-        }
-        return .result()
-    }
-}
-
-struct PlayPlaylistIntent: AppIntent {
+struct PlayPlaylistIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "プレイリストを再生"
     static var description = IntentDescription(
-        "選んだプレイリストをMusicで先頭から再生します。")
-    static let openAppWhenRun: Bool = true
+        "選んだプレイリストをMusicで再生します。シャッフルと、アプリを開くかどうかを選べます。")
+    /// 裏で実行する（AudioPlaybackIntentとしてアプリの
+    /// プロセスで動き、音声再生を始められる）。前面化は
+    /// 「アプリを開く」オンの時だけperform内で行う
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    /// iOS 26ではopenAppWhenRunの代わりにこちらが効く。
+    /// 裏で始めて、必要な時だけ前面へ移れる形にする
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+    #endif
 
     @Parameter(title: "プレイリスト")
     var playlist: MusicPlaylistEntity
 
+    @Parameter(title: "シャッフル", default: false)
+    var shuffle: Bool
+
+    @Parameter(title: "アプリを開く", default: true)
+    var openApp: Bool
+
     static var parameterSummary: some ParameterSummary {
-        Summary("「\(\.$playlist)」を再生")
+        Summary("「\(\.$playlist)」を再生") {
+            \.$shuffle
+            \.$openApp
+        }
     }
 
     func perform() async throws -> some IntentResult {
         let id = playlist.id
+        let shuffleValue = shuffle
+        let openAppValue = openApp
         await MainActor.run {
             MusicShortcutCenter.shared.enqueue(
-                .playPlaylist(id: id, shuffle: false))
+                .playPlaylist(id: id, shuffle: shuffleValue,
+                              opensMusic: openAppValue))
+        }
+        if openAppValue {
+            await bringAppToForeground()
+        } else {
+            await MusicShortcutCenter.shared
+                .waitForMusicPlaybackStart()
         }
         return .result()
     }
+
+    /// 「アプリを開く」オンの時だけ前面へ出す。
+    /// iOS 26未満では前面化の手段が無いため何もしない
+    /// （再生自体は裏で始まり、次にアプリを開いた時に
+    /// RootViewがMusic画面へ切り替える）。前面化が
+    /// 拒否されても再生は続けるため、失敗は握り潰す
+    private func bringAppToForeground() async {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *),
+           systemContext.currentMode.canContinueInForeground {
+            try? await continueInForeground(alwaysConfirm: false)
+        }
+        #endif
+    }
 }
 
-struct ShufflePlayLikedSongsIntent: AppIntent {
+/// 型名は旧「シャッフル再生」時代のまま
+/// （変えると既存ショートカットのアクションが消えるため）
+struct ShufflePlayLikedSongsIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource =
-        "いいねした曲をシャッフル再生"
+        "いいねした曲を再生"
     static var description = IntentDescription(
-        "いいねした曲をMusicでシャッフル再生します（Cookieログインが必要です）。")
-    static let openAppWhenRun: Bool = true
+        "いいねした曲をMusicで再生します。シャッフルと、アプリを開くかどうかを選べます（Cookieログインが必要です）。")
+    /// プレイリスト再生と同じく裏で実行し、前面化は
+    /// 「アプリを開く」オンの時だけperform内で行う
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background, .foreground(.dynamic)]
+    }
+    #endif
+
+    @Parameter(title: "シャッフル", default: true)
+    var shuffle: Bool
+
+    @Parameter(title: "アプリを開く", default: true)
+    var openApp: Bool
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("いいねした曲を再生") {
+            \.$shuffle
+            \.$openApp
+        }
+    }
 
     func perform() async throws -> some IntentResult {
+        let shuffleValue = shuffle
+        let openAppValue = openApp
         await MainActor.run {
             MusicShortcutCenter.shared.enqueue(
-                .playLikedSongs(shuffle: true))
+                .playLikedSongs(shuffle: shuffleValue,
+                                opensMusic: openAppValue))
+        }
+        if openAppValue {
+            await bringAppToForeground()
+        } else {
+            await MusicShortcutCenter.shared
+                .waitForMusicPlaybackStart()
         }
         return .result()
+    }
+
+    /// 「アプリを開く」オンの時だけ前面へ出す
+    /// （PlayPlaylistIntentと同じ。iOS 26未満では
+    /// 前面化できず、次に開いた時にMusic画面へ切り替わる）
+    private func bringAppToForeground() async {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *),
+           systemContext.currentMode.canContinueInForeground {
+            try? await continueInForeground(alwaysConfirm: false)
+        }
+        #endif
     }
 }
 
@@ -241,14 +335,6 @@ struct PreviousMusicTrackIntent: AppIntent {
 struct YTLiteShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
-            intent: ShufflePlayPlaylistIntent(),
-            phrases: [
-                "\(.applicationName)でプレイリストをシャッフル再生",
-                "\(.applicationName)の\(\.$playlist)をシャッフル再生",
-            ],
-            shortTitle: "プレイリストをシャッフル再生",
-            systemImageName: "shuffle")
-        AppShortcut(
             intent: PlayPlaylistIntent(),
             phrases: [
                 "\(.applicationName)でプレイリストを再生",
@@ -259,9 +345,10 @@ struct YTLiteShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: ShufflePlayLikedSongsIntent(),
             phrases: [
+                "\(.applicationName)でいいねした曲を再生",
                 "\(.applicationName)でいいねした曲をシャッフル再生",
             ],
-            shortTitle: "いいねした曲をシャッフル再生",
+            shortTitle: "いいねした曲を再生",
             systemImageName: "heart.fill")
         AppShortcut(
             intent: ToggleMusicPlaybackIntent(),
