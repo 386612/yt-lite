@@ -9,18 +9,18 @@ struct CreateSheetView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("作成")
+            Text(verbatim: L("作成"))
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
                 .padding(.horizontal, 20)
                 .padding(.top, 20)
                 .padding(.bottom, 12)
 
-            createRow(icon: "bolt.fill", label: "ショート動画を作成")
-            createRow(icon: "arrow.up.circle", label: "動画をアップロード")
-            createRow(icon: "dot.radiowaves.left.and.right", label: "ライブ配信を開始")
-            createRow(icon: "square.and.pencil", label: "投稿を作成")
-            createRow(icon: "list.bullet.rectangle", label: "再生リストを作成")
+            createRow(icon: "bolt.fill", label: L("ショート動画を作成"))
+            createRow(icon: "arrow.up.circle", label: L("動画をアップロード"))
+            createRow(icon: "dot.radiowaves.left.and.right", label: L("ライブ配信を開始"))
+            createRow(icon: "square.and.pencil", label: L("投稿を作成"))
+            createRow(icon: "list.bullet.rectangle", label: L("再生リストを作成"))
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -37,7 +37,7 @@ struct CreateSheetView: View {
 
     private func createRow(icon: String, label: String) -> some View {
         Button {
-            alertMessage = "「\(label)」は未対応です。"
+            alertMessage = Lf("「%@」は未対応です。", "\(label)")
         } label: {
             HStack(spacing: 18) {
                 Image(systemName: icon)
@@ -181,11 +181,11 @@ struct SubscriptionsView: View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("登録チャンネル")
+                    Text(verbatim: L("登録チャンネル"))
                         .font(.title3.bold())
                         .foregroundColor(YTColor.primaryText)
                     Spacer()
-                    Button("すべて表示") {
+                    Button(L("すべて表示")) {
                         path.append(.subscribedChannels)
                     }
                     .font(.footnote.bold())
@@ -230,15 +230,15 @@ struct SubscriptionsView: View {
                 Image(systemName: "rectangle.stack")
                     .font(.largeTitle)
                     .foregroundColor(.gray)
-                Text("登録チャンネルの新着")
+                Text(verbatim: L("登録チャンネルの新着"))
                     .font(.headline)
                     .foregroundColor(YTColor.primaryText)
-                Text("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページからログインしてください。")
+                Text(verbatim: L("ログインすると、登録チャンネルの新着動画がここに表示されます。\nマイページからログインしてください。"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 40)
-                Button("マイページで設定する") { selectedTab = 4 }
+                Button(L("マイページで設定する")) { selectedTab = 4 }
                     .font(.subheadline.bold())
                     .foregroundColor(YTColor.background)
                     .padding(.horizontal, 24)
@@ -253,7 +253,7 @@ struct SubscriptionsView: View {
             Spacer()
         } else if videos.isEmpty && allChannels.isEmpty && !isLoading {
             Spacer()
-            ErrorStateView(message: errorMessage ?? "登録チャンネルの動画を取得できませんでした。") {
+            ErrorStateView(message: errorMessage ?? L("登録チャンネルの動画を取得できませんでした。")) {
                 Task { await load() }
             }
             Spacer()
@@ -286,10 +286,10 @@ struct SubscriptionsView: View {
                         } ?? false) {
                         Text(selectedChannelID != nil
                              && channelLoadFailed.contains(selectedChannelID!)
-                             ? "このチャンネルの動画を取得できませんでした"
+                             ? L("このチャンネルの動画を取得できませんでした")
                              : (selectedChannelID == nil && videos.isEmpty
-                                ? (errorMessage ?? "該当する動画がありません")
-                                : "該当する動画がありません"))
+                                ? (errorMessage ?? L("該当する動画がありません"))
+                                : L("該当する動画がありません")))
                             .font(.footnote)
                             .foregroundColor(YTColor.secondaryText)
                             .padding(.vertical, 32)
@@ -300,7 +300,7 @@ struct SubscriptionsView: View {
                         } ?? false) {
                         ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     } else if bottomLoadStalled && hasMoreToLoad {
-                        Button("続きを読み込む") {
+                        Button(L("続きを読み込む")) {
                             bottomLoadStalled = false
                             Task { await loadMore(fromBottom: true) }
                         }
@@ -409,7 +409,7 @@ struct SubscriptionsView: View {
                         selectedFilter = filter
                         bottomLoadStalled = false
                     } label: {
-                        Text(filter)
+                        Text(verbatim: L(filter))
                             .font(.subheadline.bold())
                             .foregroundColor(selectedFilter == filter ? YTColor.background : YTColor.primaryText)
                             .padding(.horizontal, 12)
@@ -585,7 +585,7 @@ struct VideoListView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if videos.isEmpty {
-                Text("動画がありません")
+                Text(verbatim: L("動画がありません"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -614,7 +614,7 @@ struct VideoListView: View {
                                     Button(role: .destructive) {
                                         remove(video)
                                     } label: {
-                                        Label("削除",
+                                        Label(L("削除"),
                                               systemImage: "trash")
                                     }
                                     // 全体のtint（白）がdestructiveの
@@ -642,7 +642,7 @@ struct VideoListView: View {
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
-        .alert("削除できませんでした",
+        .alert(LK("削除できませんでした"),
                isPresented: Binding(
                    get: { removeAlert != nil },
                    set: { if !$0 { removeAlert = nil } })) {
@@ -668,7 +668,7 @@ struct VideoListView: View {
                     videos.insert(video,
                                   at: min(index, videos.count))
                 }
-                removeAlert = "再生リストから削除できませんでした。"
+                removeAlert = L("再生リストから削除できませんでした。")
             }
         }
     }
@@ -776,10 +776,10 @@ struct HistoryView: View {
                     Image(systemName: "pause.circle")
                         .font(.largeTitle)
                         .foregroundColor(.gray)
-                    Text("履歴は一時停止中です")
+                    Text(verbatim: L("履歴は一時停止中です"))
                         .font(.headline)
                         .foregroundColor(YTColor.primaryText)
-                    Text("このアプリでは履歴を表示しません。")
+                    Text(verbatim: L("このアプリでは履歴を表示しません。"))
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
                 }
@@ -813,7 +813,7 @@ struct HistoryView: View {
                                             }
                                     }
                                 } header: {
-                                    Text(group.title)
+                                    Text(verbatim: L(group.title))
                                         .font(.headline)
                                         .foregroundColor(YTColor.primaryText)
                                         .frame(maxWidth: .infinity,
@@ -823,7 +823,7 @@ struct HistoryView: View {
                                 }
                             }
                             if groups.isEmpty {
-                                Text("該当する履歴がありません")
+                                Text(verbatim: L("該当する履歴がありません"))
                                     .font(.footnote)
                                     .foregroundColor(YTColor.secondaryText)
                                     .frame(maxWidth: .infinity)
@@ -844,7 +844,7 @@ struct HistoryView: View {
             }
         }
         .background(YTColor.background)
-        .navigationTitle("履歴")
+        .navigationTitle(LK("履歴"))
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -854,12 +854,12 @@ struct HistoryView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button(paused ? "履歴を再開" : "履歴を一時停止") {
+                    Button(paused ? L("履歴を再開") : L("履歴を一時停止")) {
                         paused.toggle()
                         Settings.historyPaused = paused
                         if !paused { Task { await load() } }
                     }
-                    Button("表示中の履歴をすべて非表示", role: .destructive) {
+                    Button(L("表示中の履歴をすべて非表示"), role: .destructive) {
                         for video in videos {
                             Settings.hideHistoryItem(video.id)
                         }
@@ -882,7 +882,7 @@ struct HistoryView: View {
                     Button {
                         kindFilter = kind
                     } label: {
-                        Text(kind)
+                        Text(verbatim: L(kind))
                             .font(.subheadline.bold())
                             .foregroundColor(kindFilter == kind
                                              ? YTColor.background
@@ -976,7 +976,7 @@ struct DownloadsView: View {
                     Image(systemName: "arrow.down.to.line")
                         .font(.largeTitle)
                         .foregroundColor(.gray)
-                    Text("ダウンロードした動画はありません")
+                    Text(verbatim: L("ダウンロードした動画はありません"))
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
                 }
@@ -1011,7 +1011,7 @@ struct DownloadsView: View {
                                               fileURL: downloads.fileURL(for: item))
                         }
                         .swipeActions {
-                            Button("削除", role: .destructive) {
+                            Button(L("削除"), role: .destructive) {
                                 downloads.delete(item)
                             }
                             .tint(.red)
@@ -1023,7 +1023,7 @@ struct DownloadsView: View {
             }
         }
         .background(YTColor.background)
-        .navigationTitle("オフライン")
+        .navigationTitle(LK("オフライン"))
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -1049,7 +1049,7 @@ struct SubscribedChannelsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if channels.isEmpty {
-                Text("登録チャンネルを取得できませんでした")
+                Text(verbatim: L("登録チャンネルを取得できませんでした"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1088,7 +1088,7 @@ struct SubscribedChannelsView: View {
             }
         }
         .background(YTColor.background)
-        .navigationTitle("登録チャンネル")
+        .navigationTitle(LK("登録チャンネル"))
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -1145,10 +1145,10 @@ struct NotificationsView: View {
                     Image(systemName: "bell")
                         .font(.largeTitle)
                         .foregroundColor(.gray)
-                    Text("通知")
+                    Text(verbatim: L("通知"))
                         .font(.headline)
                         .foregroundColor(YTColor.primaryText)
-                    Text("ログインすると通知がここに表示されます。\nマイページからログインしてください。")
+                    Text(verbatim: L("ログインすると通知がここに表示されます。\nマイページからログインしてください。"))
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
                         .multilineTextAlignment(.center)
@@ -1164,7 +1164,7 @@ struct NotificationsView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if notifications.isEmpty {
-                Text("通知はありません")
+                Text(verbatim: L("通知はありません"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1182,7 +1182,7 @@ struct NotificationsView: View {
             }
         }
         .background(YTColor.background)
-        .navigationTitle("通知")
+        .navigationTitle(LK("通知"))
         .ytLegacyBackButton(path: $path)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -1335,8 +1335,8 @@ struct MyPageView: View {
             AvatarView(url: account?.avatarURL, size: 64, initial: account?.name)
             VStack(alignment: .leading, spacing: 2) {
                 Text(account?.name
-                     ?? (OAuth.isLoggedIn ? "ログイン中（Googleアカウント）"
-                         : "ゲスト"))
+                     ?? (OAuth.isLoggedIn ? L("ログイン中（Googleアカウント）")
+                         : L("ゲスト")))
                     .font(.title3.bold())
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
@@ -1346,8 +1346,8 @@ struct MyPageView: View {
                         .foregroundColor(YTColor.secondaryText)
                 }
                 Text(Settings.isLoggedIn
-                     ? "チャンネルを表示"
-                     : "ログインすると登録チャンネル・履歴が使えます")
+                     ? L("チャンネルを表示")
+                     : L("ログインすると登録チャンネル・履歴が使えます"))
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
             }
@@ -1367,11 +1367,11 @@ struct MyPageView: View {
 
     private var loginPrompt: some View {
         VStack(spacing: 12) {
-            Text("ログインすると、登録チャンネル・履歴・通知が使えます。")
+            Text(verbatim: L("ログインすると、登録チャンネル・履歴・通知が使えます。"))
                 .font(.footnote)
                 .foregroundColor(YTColor.secondaryText)
                 .multilineTextAlignment(.center)
-            Button("ログインする") { showSettings = true }
+            Button(L("ログインする")) { showSettings = true }
                 .font(.subheadline.bold())
                 .foregroundColor(YTColor.background)
                 .padding(.horizontal, 24)
@@ -1386,11 +1386,11 @@ struct MyPageView: View {
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("履歴")
+                Text(verbatim: L("履歴"))
                     .font(.headline)
                     .foregroundColor(YTColor.primaryText)
                 Spacer()
-                Button("すべて表示") { path.append(.history) }
+                Button(L("すべて表示")) { path.append(.history) }
                     .font(.footnote.bold())
                     .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 12)
@@ -1427,7 +1427,7 @@ struct MyPageView: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
             } else if historyPreview.isEmpty {
-                Text("履歴がありません")
+                Text(verbatim: L("履歴がありません"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .padding(.horizontal, 16)
@@ -1484,18 +1484,18 @@ struct MyPageView: View {
 
     private var librarySection: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("再生リスト")
+            Text(verbatim: L("再生リスト"))
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
                 .padding(.bottom, 4)
 
-            libraryRow(icon: "clock", label: "後で見る") {
-                path.append(.playlist(id: "WL", title: "後で見る", removable: true))
+            libraryRow(icon: "clock", label: L("後で見る")) {
+                path.append(.playlist(id: "WL", title: L("後で見る"), removable: true))
             }
-            libraryRow(icon: "hand.thumbsup", label: "高く評価した動画") {
-                path.append(.playlist(id: "LL", title: "高く評価した動画", removable: true))
+            libraryRow(icon: "hand.thumbsup", label: L("高く評価した動画")) {
+                path.append(.playlist(id: "LL", title: L("高く評価した動画"), removable: true))
             }
             // 自分で作った再生リスト。以前はここが固定行だけで
             // myPlaylists() を呼んでおらず、「後で見る」等しか
@@ -1509,14 +1509,14 @@ struct MyPageView: View {
                     playlistLibraryRow(playlist)
                 }
             }
-            libraryRow(icon: "arrow.down.to.line", label: "オフライン") {
+            libraryRow(icon: "arrow.down.to.line", label: L("オフライン")) {
                 path.append(.downloads)
             }
-            libraryRow(icon: "rectangle.stack", label: "登録チャンネル") {
+            libraryRow(icon: "rectangle.stack", label: L("登録チャンネル")) {
                 path.append(.subscribedChannels)
             }
-            libraryRow(icon: "play.rectangle", label: "自分の動画") {
-                alertMessage = "未対応です。"
+            libraryRow(icon: "play.rectangle", label: L("自分の動画")) {
+                alertMessage = L("未対応です。")
             }
         }
     }
@@ -1620,10 +1620,10 @@ struct MyPageView: View {
         VStack(alignment: .leading, spacing: 0) {
             Divider().background(YTColor.divider)
                 .padding(.vertical, 8)
-            libraryRow(icon: "gearshape", label: "設定") {
+            libraryRow(icon: "gearshape", label: L("設定")) {
                 showSettings = true
             }
-            Text("YTLite \(appVersion) — データ取得・再生ともInnerTube（非公式）の軽量クライアント。個人利用向け。")
+            Text(verbatim: Lf("YTLite %@ — データ取得・再生ともInnerTube（非公式）の軽量クライアント。個人利用向け。", "\(appVersion)"))
                 .font(.caption2)
                 .foregroundColor(YTColor.secondaryText)
                 .padding(.horizontal, 16)
@@ -1696,6 +1696,10 @@ struct SettingsSheetView: View {
     private var musicArtworkAnimation = true
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
+    @AppStorage(Settings.appLanguageKey)
+    private var appLanguage = "ja"
+    @AppStorage(Settings.commentTranslationLanguageKey)
+    private var commentTranslationLanguage = "ja"
     @State private var dataSaver = Settings.dataSaverEnabled
     // アプリアイコン（"default" / "circle"。実状態はシステム側が持つ）
     @State private var appIcon =
@@ -1741,11 +1745,11 @@ struct SettingsSheetView: View {
         NavigationStack {
             Form {
                 Section {
-                    NavigationLink("再生") { playbackPage }
-                    NavigationLink("表示") { displayPage }
-                    NavigationLink("ショート") { shortsPage }
-                    NavigationLink("その他") { otherPage }
-                    NavigationLink("アカウント") { accountPage }
+                    NavigationLink(L("アカウント")) { accountPage }
+                    NavigationLink(L("再生")) { playbackPage }
+                    NavigationLink(L("表示")) { displayPage }
+                    NavigationLink(L("ショート")) { shortsPage }
+                    NavigationLink(L("その他")) { otherPage }
                 }
                 Section {
                     storageLink
@@ -1754,12 +1758,12 @@ struct SettingsSheetView: View {
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
             .tint(YTColor.blue)
-            .navigationTitle("設定")
+            .navigationTitle(LK("設定"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(YTColor.background, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完了") { dismiss() }
+                    Button(L("完了")) { dismiss() }
                         .foregroundColor(YTColor.primaryText)
                 }
                 .ytToolbarGlass(liquidGlass)
@@ -1770,7 +1774,7 @@ struct SettingsSheetView: View {
                 Settings.cookies = cookies
                 cookieText = cookies
                 cookieSaved = Settings.hasCookies
-                doneMessage = "Cookieを取得して保存しました。"
+                doneMessage = L("Cookieを取得して保存しました。")
                 onChange()
             }
             .ytSheetBackground()
@@ -1795,7 +1799,7 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("再生")
+        .navigationTitle(LK("再生"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -1809,7 +1813,7 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("表示")
+        .navigationTitle(LK("表示"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -1821,7 +1825,7 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("ショート")
+        .navigationTitle(LK("ショート"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -1836,21 +1840,21 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("その他")
+        .navigationTitle(LK("その他"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
-        .confirmationDialog("視聴履歴をクリアしますか？",
+        .confirmationDialog(LK("視聴履歴をクリアしますか？"),
                             isPresented: $confirmClearHistory,
                             titleVisibility: .visible) {
-            Button("クリア", role: .destructive) {
+            Button(L("クリア"), role: .destructive) {
                 LocalWatchHistory.clear()
                 Settings.hiddenHistoryIDs = []
-                doneMessage = "視聴履歴をクリアしました。"
+                doneMessage = L("視聴履歴をクリアしました。")
                 onChange()
             }
-            Button("キャンセル", role: .cancel) {}
+            Button(L("キャンセル"), role: .cancel) {}
         } message: {
-            Text("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
+            Text(verbatim: L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"))
         }
     }
 
@@ -1861,7 +1865,7 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("アカウント")
+        .navigationTitle(LK("アカウント"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -1875,69 +1879,69 @@ struct SettingsSheetView: View {
                     Settings.poTokenEnabled = value
                     if value { PoTokenGenerator.shared.warmUp() }
                 }
-            Toggle("レート制限", isOn: $rateLimit)
+            Toggle(LK("レート制限"), isOn: $rateLimit)
                 .onChange(of: rateLimit) { _, value in
                     Settings.rateLimitEnabled = value
                 }
-            Toggle("クールダウン", isOn: $cooldown)
+            Toggle(LK("クールダウン"), isOn: $cooldown)
                 .onChange(of: cooldown) { _, value in
                     Settings.cooldownEnabled = value
                 }
-            Toggle("先読み抑制", isOn: $prefetchSuppression)
+            Toggle(LK("先読み抑制"), isOn: $prefetchSuppression)
                 .onChange(of: prefetchSuppression) { _, value in
                     Settings.prefetchSuppressionEnabled = value
                 }
         } header: {
-            Text("bot対策")
+            Text(verbatim: L("bot対策"))
         } footer: {
-            Text("bot判定されにくくするための仕組み。OFFにすると再生開始は速くなる場合があるが、判定されやすくなる。")
+            Text(verbatim: L("bot判定されにくくするための仕組み。OFFにすると再生開始は速くなる場合があるが、判定されやすくなる。"))
         }
     }
 
     // MARK: 再生
 
     private var playbackSection: some View {
-        Section("再生") {
-            Picker("デフォルト画質", selection: $defaultQuality) {
+        Section(LK("再生")) {
+            Picker(LK("デフォルト画質"), selection: $defaultQuality) {
                 ForEach(qualityOptions, id: \.self) { height in
-                    Text(height == 0 ? "自動" : "\(height)p").tag(height)
+                    Text(height == 0 ? L("自動") : "\(height)p").tag(height)
                 }
             }
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
             }
-            Picker("Music音質", selection: $musicAudioQuality) {
-                Text("最高").tag(0)
-                Text("256kbps以下").tag(256)
-                Text("128kbps以下").tag(128)
-                Text("64kbps以下").tag(64)
+            Picker(LK("Music音質"), selection: $musicAudioQuality) {
+                Text(verbatim: L("最高")).tag(0)
+                Text(verbatim: L("256kbps以下")).tag(256)
+                Text(verbatim: L("128kbps以下")).tag(128)
+                Text(verbatim: L("64kbps以下")).tag(64)
             }
             .onChange(of: musicAudioQuality) { _, value in
                 Settings.musicAudioQualityKbps = value
             }
-            Picker("デフォルト速度", selection: $defaultRate) {
+            Picker(LK("デフォルト速度"), selection: $defaultRate) {
                 ForEach(rateOptions, id: \.self) { rate in
-                    Text(rate == 1.0 ? "標準" : "\(rate.formatted())x").tag(rate)
+                    Text(rate == 1.0 ? L("標準") : "\(rate.formatted())x").tag(rate)
                 }
             }
             .onChange(of: defaultRate) { _, value in
                 Settings.defaultRate = value
             }
-            Toggle("自動再生", isOn: $autoplayNext)
+            Toggle(LK("自動再生"), isOn: $autoplayNext)
                 .onChange(of: autoplayNext) { _, value in
                     Settings.autoplayNext = value
                 }
-            Toggle("バックグラウンド再生", isOn: $backgroundPlayback)
+            Toggle(LK("バックグラウンド再生"), isOn: $backgroundPlayback)
                 .onChange(of: backgroundPlayback) { _, value in
                     Settings.backgroundPlayback = value
                 }
             if backgroundPlayback {
-                Toggle("自動PiP", isOn: $autoPiP)
+                Toggle(LK("自動PiP"), isOn: $autoPiP)
                     .onChange(of: autoPiP) { _, value in
                         Settings.autoPiP = value
                     }
             }
-            Toggle("字幕", isOn: $captionsDefault)
+            Toggle(LK("字幕"), isOn: $captionsDefault)
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
                 }
@@ -1951,12 +1955,12 @@ struct SettingsSheetView: View {
             NavigationLink {
                 LyricsProviderSettingsView()
             } label: {
-                Text("歌詞の取得順")
+                Text(verbatim: L("歌詞の取得順"))
             }
         } header: {
-            Text("歌詞")
+            Text(verbatim: L("歌詞"))
         } footer: {
-            Text("Musicの歌詞をどの提供元から取るかの順番と有効/無効。")
+            Text(verbatim: L("Musicの歌詞をどの提供元から取るかの順番と有効/無効。"))
         }
     }
 
@@ -1964,14 +1968,14 @@ struct SettingsSheetView: View {
 
     private var danmakuSection: some View {
         Section {
-            Toggle("弾幕コメント", isOn: $danmakuDefault)
+            Toggle(LK("弾幕コメント"), isOn: $danmakuDefault)
                 .onChange(of: danmakuDefault) { _, value in
                     Settings.danmakuEnabled = value
                 }
             if danmakuDefault {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("文字サイズ")
+                        Text(verbatim: L("文字サイズ"))
                         Spacer()
                         Text("\(Int(danmakuFontSize))")
                             .foregroundColor(YTColor.secondaryText)
@@ -1983,9 +1987,9 @@ struct SettingsSheetView: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("表示時間")
+                        Text(verbatim: L("表示時間"))
                         Spacer()
-                        Text("\(danmakuDuration.formatted())秒")
+                        Text(verbatim: Lf("%@秒", "\(danmakuDuration.formatted())"))
                             .foregroundColor(YTColor.secondaryText)
                     }
                     Slider(value: $danmakuDuration, in: 3...12, step: 0.5)
@@ -1995,7 +1999,7 @@ struct SettingsSheetView: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("不透明度")
+                        Text(verbatim: L("不透明度"))
                         Spacer()
                         Text("\(Int((danmakuOpacity * 100).rounded()))%")
                             .foregroundColor(YTColor.secondaryText)
@@ -2005,24 +2009,24 @@ struct SettingsSheetView: View {
                 .onChange(of: danmakuOpacity) { _, value in
                     Settings.danmakuOpacity = value
                 }
-                Picker("描画fps", selection: $danmakuFPS) {
+                Picker(LK("描画fps"), selection: $danmakuFPS) {
                     Text("30fps").tag(30)
                     Text("60fps").tag(60)
                 }
                 .onChange(of: danmakuFPS) { _, value in
                     Settings.danmakuFPS = value
                 }
-                Stepper("表示行数: \(danmakuLaneCount)",
+                Stepper(LKf("表示行数: %@", "\(danmakuLaneCount)"),
                         value: $danmakuLaneCount, in: 4...12)
                     .onChange(of: danmakuLaneCount) { _, value in
                         Settings.danmakuLaneCount = value
                     }
             }
         } header: {
-            Text("弾幕")
+            Text(verbatim: L("弾幕"))
         } footer: {
             if danmakuDefault {
-                Text("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。ライブ／チャットリプレイでも流れ、ライブは一気に流れないよう少しずつ表示する。")
+                Text(verbatim: L("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。ライブ／チャットリプレイでも流れ、ライブは一気に流れないよう少しずつ表示する。"))
             }
         }
     }
@@ -2030,36 +2034,36 @@ struct SettingsSheetView: View {
     // MARK: 表示
 
     private var displaySection: some View {
-        Section("表示") {
-            Picker("テーマ", selection: $themeMode) {
-                Text("ダーク").tag("dark")
-                Text("ライト").tag("light")
-                Text("システム").tag("system")
+        Section(LK("表示")) {
+            Picker(LK("テーマ"), selection: $themeMode) {
+                Text(verbatim: L("ダーク")).tag("dark")
+                Text(verbatim: L("ライト")).tag("light")
+                Text(verbatim: L("システム")).tag("system")
             }
-            Picker("デザイン", selection: $liquidGlass) {
+            Picker(LK("デザイン"), selection: $liquidGlass) {
                 Text("Liquid Glass").tag(true)
-                Text("既存").tag(false)
+                Text(verbatim: L("既存")).tag(false)
             }
-            Picker("フィード密度", selection: $feedDensity) {
-                Text("標準").tag("standard")
-                Text("コンパクト").tag("compact")
+            Picker(LK("フィード密度"), selection: $feedDensity) {
+                Text(verbatim: L("標準")).tag("standard")
+                Text(verbatim: L("コンパクト")).tag("compact")
             }
-            Picker("起動画面", selection: $startScreen) {
+            Picker(LK("起動画面"), selection: $startScreen) {
                 Text("YTLite").tag("ytlite")
                 Text("Music").tag("music")
             }
-            Picker("Musicアートワーク画質",
+            Picker(LK("Musicアートワーク画質"),
                    selection: $musicArtworkQuality) {
                 Text("256px").tag(256)
                 Text("544px").tag(544)
                 Text("720px").tag(720)
                 Text("1080px").tag(1080)
             }
-            Toggle("Musicアートワークアニメーション",
+            Toggle(LK("Musicアートワークアニメーション"),
                    isOn: $musicArtworkAnimation)
-            Picker("アプリアイコン", selection: $appIcon) {
-                Text("デフォルト").tag("default")
-                Text("赤丸").tag("circle")
+            Picker(LK("アプリアイコン"), selection: $appIcon) {
+                Text(verbatim: L("デフォルト")).tag("default")
+                Text(verbatim: L("赤丸")).tag("circle")
             }
             .disabled(!UIApplication.shared.supportsAlternateIcons)
             .onChange(of: appIcon) { oldValue, value in
@@ -2070,7 +2074,7 @@ struct SettingsSheetView: View {
                     DispatchQueue.main.async {
                         if error != nil {
                             appIcon = oldValue
-                            appIconError = "アイコンを変更できませんでした"
+                            appIconError = L("アイコンを変更できませんでした")
                         } else {
                             appIconError = nil
                         }
@@ -2078,15 +2082,38 @@ struct SettingsSheetView: View {
                 }
             }
             if !UIApplication.shared.supportsAlternateIcons {
-                Text("この環境ではアイコンを変更できません")
+                Text(verbatim: L("この環境ではアイコンを変更できません"))
                     .font(.caption).foregroundColor(.gray)
             } else if let appIconError {
                 Text(appIconError)
                     .font(.caption).foregroundColor(.gray)
             }
-            Toggle("再生回数", isOn: $showViewCount)
-            Toggle("投稿日", isOn: $showPublishedDate)
-            Toggle("通信量節約", isOn: $dataSaver)
+            Toggle(LK("再生回数"), isOn: $showViewCount)
+            Toggle(LK("投稿日"), isOn: $showPublishedDate)
+            Picker(LK("言語"), selection: $appLanguage) {
+                Text(verbatim: L("日本語")).tag("ja")
+                Text("English").tag("en")
+            }
+            Picker(LK("コメント翻訳言語"),
+                   selection: $commentTranslationLanguage) {
+                Text(verbatim: L("日本語")).tag("ja")
+                Text(verbatim: L("英語")).tag("en")
+                Text(verbatim: L("韓国語")).tag("ko")
+                Text(verbatim: L("中国語（簡体字）")).tag("zh-CN")
+                Text(verbatim: L("中国語（繁体字）")).tag("zh-TW")
+                Text(verbatim: L("スペイン語")).tag("es")
+                Text(verbatim: L("フランス語")).tag("fr")
+                Text(verbatim: L("ドイツ語")).tag("de")
+                Text(verbatim: L("ポルトガル語")).tag("pt")
+                Text(verbatim: L("イタリア語")).tag("it")
+                Text(verbatim: L("ロシア語")).tag("ru")
+                Text(verbatim: L("インドネシア語")).tag("id")
+                Text(verbatim: L("タイ語")).tag("th")
+                Text(verbatim: L("ベトナム語")).tag("vi")
+                Text(verbatim: L("ヒンディー語")).tag("hi")
+                Text(verbatim: L("アラビア語")).tag("ar")
+            }
+            Toggle(LK("通信量節約"), isOn: $dataSaver)
                 .onChange(of: dataSaver) { _, value in
                     Settings.dataSaverEnabled = value
                 }
@@ -2096,18 +2123,18 @@ struct SettingsSheetView: View {
     // MARK: ショート
 
     private var shortsSection: some View {
-        Section("ショート") {
-            Toggle("自動スクロール", isOn: $shortsAutoScroll)
+        Section(LK("ショート")) {
+            Toggle(LK("自動スクロール"), isOn: $shortsAutoScroll)
                 .onChange(of: shortsAutoScroll) { _, value in
                     Settings.shortsAutoScroll = value
                 }
-            Button("視聴済みをリセット") {
+            Button(L("視聴済みをリセット")) {
                 SeenShorts.clear()
-                doneMessage = "視聴済みショートをリセットしました。"
+                doneMessage = L("視聴済みショートをリセットしました。")
             }
-            Button("興味なしをリセット") {
+            Button(L("興味なしをリセット")) {
                 NotInterestedShorts.clear()
-                doneMessage = "興味なしショートをリセットしました。"
+                doneMessage = L("興味なしショートをリセットしました。")
             }
             if let doneMessage {
                 Text(doneMessage)
@@ -2121,11 +2148,11 @@ struct SettingsSheetView: View {
 
     private var dearrowSponsorSection: some View {
         Section {
-            Toggle("DeArrowサムネイル", isOn: $dearrowThumbnail)
+            Toggle(LK("DeArrowサムネイル"), isOn: $dearrowThumbnail)
                 .onChange(of: dearrowThumbnail) { _, value in
                     Settings.dearrowThumbnailEnabled = value
                 }
-            Toggle("DeArrowタイトル", isOn: $dearrowTitle)
+            Toggle(LK("DeArrowタイトル"), isOn: $dearrowTitle)
                 .onChange(of: dearrowTitle) { _, value in
                     Settings.dearrowTitleEnabled = value
                 }
@@ -2135,19 +2162,19 @@ struct SettingsSheetView: View {
                 }
             if sponsorBlock {
               Group {
-                Toggle("スポンサー", isOn: $sbSponsor)
+                Toggle(LK("スポンサー"), isOn: $sbSponsor)
                     .onChange(of: sbSponsor) { _, value in
                         Settings.setSponsorCategory("sponsor", enabled: value)
                     }
-                Toggle("自己宣伝", isOn: $sbSelfPromo)
+                Toggle(LK("自己宣伝"), isOn: $sbSelfPromo)
                     .onChange(of: sbSelfPromo) { _, value in
                         Settings.setSponsorCategory("selfpromo", enabled: value)
                     }
-                Toggle("登録・いいね誘導", isOn: $sbInteraction)
+                Toggle(LK("登録・いいね誘導"), isOn: $sbInteraction)
                     .onChange(of: sbInteraction) { _, value in
                         Settings.setSponsorCategory("interaction", enabled: value)
                     }
-                Toggle("イントロ／アウトロ", isOn: $sbIntroOutro)
+                Toggle(LK("イントロ／アウトロ"), isOn: $sbIntroOutro)
                     .onChange(of: sbIntroOutro) { _, value in
                         Settings.setSponsorCategory("introOutro", enabled: value)
                     }
@@ -2157,7 +2184,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("DeArrow・SponsorBlock")
         } footer: {
-            Text("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。")
+            Text(verbatim: L("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。"))
         }
     }
 
@@ -2165,19 +2192,19 @@ struct SettingsSheetView: View {
 
     private var downloadSection: some View {
         Section {
-            Picker("画質", selection: $downloadQuality) {
-                Text("高画質").tag("high")
-                Text("標準").tag("standard")
+            Picker(LK("画質"), selection: $downloadQuality) {
+                Text(verbatim: L("高画質")).tag("high")
+                Text(verbatim: L("標準")).tag("standard")
             }
             .onChange(of: downloadQuality) { _, value in
                 Settings.downloadQuality = value
             }
-            Toggle("プレイリスト曲をキャッシュ",
+            Toggle(LK("プレイリスト曲をキャッシュ"),
                    isOn: $musicCacheEnabled)
         } header: {
-            Text("ダウンロード")
+            Text(verbatim: L("ダウンロード"))
         } footer: {
-            Text("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。")
+            Text(verbatim: L("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。"))
         }
     }
 
@@ -2185,28 +2212,28 @@ struct SettingsSheetView: View {
 
     private var historySection: some View {
         Section {
-            Toggle("視聴履歴を記録", isOn: $recordHistory)
+            Toggle(LK("視聴履歴を記録"), isOn: $recordHistory)
                 .onChange(of: recordHistory) { _, value in
                     Settings.historyPaused = !value
                     onChange()
                 }
             if recordHistory {
-                Toggle("サーバー履歴に記録", isOn: $serverHistory)
+                Toggle(LK("サーバー履歴に記録"), isOn: $serverHistory)
                     .onChange(of: serverHistory) { _, value in
                         Settings.serverHistoryEnabled = value
                     }
             }
-            Button("視聴履歴をクリア", role: .destructive) {
+            Button(L("視聴履歴をクリア"), role: .destructive) {
                 confirmClearHistory = true
             }
-            Button("検索履歴をクリア", role: .destructive) {
+            Button(L("検索履歴をクリア"), role: .destructive) {
                 Settings.searchHistory = []
-                doneMessage = "検索履歴をクリアしました。"
+                doneMessage = L("検索履歴をクリアしました。")
             }
         } header: {
-            Text("履歴とプライバシー")
+            Text(verbatim: L("履歴とプライバシー"))
         } footer: {
-            Text("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。OFFでもこのアプリ内の履歴表示は残る。")
+            Text(verbatim: L("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。OFFでもこのアプリ内の履歴表示は残る。"))
         }
     }
 
@@ -2218,7 +2245,7 @@ struct SettingsSheetView: View {
             StorageManagementView()
         } label: {
             HStack {
-                Text("ストレージ管理")
+                Text(verbatim: L("ストレージ管理"))
                 Spacer()
                 Text(storageSizeText)
                     .foregroundColor(.gray)
@@ -2233,39 +2260,33 @@ struct SettingsSheetView: View {
     }
 
     private var otherSection: some View {
-        Section("その他") {
+        Section(LK("その他")) {
             Toggle("Metal HUD", isOn: $metalHUD)
             if let doneMessage {
                 Text(doneMessage)
                     .font(.caption)
                     .foregroundColor(.gray)
             }
-            LabeledContent("バージョン", value: appVersion)
+            LabeledContent(LK("バージョン"), value: appVersion)
             if !Settings.homeDebug.isEmpty {
-                Text("ホーム取得診断: \(Settings.homeDebug)")
+                Text(verbatim: Lf("ホーム取得診断: %@", "\(Settings.homeDebug)"))
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
             if !Settings.playbackDebug.isEmpty {
-                Text("再生開始診断: \(Settings.playbackDebug)")
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.hdrDebug.isEmpty {
-                Text("HDR診断: \(Settings.hdrDebug)")
+                Text(verbatim: Lf("再生開始診断: %@", "\(Settings.playbackDebug)"))
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
             if !Settings.accountDebug.isEmpty {
-                Text("アカウント取得診断: \(Settings.accountDebug)")
+                Text(verbatim: Lf("アカウント取得診断: %@", "\(Settings.accountDebug)"))
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
-            Text("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。")
+            Text(verbatim: L("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。"))
                 .font(.caption)
                 .foregroundColor(.gray)
         }
@@ -2275,17 +2296,17 @@ struct SettingsSheetView: View {
 
     @ViewBuilder
     private var oauthSection: some View {
-        Section("アカウント") {
+        Section(LK("アカウント")) {
             if oauthLoggedIn {
-                Label("ログイン済み", systemImage: "checkmark.circle.fill")
+                Label(L("ログイン済み"), systemImage: "checkmark.circle.fill")
                     .foregroundColor(.green)
-                Button("ログアウト", role: .destructive) {
+                Button(L("ログアウト"), role: .destructive) {
                     OAuth.logout()
                     oauthLoggedIn = false
                     onChange()
                 }
             } else if let deviceCode {
-                Text("ブラウザで \(deviceCode.verificationURL) を開き、下のコードを入力してください。")
+                Text(verbatim: Lf("ブラウザで %@ を開き、下のコードを入力してください。", "\(deviceCode.verificationURL)"))
                     .font(.caption)
                     .foregroundColor(.gray)
                 Text(deviceCode.userCode)
@@ -2293,30 +2314,30 @@ struct SettingsSheetView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .textSelection(.enabled)
-                Button("コードをコピー") {
+                Button(L("コードをコピー")) {
                     UIPasteboard.general.string = deviceCode.userCode
                 }
-                Button("ブラウザで開く") {
+                Button(L("ブラウザで開く")) {
                     if let url = URL(string: deviceCode.verificationURL) {
                         openURL(url)
                     }
                 }
                 HStack(spacing: 10) {
                     ProgressView()
-                    Text("入力を待っています…")
+                    Text(verbatim: L("入力を待っています…"))
                         .font(.caption)
                         .foregroundColor(.gray)
                 }
-                Button("キャンセル", role: .destructive) {
+                Button(L("キャンセル"), role: .destructive) {
                     loginTask?.cancel()
                     loginTask = nil
                     self.deviceCode = nil
                 }
             } else {
-                Button("Googleアカウントでログイン") {
+                Button(L("Googleアカウントでログイン")) {
                     startDeviceLogin()
                 }
-                Text("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。")
+                Text(verbatim: L("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。"))
                     .font(.caption)
                     .foregroundColor(.gray)
             }
@@ -2327,12 +2348,12 @@ struct SettingsSheetView: View {
             }
             // Cookieログイン（アプリ内ログイン＋貼り付け方式）
             if cookieSaved {
-                Label("Cookieログイン済み", systemImage: "checkmark.circle.fill")
+                Label(L("Cookieログイン済み"), systemImage: "checkmark.circle.fill")
                     .foregroundColor(.green)
-                Button("アプリ内でCookieを再取得") {
+                Button(L("アプリ内でCookieを再取得")) {
                     showCookieLogin = true
                 }
-                Button("Cookieを削除", role: .destructive) {
+                Button(L("Cookieを削除"), role: .destructive) {
                     Settings.cookies = ""
                     cookieText = ""
                     cookieSaved = false
@@ -2340,25 +2361,25 @@ struct SettingsSheetView: View {
                     onChange()
                 }
             } else {
-                Button("アプリ内でCookieログイン") {
+                Button(L("アプリ内でCookieログイン")) {
                     showCookieLogin = true
                 }
-                Text("アプリ内の画面でGoogleアカウントにログインすると、Cookieを自動取得してKeychainに保存します。ブロックされる場合は下の貼り付け方式を使ってください。")
+                Text(verbatim: L("アプリ内の画面でGoogleアカウントにログインすると、Cookieを自動取得してKeychainに保存します。ブロックされる場合は下の貼り付け方式を使ってください。"))
                     .font(.caption)
                     .foregroundColor(.gray)
-                TextField("Cookieを貼り付け", text: $cookieText, axis: .vertical)
+                TextField(LK("Cookieを貼り付け"), text: $cookieText, axis: .vertical)
                     .lineLimit(3...6)
                     .font(.caption)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
-                Button("Cookieを保存") {
+                Button(L("Cookieを保存")) {
                     Settings.cookies = cookieText
                     cookieSaved = Settings.hasCookies
                     onChange()
                 }
                 .disabled(cookieText.trimmingCharacters(
                     in: .whitespacesAndNewlines).isEmpty)
-                Text("PCブラウザでYouTubeにログインし、youtube.comのCookie（SAPISIDを含む文字列）を貼り付けてください。Keychainに保存され、再生・データ取得の認証に使われます。")
+                Text(verbatim: L("PCブラウザでYouTubeにログインし、youtube.comのCookie（SAPISIDを含む文字列）を貼り付けてください。Keychainに保存され、再生・データ取得の認証に使われます。"))
                     .font(.caption)
                     .foregroundColor(.gray)
             }
@@ -2420,10 +2441,10 @@ struct LyricsProviderSettingsView: View {
                     Settings.lyricsProviderOrder = providers
                 }
             } footer: {
-                Text("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。")
+                Text(verbatim: L("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。"))
             }
             Section {
-                Button("デフォルトに戻す") {
+                Button(L("デフォルトに戻す")) {
                     Settings.resetLyricsProviders()
                     providers = Settings.lyricsProviderOrder
                     disabled = Settings.disabledLyricsProviders
@@ -2433,7 +2454,7 @@ struct LyricsProviderSettingsView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("歌詞の取得順")
+        .navigationTitle(LK("歌詞の取得順"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .toolbar {

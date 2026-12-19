@@ -73,13 +73,6 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
     }
 
-    /// HDR診断（直近の通常再生。player応答のadaptiveFormats色情報と、
-    /// 統計情報を開いた時に取得したHLSマニフェスト内訳。URLは含めない）
-    static var hdrDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.hdrDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.hdrDebug") }
-    }
-
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを
@@ -295,6 +288,16 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultQuality") }
     }
 
+    /// HDR再生（AV1 adaptive形式、対応動画のみ。デフォルトON、
+    /// 公式同様。失敗時は通常のSDR再生へ自動で落とす）
+    static var hdrPlayback: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.hdrPlayback") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.hdrPlayback")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.hdrPlayback") }
+    }
+
     /// デフォルト再生速度
     static var defaultRate: Double {
         get {
@@ -373,6 +376,35 @@ enum Settings {
 
     /// カードに投稿日を表示（デフォルトON）
     static let showPublishedDateKey = "ytlite.showPublishedDate"
+
+    /// アプリ全体の表示言語（"ja" / "en"、デフォルト日本語）。
+    /// 設定→表示で変更できる。UI文字列はL10n.swiftの辞書で
+    /// 切り替える（サーバー取得テキストは対象外）
+    static let appLanguageKey = "ytlite.appLanguage"
+
+    static var appLanguage: String {
+        UserDefaults.standard.string(forKey: appLanguageKey) == "en"
+            ? "en" : "ja"
+    }
+
+    static var isEnglish: Bool { appLanguage == "en" }
+
+    /// コメント翻訳先の言語コード（Google翻訳のtl値、
+    /// デフォルト日本語）。設定→表示で変更できる
+    static let commentTranslationLanguageKey =
+        "ytlite.commentTranslationLanguage"
+
+    /// 選択可能なコメント翻訳言語（未保存・未知の値は日本語）
+    static let commentTranslationLanguages = [
+        "ja", "en", "ko", "zh-CN", "zh-TW", "es", "fr", "de",
+        "pt", "it", "ru", "id", "th", "vi", "hi", "ar",
+    ]
+
+    static var commentTranslationLanguage: String {
+        let value = UserDefaults.standard
+            .string(forKey: commentTranslationLanguageKey) ?? "ja"
+        return commentTranslationLanguages.contains(value) ? value : "ja"
+    }
 
     /// 通信量節約（デフォルトOFF）。ONでサムネイルをmaxresdefault
     /// (1280x720)ではなくhqdefault(480x360)で取得し、DeArrow取得と

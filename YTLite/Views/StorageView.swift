@@ -165,26 +165,26 @@ struct StorageManagementView: View {
         var id: Int { hashValue }
         var title: String {
             switch self {
-            case .allCaches: return "キャッシュをすべてクリアしますか？"
-            case .allDownloads: return "ダウンロードをすべて削除しますか？"
+            case .allCaches: return L("キャッシュをすべてクリアしますか？")
+            case .allDownloads: return L("ダウンロードをすべて削除しますか？")
             case .allMusicCache:
-                return "Musicキャッシュをすべて削除しますか？"
-            case .webAll: return "Webサイトデータをすべて削除しますか？"
-            case .history: return "視聴履歴をクリアしますか？"
+                return L("Musicキャッシュをすべて削除しますか？")
+            case .webAll: return L("Webサイトデータをすべて削除しますか？")
+            case .history: return L("視聴履歴をクリアしますか？")
             }
         }
         var message: String {
             switch self {
             case .allCaches:
-                return "ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えません。再表示時に取り直すため一時的に遅くなります。"
+                return L("ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えません。再表示時に取り直すため一時的に遅くなります。")
             case .allDownloads:
-                return "保存済みの動画ファイルがすべて消えます。"
+                return L("保存済みの動画ファイルがすべて消えます。")
             case .allMusicCache:
-                return "キャッシュ済みのプレイリスト曲がすべて消えます。再生すればまた貯まります。"
+                return L("キャッシュ済みのプレイリスト曲がすべて消えます。再生すればまた貯まります。")
             case .webAll:
-                return "Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えませんが、次回のCookie取得時に再ログインが必要になる場合があります。"
+                return L("Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えませんが、次回のCookie取得時に再ログインが必要になる場合があります。")
             case .history:
-                return "このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"
+                return L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
             }
         }
     }
@@ -202,7 +202,7 @@ struct StorageManagementView: View {
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
-        .navigationTitle("ストレージ管理")
+        .navigationTitle(LK("ストレージ管理"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await measure() }
@@ -211,11 +211,11 @@ struct StorageManagementView: View {
                                 get: { confirm != nil },
                                 set: { if !$0 { confirm = nil } }),
                             titleVisibility: .visible) {
-            Button("削除", role: .destructive) {
+            Button(L("削除"), role: .destructive) {
                 if let confirm { perform(confirm) }
                 confirm = nil
             }
-            Button("キャンセル", role: .cancel) { confirm = nil }
+            Button(L("キャンセル"), role: .cancel) { confirm = nil }
         } message: {
             Text(confirm?.message ?? "")
         }
@@ -226,7 +226,7 @@ struct StorageManagementView: View {
     private var totalSection: some View {
         Section {
             HStack {
-                Text("使用量（実測）")
+                Text(verbatim: L("使用量（実測）"))
                 Spacer()
                 if measuring {
                     ProgressView()
@@ -236,32 +236,32 @@ struct StorageManagementView: View {
                 }
             }
             if let free = snapshot?.freeBytes {
-                LabeledContent("端末の空き容量",
+                LabeledContent(LK("端末の空き容量"),
                                value: Format.fileSize(free))
             }
-            Button("再計測") {
+            Button(L("再計測")) {
                 Task { await measure() }
             }
             .disabled(measuring || busy)
         } footer: {
-            Text("アプリ内ファイルの実測値。iOS設定の表示とはアプリ本体分などでずれる。LiveContainer等のゲスト実行ではホスト側の集計と一致しない場合がある。")
+            Text(verbatim: L("アプリ内ファイルの実測値。iOS設定の表示とはアプリ本体分などでずれる。LiveContainer等のゲスト実行ではホスト側の集計と一致しない場合がある。"))
         }
     }
 
     // MARK: ディスク内訳
 
     private var diskSection: some View {
-        Section("ディスク内訳") {
-            row("ダウンロード（\(downloads.items.count)件）",
+        Section(LK("ディスク内訳")) {
+            row(Lf("ダウンロード（%@件）", "\(downloads.items.count)"),
                 bytes: snapshot?.downloads)
-            row("Musicキャッシュ（プレイリスト曲・"
-                + "\(musicCache.items.count)件）",
+            row(L("Musicキャッシュ（プレイリスト曲・")
+                + Lf("%@件）", "\(musicCache.items.count)"),
                 bytes: snapshot?.musicCache)
-            row("その他ドキュメント", bytes: snapshot?.otherDocuments)
+            row(L("その他ドキュメント"), bytes: snapshot?.otherDocuments)
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("キャッシュフォルダ")
-                    Text("画像等のHTTPキャッシュ（上限128MB）")
+                    Text(verbatim: L("キャッシュフォルダ"))
+                    Text(verbatim: L("画像等のHTTPキャッシュ（上限128MB）"))
                         .font(.caption).foregroundColor(.gray)
                 }
                 Spacer()
@@ -284,29 +284,29 @@ struct StorageManagementView: View {
             }
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Webサイトデータ")
-                    Text("Cookieログイン・公式ページ表示のWebView分")
+                    Text(verbatim: L("Webサイトデータ"))
+                    Text(verbatim: L("Cookieログイン・公式ページ表示のWebView分"))
                         .font(.caption).foregroundColor(.gray)
                 }
                 Spacer()
                 Text(Format.fileSize(snapshot?.webKit ?? 0))
                     .foregroundColor(.gray)
             }
-            Button("Webキャッシュのみ削除") { clearWebCache() }
+            Button(L("Webキャッシュのみ削除")) { clearWebCache() }
                 .disabled(busy)
-            Button("Webサイトデータをすべて削除", role: .destructive) {
+            Button(L("Webサイトデータをすべて削除"), role: .destructive) {
                 confirm = .webAll
             }
             .disabled(busy)
             HStack {
-                Text("一時ファイル")
+                Text(verbatim: L("一時ファイル"))
                 Spacer()
                 Text(Format.fileSize(snapshot?.temporary ?? 0))
                     .foregroundColor(.gray)
                 deleteButton { clearTemporary() }
             }
-            row("その他ライブラリ", bytes: snapshot?.otherLibrary)
-            Text("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。")
+            row(L("その他ライブラリ"), bytes: snapshot?.otherLibrary)
+            Text(verbatim: L("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。"))
                 .font(.caption).foregroundColor(.gray)
         }
     }
@@ -316,7 +316,7 @@ struct StorageManagementView: View {
     @ViewBuilder
     private var downloadsSection: some View {
         if !downloads.items.isEmpty {
-            Section("ダウンロード済み") {
+            Section(LK("ダウンロード済み")) {
                 ForEach(downloads.items) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -330,14 +330,14 @@ struct StorageManagementView: View {
                             .font(.caption).foregroundColor(.gray)
                     }
                     .swipeActions(edge: .trailing) {
-                        Button("削除", role: .destructive) {
+                        Button(L("削除"), role: .destructive) {
                             downloads.delete(item)
                             Task { await measure() }
                         }
                         .tint(.red)
                     }
                 }
-                Button("ダウンロードをすべて削除", role: .destructive) {
+                Button(L("ダウンロードをすべて削除"), role: .destructive) {
                     confirm = .allDownloads
                 }
             }
@@ -348,10 +348,10 @@ struct StorageManagementView: View {
 
     private var musicCacheSection: some View {
         Section {
-            Toggle("プレイリスト曲をキャッシュ",
+            Toggle(LK("プレイリスト曲をキャッシュ"),
                    isOn: $musicCacheEnabled)
             if musicCacheEnabled {
-            Picker("上限", selection: $musicCacheLimitMB) {
+            Picker(LK("上限"), selection: $musicCacheLimitMB) {
                 Text("256MB").tag(256)
                 Text("512MB").tag(512)
                 Text("1GB").tag(1024)
@@ -364,10 +364,10 @@ struct StorageManagementView: View {
             }
             }
             HStack {
-                Text("使用量（\(musicCache.items.count)曲）")
+                Text(verbatim: Lf("使用量（%@曲）", "\(musicCache.items.count)"))
                 Spacer()
                 if !musicCache.downloadingIDs.isEmpty {
-                    Text("取得中\(musicCache.downloadingIDs.count)件")
+                    Text(verbatim: Lf("取得中%@件", "\(musicCache.downloadingIDs.count)"))
                         .font(.caption).foregroundColor(.gray)
                 }
                 Text(Format.fileSize(musicCache.totalBytes)
@@ -389,7 +389,7 @@ struct StorageManagementView: View {
                         .font(.caption).foregroundColor(.gray)
                 }
                 .swipeActions(edge: .trailing) {
-                    Button("削除", role: .destructive) {
+                    Button(L("削除"), role: .destructive) {
                         musicCache.delete(item)
                         Task { await measure() }
                     }
@@ -397,18 +397,18 @@ struct StorageManagementView: View {
                 }
             }
             if musicCache.items.isEmpty {
-                Text("まだキャッシュがありません")
+                Text(verbatim: L("まだキャッシュがありません"))
                     .font(.caption).foregroundColor(.gray)
             } else {
-                Button("Musicキャッシュをすべて削除",
+                Button(L("Musicキャッシュをすべて削除"),
                        role: .destructive) {
                     confirm = .allMusicCache
                 }
             }
         } header: {
-            Text("Musicキャッシュ")
+            Text(verbatim: L("Musicキャッシュ"))
         } footer: {
-            Text("プレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。プレイリスト全曲の一括取得はしない（曲数分のリクエストでbot判定を悪化させるため）。上限を超えたら最後に再生したのが古い順に消す。OFFにすると保存もキャッシュ再生もしない（保存済みは残る）。「キャッシュをすべてクリア」の対象外。")
+            Text(verbatim: L("プレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。プレイリスト全曲の一括取得はしない（曲数分のリクエストでbot判定を悪化させるため）。上限を超えたら最後に再生したのが古い順に消す。OFFにすると保存もキャッシュ再生もしない（保存済みは残る）。「キャッシュをすべてクリア」の対象外。"))
         }
     }
 
@@ -427,7 +427,7 @@ struct StorageManagementView: View {
     private var memorySection: some View {
         Section {
             HStack {
-                Text("画像（デコード済み）")
+                Text(verbatim: L("画像（デコード済み）"))
                 Spacer()
                 Text(Format.fileSize(Int64(ImageCache.shared.currentBytes)))
                     .foregroundColor(.gray)
@@ -437,7 +437,7 @@ struct StorageManagementView: View {
                 }
             }
             HStack {
-                Text("HTTPメモリ")
+                Text(verbatim: L("HTTPメモリ"))
                 Spacer()
                 Text(Format.fileSize(
                     Int64(URLCache.shared.currentMemoryUsage)))
@@ -448,7 +448,7 @@ struct StorageManagementView: View {
                 }
             }
             HStack {
-                Text("応答キャッシュ（\(ResponseCache.shared.cachedCount)件）")
+                Text(verbatim: Lf("応答キャッシュ（%@件）", "\(ResponseCache.shared.cachedCount)"))
                 Spacer()
                 deleteButton {
                     ResponseCache.shared.clearAll()
@@ -456,7 +456,7 @@ struct StorageManagementView: View {
                 }
             }
             HStack {
-                Text("SponsorBlock（\(SponsorBlock.cachedCount)件）")
+                Text(verbatim: Lf("SponsorBlock（%@件）", "\(SponsorBlock.cachedCount)"))
                 Spacer()
                 deleteButton {
                     SponsorBlock.clearCache()
@@ -464,9 +464,9 @@ struct StorageManagementView: View {
                 }
             }
         } header: {
-            Text("メモリキャッシュ")
+            Text(verbatim: L("メモリキャッシュ"))
         } footer: {
-            Text("メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。")
+            Text(verbatim: L("メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。"))
         }
     }
 
@@ -474,22 +474,22 @@ struct StorageManagementView: View {
 
     private var appDataSection: some View {
         Section {
-            appDataRow("フィードキャッシュ",
+            appDataRow(L("フィードキャッシュ"),
                        keys: ["ytlite.feedCache.home",
                               "ytlite.feedCache.subscriptions"]) {
                 FeedCache.clear()
             }
-            appDataRow("アバター解決キャッシュ",
+            appDataRow(L("アバター解決キャッシュ"),
                        keys: ["ytlite.avatarURLs",
                               "ytlite.videoChannelIDs",
                               "ytlite.videoChannelTitles"]) {
                 AvatarStore.shared.clearAll()
             }
-            appDataRow("DeArrowキャッシュ", keys: ["ytlite.dearrow"]) {
+            appDataRow(L("DeArrowキャッシュ"), keys: ["ytlite.dearrow"]) {
                 DeArrowStore.shared.clearAll()
             }
             HStack {
-                Text("視聴履歴")
+                Text(verbatim: L("視聴履歴"))
                 Spacer()
                 Text(Format.fileSize(StorageScanner.defaultsBytes(
                     keys: ["ytlite.watchHistory",
@@ -497,27 +497,27 @@ struct StorageManagementView: View {
                     .foregroundColor(.gray)
                 deleteButton { confirm = .history }
             }
-            appDataRow("検索履歴", keys: ["ytlite.searchHistory"]) {
+            appDataRow(L("検索履歴"), keys: ["ytlite.searchHistory"]) {
                 Settings.searchHistory = []
             }
-            appDataRow("視聴済みショート", keys: ["ytlite.seenShorts"]) {
+            appDataRow(L("視聴済みショート"), keys: ["ytlite.seenShorts"]) {
                 SeenShorts.clear()
             }
         } header: {
-            Text("アプリ内データ")
+            Text(verbatim: L("アプリ内データ"))
         } footer: {
-            Text("設定ファイル内に保存される分で、合計には既に含まれている（二重計上していない）。")
+            Text(verbatim: L("設定ファイル内に保存される分で、合計には既に含まれている（二重計上していない）。"))
         }
     }
 
     private var bulkSection: some View {
         Section {
-            Button("キャッシュをすべてクリア", role: .destructive) {
+            Button(L("キャッシュをすべてクリア"), role: .destructive) {
                 confirm = .allCaches
             }
             .disabled(busy)
         } footer: {
-            Text("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えない。")
+            Text(verbatim: L("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えない。"))
         }
     }
 

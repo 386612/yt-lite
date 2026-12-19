@@ -35,22 +35,22 @@ final class DownloadManager: ObservableObject {
         var summary: String {
             var lines: [String] = []
             if let qualityLabel {
-                lines.append("画質: \(qualityLabel)")
+                lines.append(Lf("画質: %@", "\(qualityLabel)"))
             }
             if let estimatedBytes {
-                lines.append("容量: 約\(Format.fileSize(estimatedBytes))")
+                lines.append(Lf("容量: 約%@", "\(Format.fileSize(estimatedBytes))"))
             } else {
-                lines.append("容量: 不明")
+                lines.append(L("容量: 不明"))
             }
             if let durationText {
-                lines.append("長さ: \(durationText)")
+                lines.append(Lf("長さ: %@", "\(durationText)"))
             }
-            lines.append("形式: MP4")
+            lines.append(L("形式: MP4"))
             if let freeBytes {
-                lines.append("端末の空き容量: \(Format.fileSize(freeBytes))")
+                lines.append(Lf("端末の空き容量: %@", "\(Format.fileSize(freeBytes))"))
             }
             if !hasEnoughSpace {
-                lines.append("空き容量が不足しているため保存できません。")
+                lines.append(L("空き容量が不足しているため保存できません。"))
             }
             return lines.joined(separator: "\n")
         }
@@ -104,8 +104,8 @@ final class DownloadManager: ObservableObject {
         lastError = nil
         let cooldown = InnerTube.cooldownRemainingMinutes
         guard cooldown == 0 else {
-            lastError = "bot判定のため、あと\(cooldown)分間"
-                + "ダウンロードできません。"
+            lastError = Lf("bot判定のため、あと%@分間", "\(cooldown)")
+                + L("ダウンロードできません。")
             return nil
         }
         let preferHigh = Settings.downloadQuality == "high"
@@ -117,7 +117,7 @@ final class DownloadManager: ObservableObject {
                 videoID: video.id, preferHigh: preferHigh)
         }
         guard !candidates.isEmpty || adaptive != nil else {
-            lastError = "ダウンロード可能な形式が見つかりませんでした。"
+            lastError = L("ダウンロード可能な形式が見つかりませんでした。")
             return nil
         }
         return Plan(
@@ -140,7 +140,7 @@ final class DownloadManager: ObservableObject {
         defer { downloadingIDs.remove(video.id) }
         let plan = (plan?.videoID == video.id) ? plan : nil
         if let plan, !plan.hasEnoughSpace {
-            lastError = "空き容量が不足しているため保存できません。"
+            lastError = L("空き容量が不足しているため保存できません。")
             return
         }
         let preferHigh = Settings.downloadQuality == "high"
@@ -195,11 +195,11 @@ final class DownloadManager: ObservableObject {
 
         guard saved else {
             if let lastStatus {
-                lastError = "ダウンロードに失敗しました (HTTP \(lastStatus))。"
+                lastError = Lf("ダウンロードに失敗しました (HTTP %@)。", "\(lastStatus)")
             } else if candidates.isEmpty {
-                lastError = "ダウンロード可能な形式が見つかりませんでした。"
+                lastError = L("ダウンロード可能な形式が見つかりませんでした。")
             } else {
-                lastError = "ダウンロードに失敗しました。"
+                lastError = L("ダウンロードに失敗しました。")
             }
             return
         }

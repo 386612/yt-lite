@@ -4,8 +4,21 @@ import Foundation
 enum Format {
 
     /// 1234567 -> "123万" / 123456789 -> "1.2億" / 999 -> "999"
+    /// 英語設定では公式英語表記（1.2M / 345K）に切り替える
     static func compactCount(_ value: Int64) -> String {
         let v = Double(value)
+        if Settings.isEnglish {
+            if value >= 1_000_000_000 {
+                return trimZero(v / 1_000_000_000) + "B"
+            }
+            if value >= 1_000_000 {
+                return trimZero(v / 1_000_000) + "M"
+            }
+            if value >= 1_000 {
+                return trimZero(v / 1_000) + "K"
+            }
+            return "\(value)"
+        }
         if value >= 100_000_000 {
             return trimZero(v / 100_000_000) + "億"
         }
@@ -27,6 +40,10 @@ enum Format {
 
     static func viewCountText(_ value: Int64?) -> String? {
         guard let value else { return nil }
+        if Settings.isEnglish {
+            return compactCount(value)
+                + (value == 1 ? " view" : " views")
+        }
         return compactCount(value) + "回視聴"
     }
 
@@ -34,6 +51,14 @@ enum Format {
     /// 既に万/億表記・ライブ視聴中表記はそのまま（空白だけ除去）。
     static func normalizeViewCountText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
+        if Settings.isEnglish {
+            // サーバー表記は日本語（hl=ja）のため数値だけ抜いて
+            // 英語表記に組み直す。「146万回視聴」「1.2億回視聴」対応
+            if let value = parseJapaneseCount(text) {
+                return viewCountText(value)
+            }
+            return text
+        }
         if text.contains("万") || text.contains("億") || text.contains("視聴中") {
             return text.replacingOccurrences(of: " ", with: "")
         }
@@ -42,9 +67,39 @@ enum Format {
         return compactCount(value) + "回視聴"
     }
 
+    /// 「146万」「1.2億」「1,467,560」等から数値を復元する
+    private static func parseJapaneseCount(_ text: String) -> Int64? {
+        let cleaned = text.replacingOccurrences(of: ",", with: "")
+        var number = ""
+        var multiplier: Double = 1
+        for ch in cleaned {
+            if ch.isNumber || ch == "." {
+                number.append(ch)
+            } else if ch == "万" {
+                multiplier = 10_000
+                break
+            } else if ch == "億" {
+                multiplier = 100_000_000
+                break
+            } else if !number.isEmpty {
+                break
+            }
+        }
+        guard let value = Double(number) else { return nil }
+        return Int64(value * multiplier)
+    }
+
     /// 「チャンネル登録者数 1,234,567人」「12,345」等も万/億表記に寄せる
     static func normalizeCountText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
+        if Settings.isEnglish {
+            let isSubscribers = text.contains("チャンネル登録者数")
+            if let value = parseJapaneseCount(text) {
+                let count = compactCount(value)
+                return isSubscribers ? count + " subscribers" : count
+            }
+            return text
+        }
         if text.contains("万") || text.contains("億") { return text }
         // 数字列（カンマ含む）を短縮表記に置換
         var result = ""
@@ -76,6 +131,23 @@ enum Format {
 
     static func normalizePublishedText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
+        if Settings.isEnglish {
+            // 「3年前」「2時間前」等を英語表記に変換する。
+            // 変換できない表記（配信日時等）はそのまま返す
+            let units: [(String, String)] = [
+                ("秒", "second"), ("分", "minute"), ("時間", "hour"),
+                ("日", "day"), ("週間", "week"), ("か月", "month"),
+                ("ヶ月", "month"), ("年", "year"),
+            ]
+            let trimmed = text.replacingOccurrences(of: " ", with: "")
+            for (ja, en) in units where trimmed.hasSuffix(ja + "前") {
+                let number = trimmed.dropLast(ja.count + 1)
+                if let value = Int(number) {
+                    return "\(value) \(en)\(value == 1 ? "" : "s") ago"
+                }
+            }
+            return text
+        }
         guard let regex = publishedRegex else { return text }
         return regex.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..., in: text),
@@ -90,6 +162,31 @@ enum Format {
     static func relativeTime(_ date: Date?) -> String? {
         guard let date else { return nil }
         let seconds = Int(Date().timeIntervalSince(date))
+        if Settings.isEnglish {
+            if seconds < 60 { return "Just now" }
+            let minutes = seconds / 60
+            if minutes < 60 {
+                return "\(minutes) minute\(minutes == 1 ? "" : "s") ago"
+            }
+            let hours = minutes / 60
+            if hours < 24 {
+                return "\(hours) hour\(hours == 1 ? "" : "s") ago"
+            }
+            let days = hours / 24
+            if days < 7 {
+                return "\(days) day\(days == 1 ? "" : "s") ago"
+            }
+            if days < 30 {
+                let weeks = days / 7
+                return "\(weeks) week\(weeks == 1 ? "" : "s") ago"
+            }
+            if days < 365 {
+                let months = days / 30
+                return "\(months) month\(months == 1 ? "" : "s") ago"
+            }
+            let years = days / 365
+            return "\(years) year\(years == 1 ? "" : "s") ago"
+        }
         if seconds < 60 { return "たった今" }
         let minutes = seconds / 60
         if minutes < 60 { return "\(minutes) 分前" }
@@ -123,7 +220,9 @@ enum Format {
 
     /// 123456789 -> "123 MB"（ダウンロード容量・空き容量表示用）
     static func fileSize(_ bytes: Int64) -> String {
-        byteFormatter.string(fromByteCount: bytes)
+        byteFormatter.locale = Locale(
+            identifier: Settings.isEnglish ? "en_US" : "ja_JP")
+        return byteFormatter.string(fromByteCount: bytes)
     }
 
     /// 再生位置表示用（Double 秒）

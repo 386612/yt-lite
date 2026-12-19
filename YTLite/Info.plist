@@ -68,6 +68,8 @@
 	<string>音声検索にマイクを使用します。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>音声検索の文字起こしに使用します。</string>
+	<key>NSSiriUsageDescription</key>
+	<string>SiriからMusicの再生操作に使用します。</string>
 	<key>UIUserInterfaceStyle</key>
 	<string>Automatic</string>
 </dict>

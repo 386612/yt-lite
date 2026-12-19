@@ -80,18 +80,18 @@ struct InnerTubeData {
         var errorDescription: String? {
             switch self {
             case .network(let message):
-                return "通信エラー: \(message)"
+                return Lf("通信エラー: %@", "\(message)")
             case .http(let code, let message):
                 if let message, !message.isEmpty {
-                    return "取得に失敗しました (\(code)): \(message)"
+                    return Lf("取得に失敗しました (%@): %@", "\(code)", "\(message)")
                 }
-                return "取得に失敗しました (HTTP \(code))"
+                return Lf("取得に失敗しました (HTTP %@)", "\(code)")
             case .badResponse:
-                return "応答を読み取れませんでした。YouTube側の仕様変更の可能性があります。"
+                return L("応答を読み取れませんでした。YouTube側の仕様変更の可能性があります。")
             case .loginRequired:
-                return "ログインが必要です。マイページからログインしてください。"
+                return L("ログインが必要です。マイページからログインしてください。")
             case .notificationsUnavailable:
-                return "通知を取得できませんでした"
+                return L("通知を取得できませんでした")
             }
         }
     }
@@ -1104,7 +1104,7 @@ enum ITParse {
                     avatarURL: smallAvatarURL(imageURL(avatarNode)),
                     bannerURL: nil,
                     subscriberText: text(header["subtitle"]).map {
-                        "チャンネル登録者数 \($0)人"
+                        Lf("チャンネル登録者数 %@人", "\($0)")
                     }
                 )
             }
@@ -1215,7 +1215,7 @@ enum ITParse {
         guard let pivot = dict(findValue(in: json,
                                          key: "pivotButtonViewModel"))
         else { return nil }
-        let title = text(pivot["soundAttributionTitle"]) ?? "オリジナル音源"
+        let title = text(pivot["soundAttributionTitle"]) ?? L("オリジナル音源")
         var continuation: String?
         walk(json["engagementPanels"]) { d in
             guard continuation == nil,
@@ -2055,8 +2055,8 @@ extension InnerTubeData {
         if let json = try? await post("account/account_menu", body: [:],
                                       authenticated: true) {
             let info = ITParse.account(in: json)
-            debug.append("menu: 名前\(info?.name.isEmpty == false ? "有" : "無")"
-                         + " アイコン\(info?.avatarURL != nil ? "有" : "無")"
+            debug.append(Lf("menu: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
+                         + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
                          + " keys=[\(json.keys.sorted().joined(separator: ","))]")
             if let info, info.avatarURL != nil {
                 Settings.accountDebug = debug.joined(separator: " / ")
@@ -2075,7 +2075,7 @@ extension InnerTubeData {
                 return info
             }
         } else {
-            debug.append("menu: 取得失敗")
+            debug.append(L("menu: 取得失敗"))
         }
         // 2) guide（認証あり）
         if let info = await accountFromGuide(debug: &debug) {
@@ -2088,12 +2088,12 @@ extension InnerTubeData {
 
     private func accountFromGuide(debug: inout [String]) async -> AccountInfo? {
         guard let json = try? await post("guide", body: [:], authenticated: true) else {
-            debug.append("guide: 取得失敗")
+            debug.append(L("guide: 取得失敗"))
             return nil
         }
         let info = ITParse.account(in: json)
-        debug.append("guide: 名前\(info?.name.isEmpty == false ? "有" : "無")"
-                     + " アイコン\(info?.avatarURL != nil ? "有" : "無")"
+        debug.append(Lf("guide: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
+                     + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
                      + " keys=[\(json.keys.sorted().joined(separator: ","))]")
         return info
     }
@@ -2504,7 +2504,7 @@ extension ITParse {
             ?? largestThumbnail(in: json)
         guard !name.isEmpty || avatar != nil else { return nil }
         return AccountInfo(
-            name: name.isEmpty ? "アカウント" : name,
+            name: name.isEmpty ? L("アカウント") : name,
             handle: text(header["channelHandle"]) ?? findText(in: header, key: "channelHandle"),
             avatarURL: avatar
         )

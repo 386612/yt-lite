@@ -9,7 +9,7 @@ import WebKit
 struct CookieLoginView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.ytLiquidGlass) private var liquidGlass
-    @State private var status = "Googleアカウントでログインしてください。"
+    @State private var status = L("Googleアカウントでログインしてください。")
     @State private var blocked = false
     /// 取得したCookie文字列を受け取る
     var onSuccess: (String) -> Void
@@ -23,18 +23,18 @@ struct CookieLoginView: View {
                 }
                 Divider()
                 Text(blocked
-                     ? "この画面ではログインがブロックされました。設定画面の貼り付け方式（PCブラウザのCookie）を使ってください。"
+                     ? L("この画面ではログインがブロックされました。設定画面の貼り付け方式（PCブラウザのCookie）を使ってください。")
                      : status)
                     .font(.caption)
                     .foregroundColor(blocked ? .red : .gray)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
             }
-            .navigationTitle("Cookieログイン")
+            .navigationTitle(LK("Cookieログイン"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("キャンセル") { dismiss() }
+                    Button(L("キャンセル")) { dismiss() }
                 }
                 .ytToolbarGlass(liquidGlass)
             }
@@ -110,13 +110,13 @@ private struct CookieLoginWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView,
                      didFail navigation: WKNavigation!,
                      withError error: Error) {
-            status.wrappedValue = "読み込みに失敗しました: \(error.localizedDescription)"
+            status.wrappedValue = Lf("読み込みに失敗しました: %@", "\(error.localizedDescription)")
         }
 
         func webView(_ webView: WKWebView,
                      didFailProvisionalNavigation navigation: WKNavigation!,
                      withError error: Error) {
-            status.wrappedValue = "読み込みに失敗しました: \(error.localizedDescription)"
+            status.wrappedValue = Lf("読み込みに失敗しました: %@", "\(error.localizedDescription)")
         }
 
         /// youtube.comに戻ったらCookieを確認し、SAPISIDがあれば取得完了。
@@ -133,7 +133,7 @@ private struct CookieLoginWebView: UIViewRepresentable {
                 }
                 guard hasSAPISID else {
                     self.status.wrappedValue =
-                        "ログインが完了すると自動で取得します。"
+                        L("ログインが完了すると自動で取得します。")
                     return
                 }
                 self.captured = true
@@ -146,7 +146,7 @@ private struct CookieLoginWebView: UIViewRepresentable {
                     seen.insert(cookie.name)
                     pairs.append("\(cookie.name)=\(cookie.value)")
                 }
-                self.status.wrappedValue = "Cookieを取得しました。"
+                self.status.wrappedValue = L("Cookieを取得しました。")
                 self.onSuccess(pairs.joined(separator: "; "))
             }
         }

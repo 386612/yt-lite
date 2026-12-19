@@ -11,11 +11,11 @@ enum SponsorBlock {
 
         var label: String {
             switch category {
-            case "sponsor": return "スポンサー"
-            case "selfpromo": return "自己宣伝"
-            case "interaction": return "登録・いいね誘導"
-            case "intro": return "イントロ"
-            case "outro": return "アウトロ"
+            case "sponsor": return L("スポンサー")
+            case "selfpromo": return L("自己宣伝")
+            case "interaction": return L("登録・いいね誘導")
+            case "intro": return L("イントロ")
+            case "outro": return L("アウトロ")
             default: return category
             }
         }

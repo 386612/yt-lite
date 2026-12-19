@@ -27,13 +27,13 @@ enum OAuth {
         var errorDescription: String? {
             switch self {
             case .network(let message):
-                return "通信エラー: \(message)"
+                return Lf("通信エラー: %@", "\(message)")
             case .server(let message):
-                return "ログインに失敗しました: \(message)"
+                return Lf("ログインに失敗しました: %@", "\(message)")
             case .expired:
-                return "コードの有効期限が切れました。もう一度お試しください。"
+                return L("コードの有効期限が切れました。もう一度お試しください。")
             case .denied:
-                return "ログインが拒否されました。"
+                return L("ログインが拒否されました。")
             }
         }
     }
@@ -66,7 +66,7 @@ enum OAuth {
             ])
         guard let deviceCode = json["device_code"] as? String,
               let userCode = json["user_code"] as? String else {
-            throw OAuthError.server("コードを取得できませんでした。")
+            throw OAuthError.server(L("コードを取得できませんでした。"))
         }
         return DeviceCode(
             deviceCode: deviceCode,
@@ -113,7 +113,7 @@ enum OAuth {
             default:
                 let message = (json["error_description"] as? String)
                     ?? (json["error"] as? String)
-                    ?? "不明なエラー (HTTP \(status))"
+                    ?? Lf("不明なエラー (HTTP %@)", "\(status)")
                 throw OAuthError.server(message)
             }
         }
@@ -130,12 +130,12 @@ enum OAuth {
 
     /// 診断表示用の一行（トークン自体は出さない）
     static var diagnostic: String {
-        if !isLoggedIn { return "未ログイン" }
+        if !isLoggedIn { return L("未ログイン") }
         let remain = Int(Settings.oauthTokenExpiry.timeIntervalSinceNow / 60)
-        var text = remain > 0 ? "ログイン済み（トークン残り約\(remain)分）"
-                              : "ログイン済み（トークン期限切れ）"
+        var text = remain > 0 ? Lf("ログイン済み（トークン残り約%@分）", "\(remain)")
+                              : L("ログイン済み（トークン期限切れ）")
         if let lastRefreshError {
-            text += " / 更新失敗: \(lastRefreshError)"
+            text += Lf(" / 更新失敗: %@", "\(lastRefreshError)")
         }
         return text
     }
@@ -230,7 +230,7 @@ enum OAuth {
                                     fields: [String: String]) async throws
         -> (json: [String: Any], status: Int) {
         guard let endpoint = URL(string: url) else {
-            throw OAuthError.server("URLが不正です。")
+            throw OAuthError.server(L("URLが不正です。"))
         }
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"

@@ -467,7 +467,7 @@ struct SubscribeButton: View {
                     Image(systemName: "bell")
                         .font(.footnote)
                 }
-                Text(isSubscribed ? "登録済み" : "チャンネル登録")
+                Text(isSubscribed ? L("登録済み") : L("チャンネル登録"))
                     .font(.footnote.bold())
                 if isSubscribed {
                     Image(systemName: "chevron.down")

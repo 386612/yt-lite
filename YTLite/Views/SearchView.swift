@@ -63,7 +63,7 @@ struct SearchView: View {
         VStack(spacing: 0) {
             searchBar
             if voice.isRecording {
-                Text(voice.transcript.isEmpty ? "聞き取り中…" : voice.transcript)
+                Text(voice.transcript.isEmpty ? L("聞き取り中…") : voice.transcript)
                     .font(.subheadline)
                     .foregroundColor(.red)
                     .padding(.vertical, 6)
@@ -79,7 +79,7 @@ struct SearchView: View {
                     Button {
                         showFilters = true
                     } label: {
-                        Label(hasActiveFilter ? "フィルタ（適用中）" : "フィルタ",
+                        Label(hasActiveFilter ? L("フィルタ（適用中）") : L("フィルタ"),
                               systemImage: "slider.horizontal.3")
                             .font(.subheadline.bold())
                             .foregroundColor(YTColor.primaryText)
@@ -127,7 +127,7 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(YTColor.secondaryText)
-                TextField("YouTubeを検索", text: $query)
+                TextField(LK("YouTubeを検索"), text: $query)
                     .foregroundColor(YTColor.primaryText)
                     .submitLabel(.search)
                     .focused($fieldFocused)
@@ -183,7 +183,7 @@ struct SearchView: View {
         } else if hasSearched {
             if results.isEmpty {
                 Spacer()
-                Text("結果が見つかりませんでした")
+                Text(verbatim: L("結果が見つかりませんでした"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                 Spacer()
@@ -298,68 +298,68 @@ struct SearchView: View {
     private var filterSheet: some View {
         NavigationStack {
             List {
-                Section("アップロード日") {
-                    filterRow(title: "指定なし", selected: uploadFilter == nil) {
+                Section(LK("アップロード日")) {
+                    filterRow(title: L("指定なし"), selected: uploadFilter == nil) {
                         uploadFilter = nil
                     }
-                    filterRow(title: "今日", selected: uploadFilter == 2) { uploadFilter = 2 }
-                    filterRow(title: "今週", selected: uploadFilter == 3) { uploadFilter = 3 }
-                    filterRow(title: "今月", selected: uploadFilter == 4) { uploadFilter = 4 }
-                    filterRow(title: "今年", selected: uploadFilter == 5) { uploadFilter = 5 }
+                    filterRow(title: L("今日"), selected: uploadFilter == 2) { uploadFilter = 2 }
+                    filterRow(title: L("今週"), selected: uploadFilter == 3) { uploadFilter = 3 }
+                    filterRow(title: L("今月"), selected: uploadFilter == 4) { uploadFilter = 4 }
+                    filterRow(title: L("今年"), selected: uploadFilter == 5) { uploadFilter = 5 }
                 }
-                Section("タイプ") {
-                    filterRow(title: "指定なし", selected: typeFilter == nil && !liveOnly) {
+                Section(LK("タイプ")) {
+                    filterRow(title: L("指定なし"), selected: typeFilter == nil && !liveOnly) {
                         typeFilter = nil
                         liveOnly = false
                     }
-                    filterRow(title: "動画", selected: typeFilter == 1) {
+                    filterRow(title: L("動画"), selected: typeFilter == 1) {
                         typeFilter = 1
                         liveOnly = false
                     }
-                    filterRow(title: "チャンネル", selected: typeFilter == 2) {
+                    filterRow(title: L("チャンネル"), selected: typeFilter == 2) {
                         typeFilter = 2
                         liveOnly = false
                     }
-                    filterRow(title: "再生リスト", selected: typeFilter == 3) {
+                    filterRow(title: L("再生リスト"), selected: typeFilter == 3) {
                         typeFilter = 3
                         liveOnly = false
                     }
-                    filterRow(title: "ライブ配信中", selected: liveOnly) {
+                    filterRow(title: L("ライブ配信中"), selected: liveOnly) {
                         liveOnly = true
                         typeFilter = nil
                     }
                 }
-                Section("長さ") {
-                    filterRow(title: "指定なし", selected: durationFilter == nil) {
+                Section(LK("長さ")) {
+                    filterRow(title: L("指定なし"), selected: durationFilter == nil) {
                         durationFilter = nil
                     }
-                    filterRow(title: "4分未満", selected: durationFilter == 2) {
+                    filterRow(title: L("4分未満"), selected: durationFilter == 2) {
                         durationFilter = 2
                     }
-                    filterRow(title: "20分超", selected: durationFilter == 3) {
+                    filterRow(title: L("20分超"), selected: durationFilter == 3) {
                         durationFilter = 3
                     }
                 }
-                Section("並び替え") {
-                    filterRow(title: "関連度", selected: sortOrder == nil) { sortOrder = nil }
-                    filterRow(title: "アップロード日", selected: sortOrder == "EgISAhAB") {
+                Section(LK("並び替え")) {
+                    filterRow(title: L("関連度"), selected: sortOrder == nil) { sortOrder = nil }
+                    filterRow(title: L("アップロード日"), selected: sortOrder == "EgISAhAB") {
                         sortOrder = "EgISAhAB"
                     }
-                    filterRow(title: "再生回数", selected: sortOrder == "EgISAhAC") {
+                    filterRow(title: L("再生回数"), selected: sortOrder == "EgISAhAC") {
                         sortOrder = "EgISAhAC"
                     }
-                    filterRow(title: "評価", selected: sortOrder == "EgISAhAD") {
+                    filterRow(title: L("評価"), selected: sortOrder == "EgISAhAD") {
                         sortOrder = "EgISAhAD"
                     }
                 }
             }
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
-            .navigationTitle("検索フィルタ")
+            .navigationTitle(LK("検索フィルタ"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("適用") {
+                    Button(L("適用")) {
                         showFilters = false
                         Task { await runSearch(query) }
                     }

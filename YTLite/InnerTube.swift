@@ -17,11 +17,11 @@ enum InnerTube {
         var errorDescription: String? {
             switch self {
             case .notPlayable(let reason):
-                return "再生できません: \(reason)"
+                return Lf("再生できません: %@", "\(reason)")
             case .noStream:
-                return "再生可能なストリームが見つかりませんでした。"
+                return L("再生可能なストリームが見つかりませんでした。")
             case .network(let message):
-                return "通信エラー: \(message)"
+                return Lf("通信エラー: %@", "\(message)")
             case .diagnostic(let text):
                 return text
             }
@@ -51,6 +51,13 @@ enum InnerTube {
         /// AVPlayerが長さを約2倍に誤認して後半を無音で
         /// 再生し続けることがあるため、表示・終端の補正に使う
         var expectedDuration: Double? = nil
+        /// HDR再生候補（adaptiveFormatsのAV1 10bit映像のみ形式）。
+        /// urlは映像、hdrAudioURLは合成するAAC音声のみ形式。
+        /// HLS内のHDR variantはVP9.2のみでAVPlayer再生不可のため、
+        /// HDRはこの映像+音声をアプリ側で合成して再生する
+        var hdrAudioURL: URL? = nil
+        var hdrHeight: Int? = nil
+        var hdrLabel: String? = nil
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -93,9 +100,9 @@ enum InnerTube {
         var error: Error? = nil
         /// 候補解決の所要時間診断（再生開始が遅い時の切り分け用）
         var timing: String = ""
-        /// HDR診断（成功したplayer応答のadaptiveFormats内訳。
-        /// 追加リクエストなしで、統計情報と設定に表示する）
-        var hdrDiagnostic: String = ""
+        /// HDR再生候補（AV1映像+AAC音声、高さ降順）。
+        /// 成功したplayer応答から追加通信なしで抜く
+        var hdrCandidates: [StreamCandidate] = []
     }
 
     // MARK: - botフラグ悪化防止（クールダウン）
@@ -179,9 +186,9 @@ enum InnerTube {
         let cooldown = cooldownRemainingMinutes
         if cooldown > 0 {
             resolution.error = ResolveError.diagnostic(
-                "再生できません\n診断: bot判定のためクールダウン中"
-                + "（あと約\(cooldown)分playerリクエストを停止）\n"
-                + "フラグが解けるまで待つか、回線を変えてください。")
+                L("再生できません\n診断: bot判定のためクールダウン中")
+                + Lf("（あと約%@分playerリクエストを停止）\n", "\(cooldown)")
+                + L("フラグが解けるまで待つか、回線を変えてください。"))
             return resolution
         }
         // 候補は逐次に試し、1本目で成功したら他を叩かない。
@@ -236,7 +243,7 @@ enum InnerTube {
                         continue
                     }
                     var okDiag = diag
-                    okDiag.detail = "ストリーム取得OK"
+                    okDiag.detail = L("ストリーム取得OK")
                     diags.append(okDiag)
                     if collectInfo, pair.0 == .visionOS,
                        resolution.info == nil {
@@ -245,9 +252,11 @@ enum InnerTube {
                     if resolution.tracking == nil {
                         resolution.tracking = parsePlaybackTracking(json)
                     }
-                    if resolution.hdrDiagnostic.isEmpty {
-                        resolution.hdrDiagnostic = hdrDiagnostic(
-                            from: json, source: key)
+                    if !audioOnly, resolution.hdrCandidates.isEmpty {
+                        resolution.hdrCandidates = hdrCandidates(
+                            from: json,
+                            userAgent: pair.0.userAgent,
+                            gvsPoToken: gvsPoToken)
                     }
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
@@ -263,6 +272,12 @@ enum InnerTube {
                        let token = await gvsMintTask.value {
                         resolution.candidates[resolution.candidates.count - 1]
                             .gvsPoToken = token
+                        for index in resolution.hdrCandidates.indices
+                        where resolution.hdrCandidates[index]
+                            .gvsPoToken == nil {
+                            resolution.hdrCandidates[index]
+                                .gvsPoToken = token
+                        }
                     }
                     return
                 } catch let failure as AttemptFailure {
@@ -289,7 +304,7 @@ enum InnerTube {
             : nil
         if Settings.poTokenEnabled, contentPoToken == nil {
             diags.append(AttemptDiag(
-                label: "PO Token", detail: "生成失敗のため無しで開始"))
+                label: "PO Token", detail: L("生成失敗のため無しで開始")))
         }
         // GVS用トークンはplayerリクエストの往復と並行して発行する
         // （成功後に直列で発行すると再生開始がその分遅れる）
@@ -337,14 +352,14 @@ enum InnerTube {
             }
         }
         if resolution.candidates.isEmpty {
-            var lines = ["再生できません", "診断: \(OAuth.diagnostic)"]
+            var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
             lines.append(contentsOf: diags.map(\.line))
             // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
             if Settings.cooldownEnabled,
                diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
                 let minutes = startCooldown()
-                lines.append("bot判定のため、\(minutes)分間"
-                             + "playerリクエストを停止します。")
+                lines.append(Lf("bot判定のため、%@分間", "\(minutes)")
+                             + L("playerリクエストを停止します。"))
             }
             let authFailed = diags.contains {
                 $0.label.contains("(認証)")
@@ -352,9 +367,9 @@ enum InnerTube {
                         || $0.detail.contains("トークン取得失敗"))
             }
             if authFailed || OAuth.lastRefreshError != nil {
-                lines.append("ログインが無効な可能性があります。設定から再ログインしてください。")
+                lines.append(L("ログインが無効な可能性があります。設定から再ログインしてください。"))
             } else if !loggedIn {
-                lines.append("未ログインです。ログインすると再生できる場合があります。")
+                lines.append(L("未ログインです。ログインすると再生できる場合があります。"))
             }
             resolution.error = ResolveError.diagnostic(
                 lines.joined(separator: "\n"))
@@ -372,8 +387,8 @@ enum InnerTube {
         case cookie
         var label: String {
             switch self {
-            case .guest: return "ゲスト"
-            case .oauth: return "認証"
+            case .guest: return L("ゲスト")
+            case .oauth: return L("認証")
             case .cookie: return "Cookie"
             }
         }
@@ -798,12 +813,12 @@ enum InnerTube {
             authApplied = await Auth.applyAsync(
                 to: &request, forceRefresh: retriedAfterRefresh)
             if !authApplied {
-                diag.detail = "トークン取得失敗（ゲスト扱い）"
+                diag.detail = L("トークン取得失敗（ゲスト扱い）")
             }
         case .cookie:
             authApplied = Auth.applyCookie(to: &request)
             if !authApplied {
-                diag.detail = "CookieにSAPISIDが無い（ゲスト扱い）"
+                diag.detail = L("CookieにSAPISIDが無い（ゲスト扱い）")
             }
         }
         // visitorData はゲスト時のみ付ける。認証付きにゲスト由来の
@@ -874,11 +889,11 @@ enum InnerTube {
             throw AttemptFailure(diag: diag, resolveError: .network(message))
         }
         guard let json else {
-            diag.detail = "応答がJSONでない"
+            diag.detail = L("応答がJSONでない")
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
         diag.detail = (diag.detail.isEmpty ? "" : diag.detail + " ")
-            + String(format: "%.2f秒", Date().timeIntervalSince(fetchStart))
+            + String(format: L("%.2f秒"), Date().timeIntervalSince(fetchStart))
         return (json, diag)
     }
 
@@ -929,7 +944,7 @@ enum InnerTube {
 
         guard let streaming = json["streamingData"] as? [String: Any] else {
             var failureDiag = diag
-            failureDiag.detail = "streamingData無し"
+            failureDiag.detail = L("streamingData無し")
             throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
         }
 
@@ -996,7 +1011,7 @@ enum InnerTube {
 
         var failureDiag = diag
         failureDiag.detail = streaming["dashManifestUrl"] != nil
-            ? "DASHのみ（AVPlayer不可）" : "平文URL形式無し"
+            ? L("DASHのみ（AVPlayer不可）") : L("平文URL形式無し")
         throw AttemptFailure(diag: failureDiag, resolveError: .noStream)
     }
 
@@ -1015,7 +1030,7 @@ enum InnerTube {
         var baseURL: URL
         var isAutoGenerated: Bool
         var id: String { languageCode + (isAutoGenerated ? ".asr" : "") }
-        var label: String { isAutoGenerated ? "\(name)（自動生成）" : name }
+        var label: String { isAutoGenerated ? Lf("%@（自動生成）", "\(name)") : name }
     }
 
     struct PlaybackInfo {
@@ -1026,140 +1041,67 @@ enum InnerTube {
         var premiereDate: Date? = nil
     }
 
-    /// HDR診断用に、成功したplayer応答のadaptiveFormatsを要約する。
-    /// 再生候補に使っていない形式も含め、元動画にPQ/HLG形式が
-    /// あるかと、その色情報（colorInfo）を追加通信なしで確認する。
-    /// URL・トークン類は含めない
-    private static func hdrDiagnostic(from json: [String: Any],
-                                      source: String) -> String {
-        guard let streaming = json["streamingData"] as? [String: Any] else {
-            return "\(source): streamingDataなし"
+    /// HDR再生候補を抜く。映像はadaptiveFormatsの
+    /// video/mp4・av01・PQ/HLG（colorInfoの伝達関数）・平文URL
+    /// のみ（VP9.2はAVPlayer再生不可、webmも不可）。
+    /// 音声は最高ビットレートのaudio/mp4（AAC）を全候補で共用。
+    /// ライブは対象外。高さごとに最高ビットレート1件へ絞る
+    private static func hdrCandidates(
+        from json: [String: Any], userAgent: String,
+        gvsPoToken: String?) -> [StreamCandidate] {
+        if let details = json["videoDetails"] as? [String: Any],
+           (details["isLive"] as? Bool) == true {
+            return []
         }
-        let hasHLS = streaming["hlsManifestUrl"] is String
-        let hasDASH = streaming["dashManifestUrl"] is String
-        var parts = ["\(source): HLS\(hasHLS ? "あり" : "なし")"
-                     + " / DASH\(hasDASH ? "あり" : "なし")"]
-        guard let adaptive = streaming["adaptiveFormats"]
-                as? [[String: Any]] else {
-            parts.append("adaptiveFormatsなし")
-            return parts.joined(separator: " / ")
+        guard let streaming = json["streamingData"] as? [String: Any],
+              let adaptive = streaming["adaptiveFormats"]
+                  as? [[String: Any]] else { return [] }
+        func bitrate(_ format: [String: Any]) -> Int {
+            (format["bitrate"] as? Int)
+                ?? (format["averageBitrate"] as? Int) ?? 0
         }
-
-        func text(_ value: Any?) -> String? {
-            if let value = value as? String, !value.isEmpty {
-                return value
+        guard let audio = adaptive.filter({
+            (($0["mimeType"] as? String) ?? "").hasPrefix("audio/mp4")
+                && $0["url"] is String
+        }).max(by: { bitrate($0) < bitrate($1) }),
+              let audioURLText = audio["url"] as? String,
+              let audioURL = URL(string: audioURLText)
+        else { return [] }
+        var bestByHeight: [Int: StreamCandidate] = [:]
+        var bestBitrate: [Int: Int] = [:]
+        for format in adaptive {
+            let mime = (format["mimeType"] as? String) ?? ""
+            guard mime.hasPrefix("video/mp4"),
+                  mime.contains("av01"),
+                  let height = format["height"] as? Int, height > 0,
+                  let urlText = format["url"] as? String,
+                  let url = URL(string: urlText) else { continue }
+            let transfer = (((format["colorInfo"]
+                as? [String: Any])?["transferCharacteristics"]
+                as? String) ?? "").uppercased()
+            let label: String
+            if transfer.contains("2084") {
+                label = "PQ"
+            } else if transfer.contains("B67")
+                        || transfer.contains("HLG") {
+                label = "HLG"
+            } else {
+                continue
             }
-            if let value = value as? NSNumber {
-                return value.stringValue
-            }
-            return nil
+            let rate = bitrate(format)
+            guard rate > (bestBitrate[height] ?? 0) else { continue }
+            bestBitrate[height] = rate
+            bestByHeight[height] = StreamCandidate(
+                url: url, userAgent: userAgent,
+                gvsPoToken: gvsPoToken,
+                expectedDuration: expectedDuration(
+                    from: json, format: format, url: url),
+                hdrAudioURL: audioURL, hdrHeight: height,
+                hdrLabel: label)
         }
-        func integer(_ value: Any?) -> Int {
-            if let value = value as? Int { return value }
-            if let value = value as? Double { return Int(value) }
-            return Int(text(value) ?? "") ?? 0
+        return bestByHeight.values.sorted {
+            ($0.hdrHeight ?? 0) > ($1.hdrHeight ?? 0)
         }
-        func colorInfo(_ format: [String: Any]) -> [String: Any] {
-            format["colorInfo"] as? [String: Any] ?? [:]
-        }
-        func transfer(_ format: [String: Any]) -> String {
-            (text(colorInfo(format)["transferCharacteristics"]) ?? "")
-                .uppercased()
-        }
-        func hdrLabel(_ format: [String: Any]) -> String? {
-            let value = transfer(format)
-            if value.contains("2084") { return "PQ" }
-            if value.contains("B67") || value.contains("HLG") {
-                return "HLG"
-            }
-            let quality = (text(format["qualityLabel"]) ?? "")
-                .uppercased()
-            return quality.contains("HDR") ? "HDRその他" : nil
-        }
-        func codecLabel(_ format: [String: Any]) -> String {
-            let mime = text(format["mimeType"]) ?? ""
-            var codec = ""
-            if let range = mime.range(of: "codecs=\"") {
-                codec = String(mime[range.upperBound...]
-                    .prefix { $0 != "\"" && $0 != "," })
-            } else if let range = mime.range(of: "codecs=") {
-                codec = String(mime[range.upperBound...]
-                    .prefix { $0 != ";" && $0 != "," })
-            }
-            let fields = codec.split(separator: ".").map(String.init)
-            guard let family = fields.first, !family.isEmpty else {
-                return mime.hasPrefix("video/mp4") ? "mp4"
-                    : mime.hasPrefix("video/webm") ? "webm" : "不明"
-            }
-            if family == "vp09", fields.count > 1 {
-                return "vp09.\(fields[1])"
-            }
-            if family == "av01", fields.count > 3,
-               Int(fields[3]) != nil {
-                return "av01(\(fields[3])bit)"
-            }
-            return family
-        }
-
-        let videos = adaptive.filter {
-            (text($0["mimeType"]) ?? "").hasPrefix("video/")
-        }
-        parts.append("adaptive映像\(videos.count)件")
-        let hdrVideos = videos.filter { hdrLabel($0) != nil }
-        if hdrVideos.isEmpty {
-            parts.append("HDR形式なし")
-        } else {
-            parts.append("HDR\(hdrVideos.count)件")
-            for label in ["PQ", "HLG", "HDRその他"] {
-                let group = hdrVideos.filter { hdrLabel($0) == label }
-                guard !group.isEmpty else { continue }
-                let heights = Array(Set(group.map {
-                    integer($0["height"])
-                }.filter { $0 > 0 })).sorted()
-                let heightText: String
-                if let first = heights.first, let last = heights.last {
-                    heightText = first == last
-                        ? "\(last)p" : "\(first)〜\(last)p"
-                } else {
-                    heightText = "解像度不明"
-                }
-                var codecCounts: [String: Int] = [:]
-                for format in group {
-                    codecCounts[codecLabel(format), default: 0] += 1
-                }
-                let codecs = codecCounts.keys.sorted().map {
-                    "\($0)×\(codecCounts[$0] ?? 0)"
-                }.joined(separator: ", ")
-                parts.append("\(label) \(heightText) \(codecs)")
-            }
-        }
-
-        func shortened(_ value: String?, prefixes: [String]) -> String? {
-            guard var value else { return nil }
-            for prefix in prefixes where value.hasPrefix(prefix) {
-                value = String(value.dropFirst(prefix.count))
-                break
-            }
-            return value.isEmpty ? nil : value
-        }
-        let colors = Array(Set(videos.compactMap {
-            format -> String? in
-            let info = colorInfo(format)
-            let values = [
-                shortened(text(info["primaries"]),
-                          prefixes: ["COLOR_PRIMARIES_"]),
-                shortened(text(info["transferCharacteristics"]),
-                          prefixes: ["COLOR_TRANSFER_CHARACTERISTICS_"]),
-                shortened(text(info["matrixCoefficients"]),
-                          prefixes: ["COLOR_MATRIX_COEFFICIENTS_"]),
-            ].compactMap { $0 }
-            return values.isEmpty ? nil : values.joined(separator: "/")
-        })).sorted()
-        if !colors.isEmpty {
-            parts.append("colorInfo: "
-                         + colors.joined(separator: ", "))
-        }
-        return parts.joined(separator: " / ")
     }
 
     private static func parsePlaybackInfo(_ json: [String: Any]) -> PlaybackInfo {

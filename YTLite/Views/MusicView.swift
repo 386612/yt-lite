@@ -1012,11 +1012,11 @@ struct MusicView: View {
         } else if shelves.isEmpty {
             Spacer()
             VStack(spacing: 12) {
-                Text(homeError ?? "取得できませんでした")
+                Text(homeError ?? L("取得できませんでした"))
                     .font(.footnote).foregroundColor(.gray)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
-                Button("再試行") { Task { await loadHome() } }
+                Button(L("再試行")) { Task { await loadHome() } }
                     .font(.subheadline.bold()).foregroundColor(.black)
                     .padding(.horizontal, 18).padding(.vertical, 10)
                     .background(Color.white).cornerRadius(20)
@@ -1108,16 +1108,16 @@ struct MusicView: View {
         let hour = Calendar.current.component(.hour, from: Date())
         let greeting: String
         switch hour {
-        case 5..<11: greeting = "おはよう"
-        case 11..<17: greeting = "こんにちは"
-        default: greeting = "こんばんは"
+        case 5..<11: greeting = L("おはよう")
+        case 11..<17: greeting = L("こんにちは")
+        default: greeting = L("こんばんは")
         }
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(greeting)
                     .font(.title2.bold())
                     .foregroundColor(.white)
-                Text("今日は何を聴く？")
+                Text(verbatim: L("今日は何を聴く？"))
                     .font(.subheadline)
                     .foregroundColor(.gray)
             }
@@ -1128,7 +1128,7 @@ struct MusicView: View {
                     shuffleOn = false
                     playQueue(homeSongs.shuffled(), startAt: 0)
                 } label: {
-                    Label("シャッフル再生", systemImage: "shuffle")
+                    Label(L("シャッフル再生"), systemImage: "shuffle")
                         .font(.subheadline.bold())
                         .foregroundColor(.black)
                         .padding(.horizontal, 14)
@@ -1145,7 +1145,7 @@ struct MusicView: View {
     private var quickPicksSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Text("クイックピック")
+                Text(verbatim: L("クイックピック"))
                     .font(.title3.bold())
                 Spacer()
                 Button {
@@ -1183,10 +1183,10 @@ struct MusicView: View {
     private var myPlaylistsShelf: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("自分のプレイリスト")
+                Text(verbatim: L("自分のプレイリスト"))
                     .font(.title3.bold())
                 Spacer()
-                Button("すべて見る") {
+                Button(L("すべて見る")) {
                     tab = 2
                     Task { await loadLibrary() }
                 }
@@ -1277,12 +1277,12 @@ struct MusicView: View {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading,
                                    spacing: 2) {
-                                Text(shelf.title)
+                                Text(verbatim: L(shelf.title))
                                     .font(.title3.bold())
                                     .lineLimit(2)
                                     .multilineTextAlignment(
                                         .leading)
-                                Text("\(items.count)件")
+                                Text(verbatim: Lf("%@件", "\(items.count)"))
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
@@ -1297,10 +1297,10 @@ struct MusicView: View {
                     .buttonStyle(.plain)
                 } else {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(shelf.title)
+                        Text(verbatim: L(shelf.title))
                             .font(.title3.bold())
                             .lineLimit(2)
-                        Text("\(items.count)件")
+                        Text(verbatim: Lf("%@件", "\(items.count)"))
                             .font(.caption)
                             .foregroundColor(.gray)
                     }
@@ -1395,11 +1395,11 @@ struct MusicView: View {
                 } label: {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(spec.title)
+                            Text(verbatim: L(spec.title))
                                 .font(.title3.bold())
                                 .lineLimit(2)
                             if let shelf {
-                                Text("\(shelf.items.count)件")
+                                Text(verbatim: Lf("%@件", "\(shelf.items.count)"))
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
@@ -1460,7 +1460,7 @@ struct MusicView: View {
                     .contains(spec.title) {
                     HStack(spacing: 10) {
                         ProgressView().tint(.white)
-                        Text("読み込み中…")
+                        Text(verbatim: L("読み込み中…"))
                             .font(.footnote)
                             .foregroundColor(.gray)
                     }
@@ -1468,10 +1468,10 @@ struct MusicView: View {
                 } else {
                     HStack(spacing: 12) {
                         Text(extraShelfErrors[spec.title]
-                             ?? "取得できませんでした")
+                             ?? L("取得できませんでした"))
                             .font(.footnote)
                             .foregroundColor(.gray)
-                        Button("再試行") {
+                        Button(L("再試行")) {
                             Task {
                                 await loadExtraShelf(spec)
                             }
@@ -1532,7 +1532,7 @@ struct MusicView: View {
                                 .shadow(color: .black.opacity(0.6),
                                         radius: 2)
                                 .padding(6)
-                                .accessibilityLabel("キャッシュ済み")
+                                .accessibilityLabel(LK("キャッシュ済み"))
                         }
                     }
                 Text(item.title)
@@ -1562,7 +1562,7 @@ struct MusicView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundColor(.gray)
-                TextField("曲、アーティスト、アルバムを検索", text: $state.query)
+                TextField(LK("曲、アーティスト、アルバムを検索"), text: $state.query)
                     .foregroundColor(.white)
                     .submitLabel(.search)
                     .focused($searchFocused)
@@ -1617,17 +1617,17 @@ struct MusicView: View {
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
                     Spacer()
-                    Text(searchError ?? "曲名やアーティスト名で検索")
+                    Text(searchError ?? L("曲名やアーティスト名で検索"))
                         .font(.footnote).foregroundColor(.gray)
                     Spacer()
                 } else {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
-                                Text("最近の検索")
+                                Text(verbatim: L("最近の検索"))
                                     .font(.subheadline.bold())
                                 Spacer()
-                                Button("すべて削除") {
+                                Button(L("すべて削除")) {
                                     musicSearchHistory = []
                                     UserDefaults.standard.removeObject(
                                         forKey: Self.searchHistoryKey)
@@ -1780,7 +1780,7 @@ struct MusicView: View {
             }
             .buttonStyle(.plain)
             .disabled(index == 0)
-            .accessibilityLabel("上へ移動")
+            .accessibilityLabel(LK("上へ移動"))
             Button {
                 movePlaylist(id: id, by: 1)
             } label: {
@@ -1796,7 +1796,7 @@ struct MusicView: View {
             }
             .buttonStyle(.plain)
             .disabled(index == count - 1)
-            .accessibilityLabel("下へ移動")
+            .accessibilityLabel(LK("下へ移動"))
         }
     }
 
@@ -1878,8 +1878,8 @@ struct MusicView: View {
             Button {
                 openedList = MusicItem(
                     id: Self.cachedPlaylistID,
-                    title: "オフライン",
-                    subtitle: "\(musicCache.items.count)曲",
+                    title: L("オフライン"),
+                    subtitle: Lf("%@曲", "\(musicCache.items.count)"),
                     thumbnailURL: musicCache.items.first?
                         .thumbnailURL,
                     videoID: nil, browseID: nil)
@@ -1905,11 +1905,11 @@ struct MusicView: View {
                                 .padding(4)
                         }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("オフライン")
+                        Text(verbatim: L("オフライン"))
                             .font(.callout.bold())
                             .foregroundColor(.white)
                             .lineLimit(1)
-                        Text("\(musicCache.items.count)曲")
+                        Text(verbatim: Lf("%@曲", "\(musicCache.items.count)"))
                             .font(.footnote)
                             .foregroundColor(.gray)
                     }
@@ -1933,7 +1933,7 @@ struct MusicView: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("シャッフル再生")
+            .accessibilityLabel(LK("シャッフル再生"))
             // 上下シェブロンで1つ移動。端では押せない
             playlistMoveButtons(id: Self.cachedPlaylistID,
                                 index: index, count: count)
@@ -1959,8 +1959,8 @@ struct MusicView: View {
                 && libraryShelves.isEmpty
                 && musicCache.items.isEmpty {
                 Text(Settings.isLoggedIn
-                     ? "プレイリストがありません"
-                     : "ログインすると自分のプレイリストが表示されます")
+                     ? L("プレイリストがありません")
+                     : L("ログインすると自分のプレイリストが表示されます"))
                     .font(.footnote).foregroundColor(.gray)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
@@ -1976,7 +1976,7 @@ struct MusicView: View {
                     if !visibleMyPlaylists.isEmpty
                         || !musicCache.items.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text("プレイリスト")
+                            Text(verbatim: L("プレイリスト"))
                                 .font(.title3.bold())
                                 .padding(.horizontal, 14)
                                 .padding(.bottom, 6)
@@ -2036,7 +2036,7 @@ struct MusicView: View {
                                             .clipShape(Circle())
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("シャッフル再生")
+                                    .accessibilityLabel(LK("シャッフル再生"))
                                     // 上下シェブロンで1つ移動。
                                     // 端では押せない
                                     playlistMoveButtons(
@@ -2067,7 +2067,7 @@ struct MusicView: View {
                                 : nil)
                     }
                     if Settings.isLoggedIn, !Settings.hasCookies {
-                        Text("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です")
+                        Text(verbatim: L("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です"))
                             .font(.caption).foregroundColor(.gray)
                             .padding(.horizontal, 14)
                     }
@@ -2118,7 +2118,7 @@ struct MusicView: View {
                         .lineLimit(3)
                     if isCachedList || !list.subtitle.isEmpty {
                         Text(isCachedList
-                             ? "\(tracks.count)曲" : list.subtitle)
+                             ? Lf("%@曲", "\(tracks.count)") : list.subtitle)
                             .font(.caption).foregroundColor(.gray)
                             .lineLimit(2)
                     }
@@ -2127,7 +2127,7 @@ struct MusicView: View {
                             Button {
                                 playQueue(tracks, startAt: 0)
                             } label: {
-                                Label("再生", systemImage: "play.fill")
+                                Label(L("再生"), systemImage: "play.fill")
                                     .font(.subheadline.bold())
                                     .foregroundColor(.black)
                                     .padding(.horizontal, 16)
@@ -2161,8 +2161,8 @@ struct MusicView: View {
             } else if tracks.isEmpty {
                 Spacer()
                 Text(isCachedList
-                     ? "キャッシュ済みの曲がありません"
-                     : "曲を取得できませんでした")
+                     ? L("キャッシュ済みの曲がありません")
+                     : L("曲を取得できませんでした"))
                     .font(.footnote).foregroundColor(.gray)
                 Spacer()
             } else {
@@ -2241,7 +2241,7 @@ struct MusicView: View {
                         .font(.system(size: 11))
                         .foregroundColor(.gray)
                         .padding(.leading, -6)
-                        .accessibilityLabel("キャッシュ済み")
+                        .accessibilityLabel(LK("キャッシュ済み"))
                 }
             }
             .padding(.leading, 14)
@@ -2263,22 +2263,22 @@ struct MusicView: View {
             Button {
                 playNextInQueue(item)
             } label: {
-                Label("次に再生", systemImage: "text.line.first.and.arrowtriangle.forward")
+                Label(L("次に再生"), systemImage: "text.line.first.and.arrowtriangle.forward")
             }
             Button {
                 addToQueue(item)
             } label: {
-                Label("キューに追加", systemImage: "text.append")
+                Label(L("キューに追加"), systemImage: "text.append")
             }
             Button {
                 saveToWatchLater(item)
             } label: {
-                Label("後で見るに保存", systemImage: "clock")
+                Label(L("後で見るに保存"), systemImage: "clock")
             }
             Button {
                 saveTarget = item.asVideoItem
             } label: {
-                Label("再生リストに保存",
+                Label(L("再生リストに保存"),
                       systemImage: "list.bullet.rectangle")
             }
             if let playlistID {
@@ -2286,7 +2286,7 @@ struct MusicView: View {
                     removeFromPlaylist(item,
                                        playlistID: playlistID)
                 } label: {
-                    Label("このプレイリストから削除",
+                    Label(L("このプレイリストから削除"),
                           systemImage: "minus.circle")
                 }
                 .disabled(removingPlaylistTrackKeys.contains(
@@ -2298,16 +2298,16 @@ struct MusicView: View {
                 if musicCache.isCached(videoID) {
                     Button(role: .destructive) {
                         musicCache.delete(videoID: videoID)
-                        showToast("キャッシュを削除しました")
+                        showToast(L("キャッシュを削除しました"))
                     } label: {
-                        Label("キャッシュを削除",
+                        Label(L("キャッシュを削除"),
                               systemImage: "trash")
                     }
                 } else if musicCache.downloadingIDs
                     .contains(videoID) {
                     Button {
                     } label: {
-                        Label("キャッシュ中…",
+                        Label(L("キャッシュ中…"),
                               systemImage: "arrow.down.circle")
                     }
                     .disabled(true)
@@ -2315,7 +2315,7 @@ struct MusicView: View {
                     Button {
                         cacheManually(item)
                     } label: {
-                        Label("キャッシュに追加",
+                        Label(L("キャッシュに追加"),
                               systemImage: "arrow.down.circle")
                     }
                 }
@@ -2323,7 +2323,7 @@ struct MusicView: View {
             if let videoID = item.videoID,
                let url = URL(string: "https://music.youtube.com/watch?v=\(videoID)") {
                 ShareLink(item: url) {
-                    Label("共有", systemImage: "square.and.arrow.up")
+                    Label(L("共有"), systemImage: "square.and.arrow.up")
                 }
             }
         } label: {
@@ -2364,7 +2364,7 @@ struct MusicView: View {
                 ok = false
             }
             guard ok else {
-                showToast("プレイリストから削除できませんでした")
+                showToast(L("プレイリストから削除できませんでした"))
                 return
             }
             // 同じ曲が複数入っている場合は削除した1件分だけ
@@ -2384,7 +2384,7 @@ struct MusicView: View {
                 ownPlaylistTrackIDs[playlistID] = ids
                 persistOwnPlaylistTrackIDs()
             }
-            showToast("プレイリストから削除しました")
+            showToast(L("プレイリストから削除しました"))
         }
     }
 
@@ -2527,7 +2527,7 @@ struct MusicView: View {
                 }
                 Spacer()
                 HStack(spacing: 6) {
-                    Text("再生中").font(.subheadline.bold())
+                    Text(verbatim: L("再生中")).font(.subheadline.bold())
                     // 歌詞表示中は提供元名を横に出し、押すと
                     // 手動で提供元を変えられる。歌詞を出して
                     // いない時は同じ場所に波形の切替チップを出す
@@ -2709,10 +2709,10 @@ struct MusicView: View {
                 }
                 Menu {
                     ForEach([15, 30, 45, 60], id: \.self) { minutes in
-                        Button("\(minutes)分") { setSleepTimer(minutes) }
+                        Button(Lf("%@分", "\(minutes)")) { setSleepTimer(minutes) }
                     }
                     if sleepMinutes > 0 {
-                        Button("オフ", role: .destructive) {
+                        Button(L("オフ"), role: .destructive) {
                             setSleepTimer(0)
                         }
                     }
@@ -2720,7 +2720,7 @@ struct MusicView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "moon.zzz")
                         if sleepMinutes > 0 {
-                            Text("\(sleepMinutes)分").font(.caption)
+                            Text(verbatim: Lf("%@分", "\(sleepMinutes)")).font(.caption)
                         }
                     }
                     .foregroundColor(sleepMinutes > 0
@@ -2734,10 +2734,10 @@ struct MusicView: View {
                             player.setRate(rate)
                         } label: {
                             if player.rate == rate {
-                                Label(String(format: "%g倍", rate),
+                                Label(String(format: L("%g倍"), rate),
                                       systemImage: "checkmark")
                             } else {
-                                Text(String(format: "%g倍", rate))
+                                Text(String(format: L("%g倍"), rate))
                             }
                         }
                     }
@@ -2745,7 +2745,7 @@ struct MusicView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "gauge.with.dots.needle.50percent")
                         if player.rate != 1 {
-                            Text(String(format: "%g倍", player.rate))
+                            Text(String(format: L("%g倍"), player.rate))
                                 .font(.caption)
                         }
                     }
@@ -3117,9 +3117,9 @@ struct MusicView: View {
         let loading = lyricsLoadingID == track.id
         let label = lyricsCache[track.id]?.providerName
             ?? manualLyricsProviders[track.id]?.shortName
-            ?? (loading ? "取得中…"
+            ?? (loading ? L("取得中…")
                 : lyricsFailedIDs.contains(track.id)
-                    ? "歌詞なし" : "取得中…")
+                    ? L("歌詞なし") : L("取得中…"))
         return Button {
             showLyricsProviderPicker = true
         } label: {
@@ -3143,7 +3143,7 @@ struct MusicView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("歌詞の提供元を変更")
+        .accessibilityLabel(LK("歌詞の提供元を変更"))
     }
 
     /// 再生画面上部「再生中」の横の波形チップ（歌詞表示中は
@@ -3164,10 +3164,10 @@ struct MusicView: View {
                 }
             }
             Divider()
-            Toggle("アートワーク", isOn: Binding(
+            Toggle(LK("アートワーク"), isOn: Binding(
                 get: { waveformArtworkOn },
                 set: { setWaveformArtworkOn($0) }))
-            Menu("アートワーク位置") {
+            Menu(L("アートワーク位置")) {
                 ForEach(WaveformArtworkPosition.allCases,
                         id: \.self) { position in
                     Button {
@@ -3182,15 +3182,15 @@ struct MusicView: View {
                     }
                 }
             }
-            Toggle("棒レインボー", isOn: Binding(
+            Toggle(LK("棒レインボー"), isOn: Binding(
                 get: { waveformRainbowOn },
                 set: { setWaveformRainbowOn($0) }))
-            Toggle("膜レインボー", isOn: Binding(
+            Toggle(LK("膜レインボー"), isOn: Binding(
                 get: { membraneRainbowOn },
                 set: { setMembraneRainbowOn($0) }))
             Divider()
             // 膜の負荷設定。下げるほど軽くなる
-            Menu("膜の粒子数") {
+            Menu(L("膜の粒子数")) {
                 ForEach(MembraneParticleLevel.allCases,
                         id: \.self) { level in
                     Button {
@@ -3205,7 +3205,7 @@ struct MusicView: View {
                     }
                 }
             }
-            Menu("膜の解像度") {
+            Menu(L("膜の解像度")) {
                 ForEach(MembraneResolutionLevel.allCases,
                         id: \.self) { level in
                     Button {
@@ -3220,7 +3220,7 @@ struct MusicView: View {
                     }
                 }
             }
-            Menu("膜のfps") {
+            Menu(L("膜のfps")) {
                 ForEach(MembraneFPSLevel.allCases,
                         id: \.self) { level in
                     Button {
@@ -3252,7 +3252,7 @@ struct MusicView: View {
             .clipShape(Capsule())
             .contentShape(Capsule())
         }
-        .accessibilityLabel("波形表示を変更")
+        .accessibilityLabel(LK("波形表示を変更"))
     }
 
     private static let waveformStyleKey = "ytlite.musicWaveformStyle"
@@ -3373,19 +3373,19 @@ struct MusicView: View {
                     let displayed = lyricsCache[track.id]?.provider
                     let autoDetail = manual == nil
                         ? lyricsCache[track.id]?.providerName
-                            .map { "現在: \($0)" }
-                            ?? "設定→歌詞の取得順で取得"
-                        : "設定→歌詞の取得順で取得"
+                            .map { Lf("現在: %@", "\($0)") }
+                            ?? L("設定→歌詞の取得順で取得")
+                        : L("設定→歌詞の取得順で取得")
                     Section {
                         Toggle(isOn: Binding(
                             get: { lyricsWordSyncOn },
                             set: { setLyricsWordSyncOn($0) })) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("単語同期")
+                                Text(verbatim: L("単語同期"))
                                     .foregroundColor(.white)
                                 Text(lyricsWordSyncOn
-                                     ? "文字ごとに色を進める"
-                                     : "オフ：プレーン／行同期で表示")
+                                     ? L("文字ごとに色を進める")
+                                     : L("オフ：プレーン／行同期で表示"))
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
@@ -3393,7 +3393,7 @@ struct MusicView: View {
                         .tint(YTColor.red)
                         .listRowBackground(Color.black)
                     }
-                    Section("歌詞の誤差調整") {
+                    Section(LK("歌詞の誤差調整")) {
                         lyricsOffsetRow(track)
                     }
                     Section {
@@ -3401,7 +3401,7 @@ struct MusicView: View {
                             selectLyricsProvider(nil, track: track)
                         } label: {
                             lyricsProviderRow(
-                                name: "自動（設定順）",
+                                name: L("自動（設定順）"),
                                 detail: autoDetail,
                                 selected: manual == nil,
                                 displayed: false,
@@ -3410,7 +3410,7 @@ struct MusicView: View {
                         }
                         .listRowBackground(Color.black)
                     }
-                    Section("提供元") {
+                    Section(LK("提供元")) {
                         ForEach(Settings.lyricsProviderOrder) {
                             provider in
                             let unavailable =
@@ -3427,9 +3427,9 @@ struct MusicView: View {
                                         + (Settings
                                             .disabledLyricsProviders
                                             .contains(provider)
-                                           ? "・設定OFF" : "")
+                                           ? L("・設定OFF") : "")
                                         + (unavailable
-                                           ? "・取得できませんでした"
+                                           ? L("・取得できませんでした")
                                            : ""),
                                     selected: manual == provider,
                                     displayed: manual == nil
@@ -3444,7 +3444,7 @@ struct MusicView: View {
                         }
                     }
                 } else {
-                    Text("再生中の曲がありません")
+                    Text(verbatim: L("再生中の曲がありません"))
                         .foregroundColor(.gray)
                         .listRowBackground(Color.black)
                 }
@@ -3452,11 +3452,11 @@ struct MusicView: View {
             .listStyle(.plain)
             .background(Color.black)
             .scrollContentBackground(.hidden)
-            .navigationTitle("歌詞の提供元")
+            .navigationTitle(LK("歌詞の提供元"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("閉じる") {
+                    Button(L("閉じる")) {
                         showLyricsProviderPicker = false
                     }
                 }
@@ -3472,13 +3472,13 @@ struct MusicView: View {
     private func lyricsOffsetRow(_ track: VideoItem) -> some View {
         let offset = lyricsOffsets[track.id] ?? 0
         let valueText = offset == 0
-            ? "0.0秒"
-            : String(format: "%+.1f秒（%@）", offset,
-                     offset > 0 ? "早める" : "遅らせる")
+            ? L("0.0秒")
+            : String(format: L("%+.1f秒（%@）"), offset,
+                     offset > 0 ? L("早める") : L("遅らせる"))
         return HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("タイミング").foregroundColor(.white)
-                Text("同期歌詞のずれを直す")
+                Text(verbatim: L("タイミング")).foregroundColor(.white)
+                Text(verbatim: L("同期歌詞のずれを直す"))
                     .font(.caption).foregroundColor(.gray)
             }
             Spacer()
@@ -3492,7 +3492,7 @@ struct MusicView: View {
             }
             .buttonStyle(.borderless)
             .disabled(offset <= -10)
-            .accessibilityLabel("歌詞を0.1秒遅らせる")
+            .accessibilityLabel(LK("歌詞を0.1秒遅らせる"))
             Text(valueText)
                 .font(.body.monospacedDigit())
                 .foregroundColor(.white)
@@ -3507,7 +3507,7 @@ struct MusicView: View {
             }
             .buttonStyle(.borderless)
             .disabled(offset >= 10)
-            .accessibilityLabel("歌詞を0.1秒早める")
+            .accessibilityLabel(LK("歌詞を0.1秒早める"))
         }
         .listRowBackground(Color.black)
     }
@@ -3569,7 +3569,7 @@ struct MusicView: View {
                     .controlSize(.small)
                     .tint(.gray)
             } else if displayed {
-                Text("表示中")
+                Text(verbatim: L("表示中"))
                     .font(.caption).foregroundColor(.gray)
             }
             if selected {
@@ -3668,7 +3668,7 @@ struct MusicView: View {
             .frame(maxHeight: .infinity)
         } else if lyricsFailedIDs.contains(track.id) {
             Spacer()
-            Text("歌詞がありません")
+            Text(verbatim: L("歌詞がありません"))
                 .font(.footnote).foregroundColor(.gray)
             Spacer()
         } else {
@@ -3721,11 +3721,11 @@ struct MusicView: View {
             .listStyle(.plain)
             .background(Color.black)
             .scrollContentBackground(.hidden)
-            .navigationTitle("キュー")
+            .navigationTitle(LK("キュー"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("閉じる") { showQueue = false }
+                    Button(L("閉じる")) { showQueue = false }
                 }
             }
         }
@@ -3749,7 +3749,7 @@ struct MusicView: View {
         let currentID = queue[queueIndex].id
         queue.removeAll { $0.id == video.id && $0.id != currentID }
         queue.insert(video, at: min(queueIndex + 1, queue.count))
-        showToast("次に再生します")
+        showToast(L("次に再生します"))
     }
 
     private func addToQueue(_ item: MusicItem) {
@@ -3759,7 +3759,7 @@ struct MusicView: View {
             return
         }
         queue.append(video)
-        showToast("キューに追加しました")
+        showToast(L("キューに追加しました"))
     }
 
     private func removeFromQueue(at offsets: IndexSet) {
@@ -3777,12 +3777,12 @@ struct MusicView: View {
     private func saveToWatchLater(_ item: MusicItem) {
         guard let videoID = item.videoID else { return }
         guard Settings.isLoggedIn else {
-            showToast("ログインが必要です")
+            showToast(L("ログインが必要です"))
             return
         }
         Task {
             let ok = await dataAPI.saveToWatchLater(videoID: videoID)
-            showToast(ok ? "後で見るに保存しました" : "保存できませんでした")
+            showToast(ok ? L("後で見るに保存しました") : L("保存できませんでした"))
         }
     }
 
@@ -3791,10 +3791,10 @@ struct MusicView: View {
     private func cacheManually(_ item: MusicItem) {
         guard let video = item.asVideoItem else { return }
         guard Settings.musicCacheEnabled else {
-            showToast("キャッシュがオフです（設定→ダウンロード）")
+            showToast(L("キャッシュがオフです（設定→ダウンロード）"))
             return
         }
-        showToast("キャッシュしています")
+        showToast(L("キャッシュしています"))
         let playing = currentTrack?.id == video.id
             ? player.currentStreamCandidate : nil
         let candidate = playing?.audioOnlyFormat == true
@@ -3802,14 +3802,14 @@ struct MusicView: View {
         Task {
             let ok = await musicCache.cacheManually(
                 video: video, candidate: candidate)
-            showToast(ok ? "キャッシュしました"
-                         : "キャッシュできませんでした")
+            showToast(ok ? L("キャッシュしました")
+                         : L("キャッシュできませんでした"))
         }
     }
 
     private func toggleLike(_ track: VideoItem) {
         guard Settings.isLoggedIn else {
-            showToast("ログインが必要です")
+            showToast(L("ログインが必要です"))
             return
         }
         let liked = likedIDs.contains(track.id)
@@ -3863,8 +3863,8 @@ struct MusicView: View {
                 else { likedIDs.remove(track.id) }
                 UserDefaults.standard.set(Array(likedIDs),
                                           forKey: Self.likedKey)
-                showToast(liked ? "いいねを取り消せませんでした"
-                                : "いいねできませんでした")
+                showToast(liked ? L("いいねを取り消せませんでした")
+                                : L("いいねできませんでした"))
             }
         }
     }
@@ -3926,10 +3926,10 @@ struct MusicView: View {
         sleepTask?.cancel()
         sleepMinutes = minutes
         guard minutes > 0 else {
-            showToast("スリープタイマーをオフにしました")
+            showToast(L("スリープタイマーをオフにしました"))
             return
         }
-        showToast("\(minutes)分後に停止します")
+        showToast(Lf("%@分後に停止します", "\(minutes)"))
         sleepTask = Task {
             try? await Task.sleep(
                 nanoseconds: UInt64(minutes) * 60 * 1_000_000_000)
@@ -4139,13 +4139,13 @@ struct MusicView: View {
                     manualLyricsProviders[id] = nil
                     saveManualLyricsProviders()
                 }
-                showToast("\(manual?.shortName ?? "自動")では"
-                          + "歌詞が見つかりませんでした")
+                showToast(Lf("%@では", "\(manual?.shortName ?? L("自動"))")
+                          + L("歌詞が見つかりませんでした"))
             } else {
                 lyricsFailedIDs.insert(id)
                 if let manual {
-                    showToast("\(manual.shortName)では"
-                              + "歌詞が見つかりませんでした")
+                    showToast(Lf("%@では", "\(manual.shortName)")
+                              + L("歌詞が見つかりませんでした"))
                 }
             }
             // 提供元シートで選んで取得待ちだった場合は、
@@ -4282,7 +4282,7 @@ struct MusicView: View {
                     forPlaylistBrowseID: "VL\(playlist.id)")
             }
             guard !songs.isEmpty else {
-                showToast("曲を取得できませんでした")
+                showToast(L("曲を取得できませんでした"))
                 return
             }
             shuffleOn = true
@@ -4301,7 +4301,7 @@ struct MusicView: View {
                 // 「オフライン」はサーバー取得なしで
                 // キャッシュ済み曲をそのまま再生する
                 guard !cachedTracks.isEmpty else {
-                    showToast("キャッシュ済みの曲がありません")
+                    showToast(L("キャッシュ済みの曲がありません"))
                     return
                 }
                 playShortcutTracks(cachedTracks, shuffle: shuffle)
@@ -4311,7 +4311,7 @@ struct MusicView: View {
                     registerPlaylistTracks(
                         browseID: "VL\(id)",
                         title: myPlaylists.first { $0.id == id }?.title
-                            ?? "プレイリスト",
+                            ?? L("プレイリスト"),
                         tracks: tracks)
                     if tracks.isEmpty {
                         // オフライン等で取得できない時は
@@ -4352,7 +4352,7 @@ struct MusicView: View {
                                     shuffle: Bool) {
         let songs = tracks.filter { $0.videoID != nil }
         guard !songs.isEmpty else {
-            showToast("曲を取得できませんでした")
+            showToast(L("曲を取得できませんでした"))
             return
         }
         shuffleOn = shuffle
@@ -4377,7 +4377,7 @@ struct MusicView: View {
                 musicCache.fileURL(for: $0.id) != nil
             }
             guard !videos.isEmpty else {
-                showToast("オフラインではキャッシュ済みの曲だけ再生できます")
+                showToast(L("オフラインではキャッシュ済みの曲だけ再生できます"))
                 return
             }
             if let index = videos.firstIndex(
@@ -4387,7 +4387,7 @@ struct MusicView: View {
                 // 選んだ曲が未キャッシュで再生できない
                 // ことを伝える（シャッフル開始時は除く）
                 if !shuffleOn {
-                    showToast("オフラインのためキャッシュ済みの曲を再生します")
+                    showToast(L("オフラインのためキャッシュ済みの曲を再生します"))
                 }
                 start = shuffleOn
                     ? Int.random(in: 0..<videos.count) : 0
@@ -4523,7 +4523,7 @@ struct MusicView: View {
             : nil
         do {
             shelves = try await api.homeShelves()
-            if shelves.isEmpty { homeError = "取得できませんでした" }
+            if shelves.isEmpty { homeError = L("取得できませんでした") }
         } catch {
             homeError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
@@ -4564,7 +4564,7 @@ struct MusicView: View {
         defer { loadingExtraShelfTitles.remove(spec.title) }
         guard let items = try? await api.search(spec.query),
               !items.isEmpty else {
-            extraShelfErrors[spec.title] = "取得できませんでした"
+            extraShelfErrors[spec.title] = L("取得できませんでした")
             return
         }
         let chosen: [MusicItem]
@@ -4587,7 +4587,7 @@ struct MusicView: View {
             seen.insert($0.id).inserted
         }
         guard !unique.isEmpty else {
-            extraShelfErrors[spec.title] = "取得できませんでした"
+            extraShelfErrors[spec.title] = L("取得できませんでした")
             return
         }
         extraShelves.append(MusicShelf(
@@ -4672,7 +4672,7 @@ struct MusicView: View {
             guard generation == state.searchGeneration else { return }
             searchResults = results
             if searchResults.isEmpty {
-                searchError = "見つかりませんでした"
+                searchError = L("見つかりませんでした")
             }
         } catch {
             guard generation == state.searchGeneration else { return }
@@ -5517,7 +5517,7 @@ struct MusicAPI {
                         return MusicLyrics(
                             text: lines.map(\.text)
                                 .joined(separator: "\n"),
-                            footer: "同期歌詞: LRCLIB",
+                            footer: L("同期歌詞: LRCLIB"),
                             lines: lines)
                     }
                 }
@@ -5525,7 +5525,7 @@ struct MusicAPI {
                    let text = result["plainLyrics"] as? String,
                    !text.isEmpty {
                     plain = MusicLyrics(text: text,
-                                        footer: "歌詞: LRCLIB")
+                                        footer: L("歌詞: LRCLIB"))
                 }
             }
             if plain != nil { break }

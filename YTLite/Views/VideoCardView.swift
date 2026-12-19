@@ -80,7 +80,7 @@ struct VideoCardView: View {
                 .background(ThumbnailFrameReporter(videoID: video.id))
 
             if video.isLive {
-                Text("ライブ")
+                Text(verbatim: L("ライブ"))
                     .font(.caption2.bold())
                     .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 6)
@@ -151,17 +151,17 @@ struct VideoCardView: View {
                 Button {
                     Task { _ = await InnerTubeData().saveToWatchLater(videoID: video.id) }
                 } label: {
-                    Label("後で見るに保存", systemImage: "clock")
+                    Label(L("後で見るに保存"), systemImage: "clock")
                 }
                 Button {
                     showSaveSheet = true
                 } label: {
-                    Label("再生リストに保存",
+                    Label(L("再生リストに保存"),
                           systemImage: "list.bullet.rectangle")
                 }
                 if let url = URL(string: "https://www.youtube.com/watch?v=\(video.id)") {
                     ShareLink(item: url) {
-                        Label("共有", systemImage: "arrowshape.turn.up.right")
+                        Label(L("共有"), systemImage: "arrowshape.turn.up.right")
                     }
                 }
             } label: {
@@ -218,7 +218,7 @@ struct VideoRowView: View {
                 .background(ThumbnailFrameReporter(videoID: video.id))
 
                 if video.isLive {
-                    Text("ライブ")
+                    Text(verbatim: L("ライブ"))
                         .font(.caption2.bold())
                         .foregroundColor(YTColor.primaryText)
                         .padding(.horizontal, 5)

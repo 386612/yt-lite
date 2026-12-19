@@ -171,7 +171,7 @@ struct ChannelView: View {
                             selectedTab = tab
                             Task { await load(tab: tab) }
                         } label: {
-                            Text(tab.rawValue)
+                            Text(verbatim: L(tab.rawValue))
                                 .font(.subheadline.bold())
                                 .foregroundColor(tab == selectedTab
                                                  ? YTColor.primaryText
@@ -206,7 +206,7 @@ struct ChannelView: View {
                 .padding(.vertical, 40)
         } else if selectedTab == .playlists {
             if playlists.isEmpty {
-                emptyText("再生リストがありません")
+                emptyText(L("再生リストがありません"))
             } else {
                 LazyVStack(spacing: 14) {
                     ForEach(playlists) { playlist in
@@ -224,7 +224,7 @@ struct ChannelView: View {
             }
         } else if selectedTab == .shorts {
             if videos.isEmpty {
-                emptyText("ショートがありません")
+                emptyText(L("ショートがありません"))
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4),
                                          count: 3),
@@ -257,7 +257,7 @@ struct ChannelView: View {
             }
         } else {
             if videos.isEmpty {
-                emptyText("動画がありません")
+                emptyText(L("動画がありません"))
             } else {
                 LazyVStack(spacing: 6) {
                     ForEach(videos) { video in
@@ -290,7 +290,7 @@ struct ChannelView: View {
 
     private func toggleSubscribe() async {
         guard Settings.isLoggedIn else {
-            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+            alertMessage = L("この操作にはログインが必要です。マイページからログインしてください。")
             return
         }
         guard !actionBusy else { return }
@@ -300,7 +300,7 @@ struct ChannelView: View {
         if await api.setSubscribed(channelID: channelID, subscribed: target) {
             isSubscribed = target
         } else {
-            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
+            alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
         }
         actionBusy = false
     }
@@ -309,7 +309,7 @@ struct ChannelView: View {
         // 不正なIDでbrowseすると400になるため、ここで止める
         guard ITParse.isValidChannelID(channelID) else {
             isLoading = false
-            errorMessage = "チャンネル情報を取得できませんでした。"
+            errorMessage = L("チャンネル情報を取得できませんでした。")
             return
         }
         isLoading = true
@@ -355,7 +355,7 @@ struct ChannelView: View {
             playlists = page.playlists
             continuation = page.continuation
             if channel == nil {
-                errorMessage = "チャンネル情報を取得できませんでした。"
+                errorMessage = L("チャンネル情報を取得できませんでした。")
             }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription

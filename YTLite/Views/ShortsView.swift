@@ -45,10 +45,10 @@ struct ShortsView: View {
                     Image(systemName: "bolt.square")
                         .font(.largeTitle)
                         .foregroundColor(.gray)
-                    Text("ショートを取得できませんでした")
+                    Text(verbatim: L("ショートを取得できませんでした"))
                         .font(.headline)
                         .foregroundColor(.white)
-                    Button("再試行") { Task { await load() } }
+                    Button(L("再試行")) { Task { await load() } }
                         .font(.subheadline.bold())
                         .foregroundColor(.black)
                         .padding(.horizontal, 18)
@@ -276,7 +276,7 @@ struct ShortsView: View {
             if wasCurrent { currentID = nextID }
         }
         if wasCurrent, nextID == nil { player.pause() }
-        toastMessage = "興味なしにしました"
+        toastMessage = L("興味なしにしました")
         toastToken += 1
         if shorts.isEmpty {
             Task {
@@ -465,7 +465,7 @@ private struct ShortPageView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "music.note")
                                     .font(.caption)
-                                Text(audioInfo?.title ?? "オリジナル音源")
+                                Text(audioInfo?.title ?? L("オリジナル音源"))
                                     .font(.caption)
                                     .lineLimit(1)
                             }
@@ -619,18 +619,18 @@ private struct ShortPageView: View {
             railButton(icon: likeState == 1 ? "heart.fill" : "heart",
                        label: Format.normalizeCountText(
                            shortLikeCountText ?? short.likeCountText)
-                           ?? "いいね") {
+                           ?? L("いいね")) {
                 Task { await toggleLike() }
             }
             railButton(icon: "text.bubble.fill",
                        label: (shortCommentCount ?? short.commentCount)
                            .map { Format.compactCount($0) }
-                           ?? "コメント") {
+                           ?? L("コメント")) {
                 showComments = true
             }
             if let url = URL(string: "https://www.youtube.com/shorts/\(short.id)") {
                 ShareLink(item: url) {
-                    railLabel(icon: "arrowshape.turn.up.right.fill", label: "共有")
+                    railLabel(icon: "arrowshape.turn.up.right.fill", label: L("共有"))
                 }
             }
             Menu {
@@ -638,15 +638,15 @@ private struct ShortPageView: View {
                     if Settings.isLoggedIn {
                         showSaveSheet = true
                     } else {
-                        alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+                        alertMessage = L("この操作にはログインが必要です。マイページからログインしてください。")
                     }
                 } label: {
-                    Label("保存", systemImage: "bookmark")
+                    Label(L("保存"), systemImage: "bookmark")
                 }
                 Button {
                     onNotInterested()
                 } label: {
-                    Label("興味なし", systemImage: "eye.slash")
+                    Label(L("興味なし"), systemImage: "eye.slash")
                 }
                 Button(role: .destructive) {
                     // 公式ページ側の音声と重ならないよう止めてから開く
@@ -654,7 +654,7 @@ private struct ShortPageView: View {
                     player.pause()
                     showReportSheet = true
                 } label: {
-                    Label("報告", systemImage: "flag")
+                    Label(L("報告"), systemImage: "flag")
                 }
             } label: {
                 railLabel(icon: "ellipsis", label: "")
@@ -812,7 +812,7 @@ private struct ShortPageView: View {
 
     private func toggleLike() async {
         guard Settings.isLoggedIn else {
-            alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+            alertMessage = L("この操作にはログインが必要です。マイページからログインしてください。")
             return
         }
         let newState = (likeState == 1) ? 0 : 1
@@ -821,7 +821,7 @@ private struct ShortPageView: View {
         if await api.rate(videoID: short.id, action: action) {
             likeState = newState
         } else {
-            alertMessage = "操作に失敗しました。"
+            alertMessage = L("操作に失敗しました。")
         }
     }
 }
@@ -924,9 +924,9 @@ private struct ShortAudioView: View {
 
     var body: some View {
         if failed {
-            ShortReportView(videoID: videoID, title: "音源",
-                            message: "公式ページの音源アイコンから、"
-                                + "この音源を使ったショートを見られます。")
+            ShortReportView(videoID: videoID, title: L("音源"),
+                            message: L("公式ページの音源アイコンから、")
+                                + L("この音源を使ったショートを見られます。"))
         } else {
             NavigationStack {
                 ScrollView {
@@ -937,11 +937,11 @@ private struct ShortAudioView: View {
                                 .frame(width: 56, height: 56)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(info?.title ?? "音源")
+                                Text(info?.title ?? L("音源"))
                                     .font(.headline)
                                     .foregroundColor(YTColor.primaryText)
                                     .lineLimit(2)
-                                Text("この音源を使ったショート")
+                                Text(verbatim: L("この音源を使ったショート"))
                                     .font(.caption)
                                     .foregroundColor(YTColor.secondaryText)
                             }
@@ -1015,11 +1015,11 @@ private struct ShortAudioView: View {
                     .padding(16)
                 }
                 .background(YTColor.background)
-                .navigationTitle("音源")
+                .navigationTitle(LK("音源"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("閉じる") { dismiss() }
+                        Button(L("閉じる")) { dismiss() }
                     }
                     .ytToolbarGlass(liquidGlass)
                 }
@@ -1070,8 +1070,8 @@ private struct ShortAudioView: View {
 /// Cookieログイン済みの場合は同じWebViewデータストアを共有する。
 private struct ShortReportView: View {
     let videoID: String
-    var title = "報告"
-    var message = "公式ページの「…」から「報告」を選んでください。"
+    var title = L("報告")
+    var message = L("公式ページの「…」から「報告」を選んでください。")
     @Environment(\.dismiss) private var dismiss
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
@@ -1090,7 +1090,7 @@ private struct ShortReportView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("閉じる") { dismiss() }
+                    Button(L("閉じる")) { dismiss() }
                 }
                 .ytToolbarGlass(liquidGlass)
             }

@@ -16,6 +16,14 @@ import Foundation
 /// LiveContainer等のゲスト実行では、システムがゲストアプリの
 /// App Intentsを登録しない可能性があり、その場合は
 /// ショートカットアプリに項目自体が出ない（実機未確認）。
+///
+/// 設定アプリの「Siri」行はSiriKit認可の表示で、署名に
+/// com.apple.developer.siri（Siri capability）が入った時だけ
+/// 出る。App Intents自体はentitlement不要で、設定行が無くても
+/// ショートカット／Siriフレーズは使える想定。無料Apple IDの
+/// Personal TeamはSiri capabilityを付与できないため、無料
+/// サイドロードでは設定行が出ない（有料証明書で署名し、
+/// entitlementが保持された場合のみ出る）。
 
 /// ショートカットからMusicViewへ渡す操作。
 /// キューはMusicViewの@Stateにあるため、ここでは

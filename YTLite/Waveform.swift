@@ -18,9 +18,9 @@ enum MusicWaveformStyle: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .off: return "オフ"
-        case .bars: return "棒"
-        case .membrane: return "膜"
+        case .off: return L("オフ")
+        case .bars: return L("棒")
+        case .membrane: return L("膜")
         }
     }
 }
@@ -39,9 +39,9 @@ enum WaveformArtworkPosition: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .front: return "最前面"
-        case .middle: return "粒の前・輪の後ろ"
-        case .back: return "最後面"
+        case .front: return L("最前面")
+        case .middle: return L("粒の前・輪の後ろ")
+        case .back: return L("最後面")
         }
     }
 }

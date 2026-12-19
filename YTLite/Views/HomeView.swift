@@ -169,7 +169,7 @@ struct HomeView: View {
                         }
                         Task { await load(forceReplace: true) }
                     } label: {
-                        Text(chip.name)
+                        Text(verbatim: L(chip.name))
                             .font(.footnote.bold())
                             .foregroundColor(selectedChip == chip.name ? YTColor.background : YTColor.primaryText)
                             .padding(.horizontal, 12)
@@ -196,7 +196,7 @@ struct HomeView: View {
             Spacer()
         } else if videos.isEmpty && !isLoading {
             Spacer()
-            ErrorStateView(message: errorMessage ?? "動画を取得できませんでした。") {
+            ErrorStateView(message: errorMessage ?? L("動画を取得できませんでした。")) {
                 Task { await load() }
             }
             Spacer()
@@ -349,7 +349,7 @@ struct ErrorStateView: View {
                 .foregroundColor(.gray)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
-            Button("再試行") { onRetry() }
+            Button(L("再試行")) { onRetry() }
                 .font(.subheadline.bold())
                 .foregroundColor(YTColor.background)
                 .padding(.horizontal, 18)

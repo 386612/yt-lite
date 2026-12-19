@@ -31,12 +31,18 @@ struct YTLiteApp: App {
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.appLanguageKey) private var appLanguage = "ja"
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(\.ytLiquidGlass, liquidGlass)
+                // 表示言語に合わせて日付・数値書式も切り替える。
+                // UI文字列自体はL10n辞書で切り替わる
+                .environment(\.locale,
+                             Locale(identifier: appLanguage == "en"
+                                    ? "en_US" : "ja_JP"))
                 .task {
                     // Siriのパラメータ付きフレーズ
                     // （「YTLiteで◯◯を再生」）用に、

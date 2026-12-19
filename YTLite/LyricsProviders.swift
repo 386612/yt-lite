@@ -41,31 +41,31 @@ enum LyricsProvider: String, CaseIterable, Identifiable {
         case .musixmatch: return "Musixmatch"
         case .kuGou: return "KuGou"
         case .megalobiz: return "Megalobiz"
-        case .youtubeCaptions: return "YouTube字幕"
-        case .official: return "YouTube Music公式"
+        case .youtubeCaptions: return L("YouTube字幕")
+        case .official: return L("YouTube Music公式")
         case .genius: return "Genius"
         }
     }
 
     /// 再生画面上部など狭い場所での表示名
     var shortName: String {
-        self == .official ? "公式" : displayName
+        self == .official ? L("公式") : displayName
     }
 
     /// 設定画面の補足（同期の種類）
     var detail: String {
         switch self {
         case .unison, .simpMusic:
-            return "動画ID一致・同期"
+            return L("動画ID一致・同期")
         case .lrcRed, .biniLyrics, .betterLyrics,
              .lyricsPlus, .paxSenix:
-            return "単語同期"
+            return L("単語同期")
         case .lrclib, .musixmatch, .kuGou, .megalobiz:
-            return "行同期"
+            return L("行同期")
         case .youtubeCaptions:
-            return "再生中動画の字幕・同期"
+            return L("再生中動画の字幕・同期")
         case .official, .genius:
-            return "プレーン（同期なし）"
+            return L("プレーン（同期なし）")
         }
     }
 }
@@ -473,7 +473,7 @@ extension MusicAPI {
                 // richSyncはHTMLエスケープされて返ることがある
                 if let result = Self.lyricsFromText(
                     Self.decodeHTMLEntities(body),
-                    footer: "同期歌詞: SimpMusic") {
+                    footer: L("同期歌詞: SimpMusic")) {
                     return result
                 }
             }
@@ -511,7 +511,7 @@ extension MusicAPI {
                   let data = await Self.lyricsHTTP(ttmlURL),
                   let body = String(data: data, encoding: .utf8),
                   let result = Self.lyricsFromText(
-                      body, footer: "同期歌詞: lrc.red")
+                      body, footer: L("同期歌詞: lrc.red"))
             else { continue }
             return result
         }
@@ -530,7 +530,7 @@ extension MusicAPI {
         if let body = String(data: data, encoding: .utf8),
            body.contains("<tt"),
            let result = Self.lyricsFromText(
-               body, footer: "同期歌詞: BiniLyrics") {
+               body, footer: L("同期歌詞: BiniLyrics")) {
             return result
         }
         guard let json = try? JSONSerialization.jsonObject(with: data)
@@ -543,7 +543,7 @@ extension MusicAPI {
             into: &found)
         if let ttml = found["ttml"],
            let result = Self.lyricsFromText(
-               ttml, footer: "同期歌詞: BiniLyrics") {
+               ttml, footer: L("同期歌詞: BiniLyrics")) {
             return result
         }
         for key in ["lyricsUrl", "lyricsURL", "url"] {
@@ -554,7 +554,7 @@ extension MusicAPI {
                   let body = String(data: bodyData,
                                     encoding: .utf8),
                   let result = Self.lyricsFromText(
-                      body, footer: "同期歌詞: BiniLyrics")
+                      body, footer: L("同期歌詞: BiniLyrics"))
             else { continue }
             return result
         }
@@ -564,12 +564,12 @@ extension MusicAPI {
            let bodyData = await Self.lyricsHTTP(ttmlURL),
            let body = String(data: bodyData, encoding: .utf8),
            let result = Self.lyricsFromText(
-               body, footer: "同期歌詞: BiniLyrics") {
+               body, footer: L("同期歌詞: BiniLyrics")) {
             return result
         }
         if let body = found["lyrics"] {
             return Self.lyricsFromText(
-                body, footer: "同期歌詞: BiniLyrics")
+                body, footer: L("同期歌詞: BiniLyrics"))
         }
         return nil
     }
@@ -594,7 +594,7 @@ extension MusicAPI {
             for key in ["ttml", "lyrics"] {
                 guard let body = found[key],
                       let result = Self.lyricsFromText(
-                          body, footer: "同期歌詞: BetterLyrics")
+                          body, footer: L("同期歌詞: BetterLyrics"))
                 else { continue }
                 return result
             }
@@ -650,7 +650,7 @@ extension MusicAPI {
                                              text: text))
             }
             if let result = Self.syncedLyricsResult(
-                lines, footer: "同期歌詞: LyricsPlus") {
+                lines, footer: L("同期歌詞: LyricsPlus")) {
                 return result
             }
         }
@@ -706,7 +706,7 @@ extension MusicAPI {
             if let body = String(data: data, encoding: .utf8),
                body.contains("<tt"),
                let result = Self.lyricsFromText(
-                   body, footer: "同期歌詞: PaxSenix") {
+                   body, footer: L("同期歌詞: PaxSenix")) {
                 return result
             }
             guard let envelope = try? JSONSerialization
@@ -720,7 +720,7 @@ extension MusicAPI {
             for key in ["ttml", "content", "lyrics", "data", "xml"] {
                 guard let body = found[key],
                       let result = Self.lyricsFromText(
-                          body, footer: "同期歌詞: PaxSenix")
+                          body, footer: L("同期歌詞: PaxSenix"))
                 else { continue }
                 return result
             }
@@ -801,11 +801,11 @@ extension MusicAPI {
         // 同期が無い曲はプレーン本文だけ返ることがある
         if let body = found["subtitle_body"] {
             return Self.lyricsFromText(
-                body, footer: "同期歌詞: Musixmatch")
+                body, footer: L("同期歌詞: Musixmatch"))
         }
         guard let body = found["lyrics_body"] else { return nil }
         return Self.lyricsFromText(body,
-                                   footer: "歌詞: Musixmatch")
+                                   footer: L("歌詞: Musixmatch"))
     }
 
     /// KuGou。曲検索→歌詞候補→LRCダウンロード（base64）
@@ -866,7 +866,7 @@ extension MusicAPI {
                 }
                 .joined(separator: "\n")
             if let result = Self.lyricsFromText(
-                cleaned, footer: "同期歌詞: KuGou") {
+                cleaned, footer: L("同期歌詞: KuGou")) {
                 return result
             }
         }
@@ -936,7 +936,7 @@ extension MusicAPI {
                                            query: query) {
                 continue
             }
-            var footer = "同期歌詞: Megalobiz"
+            var footer = L("同期歌詞: Megalobiz")
             if let pageURL = candidate["url"] as? String,
                pageURL.hasPrefix("https://megalobiz.com/lrc/") {
                 footer += "\n" + pageURL
@@ -990,8 +990,8 @@ extension MusicAPI {
                     .replacingOccurrences(of: "\n", with: " "))
         }
         let footer = track.isAutoGenerated
-            ? "同期歌詞: YouTube字幕（自動生成）"
-            : "同期歌詞: YouTube字幕"
+            ? L("同期歌詞: YouTube字幕（自動生成）")
+            : L("同期歌詞: YouTube字幕")
         return Self.syncedLyricsResult(lines, footer: footer)
     }
 
@@ -1066,7 +1066,7 @@ extension MusicAPI {
         guard joined.components(separatedBy: "\n").count >= 4
         else { return nil }
         return Self.plainLyricsResult(joined,
-                                      footer: "歌詞: Genius")
+                                      footer: L("歌詞: Genius"))
     }
 
     // MARK: - 段階内並行取得

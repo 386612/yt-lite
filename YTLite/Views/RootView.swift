@@ -129,14 +129,14 @@ struct RootView: View {
         let isShorts = !musicMode && selectedTab == 1
         let dark = isShorts || musicMode
         let items: [(icon: String, label: String)] = musicMode
-            ? [("house.fill", "ホーム"),
-               ("safari.fill", "探す"),
-               ("music.note.list", "ライブラリ")]
-            : [("house", "ホーム"),
-               ("bolt.square", "ショート"),
+            ? [("house.fill", L("ホーム")),
+               ("safari.fill", L("探す")),
+               ("music.note.list", L("ライブラリ"))]
+            : [("house", L("ホーム")),
+               ("bolt.square", L("ショート")),
                ("plus.circle", ""),
-               ("rectangle.stack", "登録チャンネル"),
-               ("person.crop.circle", "マイページ")]
+               ("rectangle.stack", L("登録チャンネル")),
+               ("person.crop.circle", L("マイページ"))]
         let selected = musicMode ? musicState.tab : selectedTab
         return VStack(spacing: 0) {
             if !musicMode {
@@ -311,7 +311,7 @@ struct RootView: View {
                           icon: String) -> some View {
         if isLiquidGlassTabBar {
             Image(systemName: icon)
-                .accessibilityLabel(title.isEmpty ? "作成" : title)
+                .accessibilityLabel(title.isEmpty ? L("作成") : title)
         } else {
             Label(title, systemImage: icon)
         }
@@ -330,13 +330,13 @@ struct RootView: View {
             Tab(value: 0) {
                 homeTabContent
             } label: {
-                tabLabel("ホーム", icon: "house")
+                tabLabel(L("ホーム"), icon: "house")
             }
             .hidden(musicMode)
             Tab(value: 1) {
                 shortsTabContent
             } label: {
-                tabLabel("ショート", icon: "bolt.square")
+                tabLabel(L("ショート"), icon: "bolt.square")
             }
             .hidden(musicMode)
             Tab(value: 2) {
@@ -348,33 +348,33 @@ struct RootView: View {
             Tab(value: 3) {
                 subscriptionsTabContent
             } label: {
-                tabLabel("登録チャンネル",
+                tabLabel(L("登録チャンネル"),
                          icon: "rectangle.stack")
             }
             .hidden(musicMode)
             Tab(value: 4) {
                 myPageTabContent
             } label: {
-                tabLabel("マイページ",
+                tabLabel(L("マイページ"),
                          icon: "person.crop.circle")
             }
             .hidden(musicMode)
             Tab(value: 5) {
                 musicTabContent(0)
             } label: {
-                tabLabel("ホーム", icon: "house.fill")
+                tabLabel(L("ホーム"), icon: "house.fill")
             }
             .hidden(!musicMode)
             Tab(value: 6) {
                 musicTabContent(1)
             } label: {
-                tabLabel("探す", icon: "safari.fill")
+                tabLabel(L("探す"), icon: "safari.fill")
             }
             .hidden(!musicMode)
             Tab(value: 7) {
                 musicTabContent(2)
             } label: {
-                tabLabel("ライブラリ",
+                tabLabel(L("ライブラリ"),
                          icon: "music.note.list")
             }
             .hidden(!musicMode)
@@ -385,20 +385,20 @@ struct RootView: View {
     private var legacyTabView: some View {
         TabView(selection: tabSelection) {
             homeTabContent
-                .tabItem { tabLabel("ホーム", icon: "house") }
+                .tabItem { tabLabel(L("ホーム"), icon: "house") }
                 .tag(0)
             shortsTabContent
-                .tabItem { tabLabel("ショート", icon: "bolt.square") }
+                .tabItem { tabLabel(L("ショート"), icon: "bolt.square") }
                 .tag(1)
             createTabContent
                 .tabItem { tabLabel("", icon: "plus.circle") }
                 .tag(2)
             subscriptionsTabContent
-                .tabItem { tabLabel("登録チャンネル",
+                .tabItem { tabLabel(L("登録チャンネル"),
                                  icon: "rectangle.stack") }
                 .tag(3)
             myPageTabContent
-                .tabItem { tabLabel("マイページ",
+                .tabItem { tabLabel(L("マイページ"),
                          icon: "person.crop.circle") }
                 .tag(4)
         }
@@ -670,11 +670,11 @@ struct RoutePage: View {
     private var title: String {
         switch route {
         case .channel: return ""
-        case .notifications: return "通知"
+        case .notifications: return L("通知")
         case .playlist(_, let title, _): return title
-        case .history: return "履歴"
-        case .downloads: return "オフライン"
-        case .subscribedChannels: return "登録チャンネル"
+        case .history: return L("履歴")
+        case .downloads: return L("オフライン")
+        case .subscribedChannels: return L("登録チャンネル")
         }
     }
 

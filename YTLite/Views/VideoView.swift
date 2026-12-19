@@ -409,11 +409,11 @@ struct VideoView: View {
         } message: {
             Text(alertMessage ?? "")
         }
-        .confirmationDialog("オフラインに保存", isPresented: Binding(
+        .confirmationDialog(LK("オフラインに保存"), isPresented: Binding(
             get: { downloadPlan != nil },
             set: { if !$0 { downloadPlan = nil } }
         ), titleVisibility: .visible) {
-            Button("ダウンロード") {
+            Button(L("ダウンロード")) {
                 let plan = downloadPlan
                 let target = current
                 downloadPlan = nil
@@ -421,11 +421,11 @@ struct VideoView: View {
                     await downloads.download(video: target, plan: plan)
                     alertMessage = downloads.lastError
                         ?? (downloads.isDownloaded(target.id)
-                            ? "オフラインに保存しました。" : nil)
+                            ? L("オフラインに保存しました。") : nil)
                 }
             }
             .disabled(!(downloadPlan?.hasEnoughSpace ?? true))
-            Button("キャンセル", role: .cancel) { downloadPlan = nil }
+            Button(L("キャンセル"), role: .cancel) { downloadPlan = nil }
         } message: {
             Text(downloadPlan?.summary ?? "")
         }
@@ -446,7 +446,7 @@ struct VideoView: View {
                     .foregroundColor(YTColor.secondaryText)
                     .lineLimit(1)
                 if !current.descriptionText.isEmpty {
-                    Text("…続きを読む")
+                    Text(verbatim: L("…続きを読む"))
                         .font(.caption.bold())
                         .foregroundColor(YTColor.primaryText)
                 }
@@ -517,7 +517,7 @@ struct VideoView: View {
                                   ? "hand.thumbsup.fill" : "hand.thumbsup")
                             Text(Format.normalizeCountText(current.likeCountText)
                                  ?? current.likeCount.map { Format.compactCount($0) }
-                                 ?? "いいね")
+                                 ?? L("いいね"))
                                 .font(.footnote.bold())
                         }
                         .foregroundColor(YTColor.primaryText)
@@ -545,19 +545,19 @@ struct VideoView: View {
                 // スペースが「ライブ」になってそこから開く（commentsBlock）
                 if let url = URL(string: "https://www.youtube.com/watch?v=\(current.id)") {
                     ShareLink(item: url) {
-                        pillLabel(icon: "arrowshape.turn.up.right", label: "共有")
+                        pillLabel(icon: "arrowshape.turn.up.right", label: L("共有"))
                     }
                 }
                 Button {
                     if requireLogin() { showSaveSheet = true }
                 } label: {
-                    pillLabel(icon: "bookmark", label: "保存")
+                    pillLabel(icon: "bookmark", label: L("保存"))
                 }
                 Button {
                     // 開始前に容量・画質を確認表示する。候補は確認用に
                     // 先に取得し、実行時もそのまま使う
                     if downloads.isDownloaded(current.id) {
-                        alertMessage = "オフラインに保存済みです。"
+                        alertMessage = L("オフラインに保存済みです。")
                     } else if !preparingDownload,
                               !downloads.downloadingIDs.contains(current.id) {
                         preparingDownload = true
@@ -576,14 +576,14 @@ struct VideoView: View {
                     pillLabel(
                         icon: downloads.isDownloaded(current.id)
                             ? "checkmark.circle.fill" : "arrow.down.to.line",
-                        label: preparingDownload ? "確認中…"
+                        label: preparingDownload ? L("確認中…")
                             : downloads.downloadingIDs.contains(current.id)
-                            ? "保存中…" : "オフライン")
+                            ? L("保存中…") : L("オフライン"))
                 }
                 Button {
-                    alertMessage = "報告は未対応です。"
+                    alertMessage = L("報告は未対応です。")
                 } label: {
-                    pillLabel(icon: "flag", label: "報告")
+                    pillLabel(icon: "flag", label: L("報告"))
                 }
             }
             .padding(.horizontal, 12)
@@ -660,7 +660,7 @@ struct VideoView: View {
     private var chatReplayCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("チャットのリプレイ")
+                Text(verbatim: L("チャットのリプレイ"))
                     .font(.subheadline.bold())
                     .foregroundColor(YTColor.primaryText)
                 Spacer()
@@ -670,7 +670,7 @@ struct VideoView: View {
                     .font(.title3)
                     .foregroundColor(YTColor.primaryText)
                     .frame(width: 24, height: 24)
-                Text("この動画のライブ配信時のコメントを見る。")
+                Text(verbatim: L("この動画のライブ配信時のコメントを見る。"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .lineLimit(2)
@@ -802,7 +802,7 @@ struct VideoView: View {
             // 高さはコメントプレビューに合わせて少し詰める
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Text("ライブ")
+                    Text(verbatim: L("ライブ"))
                         .font(.subheadline.bold())
                         .foregroundColor(YTColor.primaryText)
                     Spacer()
@@ -817,7 +817,7 @@ struct VideoView: View {
                         .frame(width: 24, height: 24)
                         .background(YTColor.surface)
                         .clipShape(Circle())
-                    Text("ライブチャット")
+                    Text(verbatim: L("ライブチャット"))
                         .font(.footnote)
                         .foregroundColor(YTColor.secondaryText)
                         .lineLimit(2)
@@ -844,7 +844,7 @@ struct VideoView: View {
                 // 取得完了時のレイアウト跳ねを小さくする）
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Text("コメント")
+                        Text(verbatim: L("コメント"))
                             .font(.subheadline.bold())
                             .foregroundColor(YTColor.primaryText)
                         if let count = current.commentCount {
@@ -887,7 +887,7 @@ struct VideoView: View {
             commentSwipeContainer {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Text("コメント")
+                        Text(verbatim: L("コメント"))
                             .font(.subheadline.bold())
                             .foregroundColor(YTColor.primaryText)
                         if let count = current.commentCount {
@@ -933,7 +933,7 @@ struct VideoView: View {
             // コメントが無い終了済みライブはリプレイ入口だけ出す
             HStack(spacing: 8) {
                 Image(systemName: "text.bubble")
-                Text("チャットのリプレイ")
+                Text(verbatim: L("チャットのリプレイ"))
                     .font(.subheadline.bold())
                 Spacer()
                 Image(systemName: "chevron.right")
@@ -997,7 +997,7 @@ struct VideoView: View {
 
     private func requireLogin() -> Bool {
         if Settings.isLoggedIn { return true }
-        alertMessage = "この操作にはログインが必要です。マイページからログインしてください。"
+        alertMessage = L("この操作にはログインが必要です。マイページからログインしてください。")
         return false
     }
 
@@ -1010,7 +1010,7 @@ struct VideoView: View {
         if await api.rate(videoID: current.id, action: action) {
             likeState = newState
         } else {
-            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
+            alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
         }
         actionBusy = false
     }
@@ -1024,7 +1024,7 @@ struct VideoView: View {
         if await api.setSubscribed(channelID: current.channelID, subscribed: target) {
             isSubscribed = target
         } else {
-            alertMessage = "操作に失敗しました。ログイン状態を確認してください。"
+            alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
         }
         actionBusy = false
     }
@@ -1278,11 +1278,18 @@ struct CommentRowView: View {
     @State private var repliesNextToken: String?
     @State private var loadingReplies = false
     @State private var translatedText: String?
+    /// translatedTextの翻訳先言語（設定変更後に古い訳を
+    /// そのまま出さず、取り直すため）
+    @State private var translatedLanguage: String?
     @State private var showTranslated = false
     @State private var translating = false
+    /// 設定→表示のコメント翻訳言語。変更で翻訳ボタンの
+    /// 出し分けも追随させるため購読する
+    @AppStorage(Settings.commentTranslationLanguageKey)
+    private var translationLanguage = "ja"
     private let api = InnerTubeData()
 
-    /// 表示中の本文（翻訳表示中は日本語訳に置き換わる）
+    /// 表示中の本文（翻訳表示中は選択言語の訳に置き換わる）
     private var displayText: String {
         showTranslated ? (translatedText ?? comment.text) : comment.text
     }
@@ -1344,13 +1351,14 @@ struct CommentRowView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        if CommentTranslator.isForeign(id: comment.id,
-                                                       text: comment.text) {
+                        if CommentTranslator.isForeign(
+                            id: comment.id, text: comment.text,
+                            targetLanguage: translationLanguage) {
                             Button {
                                 Task { await toggleTranslation() }
                             } label: {
-                                Text(translating ? "翻訳中…"
-                                     : showTranslated ? "原文を表示" : "翻訳")
+                                Text(translating ? L("翻訳中…")
+                                     : showTranslated ? L("原文を表示") : L("翻訳"))
                             }
                             .buttonStyle(.plain)
                             .disabled(translating)
@@ -1381,13 +1389,13 @@ struct CommentRowView: View {
                 }
                 if showReplyField && !preview {
                     HStack(spacing: 8) {
-                        TextField("返信を追加…", text: $replyDraft)
+                        TextField(LK("返信を追加…"), text: $replyDraft)
                             .font(.footnote)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(YTColor.surface)
                             .cornerRadius(14)
-                        Button("送信") {
+                        Button(L("送信")) {
                             Task { await sendReply() }
                         }
                         .font(.footnote.bold())
@@ -1398,7 +1406,7 @@ struct CommentRowView: View {
                     .padding(.top, 6)
                 }
                 if replySent {
-                    Text("返信しました")
+                    Text(verbatim: L("返信しました"))
                         .font(.caption2)
                         .foregroundColor(.green)
                         .padding(.top, 4)
@@ -1418,7 +1426,7 @@ struct CommentRowView: View {
                         Button {
                             Task { await loadMoreReplies() }
                         } label: {
-                            Text(loadingReplies ? "読み込み中…" : "さらに返信を表示")
+                            Text(loadingReplies ? L("読み込み中…") : L("さらに返信を表示"))
                                 .font(.caption.bold())
                                 .foregroundColor(YTColor.blue)
                         }
@@ -1430,11 +1438,16 @@ struct CommentRowView: View {
             }
             Spacer(minLength: 0)
         }
+        // 翻訳言語を変えたら古い訳の表示をやめる
+        // （次に「翻訳」を押すと新しい言語で取り直す）
+        .onChange(of: translationLanguage) { _, _ in
+            showTranslated = false
+        }
     }
 
     private var replyCountLabel: String? {
         if let replyText = comment.replyCountText { return replyText }
-        if comment.replyCount > 0 { return "返信 \(comment.replyCount) 件" }
+        if comment.replyCount > 0 { return Lf("返信 %@ 件", "\(comment.replyCount)") }
         return nil
     }
 
@@ -1467,10 +1480,14 @@ struct CommentRowView: View {
             showTranslated = false
             return
         }
-        if translatedText == nil {
+        if translatedText == nil
+            || translatedLanguage != translationLanguage {
             translating = true
             translatedText = await CommentTranslator.translate(
-                id: comment.id, text: comment.text)
+                id: comment.id, text: comment.text,
+                targetLanguage: translationLanguage)
+            translatedLanguage = translatedText == nil
+                ? nil : translationLanguage
             translating = false
         }
         // 失敗時は原文のまま（ボタンは「翻訳」のままで再試行できる）
@@ -1488,26 +1505,58 @@ struct CommentRowView: View {
     }
 }
 
-/// 外国語コメントの日本語翻訳。
+/// コメント翻訳（翻訳先は設定→表示で選択、デフォルト日本語）。
 /// 判定は端末内の言語識別、翻訳はGoogle翻訳の非公式エンドポイント
-/// （キー不要）。結果はコメントIDで保持し、行の再表示・原文切替で
-/// 再取得しない。
+/// （キー不要）。結果はコメントID＋翻訳先言語で保持し、行の再表示・
+/// 原文切替で再取得しない。言語を変えると判定・訳とも取り直す。
 @MainActor
 enum CommentTranslator {
     private static var foreignCache: [String: Bool] = [:]
     private static var translationCache: [String: String] = [:]
 
-    /// 日本語以外らしいコメントか（翻訳ボタンを出すか）
-    static func isForeign(id: String, text: String) -> Bool {
-        if let cached = foreignCache[id] { return cached }
-        let result = detectForeign(text)
+    /// 未知の言語コードは日本語に落とす
+    private static func normalized(_ targetLanguage: String) -> String {
+        Settings.commentTranslationLanguages.contains(targetLanguage)
+            ? targetLanguage : "ja"
+    }
+
+    /// 翻訳先言語以外らしいコメントか（翻訳ボタンを出すか）
+    static func isForeign(id: String, text: String,
+                          targetLanguage: String) -> Bool {
+        let target = normalized(targetLanguage)
+        let key = "\(target)|\(id)"
+        if let cached = foreignCache[key] { return cached }
+        let result = detectForeign(text, targetLanguage: target)
         // 無制限に溜めない（コメントを延々スクロールした場合）
         if foreignCache.count > 2000 { foreignCache.removeAll() }
-        foreignCache[id] = result
+        foreignCache[key] = result
         return result
     }
 
-    private static func detectForeign(_ text: String) -> Bool {
+    /// Google翻訳の言語コード→端末内言語識別の言語
+    private static func nlLanguage(for target: String) -> NLLanguage {
+        switch target {
+        case "en": return .english
+        case "ko": return .korean
+        case "zh-CN": return .simplifiedChinese
+        case "zh-TW": return .traditionalChinese
+        case "es": return .spanish
+        case "fr": return .french
+        case "de": return .german
+        case "pt": return .portuguese
+        case "it": return .italian
+        case "ru": return .russian
+        case "id": return .indonesian
+        case "th": return .thai
+        case "vi": return .vietnamese
+        case "hi": return .hindi
+        case "ar": return .arabic
+        default: return .japanese
+        }
+    }
+
+    private static func detectForeign(_ text: String,
+                                      targetLanguage: String) -> Bool {
         // URLだけ・絵文字だけ等は対象外
         let stripped = text.split(whereSeparator: { $0.isWhitespace })
             .filter { !$0.hasPrefix("http://") && !$0.hasPrefix("https://") }
@@ -1519,10 +1568,12 @@ enum CommentTranslator {
         let recognizer = NLLanguageRecognizer()
         recognizer.processString(stripped)
         if let language = recognizer.dominantLanguage {
-            return language != .japanese
+            return language != nlLanguage(for: targetLanguage)
         }
-        // 識別できない短文は、かなを含まなければ外国語とみなす
-        // （漢字だけの中国語コメントも拾う）
+        // 識別できない短文：日本語が翻訳先なら、かなを含まなければ
+        // 外国語とみなす（漢字だけの中国語コメントも拾う）。
+        // それ以外は翻訳を試せるよう対象にする
+        guard targetLanguage == "ja" else { return true }
         let hasKana = letters.contains {
             (0x3040...0x30FF).contains($0.value)
                 || (0x31F0...0x31FF).contains($0.value)
@@ -1530,9 +1581,12 @@ enum CommentTranslator {
         return !hasKana
     }
 
-    /// 日本語訳を返す。失敗時はnil
-    static func translate(id: String, text: String) async -> String? {
-        if let cached = translationCache[id] { return cached }
+    /// 選択言語への訳を返す。失敗時はnil
+    static func translate(id: String, text: String,
+                          targetLanguage: String) async -> String? {
+        let target = normalized(targetLanguage)
+        let key = "\(target)|\(id)"
+        if let cached = translationCache[key] { return cached }
         var request = URLRequest(
             url: URL(string: "https://translate.googleapis.com/translate_a/single")!)
         request.httpMethod = "POST"
@@ -1542,7 +1596,7 @@ enum CommentTranslator {
             .union(CharacterSet(charactersIn: "-._~"))
         let encoded = text.addingPercentEncoding(withAllowedCharacters: allowed)
             ?? ""
-        request.httpBody = "client=gtx&sl=auto&tl=ja&dt=t&q=\(encoded)"
+        request.httpBody = "client=gtx&sl=auto&tl=\(target)&dt=t&q=\(encoded)"
             .data(using: .utf8)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -1554,7 +1608,7 @@ enum CommentTranslator {
         }.joined()
         guard !translated.isEmpty else { return nil }
         if translationCache.count > 500 { translationCache.removeAll() }
-        translationCache[id] = translated
+        translationCache[key] = translated
         return translated
     }
 }
@@ -1655,7 +1709,7 @@ struct CommentsSheetView: View {
                         .padding(.top, 8)
                 }
                 HStack(spacing: 8) {
-                    Text("コメント")
+                    Text(verbatim: L("コメント"))
                         .font(.headline)
                         .foregroundColor(YTColor.primaryText)
                     if let countText {
@@ -1688,7 +1742,7 @@ struct CommentsSheetView: View {
                         HStack(alignment: .top, spacing: 10) {
                             AvatarView(url: nil, size: 32, initial: "あ")
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("あなた")
+                                Text(verbatim: L("あなた"))
                                     .font(.caption.bold())
                                     .foregroundColor(YTColor.secondaryText)
                                 Text(text)
@@ -1719,7 +1773,7 @@ struct CommentsSheetView: View {
                         Button {
                             Task { await loadMore() }
                         } label: {
-                            Text("さらに読み込む")
+                            Text(verbatim: L("さらに読み込む"))
                                 .font(.caption.bold())
                                 .foregroundColor(YTColor.blue)
                                 .frame(maxWidth: .infinity)
@@ -1739,7 +1793,7 @@ struct CommentsSheetView: View {
                     .padding(.top, 6)
             }
             HStack(spacing: 10) {
-                TextField(Settings.isLoggedIn ? "コメントを追加…" : "ログインするとコメントできます",
+                TextField(Settings.isLoggedIn ? L("コメントを追加…") : L("ログインするとコメントできます"),
                           text: $draft)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
@@ -1867,7 +1921,7 @@ struct CommentsSheetView: View {
             params = await api.createCommentParams(videoID: videoID)
         }
         guard let params else {
-            postError = "コメント投稿用の情報を取得できませんでした。"
+            postError = L("コメント投稿用の情報を取得できませんでした。")
             posting = false
             return
         }
@@ -1875,7 +1929,7 @@ struct CommentsSheetView: View {
             postedTexts.insert(text, at: 0)
             draft = ""
         } else {
-            postError = "投稿に失敗しました。ログイン状態を確認してください。"
+            postError = L("投稿に失敗しました。ログイン状態を確認してください。")
         }
         posting = false
     }
@@ -1894,7 +1948,7 @@ struct SaveToPlaylistSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("再生リストに保存")
+            Text(verbatim: L("再生リストに保存"))
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
                 .padding(.horizontal, 20)
@@ -1909,7 +1963,7 @@ struct SaveToPlaylistSheet: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    playlistRow(id: "WL", title: "後で見る", icon: "clock")
+                    playlistRow(id: "WL", title: L("後で見る"), icon: "clock")
                     if isLoading {
                         ProgressView().tint(YTColor.primaryText)
                             .frame(maxWidth: .infinity)
@@ -1923,13 +1977,13 @@ struct SaveToPlaylistSheet: View {
             }
             Divider().background(YTColor.divider)
             HStack(spacing: 10) {
-                TextField("新しい再生リスト名", text: $newTitle)
+                TextField(LK("新しい再生リスト名"), text: $newTitle)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .background(YTColor.surface)
                     .cornerRadius(10)
-                Button("作成") {
+                Button(L("作成")) {
                     Task { await create() }
                 }
                 .font(.subheadline.bold())
@@ -1973,7 +2027,7 @@ struct SaveToPlaylistSheet: View {
         if await api.addToPlaylist(playlistID: playlistID, videoID: video.id) {
             dismiss()
         } else {
-            message = "「\(title)」への保存に失敗しました。"
+            message = Lf("「%@」への保存に失敗しました。", "\(title)")
         }
         busy = false
     }
@@ -1985,7 +2039,7 @@ struct SaveToPlaylistSheet: View {
         if await api.createPlaylist(title: title, videoID: video.id) {
             dismiss()
         } else {
-            message = "再生リストの作成に失敗しました。"
+            message = L("再生リストの作成に失敗しました。")
         }
         busy = false
     }
@@ -2039,12 +2093,12 @@ struct LiveChatView: View {
     }
 
     private var headerTitle: String {
-        if isReplay { return "チャットのリプレイ" }
+        if isReplay { return L("チャットのリプレイ") }
         if canSwitchMode {
             return (showingTop ?? startsWithTop ?? true)
-                ? "トップチャット" : "すべてのチャット"
+                ? L("トップチャット") : L("すべてのチャット")
         }
-        return "ライブチャット"
+        return L("ライブチャット")
     }
 
     var body: some View {
@@ -2065,18 +2119,18 @@ struct LiveChatView: View {
                             switchMode(top: true)
                         } label: {
                             if showingTop ?? startsWithTop ?? true {
-                                Label("トップチャット", systemImage: "checkmark")
+                                Label(L("トップチャット"), systemImage: "checkmark")
                             } else {
-                                Text("トップチャット")
+                                Text(verbatim: L("トップチャット"))
                             }
                         }
                         Button {
                             switchMode(top: false)
                         } label: {
                             if !(showingTop ?? startsWithTop ?? true) {
-                                Label("すべてのチャット", systemImage: "checkmark")
+                                Label(L("すべてのチャット"), systemImage: "checkmark")
                             } else {
-                                Text("すべてのチャット")
+                                Text(verbatim: L("すべてのチャット"))
                             }
                         }
                     } label: {
@@ -2119,7 +2173,7 @@ struct LiveChatView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         if messages.isEmpty {
-                            Text("チャットを取得中…")
+                            Text(verbatim: L("チャットを取得中…"))
                                 .font(.footnote)
                                 .foregroundColor(YTColor.secondaryText)
                         }
@@ -2209,7 +2263,7 @@ struct LiveChatView: View {
                 await poll(from: modeToken ?? initialContinuation)
             }
         }
-        .alert("チャットを送信できませんでした",
+        .alert(LK("チャットを送信できませんでした"),
                isPresented: $sendFailed) {
             Button("OK", role: .cancel) { sendFailed = false }
         }
@@ -2267,7 +2321,7 @@ struct LiveChatView: View {
     private var inputBar: some View {
         HStack(spacing: 8) {
             if Settings.hasCookies, sendParams != nil {
-                TextField("チャット…", text: $draft)
+                TextField(LK("チャット…"), text: $draft)
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
                     .padding(.horizontal, 12)
@@ -2290,8 +2344,8 @@ struct LiveChatView: View {
                               in: .whitespaces).isEmpty)
             } else {
                 Text(Settings.hasCookies
-                     ? "この配信ではチャットに投稿できません"
-                     : "ログインするとチャットに参加できます")
+                     ? L("この配信ではチャットに投稿できません")
+                     : L("ログインするとチャットに参加できます"))
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
                     .frame(maxWidth: .infinity, alignment: .leading)

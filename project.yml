@@ -18,12 +18,14 @@ targets:
       - path: YTLite
         excludes:
           - Info.plist
+          - YTLite.entitlements
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.386612.ytlite
         PRODUCT_NAME: YTLite
         INFOPLIST_FILE: YTLite/Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: YTLite/YTLite.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         ENABLE_PREVIEWS: NO

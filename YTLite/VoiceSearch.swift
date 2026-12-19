@@ -9,7 +9,11 @@ final class VoiceSearchController: ObservableObject {
     @Published var transcript = ""
     @Published var errorMessage: String?
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP"))
+    /// 認識言語は表示言語に追随（英語設定ではen-US）
+    private var recognizer: SFSpeechRecognizer? {
+        SFSpeechRecognizer(locale: Locale(
+            identifier: Settings.isEnglish ? "en-US" : "ja-JP"))
+    }
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private let audioEngine = AVAudioEngine()
@@ -30,14 +34,14 @@ final class VoiceSearchController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard status == .authorized else {
-                    self.errorMessage = "音声認識が許可されていません。設定から許可してください。"
+                    self.errorMessage = L("音声認識が許可されていません。設定から許可してください。")
                     return
                 }
                 AVAudioSession.sharedInstance().requestRecordPermission { granted in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         guard granted else {
-                            self.errorMessage = "マイクが許可されていません。設定から許可してください。"
+                            self.errorMessage = L("マイクが許可されていません。設定から許可してください。")
                             return
                         }
                         self.beginRecording(onFinish: onFinish)
@@ -49,7 +53,7 @@ final class VoiceSearchController: ObservableObject {
 
     private func beginRecording(onFinish: @escaping (String) -> Void) {
         guard let recognizer, recognizer.isAvailable else {
-            errorMessage = "音声認識を利用できません。"
+            errorMessage = L("音声認識を利用できません。")
             return
         }
         do {
@@ -57,7 +61,7 @@ final class VoiceSearchController: ObservableObject {
             try session.setCategory(.record, mode: .measurement, options: .duckOthers)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
         } catch {
-            errorMessage = "マイクを開始できませんでした。"
+            errorMessage = L("マイクを開始できませんでした。")
             return
         }
         let request = SFSpeechAudioBufferRecognitionRequest()
@@ -72,7 +76,7 @@ final class VoiceSearchController: ObservableObject {
         do {
             try audioEngine.start()
         } catch {
-            errorMessage = "マイクを開始できませんでした。"
+            errorMessage = L("マイクを開始できませんでした。")
             cleanup()
             return
         }
