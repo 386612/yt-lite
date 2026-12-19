@@ -1692,6 +1692,8 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
+    @AppStorage(Settings.musicArtworkAnimationKey)
+    private var musicArtworkAnimation = true
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dataSaver = Settings.dataSaverEnabled
@@ -1738,22 +1740,14 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                oauthSection
-                botSection
-                playbackSection
-                lyricsSection
-                danmakuSection
-                displaySection
-                shortsSection
-                dearrowSponsorSection
-                downloadSection
-                historySection
-                otherSection
+                Section {
+                    NavigationLink("再生") { playbackPage }
+                    NavigationLink("表示") { displayPage }
+                    NavigationLink("ショート") { shortsPage }
+                    NavigationLink("その他") { otherPage }
+                    NavigationLink("アカウント") { accountPage }
+                }
             }
-            .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
-            .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
-            .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
-            .animation(.easeInOut(duration: 0.2), value: recordHistory)
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
             .tint(YTColor.blue)
@@ -1766,19 +1760,6 @@ struct SettingsSheetView: View {
                         .foregroundColor(YTColor.primaryText)
                 }
                 .ytToolbarGlass(liquidGlass)
-            }
-            .confirmationDialog("視聴履歴をクリアしますか？",
-                                isPresented: $confirmClearHistory,
-                                titleVisibility: .visible) {
-                Button("クリア", role: .destructive) {
-                    LocalWatchHistory.clear()
-                    Settings.hiddenHistoryIDs = []
-                    doneMessage = "視聴履歴をクリアしました。"
-                    onChange()
-                }
-                Button("キャンセル", role: .cancel) {}
-            } message: {
-                Text("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
             }
         }
         .sheet(isPresented: $showCookieLogin) {
@@ -1795,6 +1776,91 @@ struct SettingsSheetView: View {
             loginTask?.cancel()
             loginTask = nil
         }
+    }
+
+    // MARK: カテゴリ別ページ
+
+    private var playbackPage: some View {
+        Form {
+            playbackSection
+            lyricsSection
+            danmakuSection
+            botSection
+        }
+        .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
+        .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("再生")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+    private var displayPage: some View {
+        Form {
+            displaySection
+            dearrowSponsorSection
+        }
+        .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("表示")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+    private var shortsPage: some View {
+        Form {
+            shortsSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("ショート")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+    private var otherPage: some View {
+        Form {
+            downloadSection
+            historySection
+            otherSection
+        }
+        .animation(.easeInOut(duration: 0.2), value: recordHistory)
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("その他")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .confirmationDialog("視聴履歴をクリアしますか？",
+                            isPresented: $confirmClearHistory,
+                            titleVisibility: .visible) {
+            Button("クリア", role: .destructive) {
+                LocalWatchHistory.clear()
+                Settings.hiddenHistoryIDs = []
+                doneMessage = "視聴履歴をクリアしました。"
+                onChange()
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。")
+        }
+    }
+
+    private var accountPage: some View {
+        Form {
+            oauthSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle("アカウント")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
     // MARK: bot対策
@@ -1986,6 +2052,8 @@ struct SettingsSheetView: View {
                 Text("720px").tag(720)
                 Text("1080px").tag(1080)
             }
+            Toggle("Musicアートワークアニメーション",
+                   isOn: $musicArtworkAnimation)
             Picker("アプリアイコン", selection: $appIcon) {
                 Text("デフォルト").tag("default")
                 Text("赤丸").tag("circle")
@@ -2033,6 +2101,11 @@ struct SettingsSheetView: View {
             Button("視聴済みをリセット") {
                 SeenShorts.clear()
                 doneMessage = "視聴済みショートをリセットしました。"
+            }
+            if let doneMessage {
+                Text(doneMessage)
+                    .font(.caption)
+                    .foregroundColor(.gray)
             }
         }
     }

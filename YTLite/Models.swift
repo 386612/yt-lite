@@ -355,6 +355,12 @@ enum Settings {
     /// 256 / 544 / 720 / 1080、デフォルト720）
     static let musicArtworkQualityKey = "ytlite.musicArtworkQuality"
 
+    /// Musicアートワークの移動アニメーション（デフォルトON）。
+    /// OFFではミニ画像を常時表示し、再生画面はフェードで
+    /// 開閉する（移動レイヤーを出さない分軽い）
+    static let musicArtworkAnimationKey =
+        "ytlite.musicArtworkAnimation"
+
     /// カードに再生回数を表示（デフォルトON）
     static let showViewCountKey = "ytlite.showViewCount"
 

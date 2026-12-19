@@ -166,6 +166,11 @@ struct MusicView: View {
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
+    /// アートワーク移動アニメーション（設定→表示）。
+    /// オフでは移動レイヤーを出さず、ミニ画像常時＋
+    /// 再生画面フェードの別処理にする
+    @AppStorage(Settings.musicArtworkAnimationKey)
+    private var musicArtworkAnimation = true
     /// タブ中身とオーバーレイで共有する状態
     @ObservedObject var state: MusicState
     /// このMusicViewが担う部分
@@ -388,11 +393,14 @@ struct MusicView: View {
         waveformStyle != .off && !waveformArtworkOn
     }
     /// 移動するアートワークのレイヤー自体を出さないか。
-    /// アートワークオフ時と歌詞表示中は、透明にして残すの
-    /// ではなくレイヤーごと外し、遷移の合成対象から除く。
-    /// ミニ枠の画像だけは再生バー側に常時残す
+    /// アートワークオフ時・歌詞表示中・アニメーション
+    /// オフ時は、透明にして残すのではなくレイヤーごと
+    /// 外し、遷移の合成対象から除く。ミニ枠の画像だけは
+    /// 再生バー側に常時残し、アニメーションオフ時の
+    /// 全画面アートワークは再生画面側に静止で出す
     private var hidesArtworkLayer: Bool {
         waveformHidesArtwork || showLyrics
+            || !musicArtworkAnimation
     }
     private var waveformRainbowOn: Bool {
         get { state.waveformRainbowOn }
@@ -638,10 +646,11 @@ struct MusicView: View {
                         .transition(.opacity)
                         .zIndex(2.5)
                 }
-                // アートワークオフ時・歌詞表示中は移動
-                // レイヤー自体を出さない。ミニ画像は再生
-                // バーの枠に常時残るため、遷移はプレーヤーの
-                // フェードだけになる
+                // アートワークオフ時・歌詞表示中・
+                // アニメーションオフ時は移動レイヤー自体を
+                // 出さない。ミニ画像は再生バーの枠に常時
+                // 残るため、遷移はプレーヤーのフェードだけ
+                // になる
                 if !hidesArtworkLayer {
                     artworkOverlay(track)
                         .transition(.opacity)
@@ -2338,9 +2347,10 @@ struct MusicView: View {
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時に
             // 背後に黒い枠として残って見えるため透明にする。
-            // ただしアートワークオフ時・歌詞表示中は移動
-            // レイヤー自体を出さないため、ミニ枠自体に画像を
-            // 常時残す（展開時はバーごと透明）
+            // ただしアートワークオフ時・歌詞表示中・
+            // アニメーションオフ時は移動レイヤー自体を
+            // 出さないため、ミニ枠自体に画像を常時残す
+            // （展開時はバーごと透明）
             Color.clear
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
@@ -2448,8 +2458,10 @@ struct MusicView: View {
                 } else {
                     animateNowPlayingProgress(
                         to: 1,
-                        animation: .spring(response: 0.4,
-                                           dampingFraction: 0.86))
+                        animation: musicArtworkAnimation
+                            ? .spring(response: 0.4,
+                                      dampingFraction: 0.86)
+                            : .easeInOut(duration: 0.25))
                 }
             }
     }
@@ -2494,6 +2506,48 @@ struct MusicView: View {
             // 鼠色の枠として残って見えるため透明にする
             Color.clear
                 .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    // アニメーションオフ時は移動レイヤーを
+                    // 出さない代わりに、ここに静止した
+                    // アートワークを出す（再生画面と一緒に
+                    // フェードする）。波形でアートワークを
+                    // 消している時は出さない
+                    if !musicArtworkAnimation,
+                       !waveformHidesArtwork {
+                        GeometryReader { geo in
+                        CachedImage(
+                            url: artwork(
+                                track.thumbnailURL,
+                                size: artworkHighRes
+                                    ? expandedArtworkSize : 256),
+                            maxPixelSize: artworkHighRes
+                                ? expandedArtworkSize : 256,
+                            fadesIn: false,
+                            fallbackURL: artworkHighRes
+                                && expandedArtworkSize != 256
+                                ? artwork(track.thumbnailURL,
+                                          size: 256) : nil,
+                            fallbackMaxPixelSize: 256)
+                            .id(expandedArtworkSize)
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height)
+                            .clipped()
+                            .background(Color(white: 0.15))
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: waveformStyle == .off
+                                    ? 16 : geo.size.width / 2,
+                                style: .circular))
+                            .scaleEffect(player.isPlaying
+                                         ? 1.0 : 0.94)
+                            .animation(
+                                .easeInOut(duration: 0.35),
+                                value: player.isPlaying)
+                            .onTapGesture {
+                                player.togglePlayPause()
+                            }
+                        }
+                    }
+                }
                 // 波形表示中は周りの棒／膜が画面からはみ出さない
                 // ようアートワークを少し小さくする。膜の内側の
                 // 波が見えるよう、波形の内側との間に隙間を取る
@@ -2712,8 +2766,10 @@ struct MusicView: View {
         nowPlayingPullLocked = nil
         animateNowPlayingProgress(
             to: 1,
-            animation: .spring(response: 0.55,
-                               dampingFraction: 0.92))
+            animation: musicArtworkAnimation
+                ? .spring(response: 0.55,
+                          dampingFraction: 0.92)
+                : .easeInOut(duration: 0.25))
         // 高解像度アートワークの取得・デコードと、それに伴う
         // 共有状態の通知（全MusicView再評価）を遷移と重ねると
         // 時々カクつく。キャッシュ済みなら即出し、無ければ
@@ -2740,8 +2796,10 @@ struct MusicView: View {
     private func closeNowPlaying() {
         animateNowPlayingProgress(
             to: 0,
-            animation: .spring(response: 0.5,
-                               dampingFraction: 0.92))
+            animation: musicArtworkAnimation
+                ? .spring(response: 0.5,
+                          dampingFraction: 0.92)
+                : .easeInOut(duration: 0.25))
     }
 
     /// 再生バーと再生画面の間を移動する単一のアートワーク。
