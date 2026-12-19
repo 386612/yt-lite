@@ -68,6 +68,14 @@ final class MusicState: ObservableObject {
     /// 棒をグラデーションで動くレインボーにするか。
     /// 膜には効かない。端末に保存して次回も使う
     @Published var waveformRainbowOn: Bool = false
+    /// 膜の負荷設定（粒子数・内部解像度・fps）。
+    /// 波形チップのメニューで段階的に変えられ、
+    /// 端末に保存して次回も使う。初期値は全て最大
+    @Published var membraneParticles:
+        MembraneParticleLevel = .high
+    @Published var membraneResolution:
+        MembraneResolutionLevel = .high
+    @Published var membraneFPS: MembraneFPSLevel = .high
     @Published var showLyrics: Bool = false
     @Published var lyricsCache: [String: MusicLyrics] = [:]
     @Published var lyricsLoadingID: String?
@@ -339,6 +347,18 @@ struct MusicView: View {
         get { state.waveformRainbowOn }
         nonmutating set { state.waveformRainbowOn = newValue }
     }
+    private var membraneParticles: MembraneParticleLevel {
+        get { state.membraneParticles }
+        nonmutating set { state.membraneParticles = newValue }
+    }
+    private var membraneResolution: MembraneResolutionLevel {
+        get { state.membraneResolution }
+        nonmutating set { state.membraneResolution = newValue }
+    }
+    private var membraneFPS: MembraneFPSLevel {
+        get { state.membraneFPS }
+        nonmutating set { state.membraneFPS = newValue }
+    }
     private var showLyrics: Bool {
         get { state.showLyrics }
         nonmutating set { state.showLyrics = newValue }
@@ -528,8 +548,20 @@ struct MusicView: View {
                         // 粒子まで見える
                         showsArtwork: waveformArtworkOn,
                         rainbow: waveformRainbowOn,
-                        // 閉じている間は60fps描画を止める
-                        isActive: nowPlayingProgress > 0.55)
+                        membraneParticles: membraneParticles,
+                        membraneResolution: membraneResolution,
+                        membraneFPS: membraneFPS,
+                        // 膜はMetal描画（粒子10万個＋ぼかし）が
+                        // 遷移のアートワーク縮小・フェードと
+                        // GPUで競合してカクつくため、遷移中は
+                        // 描画を止めて最後の絵のままフェードし、
+                        // 展開しきってから描画を再開する
+                        // （解析は遷移中も続ける）。棒は軽いので
+                        // 従来通り途中から描く。閉じている間は
+                        // どちらも60fps描画を止める
+                        isActive: waveformStyle == .membrane
+                            ? nowPlayingProgress >= 0.999
+                            : nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
                         // 外側の広がりは従来と同程度に保つ
                         // （268×1.42≒381）
@@ -661,7 +693,7 @@ struct MusicView: View {
         .onChange(of: showLyrics) { _, _ in
             updateWaveformAnalyzer()
         }
-        .onChange(of: nowPlayingProgress > 0.55) { _, _ in
+        .onChange(of: waveformAnalyzing) { _, _ in
             updateWaveformAnalyzer()
         }
         .onChange(of: player.ended) { _, ended in
@@ -2510,6 +2542,53 @@ struct MusicView: View {
             Toggle("棒レインボー", isOn: Binding(
                 get: { waveformRainbowOn },
                 set: { setWaveformRainbowOn($0) }))
+            Divider()
+            // 膜の負荷設定。下げるほど軽くなる
+            Menu("膜の粒子数") {
+                ForEach(MembraneParticleLevel.allCases,
+                        id: \.self) { level in
+                    Button {
+                        setMembraneParticles(level)
+                    } label: {
+                        if membraneParticles == level {
+                            Label(level.label,
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(level.label)
+                        }
+                    }
+                }
+            }
+            Menu("膜の解像度") {
+                ForEach(MembraneResolutionLevel.allCases,
+                        id: \.self) { level in
+                    Button {
+                        setMembraneResolution(level)
+                    } label: {
+                        if membraneResolution == level {
+                            Label(level.label,
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(level.label)
+                        }
+                    }
+                }
+            }
+            Menu("膜のfps") {
+                ForEach(MembraneFPSLevel.allCases,
+                        id: \.self) { level in
+                    Button {
+                        setMembraneFPS(level)
+                    } label: {
+                        if membraneFPS == level {
+                            Label(level.label,
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(level.label)
+                        }
+                    }
+                }
+            }
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "waveform")
@@ -2535,6 +2614,12 @@ struct MusicView: View {
         "ytlite.musicWaveformArtworkOn"
     private static let waveformRainbowKey =
         "ytlite.musicWaveformRainbowOn"
+    private static let membraneParticlesKey =
+        "ytlite.musicMembraneParticles"
+    private static let membraneResolutionKey =
+        "ytlite.musicMembraneResolution"
+    private static let membraneFPSKey =
+        "ytlite.musicMembraneFPS"
 
     private func setWaveformStyle(_ style: MusicWaveformStyle) {
         waveformStyle = style
@@ -2543,18 +2628,29 @@ struct MusicView: View {
         updateWaveformAnalyzer()
     }
 
+    /// FFT解析を回すか。波形が見えている時だけに限るが、
+    /// 膜は遷移中だけ描画を止める（最後の絵で固めて
+    /// フェード）ため、解析は遷移の間も続けて、展開
+    /// しきった時に最新値から再開できるようにする。
+    /// ミニ表示（展開度0）・歌詞表示中・Musicを離れて
+    /// いる間は解析を止める
+    private var waveformAnalyzing: Bool {
+        isPresented && !showLyrics
+            && (nowPlayingProgress > 0.55
+                || (waveformStyle == .membrane
+                    && nowPlayingProgress > 0.01))
+    }
+
     /// 音声タップは常時付けっぱなしにし（棒→オフでも
-    /// 外さない）、FFT解析だけ波形が見えている時に限る。
-    /// ミニ表示・歌詞表示中・Musicを離れている間は描画と
-    /// 解析を止めるが、audioMixには触らない（再生中に
-    /// 付け外しすると一瞬無音になるため）。通常動画の
-    /// 再生中にそのアイテムへタップを付けないよう、
-    /// Musicの曲が現在の時だけアイテムを渡す
+    /// 外さない）、FFT解析だけwaveformAnalyzingの時に限る。
+    /// audioMixには触らない（再生中に付け外しすると
+    /// 一瞬無音になるため）。通常動画の再生中にその
+    /// アイテムへタップを付けないよう、Musicの曲が
+    /// 現在の時だけアイテムを渡す
     private func updateWaveformAnalyzer() {
         WaveformAnalyzer.shared.setEnabled(
             waveformStyle != .off,
-            analyzing: isPresented && !showLyrics
-                && nowPlayingProgress > 0.55,
+            analyzing: waveformAnalyzing,
             currentItem: currentTrack != nil
                 ? player.player.currentItem : nil)
     }
@@ -2569,6 +2665,28 @@ struct MusicView: View {
         waveformRainbowOn = on
         UserDefaults.standard.set(on,
                                   forKey: Self.waveformRainbowKey)
+    }
+
+    private func setMembraneParticles(
+        _ level: MembraneParticleLevel) {
+        membraneParticles = level
+        UserDefaults.standard.set(
+            level.rawValue,
+            forKey: Self.membraneParticlesKey)
+    }
+
+    private func setMembraneResolution(
+        _ level: MembraneResolutionLevel) {
+        membraneResolution = level
+        UserDefaults.standard.set(
+            level.rawValue,
+            forKey: Self.membraneResolutionKey)
+    }
+
+    private func setMembraneFPS(_ level: MembraneFPSLevel) {
+        membraneFPS = level
+        UserDefaults.standard.set(level.rawValue,
+                                  forKey: Self.membraneFPSKey)
     }
 
     /// 提供元の手動選択。設定順に全提供元を並べ、設定で
@@ -3139,6 +3257,22 @@ struct MusicView: View {
         if let savedRainbow = UserDefaults.standard.object(
             forKey: Self.waveformRainbowKey) as? Bool {
             waveformRainbowOn = savedRainbow
+        }
+        if let saved = UserDefaults.standard.object(
+            forKey: Self.membraneParticlesKey) as? Int,
+           let level = MembraneParticleLevel(rawValue: saved) {
+            membraneParticles = level
+        }
+        if let saved = UserDefaults.standard.object(
+            forKey: Self.membraneResolutionKey) as? Int,
+           let level = MembraneResolutionLevel(
+               rawValue: saved) {
+            membraneResolution = level
+        }
+        if let saved = UserDefaults.standard.object(
+            forKey: Self.membraneFPSKey) as? Int,
+           let level = MembraneFPSLevel(rawValue: saved) {
+            membraneFPS = level
         }
         updateWaveformAnalyzer()
         UserDefaults.standard.removeObject(
@@ -3844,6 +3978,11 @@ private struct MusicSeekBar: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.25))
                         .frame(height: 4)
+                    // 読み込み済み区間は薄い白
+                    Capsule().fill(Color.white.opacity(0.55))
+                        .frame(width: width * min(
+                            max(max(clock.bufferedFraction, fraction), 0),
+                            1), height: 4)
                     Capsule().fill(Color.white)
                         .frame(width: width * fraction, height: 4)
                     Circle().fill(Color.white)

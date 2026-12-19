@@ -25,6 +25,40 @@ enum MusicWaveformStyle: Int, CaseIterable {
     }
 }
 
+/// 膜の粒子数（1辺）。段階を下げるごとに粒子総数が
+/// 約半分になり、粒子計算とドット描画の負荷が下がる。
+/// 初期値はNCS4JSデフォルトの322
+enum MembraneParticleLevel: Int, CaseIterable {
+    case high = 322
+    case medium = 228
+    case low = 161
+    case lowest = 114
+
+    var label: String { "\(rawValue)×\(rawValue)" }
+}
+
+/// 膜のドット／ぼかしの内部解像度上限。段階を下げる
+/// ごとにぼかし・合成の画素数が減る。初期値は1024
+enum MembraneResolutionLevel: Int, CaseIterable {
+    case high = 1024
+    case medium = 768
+    case low = 512
+    case lowest = 384
+
+    var label: String { "\(rawValue)px" }
+}
+
+/// 膜の描画fps。段階を下げるごとに1秒あたりの描画
+/// 回数が減る。初期値は60
+enum MembraneFPSLevel: Int, CaseIterable {
+    case high = 60
+    case medium = 45
+    case low = 30
+    case lowest = 20
+
+    var label: String { "\(rawValue)fps" }
+}
+
 /// 再生中の音声をMTAudioProcessingTapで横取りし、vDSPのFFTで
 /// 64帯域のレベルに変換する。音声自体はそのまま通す。
 /// 解析は512サンプルごと（約86〜94回/秒、1024点FFTを
@@ -413,15 +447,24 @@ struct CircularWaveformView: View {
     /// 棒をグラデーションで動くレインボーにするか。
     /// 膜には効かない（膜はアートワーク代表色のまま）
     var rainbow = false
-    /// 再生画面が開いている時だけ60fpsで描き直す。
-    /// 閉じている間（透明）まで回すと無駄な負荷になる
+    /// 膜の負荷設定（粒子数・内部解像度・fps）。
+    /// 波形チップのメニューで変えられる
+    var membraneParticles: MembraneParticleLevel = .high
+    var membraneResolution: MembraneResolutionLevel = .high
+    var membraneFPS: MembraneFPSLevel = .high
+    /// 60fpsで描き直すか。膜は展開しきった時だけtrue
+    /// になり、遷移中・閉じている間は最後の絵で固まる。
+    /// 棒は展開途中から描く
     var isActive = true
 
     var body: some View {
         Group {
             if style == .membrane {
                 NCSMembraneView(color: color,
-                                isActive: isActive)
+                                isActive: isActive,
+                                particles: membraneParticles,
+                                resolution: membraneResolution,
+                                fps: membraneFPS)
             } else if isActive {
                 // 解析更新は約20回/秒しか来ないため、表示
                 // リフレッシュごとに補間値を描いて60fpsに
@@ -533,6 +576,9 @@ struct CircularWaveformView: View {
 private struct NCSMembraneView: UIViewRepresentable {
     var color: Color
     var isActive: Bool
+    var particles: MembraneParticleLevel
+    var resolution: MembraneResolutionLevel
+    var fps: MembraneFPSLevel
 
     func makeCoordinator() -> NCSMembraneRenderer? {
         guard let device = MTLCreateSystemDefaultDevice()
@@ -553,14 +599,23 @@ private struct NCSMembraneView: UIViewRepresentable {
         // LC側でMetal HUDが有効でもこのレイヤーには出さない
         (view.layer as? CAMetalLayer)?
             .developerHUDProperties = ["mode": "disabled"]
-        view.preferredFramesPerSecond = 60
+        view.preferredFramesPerSecond = fps.rawValue
         view.enableSetNeedsDisplay = false
         view.isPaused = !isActive
+        context.coordinator?.setQuality(
+            particleCount: particles.rawValue,
+            maxTextureSize: resolution.rawValue)
         context.coordinator?.setColor(color, snap: true)
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
+        if view.preferredFramesPerSecond != fps.rawValue {
+            view.preferredFramesPerSecond = fps.rawValue
+        }
+        context.coordinator?.setQuality(
+            particleCount: particles.rawValue,
+            maxTextureSize: resolution.rawValue)
         context.coordinator?.setColor(color, snap: false)
         if view.isPaused == isActive {
             view.isPaused = !isActive
@@ -570,19 +625,32 @@ private struct NCSMembraneView: UIViewRepresentable {
                 context.coordinator?.resetClock()
             }
         }
+        // 遷移中は描画を止めて最後の絵のままフェード
+        // する（isPausedでもレイヤーの絵は残る）。ただし
+        // 一度も描いていないと空白のままフェードイン
+        // して展開完了時に突然出るため、最初の1枚だけ
+        // 停止中でも描いておく
+        if !isActive,
+           context.coordinator?.hasDrawn == false,
+           view.bounds.width > 0, view.bounds.height > 0 {
+            view.draw()
+        }
     }
 }
 
 private final class NCSMembraneRenderer: NSObject,
     MTKViewDelegate {
-    /// NCS4JSのデフォルトdotCount。点は322×322個
-    private static let dotCount = 322
+    /// 粒子数（1辺）。初期値はNCS4JSデフォルトの322で、
+    /// 波形チップの設定で段階的に減らせる
+    private var dotCount = MembraneParticleLevel.high.rawValue
     /// 球座標から画面座標への倍率（最大半径0.9×1.05で
     /// 枠の約0.47倍半径＝従来の膜の外縁に合わせる）
     private static let scale: Float = 1.05
     /// ドット／ぼかしの内部解像度の上限。発光する点の
-    /// 見た目に対して十分で、ぼかしの負荷を抑える
-    private static let maxTextureSize = 1024
+    /// 見た目に対して十分で、ぼかしの負荷を抑える。
+    /// 波形チップの設定で段階的に減らせる
+    private var maxTextureSize =
+        MembraneResolutionLevel.high.rawValue
 
     let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -592,7 +660,7 @@ private final class NCSMembraneRenderer: NSObject,
     private let finalPipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private let quadBuffer: MTLBuffer
-    private let particleTexture: MTLTexture
+    private var particleTexture: MTLTexture
     private var dotTexture: MTLTexture?
     private var blurXTexture: MTLTexture?
     private var blurYTexture: MTLTexture?
@@ -600,6 +668,8 @@ private final class NCSMembraneRenderer: NSObject,
 
     private var targetColor = SIMD3<Float>(1, 1, 1)
     private var displayedColor = SIMD3<Float>(1, 1, 1)
+    /// 一度でも描画できたか（停止中の初回1枚描画用）
+    private(set) var hasDrawn = false
     private var lastFrameTime: CFTimeInterval?
     private var elapsed: Float = 0
     private var amplitudeIntegral: Float = 0
@@ -690,8 +760,8 @@ private final class NCSMembraneRenderer: NSObject,
         let particleDescriptor = MTLTextureDescriptor
             .texture2DDescriptor(
                 pixelFormat: .rg32Float,
-                width: Self.dotCount,
-                height: Self.dotCount,
+                width: MembraneParticleLevel.high.rawValue,
+                height: MembraneParticleLevel.high.rawValue,
                 mipmapped: false)
         particleDescriptor.usage = [.shaderWrite, .shaderRead]
         particleDescriptor.storageMode = .private
@@ -699,6 +769,28 @@ private final class NCSMembraneRenderer: NSObject,
             descriptor: particleDescriptor) else { return nil }
         self.particleTexture = particleTexture
         super.init()
+    }
+
+    /// 波形チップの負荷設定を反映する。粒子数が変わったら
+    /// 粒子テクスチャを作り直す。解像度は次回描画時の
+    /// ensureTexturesで追従する
+    func setQuality(particleCount: Int, maxTextureSize: Int) {
+        self.maxTextureSize = maxTextureSize
+        guard particleCount != dotCount else { return }
+        let descriptor = MTLTextureDescriptor
+            .texture2DDescriptor(
+                pixelFormat: .rg32Float,
+                width: particleCount,
+                height: particleCount,
+                mipmapped: false)
+        descriptor.usage = [.shaderWrite, .shaderRead]
+        descriptor.storageMode = .private
+        guard let texture = device.makeTexture(
+            descriptor: descriptor) else { return }
+        particleTexture = texture
+        dotCount = particleCount
+        // 停止中でも新しい粒子数で1枚描き直させる
+        hasDrawn = false
     }
 
     func setColor(_ color: Color, snap: Bool) {
@@ -732,7 +824,7 @@ private final class NCSMembraneRenderer: NSObject,
         guard drawableWidth > 0, drawableHeight > 0
         else { return }
         let size = min(min(drawableWidth, drawableHeight),
-                       Self.maxTextureSize)
+                       maxTextureSize)
         guard ensureTextures(size: size),
               let dotTexture, let blurXTexture,
               let blurYTexture
@@ -780,8 +872,8 @@ private final class NCSMembraneRenderer: NSObject,
             let threadgroup = MTLSize(width: 16, height: 16,
                                       depth: 1)
             let groups = MTLSize(
-                width: (Self.dotCount + 15) / 16,
-                height: (Self.dotCount + 15) / 16,
+                width: (dotCount + 15) / 16,
+                height: (dotCount + 15) / 16,
                 depth: 1)
             encoder.dispatchThreadgroups(
                 groups, threadsPerThreadgroup: threadgroup)
@@ -789,9 +881,9 @@ private final class NCSMembraneRenderer: NSObject,
         }
 
         // 2. ドット描画
-        let dotRadius = 0.9 / Float(Self.dotCount)
+        let dotRadius = 0.9 / Float(dotCount)
         var dotUniforms = DotUniforms(
-            dotCount: Int32(Self.dotCount),
+            dotCount: Int32(dotCount),
             dotRadius: dotRadius,
             dotRadiusPX: dotRadius * Self.scale
                 * 0.5 * Float(size),
@@ -811,7 +903,7 @@ private final class NCSMembraneRenderer: NSObject,
             encoder.drawPrimitives(
                 type: .triangleStrip, vertexStart: 0,
                 vertexCount: 4,
-                instanceCount: Self.dotCount * Self.dotCount)
+                instanceCount: dotCount * dotCount)
         }
 
         // 3. 分離ガウスぼかし（横→縦）
@@ -875,6 +967,7 @@ private final class NCSMembraneRenderer: NSObject,
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        hasDrawn = true
     }
 
     /// 低音振幅。帯域レベル（40Hz〜16kHz対数64帯域）から

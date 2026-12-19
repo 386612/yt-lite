@@ -420,6 +420,15 @@ struct RootView: View {
             // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
             // （映像が透けて茶色っぽくなるのを防ぐ）
             .modifier(YTTabBarStyle(liquidGlass: liquidGlass))
+            // Liquid Glass時はタブバーのラベル文字を消す。
+            // tabLabel側でアイコンのみにしても、UIKit側に
+            // 一度作られたタブ項目のタイトルはデザイン切替で
+            // 更新されず残ることがある（実機で消えなかった）ため、
+            // 実物のタブバー項目のタイトルも直接消す
+            .background {
+                TabBarTitleHider(enabled: isLiquidGlassTabBar)
+                    .frame(width: 0, height: 0)
+            }
             // 既存デザイン（iOS 26）では自前の従来型タブバーを
             // 下端に敷き、その分コンテンツのセーフエリアを縮める。
             // Music表示中は同じバーのボタンだけが切り替わる
@@ -772,5 +781,58 @@ struct OpenFromThumbnail: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Liquid Glass時にシステムタブバーのラベル文字を消す。
+/// SwiftUI側のタブラベルをアイコンのみにしても、UIKit側に
+/// 一度作られたタブ項目のタイトルは残ることがあるため、
+/// 実物のUITabBarを探して項目のタイトルを直接消す。
+/// 既存デザインではシステムタブバー自体を隠して自前バーに
+/// 替えるので、タイトルを戻す必要はない。旧iOSでは
+/// enabledが常にfalseで何もしない
+private struct TabBarTitleHider: UIViewRepresentable {
+    var enabled: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        apply(from: view)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        apply(from: view)
+    }
+
+    private func apply(from view: UIView) {
+        guard enabled else { return }
+        // タブバーがまだ階層に入っていない／項目が作り直された
+        // 直後の場合があるため、少し置いてからも当てる
+        for delay in [0.0, 0.1, 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard let window = view.window,
+                      let tabBar = Self.findTabBar(in: window)
+                else { return }
+                for item in tabBar.items ?? [] {
+                    if item.title != nil {
+                        item.title = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private static func findTabBar(in view: UIView) -> UITabBar? {
+        if let tabBar = view as? UITabBar {
+            return tabBar
+        }
+        for subview in view.subviews {
+            if let tabBar = findTabBar(in: subview) {
+                return tabBar
+            }
+        }
+        return nil
     }
 }
