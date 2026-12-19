@@ -1747,6 +1747,9 @@ struct SettingsSheetView: View {
                     NavigationLink("その他") { otherPage }
                     NavigationLink("アカウント") { accountPage }
                 }
+                Section {
+                    storageLink
+                }
             }
             .scrollContentBackground(.hidden)
             .background(YTColor.background)
@@ -2102,6 +2105,10 @@ struct SettingsSheetView: View {
                 SeenShorts.clear()
                 doneMessage = "視聴済みショートをリセットしました。"
             }
+            Button("興味なしをリセット") {
+                NotInterestedShorts.clear()
+                doneMessage = "興味なしショートをリセットしました。"
+            }
             if let doneMessage {
                 Text(doneMessage)
                     .font(.caption)
@@ -2170,7 +2177,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("ダウンロード")
         } footer: {
-            Text("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→その他→ストレージ管理。")
+            Text("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。")
         }
     }
 
@@ -2205,24 +2212,28 @@ struct SettingsSheetView: View {
 
     // MARK: その他
 
+    // 設定トップ（最初のページ）に出すストレージ管理への入口
+    private var storageLink: some View {
+        NavigationLink {
+            StorageManagementView()
+        } label: {
+            HStack {
+                Text("ストレージ管理")
+                Spacer()
+                Text(storageSizeText)
+                    .foregroundColor(.gray)
+            }
+        }
+        .task {
+            // 実ファイル走査の合計（以前のHTTP＋メモリのみの
+            // 集計はWebKit分等が漏れて過少だった）
+            storageSizeText = Format.fileSize(
+                await StorageScanner.totalSize())
+        }
+    }
+
     private var otherSection: some View {
         Section("その他") {
-            NavigationLink {
-                StorageManagementView()
-            } label: {
-                HStack {
-                    Text("ストレージ管理")
-                    Spacer()
-                    Text(storageSizeText)
-                        .foregroundColor(.gray)
-                }
-            }
-            .task {
-                // 実ファイル走査の合計（以前のHTTP＋メモリのみの
-                // 集計はWebKit分等が漏れて過少だった）
-                storageSizeText = Format.fileSize(
-                    await StorageScanner.totalSize())
-            }
             Toggle("Metal HUD", isOn: $metalHUD)
             if let doneMessage {
                 Text(doneMessage)
@@ -2238,6 +2249,12 @@ struct SettingsSheetView: View {
             }
             if !Settings.playbackDebug.isEmpty {
                 Text("再生開始診断: \(Settings.playbackDebug)")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
+            if !Settings.hdrDebug.isEmpty {
+                Text("HDR診断: \(Settings.hdrDebug)")
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)

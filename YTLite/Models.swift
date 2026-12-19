@@ -73,6 +73,13 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
     }
 
+    /// HDR診断（直近の通常再生。player応答のadaptiveFormats色情報と、
+    /// 統計情報を開いた時に取得したHLSマニフェスト内訳。URLは含めない）
+    static var hdrDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.hdrDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.hdrDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを

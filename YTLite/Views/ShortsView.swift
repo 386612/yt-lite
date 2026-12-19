@@ -887,6 +887,12 @@ enum NotInterestedShorts {
         return cachedSet?.contains(id) ?? false
     }
 
+    static func clear() {
+        cached = []
+        cachedSet = []
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+
     static func record(_ id: String) {
         var list = ids
         list.removeAll { $0 == id }

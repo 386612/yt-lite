@@ -134,6 +134,13 @@ final class PlayerController: ObservableObject {
     private var resolveFinishedAt: Date?
     private var readyAt: Date?
     private var resolveTiming = ""
+    /// HDR診断。adaptive側はplayer応答から、HLS側は統計情報を
+    /// 開いた時だけマニフェストを1回取得して埋める
+    /// （通常再生のたびに余分な通信を増やさないため）
+    private var hdrAdaptiveDiagnostic = ""
+    private var hdrHLSDiagnostic = ""
+    private var hdrHLSFetchKey = ""
+    private var hdrDiagnosticTask: Task<Void, Never>?
     private var firstFrameRecorded = false
     /// 開始直後のビットレート上限を外すタスク（準備完了直後に
     /// 外すとvariant切替で初回セグメントを取り直し得るため遅らせる）
@@ -716,6 +723,11 @@ final class PlayerController: ObservableObject {
         resolveFinishedAt = nil
         readyAt = nil
         resolveTiming = ""
+        hdrDiagnosticTask?.cancel()
+        hdrDiagnosticTask = nil
+        hdrAdaptiveDiagnostic = ""
+        hdrHLSDiagnostic = ""
+        hdrHLSFetchKey = ""
         firstFrameRecorded = false
         playbackStarted = false
         uncapTask?.cancel()
@@ -736,6 +748,9 @@ final class PlayerController: ObservableObject {
             pendingResumeTime = 0
             resolveTiming = resolution.timing
             resolveFinishedAt = Date()
+            applyHDRDiagnostic(resolution: resolution,
+                               videoID: videoID,
+                               audioOnly: audioOnly)
             if let info = resolution.info {
                 qualities = info.qualities
                 captionTracks = info.captionTracks
@@ -800,6 +815,9 @@ final class PlayerController: ObservableObject {
             resolveTiming = resolution.timing
             resolveFinishedAt = Date()
             guard generation == loadGeneration, currentVideoID == videoID else { return }
+            applyHDRDiagnostic(resolution: resolution,
+                               videoID: videoID,
+                               audioOnly: audioOnly)
             // 次回の再オープン用に解決結果を保持する
             if !resolution.candidates.isEmpty {
                 if prefetched.count > 4 {
@@ -853,6 +871,31 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// player応答側のHDR診断を保持し、設定→その他にも残す。
+    /// HLS内訳は統計情報を開いた時に追記される
+    private func applyHDRDiagnostic(
+        resolution: InnerTube.PlaybackResolution, videoID: String,
+        audioOnly: Bool) {
+        hdrAdaptiveDiagnostic = resolution.hdrDiagnostic
+        // Music再生で直近の通常動画の診断を上書きしない
+        if !audioOnly {
+            updateHDRDebug(videoID: videoID)
+        }
+    }
+
+    private func updateHDRDebug(videoID: String) {
+        var parts = ["動画ID \(videoID)"]
+        if !hdrAdaptiveDiagnostic.isEmpty {
+            parts.append(hdrAdaptiveDiagnostic)
+        }
+        if !hdrHLSDiagnostic.isEmpty {
+            parts.append(hdrHLSDiagnostic)
+        }
+        if parts.count > 1 {
+            Settings.hdrDebug = parts.joined(separator: " / ")
+        }
+    }
+
     /// 再生開始後に走らせる字幕選択とSponsorBlock取得。
     /// 再生開始より先にやるとマニフェスト取得と競合するため分ける
     private func startSideTasks(
@@ -900,6 +943,15 @@ final class PlayerController: ObservableObject {
         let attempt = attempts[candidateIndex]
         currentAttemptProxied = attempt.proxied
         currentStreamCandidate = attempt.candidate
+        // 候補が切り替わったら、前の候補のHLS内訳を残さない
+        let hdrKey = (currentVideoID ?? "") + "|"
+            + attempt.candidate.url.absoluteString
+        if !hdrHLSFetchKey.isEmpty, hdrHLSFetchKey != hdrKey {
+            hdrDiagnosticTask?.cancel()
+            hdrDiagnosticTask = nil
+            hdrHLSDiagnostic = ""
+            hdrHLSFetchKey = ""
+        }
         // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
         // 候補側で実長が取れなければ曲情報側の値を使う
         expectedDuration = attempt.candidate.audioOnlyFormat
@@ -1177,6 +1229,8 @@ final class PlayerController: ObservableObject {
         flushWatchHistory()
         loadGeneration += 1
         prefetchTask?.cancel()
+        hdrDiagnosticTask?.cancel()
+        hdrDiagnosticTask = nil
         clearStandby()
         currentVideoID = videoID
         currentAudioOnly = audioOnly
@@ -1199,6 +1253,9 @@ final class PlayerController: ObservableObject {
         resolveFinishedAt = nil
         readyAt = nil
         resolveTiming = audioOnly ? "Musicキャッシュ" : "ダウンロード済み"
+        hdrAdaptiveDiagnostic = ""
+        hdrHLSDiagnostic = ""
+        hdrHLSFetchKey = ""
         firstFrameRecorded = false
         playbackStarted = false
         uncapTask?.cancel()
@@ -1411,6 +1468,20 @@ final class PlayerController: ObservableObject {
             + (duration > 0 ? " / " + Format.timeLabel(duration) : ""))
         add("再生速度", String(format: "%g倍", rate))
         add("選択画質", selectedQualityHeight.map { "\($0)p" } ?? "自動")
+        // HDR診断。HLS内訳はここを開いた時だけ取得する
+        requestHDRHLSDiagnosticIfNeeded()
+        add("HDR表示対応",
+            AVPlayer.eligibleForHDRPlayback ? "対応" : "非対応")
+        add("HDR形式（応答）",
+            hdrAdaptiveDiagnostic.isEmpty
+                ? "取得なし" : hdrAdaptiveDiagnostic)
+        add("HDR形式（HLS）",
+            hdrHLSDiagnostic.isEmpty
+                ? (currentAudioOnly
+                   ? "対象外（音声のみ）"
+                   : currentStreamCandidate == nil
+                       ? "対象外" : "取得待ち")
+                : hdrHLSDiagnostic)
         guard let item = player.currentItem else { return rows }
         let size = item.presentationSize
         if size.width > 0, size.height > 0 {
@@ -1418,6 +1489,7 @@ final class PlayerController: ObservableObject {
                 + "\(Int(size.height.rounded()))")
         }
         // トラック情報（取れる場合のみ。HLSでは空のこともある）
+        var shownVideoColor = false
         for track in item.tracks {
             guard let assetTrack = track.assetTrack else { continue }
             let codec = assetTrack.formatDescriptions.first
@@ -1430,6 +1502,45 @@ final class PlayerController: ObservableObject {
                         + "\(Int(abs(natural.height).rounded()))")
                 }
                 add("映像コーデック", codec)
+                if !shownVideoColor,
+                   let description = assetTrack.formatDescriptions.first {
+                    shownVideoColor = true
+                    let formatDescription =
+                        description as! CMFormatDescription
+                    func colorValue(_ key: CFString) -> String? {
+                        CMFormatDescriptionGetExtension(
+                            formatDescription, extensionKey: key)
+                            as? String
+                    }
+                    let primaries = colorValue(
+                        kCMFormatDescriptionExtension_ColorPrimaries)
+                    let transfer = colorValue(
+                        kCMFormatDescriptionExtension_TransferFunction)
+                    let matrix = colorValue(
+                        kCMFormatDescriptionExtension_YCbCrMatrix)
+                    add("色域（primaries）", primaries ?? "不明")
+                    add("伝達関数", transfer ?? "不明")
+                    add("色変換行列", matrix ?? "不明")
+                    let upperTransfer = (transfer ?? "").uppercased()
+                    let judgement: String
+                    if upperTransfer.contains("2084")
+                        || upperTransfer.contains("PQ") {
+                        judgement = "PQ HDR"
+                    } else if upperTransfer.contains("HLG")
+                        || upperTransfer.contains("B67") {
+                        judgement = "HLG HDR"
+                    } else if primaries?.contains("2020") == true {
+                        judgement = "SDR（BT.2020）"
+                    } else if primaries == nil, transfer == nil {
+                        judgement = "不明（色情報なし）"
+                    } else {
+                        judgement = "SDR"
+                    }
+                    add("映像HDR判定", judgement)
+                    add("HDRトラック特性",
+                        assetTrack.hasMediaCharacteristic(
+                            .containsHDRVideo) ? "あり" : "なし")
+                }
                 if assetTrack.nominalFrameRate > 0 {
                     add("フレームレート",
                         String(format: "%.0f fps",
@@ -1456,6 +1567,9 @@ final class PlayerController: ObservableObject {
             default:
                 break
             }
+        }
+        if !shownVideoColor, !currentAudioOnly {
+            add("映像HDR判定", "不明（映像トラック情報なし）")
         }
         // バッファ先読み量
         if let range = item.loadedTimeRanges.last?.timeRangeValue {
@@ -1529,12 +1643,256 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// 統計情報を開いた時だけ、現在のHLSマニフェスト内訳を
+    /// 1回取得する。通常再生では余分な通信をしない。
+    /// 候補が切り替わったら次の統計表示で取り直す
+    private func requestHDRHLSDiagnosticIfNeeded() {
+        guard !currentAudioOnly, let videoID = currentVideoID,
+              let candidate = currentStreamCandidate else { return }
+        guard Self.isHLS(candidate.url) else {
+            if hdrHLSDiagnostic.isEmpty {
+                hdrHLSDiagnostic = "HLS内訳: HLS候補ではない"
+                updateHDRDebug(videoID: videoID)
+            }
+            return
+        }
+        let key = videoID + "|" + candidate.url.absoluteString
+        guard hdrHLSFetchKey != key else { return }
+        hdrHLSFetchKey = key
+        hdrHLSDiagnostic = "HLS内訳: 取得中"
+        hdrDiagnosticTask?.cancel()
+        hdrDiagnosticTask = Task { [weak self] in
+            let text = await Self.fetchHLSManifestDiagnostic(
+                candidate: candidate)
+            guard !Task.isCancelled, let self,
+                  self.currentVideoID == videoID,
+                  self.hdrHLSFetchKey == key else { return }
+            self.hdrHLSDiagnostic = text
+            self.updateHDRDebug(videoID: videoID)
+        }
+    }
+
+    private nonisolated static func isHLS(_ url: URL) -> Bool {
+        url.pathExtension.lowercased() == "m3u8"
+            || url.path.lowercased().contains("/manifest/hls")
+            || url.host?.lowercased() == "manifest.googlevideo.com"
+    }
+
+    private nonisolated static func fetchHLSManifestDiagnostic(
+        candidate: InnerTube.StreamCandidate) async -> String {
+        var request = URLRequest(
+            url: StreamProxyLoader.appendingPoToken(
+                candidate.url, token: candidate.gvsPoToken),
+            timeoutInterval: 8)
+        request.setValue(candidate.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, response) = try await URLSession.shared
+                .data(for: request)
+            if let http = response as? HTTPURLResponse,
+               http.statusCode >= 400 {
+                return "HLS内訳: 取得失敗 HTTP\(http.statusCode)"
+            }
+            guard data.count <= 2_000_000 else {
+                return "HLS内訳: マニフェストが大きすぎる"
+                    + "（\(data.count) bytes）"
+            }
+            guard let text = String(data: data, encoding: .utf8),
+                  text.contains("#EXTM3U") else {
+                return "HLS内訳: マニフェスト形式ではない"
+            }
+            return summarizeHLSManifest(text)
+        } catch {
+            return "HLS内訳: 取得失敗（\(error.localizedDescription)）"
+        }
+    }
+
+    /// HLSマスターのvariant内訳。VIDEO-RANGE・CODECS・
+    /// SUPPLEMENTAL-CODECS・解像度・帯域だけを要約し、
+    /// variant URL自体は表示・保存しない
+    private nonisolated static func summarizeHLSManifest(
+        _ text: String) -> String {
+        func attributes(_ line: String) -> [String: String] {
+            guard let colon = line.firstIndex(of: ":") else { return [:] }
+            let rest = line[line.index(after: colon)...]
+            var fields: [String] = []
+            var current = ""
+            var inQuotes = false
+            for character in rest {
+                if character == "\"" {
+                    inQuotes.toggle()
+                    current.append(character)
+                } else if character == ",", !inQuotes {
+                    fields.append(current)
+                    current = ""
+                } else {
+                    current.append(character)
+                }
+            }
+            if !current.isEmpty { fields.append(current) }
+            var result: [String: String] = [:]
+            for field in fields {
+                guard let equal = field.firstIndex(of: "=") else {
+                    continue
+                }
+                let key = field[..<equal]
+                    .trimmingCharacters(in: .whitespaces)
+                    .uppercased()
+                var value = field[field.index(after: equal)...]
+                    .trimmingCharacters(in: .whitespaces)
+                if value.hasPrefix("\""), value.hasSuffix("\""),
+                   value.count >= 2 {
+                    value = String(value.dropFirst().dropLast())
+                }
+                result[key] = value
+            }
+            return result
+        }
+        func codecLabel(_ token: String) -> String {
+            let codec = token.trimmingCharacters(in: .whitespaces)
+                .split(separator: "/").first.map(String.init) ?? ""
+            let fields = codec.split(separator: ".").map(String.init)
+            guard let family = fields.first, !family.isEmpty else {
+                return "不明"
+            }
+            if family == "vp09", fields.count > 1 {
+                return "vp09.\(fields[1])"
+            }
+            if family == "av01", fields.count > 3,
+               Int(fields[3]) != nil {
+                return "av01(\(fields[3])bit)"
+            }
+            return family
+        }
+
+        var variants: [[String: String]] = []
+        var audioRenditions = 0
+        var segmentCount = 0
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if line.hasPrefix("#EXT-X-STREAM-INF") {
+                variants.append(attributes(line))
+            } else if line.hasPrefix("#EXT-X-MEDIA:") {
+                let attrs = attributes(line)
+                if attrs["TYPE"]?.uppercased() == "AUDIO" {
+                    audioRenditions += 1
+                }
+            } else if !line.isEmpty, !line.hasPrefix("#") {
+                segmentCount += 1
+            }
+        }
+        guard !variants.isEmpty else {
+            return segmentCount > 0
+                ? "HLS内訳: variantプレイリスト直接"
+                    + "（EXT-X-STREAM-INFなし）"
+                : "HLS内訳: variantなし"
+        }
+
+        var rangeCounts: [String: Int] = [:]
+        var codecCounts: [String: Int] = [:]
+        var supplemental = Set<String>()
+        var missingCodecs = 0
+        struct HDRGroup: Hashable {
+            var range: String
+            var height: Int
+            var codec: String
+        }
+        var hdrGroups: [HDRGroup: (count: Int, maxBandwidth: Int)] = [:]
+        let videoFamilies: Set<String> = [
+            "avc1", "hvc1", "hev1", "av01", "vp09",
+            "dvh1", "dvhe", "dav1",
+        ]
+        for attrs in variants {
+            let range = (attrs["VIDEO-RANGE"] ?? "無し")
+                .uppercased()
+            rangeCounts[range, default: 0] += 1
+            let codecTokens = (attrs["CODECS"] ?? "")
+                .split(separator: ",").map(String.init)
+            let videoCodecs = codecTokens.filter {
+                let family = $0.trimmingCharacters(in: .whitespaces)
+                    .split(separator: ".").first.map(String.init) ?? ""
+                return videoFamilies.contains(family)
+            }
+            if videoCodecs.isEmpty {
+                missingCodecs += 1
+            }
+            for token in videoCodecs {
+                codecCounts[codecLabel(token), default: 0] += 1
+            }
+            if let value = attrs["SUPPLEMENTAL-CODECS"] {
+                for token in value.split(separator: ",") {
+                    supplemental.insert(codecLabel(String(token)))
+                }
+            }
+            if range == "PQ" || range == "HLG" {
+                let resolution = attrs["RESOLUTION"] ?? ""
+                let height = resolution.split(separator: "x")
+                    .last.flatMap { Int($0) } ?? 0
+                let codec = videoCodecs.first.map(codecLabel) ?? "不明"
+                let group = HDRGroup(range: range, height: height,
+                                     codec: codec)
+                let bandwidth = Int(attrs["BANDWIDTH"] ?? "") ?? 0
+                let old = hdrGroups[group] ?? (0, 0)
+                hdrGroups[group] = (old.count + 1,
+                                    max(old.maxBandwidth, bandwidth))
+            }
+        }
+
+        var parts = ["HLS内訳: variant\(variants.count)件"]
+        let ranges = rangeCounts.keys.sorted().map {
+            "\($0)×\(rangeCounts[$0] ?? 0)"
+        }.joined(separator: ", ")
+        parts.append("VIDEO-RANGE \(ranges)")
+        if !codecCounts.isEmpty {
+            let codecs = codecCounts.keys.sorted().map {
+                "\($0)×\(codecCounts[$0] ?? 0)"
+            }.joined(separator: ", ")
+            parts.append("CODECS \(codecs)")
+        }
+        if missingCodecs > 0 {
+            parts.append("映像CODECSなし×\(missingCodecs)")
+        }
+        if !supplemental.isEmpty {
+            parts.append("SUPPLEMENTAL-CODECS "
+                         + supplemental.sorted()
+                             .joined(separator: ", "))
+        }
+        if hdrGroups.isEmpty {
+            parts.append("HDR variantなし")
+        } else {
+            let groups = hdrGroups.keys.sorted {
+                if $0.range != $1.range { return $0.range < $1.range }
+                if $0.height != $1.height { return $0.height > $1.height }
+                return $0.codec < $1.codec
+            }.map { group -> String in
+                let value = hdrGroups[group] ?? (0, 0)
+                let height = group.height > 0
+                    ? "\(group.height)p" : "解像度不明"
+                let bandwidth = value.maxBandwidth > 0
+                    ? String(format: " 最大%.1fMbps",
+                             Double(value.maxBandwidth) / 1_000_000)
+                    : ""
+                return "\(group.range) \(height) \(group.codec)"
+                    + "×\(value.count)\(bandwidth)"
+            }
+            parts.append("HDR " + groups.joined(separator: ", "))
+        }
+        if audioRenditions > 0 {
+            parts.append("音声rendition\(audioRenditions)件")
+        }
+        return parts.joined(separator: " / ")
+    }
+
     func stop() {
         flushWatchHistory()
         wantsToPlay = false
         pendingSeekTarget = nil
         loadGeneration += 1
         prefetchTask?.cancel()
+        hdrDiagnosticTask?.cancel()
+        hdrDiagnosticTask = nil
         clearStandby()
         statusObservation?.invalidate()
         statusObservation = nil

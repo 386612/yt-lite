@@ -27,6 +27,11 @@ final class MusicCacheStore: ObservableObject {
         var lastPlayedAt: Date
         /// 所属プレイリスト名（表示用）
         var playlistTitles: [String]
+        /// 曲の実長（秒）。音声のみ断片化MP4はAVPlayerが
+        /// 長さを約2倍に誤認するため、ファイルからは
+        /// 取らず保存時に実長を覚える（旧キャッシュはnilで、
+        /// 起動時にファイル長から補う）
+        var durationSeconds: Int? = nil
     }
 
     @Published private(set) var items: [Item] = []
@@ -74,6 +79,62 @@ final class MusicCacheStore: ObservableObject {
             playlistTitles = decoded
         }
         rebuildTrackIDSet()
+        backfillDurations()
+    }
+
+    /// 実長が無い旧キャッシュ分をファイルから補う。
+    /// 断片化MP4（moof/mvex入り）はAVPlayerの長さが
+    /// 約2倍になるため半分を実長とし、それ以外は
+    /// ファイルの長さをそのまま使う。曲情報から実長が
+    /// 分かった時点でrecordDurationが正確な値へ上書きする
+    private func backfillDurations() {
+        let missing = items.filter { $0.durationSeconds == nil }
+        guard !missing.isEmpty else { return }
+        Task { [weak self] in
+            for item in missing {
+                guard let self else { return }
+                let url = self.directory
+                    .appendingPathComponent(item.fileName)
+                let asset = AVURLAsset(url: url)
+                let raw = (try? await asset.load(.duration))?
+                    .seconds ?? 0
+                guard raw.isFinite, raw > 0 else { continue }
+                let seconds = Self.isFragmentedMP4(url)
+                    ? raw / 2 : raw
+                if let index = self.items.firstIndex(
+                    where: { $0.id == item.id }),
+                   self.items[index].durationSeconds == nil {
+                    self.items[index].durationSeconds =
+                        Int(seconds.rounded())
+                    self.persistItems()
+                }
+            }
+        }
+    }
+
+    private static func isFragmentedMP4(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url)
+        else { return false }
+        defer { try? handle.close() }
+        let head = (try? handle.read(upToCount: 1_048_576))
+            ?? Data()
+        return head.range(of: Data("moof".utf8)) != nil
+            || head.range(of: Data("mvex".utf8)) != nil
+    }
+
+    /// 曲情報側で分かった実長を覚える（補正表示用）
+    func recordDuration(videoID: String, seconds: Int) {
+        guard seconds > 0,
+              let index = items.firstIndex(
+                  where: { $0.id == videoID }),
+              items[index].durationSeconds != seconds
+        else { return }
+        items[index].durationSeconds = seconds
+        persistItems()
+    }
+
+    func durationSeconds(for videoID: String) -> Int? {
+        items.first { $0.id == videoID }?.durationSeconds
     }
 
     private var directory: URL {
@@ -249,7 +310,11 @@ final class MusicCacheStore: ObservableObject {
                           thumbnailURL: video.thumbnailURL,
                           fileName: fileName, bytes: bytes,
                           cachedAt: Date(), lastPlayedAt: Date(),
-                          playlistTitles: titles(for: video.id)),
+                          playlistTitles: titles(for: video.id),
+                          durationSeconds:
+                              candidate.expectedDuration
+                                  .map { Int($0.rounded()) }
+                              ?? video.durationSeconds),
                      at: 0)
         persistItems()
         enforceLimit()

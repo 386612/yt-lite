@@ -25,6 +25,27 @@ enum MusicWaveformStyle: Int, CaseIterable {
     }
 }
 
+/// 膜に対するアートワークの重なり順。波形チップで
+/// 切り替えられ、端末に保存して次回も使う。
+/// 初期値は従来通り最後面（粒も輪もアートワークの上）
+enum WaveformArtworkPosition: Int, CaseIterable {
+    /// 粒も輪もアートワークの後ろ
+    case front = 0
+    /// アートワークは粒の前・輪（ぼかしの発光）の後ろ。
+    /// 膜の最終合成で円内の粒だけ消し、輪は残す
+    case middle = 1
+    /// 粒も輪もアートワークの上（従来）
+    case back = 2
+
+    var label: String {
+        switch self {
+        case .front: return "最前面"
+        case .middle: return "粒の前・輪の後ろ"
+        case .back: return "最後面"
+        }
+    }
+}
+
 /// 膜の粒子数（1辺）。段階を下げるごとに粒子総数が
 /// 約半分になり、粒子計算とドット描画の負荷が下がる。
 /// 初期値はNCS4JSデフォルトの322
@@ -431,7 +452,9 @@ final class WaveformAnalyzer: ObservableObject {
 /// 円形波形の描画。色はアートワークの代表色を明るくした
 /// ものを渡す（背景グラデーションは同じ代表色を暗くした
 /// ものなので、明るくすれば埋もれない）。
-/// アートワークの背後に重ねる。
+/// アートワークとの重なり順はartworkPositionで決まる
+/// （レイヤーの上下は呼び出し側、円内の粒／輪の
+/// 消し込みは膜の最終合成シェーダーで行う）。
 /// 棒はSwiftUI Canvasで円の周りへ伸ばし、膜は
 /// NCS4JS（https://github.com/androidprod/NCS4JS、MIT）の
 /// WebGL2方式をMetalへ移植したNCSMembraneViewで描く
@@ -449,9 +472,19 @@ struct CircularWaveformView: View {
     /// 描画自体は変えず、アートワークが上に重なるかどうか
     /// だけが変わる（オフで中心の粒子が見える）
     var showsArtwork = true
+    /// 膜に対するアートワークの位置（最前面／粒の前・
+    /// 輪の後ろ／最後面）。棒では粒・輪が無いため、
+    /// レイヤーの上下（呼び出し側）だけで決まる
+    var artworkPosition: WaveformArtworkPosition = .back
+    /// アートワークの縮小率（一時停止中0.94）。
+    /// 円内の消し込み半径を実物に合わせるため
+    var artworkScale: CGFloat = 1
     /// 棒をグラデーションで動くレインボーにするか。
-    /// 膜には効かない（膜はアートワーク代表色のまま）
+    /// 膜には効かない
     var rainbow = false
+    /// 膜（輪も粒も）を色相回転するレインボーにするか。
+    /// 棒には効かない（オフ時はアートワーク代表色）
+    var membraneRainbow = false
     /// 膜の負荷設定（粒子数・内部解像度・fps）。
     /// 波形チップのメニューで変えられる
     var membraneParticles: MembraneParticleLevel = .high
@@ -466,7 +499,11 @@ struct CircularWaveformView: View {
         Group {
             if style == .membrane {
                 NCSMembraneView(color: color,
+                                rainbow: membraneRainbow,
                                 isActive: isActive,
+                                artworkPosition: showsArtwork
+                                    ? artworkPosition : .back,
+                                artworkScale: artworkScale,
                                 particles: membraneParticles,
                                 resolution: membraneResolution,
                                 fps: membraneFPS,
@@ -581,7 +618,11 @@ struct CircularWaveformView: View {
 /// 半径）に合うよう、座標を1.05倍して描く
 private struct NCSMembraneView: UIViewRepresentable {
     var color: Color
+    /// 輪も粒も色相回転するレインボーにするか
+    var rainbow: Bool
     var isActive: Bool
+    var artworkPosition: WaveformArtworkPosition
+    var artworkScale: CGFloat
     var particles: MembraneParticleLevel
     var resolution: MembraneResolutionLevel
     var fps: MembraneFPSLevel
@@ -623,6 +664,10 @@ private struct NCSMembraneView: UIViewRepresentable {
             particleCount: particles.rawValue,
             maxTextureSize: resolution.rawValue)
         context.coordinator?.setColor(color, snap: true)
+        context.coordinator?.setRainbow(rainbow, snap: true)
+        context.coordinator?.setArtworkMask(
+            position: artworkPosition,
+            scale: Float(artworkScale), snap: true)
         // 外していた間の時間をノイズの進みに持ち込まない
         context.coordinator?.resetClock()
         return view
@@ -642,6 +687,10 @@ private struct NCSMembraneView: UIViewRepresentable {
             particleCount: particles.rawValue,
             maxTextureSize: resolution.rawValue)
         context.coordinator?.setColor(color, snap: false)
+        context.coordinator?.setRainbow(rainbow, snap: false)
+        context.coordinator?.setArtworkMask(
+            position: artworkPosition,
+            scale: Float(artworkScale), snap: false)
         if view.isPaused == isActive {
             view.isPaused = !isActive
             if isActive {
@@ -689,8 +738,21 @@ private final class NCSMembraneRenderer: NSObject,
     private var blurYTexture: MTLTexture?
     private var textureSize = 0
 
+    /// アートワーク円内の消し込み。modeは0=消さない
+    /// （最後面）／1=粒だけ消す（粒の前・輪の後ろ）／
+    /// 2=粒も輪も消す（最前面）。半径はUV単位で、
+    /// アートワーク直径は波形枠の1/1.42（MusicView側の
+    /// 枠倍率）なので半径は0.5/1.42。一時停止の縮小に
+    /// 追従するよう目標値へ滑らかに寄せる
+    private var maskMode: Float = 0
+    private var targetMaskRadius: Float = 0
+    private var displayedMaskRadius: Float = 0
     private var targetColor = SIMD3<Float>(1, 1, 1)
     private var displayedColor = SIMD3<Float>(1, 1, 1)
+    /// レインボーの効き具合0〜1。切り替え時は代表色と
+    /// 虹色の間を滑らかに移す
+    private var targetRainbow: Float = 0
+    private var displayedRainbow: Float = 0
     /// 一度でも描画できたか（停止中の初回1枚描画用）
     private(set) var hasDrawn = false
     private var lastFrameTime: CFTimeInterval?
@@ -831,6 +893,23 @@ private final class NCSMembraneRenderer: NSObject,
         if snap { displayedColor = targetColor }
     }
 
+    func setRainbow(_ on: Bool, snap: Bool) {
+        targetRainbow = on ? 1 : 0
+        if snap { displayedRainbow = targetRainbow }
+    }
+
+    func setArtworkMask(position: WaveformArtworkPosition,
+                        scale: Float, snap: Bool) {
+        switch position {
+        case .back: maskMode = 0
+        case .middle: maskMode = 1
+        case .front: maskMode = 2
+        }
+        targetMaskRadius = maskMode == 0
+            ? 0 : Float(0.5 / 1.42) * scale
+        if snap { displayedMaskRadius = targetMaskRadius }
+    }
+
     func resetClock() {
         lastFrameTime = nil
     }
@@ -870,6 +949,15 @@ private final class NCSMembraneRenderer: NSObject,
         let colorBlend = 1 - exp(-dt / 0.18)
         displayedColor += (targetColor - displayedColor)
             * colorBlend
+        displayedRainbow += (targetRainbow - displayedRainbow)
+            * colorBlend
+        if abs(targetRainbow - displayedRainbow) < 0.001 {
+            displayedRainbow = targetRainbow
+        }
+        // 消し込み半径も一時停止の縮小（0.35秒）と
+        // 同程度の速さで追従させる
+        displayedMaskRadius += (targetMaskRadius
+            - displayedMaskRadius) * (1 - exp(-dt / 0.12))
 
         // 1. 粒子計算
         var particleUniforms = ParticleUniforms(
@@ -975,7 +1063,13 @@ private final class NCSMembraneRenderer: NSObject,
                 znear: 0, zfar: 1))
             encoder.setRenderPipelineState(finalPipeline)
             var finalUniforms = FinalUniforms(
-                color: displayedColor)
+                color: displayedColor,
+                mask: SIMD2(displayedMaskRadius, maskMode),
+                // 位相は約10秒で1周（棒レインボーと同じ速さ）
+                rainbow: SIMD2(
+                    displayedRainbow,
+                    (elapsed * 0.1)
+                        .truncatingRemainder(dividingBy: 1)))
             encoder.setFragmentBytes(
                 &finalUniforms,
                 length: MemoryLayout<FinalUniforms>.stride,
@@ -1124,6 +1218,12 @@ private final class NCSMembraneRenderer: NSObject,
 
     private struct FinalUniforms {
         var color: SIMD3<Float>
+        /// x=消し込み半径（UV）／y=モード
+        /// （0=なし 1=粒だけ 2=粒も輪も）
+        var mask: SIMD2<Float>
+        /// x=レインボーの効き具合0〜1／y=色相の位相
+        /// （0〜1で1周）
+        var rainbow: SIMD2<Float>
     }
 
     /// NCS4JSのGLSLシェーダをMetal Shading Languageへ
@@ -1392,7 +1492,19 @@ private final class NCSMembraneRenderer: NSObject,
 
     struct FinalUniforms {
         float3 color;
+        float2 mask;
+        float2 rainbow;
     };
+
+    static float3 hsvToRgb(float hue, float saturation,
+                           float value) {
+        float3 p = abs(fract(float3(hue) + float3(1.0, 2.0 / 3.0,
+                                                   1.0 / 3.0))
+                       * 6.0 - 3.0);
+        return value * mix(float3(1.0),
+                           clamp(p - 1.0, 0.0, 1.0),
+                           saturation);
+    }
 
     fragment float4 ncsFinalFragment(
         QuadOut in [[stage_in]],
@@ -1400,10 +1512,38 @@ private final class NCSMembraneRenderer: NSObject,
         texture2d<float> blurredTexture [[texture(0)]],
         texture2d<float> originalTexture [[texture(1)]],
         sampler textureSampler [[sampler(0)]]) {
-        float value = max(
-            blurredTexture.sample(textureSampler, in.uv).r,
-            originalTexture.sample(textureSampler, in.uv).r);
-        return float4(u.color * value, value);
+        float blurred =
+            blurredTexture.sample(textureSampler, in.uv).r;
+        float dots =
+            originalTexture.sample(textureSampler, in.uv).r;
+        // アートワーク円内の消し込み。mode 1は粒だけ
+        // 消して輪（ぼかし）を残し、mode 2は両方消す。
+        // 縁はアートワークの円周に合わせて少しぼかす
+        float inside = 1.0 - smoothstep(u.mask.x - 0.002,
+                                        u.mask.x,
+                                        length(in.uv - 0.5));
+        if (u.mask.y > 1.5) {
+            blurred *= 1.0 - inside;
+            dots *= 1.0 - inside;
+        } else if (u.mask.y > 0.5) {
+            dots *= 1.0 - inside;
+        }
+        float value = max(blurred, dots);
+        float3 color = u.color;
+        if (u.rainbow.x > 0.001) {
+            // 円周方向に虹色を並べて位相で回し、半径方向
+            // にも少し色相をずらす（棒レインボーと同じ
+            // 配色・速さ）。輪（ぼかし）も粒も同じ色に
+            // なるため、粒も虹色になる
+            float2 centered = in.uv - 0.5;
+            float hue = atan2(centered.y, centered.x)
+                / (2.0 * 3.14159265) + 0.5 + u.rainbow.y
+                + length(centered) * 0.25;
+            color = mix(color,
+                        hsvToRgb(hue, 0.85, 1.0),
+                        u.rainbow.x);
+        }
+        return float4(color * value, value);
     }
     """
 }

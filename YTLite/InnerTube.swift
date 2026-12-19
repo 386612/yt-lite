@@ -93,6 +93,9 @@ enum InnerTube {
         var error: Error? = nil
         /// 候補解決の所要時間診断（再生開始が遅い時の切り分け用）
         var timing: String = ""
+        /// HDR診断（成功したplayer応答のadaptiveFormats内訳。
+        /// 追加リクエストなしで、統計情報と設定に表示する）
+        var hdrDiagnostic: String = ""
     }
 
     // MARK: - botフラグ悪化防止（クールダウン）
@@ -241,6 +244,10 @@ enum InnerTube {
                     }
                     if resolution.tracking == nil {
                         resolution.tracking = parsePlaybackTracking(json)
+                    }
+                    if resolution.hdrDiagnostic.isEmpty {
+                        resolution.hdrDiagnostic = hdrDiagnostic(
+                            from: json, source: key)
                     }
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
@@ -1017,6 +1024,142 @@ enum InnerTube {
         var isLive: Bool = false
         var isUpcoming: Bool = false
         var premiereDate: Date? = nil
+    }
+
+    /// HDR診断用に、成功したplayer応答のadaptiveFormatsを要約する。
+    /// 再生候補に使っていない形式も含め、元動画にPQ/HLG形式が
+    /// あるかと、その色情報（colorInfo）を追加通信なしで確認する。
+    /// URL・トークン類は含めない
+    private static func hdrDiagnostic(from json: [String: Any],
+                                      source: String) -> String {
+        guard let streaming = json["streamingData"] as? [String: Any] else {
+            return "\(source): streamingDataなし"
+        }
+        let hasHLS = streaming["hlsManifestUrl"] is String
+        let hasDASH = streaming["dashManifestUrl"] is String
+        var parts = ["\(source): HLS\(hasHLS ? "あり" : "なし")"
+                     + " / DASH\(hasDASH ? "あり" : "なし")"]
+        guard let adaptive = streaming["adaptiveFormats"]
+                as? [[String: Any]] else {
+            parts.append("adaptiveFormatsなし")
+            return parts.joined(separator: " / ")
+        }
+
+        func text(_ value: Any?) -> String? {
+            if let value = value as? String, !value.isEmpty {
+                return value
+            }
+            if let value = value as? NSNumber {
+                return value.stringValue
+            }
+            return nil
+        }
+        func integer(_ value: Any?) -> Int {
+            if let value = value as? Int { return value }
+            if let value = value as? Double { return Int(value) }
+            return Int(text(value) ?? "") ?? 0
+        }
+        func colorInfo(_ format: [String: Any]) -> [String: Any] {
+            format["colorInfo"] as? [String: Any] ?? [:]
+        }
+        func transfer(_ format: [String: Any]) -> String {
+            (text(colorInfo(format)["transferCharacteristics"]) ?? "")
+                .uppercased()
+        }
+        func hdrLabel(_ format: [String: Any]) -> String? {
+            let value = transfer(format)
+            if value.contains("2084") { return "PQ" }
+            if value.contains("B67") || value.contains("HLG") {
+                return "HLG"
+            }
+            let quality = (text(format["qualityLabel"]) ?? "")
+                .uppercased()
+            return quality.contains("HDR") ? "HDRその他" : nil
+        }
+        func codecLabel(_ format: [String: Any]) -> String {
+            let mime = text(format["mimeType"]) ?? ""
+            var codec = ""
+            if let range = mime.range(of: "codecs=\"") {
+                codec = String(mime[range.upperBound...]
+                    .prefix { $0 != "\"" && $0 != "," })
+            } else if let range = mime.range(of: "codecs=") {
+                codec = String(mime[range.upperBound...]
+                    .prefix { $0 != ";" && $0 != "," })
+            }
+            let fields = codec.split(separator: ".").map(String.init)
+            guard let family = fields.first, !family.isEmpty else {
+                return mime.hasPrefix("video/mp4") ? "mp4"
+                    : mime.hasPrefix("video/webm") ? "webm" : "不明"
+            }
+            if family == "vp09", fields.count > 1 {
+                return "vp09.\(fields[1])"
+            }
+            if family == "av01", fields.count > 3,
+               Int(fields[3]) != nil {
+                return "av01(\(fields[3])bit)"
+            }
+            return family
+        }
+
+        let videos = adaptive.filter {
+            (text($0["mimeType"]) ?? "").hasPrefix("video/")
+        }
+        parts.append("adaptive映像\(videos.count)件")
+        let hdrVideos = videos.filter { hdrLabel($0) != nil }
+        if hdrVideos.isEmpty {
+            parts.append("HDR形式なし")
+        } else {
+            parts.append("HDR\(hdrVideos.count)件")
+            for label in ["PQ", "HLG", "HDRその他"] {
+                let group = hdrVideos.filter { hdrLabel($0) == label }
+                guard !group.isEmpty else { continue }
+                let heights = Array(Set(group.map {
+                    integer($0["height"])
+                }.filter { $0 > 0 })).sorted()
+                let heightText: String
+                if let first = heights.first, let last = heights.last {
+                    heightText = first == last
+                        ? "\(last)p" : "\(first)〜\(last)p"
+                } else {
+                    heightText = "解像度不明"
+                }
+                var codecCounts: [String: Int] = [:]
+                for format in group {
+                    codecCounts[codecLabel(format), default: 0] += 1
+                }
+                let codecs = codecCounts.keys.sorted().map {
+                    "\($0)×\(codecCounts[$0] ?? 0)"
+                }.joined(separator: ", ")
+                parts.append("\(label) \(heightText) \(codecs)")
+            }
+        }
+
+        func shortened(_ value: String?, prefixes: [String]) -> String? {
+            guard var value else { return nil }
+            for prefix in prefixes where value.hasPrefix(prefix) {
+                value = String(value.dropFirst(prefix.count))
+                break
+            }
+            return value.isEmpty ? nil : value
+        }
+        let colors = Array(Set(videos.compactMap {
+            format -> String? in
+            let info = colorInfo(format)
+            let values = [
+                shortened(text(info["primaries"]),
+                          prefixes: ["COLOR_PRIMARIES_"]),
+                shortened(text(info["transferCharacteristics"]),
+                          prefixes: ["COLOR_TRANSFER_CHARACTERISTICS_"]),
+                shortened(text(info["matrixCoefficients"]),
+                          prefixes: ["COLOR_MATRIX_COEFFICIENTS_"]),
+            ].compactMap { $0 }
+            return values.isEmpty ? nil : values.joined(separator: "/")
+        })).sorted()
+        if !colors.isEmpty {
+            parts.append("colorInfo: "
+                         + colors.joined(separator: ", "))
+        }
+        return parts.joined(separator: " / ")
     }
 
     private static func parsePlaybackInfo(_ json: [String: Any]) -> PlaybackInfo {

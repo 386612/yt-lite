@@ -81,9 +81,17 @@ final class MusicState: ObservableObject {
     /// オフでもミニ表示のアートワークは従来通り出る。
     /// 端末に保存して次回も使う
     @Published var waveformArtworkOn: Bool = true
+    /// 膜に対するアートワークの位置（最前面／粒の前・
+    /// 輪の後ろ／最後面）。初期値は従来通り最後面。
+    /// 端末に保存して次回も使う
+    @Published var artworkPosition:
+        WaveformArtworkPosition = .back
     /// 棒をグラデーションで動くレインボーにするか。
     /// 膜には効かない。端末に保存して次回も使う
     @Published var waveformRainbowOn: Bool = false
+    /// 膜（輪も粒も）を色相回転するレインボーにするか。
+    /// 棒には効かない。端末に保存して次回も使う
+    @Published var membraneRainbowOn: Bool = false
     /// 膜の負荷設定（粒子数・内部解像度・fps）。
     /// 波形チップのメニューで段階的に変えられ、
     /// 端末に保存して次回も使う。初期値は全て最大
@@ -402,9 +410,17 @@ struct MusicView: View {
         waveformHidesArtwork || showLyrics
             || !musicArtworkAnimation
     }
+    private var artworkPosition: WaveformArtworkPosition {
+        get { state.artworkPosition }
+        nonmutating set { state.artworkPosition = newValue }
+    }
     private var waveformRainbowOn: Bool {
         get { state.waveformRainbowOn }
         nonmutating set { state.waveformRainbowOn = newValue }
+    }
+    private var membraneRainbowOn: Bool {
+        get { state.membraneRainbowOn }
+        nonmutating set { state.membraneRainbowOn = newValue }
     }
     private var membraneParticles: MembraneParticleLevel {
         get { state.membraneParticles }
@@ -596,8 +612,11 @@ struct MusicView: View {
                     .opacity(min(1, nowPlayingProgress * 1.6))
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
-                // 円形波形はアートワークの背後（背景グラデーション
-                // の上）に重ねる。膜は大きなMetalレイヤーの合成が
+                // 円形波形とアートワークの上下はアートワーク
+                // 位置設定で決まる（最前面だけ波形が下、
+                // 粒の前・輪の後ろと最後面は波形が上で
+                // 円内の粒をシェーダーで消す）。膜は大きな
+                // Metalレイヤーの合成が
                 // 遷移とGPUで競合してカクつくため、遷移中は
                 // レイヤー自体を外し、展開しきって静止してから
                 // フェードインさせる（解析は遷移中も続ける）。
@@ -616,7 +635,11 @@ struct MusicView: View {
                         // アートワークを消すと膜の中心の
                         // 粒子まで見える
                         showsArtwork: waveformArtworkOn,
+                        artworkPosition: artworkPosition,
+                        artworkScale: player.isPlaying
+                            ? 1 : 0.94,
                         rainbow: waveformRainbowOn,
+                        membraneRainbow: membraneRainbowOn,
                         membraneParticles: membraneParticles,
                         membraneResolution: membraneResolution,
                         membraneFPS: membraneFPS,
@@ -644,7 +667,14 @@ struct MusicView: View {
                         // 膜の挿入／取り外しはフェードで
                         // （取り外し後はレイヤーごと消える）
                         .transition(.opacity)
-                        .zIndex(2.5)
+                        // 最前面の時だけ移動アートワーク
+                        // （zIndex 3）の下。それ以外は上で、
+                        // 円内の粒は膜の合成で消す。アニメー
+                        // ションオフ時の静止アートワークは
+                        // 再生画面内（zIndex 2）にあるため、
+                        // 最前面でも円内はシェーダーで消す
+                        .zIndex(artworkPosition == .front
+                                ? 2.5 : 3.5)
                 }
                 // アートワークオフ時・歌詞表示中・
                 // アニメーションオフ時は移動レイヤー自体を
@@ -1817,7 +1847,9 @@ struct MusicView: View {
             MusicItem(id: $0.id, title: $0.title,
                       subtitle: $0.artist,
                       thumbnailURL: $0.thumbnailURL,
-                      videoID: $0.id, browseID: nil)
+                      videoID: $0.id, browseID: nil,
+                      durationText: Format.duration(
+                          $0.durationSeconds))
         }
     }
 
@@ -3099,7 +3131,7 @@ struct MusicView: View {
 
     /// 再生画面上部「再生中」の横の波形チップ（歌詞表示中は
     /// 提供元チップに替わる）。押すとオフ／棒／膜と、
-    /// 棒／膜の時のアートワークのオン／オフ、棒の
+    /// 棒／膜の時のアートワークのオン／オフ、棒／膜の
     /// レインボーをすぐ変えられる
     private var waveformChip: some View {
         Menu {
@@ -3118,9 +3150,27 @@ struct MusicView: View {
             Toggle("アートワーク", isOn: Binding(
                 get: { waveformArtworkOn },
                 set: { setWaveformArtworkOn($0) }))
+            Menu("アートワーク位置") {
+                ForEach(WaveformArtworkPosition.allCases,
+                        id: \.self) { position in
+                    Button {
+                        setArtworkPosition(position)
+                    } label: {
+                        if artworkPosition == position {
+                            Label(position.label,
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(position.label)
+                        }
+                    }
+                }
+            }
             Toggle("棒レインボー", isOn: Binding(
                 get: { waveformRainbowOn },
                 set: { setWaveformRainbowOn($0) }))
+            Toggle("膜レインボー", isOn: Binding(
+                get: { membraneRainbowOn },
+                set: { setMembraneRainbowOn($0) }))
             Divider()
             // 膜の負荷設定。下げるほど軽くなる
             Menu("膜の粒子数") {
@@ -3193,6 +3243,10 @@ struct MusicView: View {
         "ytlite.musicWaveformArtworkOn"
     private static let waveformRainbowKey =
         "ytlite.musicWaveformRainbowOn"
+    private static let membraneRainbowKey =
+        "ytlite.musicMembraneRainbowOn"
+    private static let artworkPositionKey =
+        "ytlite.musicArtworkPosition"
     private static let membraneParticlesKey =
         "ytlite.musicMembraneParticles"
     private static let membraneResolutionKey =
@@ -3246,10 +3300,26 @@ struct MusicView: View {
                                   forKey: Self.waveformArtworkKey)
     }
 
+    private func setArtworkPosition(
+        _ position: WaveformArtworkPosition) {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            artworkPosition = position
+        }
+        UserDefaults.standard.set(
+            position.rawValue,
+            forKey: Self.artworkPositionKey)
+    }
+
     private func setWaveformRainbowOn(_ on: Bool) {
         waveformRainbowOn = on
         UserDefaults.standard.set(on,
                                   forKey: Self.waveformRainbowKey)
+    }
+
+    private func setMembraneRainbowOn(_ on: Bool) {
+        membraneRainbowOn = on
+        UserDefaults.standard.set(on,
+                                  forKey: Self.membraneRainbowKey)
     }
 
     private func setMembraneParticles(
@@ -3888,9 +3958,19 @@ struct MusicView: View {
             forKey: Self.waveformArtworkKey) as? Bool {
             waveformArtworkOn = savedArtwork
         }
+        if let saved = UserDefaults.standard.object(
+            forKey: Self.artworkPositionKey) as? Int,
+           let position = WaveformArtworkPosition(
+               rawValue: saved) {
+            artworkPosition = position
+        }
         if let savedRainbow = UserDefaults.standard.object(
             forKey: Self.waveformRainbowKey) as? Bool {
             waveformRainbowOn = savedRainbow
+        }
+        if let savedRainbow = UserDefaults.standard.object(
+            forKey: Self.membraneRainbowKey) as? Bool {
+            membraneRainbowOn = savedRainbow
         }
         if let saved = UserDefaults.standard.object(
             forKey: Self.membraneParticlesKey) as? Int,
@@ -4252,10 +4332,17 @@ struct MusicView: View {
             // プレイリスト曲キャッシュがあれば解決なしで再生する
             // （playerリクエストも通信も出ない）
             musicCache.touch(video.id)
+            // オフライン一覧経由では曲情報に長さが無いため、
+            // キャッシュに覚えた実長で2倍誤認を補正する
+            if let seconds = video.durationSeconds {
+                musicCache.recordDuration(videoID: video.id,
+                                          seconds: seconds)
+            }
             player.loadFile(
                 url: cachedURL, videoID: video.id,
                 audioOnly: true,
-                expectedDuration: video.durationSeconds
+                expectedDuration: (video.durationSeconds
+                    ?? musicCache.durationSeconds(for: video.id))
                     .map(Double.init) ?? 0)
         } else {
             // Music再生は音声のみ形式を取得する（映像は取らない）。
