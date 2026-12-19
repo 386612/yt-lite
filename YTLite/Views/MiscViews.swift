@@ -713,10 +713,17 @@ struct HistoryView: View {
 
     private let kinds = ["すべて", "動画", "ショート", "ライブ"]
 
-    private func kind(of video: VideoItem) -> String {
+    /// 動画ID→ローカル記録。動画ごとに記録一覧を走査しないよう
+    /// 1回だけ辞書を作って引く
+    private var recordMap: [String: WatchRecord] {
+        Dictionary(LocalWatchHistory.records.map { ($0.video.id, $0) },
+                   uniquingKeysWith: { first, _ in first })
+    }
+
+    private func kind(of video: VideoItem,
+                      recordMap: [String: WatchRecord]) -> String {
         if video.isLive { return "ライブ" }
-        if let record = LocalWatchHistory.records.first(
-            where: { $0.video.id == video.id }), record.isShort {
+        if let record = recordMap[video.id], record.isShort {
             return "ショート"
         }
         if let duration = video.durationSeconds, duration > 0, duration <= 60 {
@@ -725,9 +732,10 @@ struct HistoryView: View {
         return "動画"
     }
 
-    private var filtered: [VideoItem] {
+    private func filteredVideos(
+        recordMap: [String: WatchRecord]) -> [VideoItem] {
         kindFilter == "すべて" ? videos
-            : videos.filter { kind(of: $0) == kindFilter }
+            : videos.filter { kind(of: $0, recordMap: recordMap) == kindFilter }
     }
 
     /// 公式方式の日付グループ。視聴日時はローカル記録から引く
@@ -746,9 +754,10 @@ struct HistoryView: View {
             return "それ以前"
         }
         let order = ["今日", "昨日", "今週", "今月", "それ以前"]
+        let map = recordMap
         var grouped: [String: [VideoItem]] = [:]
-        for video in filtered {
-            grouped[bucket(LocalWatchHistory.watchedAt(for: video.id)),
+        for video in filteredVideos(recordMap: map) {
+            grouped[bucket(map[video.id]?.watchedAt),
                     default: []].append(video)
         }
         return order.compactMap { title in
@@ -809,7 +818,7 @@ struct HistoryView: View {
                                         .background(YTColor.background)
                                 }
                             }
-                            if filtered.isEmpty {
+                            if groups.isEmpty {
                                 Text("該当する履歴がありません")
                                     .font(.footnote)
                                     .foregroundColor(YTColor.secondaryText)
@@ -2072,7 +2081,7 @@ struct SettingsSheetView: View {
         } header: {
             Text("ダウンロード")
         } footer: {
-            Text("Musicのプレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。上限・容量・削除は設定→その他→ストレージ管理。")
+            Text("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→その他→ストレージ管理。")
         }
     }
 

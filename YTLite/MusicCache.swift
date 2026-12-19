@@ -1,14 +1,16 @@
 import Foundation
 import AVFoundation
 
-/// Musicのプレイリスト曲キャッシュ。
+/// Musicの曲キャッシュ。
 ///
-/// プレイリスト（いいねした曲を含む）内の曲だけを対象に、
-/// 実際に再生した曲の音声ファイルを保存し、次回から
+/// 自動ではプレイリスト（いいねした曲を含む）内の曲だけを
+/// 対象に、実際に再生した曲の音声ファイルを保存し、次回から
 /// キャッシュで再生する。プレイリスト全曲を一括で解決・取得
 /// すると曲数分のplayerリクエストが飛んでbot判定を悪化させる
 /// ため、再生時に解決済みの音声URLをそのまま使って
 /// 1曲ずつ貯める（追加のplayerリクエストは出さない）。
+/// 曲行「…」からの手動追加はプレイリスト外の曲も対象で、
+/// その曲だけ解決して同じ直列キューで保存する。
 /// 上限を超えたら最後に再生したのが古い順に消す。
 @MainActor
 final class MusicCacheStore: ObservableObject {
@@ -160,16 +162,49 @@ final class MusicCacheStore: ObservableObject {
         downloadChain = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            await self.download(video: video, candidate: candidate)
+            _ = await self.download(video: video,
+                                    candidate: candidate)
             self.downloadingIDs.remove(video.id)
         }
     }
 
+    /// 曲行「…」からの手動追加。プレイリスト外の曲も対象。
+    /// 再生中の曲なら解決済み候補を渡してもらい、追加の
+    /// playerリクエストを出さない。それ以外はこの曲だけ
+    /// 音声のみで解決する。解決も保存も既存の直列キューに
+    /// 並べ、同時に何曲も叩かない。保存できたらtrue
+    func cacheManually(
+        video: VideoItem,
+        candidate: InnerTube.StreamCandidate? = nil) async -> Bool {
+        guard Settings.musicCacheEnabled else { return false }
+        if isCached(video.id) { return true }
+        guard !downloadingIDs.contains(video.id) else { return false }
+        downloadingIDs.insert(video.id)
+        let previous = downloadChain
+        let task = Task { [weak self] () -> Bool in
+            await previous?.value
+            guard let self else { return false }
+            defer { self.downloadingIDs.remove(video.id) }
+            var resolved = candidate
+            if resolved == nil {
+                let resolution = await InnerTube.resolvePlayback(
+                    videoID: video.id, audioOnly: true)
+                resolved = resolution.candidates.first
+            }
+            guard let resolved, resolved.audioOnlyFormat
+            else { return false }
+            return await self.download(video: video,
+                                       candidate: resolved)
+        }
+        downloadChain = Task { _ = await task.value }
+        return await task.value
+    }
+
     private func download(video: VideoItem,
-                          candidate: InnerTube.StreamCandidate) async {
+                          candidate: InnerTube.StreamCandidate) async -> Bool {
         // 順番待ちの間にOFF／削除されていたらやめる
         guard Settings.musicCacheEnabled, !isCached(video.id)
-        else { return }
+        else { return isCached(video.id) }
         let fileName = "\(video.id).m4a"
         let destination = directory.appendingPathComponent(fileName)
         let url = StreamProxyLoader.appendingPoToken(
@@ -188,13 +223,13 @@ final class MusicCacheStore: ObservableObject {
                 as? Int) ?? 0
             guard (status ?? 200) < 400, size > 0 else {
                 try? FileManager.default.removeItem(at: tempURL)
-                return
+                return false
             }
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: tempURL,
                                              to: destination)
         } catch {
-            return
+            return false
         }
         // エラーページ等を掴んでいないか、音声として
         // 読めるか確かめてから登録する
@@ -205,7 +240,7 @@ final class MusicCacheStore: ObservableObject {
         guard !audioTracks.isEmpty, duration > 0,
               Settings.musicCacheEnabled else {
             try? FileManager.default.removeItem(at: destination)
-            return
+            return false
         }
         let bytes = fileSize(at: destination)
         items.removeAll { $0.id == video.id }
@@ -218,6 +253,8 @@ final class MusicCacheStore: ObservableObject {
                      at: 0)
         persistItems()
         enforceLimit()
+        // 上限超過で今入れた曲自体が消えた場合は失敗扱い
+        return isCached(video.id)
     }
 
     /// キャッシュ再生した曲の最終再生時刻を更新する
@@ -251,6 +288,13 @@ final class MusicCacheStore: ObservableObject {
             at: directory.appendingPathComponent(item.fileName))
         items.removeAll { $0.id == item.id }
         persistItems()
+    }
+
+    /// 曲行「…」からの手動削除
+    func delete(videoID: String) {
+        guard let item = items.first(where: { $0.id == videoID })
+        else { return }
+        delete(item)
     }
 
     func deleteAll() {

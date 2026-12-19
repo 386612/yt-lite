@@ -650,16 +650,41 @@ struct WatchRecord: Codable, Hashable {
 enum LocalWatchHistory {
     private static let key = "ytlite.watchHistory"
 
+    /// 読み取りキャッシュ。履歴画面は動画ごとに記録を引くため、
+    /// 毎回UserDefaultsのJSON（最大500件）をデコードすると
+    /// 件数の二乗で重くなる。初回だけデコードし、書き込みで更新する
+    private static var cache: [WatchRecord]?
+    private static let cacheLock = NSLock()
+
     static var records: [WatchRecord] {
         get {
-            guard let data = UserDefaults.standard.data(forKey: key),
-                  let decoded = try? JSONDecoder().decode([WatchRecord].self,
-                                                          from: data)
-            else { return [] }
+            cacheLock.lock()
+            let cached = cache
+            cacheLock.unlock()
+            if let cached { return cached }
+            let decoded: [WatchRecord]
+            if let data = UserDefaults.standard.data(forKey: key),
+               let value = try? JSONDecoder().decode([WatchRecord].self,
+                                                     from: data) {
+                decoded = value
+            } else {
+                decoded = []
+            }
+            cacheLock.lock()
+            // デコード中に書き込みが入っていたらそちらを優先する
+            if let current = cache {
+                cacheLock.unlock()
+                return current
+            }
+            cache = decoded
+            cacheLock.unlock()
             return decoded
         }
         set {
             let head = Array(newValue.prefix(500))
+            cacheLock.lock()
+            cache = head
+            cacheLock.unlock()
             if let data = try? JSONEncoder().encode(head) {
                 UserDefaults.standard.set(data, forKey: key)
             }
@@ -676,9 +701,5 @@ enum LocalWatchHistory {
 
     static func clear() {
         records = []
-    }
-
-    static func watchedAt(for videoID: String) -> Date? {
-        records.first { $0.video.id == videoID }?.watchedAt
     }
 }

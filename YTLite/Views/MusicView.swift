@@ -31,6 +31,17 @@ final class MusicState: ObservableObject {
     @Published var suggestionsActive: Bool = false
     @Published var suggestionTask: Task<Void, Never>?
     @Published var myPlaylists: [PlaylistItem] = []
+    /// ライブラリで並び替えたプレイリスト順（ID一覧）。
+    /// 端末に保存して次回も使う。ここに無い新しい
+    /// プレイリストは取得順で後ろに付く
+    @Published var playlistOrder: [String] = []
+    /// 長押しドラッグで並び替え中のプレイリストIDと、
+    /// その行の指への追従量・開始時点の並び
+    @Published var draggingPlaylistID: String?
+    @Published var playlistDragOffset: CGFloat = 0
+    var playlistDragSnapshot: [String] = []
+    /// ドラッグ直後のタップで詳細が開かないよう抑える期限
+    var playlistTapSuppressUntil: Date = .distantPast
     @Published var hiddenPlaylistIDs: Set<String> = []
     @Published var checkedPlaylistIDs: Set<String> = []
     @Published var libraryShelves: [MusicShelf] = []
@@ -48,6 +59,15 @@ final class MusicState: ObservableObject {
     @Published var shuffleOn: Bool = false
     @Published var repeatMode: Int = 0
     @Published var nowPlayingProgress: Double = 0
+    /// 展開アニメーションが実際に終わって静止しているか。
+    /// nowPlayingProgressはwithAnimationで目標値（1）へ
+    /// 即座に変わり、見た目だけが補間されるため、これを
+    /// そのまま膜の描画開始判定に使うとミニを押した瞬間に
+    /// 描画が始まってしまう。完了コールバックで立てる
+    @Published var nowPlayingExpandedSettled: Bool = false
+    /// 展開／縮小アニメーションの世代。途中で逆向きの
+    /// 遷移やプルが始まったら古い完了コールバックを捨てる
+    var nowPlayingTransitionGeneration: Int = 0
     @Published var barArtworkFrame: CGRect = .zero
     @Published var fullArtworkFrame: CGRect = .zero
     @Published var artworkHighRes: Bool = false
@@ -243,6 +263,10 @@ struct MusicView: View {
         get { state.myPlaylists }
         nonmutating set { state.myPlaylists = newValue }
     }
+    private var playlistOrder: [String] {
+        get { state.playlistOrder }
+        nonmutating set { state.playlistOrder = newValue }
+    }
     private var hiddenPlaylistIDs: Set<String> {
         get { state.hiddenPlaylistIDs }
         nonmutating set { state.hiddenPlaylistIDs = newValue }
@@ -294,6 +318,12 @@ struct MusicView: View {
     private var nowPlayingProgress: Double {
         get { state.nowPlayingProgress }
         nonmutating set { state.nowPlayingProgress = newValue }
+    }
+    private var nowPlayingExpandedSettled: Bool {
+        get { state.nowPlayingExpandedSettled }
+        nonmutating set {
+            state.nowPlayingExpandedSettled = newValue
+        }
     }
     private var barArtworkFrame: CGRect {
         get { state.barArtworkFrame }
@@ -556,11 +586,17 @@ struct MusicView: View {
                         // GPUで競合してカクつくため、遷移中は
                         // 描画を止めて最後の絵のままフェードし、
                         // 展開しきってから描画を再開する
-                        // （解析は遷移中も続ける）。棒は軽いので
-                        // 従来通り途中から描く。閉じている間は
-                        // どちらも60fps描画を止める
+                        // （解析は遷移中も続ける）。判定に
+                        // nowPlayingProgressは使えない（目標値へ
+                        // 即座に変わり見た目だけ補間されるため、
+                        // 押した瞬間に描画が始まってしまう）。
+                        // アニメーション完了で立つ
+                        // nowPlayingExpandedSettledで判定する。
+                        // 棒は軽いので従来通り描く。閉じている
+                        // 間はどちらも60fps描画を止める
                         isActive: waveformStyle == .membrane
-                            ? nowPlayingProgress >= 0.999
+                            ? nowPlayingExpandedSettled
+                                && nowPlayingProgress >= 0.999
                             : nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
                         // 外側の広がりは従来と同程度に保つ
@@ -1134,12 +1170,16 @@ struct MusicView: View {
 
     /// 棚1つ分。見出しの右に、その棚の曲だけを再生／
     /// シャッフル再生するボタンを置く（曲が無い棚では出さない）。
-    /// collapsibleの棚（ホームの公式棚）は最初は見出しだけを
-    /// 出し、見出しタップで開閉する。ライブラリの個人向け棚は
-    /// 従来通り開いたまま
+    /// collapsibleの棚（ホームの公式棚、ライブラリの
+    /// いいねした曲／登録アーティスト）は最初は見出しだけを
+    /// 出し、見出しタップで開閉する。それ以外の棚は
+    /// 従来通り開いたまま。collapseKeyを渡すと開閉状態の
+    /// キーを固定できる（ライブラリ棚は先頭項目が変わっても
+    /// 開閉状態を保つため）
     private func shelfSection(_ shelf: MusicShelf,
                               large: Bool,
-                              collapsible: Bool = false)
+                              collapsible: Bool = false,
+                              collapseKey: String? = nil)
         -> some View {
         // 公式クイックピック棚だけ、自分のプレイリスト内の
         // 曲を除いて表示・再生する（他の棚は従来通り）
@@ -1149,7 +1189,7 @@ struct MusicView: View {
         let songs = items.filter { $0.videoID != nil }
         // 同名の棚が並んでも別々に開閉できるよう、先頭の
         // 項目まで含めてキーにする
-        let key = shelf.title + "|"
+        let key = collapseKey ?? shelf.title + "|"
             + (shelf.items.first?.id ?? "")
         let expanded = !collapsible
             || expandedHomeShelfKeys.contains(key)
@@ -1409,6 +1449,21 @@ struct MusicView: View {
                                : AnyShape(RoundedRectangle(
                                     cornerRadius: 12)))
                     .clipped()
+                    .overlay(alignment: .bottomTrailing) {
+                        if let videoID = item.videoID,
+                           musicCache.isCached(videoID) {
+                            // プレイリスト曲キャッシュ済みの目印。
+                            // 棚カードではアートワーク右下に小さく
+                            Image(systemName:
+                                    "arrow.down.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.6),
+                                        radius: 2)
+                                .padding(6)
+                                .accessibilityLabel("キャッシュ済み")
+                        }
+                    }
                 Text(item.title)
                     .font(.subheadline.bold())
                     .foregroundColor(.white)
@@ -1562,10 +1617,90 @@ struct MusicView: View {
     /// ものは除く。通常動画が混ざっていても、曲として
     /// 取れる項目があれば表示する
     private var visibleMyPlaylists: [PlaylistItem] {
-        myPlaylists.filter {
+        let visible = myPlaylists.filter {
             !isEmptyPlaylist($0)
                 && !hiddenPlaylistIDs.contains($0.id)
         }
+        // ライブラリで並び替えた順を優先し、順番に無い
+        // 新しいプレイリストは取得順のまま後ろに付ける
+        guard !playlistOrder.isEmpty else { return visible }
+        let rank = Dictionary(
+            playlistOrder.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return visible.enumerated().sorted {
+            let a = rank[$0.element.id] ?? Int.max
+            let b = rank[$1.element.id] ?? Int.max
+            return a != b ? a < b : $0.offset < $1.offset
+        }.map { $0.element }
+    }
+
+    private static let playlistOrderKey =
+        "ytlite.musicPlaylistOrder"
+    /// ライブラリのプレイリスト行の高さ（64＋上下余白20）
+    private static let playlistRowHeight: CGFloat = 84
+
+    /// プレイリスト行の長押しドラッグ並び替え。
+    /// 長押しで掴み、上下ドラッグでその場で入れ替わり、
+    /// 離した時に順番を保存する
+    private func playlistReorderGesture(
+        _ playlist: PlaylistItem) -> some Gesture {
+        LongPressGesture(minimumDuration: 0.35)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    state.draggingPlaylistID = playlist.id
+                    state.playlistDragOffset = 0
+                    state.playlistDragSnapshot =
+                        visibleMyPlaylists.map { $0.id }
+                    state.playlistTapSuppressUntil =
+                        Date().addingTimeInterval(1)
+                    UIImpactFeedbackGenerator(style: .medium)
+                        .impactOccurred()
+                case .second(true, let drag):
+                    guard state.draggingPlaylistID == playlist.id,
+                          let drag else { return }
+                    let snapshot = state.playlistDragSnapshot
+                    guard let start = snapshot.firstIndex(
+                        of: playlist.id) else { return }
+                    let steps = Int((drag.translation.height
+                        / Self.playlistRowHeight).rounded())
+                    let target = min(max(start + steps, 0),
+                                     snapshot.count - 1)
+                    // 行は指に追従し、入れ替わった分だけ
+                    // スロット位置との差を残す
+                    state.playlistDragOffset =
+                        drag.translation.height
+                        - CGFloat(target - start)
+                        * Self.playlistRowHeight
+                    if target != start {
+                        var ids = snapshot
+                        ids.remove(at: start)
+                        ids.insert(playlist.id, at: target)
+                        // 表示されていない分（空・非表示）の
+                        // 順番は後ろに残して保持する
+                        let rest = playlistOrder.filter {
+                            !ids.contains($0)
+                        }
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            playlistOrder = ids + rest
+                        }
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                guard state.draggingPlaylistID == playlist.id
+                else { return }
+                state.draggingPlaylistID = nil
+                state.playlistDragOffset = 0
+                state.playlistDragSnapshot = []
+                state.playlistTapSuppressUntil =
+                    Date().addingTimeInterval(0.5)
+                UserDefaults.standard.set(
+                    playlistOrder, forKey: Self.playlistOrderKey)
+            }
     }
 
     /// 件数が0と明示されたプレイリストを空とみなす。
@@ -1604,6 +1739,89 @@ struct MusicView: View {
         return false
     }
 
+    /// キャッシュ済み曲だけの自動プレイリストのID
+    /// （サーバー上のプレイリストではないためbrowseIDは持たない）
+    private static let cachedPlaylistID = "ytlite-cached-playlist"
+
+    /// キャッシュ済み曲を曲一覧の形にしたもの
+    /// （新しい順。キャッシュの追加・削除で即座に変わる）
+    private var cachedTracks: [MusicItem] {
+        musicCache.items.map {
+            MusicItem(id: $0.id, title: $0.title,
+                      subtitle: $0.artist,
+                      thumbnailURL: $0.thumbnailURL,
+                      videoID: $0.id, browseID: nil)
+        }
+    }
+
+    /// ライブラリのプレイリスト一覧の先頭に出す
+    /// キャッシュ済み自動プレイリストの行
+    private var cachedPlaylistRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                openedList = MusicItem(
+                    id: Self.cachedPlaylistID,
+                    title: "オフライン",
+                    subtitle: "\(musicCache.items.count)曲",
+                    thumbnailURL: musicCache.items.first?
+                        .thumbnailURL,
+                    videoID: nil, browseID: nil)
+                openedTracks = cachedTracks
+                isLoadingList = false
+            } label: {
+                HStack(spacing: 12) {
+                    CachedImage(
+                        url: artwork(musicCache.items.first?
+                                     .thumbnailURL, size: 256),
+                        maxPixelSize: 256)
+                        .frame(width: 64, height: 64)
+                        .background(Color(white: 0.15))
+                        .cornerRadius(8)
+                        .clipped()
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName:
+                                  "arrow.down.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.6),
+                                        radius: 2)
+                                .padding(4)
+                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("オフライン")
+                            .font(.callout.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text("\(musicCache.items.count)曲")
+                            .font(.footnote)
+                            .foregroundColor(.gray)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            // 右端は他のプレイリストと同じシャッフル再生
+            Button {
+                let songs = cachedTracks
+                guard !songs.isEmpty else { return }
+                shuffleOn = true
+                playQueue(songs,
+                          startAt: Int.random(in: 0..<songs.count))
+            } label: {
+                Image(systemName: "shuffle")
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color(white: 0.18))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("シャッフル再生")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
     // ScrollView自体は常駐させ、中身だけ切り替える。
     // 空／一覧で別々のScrollViewにすると、プル更新の途中で
     // ビューが差し替わって更新タスクがキャンセルされ、
@@ -1611,12 +1829,14 @@ struct MusicView: View {
     private var libraryView: some View {
         ScrollView {
             if isLoadingLibrary && myPlaylists.isEmpty
-                && libraryShelves.isEmpty {
+                && libraryShelves.isEmpty
+                && musicCache.items.isEmpty {
                 ProgressView().tint(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 200)
             } else if visibleMyPlaylists.isEmpty
-                && libraryShelves.isEmpty {
+                && libraryShelves.isEmpty
+                && musicCache.items.isEmpty {
                 Text(Settings.isLoggedIn
                      ? "プレイリストがありません"
                      : "ログインすると自分のプレイリストが表示されます")
@@ -1627,16 +1847,25 @@ struct MusicView: View {
                     .padding(.top, 200)
             } else {
                 LazyVStack(alignment: .leading, spacing: 26) {
-                    // プレイリストを一番上に置く
-                    if !visibleMyPlaylists.isEmpty {
+                    // プレイリストを一番上に置く。キャッシュ済み
+                    // 自動プレイリストはその先頭（ログイン不要で、
+                    // キャッシュが1曲でもあれば出す）
+                    if !visibleMyPlaylists.isEmpty
+                        || !musicCache.items.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
                             Text("プレイリスト")
                                 .font(.title3.bold())
                                 .padding(.horizontal, 14)
                                 .padding(.bottom, 6)
+                            if !musicCache.items.isEmpty {
+                                cachedPlaylistRow
+                            }
                             ForEach(visibleMyPlaylists) { playlist in
                                 HStack(spacing: 12) {
                                     Button {
+                                        guard Date() >= state
+                                            .playlistTapSuppressUntil
+                                        else { return }
                                         open(MusicItem(
                                             id: "VL\(playlist.id)",
                                             title: playlist.title,
@@ -1673,6 +1902,9 @@ struct MusicView: View {
                                     .buttonStyle(.plain)
                                     // 右端は矢印ではなくシャッフル再生
                                     Button {
+                                        guard Date() >= state
+                                            .playlistTapSuppressUntil
+                                        else { return }
                                         shufflePlayPlaylist(playlist)
                                     } label: {
                                         Image(systemName: "shuffle")
@@ -1686,13 +1918,41 @@ struct MusicView: View {
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
+                                // 長押しドラッグで並び替え。
+                                // 掴んだ行は少し浮いて指に追従する
+                                .background(
+                                    state.draggingPlaylistID
+                                        == playlist.id
+                                        ? Color(white: 0.16)
+                                        : Color.clear)
+                                .scaleEffect(
+                                    state.draggingPlaylistID
+                                        == playlist.id ? 1.02 : 1)
+                                .offset(y: state.draggingPlaylistID
+                                        == playlist.id
+                                        ? state.playlistDragOffset
+                                        : 0)
+                                .zIndex(state.draggingPlaylistID
+                                        == playlist.id ? 1 : 0)
+                                .simultaneousGesture(
+                                    playlistReorderGesture(playlist))
                             }
                         }
                     }
                     // 個人向け棚（いいねした曲等）。Cookie
-                    // ログイン時のみ入る
+                    // ログイン時のみ入る。いいねした曲と
+                    // 登録アーティストは最初は見出しだけの
+                    // 折りたたみにし、アルバムは従来通り開く
                     ForEach(libraryShelves) { shelf in
-                        shelfSection(shelf, large: false)
+                        let collapsible =
+                            shelf.title == "いいねした曲"
+                            || shelf.title == "登録アーティスト"
+                        shelfSection(
+                            shelf, large: false,
+                            collapsible: collapsible,
+                            collapseKey: collapsible
+                                ? "library|" + shelf.title
+                                : nil)
                     }
                     if Settings.isLoggedIn, !Settings.hasCookies {
                         Text("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です")
@@ -1706,14 +1966,25 @@ struct MusicView: View {
             }
         }
         .refreshable { await loadLibrary(forceRefresh: true) }
+        // 並び替えドラッグ中は画面スクロールを止める
+        .scrollDisabled(state.draggingPlaylistID != nil)
     }
 
     // MARK: - プレイリスト／アルバム詳細
 
     private func listView(_ list: MusicItem) -> some View {
-        VStack(spacing: 0) {
+        // キャッシュ済み自動プレイリストは開いた時点の
+        // 一覧ではなく今のキャッシュ内容をそのまま出す
+        // （曲行「…」で削除したら一覧からも消える）
+        let isCachedList = list.id == Self.cachedPlaylistID
+        let tracks = isCachedList ? cachedTracks : openedTracks
+        return VStack(spacing: 0) {
             HStack(spacing: 14) {
-                CachedImage(url: artwork(list.thumbnailURL, size: 544),
+                CachedImage(url: artwork(
+                                isCachedList
+                                    ? tracks.first?.thumbnailURL
+                                    : list.thumbnailURL,
+                                size: 544),
                             maxPixelSize: 544)
                     .frame(width: 110, height: 110)
                     .background(Color(white: 0.15))
@@ -1724,15 +1995,16 @@ struct MusicView: View {
                         .font(.headline)
                         .foregroundColor(.white)
                         .lineLimit(3)
-                    if !list.subtitle.isEmpty {
-                        Text(list.subtitle)
+                    if isCachedList || !list.subtitle.isEmpty {
+                        Text(isCachedList
+                             ? "\(tracks.count)曲" : list.subtitle)
                             .font(.caption).foregroundColor(.gray)
                             .lineLimit(2)
                     }
-                    if !openedTracks.isEmpty {
+                    if !tracks.isEmpty {
                         HStack(spacing: 10) {
                             Button {
-                                playQueue(openedTracks, startAt: 0)
+                                playQueue(tracks, startAt: 0)
                             } label: {
                                 Label("再生", systemImage: "play.fill")
                                     .font(.subheadline.bold())
@@ -1744,9 +2016,9 @@ struct MusicView: View {
                             }
                             Button {
                                 shuffleOn = true
-                                playQueue(openedTracks,
+                                playQueue(tracks,
                                           startAt: Int.random(
-                                            in: 0..<openedTracks.count))
+                                            in: 0..<tracks.count))
                             } label: {
                                 Image(systemName: "shuffle")
                                     .foregroundColor(.white)
@@ -1765,16 +2037,18 @@ struct MusicView: View {
                 Spacer()
                 ProgressView().tint(.white)
                 Spacer()
-            } else if openedTracks.isEmpty {
+            } else if tracks.isEmpty {
                 Spacer()
-                Text("曲を取得できませんでした")
+                Text(isCachedList
+                     ? "キャッシュ済みの曲がありません"
+                     : "曲を取得できませんでした")
                     .font(.footnote).foregroundColor(.gray)
                 Spacer()
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(openedTracks) { item in
-                            trackRow(item, siblings: openedTracks)
+                        ForEach(tracks) { item in
+                            trackRow(item, siblings: tracks)
                         }
                     }
                     // ヘッダーと並ぶVStack内のScrollViewのため
@@ -1879,6 +2153,32 @@ struct MusicView: View {
                 Label("再生リストに保存",
                       systemImage: "list.bullet.rectangle")
             }
+            if let videoID = item.videoID {
+                if musicCache.isCached(videoID) {
+                    Button(role: .destructive) {
+                        musicCache.delete(videoID: videoID)
+                        showToast("キャッシュを削除しました")
+                    } label: {
+                        Label("キャッシュを削除",
+                              systemImage: "trash")
+                    }
+                } else if musicCache.downloadingIDs
+                    .contains(videoID) {
+                    Button {
+                    } label: {
+                        Label("キャッシュ中…",
+                              systemImage: "arrow.down.circle")
+                    }
+                    .disabled(true)
+                } else {
+                    Button {
+                        cacheManually(item)
+                    } label: {
+                        Label("キャッシュに追加",
+                              systemImage: "arrow.down.circle")
+                    }
+                }
+            }
             if let videoID = item.videoID,
                let url = URL(string: "https://music.youtube.com/watch?v=\(videoID)") {
                 ShareLink(item: url) {
@@ -1956,7 +2256,8 @@ struct MusicView: View {
     private var nowPlayingPullGesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
-                if nowPlayingPullLocked == nil {
+                let isFirst = nowPlayingPullLocked == nil
+                if isFirst {
                     nowPlayingPullLocked =
                         value.translation.height > 0
                         && abs(value.translation.height)
@@ -1964,6 +2265,12 @@ struct MusicView: View {
                         && (!showLyrics || value.startLocation.y < 120)
                 }
                 guard nowPlayingPullLocked == true else { return }
+                if isFirst {
+                    // プル開始で膜の描画を止め、進行中だった
+                    // 展開アニメーションの完了通知も無効化する
+                    state.nowPlayingTransitionGeneration += 1
+                    nowPlayingExpandedSettled = false
+                }
                 // 400pt引くと再生バーまで縮む。アートワーク中心の
                 // 移動量が概ね指と一致する距離
                 var transaction = Transaction()
@@ -1983,10 +2290,10 @@ struct MusicView: View {
                         && value.predictedEndTranslation.height > 160) {
                     closeNowPlaying()
                 } else {
-                    withAnimation(.spring(response: 0.4,
-                                          dampingFraction: 0.86)) {
-                        nowPlayingProgress = 1
-                    }
+                    animateNowPlayingProgress(
+                        to: 1,
+                        animation: .spring(response: 0.4,
+                                           dampingFraction: 0.86))
                 }
             }
     }
@@ -2198,11 +2505,48 @@ struct MusicView: View {
         .simultaneousGesture(nowPlayingPullGesture)
     }
 
+    /// 展開度をアニメーションで変える。モデル値
+    /// （nowPlayingProgress）は目標値へ即座に変わり見た目
+    /// だけ補間されるため、膜の描画開始はアニメーション
+    /// 完了コールバックで立てるnowPlayingExpandedSettled
+    /// で判定する。途中で逆向き遷移・プルが始まったら
+    /// 世代が進んで古い完了通知は捨てられる
+    private func animateNowPlayingProgress(
+        to target: Double, animation: Animation) {
+        state.nowPlayingTransitionGeneration += 1
+        let generation = state.nowPlayingTransitionGeneration
+        // 既に展開しきって静止している所への再指示
+        // （曲行タップ等）では膜を止めない
+        let alreadySettled = target >= 0.999
+            && nowPlayingExpandedSettled
+            && nowPlayingProgress >= 0.999
+        if !alreadySettled {
+            nowPlayingExpandedSettled = false
+        }
+        // .removedでバネの余韻まで終わってから完了にする
+        // （既定の.logicallyCompleteだと見た目がまだ
+        // 動いている間に完了が来る場合がある）
+        withAnimation(animation, completionCriteria: .removed) {
+            nowPlayingProgress = target
+        } completion: {
+            Task { @MainActor in
+                guard generation
+                        == state.nowPlayingTransitionGeneration,
+                      nowPlayingPullLocked == nil,
+                      target >= 0.999,
+                      nowPlayingProgress >= 0.999
+                else { return }
+                nowPlayingExpandedSettled = true
+            }
+        }
+    }
+
     private func openNowPlaying() {
         nowPlayingPullLocked = nil
-        withAnimation(.spring(response: 0.55, dampingFraction: 0.92)) {
-            nowPlayingProgress = 1
-        }
+        animateNowPlayingProgress(
+            to: 1,
+            animation: .spring(response: 0.55,
+                               dampingFraction: 0.92))
         // 高解像度アートワークの取得・デコードと、それに伴う
         // 共有状態の通知（全MusicView再評価）を遷移と重ねると
         // 時々カクつく。キャッシュ済みなら即出し、無ければ
@@ -2226,9 +2570,10 @@ struct MusicView: View {
     }
 
     private func closeNowPlaying() {
-        withAnimation(.spring(response: 0.5, dampingFraction: 0.92)) {
-            nowPlayingProgress = 0
-        }
+        animateNowPlayingProgress(
+            to: 0,
+            animation: .spring(response: 0.5,
+                               dampingFraction: 0.92))
     }
 
     /// 再生バーと再生画面の間を移動する単一のアートワーク。
@@ -3114,6 +3459,27 @@ struct MusicView: View {
         }
     }
 
+    /// 曲行「…」からの手動キャッシュ追加。プレイリスト外の
+    /// 曲も対象。再生中の曲は解決済み候補を再利用する
+    private func cacheManually(_ item: MusicItem) {
+        guard let video = item.asVideoItem else { return }
+        guard Settings.musicCacheEnabled else {
+            showToast("キャッシュがオフです（設定→ダウンロード）")
+            return
+        }
+        showToast("キャッシュしています")
+        let playing = currentTrack?.id == video.id
+            ? player.currentStreamCandidate : nil
+        let candidate = playing?.audioOnlyFormat == true
+            ? playing : nil
+        Task {
+            let ok = await musicCache.cacheManually(
+                video: video, candidate: candidate)
+            showToast(ok ? "キャッシュしました"
+                         : "キャッシュできませんでした")
+        }
+    }
+
     private func toggleLike(_ track: VideoItem) {
         guard Settings.isLoggedIn else {
             showToast("ログインが必要です")
@@ -3233,6 +3599,8 @@ struct MusicView: View {
             as? [String: [String]] ?? [:]
         musicSearchHistory = UserDefaults.standard.stringArray(
             forKey: Self.searchHistoryKey) ?? []
+        playlistOrder = UserDefaults.standard.stringArray(
+            forKey: Self.playlistOrderKey) ?? []
         let savedProviders = UserDefaults.standard.dictionary(
             forKey: Self.lyricsProviderKey) as? [String: String]
             ?? [:]
