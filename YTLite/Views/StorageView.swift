@@ -334,6 +334,7 @@ struct StorageManagementView: View {
                             downloads.delete(item)
                             Task { await measure() }
                         }
+                        .tint(.red)
                     }
                 }
                 Button("ダウンロードをすべて削除", role: .destructive) {
@@ -392,6 +393,7 @@ struct StorageManagementView: View {
                         musicCache.delete(item)
                         Task { await measure() }
                     }
+                    .tint(.red)
                 }
             }
             if musicCache.items.isEmpty {

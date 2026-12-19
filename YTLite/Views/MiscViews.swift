@@ -617,6 +617,10 @@ struct VideoListView: View {
                                         Label("削除",
                                               systemImage: "trash")
                                     }
+                                    // 全体のtint（白）がdestructiveの
+                                    // 赤背景を上書きして真っ白になるため
+                                    // 赤背景・白文字を明示する
+                                    .tint(.red)
                                 }
                             }
                     }
@@ -1010,6 +1014,7 @@ struct DownloadsView: View {
                             Button("削除", role: .destructive) {
                                 downloads.delete(item)
                             }
+                            .tint(.red)
                         }
                     }
                 }

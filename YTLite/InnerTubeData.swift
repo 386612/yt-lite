@@ -1701,7 +1701,8 @@ extension InnerTubeData {
     // MARK: 書き込み操作（要ログイン）
 
     /// いいね/低評価/取り消し。成功したら true。
-    func rate(videoID: String, action: RateAction) async -> Bool {
+    func rate(videoID: String, action: RateAction,
+              forceWebAuth: Bool = false) async -> Bool {
         guard Settings.isLoggedIn else { return false }
         let endpoint: String
         switch action {
@@ -1711,7 +1712,8 @@ extension InnerTubeData {
         }
         guard let json = try? await post(
             endpoint, body: ["target": ["videoId": videoID]],
-            authenticated: true) else { return false }
+            authenticated: true,
+            forceWebAuth: forceWebAuth) else { return false }
         // 拒否でもHTTP 200で返る場合がある（edit_playlistで
         // 確認済み）ため、応答内の STATUS_FAILED も失敗扱い
         var failed = false

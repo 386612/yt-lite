@@ -46,6 +46,9 @@ final class MusicState: ObservableObject {
     @Published var isLoadingLibrary: Bool = false
     @Published var openedList: MusicItem?
     @Published var openedTracks: [MusicItem] = []
+    /// プレイリストから削除中の項目（プレイリストID＋項目ID）。
+    /// 二重に押して同じ曲の別項目まで消さないため
+    @Published var removingPlaylistTrackKeys: Set<String> = []
     @Published var isLoadingList: Bool = false
     @Published var queue: [VideoItem] = []
     @Published var queueIndex: Int = 0
@@ -287,6 +290,12 @@ struct MusicView: View {
     private var openedTracks: [MusicItem] {
         get { state.openedTracks }
         nonmutating set { state.openedTracks = newValue }
+    }
+    private var removingPlaylistTrackKeys: Set<String> {
+        get { state.removingPlaylistTrackKeys }
+        nonmutating set {
+            state.removingPlaylistTrackKeys = newValue
+        }
     }
     private var isLoadingList: Bool {
         get { state.isLoadingList }
@@ -1692,10 +1701,13 @@ struct MusicView: View {
                 movePlaylist(id: id, by: -1)
             } label: {
                 Image(systemName: "chevron.up")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(index == 0
                                      ? Color(white: 0.3)
                                      : .gray)
-                    .frame(width: 36, height: 28)
+                    .padding(.trailing, 2)
+                    .frame(width: 36, height: 26,
+                           alignment: .trailing)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1705,10 +1717,13 @@ struct MusicView: View {
                 movePlaylist(id: id, by: 1)
             } label: {
                 Image(systemName: "chevron.down")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(index == count - 1
                                      ? Color(white: 0.3)
                                      : .gray)
-                    .frame(width: 36, height: 28)
+                    .padding(.trailing, 2)
+                    .frame(width: 36, height: 26,
+                           alignment: .trailing)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1836,7 +1851,8 @@ struct MusicView: View {
             playlistMoveButtons(id: Self.cachedPlaylistID,
                                 index: index, count: count)
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
         .padding(.vertical, 10)
     }
 
@@ -1941,7 +1957,8 @@ struct MusicView: View {
                                         index: index,
                                         count: libraryPlaylistIDs.count)
                                 }
-                                .padding(.horizontal, 14)
+                                .padding(.leading, 14)
+                                .padding(.trailing, 6)
                                 .padding(.vertical, 10)
                                 }
                             }
@@ -1984,6 +2001,17 @@ struct MusicView: View {
         // （曲行「…」で削除したら一覧からも消える）
         let isCachedList = list.id == Self.cachedPlaylistID
         let tracks = isCachedList ? cachedTracks : openedTracks
+        // 「このプレイリストから削除」は自分のプレイリスト
+        // 詳細の中だけに出す（アルバム／アーティスト／
+        // いいねした曲／オフライン／他人のプレイリストでは
+        // 出さない）
+        let removablePlaylistID: String? = {
+            guard let browseID = list.browseID,
+                  browseID.hasPrefix("VL") else { return nil }
+            let playlistID = String(browseID.dropFirst(2))
+            return myPlaylists.contains { $0.id == playlistID }
+                ? playlistID : nil
+        }()
         return VStack(spacing: 0) {
             HStack(spacing: 14) {
                 CachedImage(url: artwork(
@@ -2054,16 +2082,20 @@ struct MusicView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(tracks) { item in
-                            trackRow(item, siblings: tracks)
+                            trackRow(item, siblings: tracks,
+                                         playlistID: removablePlaylistID)
                         }
                     }
                     // ヘッダーと並ぶVStack内のScrollViewのため
                     // 探すタブと同じ敷き方（searchScrollBottomExtra
                     // のコメント参照）。従来型ではバーの後ろまで
                     // 伸ばし、その分を末尾余白に足す。浮遊型では
-                    // 加算0・無視なしでsafeAreaInsetのまま
+                    // 加算0・無視なしでsafeAreaInsetのまま。
+                    // 再生バー（高さ56＋タブバー上の隙間8）より
+                    // 大きく取り、最下層の曲がバーに重ならない
+                    // ようにする
                     .padding(.bottom, contentBottomPadding(
-                        currentTrack == nil ? 8 : 80)
+                        currentTrack == nil ? 8 : 112)
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
@@ -2074,7 +2106,8 @@ struct MusicView: View {
     }
 
     private func trackRow(_ item: MusicItem,
-                          siblings: [MusicItem]) -> some View {
+                          siblings: [MusicItem],
+                          playlistID: String? = nil) -> some View {
         let isCurrent = item.videoID != nil
             && session.currentVideo?.id == item.videoID
             && currentTrack != nil
@@ -2129,14 +2162,15 @@ struct MusicView: View {
         }
         .buttonStyle(.plain)
         if item.videoID != nil {
-            trackMenu(item)
+            trackMenu(item, playlistID: playlistID)
         } else {
             Color.clear.frame(width: 14)
         }
         }
     }
 
-    private func trackMenu(_ item: MusicItem) -> some View {
+    private func trackMenu(_ item: MusicItem,
+                           playlistID: String? = nil) -> some View {
         Menu {
             Button {
                 playNextInQueue(item)
@@ -2158,6 +2192,19 @@ struct MusicView: View {
             } label: {
                 Label("再生リストに保存",
                       systemImage: "list.bullet.rectangle")
+            }
+            if let playlistID {
+                Button(role: .destructive) {
+                    removeFromPlaylist(item,
+                                       playlistID: playlistID)
+                } label: {
+                    Label("このプレイリストから削除",
+                          systemImage: "minus.circle")
+                }
+                .disabled(removingPlaylistTrackKeys.contains(
+                    playlistID + "|"
+                        + (item.playlistSetVideoID
+                           ?? item.videoID ?? "")))
             }
             if let videoID = item.videoID {
                 if musicCache.isCached(videoID) {
@@ -2196,6 +2243,60 @@ struct MusicView: View {
                 .foregroundColor(.gray)
                 .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
+        }
+    }
+
+    /// 自分のプレイリストから曲を1件削除してサーバーへ
+    /// 反映する。Cookie時はライブラリ取得と同じ
+    /// WEB_REMIX＋Cookie経路（同じアカウント）で送り、
+    /// Cookieが無い時だけ通常経路（OAuth）を使う。
+    /// 成功したら開いている一覧とクイックピック除外用の
+    /// 記録からも消す。キャッシュ済みファイル自体は消さない
+    private func removeFromPlaylist(_ item: MusicItem,
+                                    playlistID: String) {
+        guard let videoID = item.videoID else { return }
+        let key = playlistID + "|"
+            + (item.playlistSetVideoID ?? videoID)
+        guard !removingPlaylistTrackKeys.contains(key)
+        else { return }
+        removingPlaylistTrackKeys.insert(key)
+        Task {
+            defer { removingPlaylistTrackKeys.remove(key) }
+            let ok: Bool
+            if Settings.hasCookies {
+                ok = await api.removeFromPlaylist(
+                    playlistID: playlistID, videoID: videoID,
+                    setVideoID: item.playlistSetVideoID)
+            } else if var video = item.asVideoItem {
+                video.playlistSetVideoID =
+                    item.playlistSetVideoID
+                ok = await dataAPI.removeFromPlaylist(
+                    playlistID: playlistID, video: video)
+            } else {
+                ok = false
+            }
+            guard ok else {
+                showToast("プレイリストから削除できませんでした")
+                return
+            }
+            // 同じ曲が複数入っている場合は削除した1件分だけ
+            // 一覧から消す（setVideoIdが取れていればその項目）
+            if openedList?.browseID == "VL" + playlistID,
+               let index = openedTracks.firstIndex(where: {
+                $0.videoID == videoID
+                    && (item.playlistSetVideoID == nil
+                        || $0.playlistSetVideoID
+                            == item.playlistSetVideoID)
+            }) {
+                openedTracks.remove(at: index)
+            }
+            if var ids = ownPlaylistTrackIDs[playlistID],
+               let index = ids.firstIndex(of: videoID) {
+                ids.remove(at: index)
+                ownPlaylistTrackIDs[playlistID] = ids
+                persistOwnPlaylistTrackIDs()
+            }
+            showToast("プレイリストから削除しました")
         }
     }
 
@@ -2338,6 +2439,12 @@ struct MusicView: View {
                 Spacer()
             } else {
             Spacer()
+            // 上下同じSpacerだと、タイトル以下の操作系が
+            // 下に寄っている分アートワークが画面上寄りに
+            // 見えるため、上側に固定の余白を足して少し下げる
+            // （実測枠も一緒に下がるのでオーバーレイと
+            // 波形の中心も追従する）
+            Color.clear.frame(height: 32)
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時や
             // 下プルでオーバーレイが移動・縮小した時に、背後に
@@ -3502,9 +3609,22 @@ struct MusicView: View {
             // 反映されず残ることがあった（実機報告2026-12-18、
             // プル更新でも消えなかった）。Cookieが無い時だけ
             // 従来経路（OAuth）を使う
-            let ok: Bool
+            var ok: Bool
             if Settings.hasCookies {
                 ok = await api.rate(videoID: track.id, liked: !liked)
+                // 取り消しは応答が成功でもサーバー側に残る
+                // ことがある（実機報告2026-12-19）。いいね
+                // した曲の棚を取り直して残っていたら、通常
+                // YouTube側のWEB＋Cookie経路でもう一度送る。
+                // 棚は先頭30件までなので、残っている場合
+                // だけ追加送信する（無ければ成功とみなす）
+                if ok, liked,
+                   let ids = await api.likedVideoIDs(),
+                   ids.contains(track.id) {
+                    ok = await dataAPI.rate(
+                        videoID: track.id, action: .remove,
+                        forceWebAuth: true)
+                }
             } else {
                 ok = await dataAPI.rate(
                     videoID: track.id, action: liked ? .remove : .like)
@@ -3827,6 +3947,12 @@ struct MusicView: View {
                 if browseID == "FEmusic_liked_videos" {
                     recordOwnPlaylistTracks(
                         playlistID: browseID, tracks: tracks)
+                    let ids = Set(tracks.compactMap { $0.videoID })
+                    if !ids.isSubset(of: likedIDs) {
+                        likedIDs.formUnion(ids)
+                        UserDefaults.standard.set(
+                            Array(likedIDs), forKey: Self.likedKey)
+                    }
                 } else if browseID.hasPrefix("VL"),
                           myPlaylists.contains(where: {
                               $0.id == String(browseID.dropFirst(2))
@@ -4248,6 +4374,17 @@ struct MusicView: View {
             recordOwnPlaylistTracks(
                 playlistID: "FEmusic_liked_videos",
                 tracks: liked.items)
+            // ハート表示はローカル記録だけで決まっていた
+            // ため、公式側でいいねした曲は空ハートになり、
+            // 押しても取り消しではなく再いいねが送られて
+            // いた。棚にある曲はいいね済みとして合わせる
+            // （棚は先頭30件までなので消す方向には使わない）
+            let shelfIDs = Set(liked.items.compactMap { $0.videoID })
+            if !shelfIDs.isSubset(of: likedIDs) {
+                likedIDs.formUnion(shelfIDs)
+                UserDefaults.standard.set(Array(likedIDs),
+                                          forKey: Self.likedKey)
+            }
         }
         // プレイリストの中身を確認し、曲が1件も取れない
         // もの（開いても「曲を取得できませんでした」になる
@@ -4437,6 +4574,9 @@ struct MusicItem: Identifiable, Hashable, Codable {
     var videoID: String?
     var browseID: String?
     var durationText: String? = nil
+    /// プレイリスト内の項目ID（削除時にその1件を指定する。
+    /// 取れない形式ではnilで、動画ID指定の削除になる）
+    var playlistSetVideoID: String? = nil
 
     var asVideoItem: VideoItem? {
         guard let videoID else { return nil }
@@ -5332,6 +5472,15 @@ struct MusicAPI {
 
     private static func trackItems(
         in json: [String: Any]) -> [MusicItem] {
+        // 応答全体を走査すると、プレイリスト本体の後ろに
+        // 付くおすすめ棚等の曲まで一覧に混ざる（知らない曲
+        // が表示される）。本体の棚の中だけを見る
+        if let contents = mainShelfContents(in: json) {
+            return shelfItems(contents).filter {
+                $0.videoID != nil
+            }
+        }
+        // 棚が見つからない形式では従来通り全体から拾う
         var items: [MusicItem] = []
         var seen = Set<String>()
         walk(json) { dict in
@@ -5339,6 +5488,88 @@ struct MusicAPI {
                item.videoID != nil, !seen.contains(item.id) {
                 seen.insert(item.id)
                 items.append(item)
+            }
+        }
+        return items
+    }
+
+    /// 本体の棚（プレイリスト／アルバム／いいねした曲等）
+    /// の contents。sectionList の中から探し、プレイリスト
+    /// 棚を最優先、無ければ最初の曲棚を使う。おすすめ等の
+    /// 後続の棚は対象にしない
+    private static func mainShelfContents(
+        in json: [String: Any]) -> [Any]? {
+        guard let sections = sectionListContents(in: json)
+        else { return nil }
+        for key in ["musicPlaylistShelfRenderer",
+                    "musicShelfRenderer"] {
+            for section in sections {
+                guard let dict = section as? [String: Any],
+                      let shelf = dict[key] as? [String: Any],
+                      let contents = shelf["contents"] as? [Any]
+                else { continue }
+                return contents
+            }
+        }
+        return nil
+    }
+
+    /// sectionListRenderer の contents（セクション一覧）を
+    /// 探す。辞書の走査順は不定のため、既知のキーを優先
+    /// して決定的に辿る
+    private static func sectionListContents(
+        in node: Any?) -> [Any]? {
+        if let dict = node as? [String: Any] {
+            if let sectionList = dict["sectionListRenderer"]
+                as? [String: Any],
+               let contents = sectionList["contents"] as? [Any] {
+                return contents
+            }
+            let preferred = ["contents", "secondaryContents",
+                             "tabs", "tabRenderer", "content",
+                             "continuationContents"]
+            for key in preferred {
+                if let found = sectionListContents(in: dict[key]) {
+                    return found
+                }
+            }
+            for key in dict.keys.sorted()
+            where !preferred.contains(key) {
+                if let found = sectionListContents(in: dict[key]) {
+                    return found
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let found = sectionListContents(in: element) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 棚の contents から項目を取り出す。直下の項目だけを
+    /// 対象にし、取れなければ棚の中だけを走査する
+    /// （棚の外のおすすめ等は拾わない）
+    private static func shelfItems(
+        _ contents: [Any]) -> [MusicItem] {
+        var items: [MusicItem] = []
+        var seen = Set<String>()
+        for element in contents {
+            guard let dict = element as? [String: Any],
+                  let item = listItem(dict) ?? twoRowItem(dict),
+                  !seen.contains(item.id) else { continue }
+            seen.insert(item.id)
+            items.append(item)
+        }
+        if items.isEmpty {
+            walk(contents) { dict in
+                let item = listItem(dict) ?? twoRowItem(dict)
+                if let item, !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    items.append(item)
+                }
             }
         }
         return items
@@ -5365,14 +5596,20 @@ struct MusicAPI {
                 "browse", body: ["browseId": browseID])
             else { continue }
             anySuccess = true
+            // 本体の棚だけを見る（おすすめ棚等の混入防止）。
+            // 棚が見つからない形式（グリッド等）だけ全体から拾う
             var items: [MusicItem] = []
-            var seen = Set<String>()
-            Self.walk(json) { dict in
-                let item = Self.listItem(dict)
-                    ?? Self.twoRowItem(dict)
-                if let item, !seen.contains(item.id) {
-                    seen.insert(item.id)
-                    items.append(item)
+            if let contents = Self.mainShelfContents(in: json) {
+                items = Self.shelfItems(contents)
+            } else {
+                var seen = Set<String>()
+                Self.walk(json) { dict in
+                    let item = Self.listItem(dict)
+                        ?? Self.twoRowItem(dict)
+                    if let item, !seen.contains(item.id) {
+                        seen.insert(item.id)
+                        items.append(item)
+                    }
                 }
             }
             if !items.isEmpty {
@@ -5390,11 +5627,71 @@ struct MusicAPI {
     /// post() のゲスト再試行は使わず、認証付きで失敗したら
     /// そのまま失敗にする。拒否でもHTTP 200で返る場合が
     /// あるため、応答内の STATUS_FAILED も失敗として扱う
+    /// いいねした曲の棚にある曲ID（先頭30件まで）。
+    /// 取り消しがサーバーに反映されたかの確認用。
+    /// 取得失敗時は nil（確認できないので成功とみなす）
+    func likedVideoIDs() async -> Set<String>? {
+        guard Settings.hasCookies,
+              let json = try? await post(
+                "browse",
+                body: ["browseId": "FEmusic_liked_videos"])
+        else { return nil }
+        var items: [MusicItem] = []
+        if let contents = Self.mainShelfContents(in: json) {
+            items = Self.shelfItems(contents)
+        } else {
+            var seen = Set<String>()
+            Self.walk(json) { dict in
+                let item = Self.listItem(dict)
+                    ?? Self.twoRowItem(dict)
+                if let item, !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    items.append(item)
+                }
+            }
+        }
+        return Set(items.compactMap { $0.videoID })
+    }
+
     func rate(videoID: String, liked: Bool) async -> Bool {
         guard Settings.hasCookies else { return false }
         let endpoint = liked ? "like/like" : "like/removelike"
         guard let json = try? await performPost(
             endpoint, body: ["target": ["videoId": videoID]],
+            authenticated: true) else { return false }
+        var failed = false
+        Self.walk(json) { dict in
+            if (dict["status"] as? String) == "STATUS_FAILED" {
+                failed = true
+            }
+        }
+        return !failed
+    }
+
+    /// 自分のプレイリストから曲を削除。いいねと同じく
+    /// WEB_REMIX＋Cookie経路で送る。setVideoIdが取れて
+    /// いればその1件を、取れていなければ動画ID指定で消す。
+    /// 拒否でもHTTP 200で返る場合があるため、応答内の
+    /// STATUS_FAILEDも失敗として扱う
+    func removeFromPlaylist(playlistID: String,
+                            videoID: String,
+                            setVideoID: String?) async -> Bool {
+        guard Settings.hasCookies else { return false }
+        let action: [String: Any]
+        if let setVideoID, !setVideoID.isEmpty {
+            action = ["action": "ACTION_REMOVE_VIDEO",
+                      "setVideoId": setVideoID,
+                      "removedVideoId": videoID]
+        } else {
+            action = ["action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID",
+                      "removedVideoId": videoID]
+        }
+        let body: [String: Any] = [
+            "playlistId": playlistID,
+            "actions": [action],
+        ]
+        guard let json = try? await performPost(
+            "browse/edit_playlist", body: body,
             authenticated: true) else { return false }
         var failed = false
         Self.walk(json) { dict in
@@ -5446,6 +5743,14 @@ struct MusicAPI {
                          forHTTPHeaderField: "Content-Type")
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
+        // UA無し（URLSession既定）だと書き込み系だけ
+        // 弾かれる可能性があるため、公式WEB_REMIXと
+        // 同じデスクトップブラウザのUAを付ける
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                + "Version/17.4 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent")
         request.setValue("67", forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(Self.clientVersion,
                          forHTTPHeaderField: "X-Youtube-Client-Version")
@@ -5598,6 +5903,32 @@ struct MusicAPI {
         return nil
     }
 
+    /// プレイリスト内の項目ID。playlistItemDataか
+    /// メニュー内の削除アクションに入っている場合がある
+    private static func setVideoID(
+        in renderer: [String: Any]) -> String? {
+        if let data = renderer["playlistItemData"]
+            as? [String: Any] {
+            if let id = data["playlistSetVideoId"] as? String,
+               !id.isEmpty {
+                return id
+            }
+            if let id = data["setVideoId"] as? String,
+               !id.isEmpty {
+                return id
+            }
+        }
+        var found: String?
+        walk(renderer["menu"]) { dict in
+            if found == nil,
+               let id = dict["setVideoId"] as? String,
+               !id.isEmpty {
+                found = id
+            }
+        }
+        return found
+    }
+
     private static func listItem(
         _ dict: [String: Any]) -> MusicItem? {
         guard let renderer = dict["musicResponsiveListItemRenderer"]
@@ -5633,7 +5964,8 @@ struct MusicAPI {
             videoID: ids.videoID,
             browseID: ids.browseID,
             durationText: duration
-                ?? durationInSubtitle(subtitle))
+                ?? durationInSubtitle(subtitle),
+            playlistSetVideoID: setVideoID(in: renderer))
     }
 }
 
