@@ -103,6 +103,12 @@ enum InnerTube {
         /// HDR再生候補（AV1映像+AAC音声、高さ降順）。
         /// 成功したplayer応答から追加通信なしで抜く
         var hdrCandidates: [StreamCandidate] = []
+        /// 1080p超のSDR再生候補（AV1映像+AAC音声、高さ降順）。
+        /// HLS内の1440p/2160p variantはVP9のみでAVPlayerが
+        /// 無視し、H.264は1080pまでしか無いため、2160p等を
+        /// 選んでもHLS経路では1080p止まりになる。HDRと同じ
+        /// adaptiveFormatsのAV1+AAC合成で再生するための候補
+        var sdrHighCandidates: [StreamCandidate] = []
     }
 
     // MARK: - botフラグ悪化防止（クールダウン）
@@ -258,6 +264,12 @@ enum InnerTube {
                             userAgent: pair.0.userAgent,
                             gvsPoToken: gvsPoToken)
                     }
+                    if !audioOnly, resolution.sdrHighCandidates.isEmpty {
+                        resolution.sdrHighCandidates = hdrCandidates(
+                            from: json,
+                            userAgent: pair.0.userAgent,
+                            gvsPoToken: gvsPoToken, hdr: false)
+                    }
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
                         gvsPoToken: gvsPoToken,
@@ -276,6 +288,12 @@ enum InnerTube {
                         where resolution.hdrCandidates[index]
                             .gvsPoToken == nil {
                             resolution.hdrCandidates[index]
+                                .gvsPoToken = token
+                        }
+                        for index in resolution.sdrHighCandidates.indices
+                        where resolution.sdrHighCandidates[index]
+                            .gvsPoToken == nil {
+                            resolution.sdrHighCandidates[index]
                                 .gvsPoToken = token
                         }
                     }
@@ -1049,6 +1067,10 @@ enum InnerTube {
         /// 同じ高さで再生可能なHDR形式（AV1・PQ/HLG・
         /// 平文URL）の最高ビットレート（bps）。無ければnil
         var hdrBitrate: Int? = nil
+        /// 動画自体がこの高さでHDR対応か（VP9.2等の
+        /// 再生不可形式も含む）。画質選択の「・HDR」は
+        /// HDRトグルの状態ではなくこれで決める
+        var isHDRSupported: Bool = false
         var id: Int { height }
         var label: String {
             if let fps, fps > 0 { return "\(height)p\(fps)" }
@@ -1056,14 +1078,15 @@ enum InnerTube {
         }
 
         /// 画質選択の行表示。例: "1080p60・7.5Mbps・HDR"
-        /// （HDRはトグルONかつその高さにHDR形式がある時だけ。
-        /// ビットレートもHDR形式の値に切り替わる）
+        /// （「・HDR」は動画がその高さでHDR対応なら
+        /// トグルの状態によらず付く。ビットレートは
+        /// hdr=true＝HDR再生が有効な時だけHDR形式の値）
         func listLabel(hdr: Bool) -> String {
             var parts = [label]
             if let text = Self.bitrateText(effectiveBitrate(hdr: hdr)) {
                 parts.append(text)
             }
-            if hdr, hdrBitrate != nil {
+            if isHDRSupported || hdrBitrate != nil {
                 parts.append("HDR")
             }
             return parts.joined(separator: "・")
@@ -1121,14 +1144,17 @@ enum InnerTube {
         var premiereDate: Date? = nil
     }
 
-    /// HDR再生候補を抜く。映像はadaptiveFormatsの
-    /// video/mp4・av01・PQ/HLG（colorInfoの伝達関数）・平文URL
-    /// のみ（VP9.2はAVPlayer再生不可、webmも不可）。
+    /// 映像+音声合成の再生候補を抜く。映像はadaptiveFormatsの
+    /// video/mp4・av01・平文URLのみ（VP9/VP9.2はAVPlayer
+    /// 再生不可、webmも不可）。
+    /// hdr=true: PQ/HLG（colorInfoの伝達関数）のHDR形式。
+    /// hdr=false: HDRでない1080p超のSDR形式（HLSでは
+    /// VP9 variantしか無く1080p止まりになる高さ用）。
     /// 音声は最高ビットレートのaudio/mp4（AAC）を全候補で共用。
     /// ライブは対象外。高さごとに最高ビットレート1件へ絞る
     private static func hdrCandidates(
         from json: [String: Any], userAgent: String,
-        gvsPoToken: String?) -> [StreamCandidate] {
+        gvsPoToken: String?, hdr: Bool = true) -> [StreamCandidate] {
         if let details = json["videoDetails"] as? [String: Any],
            (details["isLive"] as? Bool) == true {
             return []
@@ -1159,14 +1185,19 @@ enum InnerTube {
             let transfer = (((format["colorInfo"]
                 as? [String: Any])?["transferCharacteristics"]
                 as? String) ?? "").uppercased()
-            let label: String
-            if transfer.contains("2084") {
-                label = "PQ"
-            } else if transfer.contains("B67")
-                        || transfer.contains("HLG") {
-                label = "HLG"
+            let isHDR = transfer.contains("2084")
+                || transfer.contains("B67")
+                || transfer.contains("HLG")
+                || ((format["qualityLabel"] as? String) ?? "")
+                    .contains("HDR")
+            let label: String?
+            if hdr {
+                guard isHDR else { continue }
+                label = transfer.contains("2084") ? "PQ" : "HLG"
             } else {
-                continue
+                // SDR高画質は1080p超だけ（以下はHLSで再生できる）
+                guard !isHDR, height > 1080 else { continue }
+                label = nil
             }
             let rate = bitrate(format)
             guard rate > (bestBitrate[height] ?? 0) else { continue }
@@ -1217,7 +1248,10 @@ enum InnerTube {
             // 高さごとにSDR最高ビットレートと、再生可能な
             // HDR形式（AV1・PQ/HLG・平文URL。hdrCandidatesと
             // 同じ条件）の最高ビットレートを分けて持つ。
-            // VP9.2等の再生不可HDR形式はどちらにも入れない
+            // VP9.2等の再生不可HDR形式はビットレートには
+            // 入れないが、動画のHDR対応有無としては記録する
+            // （HLS variantのVIDEO-RANGE相当を、既に取得済みの
+            // adaptiveFormatsのcolorInfo／qualityLabelで判定）
             var bestByHeight: [Int: QualityOption] = [:]
             for format in adaptive {
                 guard let height = format["height"] as? Int, height > 0,
@@ -1239,16 +1273,18 @@ enum InnerTube {
                     && mime.contains("av01")
                     && format["url"] is String
                 guard bitrate > 0, !isHDR || isPlayableHDR else {
-                    // ビットレートが取れない形式からはfpsだけ補う
-                    if var best = bestByHeight[height],
-                       best.fps == nil, let fps {
-                        best.fps = fps
-                        bestByHeight[height] = best
-                    }
+                    // ビットレート対象外の形式（VP9.2等の再生不可
+                    // HDR含む）からはfpsとHDR対応有無だけ補う
+                    var best = bestByHeight[height]
+                        ?? QualityOption(height: height, bitrate: 0)
+                    if best.fps == nil { best.fps = fps }
+                    if isHDR { best.isHDRSupported = true }
+                    bestByHeight[height] = best
                     continue
                 }
                 var option = bestByHeight[height]
                     ?? QualityOption(height: height, bitrate: 0)
+                if isHDR { option.isHDRSupported = true }
                 if isPlayableHDR {
                     if bitrate > (option.hdrBitrate ?? 0) {
                         option.hdrBitrate = bitrate
@@ -1261,7 +1297,10 @@ enum InnerTube {
                 if option.fps == nil { option.fps = fps }
                 bestByHeight[height] = option
             }
+            // 再生不可HDR形式だけの高さは選択行にしない
+            // （HDR対応の記録用に作った仮項目を除く）
             info.qualities = bestByHeight.values
+                .filter { $0.bitrate > 0 || $0.hdrBitrate != nil }
                 .sorted { $0.height > $1.height }
         }
         if let captions = json["captions"] as? [String: Any],

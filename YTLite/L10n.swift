@@ -350,6 +350,7 @@ enum L10n {
         "マイページで設定する": "Set up in You",
         "メディアリクエスト": "Media requests",
         "メモリキャッシュ": "Memory cache",
+        "メモリ使用量": "Memory usage",
         "メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。": "In-memory cache is not included in disk usage. Clearing it increases refetching.",
         "ライト": "Light",
         "ライブ": "Live",
