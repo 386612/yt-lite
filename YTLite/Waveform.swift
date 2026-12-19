@@ -452,8 +452,8 @@ struct CircularWaveformView: View {
     var membraneParticles: MembraneParticleLevel = .high
     var membraneResolution: MembraneResolutionLevel = .high
     var membraneFPS: MembraneFPSLevel = .high
-    /// 60fpsで描き直すか。膜は展開しきった時だけtrue
-    /// になり、遷移中・閉じている間は最後の絵で固まる。
+    /// 60fpsで描き直すか。膜は展開しきって静止した時
+    /// だけ挿入される（遷移中はレイヤー自体が無い）。
     /// 棒は展開途中から描く
     var isActive = true
 
@@ -580,10 +580,20 @@ private struct NCSMembraneView: UIViewRepresentable {
     var resolution: MembraneResolutionLevel
     var fps: MembraneFPSLevel
 
+    /// レンダラーは使い回す。膜レイヤーは遷移のたびに
+    /// 外して展開完了後に挿入し直すため、毎回作ると
+    /// シェーダーのコンパイルとパイプライン生成が
+    /// 展開完了の瞬間に走ってカクつく。膜は同時に
+    /// 1枚しか出ないので共有で問題ない
+    private static var sharedRenderer: NCSMembraneRenderer?
+
     func makeCoordinator() -> NCSMembraneRenderer? {
+        if let shared = Self.sharedRenderer { return shared }
         guard let device = MTLCreateSystemDefaultDevice()
         else { return nil }
-        return NCSMembraneRenderer(device: device)
+        let renderer = NCSMembraneRenderer(device: device)
+        Self.sharedRenderer = renderer
+        return renderer
     }
 
     func makeUIView(context: Context) -> MTKView {
@@ -606,6 +616,8 @@ private struct NCSMembraneView: UIViewRepresentable {
             particleCount: particles.rawValue,
             maxTextureSize: resolution.rawValue)
         context.coordinator?.setColor(color, snap: true)
+        // 外していた間の時間をノイズの進みに持ち込まない
+        context.coordinator?.resetClock()
         return view
     }
 
@@ -625,11 +637,9 @@ private struct NCSMembraneView: UIViewRepresentable {
                 context.coordinator?.resetClock()
             }
         }
-        // 遷移中は描画を止めて最後の絵のままフェード
-        // する（isPausedでもレイヤーの絵は残る）。ただし
-        // 一度も描いていないと空白のままフェードイン
-        // して展開完了時に突然出るため、最初の1枚だけ
-        // 停止中でも描いておく
+        // 停止中で一度も描いていない場合は、最初の1枚
+        // だけ描いておく（空白のまま出るのを防ぐ。
+        // 通常は展開完了後にしか挿入されない）
         if !isActive,
            context.coordinator?.hasDrawn == false,
            view.bounds.width > 0, view.bounds.height > 0 {

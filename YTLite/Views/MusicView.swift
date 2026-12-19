@@ -375,6 +375,13 @@ struct MusicView: View {
         get { state.waveformArtworkOn }
         nonmutating set { state.waveformArtworkOn = newValue }
     }
+    /// 波形（棒／膜）でアートワークをオフにしているか。
+    /// この時は移動するアートワークのレイヤー自体を出さず
+    /// （遷移の合成対象から外す）、ミニ枠の画像だけを残す。
+    /// 歌詞表示中も同じ（展開時は元々アートワーク無し）
+    private var waveformHidesArtwork: Bool {
+        waveformStyle != .off && !waveformArtworkOn
+    }
     private var waveformRainbowOn: Bool {
         get { state.waveformRainbowOn }
         nonmutating set { state.waveformRainbowOn = newValue }
@@ -570,9 +577,19 @@ struct MusicView: View {
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
                 // 円形波形はアートワークの背後（背景グラデーション
-                // の上）に重ねる。展開しきる頃にフェードイン
+                // の上）に重ねる。膜は大きなMetalレイヤーの合成が
+                // 遷移とGPUで競合してカクつくため、遷移中は
+                // レイヤー自体を外し、展開しきって静止してから
+                // フェードインさせる（解析は遷移中も続ける）。
+                // 判定にnowPlayingProgressは使えない（目標値へ
+                // 即座に変わり見た目だけ補間されるため、押した
+                // 瞬間に描画が始まってしまう）。アニメーション
+                // 完了で立つnowPlayingExpandedSettledで判定する。
+                // 棒は軽いので従来通り遷移中も出す
                 if waveformStyle != .off, !showLyrics,
-                   fullArtworkFrame != .zero {
+                   fullArtworkFrame != .zero,
+                   waveformStyle != .membrane
+                       || nowPlayingExpandedSettled {
                     CircularWaveformView(
                         style: waveformStyle,
                         color: waveformColor(track),
@@ -583,19 +600,9 @@ struct MusicView: View {
                         membraneParticles: membraneParticles,
                         membraneResolution: membraneResolution,
                         membraneFPS: membraneFPS,
-                        // 膜はMetal描画（粒子10万個＋ぼかし）が
-                        // 遷移のアートワーク縮小・フェードと
-                        // GPUで競合してカクつくため、遷移中は
-                        // 描画を止めて最後の絵のままフェードし、
-                        // 展開しきってから描画を再開する
-                        // （解析は遷移中も続ける）。判定に
-                        // nowPlayingProgressは使えない（目標値へ
-                        // 即座に変わり見た目だけ補間されるため、
-                        // 押した瞬間に描画が始まってしまう）。
-                        // アニメーション完了で立つ
-                        // nowPlayingExpandedSettledで判定する。
-                        // 棒は軽いので従来通り描く。閉じている
-                        // 間はどちらも60fps描画を止める
+                        // 膜は展開しきって静止した時だけ挿入
+                        // されるので常時描画。棒は展開途中から
+                        // 描き、閉じている間は60fps描画を止める
                         isActive: waveformStyle == .membrane
                             ? nowPlayingExpandedSettled
                                 && nowPlayingProgress >= 0.999
@@ -614,10 +621,19 @@ struct MusicView: View {
                         .animation(.easeInOut(duration: 0.6),
                                    value: artworkPalettes[track.id])
                         .allowsHitTesting(false)
+                        // 膜の挿入／取り外しはフェードで
+                        // （取り外し後はレイヤーごと消える）
+                        .transition(.opacity)
                         .zIndex(2.5)
                 }
-                artworkOverlay(track)
-                    .zIndex(3)
+                // アートワークオフ時は移動レイヤー自体を
+                // 出さない。ミニ画像は再生バーの枠に常時
+                // 残るため、遷移はプレーヤーのフェードだけ
+                if !waveformHidesArtwork {
+                    artworkOverlay(track)
+                        .transition(.opacity)
+                        .zIndex(3)
+                }
             }
         }
         .onPreferenceChange(MusicArtworkFrameKey.self) { frames in
@@ -2308,10 +2324,26 @@ struct MusicView: View {
         return HStack(spacing: 10) {
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時に
-            // 背後に黒い枠として残って見えるため透明にする
+            // 背後に黒い枠として残って見えるため透明にする。
+            // ただし波形でアートワークをオフにした時は移動
+            // レイヤー自体を出さないため、ミニ枠自体に画像を
+            // 常時残す（歌詞表示中も同じ。展開時はバーごと透明）
             Color.clear
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
+                .overlay {
+                    if waveformHidesArtwork, let track {
+                        CachedImage(
+                            url: artwork(track.thumbnailURL,
+                                         size: 256),
+                            maxPixelSize: 256, fadesIn: false)
+                            .frame(width: 44, height: 44)
+                            .clipped()
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 5,
+                                style: .continuous))
+                    }
+                }
                 .background {
                     GeometryReader { geo in
                         Color.clear.preference(
@@ -2374,10 +2406,13 @@ struct MusicView: View {
                 }
                 guard nowPlayingPullLocked == true else { return }
                 if isFirst {
-                    // プル開始で膜の描画を止め、進行中だった
-                    // 展開アニメーションの完了通知も無効化する
+                    // プル開始で膜レイヤーをフェードアウトして
+                    // 外し、進行中だった展開アニメーションの
+                    // 完了通知も無効化する
                     state.nowPlayingTransitionGeneration += 1
-                    nowPlayingExpandedSettled = false
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        nowPlayingExpandedSettled = false
+                    }
                 }
                 // 400pt引くと再生バーまで縮む。アートワーク中心の
                 // 移動量が概ね指と一致する距離
@@ -2440,14 +2475,6 @@ struct MusicView: View {
                 Spacer()
             } else {
             Spacer()
-            // 上下同じSpacerだと、タイトル以下の操作系が
-            // 下に寄っている分アートワークが画面上寄りに
-            // 見える。上側に固定の余白を足し、下側Spacerに
-            // 上限を付けて余りを上へ回すことで下げる
-            // （32ptだけでは下げ幅が足りなかった）。
-            // 実測枠も一緒に下がるのでオーバーレイと
-            // 波形の中心も追従する
-            Color.clear.frame(height: 48)
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時や
             // 下プルでオーバーレイが移動・縮小した時に、背後に
@@ -2469,9 +2496,7 @@ struct MusicView: View {
                     }
                 }
                 .padding(.horizontal, 28)
-            // 下側はタイトルとの間隔分だけ残し、余りは
-            // 上側Spacerへ回してアートワークを下げる
-            Spacer().frame(maxHeight: 28)
+            Spacer()
             }
 
             VStack(spacing: 4) {
@@ -2639,7 +2664,11 @@ struct MusicView: View {
             && nowPlayingExpandedSettled
             && nowPlayingProgress >= 0.999
         if !alreadySettled {
-            nowPlayingExpandedSettled = false
+            // 膜レイヤーをフェードアウトしてから外す
+            // （遷移の残りはレイヤー無しで合成される）
+            withAnimation(.easeOut(duration: 0.2)) {
+                nowPlayingExpandedSettled = false
+            }
         }
         // .removedでバネの余韻まで終わってから完了にする
         // （既定の.logicallyCompleteだと見た目がまだ
@@ -2654,7 +2683,10 @@ struct MusicView: View {
                       target >= 0.999,
                       nowPlayingProgress >= 0.999
                 else { return }
-                nowPlayingExpandedSettled = true
+                // 膜レイヤーをフェードインで挿入する
+                withAnimation(.easeOut(duration: 0.25)) {
+                    nowPlayingExpandedSettled = true
+                }
             }
         }
     }
@@ -2669,7 +2701,7 @@ struct MusicView: View {
         // 共有状態の通知（全MusicView再評価）を遷移と重ねると
         // 時々カクつく。キャッシュ済みなら即出し、無ければ
         // 遷移が落ち着いてから取りに行く（それまでは従来通り
-        // 256px側が表示される）
+        // 256pxが表示される）
         if !artworkHighRes {
             let cached = currentTrack.flatMap {
                 artwork($0.thumbnailURL, size: 1080)
@@ -2711,11 +2743,10 @@ struct MusicView: View {
         // 枠自体は全画面寸法で固定し、縮小はscaleEffect
         // （変換）でやる。以前はframeの幅・高さを直接
         // アニメーションしていたため、毎フレームレイアウトと
-        // 1080px＋256pxの2枚の画像の再サンプリングが走り、
-        // 他の処理（曲切替・歌詞取得・ガラス描画等）と
-        // 重なった時にカクついていた。変換ならGPU側で
-        // 済む。角丸・影は縮小率で割って見た目の寸法を
-        // 従来と合わせる
+        // 画像の再サンプリングが走り、他の処理（曲切替・
+        // 歌詞取得・ガラス描画等）と重なった時にカクついて
+        // いた。変換ならGPU側で済む。角丸・影は縮小率で
+        // 割って見た目の寸法を従来と合わせる
         let fullWidth = max(full.width, 1)
         let fullHeight = max(full.height, 1)
         let scale = max(width / fullWidth, 0.01)
@@ -2727,31 +2758,27 @@ struct MusicView: View {
             ? 16 : fullWidth / 2
         let cornerRadius = (5 + (fullCornerRadius - 5)
                             * progress) / scale
-        // 波形（棒／膜）でアートワークをオフにした時は、
-        // 展開に合わせて消して波形だけ残す。ミニ表示では
-        // 従来通りアートワークを出す
-        let waveformHidesArtwork = waveformStyle != .off
-            && !waveformArtworkOn && !showLyrics
+        // アートワークオフ時はこのオーバーレイ自体が
+        // 挿入されない（chromeBody側で除外）。ここでの
+        // 判定は念のための二重防御
         let expandedOpacity = waveformHidesArtwork
             ? min(max((1 - progress) / 0.4, 0), 1) : 1
-        // 各層に枠とclippedを直接付けて中央切り抜きを
-        // 確定させる。ZStack全体にだけframeを付けると、
-        // 横長サムネ（16:9）が枠より横に溢れた分だけ
-        // ZStack自体が大きくなり、切り抜き位置が
-        // 層の組み合わせでずれて見える場合がある
-        return ZStack {
-            CachedImage(url: artwork(track.thumbnailURL, size: 256),
-                        maxPixelSize: 256, fadesIn: false)
-                .frame(width: fullWidth, height: fullHeight)
-                .clipped()
-            if artworkHighRes {
-                CachedImage(url: artwork(track.thumbnailURL, size: 1080),
-                            maxPixelSize: 1080, fadesIn: false)
-                    .frame(width: fullWidth, height: fullHeight)
-                    .clipped()
-            }
-        }
+        // 画像は1枚だけ。展開前は256px、展開後は1080pxに
+        // 差し替える（取得待ちの間は256pxを代わりに表示し、
+        // 届いたら同じ1枚の中で入れ替える）。以前は256pxと
+        // 1080pxを2枚重ねていたが、遷移中の合成がその分
+        // 重かった。枠とclippedを直接付けて中央切り抜きを
+        // 確定させる（横長サムネが枠より横に溢れても
+        // 切り抜き位置がずれない）
+        let artworkSize = artworkHighRes ? 1080 : 256
+        return CachedImage(
+            url: artwork(track.thumbnailURL, size: artworkSize),
+            maxPixelSize: artworkSize, fadesIn: false,
+            fallbackURL: artworkHighRes
+                ? artwork(track.thumbnailURL, size: 256) : nil,
+            fallbackMaxPixelSize: 256)
         .frame(width: fullWidth, height: fullHeight)
+        .clipped()
         .background(Color(white: 0.15))
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
@@ -3094,16 +3121,20 @@ struct MusicView: View {
         "ytlite.musicMembraneFPS"
 
     private func setWaveformStyle(_ style: MusicWaveformStyle) {
-        waveformStyle = style
+        // 波形／アートワークのレイヤーの挿入・取り外しを
+        // フェードで切り替える
+        withAnimation(.easeInOut(duration: 0.3)) {
+            waveformStyle = style
+        }
         UserDefaults.standard.set(style.rawValue,
                                   forKey: Self.waveformStyleKey)
         updateWaveformAnalyzer()
     }
 
     /// FFT解析を回すか。波形が見えている時だけに限るが、
-    /// 膜は遷移中だけ描画を止める（最後の絵で固めて
-    /// フェード）ため、解析は遷移の間も続けて、展開
-    /// しきった時に最新値から再開できるようにする。
+    /// 膜は遷移中レイヤー自体を外すため、解析は遷移の
+    /// 間も続けて、展開しきった時に最新値から再開
+    /// できるようにする。
     /// ミニ表示（展開度0）・歌詞表示中・Musicを離れて
     /// いる間は解析を止める
     private var waveformAnalyzing: Bool {
@@ -3128,7 +3159,9 @@ struct MusicView: View {
     }
 
     private func setWaveformArtworkOn(_ on: Bool) {
-        waveformArtworkOn = on
+        withAnimation(.easeInOut(duration: 0.3)) {
+            waveformArtworkOn = on
+        }
         UserDefaults.standard.set(on,
                                   forKey: Self.waveformArtworkKey)
     }

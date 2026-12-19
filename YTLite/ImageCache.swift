@@ -200,21 +200,34 @@ struct CachedImage: View {
     /// プレースホルダ（頭文字）を敷く表示では、フェード中
     /// それが透けて見えるため即時表示にする
     var fadesIn: Bool = true
+    /// 本来の画像が届くまでの代わり（小さい寸法の同一画像）。
+    /// 1枚のビューで粗い→綺麗へ差し替えるためのもので、
+    /// 2枚重ねにしなくても切替中に空白にならない
+    var fallbackURL: URL? = nil
+    var fallbackMaxPixelSize: Int = 256
     @State private var image: UIImage?
     @State private var loadedURL: URL?
 
     init(url: URL?, maxPixelSize: Int = 1280,
          usesCachedImageOnly: Bool = false,
-         fadesIn: Bool = true) {
+         fadesIn: Bool = true,
+         fallbackURL: URL? = nil,
+         fallbackMaxPixelSize: Int = 256) {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.usesCachedImageOnly = usesCachedImageOnly
         self.fadesIn = fadesIn
+        self.fallbackURL = fallbackURL
+        self.fallbackMaxPixelSize = fallbackMaxPixelSize
         // キャッシュ済みなら初回描画から出す。task開始後に
         // 入れると、再生開始直後の下敷きが一瞬真っ黒になる。
         // カード用に小さい寸法で取得済みの場合もそれを使う
         let cached = url.flatMap {
             ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
+                                     allowSmaller: true)
+        } ?? fallbackURL.flatMap {
+            ImageCache.shared.cached($0,
+                                     maxPixelSize: fallbackMaxPixelSize,
                                      allowSmaller: true)
         }
         _image = State(initialValue: cached)
@@ -228,6 +241,11 @@ struct CachedImage: View {
         let displayed = (loadedURL == url ? image : nil)
             ?? url.flatMap {
                 ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
+                                         allowSmaller: true)
+            }
+            ?? fallbackURL.flatMap {
+                ImageCache.shared.cached($0,
+                                         maxPixelSize: fallbackMaxPixelSize,
                                          allowSmaller: true)
             }
         Group {
@@ -263,9 +281,33 @@ struct CachedImage: View {
                 image = smaller
                 loadedURL = url
                 if usesCachedImageOnly { return }
-            } else if loadedURL != url {
-                image = nil
-                loadedURL = nil
+            } else if let fallbackURL,
+                      let fallback = ImageCache.shared.cached(
+                        fallbackURL,
+                        maxPixelSize: fallbackMaxPixelSize,
+                        allowSmaller: true) {
+                // 代わり（小さい寸法）を先に出し、本来の寸法は
+                // 後から同じ1枚の中で差し替える
+                image = fallback
+                loadedURL = url
+                if usesCachedImageOnly { return }
+            } else {
+                if loadedURL != url {
+                    image = nil
+                    loadedURL = nil
+                }
+                // 代わりも未取得なら先に小さい方を取りに行く
+                // （大きい方の取得待ちで空白にしない）
+                if let fallbackURL, !usesCachedImageOnly {
+                    let fallback = await ImageCache.shared.image(
+                        for: fallbackURL,
+                        maxPixelSize: fallbackMaxPixelSize)
+                    guard !Task.isCancelled else { return }
+                    if let fallback {
+                        image = fallback
+                        loadedURL = url
+                    }
+                }
             }
             let fetched = await ImageCache.shared.image(
                 for: url, maxPixelSize: maxPixelSize)
