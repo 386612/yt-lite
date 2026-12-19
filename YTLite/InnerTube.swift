@@ -1173,13 +1173,43 @@ enum InnerTube {
               let audioURLText = audio["url"] as? String,
               let audioURL = URL(string: audioURLText)
         else { return [] }
+        // mimeTypeにcodecsが載らない応答でもAV1形式を
+        // 取りこぼさないよう、既知のAV1 itagでも判定する
+        // （SDR: 394〜401・571、HDR: 694〜702）
+        let av1Itags: Set<Int> = [394, 395, 396, 397, 398, 399,
+                                  400, 401, 571,
+                                  694, 695, 696, 697, 698, 699,
+                                  700, 701, 702]
+        func formatHeight(_ format: [String: Any]) -> Int? {
+            if let height = format["height"] as? Int, height > 0 {
+                return height
+            }
+            if let height = format["height"] as? Double, height > 0 {
+                return Int(height.rounded())
+            }
+            if let text = format["height"] as? String,
+               let height = Int(text), height > 0 {
+                return height
+            }
+            // heightが無い形式はqualityLabel（例: "2160p60"）から
+            if let label = format["qualityLabel"] as? String {
+                let digits = label.prefix { $0.isNumber }
+                if let height = Int(digits), height > 0,
+                   label.dropFirst(digits.count).hasPrefix("p") {
+                    return height
+                }
+            }
+            return nil
+        }
         var bestByHeight: [Int: StreamCandidate] = [:]
         var bestBitrate: [Int: Int] = [:]
         for format in adaptive {
             let mime = (format["mimeType"] as? String) ?? ""
-            guard mime.hasPrefix("video/mp4"),
-                  mime.contains("av01"),
-                  let height = format["height"] as? Int, height > 0,
+            let isAV1 = mime.contains("av01")
+                || ((format["itag"] as? Int)
+                    .map { av1Itags.contains($0) } ?? false)
+            guard mime.hasPrefix("video/mp4"), isAV1,
+                  let height = formatHeight(format),
                   let urlText = format["url"] as? String,
                   let url = URL(string: urlText) else { continue }
             let transfer = (((format["colorInfo"]
@@ -1199,7 +1229,10 @@ enum InnerTube {
                 guard !isHDR, height > 1080 else { continue }
                 label = nil
             }
-            let rate = bitrate(format)
+            // bitrate表記が無い形式（0）でも候補から
+            // 落とさない（同高さで表記のある形式があれば
+            // そちらが勝つ）
+            let rate = max(bitrate(format), 1)
             guard rate > (bestBitrate[height] ?? 0) else { continue }
             bestBitrate[height] = rate
             bestByHeight[height] = StreamCandidate(
