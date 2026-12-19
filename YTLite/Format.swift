@@ -220,8 +220,7 @@ enum Format {
 
     /// 123456789 -> "123 MB"（ダウンロード容量・空き容量表示用）
     static func fileSize(_ bytes: Int64) -> String {
-        byteFormatter.locale = Locale(
-            identifier: Settings.isEnglish ? "en_US" : "ja_JP")
+        // ByteCountFormatterにlocale指定は無い（システムlocaleに従う）
         return byteFormatter.string(fromByteCount: bytes)
     }
 
