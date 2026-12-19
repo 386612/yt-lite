@@ -73,6 +73,19 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
     }
 
+    /// Music膜（Metal）レイヤーのMetal HUD表示
+    /// （設定→その他、デフォルトOFF）。
+    /// ONで膜レイヤーのdeveloperHUDPropertiesを
+    /// mode "default"、OFFで"disabled"にする
+    static let metalHUDEnabledKey = "ytlite.metalHUD"
+    static var metalHUDEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: metalHUDEnabledKey) }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: metalHUDEnabledKey)
+        }
+    }
+
     // MARK: OAuth トークン（デバイスコード方式ログイン）
 
     private static let oauthAccessTokenKey = "ytlite.oauthAccessToken"

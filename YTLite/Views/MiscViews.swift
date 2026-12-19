@@ -1725,6 +1725,8 @@ struct SettingsSheetView: View {
     @State private var recordHistory = !Settings.historyPaused
     @State private var serverHistory = Settings.serverHistoryEnabled
     @State private var confirmClearHistory = false
+    @AppStorage(Settings.metalHUDEnabledKey)
+    private var metalHUD = false
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
 
@@ -2139,6 +2141,7 @@ struct SettingsSheetView: View {
                 storageSizeText = Format.fileSize(
                     await StorageScanner.totalSize())
             }
+            Toggle("Metal HUD", isOn: $metalHUD)
             if let doneMessage {
                 Text(doneMessage)
                     .font(.caption)

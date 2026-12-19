@@ -437,6 +437,11 @@ final class WaveformAnalyzer: ObservableObject {
 /// WebGL2方式をMetalへ移植したNCSMembraneViewで描く
 struct CircularWaveformView: View {
     @ObservedObject private var analyzer = WaveformAnalyzer.shared
+    /// 膜レイヤーのMetal HUD表示（設定→その他）。
+    /// 切り替えが既存の膜レイヤーへ即時反映されるよう
+    /// AppStorageで購読する
+    @AppStorage(Settings.metalHUDEnabledKey)
+    private var metalHUDEnabled = false
     let style: MusicWaveformStyle
     var color: Color = .white
     /// 中心のアートワークを出すか。膜はNCS4JS方式の粒子場が
@@ -464,7 +469,8 @@ struct CircularWaveformView: View {
                                 isActive: isActive,
                                 particles: membraneParticles,
                                 resolution: membraneResolution,
-                                fps: membraneFPS)
+                                fps: membraneFPS,
+                                metalHUD: metalHUDEnabled)
             } else if isActive {
                 // 解析更新は約20回/秒しか来ないため、表示
                 // リフレッシュごとに補間値を描いて60fpsに
@@ -579,6 +585,9 @@ private struct NCSMembraneView: UIViewRepresentable {
     var particles: MembraneParticleLevel
     var resolution: MembraneResolutionLevel
     var fps: MembraneFPSLevel
+    /// Metal HUDをこのレイヤーに出すか（設定→その他）。
+    /// OFFではLC側でHUDが有効でもこのレイヤーには出さない
+    var metalHUD: Bool
 
     /// レンダラーは使い回す。膜レイヤーは遷移のたびに
     /// 外して展開完了後に挿入し直すため、毎回作ると
@@ -606,9 +615,7 @@ private struct NCSMembraneView: UIViewRepresentable {
         view.isOpaque = false
         view.backgroundColor = .clear
         view.layer.isOpaque = false
-        // LC側でMetal HUDが有効でもこのレイヤーには出さない
-        (view.layer as? CAMetalLayer)?
-            .developerHUDProperties = ["mode": "disabled"]
+        applyMetalHUD(to: view)
         view.preferredFramesPerSecond = fps.rawValue
         view.enableSetNeedsDisplay = false
         view.isPaused = !isActive
@@ -621,7 +628,13 @@ private struct NCSMembraneView: UIViewRepresentable {
         return view
     }
 
+    private func applyMetalHUD(to view: MTKView) {
+        (view.layer as? CAMetalLayer)?.developerHUDProperties =
+            ["mode": metalHUD ? "default" : "disabled"]
+    }
+
     func updateUIView(_ view: MTKView, context: Context) {
+        applyMetalHUD(to: view)
         if view.preferredFramesPerSecond != fps.rawValue {
             view.preferredFramesPerSecond = fps.rawValue
         }

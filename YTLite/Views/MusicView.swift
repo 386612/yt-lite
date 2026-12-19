@@ -375,12 +375,16 @@ struct MusicView: View {
         get { state.waveformArtworkOn }
         nonmutating set { state.waveformArtworkOn = newValue }
     }
-    /// 波形（棒／膜）でアートワークをオフにしているか。
-    /// この時は移動するアートワークのレイヤー自体を出さず
-    /// （遷移の合成対象から外す）、ミニ枠の画像だけを残す。
-    /// 歌詞表示中も同じ（展開時は元々アートワーク無し）
+    /// 波形（棒／膜）でアートワークをオフにしているか
     private var waveformHidesArtwork: Bool {
         waveformStyle != .off && !waveformArtworkOn
+    }
+    /// 移動するアートワークのレイヤー自体を出さないか。
+    /// アートワークオフ時と歌詞表示中は、透明にして残すの
+    /// ではなくレイヤーごと外し、遷移の合成対象から除く。
+    /// ミニ枠の画像だけは再生バー側に常時残す
+    private var hidesArtworkLayer: Bool {
+        waveformHidesArtwork || showLyrics
     }
     private var waveformRainbowOn: Bool {
         get { state.waveformRainbowOn }
@@ -626,10 +630,11 @@ struct MusicView: View {
                         .transition(.opacity)
                         .zIndex(2.5)
                 }
-                // アートワークオフ時は移動レイヤー自体を
-                // 出さない。ミニ画像は再生バーの枠に常時
-                // 残るため、遷移はプレーヤーのフェードだけ
-                if !waveformHidesArtwork {
+                // アートワークオフ時・歌詞表示中は移動
+                // レイヤー自体を出さない。ミニ画像は再生
+                // バーの枠に常時残るため、遷移はプレーヤーの
+                // フェードだけになる
+                if !hidesArtworkLayer {
                     artworkOverlay(track)
                         .transition(.opacity)
                         .zIndex(3)
@@ -2325,14 +2330,14 @@ struct MusicView: View {
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時に
             // 背後に黒い枠として残って見えるため透明にする。
-            // ただし波形でアートワークをオフにした時は移動
+            // ただしアートワークオフ時・歌詞表示中は移動
             // レイヤー自体を出さないため、ミニ枠自体に画像を
-            // 常時残す（歌詞表示中も同じ。展開時はバーごと透明）
+            // 常時残す（展開時はバーごと透明）
             Color.clear
                 .frame(width: 44, height: 44)
                 .cornerRadius(5)
                 .overlay {
-                    if waveformHidesArtwork, let track {
+                    if hidesArtworkLayer, let track {
                         CachedImage(
                             url: artwork(track.thumbnailURL,
                                          size: 256),
@@ -2341,7 +2346,7 @@ struct MusicView: View {
                             .clipped()
                             .clipShape(RoundedRectangle(
                                 cornerRadius: 5,
-                                style: .continuous))
+                                style: .circular))
                     }
                 }
                 .background {
@@ -2575,7 +2580,11 @@ struct MusicView: View {
                         .frame(maxWidth: .infinity)
                 }
                 Button {
-                    showLyrics.toggle()
+                    // アートワークレイヤーの挿入・取り外しを
+                    // フェードで切り替える
+                    withAnimation(.easeInOut(duration: 0.3)) {
+                        showLyrics.toggle()
+                    }
                     if showLyrics { loadLyrics(track) }
                 } label: {
                     Image(systemName: "quote.bubble")
@@ -2704,9 +2713,9 @@ struct MusicView: View {
         // 256pxが表示される）
         if !artworkHighRes {
             let cached = currentTrack.flatMap {
-                artwork($0.thumbnailURL, size: 1080)
+                artwork($0.thumbnailURL, size: 720)
             }.flatMap {
-                ImageCache.shared.cached($0, maxPixelSize: 1080)
+                ImageCache.shared.cached($0, maxPixelSize: 720)
             }
             if cached != nil {
                 artworkHighRes = true
@@ -2758,19 +2767,20 @@ struct MusicView: View {
             ? 16 : fullWidth / 2
         let cornerRadius = (5 + (fullCornerRadius - 5)
                             * progress) / scale
-        // アートワークオフ時はこのオーバーレイ自体が
-        // 挿入されない（chromeBody側で除外）。ここでの
-        // 判定は念のための二重防御
-        let expandedOpacity = waveformHidesArtwork
+        // アートワークオフ時・歌詞表示中はこの
+        // オーバーレイ自体が挿入されない（chromeBody側で
+        // 除外）。ここでの判定は取り外しフェード中の
+        // 二重防御
+        let expandedOpacity = hidesArtworkLayer
             ? min(max((1 - progress) / 0.4, 0), 1) : 1
-        // 画像は1枚だけ。展開前は256px、展開後は1080pxに
+        // 画像は1枚だけ。展開前は256px、展開後は720pxに
         // 差し替える（取得待ちの間は256pxを代わりに表示し、
         // 届いたら同じ1枚の中で入れ替える）。以前は256pxと
-        // 1080pxを2枚重ねていたが、遷移中の合成がその分
+        // 高解像度を2枚重ねていたが、遷移中の合成がその分
         // 重かった。枠とclippedを直接付けて中央切り抜きを
         // 確定させる（横長サムネが枠より横に溢れても
         // 切り抜き位置がずれない）
-        let artworkSize = artworkHighRes ? 1080 : 256
+        let artworkSize = artworkHighRes ? 720 : 256
         return CachedImage(
             url: artwork(track.thumbnailURL, size: artworkSize),
             maxPixelSize: artworkSize, fadesIn: false,
@@ -2780,16 +2790,19 @@ struct MusicView: View {
         .frame(width: fullWidth, height: fullHeight)
         .clipped()
         .background(Color(white: 0.15))
+        // 角丸は.circular。continuousは遷移中、角丸値が
+        // 変わるたびマスク再生成が走りうるため、通常の
+        // 円弧にして合成を軽くする（凌指示）
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
-            style: .continuous))
+            style: .circular))
         // 影は付けない。ぼかしの合成が遷移中の引っかかりに
         // なるため（凌指示で削除）
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
         .contentShape(RoundedRectangle(
-            cornerRadius: cornerRadius, style: .continuous))
+            cornerRadius: cornerRadius, style: .circular))
         .scaleEffect(scale * pauseScale)
         .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
         // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
@@ -2797,13 +2810,9 @@ struct MusicView: View {
         // アートワークのオン／オフも滑らかに移る
         .animation(.easeInOut(duration: 0.3),
                    value: waveformArtworkOn)
-        // 歌詞表示中は展開しきる前に消え、閉じる時に戻ってくる。
         // 枠の実測前は左上に一瞬出ないよう隠す
         .opacity(barArtworkFrame == .zero || fullArtworkFrame == .zero
-                 ? 0
-                 : showLyrics
-                     ? min(max((0.92 - progress) / 0.25, 0), 1)
-                     : expandedOpacity)
+                 ? 0 : expandedOpacity)
         // ジェスチャはpositionより前に付ける（後だと画面全体が
         // タッチ判定になって操作系を塞ぐ）
         .onTapGesture {
@@ -2823,9 +2832,8 @@ struct MusicView: View {
         // 見えないアートワークがタッチを奪っていた
         // アートワークを消している間は見えない判定を残さない
         // （下プルは再生画面全体のジェスチャで受ける）
-        .allowsHitTesting((!showLyrics || progress < 0.5)
-                          && !(waveformHidesArtwork
-                               && progress > 0.5))
+        .allowsHitTesting(!(hidesArtworkLayer
+                            && progress > 0.5))
     }
 
     /// 再生画面の背景。アートワークの代表色2色から
