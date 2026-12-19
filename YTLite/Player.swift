@@ -670,6 +670,19 @@ final class PlayerController: ObservableObject {
             return
         }
         flushWatchHistory()
+        if audioOnly {
+            // Musicは曲切替で画面が先に次の曲へ変わる。
+            // 解決（bot判定等で失敗し得る）が終わるまで
+            // 前の曲のアイテムを残すと、次の曲の画面で
+            // 前の曲が流れ続けるため、読み込み開始時点で
+            // 前の再生を止めてアイテムを外す。失敗時は
+            // そのまま無音でエラー表示になる
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            statusObservation?.invalidate()
+            statusObservation = nil
+            isPlaying = false
+        }
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -809,6 +822,7 @@ final class PlayerController: ObservableObject {
             let urls = resolution.candidates
             guard !urls.isEmpty else {
                 isLoading = false
+                isPlaying = false
                 let error = resolution.error ?? InnerTube.ResolveError.noStream
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription

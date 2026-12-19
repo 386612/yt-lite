@@ -2727,7 +2727,7 @@ struct MusicView: View {
     }
 
     /// 再生バーと再生画面の間を移動する単一のアートワーク。
-    /// 両側で実測した枠の中心・大きさ・角丸・影を展開度で補間する
+    /// 両側で実測した枠の中心・大きさ・角丸を展開度で補間する
     private func artworkOverlay(_ track: VideoItem) -> some View {
         let progress = nowPlayingProgress
         let bar = barArtworkFrame == .zero ? fullArtworkFrame
@@ -2745,7 +2745,7 @@ struct MusicView: View {
         // アニメーションしていたため、毎フレームレイアウトと
         // 画像の再サンプリングが走り、他の処理（曲切替・
         // 歌詞取得・ガラス描画等）と重なった時にカクついて
-        // いた。変換ならGPU側で済む。角丸・影は縮小率で
+        // いた。変換ならGPU側で済む。角丸は縮小率で
         // 割って見た目の寸法を従来と合わせる
         let fullWidth = max(full.width, 1)
         let fullHeight = max(full.height, 1)
@@ -2783,9 +2783,8 @@ struct MusicView: View {
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
             style: .continuous))
-        .shadow(color: .black.opacity(0.25 * progress),
-                radius: 16 * progress / scale,
-                y: 8 * progress / scale)
+        // 影は付けない。ぼかしの合成が遷移中の引っかかりに
+        // なるため（凌指示で削除）
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
