@@ -35,13 +35,6 @@ final class MusicState: ObservableObject {
     /// 端末に保存して次回も使う。ここに無い新しい
     /// プレイリストは取得順で後ろに付く
     @Published var playlistOrder: [String] = []
-    /// 長押しドラッグで並び替え中のプレイリストIDと、
-    /// その行の指への追従量・開始時点の並び
-    @Published var draggingPlaylistID: String?
-    @Published var playlistDragOffset: CGFloat = 0
-    var playlistDragSnapshot: [String] = []
-    /// ドラッグ直後のタップで詳細が開かないよう抑える期限
-    var playlistTapSuppressUntil: Date = .distantPast
     @Published var hiddenPlaylistIDs: Set<String> = []
     @Published var checkedPlaylistIDs: Set<String> = []
     @Published var libraryShelves: [MusicShelf] = []
@@ -1126,7 +1119,8 @@ struct MusicView: View {
             .padding(.horizontal, 14)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(visibleMyPlaylists) { playlist in
+                    ForEach(Array(visibleMyPlaylists.enumerated()),
+                                    id: \.element.id) { index, playlist in
                         Button {
                             open(MusicItem(
                                 id: "VL\(playlist.id)",
@@ -1634,73 +1628,93 @@ struct MusicView: View {
         }.map { $0.element }
     }
 
+    /// ライブラリのプレイリスト一覧の並び（自動プレイリスト
+    /// 「オフライン」も含む）。並び替えた順を優先し、
+    /// 順番に無い「オフライン」は従来通り先頭、
+    /// 新しいプレイリストは取得順のまま後ろに付ける
+    private var libraryPlaylistIDs: [String] {
+        var base: [String] = []
+        if !musicCache.items.isEmpty {
+            base.append(Self.cachedPlaylistID)
+        }
+        base += visibleMyPlaylists.map { $0.id }
+        guard !playlistOrder.isEmpty else { return base }
+        let rank = Dictionary(
+            playlistOrder.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return base.enumerated().sorted {
+            let a = rank[$0.element]
+                ?? ($0.element == Self.cachedPlaylistID
+                    ? -1 : Int.max)
+            let b = rank[$1.element]
+                ?? ($1.element == Self.cachedPlaylistID
+                    ? -1 : Int.max)
+            return a != b ? a < b : $0.offset < $1.offset
+        }.map { $0.element }
+    }
+
     private static let playlistOrderKey =
         "ytlite.musicPlaylistOrder"
-    /// ライブラリのプレイリスト行の高さ（64＋上下余白20）
-    private static let playlistRowHeight: CGFloat = 84
+    /// プレイリスト行右端の上下シェブロンで1つ移動する。
+    /// 端ではボタン自体を押せなくする。「オフライン」も
+    /// 同じ並びの中で移動し、順番は保存される
+    private func movePlaylist(id: String, by delta: Int) {
+        var ids = libraryPlaylistIDs
+        guard let index = ids.firstIndex(of: id)
+        else { return }
+        let target = index + delta
+        guard ids.indices.contains(target) else { return }
+        ids.swapAt(index, target)
+        // 表示されていない分（空・非表示・キャッシュが
+        // 空の間の「オフライン」）の順番は元の位置に
+        // 残して保持する
+        var full = ids
+        for (oldIndex, restID) in playlistOrder.enumerated()
+        where !ids.contains(restID) {
+            full.insert(restID,
+                        at: min(oldIndex, full.count))
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            playlistOrder = full
+        }
+        UserDefaults.standard.set(
+            playlistOrder, forKey: Self.playlistOrderKey)
+    }
 
-    /// プレイリスト行の長押しドラッグ並び替え。
-    /// 長押しで掴み、上下ドラッグでその場で入れ替わり、
-    /// 離した時に順番を保存する
-    private func playlistReorderGesture(
-        _ playlist: PlaylistItem) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35)
-            .sequenced(before: DragGesture(minimumDistance: 0))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    state.draggingPlaylistID = playlist.id
-                    state.playlistDragOffset = 0
-                    state.playlistDragSnapshot =
-                        visibleMyPlaylists.map { $0.id }
-                    state.playlistTapSuppressUntil =
-                        Date().addingTimeInterval(1)
-                    UIImpactFeedbackGenerator(style: .medium)
-                        .impactOccurred()
-                case .second(true, let drag):
-                    guard state.draggingPlaylistID == playlist.id,
-                          let drag else { return }
-                    let snapshot = state.playlistDragSnapshot
-                    guard let start = snapshot.firstIndex(
-                        of: playlist.id) else { return }
-                    let steps = Int((drag.translation.height
-                        / Self.playlistRowHeight).rounded())
-                    let target = min(max(start + steps, 0),
-                                     snapshot.count - 1)
-                    // 行は指に追従し、入れ替わった分だけ
-                    // スロット位置との差を残す
-                    state.playlistDragOffset =
-                        drag.translation.height
-                        - CGFloat(target - start)
-                        * Self.playlistRowHeight
-                    if target != start {
-                        var ids = snapshot
-                        ids.remove(at: start)
-                        ids.insert(playlist.id, at: target)
-                        // 表示されていない分（空・非表示）の
-                        // 順番は後ろに残して保持する
-                        let rest = playlistOrder.filter {
-                            !ids.contains($0)
-                        }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            playlistOrder = ids + rest
-                        }
-                    }
-                default:
-                    break
-                }
+    /// プレイリスト行右端の上下シェブロン（通常の
+    /// プレイリストと「オフライン」で共通）。
+    /// 端では薄く表示され押せない
+    private func playlistMoveButtons(id: String,
+                                     index: Int,
+                                     count: Int) -> some View {
+        VStack(spacing: 0) {
+            Button {
+                movePlaylist(id: id, by: -1)
+            } label: {
+                Image(systemName: "chevron.up")
+                    .foregroundColor(index == 0
+                                     ? Color(white: 0.3)
+                                     : .gray)
+                    .frame(width: 36, height: 28)
+                    .contentShape(Rectangle())
             }
-            .onEnded { _ in
-                guard state.draggingPlaylistID == playlist.id
-                else { return }
-                state.draggingPlaylistID = nil
-                state.playlistDragOffset = 0
-                state.playlistDragSnapshot = []
-                state.playlistTapSuppressUntil =
-                    Date().addingTimeInterval(0.5)
-                UserDefaults.standard.set(
-                    playlistOrder, forKey: Self.playlistOrderKey)
+            .buttonStyle(.plain)
+            .disabled(index == 0)
+            .accessibilityLabel("上へ移動")
+            Button {
+                movePlaylist(id: id, by: 1)
+            } label: {
+                Image(systemName: "chevron.down")
+                    .foregroundColor(index == count - 1
+                                     ? Color(white: 0.3)
+                                     : .gray)
+                    .frame(width: 36, height: 28)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .disabled(index == count - 1)
+            .accessibilityLabel("下へ移動")
+        }
     }
 
     /// 件数が0と明示されたプレイリストを空とみなす。
@@ -1754,9 +1768,10 @@ struct MusicView: View {
         }
     }
 
-    /// ライブラリのプレイリスト一覧の先頭に出す
+    /// ライブラリのプレイリスト一覧に出す
     /// キャッシュ済み自動プレイリストの行
-    private var cachedPlaylistRow: some View {
+    private func cachedPlaylistRow(index: Int,
+                                   count: Int) -> some View {
         HStack(spacing: 12) {
             Button {
                 openedList = MusicItem(
@@ -1817,6 +1832,9 @@ struct MusicView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("シャッフル再生")
+            // 上下シェブロンで1つ移動。端では押せない
+            playlistMoveButtons(id: Self.cachedPlaylistID,
+                                index: index, count: count)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -1848,8 +1866,10 @@ struct MusicView: View {
             } else {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     // プレイリストを一番上に置く。キャッシュ済み
-                    // 自動プレイリストはその先頭（ログイン不要で、
-                    // キャッシュが1曲でもあれば出す）
+                    // 自動プレイリスト「オフライン」も同じ一覧に
+                    // 入れて上下シェブロンで並び替えできる
+                    // （ログイン不要で、キャッシュが1曲でも
+                    // あれば出す。初期位置は先頭）
                     if !visibleMyPlaylists.isEmpty
                         || !musicCache.items.isEmpty {
                         VStack(alignment: .leading, spacing: 0) {
@@ -1857,15 +1877,17 @@ struct MusicView: View {
                                 .font(.title3.bold())
                                 .padding(.horizontal, 14)
                                 .padding(.bottom, 6)
-                            if !musicCache.items.isEmpty {
-                                cachedPlaylistRow
-                            }
-                            ForEach(visibleMyPlaylists) { playlist in
+                            ForEach(Array(libraryPlaylistIDs.enumerated()),
+                                    id: \.element) { index, playlistID in
+                                if playlistID == Self.cachedPlaylistID {
+                                    cachedPlaylistRow(
+                                        index: index,
+                                        count: libraryPlaylistIDs.count)
+                                } else if let playlist =
+                                    visibleMyPlaylists.first(
+                                        where: { $0.id == playlistID }) {
                                 HStack(spacing: 12) {
                                     Button {
-                                        guard Date() >= state
-                                            .playlistTapSuppressUntil
-                                        else { return }
                                         open(MusicItem(
                                             id: "VL\(playlist.id)",
                                             title: playlist.title,
@@ -1902,9 +1924,6 @@ struct MusicView: View {
                                     .buttonStyle(.plain)
                                     // 右端は矢印ではなくシャッフル再生
                                     Button {
-                                        guard Date() >= state
-                                            .playlistTapSuppressUntil
-                                        else { return }
                                         shufflePlayPlaylist(playlist)
                                     } label: {
                                         Image(systemName: "shuffle")
@@ -1915,27 +1934,16 @@ struct MusicView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("シャッフル再生")
+                                    // 上下シェブロンで1つ移動。
+                                    // 端では押せない
+                                    playlistMoveButtons(
+                                        id: playlist.id,
+                                        index: index,
+                                        count: libraryPlaylistIDs.count)
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
-                                // 長押しドラッグで並び替え。
-                                // 掴んだ行は少し浮いて指に追従する
-                                .background(
-                                    state.draggingPlaylistID
-                                        == playlist.id
-                                        ? Color(white: 0.16)
-                                        : Color.clear)
-                                .scaleEffect(
-                                    state.draggingPlaylistID
-                                        == playlist.id ? 1.02 : 1)
-                                .offset(y: state.draggingPlaylistID
-                                        == playlist.id
-                                        ? state.playlistDragOffset
-                                        : 0)
-                                .zIndex(state.draggingPlaylistID
-                                        == playlist.id ? 1 : 0)
-                                .simultaneousGesture(
-                                    playlistReorderGesture(playlist))
+                                }
                             }
                         }
                     }
@@ -1966,8 +1974,6 @@ struct MusicView: View {
             }
         }
         .refreshable { await loadLibrary(forceRefresh: true) }
-        // 並び替えドラッグ中は画面スクロールを止める
-        .scrollDisabled(state.draggingPlaylistID != nil)
     }
 
     // MARK: - プレイリスト／アルバム詳細
