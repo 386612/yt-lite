@@ -68,6 +68,10 @@ struct ShortsView: View {
                                           onNotInterested: {
                                               markNotInterested(short.id)
                                           },
+                                          onSelectAudioShort: { video in
+                                              selectAudioShort(video,
+                                                               after: short.id)
+                                          },
                                           onCommentsChange: { open in
                                               if open {
                                                   commentsOpenID = short.id
@@ -282,6 +286,23 @@ struct ShortsView: View {
         }
     }
 
+    /// 音源一覧で選んだショートへ移動する。一覧に無ければ
+    /// 現在の次へ差し込んでから移動する
+    private func selectAudioShort(_ video: VideoItem, after id: String) {
+        if shorts.contains(where: { $0.id == video.id }) {
+            if currentID != video.id {
+                withAnimation { currentID = video.id }
+            }
+            return
+        }
+        if let index = shorts.firstIndex(where: { $0.id == id }) {
+            shorts.insert(video, at: index + 1)
+        } else {
+            shorts.append(video)
+        }
+        withAnimation { currentID = video.id }
+    }
+
     private func loadMore() async {
         guard let token = continuation else { return }
         continuation = nil
@@ -304,6 +325,8 @@ private struct ShortPageView: View {
     var bottomInset: CGFloat = 0
     var tabBarGap: CGFloat = 0
     var onNotInterested: () -> Void = {}
+    /// 音源一覧でショートを選んだ時（親のフィードへ移動）
+    var onSelectAudioShort: (VideoItem) -> Void = { _ in }
     /// コメントパネルの開閉を親へ伝える（開いている間は
     /// 親のページングスクロールを止めてもらう）
     var onCommentsChange: (Bool) -> Void = { _ in }
@@ -328,6 +351,9 @@ private struct ShortPageView: View {
     @State private var shortCommentsToken: String?
     @State private var shortCommentCount: Int64?
     @State private var shortLikeCountText: String?
+    /// 音源名・サムネイル（reel_item_watch応答から。
+    /// 取れるまでは「オリジナル音源」＋チャンネルアイコン表示）
+    @State private var audioInfo: ShortsAudioInfo?
     @ObservedObject private var avatarStore = AvatarStore.shared
     private let api = InnerTubeData()
 
@@ -439,7 +465,7 @@ private struct ShortPageView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: "music.note")
                                     .font(.caption)
-                                Text("オリジナル音源")
+                                Text(audioInfo?.title ?? "オリジナル音源")
                                     .font(.caption)
                                     .lineLimit(1)
                             }
@@ -480,6 +506,9 @@ private struct ShortPageView: View {
             }
             if shortLikeCountText == nil {
                 shortLikeCountText = counts.likeCountText
+            }
+            if audioInfo == nil {
+                audioInfo = counts.audio
             }
         }
         .contentShape(Rectangle())
@@ -565,11 +594,15 @@ private struct ShortPageView: View {
             resumeAfterReport = false
         }) {
             // 音源ページ（この音源を使ったショート一覧）は
-            // 取得経路の応答に音源の識別子が含まれず自前では
-            // 作れないため、報告と同じく公式ページをシートで開く
-            ShortReportView(videoID: short.id, title: "音源",
-                            message: "公式ページの音源アイコンから、"
-                                + "この音源を使ったショートを見られます。")
+            // reel_item_watch応答の音源パネルトークンから
+            // 自前表示する。取れない場合は公式ページへ落とす
+            ShortAudioView(videoID: short.id,
+                           initialInfo: audioInfo,
+                           onSelect: { video in
+                               showAudioSheet = false
+                               resumeAfterReport = video.id == short.id
+                               onSelectAudioShort(video)
+                           })
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
@@ -640,7 +673,9 @@ private struct ShortPageView: View {
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.white)
                     }
-                    CachedImage(url: channelAvatarURL, maxPixelSize: 128)
+                    CachedImage(url: audioInfo?.thumbnailURL
+                                    ?? channelAvatarURL,
+                                maxPixelSize: 128)
                 }
                 .frame(width: 36, height: 36)
                 .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -860,6 +895,165 @@ enum NotInterestedShorts {
         cached = list
         cachedSet = Set(list)
         UserDefaults.standard.set(list, forKey: key)
+    }
+}
+
+/// 音源ページ（この音源を使ったショート一覧）の自前表示。
+/// reel_item_watch応答の音源パネルトークンをbrowseで辿る。
+/// トークンが取れない・一覧が空の場合は従来の公式ページ
+/// （Webシート）へ落とす
+private struct ShortAudioView: View {
+    let videoID: String
+    var initialInfo: ShortsAudioInfo?
+    var onSelect: (VideoItem) -> Void = { _ in }
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+    @State private var info: ShortsAudioInfo?
+    @State private var videos: [VideoItem] = []
+    @State private var continuation: String?
+    @State private var loading = true
+    @State private var loadingMore = false
+    @State private var failed = false
+    private let api = InnerTubeData()
+
+    var body: some View {
+        if failed {
+            ShortReportView(videoID: videoID, title: "音源",
+                            message: "公式ページの音源アイコンから、"
+                                + "この音源を使ったショートを見られます。")
+        } else {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack(spacing: 12) {
+                            CachedImage(url: info?.thumbnailURL,
+                                        maxPixelSize: 256)
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(info?.title ?? "音源")
+                                    .font(.headline)
+                                    .foregroundColor(YTColor.primaryText)
+                                    .lineLimit(2)
+                                Text("この音源を使ったショート")
+                                    .font(.caption)
+                                    .foregroundColor(YTColor.secondaryText)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        if loading {
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                Spacer()
+                            }
+                            .padding(.vertical, 32)
+                        } else {
+                            LazyVGrid(
+                                columns: Array(
+                                    repeating: GridItem(.flexible(),
+                                                        spacing: 4),
+                                    count: 3),
+                                spacing: 12) {
+                                ForEach(videos) { video in
+                                    Button {
+                                        onSelect(video)
+                                    } label: {
+                                        VStack(alignment: .leading,
+                                               spacing: 4) {
+                                            Rectangle()
+                                                .fill(YTColor.placeholder)
+                                                .aspectRatio(9.0 / 16.0,
+                                                             contentMode: .fit)
+                                                .overlay {
+                                                    CachedImage(
+                                                        url: video.thumbnailURL,
+                                                        maxPixelSize: 360)
+                                                }
+                                                .clipped()
+                                                .cornerRadius(8)
+                                            Text(video.title)
+                                                .font(.caption)
+                                                .foregroundColor(
+                                                    YTColor.primaryText)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(
+                                                    .leading)
+                                            if let views = Format.normalizeViewCountText(video.viewCountText) {
+                                                Text(views)
+                                                    .font(.caption2)
+                                                    .foregroundColor(
+                                                        YTColor.secondaryText)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .onAppear {
+                                        if video.id == videos.last?.id {
+                                            Task { await loadMore() }
+                                        }
+                                    }
+                                }
+                            }
+                            if loadingMore {
+                                HStack {
+                                    Spacer()
+                                    ProgressView()
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+                .background(YTColor.background)
+                .navigationTitle("音源")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("閉じる") { dismiss() }
+                    }
+                    .ytToolbarGlass(liquidGlass)
+                }
+            }
+            .ytSheetBackground()
+            .task { await load() }
+        }
+    }
+
+    private func load() async {
+        var resolved = initialInfo
+        if resolved?.continuation == nil {
+            resolved = await api.shortsAudio(videoID: videoID) ?? resolved
+        }
+        info = resolved
+        guard let token = resolved?.continuation,
+              let page = try? await api.shortsAudioPage(
+                  continuation: token),
+              !page.videos.isEmpty
+        else {
+            failed = true
+            loading = false
+            return
+        }
+        videos = page.videos
+        continuation = page.continuation
+        loading = false
+    }
+
+    private func loadMore() async {
+        guard let token = continuation, !loadingMore else { return }
+        loadingMore = true
+        continuation = nil
+        if let page = try? await api.shortsAudioPage(
+            continuation: token) {
+            let known = Set(videos.map(\.id))
+            videos += page.videos.filter { !known.contains($0.id) }
+            continuation = page.continuation
+        }
+        loadingMore = false
     }
 }
 

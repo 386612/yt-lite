@@ -1046,6 +1046,14 @@ struct VideoView: View {
             if merged.channelID.isEmpty { merged.channelID = video.channelID }
             if merged.channelTitle.isEmpty { merged.channelTitle = video.channelTitle }
             if merged.title.isEmpty { merged.title = video.title }
+            // watch応答のVideoItemはisLive未設定（常にfalse）のため、
+            // フィード側の判定と、リプレイでないチャットトークンの
+            // 有無で引き継ぐ。これが無いとdetail差し替え後に
+            // current.isLiveがfalseへ落ち、コメント取得が終わって
+            // 空と分かるまでライブカードが出なかった
+            merged.isLive = video.isLive
+                || (page.liveChatContinuation != nil
+                    && !page.liveChatIsReplay)
             detail = merged
             // ミニプレーヤーの表示も最新化
             if session.currentVideo?.id == video.id {

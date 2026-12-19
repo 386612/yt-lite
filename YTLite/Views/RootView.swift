@@ -57,9 +57,24 @@ struct RootView: View {
         useClassicTabBar || (musicMode && !modernTabs)
     }
 
+    /// Liquid Glassのシステムタブバーが実際に表示されるか
+    /// （iOS 26でLiquid Glass設定の時だけ）。この時だけ
+    /// タブバーのラベル文字を消してアイコンのみにする。
+    /// 既存デザインの自前タブバーと旧iOSのシステムタブバーは
+    /// 従来通りラベル付き
+    private var isLiquidGlassTabBar: Bool {
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
     /// Liquid Glass（iOS 26の浮遊タブバー）時だけ、ショート下端と
     /// タブバーの間に空ける隙間。シークバーがタブバーに近すぎて
-    /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0
+    /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0。
+    /// ラベルを消してタブバーが細くなってもこの隙間は変えない
     private var shortsTabBarGap: CGFloat {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
@@ -284,9 +299,18 @@ struct RootView: View {
             .modifier(YTHideSystemTabBar(hidden: showClassicBar))
     }
 
+    /// システムタブバーのボタン。Liquid Glass時はラベル文字を
+    /// 消してアイコンのみにし（読み上げ名は残す）、
+    /// それ以外は従来通りアイコン＋ラベル
+    @ViewBuilder
     private func tabLabel(_ title: String,
                           icon: String) -> some View {
-        Label(title, systemImage: icon)
+        if isLiquidGlassTabBar {
+            Image(systemName: icon)
+                .accessibilityLabel(title.isEmpty ? "作成" : title)
+        } else {
+            Label(title, systemImage: icon)
+        }
     }
 
     /// iOS 18以降のタブ構成。YTLite 5タブとMusic 3タブを

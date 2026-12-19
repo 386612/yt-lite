@@ -48,6 +48,16 @@ struct WatchPage {
     var liveChatIsReplay: Bool = false
 }
 
+/// ショートの音源情報（reel_item_watch応答の
+/// pivotButtonViewModel＋音源パネルの継続トークン）
+struct ShortsAudioInfo {
+    var title: String
+    var thumbnailURL: URL?
+    /// 音源パネル（engagement-panel-shorts-audio-pivot）の
+    /// browse継続トークン。取れない場合はnilでWeb表示へ落とす
+    var continuation: String?
+}
+
 struct ChannelPage {
     var channel: ChannelItem?
     var videos: [VideoItem]
@@ -1183,6 +1193,32 @@ enum ITParse {
         return title
     }
 
+    /// ショートの音源情報。曲名・サムネイルは
+    /// pivotButtonViewModel、一覧用トークンは
+    /// engagement-panel-shorts-audio-pivot パネル内の
+    /// continuationItemRenderer から取る
+    /// （VM実測2026-12-19: WEB文脈reel_item_watch応答。
+    /// browse継続でshortsLockupViewModel一覧が返る）。
+    /// 形状が合わなければnil（呼び出し側でWeb表示へ落とす）
+    static func shortsAudioInfo(in json: JDict) -> ShortsAudioInfo? {
+        guard let pivot = dict(findValue(in: json,
+                                         key: "pivotButtonViewModel"))
+        else { return nil }
+        let title = text(pivot["soundAttributionTitle"]) ?? "オリジナル音源"
+        var continuation: String?
+        walk(json["engagementPanels"]) { d in
+            guard continuation == nil,
+                  let panel = dict(d["engagementPanelSectionListRenderer"]),
+                  string(panel["targetId"])
+                    == "engagement-panel-shorts-audio-pivot"
+            else { return }
+            continuation = feedContinuation(in: panel)
+        }
+        return ShortsAudioInfo(title: title,
+                               thumbnailURL: imageURL(pivot["thumbnail"]),
+                               continuation: continuation)
+    }
+
     /// ライブチャットの継続トークン・表示モード切替トークン・
     /// 投稿用パラメータを liveChatRenderer からまとめて読む。
     /// 形状が合わない部分は nil のまま劣化させる
@@ -1543,15 +1579,40 @@ extension InnerTubeData {
     /// MWEB文脈は約666KBと重いため使わない）。
     /// 取得できない場合はnil（表示は文字のまま）
     func shortsCounts(videoID: String)
-        async -> (commentCount: Int64?, likeCountText: String?) {
+        async -> (commentCount: Int64?, likeCountText: String?,
+                  audio: ShortsAudioInfo?) {
         guard let json = try? await post(
             "reel/reel_item_watch",
             body: ["videoId": videoID,
                    "playerRequest": ["videoId": videoID],
                    "disablePlayerResponse": true])
-        else { return (nil, nil) }
+        else { return (nil, nil, nil) }
         return (ITParse.shortsCommentCount(in: json),
-                ITParse.shortsLikeCountText(in: json))
+                ITParse.shortsLikeCountText(in: json),
+                ITParse.shortsAudioInfo(in: json))
+    }
+
+    /// ショートの音源情報だけ取る（件数取得済みで
+    /// 音源アイコンを押した場合用。reel_item_watch応答は
+    /// 180秒キャッシュされるため、直近表示分は通信なし）
+    func shortsAudio(videoID: String) async -> ShortsAudioInfo? {
+        guard let json = try? await post(
+            "reel/reel_item_watch",
+            body: ["videoId": videoID,
+                   "playerRequest": ["videoId": videoID],
+                   "disablePlayerResponse": true])
+        else { return nil }
+        return ITParse.shortsAudioInfo(in: json)
+    }
+
+    /// この音源を使ったショート一覧（音源パネルの
+    /// 継続トークンをbrowseで辿る。VM実測2026-12-19:
+    /// 1ページ15件程度、shortsLockupViewModel形式）
+    func shortsAudioPage(continuation: String) async throws -> FeedPage {
+        let json = try await post("browse",
+                                  body: ["continuation": continuation])
+        return FeedPage(videos: ITParse.shorts(in: json),
+                        continuation: ITParse.feedContinuation(in: json))
     }
 
     // MARK: 通知
