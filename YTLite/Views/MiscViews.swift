@@ -1690,6 +1690,8 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
+    @AppStorage(Settings.musicArtworkQualityKey)
+    private var musicArtworkQuality = 720
     @AppStorage(Settings.showViewCountKey) private var showViewCount = true
     @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dataSaver = Settings.dataSaverEnabled
@@ -1976,6 +1978,13 @@ struct SettingsSheetView: View {
             Picker("起動画面", selection: $startScreen) {
                 Text("YTLite").tag("ytlite")
                 Text("Music").tag("music")
+            }
+            Picker("Musicアートワーク画質",
+                   selection: $musicArtworkQuality) {
+                Text("256px").tag(256)
+                Text("544px").tag(544)
+                Text("720px").tag(720)
+                Text("1080px").tag(1080)
             }
             Picker("アプリアイコン", selection: $appIcon) {
                 Text("デフォルト").tag("default")

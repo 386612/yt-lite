@@ -351,6 +351,10 @@ enum Settings {
         UserDefaults.standard.string(forKey: startScreenKey) == "music"
     }
 
+    /// Music再生画面のアートワーク画質（長辺px。
+    /// 256 / 544 / 720 / 1080、デフォルト720）
+    static let musicArtworkQualityKey = "ytlite.musicArtworkQuality"
+
     /// カードに再生回数を表示（デフォルトON）
     static let showViewCountKey = "ytlite.showViewCount"
 

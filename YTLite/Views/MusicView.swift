@@ -163,6 +163,9 @@ struct MusicView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    /// 再生画面アートワークの画質（設定→表示、長辺px）
+    @AppStorage(Settings.musicArtworkQualityKey)
+    private var musicArtworkQuality = 720
     /// タブ中身とオーバーレイで共有する状態
     @ObservedObject var state: MusicState
     /// このMusicViewが担う部分
@@ -338,6 +341,11 @@ struct MusicView: View {
     private var artworkHighRes: Bool {
         get { state.artworkHighRes }
         nonmutating set { state.artworkHighRes = newValue }
+    }
+    /// 展開時のアートワーク寸法（設定値が候補外なら720）
+    private var expandedArtworkSize: Int {
+        [256, 544, 720, 1080].contains(musicArtworkQuality)
+            ? musicArtworkQuality : 720
     }
     private var nowPlayingPullLocked: Bool? {
         get { state.nowPlayingPullLocked }
@@ -2713,9 +2721,10 @@ struct MusicView: View {
         // 256pxが表示される）
         if !artworkHighRes {
             let cached = currentTrack.flatMap {
-                artwork($0.thumbnailURL, size: 720)
+                artwork($0.thumbnailURL, size: expandedArtworkSize)
             }.flatMap {
-                ImageCache.shared.cached($0, maxPixelSize: 720)
+                ImageCache.shared.cached(
+                    $0, maxPixelSize: expandedArtworkSize)
             }
             if cached != nil {
                 artworkHighRes = true
@@ -2773,20 +2782,26 @@ struct MusicView: View {
         // 二重防御
         let expandedOpacity = hidesArtworkLayer
             ? min(max((1 - progress) / 0.4, 0), 1) : 1
-        // 画像は1枚だけ。展開前は256px、展開後は720pxに
-        // 差し替える（取得待ちの間は256pxを代わりに表示し、
+        // 画像は1枚だけ。展開前は256px、展開後は設定画質
+        // （256 / 544 / 720 / 1080px）に差し替える
+        // （取得待ちの間は256pxを代わりに表示し、
         // 届いたら同じ1枚の中で入れ替える）。以前は256pxと
         // 高解像度を2枚重ねていたが、遷移中の合成がその分
         // 重かった。枠とclippedを直接付けて中央切り抜きを
         // 確定させる（横長サムネが枠より横に溢れても
         // 切り抜き位置がずれない）
-        let artworkSize = artworkHighRes ? 720 : 256
+        let artworkSize = artworkHighRes
+            ? expandedArtworkSize : 256
         return CachedImage(
             url: artwork(track.thumbnailURL, size: artworkSize),
             maxPixelSize: artworkSize, fadesIn: false,
-            fallbackURL: artworkHighRes
+            fallbackURL: artworkHighRes && artworkSize != 256
                 ? artwork(track.thumbnailURL, size: 256) : nil,
             fallbackMaxPixelSize: 256)
+        // 設定で画質を変えた時に取り直す（横長サムネは
+        // 寸法が変わってもURLが同じため、同一ビューだと
+        // 取得タスクが再実行されない）
+        .id(expandedArtworkSize)
         .frame(width: fullWidth, height: fullHeight)
         .clipped()
         .background(Color(white: 0.15))

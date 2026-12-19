@@ -107,13 +107,13 @@ final class ImageCache {
                 // 通信量節約: 1280x720ではなく480x360で取る
                 urls = [smaller]
             } else if url.absoluteString.contains("maxresdefault") {
-                // Musicアートワーク（720px指定）だけは
-                // 黒帯入りの4:3（sd/hq）へ落とさない。
+                // Musicアートワーク（544 / 720 / 1080px指定）
+                // だけは黒帯入りの4:3（sd/hq）へ落とさない。
                 // 正方形枠では上下に黒帯が残り、中身が
                 // ずれて見えるため、16:9のhq720→mqdefault
                 // へ落とす（VM実測: maxres/hq720が無い動画
                 // でもmqdefault 320x180は取得できる）
-                let names = maxPixelSize == 720
+                let names = [544, 720, 1080].contains(maxPixelSize)
                     ? ["hq720", "mqdefault", "sddefault", "hqdefault"]
                     : ["sddefault", "hqdefault"]
                 for name in names {
