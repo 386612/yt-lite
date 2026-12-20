@@ -249,6 +249,8 @@ enum L10n {
         "コンパクト": "Compact",
         "コードの有効期限が切れました。もう一度お試しください。": "This code has expired. Please try again.",
         "コードをコピー": "Copy code",
+        "全項目をコピー": "Copy all",
+        "コピーしました": "Copied",
         "コードを取得できませんでした。": "Couldn't get the code.",
         "サンプルレート": "Sample rate",
         "サーバー": "Server",

@@ -165,6 +165,14 @@ final class PlayerController: ObservableObject {
     /// 安全網も効かず止まり続ける。実際に再生状態になる
     /// まで短時間だけ見張って再開を掛け直す
     private var seekResumeTask: Task<Void, Never>? = nil
+    /// 合成経路（HDR／SDR高画質）の無進捗監視。アイテムが
+    /// readyToPlayになっても再生位置が進まない形で止まる
+    /// ことがあり（AV1 PQ HDRで統計にはトラックが出るのに
+    /// 何も再生されない実機報告）、準備タイムアウトは
+    /// ready前しか見ていないため、そのままだと次の候補へ
+    /// 落ちずに止まり続ける。位置が進まない状態が続いたら
+    /// 失敗として次の候補（もう一方の合成／HLS）へ落とす
+    private var compositionStallTask: Task<Void, Never>? = nil
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -1223,11 +1231,18 @@ final class PlayerController: ObservableObject {
             Self.directBlockedUntil =
                 Date().addingTimeInterval(30 * 60)
         }
-        // 合成候補が全滅したらHLSへ落ちたものとして覚える
-        // （HDRとSDR高画質で別々に覚える）
+        // 合成候補が全滅したら落ちたものとして覚える
+        // （HDRとSDR高画質で別々に覚える。もう一方の合成候補が
+        // 残っていても、失敗した側は失敗として記録する。
+        // 統計の「（失敗）」と画質行のビットレート表示が
+        // 実際に再生中の経路と食い違わないようにするため）
         if attempt.candidate.hdrHeight != nil,
            !attempts.dropFirst(candidateIndex + 1).contains(
-               where: { $0.candidate.hdrHeight != nil }) {
+               where: {
+                   $0.candidate.hdrHeight != nil
+                       && ($0.candidate.hdrLabel != nil)
+                           == (attempt.candidate.hdrLabel != nil)
+               }) {
             if attempt.candidate.hdrLabel != nil {
                 hdrFailed = true
             } else {
@@ -1295,6 +1310,14 @@ final class PlayerController: ObservableObject {
         // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
         // 最初の読み込みなら表示しない（refreshBuffering側で判定）
         refreshBuffering()
+        if attempt.candidate.hdrHeight != nil {
+            startCompositionStallWatchdog(
+                item: item, attempt: attempt,
+                autoplay: autoplay, generation: generation)
+        } else {
+            compositionStallTask?.cancel()
+            compositionStallTask = nil
+        }
         // 一定時間 readyToPlay にならなければ次の候補を試す。
         // 直接取得は失敗（403等）なら即failedになる想定だが、
         // 応答が返らない形で詰まると切替が遅れるため、
@@ -1401,6 +1424,78 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// 合成アイテムの無進捗監視。readyToPlay後も再生位置が
+    /// 進まないまま10秒経ったら、この候補は再生できない
+    /// ものとして次の候補へ落とす（先読み制限の詰まり・
+    /// AV1デコード側の詰まり等、原因によらず止まり続けない
+    /// ための受け皿）。一時停止中・シーク中・終端付近では
+    /// 数えず、途中で再開を数回試みる。次の候補が無い
+    /// 場合は落とさず、再開試行だけ続ける
+    private func startCompositionStallWatchdog(
+        item: AVPlayerItem,
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        autoplay: Bool, generation: Int) {
+        compositionStallTask?.cancel()
+        let attemptIndex = candidateIndex
+        compositionStallTask = Task { [weak self] in
+            var lastPosition: Double? = nil
+            var lastAdvanceAt = Date()
+            var lastRetryAt = Date.distantPast
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.loadGeneration,
+                      attemptIndex == self.candidateIndex,
+                      item === self.player.currentItem
+                else { return }
+                let position = self.player.currentTime().seconds
+                let now = Date()
+                // 数えない状態では起点を今へ移す
+                guard self.wantsToPlay, !self.ended,
+                      self.errorMessage == nil,
+                      self.pendingSeekTarget == nil,
+                      item.status == .readyToPlay,
+                      position.isFinite,
+                      !(self.duration > 0
+                        && position >= self.duration - 0.5)
+                else {
+                    lastPosition = position.isFinite ? position : nil
+                    lastAdvanceAt = now
+                    continue
+                }
+                if let last = lastPosition,
+                   position > last + 0.25 {
+                    lastPosition = position
+                    lastAdvanceAt = now
+                    continue
+                }
+                if lastPosition == nil {
+                    lastPosition = position
+                    lastAdvanceAt = now
+                    continue
+                }
+                let frozen = now.timeIntervalSince(lastAdvanceAt)
+                if frozen >= 10 {
+                    if attemptIndex + 1 < self.attempts.count {
+                        self.advanceAfterFailure(
+                            attempt: attempt, autoplay: autoplay,
+                            generation: generation)
+                        return
+                    }
+                    // 落ち先が無い場合は数え直して再開を試み続ける
+                    lastAdvanceAt = now
+                }
+                if frozen >= 4,
+                   now.timeIntervalSince(lastRetryAt) >= 4 {
+                    lastRetryAt = now
+                    self.player.playImmediately(
+                        atRate: self.effectiveRate)
+                    self.refreshBuffering()
+                }
+            }
+        }
+    }
+
     /// HDRトグルを押せるか。ショート（sponsorBlockEnabled
     /// =false）とMusic（音声のみ）は対象外。端末がHDR表示
     /// 非対応なら押せない（トグル自体は常時表示）
@@ -1442,29 +1537,35 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// 合成経路で使う候補。HDRとSDR高画質のうち高い方
-    /// （同高さならHDR優先）。2160p選択時にHDR候補が
-    /// 1080pまでしか無くSDR AV1に2160pがあれば、
-    /// 選択画質を優先してSDR高画質で再生する
+    /// 合成経路で使う候補を試行順に並べたもの。HDRとSDR高画質の
+    /// うち高い方を先にし（同高さならHDR優先）、もう一方も
+    /// 受け皿として後ろに残す。2160p選択時にHDR候補が
+    /// 1080pまでしか無くSDR AV1に2160pがあれば、選択画質を
+    /// 優先してSDR高画質で再生し、それが失敗したら1080pの
+    /// HDR合成を試してからHLSへ落ちる。逆にHDR 2160pが
+    /// 重くて失敗した場合も、HLSの1080pへ直行せず
+    /// SDR AV1 2160pを試す
+    private func pickedCompositionCandidates()
+        -> [InnerTube.StreamCandidate] {
+        [pickedHDRCandidate(), pickedSDRHighCandidate()]
+            .compactMap { $0 }
+            .sorted {
+                let lhs = $0.hdrHeight ?? 0
+                let rhs = $1.hdrHeight ?? 0
+                if lhs != rhs { return lhs > rhs }
+                return $0.hdrLabel != nil && $1.hdrLabel == nil
+            }
+    }
+
+    /// 合成経路の第一候補（画質変更で作り直しが要るかの判定用）
     private func pickedCompositionCandidate()
         -> InnerTube.StreamCandidate? {
-        let hdr = pickedHDRCandidate()
-        let sdr = pickedSDRHighCandidate()
-        switch (hdr, sdr) {
-        case let (hdr?, sdr?):
-            return (sdr.hdrHeight ?? 0) > (hdr.hdrHeight ?? 0)
-                ? sdr : hdr
-        case let (hdr?, nil):
-            return hdr
-        case let (nil, sdr?):
-            return sdr
-        case (nil, nil):
-            return nil
-        }
+        pickedCompositionCandidates().first
     }
 
     /// 再生候補の試行順。合成候補（HDR／SDR高画質、直接→中継）を
-    /// 先頭に置き、失敗したら従来のHLS候補へ落ちる
+    /// 先頭に置き、失敗したらもう一方の合成候補、それも
+    /// 失敗したら従来のHLS候補へ落ちる
     private func buildAttempts()
         -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
         func expand(_ candidate: InnerTube.StreamCandidate)
@@ -1475,8 +1576,16 @@ final class PlayerController: ObservableObject {
         }
         var result: [(candidate: InnerTube.StreamCandidate,
                       proxied: Bool)] = []
-        if let composition = pickedCompositionCandidate() {
-            result += expand(composition)
+        let composition = pickedCompositionCandidates()
+        if let first = composition.first {
+            result += expand(first)
+        }
+        // 受け皿の合成候補は1回だけ試す。合成は直接／中継とも
+        // 常にローダー経由で経路が同じため、2回試すと
+        // AV1デコード不可のような確定的な失敗で
+        // HLSへ落ちるまでの待ちが倍になるだけになる
+        for candidate in composition.dropFirst() {
+            result.append((candidate, Self.directBlocked))
         }
         result += candidates.flatMap(expand)
         return result
@@ -2277,6 +2386,8 @@ final class PlayerController: ObservableObject {
         pendingSeekTarget = nil
         loadGeneration += 1
         prefetchTask?.cancel()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
         clearStandby()
         statusObservation?.invalidate()
         statusObservation = nil
@@ -5528,6 +5639,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 応答で判明したリソース全体長。次の範囲要求を
     /// 開始前に先読み制限へ掛ける判定に使う（queue上のみ）
     var knownTotalLength: Int64? = nil
+    /// 1回の取得で要求する最大バイト数。googlevideoは
+    /// 大きい範囲・末尾までの開いた範囲要求を403で弾く
+    /// ことがある（VM実測2026-12-20: 1080p HDR形式で
+    /// 20MB以下は206、50MBと末尾までの要求は403）。
+    /// 先読み制限で止めた取得の再開が開いた範囲要求に
+    /// なっていたため、再開時に403で失敗して再生が
+    /// 止まる経路があった。取得はこの大きさ以下に区切り、
+    /// 足りない分は完了後に続きを取る
+    static let fetchChunkBytes: Int64 = 8_000_000
 
     /// googlevideo URLへ pot= を付与する（既にある場合はそのまま）。
     static func appendingPoToken(_ url: URL, token: String?) -> URL {
@@ -5589,6 +5709,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// 中断等で位置が止まったまま無限に取り続けないため
         var forceResumeCount = 0
         var lastForcePlayhead: Double = -1
+        /// 今回取得する範囲の末尾（排他）。区切って取る場合の
+        /// 続き判定に使う
+        var fetchEndOffset: Int64? = nil
+        /// 要求範囲を区切って今回分だけ取る形か。全体長を
+        /// 応答長から推定してはいけない判定に使う
+        var isChunkTruncated = false
     }
     /// 進行中リクエストはタスクIDで引く。アクセスは全てSelf.queue上
     /// （resourceLoaderデリゲートもURLSessionデリゲートも同じキュー）
@@ -5758,13 +5884,60 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // サムネイル等の通常取得より優先させる
         request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        // プレイリストは全体を溜めて書き換えるため区切らない。
+        // メディア本体はfetchChunkBytes以下に区切る（大きい
+        // 範囲・開いた範囲要求はgooglevideoに403で弾かれる
+        // ことがあるため。続きは完了処理で取り足す）
+        let isPlaylistURL = url.path.contains("manifest")
+            || url.pathExtension == "m3u8"
+        var fetchEndOffset: Int64? = nil
+        var isChunkTruncated = false
         if let dataRequest = loadingRequest.dataRequest {
             let start = dataRequest.requestedOffset
-            if dataRequest.requestsAllDataToEndOfResource {
-                request.setValue("bytes=\(start)-", forHTTPHeaderField: "Range")
+            if let total = loader?.knownTotalLength, total > 0,
+               start >= total, !isPlaylistURL {
+                // 既知の終端より先の要求は、データ無しで
+                // 完了させる（416で失敗にしない）
+                if let info = loadingRequest
+                    .contentInformationRequest {
+                    info.isByteRangeAccessSupported = true
+                    info.contentLength = total
+                }
+                loadingRequest.finishLoading()
+                return
+            }
+            if isPlaylistURL {
+                if dataRequest.requestsAllDataToEndOfResource {
+                    request.setValue("bytes=\(start)-",
+                                     forHTTPHeaderField: "Range")
+                } else {
+                    let end = start
+                        + Int64(dataRequest.requestedLength) - 1
+                    request.setValue("bytes=\(start)-\(end)",
+                                     forHTTPHeaderField: "Range")
+                }
             } else {
-                let end = start + Int64(dataRequest.requestedLength) - 1
-                request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                let requestedEnd: Int64? = dataRequest
+                    .requestsAllDataToEndOfResource
+                    ? nil
+                    : start + Int64(dataRequest.requestedLength)
+                var fetchEnd = min(requestedEnd
+                                       ?? start + fetchChunkBytes,
+                                   start + fetchChunkBytes)
+                if let total = loader?.knownTotalLength, total > 0 {
+                    fetchEnd = min(fetchEnd, total)
+                }
+                fetchEndOffset = fetchEnd
+                isChunkTruncated = requestedEnd == nil
+                    ? (loader?.knownTotalLength ?? 0) <= 0
+                        || fetchEnd
+                            < (loader?.knownTotalLength ?? fetchEnd)
+                    : fetchEnd < (requestedEnd ?? fetchEnd)
+                if fetchEnd > start {
+                    request.setValue(
+                        "bytes=\(start)-\(fetchEnd - 1)",
+                        forHTTPHeaderField: "Range")
+                }
             }
         }
         let task = session.dataTask(with: request)
@@ -5788,6 +5961,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     : $0.requestedOffset + Int64($0.requestedLength)
             })
         entry.totalLength = loader?.knownTotalLength
+        entry.fetchEndOffset = fetchEndOffset
+        entry.isChunkTruncated = isChunkTruncated
         // 開始位置自体が再生位置+上限より先の要求は、
         // 取得を始めずに止めておく（小さい範囲要求の繰り返しで
         // 全体を読み切る経路を塞ぐ）。全体長がまだ分からない
@@ -5906,17 +6081,26 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         request.setValue(entry.userAgent,
                          forHTTPHeaderField: "User-Agent")
         let start = entry.deliveredEndOffset
-        if let end = entry.requestedEndOffset {
-            guard end > start else {
-                entry.loadingRequest.finishLoading()
-                return
-            }
-            request.setValue("bytes=\(start)-\(end - 1)",
-                             forHTTPHeaderField: "Range")
-        } else {
-            request.setValue("bytes=\(start)-",
-                             forHTTPHeaderField: "Range")
+        // 再開も区切って取る。末尾までの開いた範囲要求は
+        // googlevideoに403で弾かれることがあり、再開の
+        // たびに失敗して再生が止まる経路になっていた
+        var fetchEnd = min(entry.requestedEndOffset
+                               ?? start + fetchChunkBytes,
+                           start + fetchChunkBytes)
+        if let total = entry.totalLength, total > 0 {
+            fetchEnd = min(fetchEnd, total)
         }
+        guard fetchEnd > start else {
+            entry.loadingRequest.finishLoading()
+            return
+        }
+        entry.fetchEndOffset = fetchEnd
+        entry.isChunkTruncated = entry.requestedEndOffset == nil
+            ? (entry.totalLength ?? 0) <= 0
+                || fetchEnd < (entry.totalLength ?? fetchEnd)
+            : fetchEnd < (entry.requestedEndOffset ?? fetchEnd)
+        request.setValue("bytes=\(start)-\(fetchEnd - 1)",
+                         forHTTPHeaderField: "Range")
         let task = session.dataTask(with: request)
         entry.task = task
         pending[task.taskIdentifier] = entry
@@ -5962,10 +6146,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     // 待機は、換算のずれによる詰まりとみなす。
                     // 平均10秒分（1〜8MB）だけ上限を超えて
                     // 取得し、再生が再開できるようにする。
-                    // 一時停止中は緩めず、回数にも上限を置く
-                    // （中断等で位置が止まったまま取り続けない）
+                    // 一時停止中は緩めない。回数に上限を置くと
+                    // 上限到達後に取得待ちのまま永久に止まる
+                    // ため上限は置かず、3秒進まない待機の
+                    // たびに一定量だけ緩める形で取得速度を抑える
                     guard entry.playheadBox?.wantsToPlay == true,
-                          entry.forceResumeCount < 4,
                           let since = entry.waitingSince,
                           Date().timeIntervalSince(since) >= 3
                     else {
@@ -6228,6 +6413,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
         entry.loader?.onStatus?("HTTP \(http.statusCode) \(entry.url.host ?? "")")
+        if http.statusCode == 416,
+           entry.loadingRequest.dataRequest != nil {
+            // 要求範囲が終端より先。データ無しで完了させる
+            // （区切って取る続き判定で終端を踏んだ場合も含む）
+            Self.pending[dataTask.taskIdentifier] = nil
+            entry.loadingRequest.finishLoading()
+            completionHandler(.cancel)
+            return
+        }
         if http.statusCode >= 400 {
             Self.pending[dataTask.taskIdentifier] = nil
             entry.loadingRequest.finishLoading(
@@ -6258,7 +6452,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
            let total = range.split(separator: "/").last,
            let length = Int64(total), length > 0 {
             entry.totalLength = length
-        } else if http.expectedContentLength > 0, !isPlaylist {
+        } else if http.expectedContentLength > 0, !isPlaylist,
+                  !entry.isChunkTruncated {
+            // 区切って取っている場合は応答長が今回分だけ
+            // なので、全体長として推定しない
+            // （Content-Rangeがあれば上の分岐で取れている）
             entry.totalLength = http.statusCode == 206
                 ? entry.deliveredEndOffset + http.expectedContentLength
                 : http.expectedContentLength
@@ -6279,7 +6477,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             info.isByteRangeAccessSupported = true
             if let total = entry.totalLength {
                 info.contentLength = total
-            } else if http.expectedContentLength > 0, !isPlaylist {
+            } else if http.expectedContentLength > 0, !isPlaylist,
+                      !entry.isChunkTruncated {
+                // 区切って取っている場合は応答長が今回分だけ
+                // なので、全体長として渡さない（渡すと区切り
+                // 位置で終端とみなされ、続きを渡しても
+                // 再生が止まる）。全体長不明のままにする
                 info.contentLength = http.expectedContentLength
             }
         }
@@ -6309,12 +6512,30 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         if entry.playlistData != nil {
             entry.playlistData?.append(data)
             Self.pending[dataTask.taskIdentifier] = entry
-        } else {
-            entry.loadingRequest.dataRequest?.respond(with: data)
-            entry.deliveredEndOffset += Int64(data.count)
+        } else if let dataRequest = entry.loadingRequest.dataRequest {
+            // 要求範囲を超えて渡さない。超えた分まで渡し済み
+            // として数えると、再開位置が実際に受け取られた
+            // 位置とずれてデータが欠け、再生が止まる
+            var payload = data
+            if let end = entry.requestedEndOffset {
+                let remaining = end - dataRequest.currentOffset
+                if remaining <= 0 {
+                    payload = Data()
+                } else if Int64(payload.count) > remaining {
+                    payload = Data(payload.prefix(Int(remaining)))
+                }
+            }
+            if !payload.isEmpty {
+                dataRequest.respond(with: payload)
+            }
+            // 再開位置は実際に受け取られた位置に合わせる
+            entry.deliveredEndOffset = dataRequest.currentOffset
             Self.pending[dataTask.taskIdentifier] = entry
             Self.pauseIfBeyondBufferLimit(
                 taskID: dataTask.taskIdentifier)
+        } else {
+            entry.deliveredEndOffset += Int64(data.count)
+            Self.pending[dataTask.taskIdentifier] = entry
         }
     }
 
@@ -6400,6 +6621,30 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     userAgent: entry.userAgent,
                     gvsPoToken: entry.gvsPoToken,
                     keepingKey: nil)
+            }
+            return
+        }
+        // 区切って取った分が終わっても要求範囲が残っていれば
+        // 続きを取る（先読み制限に掛かる場合は待機へ回す）。
+        // ここで完了させると、末尾まで要求されたメディアが
+        // 最初の区切り分だけで終わり、再生が止まる
+        let target = entry.requestedEndOffset ?? entry.totalLength
+        let needsMore = target.map {
+            entry.deliveredEndOffset < $0
+        } ?? (entry.isChunkTruncated
+              && (entry.fetchEndOffset.map {
+                  entry.deliveredEndOffset >= $0
+              } ?? false))
+        if needsMore, !entry.loadingRequest.isCancelled {
+            if Self.shouldWaitForBuffer(entry) {
+                var waiting = entry
+                waiting.waitingSince = Date()
+                waiting.waitingPlayhead =
+                    waiting.playheadBox?.value ?? 0
+                Self.bufferWaiting.append(waiting)
+                Self.scheduleBufferResumeCheck()
+            } else {
+                Self.restartFetch(entry)
             }
             return
         }
@@ -6733,27 +6978,59 @@ struct PlayerSettingsSheet: View {
     }
 
     @State private var stats: [PlayerController.PlaybackStat] = []
+    @State private var statsCopied = false
 
-    /// 現在の統計情報。表示中だけ1秒ごとに更新する
+    /// 現在の統計情報。表示中だけ1秒ごとに更新する。
+    /// 全項目一括コピーはページ上部に固定し、押した時点の
+    /// 最新値を「項目名: 値」の1行ずつでコピーする
+    /// （診断用にそのまま貼れる形）
     private var statsList: some View {
-        List {
-            if stats.isEmpty {
-                Text(verbatim: L("取得中…")).foregroundColor(.secondary)
+        VStack(spacing: 0) {
+            Button {
+                let rows = controller.playbackStats()
+                stats = rows
+                UIPasteboard.general.string = rows
+                    .map { "\($0.label): \($0.value)" }
+                    .joined(separator: "\n")
+                statsCopied = true
+                Task {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    statsCopied = false
+                }
+            } label: {
+                Label {
+                    Text(verbatim: statsCopied
+                         ? L("コピーしました") : L("全項目をコピー"))
+                } icon: {
+                    Image(systemName: statsCopied
+                          ? "checkmark" : "doc.on.doc")
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
             }
-            ForEach(stats) { stat in
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(stat.label)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text(stat.value)
-                        .foregroundColor(.primary)
-                        .font(.body.monospacedDigit())
-                        .multilineTextAlignment(.trailing)
-                        .textSelection(.enabled)
+            .disabled(stats.isEmpty)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            Divider()
+            List {
+                if stats.isEmpty {
+                    Text(verbatim: L("取得中…")).foregroundColor(.secondary)
+                }
+                ForEach(stats) { stat in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(stat.label)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text(stat.value)
+                            .foregroundColor(.primary)
+                            .font(.body.monospacedDigit())
+                            .multilineTextAlignment(.trailing)
+                            .textSelection(.enabled)
+                    }
                 }
             }
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
         .task {
             while !Task.isCancelled {
                 stats = controller.playbackStats()
