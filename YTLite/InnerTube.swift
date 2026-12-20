@@ -306,16 +306,16 @@ enum InnerTube {
                     // 使われ得る場合だけ発行完了まで待つ。
                     // HLSだけの再生は待たず、発行済みキャッシュが
                     // あればそれだけ受け取る（開始を止めない）
-                    let needsCompositionToken =
-                        (!resolution.hdrCandidates.isEmpty
-                            && Settings.hdrPlayback)
-                        || (!resolution.sdrHighCandidates.isEmpty
-                            && Settings.defaultQualityHeight > 1080)
+                    // 解決時点でGVS発行完了を待たない。
+                    // HDR候補があるだけで最大10秒待つ形だと
+                    // HDR開始が10秒超になる（実機報告）。
+                    // VP9 HLS／従来HLSはトークン無しで開始でき、
+                    // AV1合成へ落ちた場合はmakeHDRItem側で
+                    // 発行を待つ（その頃にはキャッシュ済みの
+                    // ことが多い）。ここでは発行済みだけ受け取る
                     var mintedToken: String? = nil
                     if Settings.poTokenEnabled, gvsPoToken == nil {
-                        if needsCompositionToken, let gvsMintTask {
-                            mintedToken = await gvsMintTask.value
-                        } else if !Settings.visitorData.isEmpty {
+                        if !Settings.visitorData.isEmpty {
                             mintedToken = await PoTokenGenerator.shared
                                 .cachedToken(
                                     identifier: Settings.visitorData)

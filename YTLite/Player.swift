@@ -509,8 +509,17 @@ final class PlayerController: ObservableObject {
                 }
             }
             loader = proxyLoader
+            // プレイリスト内のセグメントはhttpsのまま残し
+            // AVPlayerに直接取らせる（カスタムスキームの
+            // セグメントは-12881で失敗するため）ので、
+            // 直接取得時と同じUAをアセットにも載せる
             asset = AVURLAsset(
-                url: StreamProxyLoader.proxied(url))
+                url: StreamProxyLoader.proxied(url),
+                options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": [
+                        "User-Agent": attempt.candidate.userAgent,
+                    ],
+                ])
             asset.resourceLoader.setDelegate(
                 proxyLoader, queue: StreamProxyLoader.queue)
         } else {
@@ -1514,10 +1523,11 @@ final class PlayerController: ObservableObject {
         Task {
             try? await Task.sleep(
                 nanoseconds: attempt.candidate.hdrHeight != nil
-                    || attempt.candidate.isVP9HLS
                     ? 12_000_000_000
-                    : (attempt.proxied
-                        ? 4_000_000_000 : 2_500_000_000))
+                    : (attempt.candidate.isVP9HLS
+                        ? 6_000_000_000
+                        : (attempt.proxied
+                            ? 4_000_000_000 : 2_500_000_000)))
             guard generation == loadGeneration,
                   item === player.currentItem,
                   item.status != .readyToPlay,
@@ -2039,9 +2049,9 @@ final class PlayerController: ObservableObject {
         return candidate
     }
 
-    /// 再生候補の試行順。合成候補（HDR／SDR高画質）を
-    /// 先頭に置き、失敗したらもう一方の合成候補、次に
-    /// VP9 HLS、それも失敗したら従来のHLS候補へ落ちる
+    /// 再生候補の試行順。VP9 HLSを先頭に置き、失敗したら
+    /// 合成候補（HDR／SDR高画質）、それも失敗したら
+    /// 従来のHLS候補へ落ちる
     private func buildAttempts()
         -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
         func expand(_ candidate: InnerTube.StreamCandidate)
@@ -2061,15 +2071,17 @@ final class PlayerController: ObservableObject {
         // 403やデコード不可のような確定的な失敗で
         // 同じ再生・同じ失敗を繰り返し、HLSへ落ちるまでの
         // 待ちが倍になるだけになる
-        for candidate in pickedCompositionCandidates() {
-            result.append((candidate, Self.directBlocked))
-        }
-        // VP9 HLSは合成候補の受け皿として1回だけ試す。
-        // マスター絞り込みが要るため必ずプロキシ経由。
-        // 失敗（VP9 variant無し・デコード不可・無進捗）したら
-        // 下の従来候補へ落ちる
+        // VP9 HLSを合成より先に試す。実機ではAV1合成が
+        // 失敗してVP9 HLS／従来HLSのVP9 HDRで再生される
+        // 形が多く、合成の構築・準備タイムアウト（各12秒）
+        // を先に待つとHDR開始が10秒超になるため。
+        // VP9はHLSなので開始が速く、失敗したら合成へ落ちる。
+        // マスター絞り込みが要るため必ずプロキシ経由
         if let vp9 = vp9Candidate() {
             result.append((vp9, true))
+        }
+        for candidate in pickedCompositionCandidates() {
+            result.append((candidate, Self.directBlocked))
         }
         result += candidates.flatMap(expand)
         return result
@@ -6642,8 +6654,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // HDRオフの従来HLSがプロキシ経由になった#229〜#230で
         // 実機発生）。potはリダイレクト先URLに付け、UAも
         // リダイレクト要求に載せる
+        // プレイリスト判定は拡張子だけ。セグメントURLにも
+        // /api/manifest/.../sq/... や
+        // .../playlist/index.m3u8/sq/.../file/seg.ts の形で
+        // "manifest" が含まれるため、path.contains("manifest")
+        // で判定するとセグメントまでプレイリスト扱いになり
+        // リダイレクトされず-12881になる（HDRオフ実機報告）
         if isHLSProxy,
-           !originalURL.path.contains("manifest"),
            originalURL.pathExtension != "m3u8" {
             var redirect = URLRequest(url: url)
             redirect.setValue(userAgent,
@@ -6702,8 +6719,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // メディア本体はfetchChunkBytes以下に区切る（大きい
         // 範囲・開いた範囲要求はgooglevideoに403で弾かれる
         // ことがあるため。続きは完了処理で取り足す）
-        let isPlaylistURL = url.path.contains("manifest")
-            || url.pathExtension == "m3u8"
+        let isPlaylistURL = url.pathExtension == "m3u8"
         var fetchEndOffset: Int64? = nil
         var isChunkTruncated = false
         let chunkLimit = loader?.fetchChunkLimit
@@ -7059,10 +7075,24 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             // （redirector等）が残ると、UA・pot無しの直接取得に
             // なって403等で落ち得るため、googlevideo配下は
             // 全て書き換える
-            let rewritten = playlistText.replacingOccurrences(
-                of: "https://([A-Za-z0-9.-]+\\.googlevideo\\.com)",
-                with: "\(scheme)://$1",
-                options: .regularExpression)
+            // 書き換えるのはプレイリストURLだけ。セグメント
+            // URL（.../index.m3u8/sq/.../file/seg.ts等）まで
+            // カスタムスキームにすると、AVPlayerが
+            // 「custom url not redirect」-12881で失敗する。
+            // セグメントはhttpsのまま直接取らせる
+            let rewritten = playlistText
+                .components(separatedBy: "\n")
+                .map { line -> String in
+                    guard line.contains(".m3u8"),
+                          !line.contains("/sq/"),
+                          !line.contains("seg.")
+                    else { return line }
+                    return line.replacingOccurrences(
+                        of: "https://([A-Za-z0-9.-]+\\.googlevideo\\.com)",
+                        with: "\(scheme)://$1",
+                        options: .regularExpression)
+                }
+                .joined(separator: "\n")
             if let rewrittenData = rewritten.data(using: .utf8) {
                 payload = rewrittenData
             }
@@ -7468,7 +7498,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
         if http.statusCode == 403,
            entry.loadingRequest.dataRequest != nil,
-           !entry.url.path.contains("manifest"),
            entry.url.pathExtension != "m3u8",
            entry.fetchChunkLimit > Self.minFetchChunkBytes {
             // 範囲が大きすぎて弾かれた可能性。区切りを
@@ -7495,7 +7524,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // 先読み制限で止めた取得の再開で範囲指定が無視され
         // 200（全体）が返ったら、渡し済み位置とずれたデータを
         // 渡して壊すより失敗にして次の候補へ落とす
-        if entry.infoSent, http.statusCode == 200, !entry.url.path.contains("manifest") {
+        if entry.infoSent, http.statusCode == 200, entry.url.pathExtension != "m3u8" {
             Self.pending[dataTask.taskIdentifier] = nil
             entry.loadingRequest.finishLoading(
                 with: NSError(domain: "YTLiteStream", code: http.statusCode,
@@ -7503,7 +7532,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             completionHandler(.cancel)
             return
         }
-        let isPlaylist = entry.url.path.contains("manifest")
+        let isPlaylist = entry.url.pathExtension == "m3u8"
             || (http.mimeType?.contains("mpegurl") ?? false)
         if isPlaylist { entry.playlistData = Data() }
         entry.mimeType = http.mimeType
