@@ -58,6 +58,17 @@ enum InnerTube {
         var hdrAudioURL: URL? = nil
         var hdrHeight: Int? = nil
         var hdrLabel: String? = nil
+        /// 合成候補の映像／音声形式の全体長（contentLength）。
+        /// googlevideoの範囲要求には時間換算で約60秒分の
+        /// 上限があり（VM実測2026-12-20、動画2Zhv7SjAKeg:
+        /// 音声130kbpsは1MB=約62秒分まで206・1.1MBから403、
+        /// 映像1080p60 HDRは44MB=約60秒分まで206・
+        /// 45MBから403）、固定8MB区切りだと音声側が
+        /// 約490秒分になって403で失敗し、HDRが再生されず
+        /// SDRへ落ちていた。取得を時間換算で区切るため、
+        /// 最初の要求の前から全体長が要る
+        var hdrVideoContentLength: Int64? = nil
+        var hdrAudioContentLength: Int64? = nil
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -1173,6 +1184,18 @@ enum InnerTube {
               let audioURLText = audio["url"] as? String,
               let audioURL = URL(string: audioURLText)
         else { return [] }
+        func contentLength(_ format: [String: Any]) -> Int64? {
+            if let text = format["contentLength"] as? String,
+               let value = Int64(text), value > 0 {
+                return value
+            }
+            if let value = format["contentLength"] as? Int,
+               value > 0 {
+                return Int64(value)
+            }
+            return nil
+        }
+        let audioContentLength = contentLength(audio)
         // mimeTypeにcodecsが載らない応答でもAV1形式を
         // 取りこぼさないよう、既知のAV1 itagでも判定する
         // （SDR: 394〜401・571、HDR: 694〜702）
@@ -1241,7 +1264,9 @@ enum InnerTube {
                 expectedDuration: expectedDuration(
                     from: json, format: format, url: url),
                 hdrAudioURL: audioURL, hdrHeight: height,
-                hdrLabel: label)
+                hdrLabel: label,
+                hdrVideoContentLength: contentLength(format),
+                hdrAudioContentLength: audioContentLength)
         }
         return bestByHeight.values.sorted {
             ($0.hdrHeight ?? 0) > ($1.hdrHeight ?? 0)
