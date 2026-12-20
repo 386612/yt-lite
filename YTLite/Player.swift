@@ -210,6 +210,19 @@ final class PlayerController: ObservableObject {
     /// HLS側のHTTP 200等で上書きされ、統計を見ても
     /// なぜ落ちたか分からなくなるため別に保持する
     private var compositionFailureStatus: String = ""
+    /// VP9 HLS候補が失敗した時の理由と取得状態。
+    /// 合成候補の失敗理由と分けて保持する（同じ変数に
+    /// 入れると、AV1合成→VP9 HLSの順に落ちた時に
+    /// AV1側の失敗理由がVP9側で上書きされ、統計を
+    /// 見ても合成がなぜ落ちたか分からなくなるため）
+    private var vp9FailureStatus: String = ""
+    /// 次候補へ落ちた時の再生エラー診断（errorCommentを
+    /// 短縮したもの。sanitizedErrorComment参照）。
+    /// 合成・VP9以外の候補（通常HLS等）が失敗して
+    /// 次候補で再生できた場合、統計の「取得状態」が
+    /// 次候補側のHTTP状態で上書きされ、なぜ落ちたか
+    /// 分からなくなるため別に保持する
+    private var lastFailureDiagnostic: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
     /// 再生開始の段階別計測（設定の再生開始診断用）
@@ -438,6 +451,26 @@ final class PlayerController: ObservableObject {
         standbyReady = false
     }
 
+    /// HDRオフ時に従来HLSマスターからHDR variantを外す
+    /// 必要があるか。補助デコーダ登録後は、AV1合成・
+    /// VP9 HLS候補が失敗して従来HLSへ落ちてもAVPlayerが
+    /// VP9.2 HDR variantを自分で選んで再生するため、
+    /// 外さないとHDRオフでもHDR再生になる（2160p選択・
+    /// HDRオフで映像コーデックVP9・PQ HDRの実機統計）。
+    /// ショート・MusicはHDRトグル対象外なので除く。
+    /// HDR対応が分かっている動画だけに絞り、SDR動画では
+    /// 直接取得のままにする
+    private func excludesHDRVariants(
+        _ candidate: InnerTube.StreamCandidate) -> Bool {
+        !hdrEnabled && sponsorBlockEnabled
+            && !candidate.audioOnlyFormat
+            && candidate.hdrHeight == nil
+            && (candidate.url.path.contains("manifest")
+                || candidate.url.pathExtension == "m3u8")
+            && (!hdrCandidates.isEmpty
+                || qualities.contains { $0.isHDRSupported })
+    }
+
     /// 候補URLから再生アイテムを作る（直接取得／中継の切替込み）。
     /// initial=true は開始直後の画質上限を掛ける（待機アイテム用。
     /// 本プレーヤーのplaybackStartedに引きずられないため）
@@ -462,6 +495,10 @@ final class PlayerController: ObservableObject {
                         hdr: vp9HDR,
                         maxHeight: attempt.candidate.vp9MaxHeight)
             }
+            // HDRオフの従来HLSは、マスターからHDR variantを
+            // 外してSDRだけをAVPlayerへ渡す
+            proxyLoader.excludeHDRVariants =
+                excludesHDRVariants(attempt.candidate)
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
                     self?.lastLoaderStatus = status
@@ -492,10 +529,13 @@ final class PlayerController: ObservableObject {
     ) -> (AVPlayerItem, StreamProxyLoader?) {
         // VP9候補は直接取得だとマスターを絞り込めず
         // AVPlayerがVP9 variantを選ばないため、必ず
-        // プロキシローダー経由にする
+        // プロキシローダー経由にする。HDRオフでHDR variantを
+        // 外す場合も同じ理由でプロキシ経由にする
+        // （直接取得だとマスターを書き換えられない）
         let (asset, loader) = makeAsset(
             url: attempt.candidate.url, attempt: attempt,
-            forceProxy: attempt.candidate.isVP9HLS)
+            forceProxy: attempt.candidate.isVP9HLS
+                || excludesHDRVariants(attempt.candidate))
         let item = AVPlayerItem(asset: asset)
         // 音声のみ形式は長さ2倍誤認で後半が無音再生になる
         // ため、実長で終端を切る（実長の僅かな切り捨てで
@@ -780,6 +820,7 @@ final class PlayerController: ObservableObject {
                 if playing != self.isPlaying {
                     self.isPlaying = playing
                 }
+                self.syncHDRActiveHeightWithActualTrack()
                 self.refreshBuffering()
                 // 安全網: 再生意図があるのにrateが落ちたまま
                 // （開始直後のstallやシーク後のバッファ待ちで
@@ -1012,6 +1053,9 @@ final class PlayerController: ObservableObject {
         hdrActiveHeight = nil
         hdrFailed = false
         vp9Failed = false
+        compositionFailureStatus = ""
+        vp9FailureStatus = ""
+        lastFailureDiagnostic = ""
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -1299,6 +1343,9 @@ final class PlayerController: ObservableObject {
             }
             return
         }
+        if attempt.candidate.isVP9HLS {
+            vp9FailureStatus = ""
+        }
         extraStreamLoaders = []
         compositionSourceAssets = []
         hdrPlayheadBox = nil
@@ -1312,10 +1359,25 @@ final class PlayerController: ObservableObject {
     /// 準備タイムアウトから使う）
     private func advanceAfterFailure(
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
-        autoplay: Bool, generation: Int, reason: String = "") {
-        if attempt.candidate.hdrHeight != nil
-            || attempt.candidate.isVP9HLS {
-            compositionFailureStatus = [reason, lastLoaderStatus]
+        autoplay: Bool, generation: Int, reason: String = "",
+        diagnostic: String = "") {
+        // 診断（短縮済みerrorComment）は失敗理由の一部として
+        // 統計「取得状態」に残す。どのURL種別で失敗したかを
+        // 次候補で再生できた後でも切り分けられるようにする
+        let failureReason = [reason, diagnostic]
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        if !diagnostic.isEmpty {
+            lastFailureDiagnostic = failureReason
+        }
+        if attempt.candidate.hdrHeight != nil {
+            compositionFailureStatus =
+                [failureReason, lastLoaderStatus]
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+        } else if attempt.candidate.isVP9HLS {
+            vp9FailureStatus =
+                [failureReason, lastLoaderStatus]
                 .filter { !$0.isEmpty }
                 .joined(separator: " / ")
         }
@@ -1473,6 +1535,7 @@ final class PlayerController: ObservableObject {
             attempt.proxied ? L("中継") : L("直接"),
             resolveTiming)
         errorMessage = nil
+        syncHDRActiveHeightWithActualTrack()
         if pendingResumeTime > 0 {
             // 取得経路の切替・再読み込みで頭に戻らないよう位置を復帰
             let resume = pendingResumeTime
@@ -1516,12 +1579,192 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// errorLogのerrorCommentを表示・統計コピー用に短縮する。
+    /// -12881（CoreMediaErrorDomain）等はerrorCommentに
+    /// 「custom url not redirect uri=<カスタムスキームURL>」
+    /// の形で失敗したURLが入り、どのURL種別（マスター／
+    /// variant／セグメント／音声等）で起きたかの切り分けに
+    /// 使える。ただし生URLはクエリにトークン・署名を含む
+    /// ため、URL部分は scheme://host とパス種別が分かる
+    /// 識別子（manifest／hls_variant／playlist／
+    /// videoplayback／sq等）だけに切り詰め、クエリ文字列と
+    /// 長いトークン列は含めない。コメントが無ければnil
+    /// （従来表示のまま）
+    private static func sanitizedErrorComment(
+        _ comment: String?) -> String? {
+        guard let comment else { return nil }
+        let trimmed = comment.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var result = ""
+        var rest = Substring(trimmed)
+        while let schemeEnd = rest.range(of: "://") {
+            // "://" の直前を遡ってスキーム部分を取り出す
+            // （"uri=ytproxy://…" の "=" 等で止まる）
+            let prefix = rest[..<schemeEnd.lowerBound]
+            var schemeStart = prefix.endIndex
+            while schemeStart > prefix.startIndex {
+                let previous = prefix.index(before: schemeStart)
+                let character = prefix[previous]
+                guard character.isLetter || character.isNumber
+                    || character == "+" || character == "-"
+                    || character == "."
+                else { break }
+                schemeStart = previous
+            }
+            guard schemeStart < prefix.endIndex else {
+                // スキームが無い "://" はそのまま写して進める
+                result += redactingLongTokens(
+                    String(rest[..<schemeEnd.upperBound]))
+                rest = rest[schemeEnd.upperBound...]
+                continue
+            }
+            result += redactingLongTokens(
+                String(prefix[..<schemeStart]))
+            let scheme = String(prefix[schemeStart...])
+                .lowercased()
+            let tail = rest[schemeEnd.upperBound...]
+            // URLは空白・引用符・括弧で終わるものとして切る
+            let urlEnd = tail.firstIndex(where: {
+                $0.isWhitespace || "\"'<>)]}`".contains($0)
+            }) ?? tail.endIndex
+            result += shortenedURL(
+                scheme: scheme,
+                afterScheme: String(tail[..<urlEnd]))
+            rest = tail[urlEnd...]
+        }
+        result += redactingLongTokens(String(rest))
+        // 改行・連続空白を1つの空白に畳み、長すぎる分は切る
+        let collapsed = result
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        return collapsed.count > 180
+            ? String(collapsed.prefix(180)) + "…"
+            : collapsed
+    }
+
+    /// URL（スキーム以降）から scheme://host とパス種別の
+    /// 識別子だけを残す。クエリ・フラグメント・ユーザー情報・
+    /// 識別子以外のパス要素（期限・IP・動画ID・署名等）は
+    /// すべて落とし、落とした区間は「…」で示す
+    private static func shortenedURL(
+        scheme: String, afterScheme: String) -> String {
+        var remainder = Substring(afterScheme)
+        // ユーザー情報（user:pass@）は落とす
+        if let at = remainder.firstIndex(of: "@"),
+           remainder[..<at].contains(where: { $0 == "/" }) == false {
+            remainder = remainder[remainder.index(after: at)...]
+        }
+        let hostEnd = remainder.firstIndex(where: {
+            $0 == "/" || $0 == "?" || $0 == "#"
+        }) ?? remainder.endIndex
+        let host = String(remainder[..<hostEnd].filter {
+            $0.isLetter || $0.isNumber || $0 == "." || $0 == "-"
+                || $0 == ":" || $0 == "[" || $0 == "]"
+        })
+        var shortened = scheme + "://" + host
+        guard hostEnd < remainder.endIndex,
+              remainder[hostEnd] == "/"
+        else { return shortened }
+        let pathEnd = remainder[hostEnd...].firstIndex(where: {
+            $0 == "?" || $0 == "#"
+        }) ?? remainder.endIndex
+        let components = remainder[hostEnd..<pathEnd]
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map { String($0).lowercased() }
+        // パス種別が分かる識別子だけ残す
+        let identifiers: Set<String> = [
+            "api", "manifest", "hls_variant", "hls_playlist",
+            "hls", "playlist", "videoplayback", "sq", "itag",
+            "init", "segment", "segments", "chunk", "fragment",
+            "timedtext", "caption", "captions", "subtitle",
+            "subtitles", "audio", "video", "dash", "mpd",
+            "live", "vod", "file", "media", "stream",
+            "playback", "master.m3u8", "index.m3u8",
+        ]
+        let extensions = [".m3u8", ".mpd", ".ts", ".mp4",
+                          ".m4a", ".webm", ".vtt"]
+        var kept: [String] = []
+        var droppedRun = false
+        for (index, component) in components.enumerated() {
+            // sq／itagの直後の数字（セグメント番号・形式ID）は
+            // 種別の切り分けに使え、トークンではないため残す
+            let isNumberAfterKey = index > 0
+                && (components[index - 1] == "sq"
+                    || components[index - 1] == "itag")
+                && component.count <= 10
+                && component.allSatisfy { $0.isNumber }
+            let keptComponent: String?
+            if identifiers.contains(component) || isNumberAfterKey {
+                keptComponent = component
+            } else if let ext = extensions.first(where: {
+                component.hasSuffix($0)
+            }) {
+                // 長いファイル名はトークンの可能性があるため
+                // 拡張子だけ残す
+                keptComponent = component.count - ext.count <= 12
+                    ? component : "…" + ext
+            } else {
+                keptComponent = nil
+            }
+            if let keptComponent {
+                if droppedRun, !kept.isEmpty {
+                    kept.append("…")
+                }
+                kept.append(keptComponent)
+                droppedRun = false
+            } else {
+                droppedRun = true
+            }
+        }
+        if kept.isEmpty {
+            // 種別が分からないパスは有無だけ示す
+            if !components.isEmpty {
+                shortened += "/…"
+            }
+        } else {
+            shortened += "/" + kept.joined(separator: "/")
+            if droppedRun {
+                shortened += "/…"
+            }
+        }
+        return shortened
+    }
+
+    /// URL外に現れた長いトークン列（署名・pot等）を伏せる。
+    /// 通常の単語・ドメイン名程度の長さは残す
+    private static func redactingLongTokens(
+        _ text: String) -> String {
+        var result = ""
+        var run = ""
+        func flushRun() {
+            result += run.count >= 24 ? "…" : run
+            run = ""
+        }
+        for character in text {
+            if character.isLetter || character.isNumber
+                || "-_~%+/=.".contains(character) {
+                run.append(character)
+            } else {
+                flushRun()
+                result.append(character)
+            }
+        }
+        flushRun()
+        return result
+    }
+
     private func handleItemFailed(
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int) {
         guard failedHandledItem !== item else { return }
         failedHandledItem = item
+        // 失敗したURL種別の切り分け用（無ければ従来表示のまま）
+        let diagnostic = Self.sanitizedErrorComment(
+            item.errorLog()?.events.last?.errorComment)
         if candidateIndex + 1 < attempts.count {
             let nsError = item.error as NSError?
             advanceAfterFailure(
@@ -1529,7 +1772,8 @@ final class PlayerController: ObservableObject {
                 generation: generation,
                 reason: nsError.map {
                     "再生エラー \($0.domain) \($0.code)"
-                } ?? "再生エラー")
+                } ?? "再生エラー",
+                diagnostic: diagnostic ?? "")
         } else {
             if attempt.candidate.hdrHeight != nil {
                 if attempt.candidate.hdrLabel != nil {
@@ -1549,6 +1793,9 @@ final class PlayerController: ObservableObject {
                 + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
                 + (lastLoaderStatus.isEmpty
                    ? "" : Lf(" / 取得: %@", "\(lastLoaderStatus)"))
+                + (diagnostic.map {
+                    Lf(" / 詳細: %@", "\($0)")
+                } ?? "")
         }
     }
 
@@ -2132,6 +2379,9 @@ final class PlayerController: ObservableObject {
         hdrActiveHeight = nil
         hdrFailed = false
         vp9Failed = false
+        compositionFailureStatus = ""
+        vp9FailureStatus = ""
+        lastFailureDiagnostic = ""
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -2379,6 +2629,61 @@ final class PlayerController: ObservableObject {
         return size.width / size.height
     }
 
+    /// 現在アイテムの映像トラック実測（コーデック・HDR判定・
+    /// 高さ）。トラック情報が取れなければnil。候補種別だけでは
+    /// 実際の再生経路と食い違うことがある: 補助デコーダ登録後は
+    /// 従来HLS（絞り込み無しマスター）でもAVPlayerがVP9.2 HDR
+    /// variantを選び得るため、AV1合成・VP9 HLS候補が失敗して
+    /// 従来HLSへ落ちても実際はVP9 PQ HDRで再生されている形が
+    /// ある（統計で映像コーデックVP9・PQ HDRなのにHDR再生
+    /// オフ（SDR経路）・VP9 HLS失敗と出た実機報告）
+    private var actualVideoTrackInfo:
+        (codec: String, isHDR: Bool, height: Int?)? {
+        guard let item = player.currentItem else { return nil }
+        for track in item.tracks {
+            guard let assetTrack = track.assetTrack,
+                  assetTrack.mediaType == .video,
+                  let description = assetTrack.formatDescriptions.first
+            else { continue }
+            let formatDescription =
+                description as! CMFormatDescription
+            let transfer = CMFormatDescriptionGetExtension(
+                formatDescription,
+                extensionKey:
+                    kCMFormatDescriptionExtension_TransferFunction)
+                as? String
+            let upper = (transfer ?? "").uppercased()
+            let isHDR = upper.contains("2084") || upper.contains("PQ")
+                || upper.contains("HLG") || upper.contains("B67")
+                || assetTrack.hasMediaCharacteristic(.containsHDRVideo)
+            let height = item.presentationSize.height > 0
+                ? Int(item.presentationSize.height.rounded())
+                : (assetTrack.naturalSize.height > 0
+                   ? Int(abs(assetTrack.naturalSize.height).rounded())
+                   : nil)
+            return (Self.codecName(formatDescription), isHDR, height)
+        }
+        return nil
+    }
+
+    /// HDR再生状態を実際の映像トラックへ合わせる（HLS経路のみ。
+    /// 合成経路は候補側で確定しているため触らない）。
+    /// ABRでvariantが切り替わっても追従する。トラック情報が
+    /// 取れない間は候補側の判定のままにする
+    private func syncHDRActiveHeightWithActualTrack() {
+        guard currentStreamCandidate?.hdrHeight == nil,
+              !currentAudioOnly,
+              let info = actualVideoTrackInfo else { return }
+        let height = info.isHDR
+            ? (info.height
+               ?? currentStreamCandidate?.vp9MaxHeight
+               ?? hdrActiveHeight)
+            : nil
+        if height != hdrActiveHeight {
+            hdrActiveHeight = height
+        }
+    }
+
     /// 実際の再生解像度ラベル（例: 720p60、HDR再生中は
     /// 720p60・HDR）。未取得なら空。
     /// fpsは実際の映像トラックから取り、取れなければ同じ高さの
@@ -2481,8 +2786,16 @@ final class PlayerController: ObservableObject {
         add(L("AV1 HWデコード"),
             VideoDecoderSupport.av1HardwareSupported
                 ? L("対応") : L("非対応"))
-        add(L("HDR再生"), hdrActiveHeight.map { Lf("オン（%@p）", "\($0)") }
-            ?? (hdrAvailable
+        // 候補種別ではなく実際の映像トラックでも判定する
+        // （従来HLSがVP9 HDR variantを掴んでいる場合に
+        // 「オフ（SDR経路）」と食い違わないように）
+        let actualTrack = actualVideoTrackInfo
+        let actualHDRHeight = actualTrack?.isHDR == true
+            ? (actualTrack?.height ?? hdrActiveHeight) : nil
+        add(L("HDR再生"),
+            (actualHDRHeight ?? hdrActiveHeight).map {
+                Lf("オン（%@p）", "\($0)")
+            } ?? (hdrAvailable
                 ? (hdrEnabled ? L("オフ（SDR経路）") : L("オフ"))
                 : L("非対応動画")))
         // 2160p等が1080p止まりになる時の切り分け用。
@@ -2508,16 +2821,39 @@ final class PlayerController: ObservableObject {
             currentStreamCandidate?.isVP9HLS == true
                 ? (currentStreamCandidate?.vp9HLSHDR == true
                     ? L("再生中（HDR）") : L("再生中（SDR）"))
-                : (vp9Failed ? L("失敗")
-                    : (vp9Candidate() != nil ? L("候補あり") : nil)))
+                : (actualTrack?.codec.contains("vp09") == true
+                    ? (actualTrack?.isHDR == true
+                        ? L("再生中（従来経路・HDR）")
+                        : L("再生中（従来経路・SDR）"))
+                    : (vp9Failed ? L("失敗")
+                        : (vp9Candidate() != nil
+                            ? L("候補あり") : nil))))
         // 合成が失敗してSDRへ落ちた時、取得側で何が
         // 起きたか（HTTP 403等）を統計で見分けられるように。
         // HLSへ落ちた後はlastLoaderStatusが上書きされるため、
-        // 合成失敗時の理由・取得状態を優先して出す
+        // 合成失敗時の理由・取得状態を優先して出す。
+        // 通常候補の失敗で次候補へ落ちた場合も、短縮済みの
+        // エラー診断があれば後ろに残す（次候補側のHTTP状態
+        // だけでは、なぜ落ちたか分からなくなるため）
+        // 合成とVP9 HLSの失敗理由は分けて並べる
+        // （片方で上書きされると、もう片方がなぜ
+        // 落ちたか統計で切り分けられなくなるため）
+        let failureStatuses = [
+            compositionFailureStatus.isEmpty
+                ? nil : L("合成") + ": " + compositionFailureStatus,
+            vp9FailureStatus.isEmpty
+                ? nil : "VP9 HLS: " + vp9FailureStatus,
+        ].compactMap { $0 }
+        let fetchStatus = !failureStatuses.isEmpty
+            ? failureStatuses.joined(separator: " / ")
+            : lastLoaderStatus
         add(L("取得状態"),
-            (hdrFailed || sdrHighFailed || vp9Failed)
-                && !compositionFailureStatus.isEmpty
-                ? compositionFailureStatus : lastLoaderStatus)
+            lastFailureDiagnostic.isEmpty
+                || fetchStatus.contains(lastFailureDiagnostic)
+                ? fetchStatus
+                : [fetchStatus, lastFailureDiagnostic]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " / "))
         // 合成経路はgooglevideo取得にGVS PO Tokenが
         // 付いていないと先頭約60秒分しか取れず403に
         // なることがある（VM実測）。付与有無と設定を
@@ -2665,8 +3001,12 @@ final class PlayerController: ObservableObject {
             add(L("サーバー"), event.serverAddress)
         }
         if let error = item.errorLog()?.events.last {
-            add(L("直近のエラー"), error.errorComment
-                ?? "\(error.errorDomain) \(error.errorStatusCode)")
+            // errorCommentは生URL（クエリにトークン・署名を
+            // 含み得る）を含むため、統計コピーに混ざらない
+            // よう短縮を通す
+            add(L("直近のエラー"),
+                Self.sanitizedErrorComment(error.errorComment)
+                    ?? "\(error.errorDomain) \(error.errorStatusCode)")
         }
         return rows
     }
@@ -2709,6 +3049,9 @@ final class PlayerController: ObservableObject {
         hdrActiveHeight = nil
         hdrFailed = false
         vp9Failed = false
+        compositionFailureStatus = ""
+        vp9FailureStatus = ""
+        lastFailureDiagnostic = ""
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -4246,9 +4589,6 @@ struct PlayerView: View {
     /// 原点を越えて反対側の動作には移らない
     @State private var portraitDragDirection: CGFloat = 0
     @State private var showSettings = false
-    /// ×で閉じた再生エラー文（動画ID＋本文）。同じエラー文は
-    /// 再表示せず、別の動画・別のエラーでは改めて表示する
-    @State private var dismissedPlaybackError: String? = nil
     @State private var seekIndicator: String? = nil
     @State private var seekIndicatorRight = true
     @State private var isBoosting = false
@@ -4277,6 +4617,11 @@ struct PlayerView: View {
     /// 横→縦の遷移でインライン配置に戻った直後、シークバーが
     /// いきなり現れないようフェードインさせるための不透明度
     @State private var seekBarOpacity: Double = 1
+    /// 公式埋め込み確認の回答。動画ID＋エラー文をキーにし、
+    /// 同じエラーでは再表示せず、別の動画・別のエラーでは
+    /// 改めて確認する
+    @State private var embedApprovedKey: String? = nil
+    @State private var embedDeclinedKey: String? = nil
     @EnvironmentObject private var session: PlaybackSession
 
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -4303,9 +4648,24 @@ struct PlayerView: View {
     /// 縦ドラッグの意味の切り替えに使う
     private var isFullscreenMode: Bool { session.isFullscreen }
 
-    /// 再生エラー文の識別子（動画が変われば同じ文でも再表示する）
-    private func playbackErrorKey(_ error: String) -> String {
-        (controller.currentVideoID ?? "") + "\n" + error
+    /// 公式埋め込み確認のキー（動画ID＋エラー文）。
+    /// エラーが無い、または動画が特定できない時はnil
+    private var embedConfirmationKey: String? {
+        guard let error = controller.errorMessage,
+              let videoID = controller.currentVideoID else { return nil }
+        return videoID + "\n" + error
+    }
+
+    /// 確認ダイアログを出すか（未回答のエラーだけ）
+    private var showsEmbedConfirmation: Bool {
+        guard let key = embedConfirmationKey else { return false }
+        return embedApprovedKey != key && embedDeclinedKey != key
+    }
+
+    /// 公式埋め込みを実際に表示してよいか（「再生」選択後だけ）
+    private var showsEmbedPlayer: Bool {
+        guard let key = embedConfirmationKey else { return false }
+        return embedApprovedKey == key
     }
 
     /// 方向固定を適用した横全画面の実効ドラッグ量（下方向が正）
@@ -4532,45 +4892,12 @@ struct PlayerView: View {
                 .padding()
             }
 
-            if !isFullscreenMode, let error = controller.errorMessage {
-                // ストリーム解決に全滅したら公式埋め込みプレーヤーで再生する
-                // （bot判定時の最終フォールバック。診断文は下部に小さく残す）
-                ZStack(alignment: .bottom) {
-                    if let videoID = controller.currentVideoID {
-                        EmbedPlayerView(videoID: videoID)
-                    }
-                    if dismissedPlaybackError != playbackErrorKey(error) {
-                        ZStack(alignment: .topTrailing) {
-                            ScrollView {
-                                Text(error)
-                                    .font(.caption2)
-                                    .multilineTextAlignment(.leading)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity,
-                                           alignment: .leading)
-                                    .padding(.leading, 6)
-                                    .padding(.trailing, 44)
-                                    .padding(.vertical, 6)
-                            }
-                            .scrollIndicators(.visible)
-                            .frame(maxHeight: 168)
-                            .background(Color.black.opacity(0.78))
-                            .foregroundColor(.white)
-
-                            Button {
-                                dismissedPlaybackError =
-                                    playbackErrorKey(error)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.white)
-                                    .frame(width: 36, height: 36)
-                                    .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel(LK("閉じる"))
-                        }
-                    }
-                }
+            if showsEmbedPlayer, let videoID = controller.currentVideoID {
+                // ストリーム解決に全滅した時の最終フォールバック。
+                // 公式埋め込みへ勝手に切り替えず、確認ダイアログで
+                // 「再生」を選んだ場合だけ表示する（エラー文は
+                // プレーヤー上に被せず、歯車メニュー内に表示する）
+                EmbedPlayerView(videoID: videoID)
             }
 
             // シークバーはコントロール表示状態によらず同じものを
@@ -4583,6 +4910,19 @@ struct PlayerView: View {
                 } else {
                     inlineControlsOverlay
                 }
+            } else {
+                // エラー時はコントロールを出さないが、エラー文の
+                // 置き場所である歯車メニューだけは開けるようにする
+                VStack {
+                    HStack {
+                        Spacer()
+                        settingsMenu
+                    }
+                    Spacer()
+                }
+                .font(.title3)
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
             }
 
             // 横全画面の「その他の動画」欄・保存結果・設定パネル。
@@ -4809,6 +5149,43 @@ struct PlayerView: View {
                 SeekRippleView(text: seekIndicator,
                                rightSide: seekIndicatorRight)
                     .transition(.opacity)
+            }
+        }
+        // 公式埋め込み前の確認（プレーヤー中央）。
+        // キャンセル時は埋め込みを出さず、歯車からエラー文の
+        // 確認・再読み込みができる状態のままにする
+        .overlay {
+            if showsEmbedConfirmation, let key = embedConfirmationKey {
+                ZStack {
+                    Color.black.opacity(0.45)
+                    VStack(spacing: 8) {
+                        Text(verbatim: L("再生できませんでした"))
+                            .font(.headline)
+                        Text(verbatim: L("公式プレーヤーで再生しますか？"))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 28) {
+                            Button {
+                                embedDeclinedKey = key
+                            } label: {
+                                Text(verbatim: L("キャンセル"))
+                            }
+                            Button {
+                                embedApprovedKey = key
+                            } label: {
+                                Text(verbatim: L("再生"))
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .background(.regularMaterial,
+                                in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 32)
+                }
             }
         }
         .animation(.easeOut(duration: 0.15), value: seekIndicator)
@@ -5990,6 +6367,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         var maxHeight: Int?
     }
     var vp9Selection: VP9Selection? = nil
+    /// HDRオフ時、従来HLSマスターからHDR variant
+    /// （VIDEO-RANGE PQ/HLG、VP9プロファイル2/3）を
+    /// 外してSDR variantだけを残す。vp9Selection指定時は
+    /// そちらの絞り込み（HDR/SDR指定済み）が優先される
+    var excludeHDRVariants = false
     /// 先読み制限（HDR用）。再生位置+この秒数を超える分は
     /// 取得を止め、位置が進んだら範囲指定で再開する。
     /// nilなら制限なし（通常のHLS・音声のみ等は従来通り）
@@ -6234,7 +6616,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             Self.serve(loadingRequest, data: cached.data,
                        mimeType: cached.mimeType,
                        isPlaylist: cached.isPlaylist,
-                       vp9Selection: vp9Selection)
+                       vp9Selection: vp9Selection,
+                       excludeHDRVariants: excludeHDRVariants)
             // 選ばれたvariantが先読み対象外だった場合でも、
             // ここで初回セグメント先読みを始める（マスターは
             // 先読み完了時に連鎖済みなので除く）
@@ -6297,15 +6680,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 return
             }
             if isPlaylistURL {
-                if dataRequest.requestsAllDataToEndOfResource {
-                    request.setValue("bytes=\(start)-",
-                                     forHTTPHeaderField: "Range")
-                } else {
-                    let end = start
-                        + Int64(dataRequest.requestedLength) - 1
-                    request.setValue("bytes=\(start)-\(end)",
-                                     forHTTPHeaderField: "Range")
-                }
+                // プレイリストは範囲指定せず全体を取る。
+                // Range付きで206の部分プレイリストが返ると、
+                // serve側が全体として扱って切り取り位置がずれ、
+                // 壊れたマスターを渡して-12881で失敗し得る
+                // （HTTP 206 manifestで-12881の実機報告）。
+                // 要求範囲への切り取りはserve側で行う
             } else {
                 let requestedEnd: Int64? = dataRequest
                     .requestsAllDataToEndOfResource
@@ -6598,35 +6978,48 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// vp9Selection指定時はHLSマスターをVP9 variantだけに
     /// 絞り込み、合うvariantが無ければ取得失敗にする
     /// （通常マスターをそのまま渡すと従来経路と同じになり、
-    /// VP9を試したことにならないため）
+    /// VP9を試したことにならないため）。
+    /// excludeHDRVariants時はHDR variantだけを外す。
+    /// SDR variantが無いマスターでは再生自体を止めないよう
+    /// 元のマスターをそのまま渡す（その場合だけHDR再生に
+    /// なり得る）
     private static func serve(
         _ loadingRequest: AVAssetResourceLoadingRequest, data: Data,
         mimeType: String?, isPlaylist: Bool,
-        vp9Selection: VP9Selection? = nil) {
+        vp9Selection: VP9Selection? = nil,
+        excludeHDRVariants: Bool = false) {
         var payload = data
         if isPlaylist, let text = String(data: data, encoding: .utf8) {
             var playlistText = text
-            if let vp9Selection,
-               text.contains("#EXT-X-STREAM-INF") {
-                guard let filtered = filteredVP9Master(
-                    text, selection: vp9Selection),
-                      !filtered.isEmpty
-                else {
-                    loadingRequest.finishLoading(
-                        with: NSError(
-                            domain: "YTLiteStream", code: -2,
-                            userInfo: [NSLocalizedDescriptionKey:
-                                        "No VP9 variant"]))
-                    return
+            if text.contains("#EXT-X-STREAM-INF") {
+                if let vp9Selection {
+                    guard let filtered = filteredVP9Master(
+                        text, selection: vp9Selection),
+                          !filtered.isEmpty
+                    else {
+                        loadingRequest.finishLoading(
+                            with: NSError(
+                                domain: "YTLiteStream", code: -2,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                            "No VP9 variant"]))
+                        return
+                    }
+                    playlistText = filtered
+                } else if excludeHDRVariants,
+                          let filtered = filteredSDRMaster(text),
+                          !filtered.isEmpty {
+                    playlistText = filtered
                 }
-                playlistText = filtered
             }
-            // HLS プレイリスト内の URL もプロキシ経由に書き換える
-            let rewritten = playlistText
-                .replacingOccurrences(of: "https://manifest.googlevideo.com",
-                                      with: "\(scheme)://manifest.googlevideo.com")
-                .replacingOccurrences(of: "https://rr",
-                                      with: "\(scheme)://rr")
+            // HLS プレイリスト内の URL もプロキシ経由に書き換える。
+            // manifest／rr* 以外のgooglevideoホスト
+            // （redirector等）が残ると、UA・pot無しの直接取得に
+            // なって403等で落ち得るため、googlevideo配下は
+            // 全て書き換える
+            let rewritten = playlistText.replacingOccurrences(
+                of: "https://([A-Za-z0-9.-]+\\.googlevideo\\.com)",
+                with: "\(scheme)://$1",
+                options: .regularExpression)
             if let rewrittenData = rewritten.data(using: .utf8) {
                 payload = rewrittenData
             }
@@ -6635,6 +7028,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             if let mimeType,
                let uti = UTType(mimeType: mimeType)?.identifier {
                 info.contentType = uti
+            } else if isPlaylist {
+                // MIMEが取れない／変換できないプレイリストでも
+                // HLSとして認識させる（種別不明のまま渡すと
+                // -12881で失敗し得る）
+                info.contentType = "public.m3u-playlist"
             }
             info.isByteRangeAccessSupported = true
             info.contentLength = Int64(payload.count)
@@ -6695,14 +7093,35 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     /// HLSマスターから条件に合うVP9 variantだけを残す。
-    /// 音声等のレンディション（EXT-X-MEDIA）は、残した
-    /// variantが参照するグループだけ残す。上限高さ以下の
-    /// variantがあれば上限超は外す（自動HDRで4320pを
-    /// 掴まないため）。上限以下が1つも無ければ、最も低い
-    /// variantでも再生できるよう全て残す。
-    /// 合うvariantが無ければnil
+    /// 上限高さ以下のvariantがあれば上限超は外す
+    /// （自動HDRで4320pを掴まないため）。上限以下が
+    /// 1つも無ければ、最も低いvariantでも再生できるよう
+    /// 全て残す。合うvariantが無ければnil
     private static func filteredVP9Master(
         _ text: String, selection: VP9Selection) -> String? {
+        filteredMaster(text, maxHeight: selection.maxHeight) {
+            codecs, isHDR in
+            codecs.contains("vp09") && isHDR == selection.hdr
+        }
+    }
+
+    /// HDRオフ用。コーデックを問わずHDR variantだけを
+    /// 外し、SDR variant（H.264・VP9 SDR等）を全て残す。
+    /// SDR variantが1つも無ければnil
+    private static func filteredSDRMaster(
+        _ text: String) -> String? {
+        filteredMaster(text, maxHeight: nil) { _, isHDR in
+            !isHDR
+        }
+    }
+
+    /// HLSマスターからkeepに合うvariantだけを残す。
+    /// 音声等のレンディション（EXT-X-MEDIA）は、残した
+    /// variantが参照するグループだけ残す。
+    /// 合うvariantが無ければnil
+    private static func filteredMaster(
+        _ text: String, maxHeight: Int?,
+        keep: (String, Bool) -> Bool) -> String? {
         var otherLines: [String] = []
         var mediaLines: [(line: String, groupID: String?)] = []
         var variants: [(tag: String, uri: String,
@@ -6732,7 +7151,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     line.dropFirst("#EXT-X-STREAM-INF:".count))
                 let codecs = (attributes["CODECS"] ?? "")
                     .lowercased()
-                guard codecs.contains("vp09") else { continue }
                 // HDR判定はVIDEO-RANGEを優先し、無い場合は
                 // VP9プロファイル2/3（10/12bit）をHDRとみなす
                 let range = (attributes["VIDEO-RANGE"] ?? "")
@@ -6746,7 +7164,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     isHDR = codecs.contains("vp09.02")
                         || codecs.contains("vp09.03")
                 }
-                guard isHDR == selection.hdr else { continue }
+                guard keep(codecs, isHDR) else { continue }
                 var height: Int? = nil
                 if let resolution = attributes["RESOLUTION"],
                    let last = resolution.split(separator: "x").last {
@@ -6775,7 +7193,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             // タグ無しのURI行は、落としたvariantのものとして捨てる
         }
         guard !variants.isEmpty else { return nil }
-        if let maxHeight = selection.maxHeight,
+        if let maxHeight,
            variants.contains(where: {
                ($0.height ?? Int.max) <= maxHeight
            }) {
@@ -6930,18 +7348,22 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private static func chainPrefetch(
         playlistText: String, baseURL: URL, prefetchSegments: Bool,
         userAgent: String, gvsPoToken: String?, keepingKey: String?,
-        vp9Selection: VP9Selection? = nil) {
+        vp9Selection: VP9Selection? = nil,
+        excludeHDRVariants: Bool = false) {
         if playlistText.contains("#EXT-X-STREAM-INF") {
             // 別動画のマスターが来たら古い先読みは捨てる
             responseCache = responseCache.filter { $0.key == keepingKey }
-            // VP9経路では残したvariantだけ先読みする
+            // VP9経路・HDRオフでは残したvariantだけ先読みする
             // （落としたvariantの取得で帯域を使わない。
-            // 合うvariantが無ければ先読み自体しない）
+            // VP9で合うvariantが無ければ先読み自体しない）
             let masterText: String
             if let vp9Selection {
                 guard let filtered = filteredVP9Master(
                     playlistText, selection: vp9Selection)
                 else { return }
+                masterText = filtered
+            } else if excludeHDRVariants,
+                      let filtered = filteredSDRMaster(playlistText) {
                 masterText = filtered
             } else {
                 masterText = playlistText
@@ -7190,7 +7612,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                                    mimeType: prefetch.mimeType,
                                    isPlaylist: prefetch.isPlaylist,
                                    vp9Selection:
-                                       waiter.loader?.vp9Selection)
+                                       waiter.loader?.vp9Selection,
+                                   excludeHDRVariants:
+                                       waiter.loader?
+                                           .excludeHDRVariants
+                                           ?? false)
                     } else {
                         Self.startFetch(
                             loadingRequest: waiter.loadingRequest,
@@ -7210,7 +7636,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     gvsPoToken: prefetch.gvsPoToken,
                     keepingKey: prefetch.cacheKey,
                     vp9Selection: prefetch.waiters
-                        .compactMap { $0.loader?.vp9Selection }.first)
+                        .compactMap { $0.loader?.vp9Selection }.first,
+                    excludeHDRVariants: prefetch.waiters
+                        .contains {
+                            $0.loader?.excludeHDRVariants == true
+                        })
             }
             return
         }
@@ -7224,7 +7654,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             let text = String(data: playlist, encoding: .utf8)
             Self.serve(entry.loadingRequest, data: playlist,
                        mimeType: entry.mimeType, isPlaylist: true,
-                       vp9Selection: entry.loader?.vp9Selection)
+                       vp9Selection: entry.loader?.vp9Selection,
+                       excludeHDRVariants:
+                           entry.loader?.excludeHDRVariants
+                           ?? false)
             // 次段（variant／初回セグメント）の先読みを始める。
             // AVPlayerがvariantを要求した時点でそのvariantが
             // 選ばれたことが分かるため、通常取得のvariantでも
@@ -7237,7 +7670,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     userAgent: entry.userAgent,
                     gvsPoToken: entry.gvsPoToken,
                     keepingKey: nil,
-                    vp9Selection: entry.loader?.vp9Selection)
+                    vp9Selection: entry.loader?.vp9Selection,
+                    excludeHDRVariants:
+                        entry.loader?.excludeHDRVariants ?? false)
             }
             return
         }
@@ -7374,6 +7809,8 @@ struct PlayerSettingsSheet: View {
     /// 自動再生（動画終了後に次の動画へ）。設定に保存され、
     /// 終了判定側（VideoView）がその都度読み直す
     @State private var autoplayNext = Settings.autoplayNext
+    /// 再生エラー文のコピー完了表示
+    @State private var errorCopied = false
 
     private enum Page { case main, quality, speed, captions, chapters, stats }
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -7439,6 +7876,44 @@ struct PlayerSettingsSheet: View {
     // 公式方式: アイコン＋項目名＋現在値＋› のリスト
     private var mainList: some View {
         List {
+            if let error = controller.errorMessage {
+                // 再生エラー文（プレーヤー上には出さずここに置く）。
+                // 診断用にコピーできる
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 16) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.body)
+                            .foregroundColor(.primary)
+                            .frame(width: 24)
+                        Text(verbatim: L("再生エラー"))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = error
+                            errorCopied = true
+                            Task {
+                                try? await Task.sleep(
+                                    nanoseconds: 2_000_000_000)
+                                errorCopied = false
+                            }
+                        } label: {
+                            Image(systemName: errorCopied
+                                  ? "checkmark" : "doc.on.doc")
+                                .foregroundColor(.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(LK("コピー"))
+                    }
+                    Text(error)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 4)
+            }
             menuRow(icon: "slider.horizontal.3", label: L("画質"),
                     value: qualityValue) { page = .quality }
             menuRow(icon: "gauge.with.dots.needle.50percent", label: L("再生速度"),
