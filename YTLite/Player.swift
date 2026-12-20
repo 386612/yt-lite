@@ -499,6 +499,10 @@ final class PlayerController: ObservableObject {
             // 外してSDRだけをAVPlayerへ渡す
             proxyLoader.excludeHDRVariants =
                 excludesHDRVariants(attempt.candidate)
+            proxyLoader.isHLSProxy =
+                attempt.candidate.hdrHeight == nil
+                && (attempt.candidate.url.path.contains("manifest")
+                    || attempt.candidate.url.pathExtension == "m3u8")
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
                     self?.lastLoaderStatus = status
@@ -1390,8 +1394,16 @@ final class PlayerController: ObservableObject {
         }
         // 合成候補は直接／中継とも常にプロキシローダー経由
         // （先読み制限のため）なので、その失敗を「直接取得が
-        // 弾かれた」と覚えてHLSまで中継優先にしない
-        if !attempt.proxied, attempt.candidate.hdrHeight == nil {
+        // 弾かれた」と覚えてHLSまで中継優先にしない。
+        // VP9 HLSとHDRオフの従来HLSも、attempt上は直接でも
+        // マスター絞り込みのため実際はプロキシ経由で再生する。
+        // その失敗まで直接取得不可として覚えると、以後の全動画が
+        // プロキシ経由だけになり、プロキシ側の失敗
+        // （-12881 custom url not redirect等）が全動画に
+        // 広がってしまう（#230実機報告）
+        if !attempt.proxied, attempt.candidate.hdrHeight == nil,
+           !attempt.candidate.isVP9HLS,
+           !excludesHDRVariants(attempt.candidate) {
             Self.directBlockedUntil =
                 Date().addingTimeInterval(30 * 60)
         }
@@ -2034,8 +2046,12 @@ final class PlayerController: ObservableObject {
         -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
         func expand(_ candidate: InnerTube.StreamCandidate)
             -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
+            // 直接取得が弾かれている間は中継を先にするが、
+            // 直接取得自体は受け皿として残す。中継だけにすると、
+            // プロキシ経路側の失敗（-12881等）で全候補が
+            // 全滅して再生エラーになるため
             Self.directBlocked
-                ? [(candidate, true)]
+                ? [(candidate, true), (candidate, false)]
                 : [(candidate, false), (candidate, true)]
         }
         var result: [(candidate: InnerTube.StreamCandidate,
@@ -6372,6 +6388,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 外してSDR variantだけを残す。vp9Selection指定時は
     /// そちらの絞り込み（HDR/SDR指定済み）が優先される
     var excludeHDRVariants = false
+    /// HLSマスター／プレイリストの取得用ローダーか。
+    /// HLSのセグメントはカスタムスキームのままデータで
+    /// 渡すとAVPlayerが「custom url not redirect」
+    /// （CoreMediaErrorDomain -12881）で失敗するため、
+    /// セグメント要求はhttpsへリダイレクトして答える。
+    /// 合成・プログレッシブ・音声のみのメディア本体は
+    /// 従来通りローダーがデータを渡す（区切り取得・
+    /// 先読み制限のため）
+    var isHLSProxy = false
     /// 先読み制限（HDR用）。再生位置+この秒数を超える分は
     /// 取得を止め、位置が進んだら範囲指定で再開する。
     /// nilなら制限なし（通常のHLS・音声のみ等は従来通り）
@@ -6609,6 +6634,24 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
               let originalURL = Self.original(requestURL) else { return false }
         let url = Self.appendingPoToken(originalURL, token: gvsPoToken)
         let cacheKey = originalURL.absoluteString
+        // HLSセグメント（プレイリスト以外）はカスタムスキームの
+        // ままデータを渡さず、httpsへリダイレクトして答える。
+        // プレイリストはカスタムスキームで渡せるが、セグメントは
+        // リダイレクトでないとAVPlayerが-12881
+        // 「custom url not redirect」で失敗する（VP9 HLS候補と
+        // HDRオフの従来HLSがプロキシ経由になった#229〜#230で
+        // 実機発生）。potはリダイレクト先URLに付け、UAも
+        // リダイレクト要求に載せる
+        if isHLSProxy,
+           !originalURL.path.contains("manifest"),
+           originalURL.pathExtension != "m3u8" {
+            var redirect = URLRequest(url: url)
+            redirect.setValue(userAgent,
+                              forHTTPHeaderField: "User-Agent")
+            loadingRequest.redirect = redirect
+            loadingRequest.finishLoading()
+            return true
+        }
         // 先読みキャッシュ命中（1回だけ使う）
         if let cached = Self.responseCache.removeValue(forKey: cacheKey),
            Date().timeIntervalSince(cached.storedAt) < cached.ttl,
@@ -7312,28 +7355,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// variantプレイリスト取得完了時: 初回セグメント（と初期化
     /// セグメント）を先読みする。VODのみ（ライブはセグメントが
     /// 進むため古いものを掴まない）。
+    /// ただしHLSセグメントはリダイレクトでhttpsから直接
+    /// 取らせる形に変えたため、先読みしたセグメントデータを
+    /// 渡す経路が無く、先読み自体が帯域の無駄になる。
+    /// プレイリスト先読み（マスター→variant）は従来通り効く
     private static func prefetchFirstSegments(
         playlistText: String, baseURL: URL,
         userAgent: String, gvsPoToken: String?) {
-        guard playlistText.contains("#EXT-X-ENDLIST") else { return }
-        var segmentURLs: [URL] = []
-        for rawLine in playlistText.split(separator: "\n") {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("#EXT-X-MAP:"),
-               let uri = attributeURI(line),
-               let url = URL(string: uri, relativeTo: baseURL) {
-                segmentURLs.append(url.absoluteURL)
-            } else if !line.isEmpty, !line.hasPrefix("#"),
-                      let url = URL(string: line, relativeTo: baseURL) {
-                segmentURLs.append(url.absoluteURL)
-                break // 初回セグメントだけ
-            }
-        }
-        for url in segmentURLs {
-            startPrefetch(url: url, isPlaylist: false,
-                          prefetchSegments: false,
-                          userAgent: userAgent, gvsPoToken: gvsPoToken)
-        }
+        // セグメントはリダイレクト取得のため先読みしない
+        _ = (playlistText, baseURL, userAgent, gvsPoToken)
     }
 
     private static func attributeURI(_ line: String) -> String? {
