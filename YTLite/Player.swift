@@ -200,6 +200,11 @@ final class PlayerController: ObservableObject {
     /// 形になる（実機報告）。アイテム生存中は保持する
     private var compositionSourceAssets: [AVURLAsset] = []
     private var lastLoaderStatus: String = ""
+    /// 合成候補（HDR／SDR高画質）が失敗した時の理由と
+    /// 取得状態。HLSへ落ちた後はlastLoaderStatusが
+    /// HLS側のHTTP 200等で上書きされ、統計を見ても
+    /// なぜ落ちたか分からなくなるため別に保持する
+    private var compositionFailureStatus: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
     /// 再生開始の段階別計測（設定の再生開始診断用）
@@ -529,6 +534,44 @@ final class PlayerController: ObservableObject {
             if let expected = attempt.candidate.expectedDuration,
                expected > 0 {
                 loader.mediaDurationSeconds = expected
+            }
+        }
+        // 合成経路のgooglevideo取得はGVS PO Tokenが無いと
+        // 先頭約60秒分しか取れず403になる（VM実測）。
+        // 解決時点で付いていない場合はここで発行を待ち、
+        // 間に合わなければ裏で発行を続けて、取得の続き
+        // （restartFetch）から付けられるようにする。
+        // 途中位置からの再生や索引取得は60秒より先を
+        // 最初から読むため、待たずに始めると構築自体が
+        // 403で失敗して1080pへ落ちる
+        if attempt.candidate.gvsPoToken == nil,
+           Settings.poTokenEnabled,
+           !Settings.visitorData.isEmpty {
+            let visitorData = Settings.visitorData
+            if let token = await PoTokenGenerator.shared.mintQuick(
+                identifier: visitorData, timeoutSeconds: 6) {
+                for loader in loaders {
+                    loader.gvsPoToken = token
+                }
+                if currentStreamCandidate?.url
+                    == attempt.candidate.url {
+                    currentStreamCandidate?.gvsPoToken = token
+                }
+            } else {
+                Task { [weak self] in
+                    guard let token = await PoTokenGenerator.shared
+                        .mintQuick(identifier: visitorData,
+                                   timeoutSeconds: 15)
+                    else { return }
+                    for loader in loaders {
+                        loader.gvsPoToken = token
+                    }
+                    if self?.currentStreamCandidate?.url
+                        == attempt.candidate.url {
+                        self?.currentStreamCandidate?.gvsPoToken =
+                            token
+                    }
+                }
             }
         }
         // 映像・音声のトラック取得は並行に走らせる。
@@ -1179,6 +1222,7 @@ final class PlayerController: ObservableObject {
             duration = expectedDuration
         }
         if attempt.candidate.hdrHeight != nil {
+            compositionFailureStatus = ""
             // HDRは映像+音声の合成が非同期。構築中は前の
             // アイテムを止めておく（切替前の画が流れ続けない）
             player.pause()
@@ -1208,7 +1252,7 @@ final class PlayerController: ObservableObject {
                 } else {
                     self.advanceAfterFailure(
                         attempt: attempt, autoplay: autoplay,
-                        generation: generation)
+                        generation: generation, reason: "構築失敗")
                 }
             }
             // 構築が詰まったら次の候補へ（中継→SDR）。
@@ -1224,7 +1268,8 @@ final class PlayerController: ObservableObject {
                 self.hdrBuildGeneration += 1
                 self.advanceAfterFailure(
                     attempt: attempt, autoplay: autoplay,
-                    generation: generation)
+                    generation: generation,
+                    reason: "構築タイムアウト")
             }
             return
         }
@@ -1241,7 +1286,12 @@ final class PlayerController: ObservableObject {
     /// 準備タイムアウトから使う）
     private func advanceAfterFailure(
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
-        autoplay: Bool, generation: Int) {
+        autoplay: Bool, generation: Int, reason: String = "") {
+        if attempt.candidate.hdrHeight != nil {
+            compositionFailureStatus = [reason, lastLoaderStatus]
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+        }
         // 合成候補は直接／中継とも常にプロキシローダー経由
         // （先読み制限のため）なので、その失敗を「直接取得が
         // 弾かれた」と覚えてHLSまで中継優先にしない
@@ -1357,7 +1407,8 @@ final class PlayerController: ObservableObject {
                   item.status != .readyToPlay,
                   candidateIndex + 1 < attempts.count else { return }
             advanceAfterFailure(attempt: attempt, autoplay: autoplay,
-                                generation: generation)
+                                generation: generation,
+                                reason: "準備タイムアウト")
         }
     }
 
@@ -1421,8 +1472,13 @@ final class PlayerController: ObservableObject {
         guard failedHandledItem !== item else { return }
         failedHandledItem = item
         if candidateIndex + 1 < attempts.count {
-            advanceAfterFailure(attempt: attempt, autoplay: autoplay,
-                                generation: generation)
+            let nsError = item.error as NSError?
+            advanceAfterFailure(
+                attempt: attempt, autoplay: autoplay,
+                generation: generation,
+                reason: nsError.map {
+                    "再生エラー \($0.domain) \($0.code)"
+                } ?? "再生エラー")
         } else {
             if attempt.candidate.hdrHeight != nil {
                 if attempt.candidate.hdrLabel != nil {
@@ -1455,18 +1511,28 @@ final class PlayerController: ObservableObject {
         autoplay: Bool, generation: Int) {
         compositionStallTask?.cancel()
         let attemptIndex = candidateIndex
+        // 真っ暗・無音検知の起点はアイテムを付けた時点。
+        // 位置が進み始めてから起点を取ると、その時点で
+        // 先読み分（30秒）を取り終えており、その後の
+        // 10秒では先読み制限で取得がほぼ増えない正常な
+        // 再生まで落としてしまう
+        let loaderBytesBaseline =
+            ([streamLoader].compactMap { $0 }
+             + extraStreamLoaders)
+            .reduce(Int64(0)) { $0 + $1.deliveredBytes }
         compositionStallTask = Task { [weak self] in
             var lastPosition: Double? = nil
             var lastAdvanceAt = Date()
             var lastRetryAt = Date.distantPast
             // 真っ暗・無音で時間だけ進む形の検知。位置が
-            // 進み始めてから10秒経っても映像・音声どちらか
-            // の取得がほぼ増えていなければ、合成元データが
+            // 進み始めてから10秒経っても映像+音声の取得
+            // 合計がほぼ増えていなければ、合成元データが
             // 流れていないものとして次の候補へ落とす。
-            // 先読み制限で取得が止まる正常時と区別するため、
-            // 判定は開始直後の1回だけ（初回区切り分は
-            // 制限に掛かる前に流れる）
-            var loaderBytesBaseline: [Int64]? = nil
+            // 音声は約25秒分をまとめて取るため、映像・音声
+            // どちらか一方で判定すると、音声取得が止まって
+            // いるだけの正常な再生を落としてしまう
+            // （HDRが数秒でavc1へ落ちる形）。判定は
+            // 開始直後の1回だけ
             var advancingSince: Date? = nil
             var advancingStartPosition = 0.0
             var loaderBytesChecked = false
@@ -1497,32 +1563,31 @@ final class PlayerController: ObservableObject {
                     lastPosition = position
                     lastAdvanceAt = now
                     if !loaderBytesChecked {
-                        let loaderBytes =
-                            ([self.streamLoader].compactMap { $0 }
-                             + self.extraStreamLoaders)
-                            .map { $0.deliveredBytes }
-                        if let baseline = loaderBytesBaseline,
-                           let since = advancingSince {
+                        if let since = advancingSince {
                             if now.timeIntervalSince(since) >= 10,
                                position - advancingStartPosition >= 5 {
                                 loaderBytesChecked = true
-                                let starved = zip(loaderBytes,
-                                                  baseline)
-                                    .contains { pair in
-                                        pair.0 - pair.1 < 131_072
+                                let loaderBytes =
+                                    ([self.streamLoader]
+                                        .compactMap { $0 }
+                                     + self.extraStreamLoaders)
+                                    .reduce(Int64(0)) {
+                                        $0 + $1.deliveredBytes
                                     }
+                                let starved = loaderBytes
+                                    - loaderBytesBaseline < 131_072
                                 if starved,
                                    attemptIndex + 1
                                        < self.attempts.count {
                                     self.advanceAfterFailure(
                                         attempt: attempt,
                                         autoplay: autoplay,
-                                        generation: generation)
+                                        generation: generation,
+                                        reason: "取得停止")
                                     return
                                 }
                             }
                         } else {
-                            loaderBytesBaseline = loaderBytes
                             advancingSince = now
                             advancingStartPosition = position
                         }
@@ -1539,7 +1604,7 @@ final class PlayerController: ObservableObject {
                     if attemptIndex + 1 < self.attempts.count {
                         self.advanceAfterFailure(
                             attempt: attempt, autoplay: autoplay,
-                            generation: generation)
+                            generation: generation, reason: "無進捗")
                         return
                     }
                     // 落ち先が無い場合は数え直して再開を試み続ける
@@ -1623,7 +1688,7 @@ final class PlayerController: ObservableObject {
         pickedCompositionCandidates().first
     }
 
-    /// 再生候補の試行順。合成候補（HDR／SDR高画質、直接→中継）を
+    /// 再生候補の試行順。合成候補（HDR／SDR高画質）を
     /// 先頭に置き、失敗したらもう一方の合成候補、それも
     /// 失敗したら従来のHLS候補へ落ちる
     private func buildAttempts()
@@ -1636,15 +1701,12 @@ final class PlayerController: ObservableObject {
         }
         var result: [(candidate: InnerTube.StreamCandidate,
                       proxied: Bool)] = []
-        let composition = pickedCompositionCandidates()
-        if let first = composition.first {
-            result += expand(first)
-        }
-        // 受け皿の合成候補は1回だけ試す。合成は直接／中継とも
-        // 常にローダー経由で経路が同じため、2回試すと
-        // AV1デコード不可のような確定的な失敗で
-        // HLSへ落ちるまでの待ちが倍になるだけになる
-        for candidate in composition.dropFirst() {
+        // 合成候補は各1回だけ試す。合成は直接／中継とも
+        // 常にプロキシローダー経由で経路が同じため、2回試すと
+        // 403やデコード不可のような確定的な失敗で
+        // 同じ再生・同じ失敗を繰り返し、HLSへ落ちるまでの
+        // 待ちが倍になるだけになる
+        for candidate in pickedCompositionCandidates() {
             result.append((candidate, Self.directBlocked))
         }
         result += candidates.flatMap(expand)
@@ -1669,6 +1731,13 @@ final class PlayerController: ObservableObject {
     }
 
     func setQuality(height: Int?) {
+        // 画質を変えたら合成経路の失敗記憶を解除する。
+        // 自動（1080p HDR）で失敗した後に2160pを選んでも
+        // hdrFailedが残っていると候補自体が選ばれず、
+        // HLSの1080p avc1のままになるため
+        if height != selectedQualityHeight {
+            hdrFailed = false
+        }
         selectedQualityHeight = height
         sdrHighFailed = false
         // 合成経路（HDR／SDR高画質）は固定画質のため、対応する
@@ -2282,8 +2351,13 @@ final class PlayerController: ObservableObject {
             + " / HDR " + candidateHeights(hdrCandidates,
                                            failed: hdrFailed))
         // 合成が失敗してSDRへ落ちた時、取得側で何が
-        // 起きたか（HTTP 403等）を統計で見分けられるように
-        add(L("取得状態"), lastLoaderStatus)
+        // 起きたか（HTTP 403等）を統計で見分けられるように。
+        // HLSへ落ちた後はlastLoaderStatusが上書きされるため、
+        // 合成失敗時の理由・取得状態を優先して出す
+        add(L("取得状態"),
+            (hdrFailed || sdrHighFailed)
+                && !compositionFailureStatus.isEmpty
+                ? compositionFailureStatus : lastLoaderStatus)
         // 合成経路はgooglevideo取得にGVS PO Tokenが
         // 付いていないと先頭約60秒分しか取れず403に
         // なることがある（VM実測）。付与有無と設定を
@@ -5808,11 +5882,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// 経由だと非同期で、その間も旧位置のセグメント取得が
         /// 接続と帯域を取り合い、シーク先の取得が遅れる
         var task: URLSessionDataTask
-        let url: URL
+        /// 取得URL。発行が間に合わなかったGVS PO Tokenを
+        /// 再開時に付け足せるよう書き換え可能にする
+        var url: URL
         /// pot付与前のURL（先読みキャッシュのキー）
         let cacheKey: String
         let userAgent: String
-        let gvsPoToken: String?
+        var gvsPoToken: String?
         weak var loader: StreamProxyLoader?
         var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
         var mimeType: String?
@@ -6220,6 +6296,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 待機中の要求を渡し済み位置から範囲指定で再開する
     private static func restartFetch(_ entry: Pending) {
         var entry = entry
+        // 要求開始後にGVS PO Tokenが発行されていたら、
+        // 続きの取得から付ける。トークン無しでは先頭
+        // 約60秒分を超えた範囲が403になるため、発行が
+        // 間に合わなかった初回取得の続きで付け直す
+        if entry.gvsPoToken == nil,
+           let token = entry.loader?.gvsPoToken {
+            entry.gvsPoToken = token
+            entry.url = appendingPoToken(entry.url, token: token)
+        }
         var request = URLRequest(url: entry.url)
         request.networkServiceType = .responsiveAV
         request.setValue(entry.userAgent,

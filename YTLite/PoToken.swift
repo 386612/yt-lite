@@ -22,6 +22,15 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Bool, Never>?
     private var minting = false
+    /// 発行中のタスク。呼び出し側が短時間で諦めても
+    /// BotGuard初期化自体は裏で続け、完了したら
+    /// キャッシュへ入れる（次の再生・HDR取得で使う）。
+    /// 以前は1秒タイムアウトで呼び出しを打ち切り、
+    /// さらに5分間発行自体を抑制していたため、初回再生で
+    /// GVS PO Tokenがほぼ付かず、HDR／2160pの取得が
+    /// 先頭約60秒分を超えた所で403になってSDRへ
+    /// 落ちる形になっていた
+    private var mintTask: Task<String?, Never>? = nil
     private var lastLoadError = ""
     /// 発行済みトークンのキャッシュ（identifier別）。
     /// GVS用セッション束縛トークンは同じvisitorDataで再利用できるため、
@@ -40,40 +49,63 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     func warmUp() {
         // WebView用意だけでなくBotGuard初期化（Create/GenerateIT）まで
         // バックグラウンドで済ませる。初回mintが再生開始を数秒止めるため
-        Task { _ = await mintQuick(identifier: "warmup") }
+        Task {
+            _ = await mintQuick(identifier: "warmup",
+                                timeoutSeconds: 25)
+        }
     }
 
-    /// 通常再生用: 1回だけ・短時間で発行する。失敗したらnilで
-    /// トークン無し再生に進む（再生開始を止めない）。
+    /// 発行済みキャッシュだけを返す（待たない）。
+    /// HLS再生開始をトークン発行待ちで止めないための確認用
+    func cachedToken(identifier: String) -> String? {
+        guard let cached = tokenCache[identifier],
+              cached.expires > Date() else { return nil }
+        return cached.token
+    }
+
+    /// 通常再生用: timeoutSecondsまで待って発行する。
+    /// 間に合わなければnilで進むが、発行自体は裏で続けて
+    /// 完了したらキャッシュへ入れる（短い待ちで諦めた
+    /// だけで5分間抑制し、HDR取得が403になる形を避ける）。
     /// minter初期化済みならローカル発行で高速。
-    func mintQuick(identifier: String) async -> String? {
-        if let cached = tokenCache[identifier], cached.expires > Date() {
-            return cached.token
-        }
-        // 生成失敗が続いている間は即座に諦める（再生開始を止めない）
-        guard Date() >= mintSuppressedUntil else { return nil }
-        // 他の発行（起動時ウォームアップ等）が走っている場合も
-        // 無制限には待たない。BotGuard初期化は数秒かかることがあり、
-        // その完了を待つと初回再生がその分まるごと遅れる。
-        // 短時間待って終わらなければ今回はトークン無しで進む
-        var waited: TimeInterval = 0
-        while minting {
-            if waited >= 0.4 { return nil }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-            waited += 0.05
-            if let cached = tokenCache[identifier], cached.expires > Date() {
-                return cached.token
+    func mintQuick(identifier: String,
+                   timeoutSeconds: TimeInterval = 1) async -> String? {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while true {
+            if let token = cachedToken(identifier: identifier) {
+                return token
             }
+            // 生成失敗が続いている間は即座に諦める
+            // （再生開始を止めない）
+            guard Date() >= mintSuppressedUntil else { return nil }
+            if mintTask == nil, !minting {
+                minting = true
+                mintTask = Task { [weak self] in
+                    guard let self else { return nil }
+                    let result = await self.mintOnce(
+                        identifier: identifier, kind: "束縛",
+                        timeoutSeconds: 25)
+                    if let token = result.token, !token.isEmpty {
+                        self.tokenCache[identifier] = (
+                            token,
+                            Date().addingTimeInterval(20 * 60))
+                    } else {
+                        self.mintSuppressedUntil =
+                            Date().addingTimeInterval(5 * 60)
+                    }
+                    self.minting = false
+                    self.mintTask = nil
+                    return result.token
+                }
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { return nil }
+            // 他のidentifierの発行が終わったら、自分の分を
+            // 改めて発行する（minter初期化済みなら高速）
+            try? await Task.sleep(
+                nanoseconds: UInt64(min(remaining, 0.05)
+                                    * 1_000_000_000))
         }
-        minting = true
-        defer { minting = false }
-        let result = await mintOnce(identifier: identifier, kind: "束縛", timeoutSeconds: 1)
-        if let token = result.token {
-            tokenCache[identifier] = (token, Date().addingTimeInterval(20 * 60))
-        } else {
-            mintSuppressedUntil = Date().addingTimeInterval(5 * 60)
-        }
-        return result.token
     }
 
     /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
@@ -92,6 +124,8 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         for attempt in 1...2 {
             let result = await mintOnce(identifier: identifier, kind: kind)
             if let token = result.token, !token.isEmpty {
+                tokenCache[identifier] = (
+                    token, Date().addingTimeInterval(20 * 60))
                 let retry = attempt > 1 ? "（再試行で成功）" : ""
                 return MintResult(
                     token: token,

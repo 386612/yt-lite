@@ -287,12 +287,28 @@ enum InnerTube {
                         audioOnlyFormat: stream.audioOnlyFormat,
                         expectedDuration: stream.expectedDuration))
                     // GVS用セッション束縛PO Tokenはplayerリクエストと
-                    // 並行して発行済み（gvsMintTask）。ここで発行を
-                    // 待つと再生開始がその分遅れるため、完了済みの
-                    // 結果だけ受け取る（キャッシュ命中時は即時）
-                    if Settings.poTokenEnabled, gvsPoToken == nil,
-                       let gvsMintTask,
-                       let token = await gvsMintTask.value {
+                    // 並行して発行中（gvsMintTask）。HDR／2160p等の
+                    // 合成経路はトークン無しだと先頭約60秒分しか
+                    // 取得できず403でSDRへ落ちるため、その候補が
+                    // 使われ得る場合だけ発行完了まで待つ。
+                    // HLSだけの再生は待たず、発行済みキャッシュが
+                    // あればそれだけ受け取る（開始を止めない）
+                    let needsCompositionToken =
+                        (!resolution.hdrCandidates.isEmpty
+                            && Settings.hdrPlayback)
+                        || (!resolution.sdrHighCandidates.isEmpty
+                            && Settings.defaultQualityHeight > 1080)
+                    var mintedToken: String? = nil
+                    if Settings.poTokenEnabled, gvsPoToken == nil {
+                        if needsCompositionToken, let gvsMintTask {
+                            mintedToken = await gvsMintTask.value
+                        } else if !Settings.visitorData.isEmpty {
+                            mintedToken = await PoTokenGenerator.shared
+                                .cachedToken(
+                                    identifier: Settings.visitorData)
+                        }
+                    }
+                    if let token = mintedToken {
                         resolution.candidates[resolution.candidates.count - 1]
                             .gvsPoToken = token
                         for index in resolution.hdrCandidates.indices
@@ -340,7 +356,13 @@ enum InnerTube {
         if Settings.poTokenEnabled, !Settings.visitorData.isEmpty {
             let visitorData = Settings.visitorData
             gvsMintTask = Task {
-                await PoTokenGenerator.shared.mintQuick(identifier: visitorData)
+                // BotGuard初期化は数秒かかることがある。
+                // 1秒で諦めるとHDR／2160p取得に必要な
+                // GVS PO Tokenが付かないため長めに待つ
+                // （playerリクエストと並行。待つかどうかは
+                // 候補が揃った時点で決める）
+                await PoTokenGenerator.shared.mintQuick(
+                    identifier: visitorData, timeoutSeconds: 10)
             }
         }
         await runWave(wave1, collectInfo: true, poToken: contentPoToken)
