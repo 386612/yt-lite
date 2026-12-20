@@ -55,6 +55,43 @@ extension EnvironmentValues {
     }
 }
 
+/// Liquid Glassの透明感設定（Settings.liquidGlassTransparencyKey
+/// の値）。デザイン設定と同じくYTLiteAppの@AppStorageから
+/// Environmentで配り、設定画面で変えたら即時反映させる
+private struct YTLiquidGlassTransparencyKey: EnvironmentKey {
+    static let defaultValue = "standard"
+}
+
+extension EnvironmentValues {
+    var ytLiquidGlassTransparency: String {
+        get { self[YTLiquidGlassTransparencyKey.self] }
+        set { self[YTLiquidGlassTransparencyKey.self] = newValue }
+    }
+}
+
+#if compiler(>=6.2)
+/// 透明感設定からガラス素材を作る。未知の値は従来の
+/// regular＋黒0.3 tintに戻す
+@available(iOS 26.0, *)
+private func ytGlass(transparency: String,
+                     interactive: Bool = false) -> Glass {
+    let glass: Glass
+    switch transparency {
+    case "black015":
+        glass = .regular.tint(.black.opacity(0.15))
+    case "black01":
+        glass = .regular.tint(.black.opacity(0.1))
+    case "none":
+        glass = .regular
+    case "clear":
+        glass = .clear
+    default:
+        glass = .regular.tint(.black.opacity(0.3))
+    }
+    return interactive ? glass.interactive() : glass
+}
+#endif
+
 /// 動画ページ側の自前スタック（RoutePage）の中かどうか。
 /// 自前スタックではRoutePage自身がタイトルバー＋戻るボタンを
 /// 持つため、各ページ側で戻るボタンを二重に出さないための印
@@ -227,6 +264,8 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     var size: CGFloat
     var fallback: Color?
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytLiquidGlassTransparency)
+    private var transparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -236,7 +275,8 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
                 Color.clear
                     .frame(width: size, height: size)
                     .glassEffect(
-                        .regular.tint(.black.opacity(0.3)).interactive(),
+                        ytGlass(transparency: transparency,
+                                interactive: true),
                         in: Circle())
             }
         } else if let fallback {
@@ -279,19 +319,17 @@ private struct YTGlassCircleModifier: ViewModifier {
     var interactive: Bool
     var fallback: Color
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytLiquidGlassTransparency)
+    private var transparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
-            if interactive {
-                content.glassEffect(
-                    .regular.tint(.black.opacity(0.3)).interactive(),
-                    in: Circle())
-            } else {
-                content.glassEffect(
-                    .regular.tint(.black.opacity(0.3)), in: Circle())
-            }
+            content.glassEffect(
+                ytGlass(transparency: transparency,
+                        interactive: interactive),
+                in: Circle())
         } else {
             content.background(fallback).clipShape(Circle())
         }
@@ -304,13 +342,16 @@ private struct YTGlassCircleModifier: ViewModifier {
 private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytLiquidGlassTransparency)
+    private var transparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(.black.opacity(0.3)),
-                                in: Capsule())
+            content.glassEffect(
+                ytGlass(transparency: transparency),
+                in: Capsule())
         } else {
             content.background(fallback).clipShape(Capsule())
         }
@@ -324,13 +365,15 @@ private struct YTGlassRoundedModifier: ViewModifier {
     var radius: CGFloat
     var fallback: Color
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytLiquidGlassTransparency)
+    private var transparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
-                .regular.tint(.black.opacity(0.3)),
+                ytGlass(transparency: transparency),
                 in: RoundedRectangle(cornerRadius: radius))
         } else {
             content.background(fallback).cornerRadius(radius)

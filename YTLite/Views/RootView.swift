@@ -25,7 +25,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     /// 自前従来型タブバーの実測高さ（ショート画面の下端余白に使う）
-    @State private var classicTabBarHeight: CGFloat = 51
+    @State private var classicTabBarHeight: CGFloat = 42
 
     /// iOS 26で既存デザインの時だけ、システムの浮遊カプセル型
     /// タブバーを隠して自前の従来型タブバーに替える。
@@ -167,12 +167,12 @@ struct RootView: View {
                             tabSelection.wrappedValue = index
                         }
                     } label: {
-                        VStack(spacing: 2) {
+                        VStack(spacing: 1) {
                             Image(systemName: item.icon)
                                 .font(.system(size: !musicMode
                                                && index == 2
-                                               ? 28 : 20))
-                                .frame(height: 28)
+                                               ? 24 : 19))
+                                .frame(height: 24)
                             if !item.label.isEmpty {
                                 Text(item.label)
                                     .font(.system(size: 10))
@@ -192,8 +192,8 @@ struct RootView: View {
                         .animation(.easeInOut(duration: 0.2),
                                    value: selected)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 6)
-                        .padding(.bottom, 2)
+                        .padding(.top, 4)
+                        .padding(.bottom, 1)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -310,7 +310,11 @@ struct RootView: View {
     private func tabLabel(_ title: String,
                           icon: String) -> some View {
         if isLiquidGlassTabBar {
+            // アイコンを小さくして浮遊カプセルの高さを詰める
+            // （＋だけ少し大きく残す）。カプセル自体の高さは
+            // システム側で決まるため、実際に細くなるかは実機次第
             Image(systemName: icon)
+                .font(.system(size: title.isEmpty ? 22 : 17))
                 .accessibilityLabel(title.isEmpty ? L("作成") : title)
         } else {
             Label(title, systemImage: icon)
@@ -504,7 +508,8 @@ struct RootView: View {
                         }
                     }
                     .padding(.trailing, 10)
-                    .padding(.bottom, 58) // タブバーの上
+                    .padding(.bottom, showClassicBar
+                             ? classicTabBarHeight + 7 : 58) // タブバーの上
                     // 差し替え直前（miniRevealed）から先に表示して
                     // 動画ページ側プレーヤーに重ねる。差し替えと同時に
                     // 出すと初回フレーム待ちで黒く点滅する。

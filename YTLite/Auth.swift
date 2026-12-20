@@ -15,14 +15,24 @@ enum Auth {
     @discardableResult
     static func applyAsync(to request: inout URLRequest,
                            forceRefresh: Bool = false) async -> Bool {
-        if let token = await OAuth.ensureValidToken(
-            forceRefresh: forceRefresh) {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
-            request.setValue(origin, forHTTPHeaderField: "X-Origin")
+        if await applyOAuth(to: &request, forceRefresh: forceRefresh) {
             return true
         }
         return applyCookie(to: &request)
+    }
+
+    /// OAuth Bearerだけを付ける（Cookieへ落とさない）。
+    /// tracking URLを返した応答の認証方式と送信時の認証を
+    /// 一致させる必要がある経路用（サーバー履歴）
+    @discardableResult
+    static func applyOAuth(to request: inout URLRequest,
+                           forceRefresh: Bool = false) async -> Bool {
+        guard let token = await OAuth.ensureValidToken(
+            forceRefresh: forceRefresh) else { return false }
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+        request.setValue(origin, forHTTPHeaderField: "X-Origin")
+        return true
     }
 
     /// Cookie文字列からSAPISIDを取り出してSAPISIDHASH認証を付ける。

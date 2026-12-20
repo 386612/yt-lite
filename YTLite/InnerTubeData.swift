@@ -2048,12 +2048,14 @@ extension InnerTubeData {
                                 forceWebAuth: true)) != nil
     }
 
-    func account() async -> AccountInfo? {
+    func account(forceRefresh: Bool = false) async -> AccountInfo? {
         guard Settings.isLoggedIn else { return nil }
         var debug: [String] = []
-        // 1) account_menu（TV文脈認証）
+        // 1) account_menu（TV文脈認証）。応答キャッシュは
+        // 600秒あるため、プル更新時はforceRefreshで取り直す
         if let json = try? await post("account/account_menu", body: [:],
-                                      authenticated: true) {
+                                      authenticated: true,
+                                      forceRefresh: forceRefresh) {
             let info = ITParse.account(in: json)
             debug.append(Lf("menu: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
                          + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
@@ -2064,7 +2066,8 @@ extension InnerTubeData {
             }
             // 名前だけ取れた場合は guide でアイコンを補う
             if let info {
-                if let guideInfo = await accountFromGuide(debug: &debug),
+                if let guideInfo = await accountFromGuide(
+                    debug: &debug, forceRefresh: forceRefresh),
                    guideInfo.avatarURL != nil {
                     Settings.accountDebug = debug.joined(separator: " / ")
                     return AccountInfo(name: info.name,
@@ -2078,7 +2081,8 @@ extension InnerTubeData {
             debug.append(L("menu: 取得失敗"))
         }
         // 2) guide（認証あり）
-        if let info = await accountFromGuide(debug: &debug) {
+        if let info = await accountFromGuide(debug: &debug,
+                                             forceRefresh: forceRefresh) {
             Settings.accountDebug = debug.joined(separator: " / ")
             return info
         }
@@ -2086,8 +2090,10 @@ extension InnerTubeData {
         return nil
     }
 
-    private func accountFromGuide(debug: inout [String]) async -> AccountInfo? {
-        guard let json = try? await post("guide", body: [:], authenticated: true) else {
+    private func accountFromGuide(debug: inout [String],
+                                  forceRefresh: Bool = false) async -> AccountInfo? {
+        guard let json = try? await post("guide", body: [:], authenticated: true,
+                                         forceRefresh: forceRefresh) else {
             debug.append(L("guide: 取得失敗"))
             return nil
         }
@@ -2304,6 +2310,7 @@ extension ITParse {
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /
+    /// compactPlaylistRenderer（MWEBのチャンネル再生リストタブ）/
     /// lockup / TV文脈の tileRenderer）
     static func playlists(in json: JDict) -> [PlaylistItem] {
         var result: [PlaylistItem] = []
@@ -2413,7 +2420,11 @@ extension ITParse {
             return countPhrase(in: parts.joined(separator: " "))
         }
         walk(json) { d in
-            for key in ["gridPlaylistRenderer", "playlistRenderer"] {
+            // チャンネル取得はMWEB文脈のため、再生リストタブは
+            // compactPlaylistRendererで返る（VM実測2026-12-21）。
+            // これを拾えず全チャンネルで空になっていた
+            for key in ["gridPlaylistRenderer", "playlistRenderer",
+                        "compactPlaylistRenderer"] {
                 guard let r = dict(d[key]),
                       let rawID = string(r["playlistId"]) else { continue }
                 let numericCount = (r["videoCount"] as? Int)
@@ -2421,9 +2432,11 @@ extension ITParse {
                 add(PlaylistItem(
                     id: normalized(rawID),
                     title: text(r["title"]) ?? "",
+                    // compact形式のShortTextは数字だけ（「42」）で
+                    // 単位が無いため、単位付きのvideoCountTextを先に見る
                     videoCountText: countPhrase(
-                        in: text(r["videoCountShortText"]))
-                        ?? countPhrase(in: text(r["videoCountText"]))
+                        in: text(r["videoCountText"]))
+                        ?? countPhrase(in: text(r["videoCountShortText"]))
                         ?? countPhrase(in: numericCount)
                         ?? badgeCountText(in: r["thumbnailOverlays"]),
                     thumbnailURL: imageURL(r["thumbnail"])

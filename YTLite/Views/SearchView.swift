@@ -19,6 +19,10 @@ struct SearchView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var hasSearched = false
+    /// 初回表示だけ入力欄へフォーカスする。別タブへ移動して
+    /// 戻るとonAppearが再度来るため、そのたびにキーボードが
+    /// 検索結果の上へ出てこないようにする
+    @State private var didAutoFocus = false
     @FocusState private var fieldFocused: Bool
 
     private let api = InnerTubeData()
@@ -111,7 +115,12 @@ struct SearchView: View {
             YTColor.background
                 .ignoresSafeArea()
         }
-        .onAppear { fieldFocused = true }
+        .onAppear {
+            if !didAutoFocus {
+                didAutoFocus = true
+                fieldFocused = true
+            }
+        }
     }
 
     private var searchBar: some View {
@@ -189,25 +198,32 @@ struct SearchView: View {
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 14) {
+                    // ホームと同じ大カード（サムネイル全幅16:9）。
+                    // カード全体へonTapGesture/contentShapeを付けると
+                    // 中の「…」メニューやアバターが反応しなくなるため、
+                    // 開く操作はVideoCardView側のサムネイル／情報行
+                    // ボタンに任せ、ここでは外側に判定を足さない。
+                    // サムネイル判定は表示枠（16:9）に一致済み
+                    LazyVStack(spacing: 6) {
                         ForEach(results) { video in
-                            VideoRowView(video: video)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    close()
-                                    session.open(video)
+                            VideoCardView(video: video,
+                                          onVideoTap: {
+                                              close()
+                                              session.open(video)
+                                          }) { channelID in
+                                close()
+                                path.append(.channel(channelID))
+                            }
+                            .onAppear {
+                                if video.id == results.last?.id {
+                                    Task { await loadMore() }
                                 }
-                                .onAppear {
-                                    if video.id == results.last?.id {
-                                        Task { await loadMore() }
-                                    }
-                                }
+                            }
                         }
                         if isLoadingMore {
                             ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                         }
                     }
-                    .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
             }

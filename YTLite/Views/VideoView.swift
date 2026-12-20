@@ -954,41 +954,50 @@ struct VideoView: View {
     @ViewBuilder
     private var upNextBlock: some View {
         if upNext.isEmpty, detailLoading {
-            // 動画一覧のスケルトン（VideoRowViewと同じ寸法で、
+            // 動画一覧のスケルトン（大カードと同じ寸法で、
             // 取得完了時のレイアウト跳ねを小さくする）
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(0..<3, id: \.self) { _ in
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 8)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Rectangle()
                             .fill(YTColor.placeholder)
-                            .frame(width: 160, height: 90)
-                        VStack(alignment: .leading, spacing: 6) {
-                            RoundedRectangle(cornerRadius: 4)
+                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        HStack(alignment: .top, spacing: 12) {
+                            Circle()
                                 .fill(YTColor.placeholder)
-                                .frame(height: 14)
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(YTColor.placeholder)
-                                .frame(width: 120, height: 14)
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(YTColor.placeholder)
-                                .frame(width: 90, height: 11)
+                                .frame(width: 36, height: 36)
+                            VStack(alignment: .leading, spacing: 6) {
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(YTColor.placeholder)
+                                    .frame(height: 14)
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(YTColor.placeholder)
+                                    .frame(width: 120, height: 11)
+                            }
+                            .padding(.top, 2)
+                            Spacer(minLength: 0)
                         }
-                        .padding(.top, 2)
-                        Spacer(minLength: 0)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                     }
                 }
             }
-            .padding(.horizontal, 12)
             .padding(.top, 10)
         } else if !upNext.isEmpty {
-            VStack(alignment: .leading, spacing: 14) {
+            // ホームと同じ大カード（サムネイル全幅16:9）。
+            // カード全体へonTapGesture/contentShapeを付けると
+            // 中の「…」メニューやアバターが反応しなくなるため、
+            // 開く操作はVideoCardView側のサムネイル／情報行
+            // ボタンに任せ、ここでは外側に判定を足さない。
+            // サムネイル判定は表示枠（16:9）に一致済み
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(upNext) { next in
-                    VideoRowView(video: next)
-                        .contentShape(Rectangle())
-                        .onTapGesture { session.open(next) }
+                    VideoCardView(video: next,
+                                  onVideoTap: { session.open(next) }) { channelID in
+                        path.append(.channel(channelID))
+                    }
                 }
             }
-            .padding(.horizontal, 12)
             .padding(.top, 10)
         }
     }

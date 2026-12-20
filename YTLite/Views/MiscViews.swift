@@ -1306,6 +1306,10 @@ struct MyPageView: View {
                     }
                 }
             }
+            // プル更新。アカウント（名前・アイコン）・履歴
+            // プレビュー・自分の再生リスト一覧を取り直す。
+            // 後で見る等の固定行は開いた先で取得するので対象外
+            .refreshable { await loadAccount(forceRefresh: true) }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)
@@ -1631,25 +1635,35 @@ struct MyPageView: View {
         }
     }
 
-    private func loadAccount() async {
+    private func loadAccount(forceRefresh: Bool = false) async {
         if Settings.isLoggedIn {
             if historyPreview.isEmpty { historyLoading = true }
             if myPlaylists.isEmpty { playlistsLoading = true }
         }
         // アカウント・自分の再生リストは並行取得（直列だと
-        // マイページ表示がその分遅れる）
-        async let accountTask = api.account()
-        async let playlistsTask = api.myPlaylists()
-        account = await accountTask
+        // マイページ表示がその分遅れる）。プル更新時は
+        // 応答キャッシュを読まず取り直す
+        async let accountTask = api.account(forceRefresh: forceRefresh)
+        async let playlistsTask = api.myPlaylists(forceRefresh: forceRefresh)
+        // 取得失敗時は既存表示を消さない（プル更新で一瞬
+        // ゲスト表示・空一覧に戻らないように）。未ログイン時は
+        // account()がnil・myPlaylists()が空を返すのでそのまま反映
+        if let fetched = await accountTask {
+            account = fetched
+        } else if !Settings.isLoggedIn {
+            account = nil
+        }
         if Settings.isLoggedIn {
-            if let page = try? await api.history() {
+            if let page = try? await api.history(forceRefresh: forceRefresh) {
                 historyPreview = Array(page.videos.prefix(10))
             }
         } else {
             historyPreview = []
         }
         historyLoading = false
-        myPlaylists = (await playlistsTask) ?? []
+        if let fetched = await playlistsTask {
+            myPlaylists = fetched
+        }
         playlistsLoading = false
     }
 }
@@ -1688,14 +1702,14 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.liquidGlassTransparencyKey)
+    private var liquidGlassTransparency = "standard"
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
-    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
-    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = "ja"
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -1810,6 +1824,7 @@ struct SettingsSheetView: View {
             dearrowSponsorSection
         }
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
+        .animation(.easeInOut(duration: 0.2), value: liquidGlass)
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
@@ -2044,6 +2059,16 @@ struct SettingsSheetView: View {
                 Text("Liquid Glass").tag(true)
                 Text(verbatim: L("既存")).tag(false)
             }
+            if liquidGlass {
+                Picker(LK("Liquid Glass透明感"),
+                       selection: $liquidGlassTransparency) {
+                    Text(verbatim: L("標準（黒0.3）")).tag("standard")
+                    Text(verbatim: L("黒0.15")).tag("black015")
+                    Text(verbatim: L("黒0.1")).tag("black01")
+                    Text(verbatim: L("tintなし")).tag("none")
+                    Text("clear").tag("clear")
+                }
+            }
             Picker(LK("フィード密度"), selection: $feedDensity) {
                 Text(verbatim: L("標準")).tag("standard")
                 Text(verbatim: L("コンパクト")).tag("compact")
@@ -2088,8 +2113,6 @@ struct SettingsSheetView: View {
                 Text(appIconError)
                     .font(.caption).foregroundColor(.gray)
             }
-            Toggle(LK("再生回数"), isOn: $showViewCount)
-            Toggle(LK("投稿日"), isOn: $showPublishedDate)
             Picker(LK("言語"), selection: $appLanguage) {
                 Text(verbatim: L("日本語")).tag("ja")
                 Text("English").tag("en")

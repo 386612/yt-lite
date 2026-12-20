@@ -923,17 +923,32 @@ final class PlayerController: ObservableObject {
     /// 初回フレーム後に少し置いて再生開始の記録を送る。
     /// 誤タップやショートの高速スワイプで一瞬映っただけの動画まで
     /// 履歴に載せないため、2秒経っても同じ動画で位置が進んで
-    /// いる場合だけ送る
+    /// いる場合だけ送る。解決応答がゲスト（通常のVISIONOS）の
+    /// trackingはアカウントに束縛されておらず履歴に残らない
+    /// ため、2秒確認後に認証付きplayer応答のtrackingを取り直して
+    /// 差し替える（取れなければゲスト分で従来通り送る）。
+    /// 取り直しは裏で行い、再生開始は止めない
     private func scheduleWatchHistoryReport(videoID: String) {
-        guard tracking != nil, !trackingReported else { return }
+        // ローカルファイル再生は従来通りサーバー履歴に送らない
+        guard !trackingReported, currentFileURL == nil else { return }
         trackingTask?.cancel()
         trackingTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled,
                   self.currentVideoID == videoID,
                   !self.trackingReported,
-                  let tracking = self.tracking,
                   self.currentTime >= 1 || self.isPlaying else { return }
+            var effective = self.tracking
+            if effective?.isAuthenticated != true,
+               let fetched = await InnerTube.authenticatedTracking(
+                   videoID: videoID) {
+                effective = fetched
+            }
+            guard !Task.isCancelled,
+                  self.currentVideoID == videoID,
+                  !self.trackingReported,
+                  let tracking = effective else { return }
+            self.tracking = tracking
             self.trackingReported = true
             self.lastWatchtimeReportAt = Date()
             self.lastWatchtimePosition = self.currentTime
@@ -1190,8 +1205,9 @@ final class PlayerController: ObservableObject {
                 premiereDate = info.premiereDate
                 isUpcoming = info.isUpcoming
             }
-            // 視聴記録用URLは解決応答からそのまま使う
-            // （追加のplayerリクエストは出さない）
+            // 視聴記録用URLはまず解決応答のものを持つ。
+            // ゲスト応答分は再生開始後に認証付き応答のものへ
+            // 差し替える（scheduleWatchHistoryReport参照）
             tracking = resolution.tracking
             trackingCPN = InnerTube.makeCPN()
             let urls = resolution.candidates
@@ -5807,6 +5823,10 @@ struct PlayerView: View {
                             .padding(8)
                     }
                 }
+                // fillではみ出した画像の当たり判定を表示枠に一致させる
+                // （大カードのサムネイルと同じ扱い）
+                .clipped()
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 

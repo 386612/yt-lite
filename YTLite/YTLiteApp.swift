@@ -85,6 +85,8 @@ struct YTLiteApp: App {
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.liquidGlassTransparencyKey)
+    private var liquidGlassTransparency = "standard"
     @AppStorage(Settings.appLanguageKey) private var appLanguage = "ja"
     @Environment(\.scenePhase) private var scenePhase
 
@@ -92,6 +94,8 @@ struct YTLiteApp: App {
         WindowGroup {
             RootView()
                 .environment(\.ytLiquidGlass, liquidGlass)
+                .environment(\.ytLiquidGlassTransparency,
+                             liquidGlassTransparency)
                 // 表示言語に合わせて日付・数値書式も切り替える。
                 // UI文字列自体はL10n辞書で切り替わる
                 .environment(\.locale,

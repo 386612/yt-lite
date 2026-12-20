@@ -154,6 +154,15 @@ enum Settings {
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
 
+    /// Liquid Glassの透明感（"standard"=regular＋黒0.3 tint、
+    /// "black015"=黒0.15、"black01"=黒0.1、"none"=regularで
+    /// tintなし、"clear"=clear。デフォルトは従来のstandard。
+    /// 適用先はアプリが自前で敷くガラス（ボタン・ピル等）だけで、
+    /// システムのタブバー／ツールバー／シートのガラスは
+    /// APIで透明感を変えられないため対象外）
+    static let liquidGlassTransparencyKey =
+        "ytlite.liquidGlassTransparency"
+
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
 
@@ -164,8 +173,8 @@ enum Settings {
     }
 
     /// サーバー履歴への記録（デフォルトON）。再生自体はVISIONOS
-    /// ゲストのままでも、ログイン認証付きの視聴記録
-    /// （videostats）を送ってYouTube側の履歴に残す。
+    /// ゲストのままで、視聴記録（videostats）だけ認証付き
+    /// player応答のtrackingで送ってYouTube側の履歴に残す。
     /// 未ログイン時と履歴一時停止中は送らない
     static var serverHistoryEnabled: Bool {
         get {
@@ -370,12 +379,6 @@ enum Settings {
     /// 開閉する（移動レイヤーを出さない分軽い）
     static let musicArtworkAnimationKey =
         "ytlite.musicArtworkAnimation"
-
-    /// カードに再生回数を表示（デフォルトON）
-    static let showViewCountKey = "ytlite.showViewCount"
-
-    /// カードに投稿日を表示（デフォルトON）
-    static let showPublishedDateKey = "ytlite.showPublishedDate"
 
     /// アプリ全体の表示言語（"ja" / "en"、デフォルト日本語）。
     /// 設定→表示で変更できる。UI文字列はL10n.swiftの辞書で

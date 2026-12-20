@@ -5,8 +5,6 @@ struct VideoCardView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
-    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
-    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     private var compact: Bool { feedDensity == "compact" }
     var onVideoTap: (() -> Void)? = nil
     var onChannelTap: ((String) -> Void)? = nil
@@ -180,20 +178,17 @@ struct VideoCardView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if showViewCount,
-           let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if showPublishedDate,
-           let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
+        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }
 
-/// 一覧の横型カード（検索結果・関連動画用）
+/// 一覧の横型カード（履歴・再生リスト等の小カード用。
+/// 検索結果・関連動画はホームと同じ大カードVideoCardView）
 struct VideoRowView: View {
     let video: VideoItem
     @EnvironmentObject private var session: PlaybackSession
-    @AppStorage(Settings.showViewCountKey) private var showViewCount = true
-    @AppStorage(Settings.showPublishedDateKey) private var showPublishedDate = true
     @State private var dearrowTitle: String?
     @State private var dearrowThumbnail: URL?
 
@@ -266,10 +261,8 @@ struct VideoRowView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
-        if showViewCount,
-           let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if showPublishedDate,
-           let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
+        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
+        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: " • ")
     }
 }

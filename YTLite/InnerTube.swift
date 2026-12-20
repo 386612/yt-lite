@@ -109,12 +109,21 @@ enum InnerTube {
     }
 
     /// 視聴記録（サーバー履歴）送信用のURL。player応答の
-    /// playbackTrackingから取る。再生候補がVISIONOSゲストでも、
-    /// このURLへログイン認証付きでGETするとアカウントの
-    /// 履歴に残る（yt-dlp --mark-watched / Playletと同じ方式）
+    /// playbackTrackingから取る。URL内のvm等は応答を返した
+    /// セッションに束縛されるため、VISIONOSゲスト応答のURLへ
+    /// 後からログイン認証を付けてもアカウントの履歴には
+    /// 残らなかった（実機報告2026-12-21、ローカル履歴のみ）。
+    /// yt-dlp --mark-watched / Playlet / BoomTubeはいずれも
+    /// 認証付きplayer応答のtrackingを使う。再生候補が
+    /// ゲストの場合は、再生開始後に認証付き応答を取り直して
+    /// 差し替える（authenticatedTracking参照）
     struct PlaybackTracking {
         var playbackURL: URL? = nil
         var watchtimeURL: URL? = nil
+        /// このURLを返したplayer応答の認証方式。
+        /// 送信時の認証・クライアント文脈をこれに合わせる
+        var auth: PlayerAuth = .guest
+        var isAuthenticated: Bool { auth != .guest }
     }
 
     struct PlaybackResolution {
@@ -257,10 +266,12 @@ enum InnerTube {
                 if tried.contains(key) { continue }
                 tried.insert(key)
                 do {
-                    let (json, diag) = try await fetchPlayerJSON(
-                        videoID: videoID, client: pair.0, auth: pair.1,
-                        poToken: effectivePoToken,
-                        minInterval: isPrefetch ? 2.0 : 0.3)
+                    let (json, diag, authApplied) =
+                        try await fetchPlayerJSON(
+                            videoID: videoID, client: pair.0,
+                            auth: pair.1,
+                            poToken: effectivePoToken,
+                            minInterval: isPrefetch ? 2.0 : 0.3)
                     let stream = try streamURL(from: json, diag: diag,
                                                audioOnly: audioOnly)
                     // playabilityStatus が OK の候補だけ採用する
@@ -280,7 +291,11 @@ enum InnerTube {
                         resolution.info = parsePlaybackInfo(json)
                     }
                     if resolution.tracking == nil {
-                        resolution.tracking = parsePlaybackTracking(json)
+                        // 認証を付けられなかった応答はゲスト扱い。
+                        // ゲストtrackingは再生開始後に認証付き
+                        // 応答のものへ差し替える
+                        resolution.tracking = parsePlaybackTracking(
+                            json, auth: authApplied ? pair.1 : .guest)
                     }
                     if !audioOnly, resolution.hdrCandidates.isEmpty {
                         resolution.hdrCandidates = hdrCandidates(
@@ -444,8 +459,9 @@ enum InnerTube {
         return resolution
     }
 
-    /// playerリクエストの認証方式
-    private enum PlayerAuth {
+    /// playerリクエストの認証方式。
+    /// PlaybackTrackingが保持するためprivateにしない
+    enum PlayerAuth {
         case guest
         case oauth
         case cookie
@@ -551,7 +567,7 @@ enum InnerTube {
         for (client, auth) in attempts {
             let poToken = (client == .visionOS && auth == .guest)
                 ? tokens.content : nil
-            guard let (json, _) = try? await fetchPlayerJSON(
+            guard let (json, _, _) = try? await fetchPlayerJSON(
                 videoID: videoID, client: client, auth: auth,
                 poToken: poToken),
                   isPlayable(json),
@@ -596,7 +612,7 @@ enum InnerTube {
         async -> AdaptiveDownload? {
         if cooldownRemainingMinutes > 0 { return nil }
         let tokens = await downloadPoTokens(videoID: videoID)
-        guard let (json, _) = try? await fetchPlayerJSON(
+        guard let (json, _, _) = try? await fetchPlayerJSON(
             videoID: videoID, client: .visionOS, auth: .guest,
             poToken: tokens.content),
               isPlayable(json),
@@ -783,7 +799,8 @@ enum InnerTube {
     // MARK: - 視聴記録（サーバー履歴）
 
     private static func parsePlaybackTracking(
-        _ json: [String: Any]) -> PlaybackTracking? {
+        _ json: [String: Any],
+        auth: PlayerAuth = .guest) -> PlaybackTracking? {
         guard let tracking = json["playbackTracking"] as? [String: Any]
         else { return nil }
         func baseURL(_ key: String) -> URL? {
@@ -793,16 +810,50 @@ enum InnerTube {
         }
         let result = PlaybackTracking(
             playbackURL: baseURL("videostatsPlaybackUrl"),
-            watchtimeURL: baseURL("videostatsWatchtimeUrl"))
+            watchtimeURL: baseURL("videostatsWatchtimeUrl"),
+            auth: auth)
         return result.playbackURL == nil && result.watchtimeURL == nil
             ? nil : result
     }
 
+    /// サーバー履歴用のtrackingを認証付きplayer応答から取る。
+    /// 再生自体はVISIONOSゲストのままで、履歴送信だけ
+    /// アカウント束縛のURLを使う（BoomTube方式）。
+    /// Cookie（WEB文脈）を優先し、取れなければOAuth（TV文脈）。
+    /// 再生開始後（2秒視聴確認後）に裏で1回だけ呼ぶ想定で、
+    /// 再生開始は止めない。botクールダウン中は叩かない
+    static func authenticatedTracking(
+        videoID: String) async -> PlaybackTracking? {
+        guard Settings.serverHistoryEnabled, !Settings.historyPaused,
+              Settings.isLoggedIn,
+              cooldownRemainingMinutes == 0 else { return nil }
+        var attempts: [(Client, PlayerAuth)] = []
+        if Settings.hasCookies { attempts.append((.web, .cookie)) }
+        if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
+        for (client, auth) in attempts {
+            guard let (json, _, authApplied) =
+                    try? await fetchPlayerJSON(
+                        videoID: videoID, client: client, auth: auth,
+                        minInterval: 2.0),
+                  authApplied else { continue }
+            // LOGIN_REQUIRED等の応答はゲスト同等なので使わない
+            let state = (json["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            guard state == nil || state == "OK" else { continue }
+            if let tracking = parsePlaybackTracking(json, auth: auth),
+               tracking.playbackURL != nil {
+                return tracking
+            }
+        }
+        return nil
+    }
+
     /// 視聴記録を1回送る。isWatchtime=false は再生開始の記録
     /// （履歴に載る）、true は視聴位置の記録（途中までの進捗）。
-    /// 再生候補がVISIONOSゲストでも、ここへログイン認証を付ける
-    /// ことでアカウントの履歴に残す。Cookie認証（WEB文脈）を
-    /// 優先し、無ければデバイスコードのOAuth（TV文脈）を使う。
+    /// 認証・クライアント文脈はtrackingを返した応答に合わせる
+    /// （Cookie応答ならWEB+SAPISIDHASH、OAuth応答なら
+    /// TVHTML5+Bearer）。ゲスト応答のURLしか無い場合は
+    /// 従来通りCookie優先で付ける（残らない場合がある）。
     /// 失敗しても再生には影響させない（呼び出し側は結果を見ない）
     static func reportWatchHistory(tracking: PlaybackTracking,
                                    cpn: String,
@@ -843,19 +894,47 @@ enum InnerTube {
         var request = URLRequest(url: url)
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let usedCookie = Auth.applyCookie(to: &request)
-        if usedCookie {
-            request.setValue(Client.web.userAgent,
-                             forHTTPHeaderField: "User-Agent")
-            // クライアント文脈は認証方式に合わせる。元のURLの
-            // c=VISIONOS のままだと認証と文脈が食い違う
-            appendClientParams(&components, client: .web)
-        } else {
-            guard await Auth.applyAsync(to: &request) else { return }
-            request.setValue(Client.tv.userAgent,
-                             forHTTPHeaderField: "User-Agent")
-            appendClientParams(&components, client: .tv)
+        // 認証方式はtrackingを返した応答に合わせる。
+        // ゲスト応答のURLしか無い場合だけCookie優先で付ける
+        let client: Client
+        switch tracking.auth {
+        case .cookie:
+            guard Auth.applyCookie(to: &request) else { return }
+            client = .web
+        case .oauth:
+            guard await Auth.applyOAuth(to: &request) else { return }
+            client = .tv
+        case .guest:
+            if Auth.applyCookie(to: &request) {
+                client = .web
+            } else if await Auth.applyOAuth(to: &request) {
+                client = .tv
+            } else {
+                return
+            }
         }
+        request.setValue(client.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue(client.clientNameHeader,
+                         forHTTPHeaderField: "X-Youtube-Client-Name")
+        request.setValue(client.clientVersion,
+                         forHTTPHeaderField: "X-Youtube-Client-Version")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        if client == .web {
+            // SAPISIDHASHのoriginと揃える。書き込み系は
+            // Origin不一致で弾かれることがある（InnerTubeDataと
+            // 同じ形。以前はOrigin/Referer無しで送っていた）
+            request.setValue("https://www.youtube.com",
+                             forHTTPHeaderField: "Origin")
+            let docID = items.first { $0.name == "docid" }?.value
+            request.setValue(
+                docID.map { "https://www.youtube.com/watch?v=\($0)" }
+                    ?? "https://www.youtube.com/",
+                forHTTPHeaderField: "Referer")
+        }
+        // クライアント文脈は認証方式に合わせる。元のURLの
+        // c=VISIONOS のままだと認証と文脈が食い違う
+        appendClientParams(&components, client: client)
         if let finalURL = components?.url {
             request.url = finalURL
         }
@@ -875,7 +954,8 @@ enum InnerTube {
         videoID: String, client: Client, auth: PlayerAuth,
         retriedAfterRefresh: Bool = false, poToken: String? = nil,
         minInterval: TimeInterval = 0.8
-    ) async throws -> (json: [String: Any], diag: AttemptDiag) {
+    ) async throws -> (json: [String: Any], diag: AttemptDiag,
+                       authApplied: Bool) {
         var diag = AttemptDiag(label: label(client: client, auth: auth,
                                             poToken: poToken != nil))
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
@@ -980,7 +1060,7 @@ enum InnerTube {
         }
         diag.detail = (diag.detail.isEmpty ? "" : diag.detail + " ")
             + String(format: L("%.2f秒"), Date().timeIntervalSince(fetchStart))
-        return (json, diag)
+        return (json, diag, authApplied)
     }
 
     /// 音声のみ形式の実長（秒）。形式のapproxDurationMsを

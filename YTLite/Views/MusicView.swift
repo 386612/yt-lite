@@ -940,11 +940,11 @@ struct MusicView: View {
 
     /// セーフエリア下端からタブバー上端までの高さ
     /// （再生バー・トーストの位置決め用）。従来型は
-    /// アイコン枠28＋間隔2＋ラベル10pt＋上padding 6・下2で
-    /// 50pt。システム型は浮遊カプセル／従来型とも上端まで
+    /// アイコン枠24＋間隔1＋ラベル10pt＋上padding 4・下1で
+    /// 42pt。システム型は浮遊カプセル／従来型とも上端まで
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
-        useFloatingTabBar ? 44 : 50
+        useFloatingTabBar ? 44 : 42
     }
 
     /// スクロール末尾の余白。システム型はタブバー分の
