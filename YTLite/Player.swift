@@ -97,7 +97,8 @@ final class PlayerController: ObservableObject {
     /// 初回フレーム再生が始まったか（詳細取得を遅らせる判定用）
     @Published private(set) var playbackStarted = false
     @Published var qualities: [InnerTube.QualityOption] = []
-    /// HDR再生が可能か（AV1 HDR形式あり＋端末がHDR表示対応）。
+    /// HDR再生が可能か（AV1 HDR形式、またはVP9 HW対応端末で
+    /// HDR対応動画。端末のHDR表示対応も要る）。
     /// 画質選択のHDRトグルは常時表示し、falseの時は押せない
     @Published private(set) var hdrAvailable = false
     /// HDRトグルの現在値（設定に保存、初期ON）
@@ -105,9 +106,9 @@ final class PlayerController: ObservableObject {
     /// 現在HDR経路で再生中ならその高さ（SDR経路ではnil）
     @Published private(set) var hdrActiveHeight: Int? = nil
     private var hdrCandidates: [InnerTube.StreamCandidate] = []
-    /// 1080p超のSDR候補（AV1+AAC合成）。HLSの1440p/2160p
-    /// variantはVP9のみでAVPlayerが無視しH.264は1080pまで
-    /// しか無いため、2160p等を選んだ時はこの経路で再生する
+    /// 1080p超のSDR候補（AV1+AAC合成）。従来HLSはH.264が
+    /// 1080pまでしか無いため、2160p等を選んだ時はこの経路を
+    /// 先に試し、失敗したらVP9 HLS、従来HLSの順に落とす
     private var sdrHighCandidates: [InnerTube.StreamCandidate] = []
     /// SDR高画質合成が失敗してHLSへ落ちた動画では、画質変更の
     /// たびに再試行しない（画質・HDRトグル操作で解除）
@@ -117,6 +118,10 @@ final class PlayerController: ObservableObject {
     /// HDR経路が失敗してSDRへ落ちた動画では、画質変更の
     /// たびにHDRを再試行しない（トグル操作で解除）
     private var hdrFailed = false
+    /// VP9 HLS経路が失敗して従来HLSへ落ちた動画では、
+    /// 同じ再生で再試行しない（画質・HDRトグル・
+    /// 再読み込みで解除）
+    private var vp9Failed = false
     /// HDR合成アイテム構築の世代（古い構築結果を捨てるため）
     private var hdrBuildGeneration = 0
     /// HDR先読み制限用に再生位置をローダー側へ渡す箱。
@@ -449,6 +454,14 @@ final class PlayerController: ObservableObject {
             let proxyLoader = StreamProxyLoader()
             proxyLoader.userAgent = attempt.candidate.userAgent
             proxyLoader.gvsPoToken = attempt.candidate.gvsPoToken
+            // VP9候補はマスターの絞り込みが要るため、
+            // 選択条件をローダーへ渡す（通常候補ではnil）
+            if let vp9HDR = attempt.candidate.vp9HLSHDR {
+                proxyLoader.vp9Selection =
+                    StreamProxyLoader.VP9Selection(
+                        hdr: vp9HDR,
+                        maxHeight: attempt.candidate.vp9MaxHeight)
+            }
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
                     self?.lastLoaderStatus = status
@@ -477,8 +490,12 @@ final class PlayerController: ObservableObject {
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         initial: Bool = false
     ) -> (AVPlayerItem, StreamProxyLoader?) {
-        let (asset, loader) = makeAsset(url: attempt.candidate.url,
-                                        attempt: attempt)
+        // VP9候補は直接取得だとマスターを絞り込めず
+        // AVPlayerがVP9 variantを選ばないため、必ず
+        // プロキシローダー経由にする
+        let (asset, loader) = makeAsset(
+            url: attempt.candidate.url, attempt: attempt,
+            forceProxy: attempt.candidate.isVP9HLS)
         let item = AVPlayerItem(asset: asset)
         // 音声のみ形式は長さ2倍誤認で後半が無音再生になる
         // ため、実長で終端を切る（実長の僅かな切り捨てで
@@ -493,7 +510,8 @@ final class PlayerController: ObservableObject {
         // 長くして安定させる。1秒まで縮めた回は開始が悪化した
         // （2.7秒→3.38秒）ため3秒へ戻す
         item.preferredForwardBufferDuration = 3
-        applyQuality(to: item, initial: initial)
+        applyQuality(to: item, initial: initial,
+                     candidate: attempt.candidate)
         return (item, loader)
     }
 
@@ -993,6 +1011,7 @@ final class PlayerController: ObservableObject {
         hdrEnabled = Settings.hdrPlayback
         hdrActiveHeight = nil
         hdrFailed = false
+        vp9Failed = false
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -1026,7 +1045,6 @@ final class PlayerController: ObservableObject {
             candidates = resolution.candidates
             hdrCandidates = resolution.hdrCandidates
             sdrHighCandidates = resolution.sdrHighCandidates
-            hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
             attempts = standbyAttempts
             candidateIndex = 0
             pendingResumeTime = resumeOverride ?? 0
@@ -1038,6 +1056,9 @@ final class PlayerController: ObservableObject {
                 premiereDate = info.premiereDate
                 isUpcoming = info.isUpcoming
             }
+            // VP9 HDR可否はqualitiesのHDR対応で判定するため、
+            // qualitiesを入れた後に判定する
+            hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
             tracking = resolution.tracking
             trackingCPN = InnerTube.makeCPN()
             currentAttemptProxied = attempt.proxied
@@ -1207,9 +1228,14 @@ final class PlayerController: ObservableObject {
         // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
         // 候補側で実長が取れなければ曲情報側の値を使う
         // 合成候補のうちHDR（hdrLabelあり）だけHDR再生として
-        // 表示する。SDR高画質合成はHDR表示にしない
+        // 表示する。SDR高画質合成はHDR表示にしない。
+        // VP9 HLSのHDR variant経路もHDR再生として表示する
+        // （高さは上限値で、実際のvariant高さは統計の
+        // 解像度側に出る）
         hdrActiveHeight = attempt.candidate.hdrLabel != nil
-            ? attempt.candidate.hdrHeight : nil
+            ? attempt.candidate.hdrHeight
+            : (attempt.candidate.vp9HLSHDR == true
+                ? attempt.candidate.vp9MaxHeight : nil)
         compositionActiveHeight = attempt.candidate.hdrHeight
         expectedDuration = attempt.candidate.audioOnlyFormat
             ? (attempt.candidate.expectedDuration
@@ -1287,10 +1313,18 @@ final class PlayerController: ObservableObject {
     private func advanceAfterFailure(
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int, reason: String = "") {
-        if attempt.candidate.hdrHeight != nil {
+        if attempt.candidate.hdrHeight != nil
+            || attempt.candidate.isVP9HLS {
             compositionFailureStatus = [reason, lastLoaderStatus]
                 .filter { !$0.isEmpty }
                 .joined(separator: " / ")
+        }
+        // VP9 HLSが失敗したら覚えて、従来HLSへ落とす
+        // （同じ再生でVP9を繰り返し試さない）
+        if attempt.candidate.isVP9HLS,
+           !attempts.dropFirst(candidateIndex + 1).contains(
+               where: { $0.candidate.isVP9HLS }) {
+            vp9Failed = true
         }
         // 合成候補は直接／中継とも常にプロキシローダー経由
         // （先読み制限のため）なので、その失敗を「直接取得が
@@ -1378,7 +1412,13 @@ final class PlayerController: ObservableObject {
         // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
         // 最初の読み込みなら表示しない（refreshBuffering側で判定）
         refreshBuffering()
-        if attempt.candidate.hdrHeight != nil {
+        // VP9 HLSも、readyになってもデコードできず位置が
+        // 進まない形があり得るため同じ監視を付ける
+        // （取得量での真っ暗判定は合成経路だけ。HLSは
+        // 先読みキャッシュから渡される分が取得量に
+        // 数えられず、正常再生を落とし得るため）
+        if attempt.candidate.hdrHeight != nil
+            || attempt.candidate.isVP9HLS {
             startCompositionStallWatchdog(
                 item: item, attempt: attempt,
                 autoplay: autoplay, generation: generation)
@@ -1394,11 +1434,13 @@ final class PlayerController: ObservableObject {
         // 音声両トラックの初回取得が揃うまでreadyにならず、
         // 先読み制限の詰まり回避（3秒）も挟むため、2.5〜4秒で
         // 切ると準備が間に合わずHLS（1080p止まり）へ落ちる
-        // （2160pを選んでも1080pになる実機報告）。合成だけ
+        // （2160pを選んでも1080pになる実機報告）。合成と
+        // VP9 HLS（高variantの初回セグメントが大きい）は
         // 12秒まで待つ
         Task {
             try? await Task.sleep(
                 nanoseconds: attempt.candidate.hdrHeight != nil
+                    || attempt.candidate.isVP9HLS
                     ? 12_000_000_000
                     : (attempt.proxied
                         ? 4_000_000_000 : 2_500_000_000))
@@ -1455,7 +1497,16 @@ final class PlayerController: ObservableObject {
                   item === self.player.currentItem else { return }
             if self.selectedQualityHeight == nil {
                 item.preferredPeakBitRate = 0
-                item.preferredMaximumResolution = .zero
+                // VP9自動HDRは1080p上限を外さない
+                // （上限無しだと4320p VP9 HDRを掴み得る）
+                if let cap = attempt.candidate.vp9MaxHeight,
+                   attempt.candidate.isVP9HLS {
+                    item.preferredMaximumResolution = CGSize(
+                        width: CGFloat(cap) * 16.0 / 9.0,
+                        height: CGFloat(cap))
+                } else {
+                    item.preferredMaximumResolution = .zero
+                }
             }
             // 合成経路（HDR/SDR高画質）は先読み制限（30秒）と
             // 揃え、ここで戻さない
@@ -1486,6 +1537,9 @@ final class PlayerController: ObservableObject {
                 } else {
                     sdrHighFailed = true
                 }
+            }
+            if attempt.candidate.isVP9HLS {
+                vp9Failed = true
             }
             isLoading = false
             isBuffering = false
@@ -1574,8 +1628,13 @@ final class PlayerController: ObservableObject {
                                     .reduce(Int64(0)) {
                                         $0 + $1.deliveredBytes
                                     }
-                                let starved = loaderBytes
-                                    - loaderBytesBaseline < 131_072
+                                // 取得量判定は合成経路だけ
+                                // （VP9 HLSはキャッシュ渡し分が
+                                // 数えられず誤判定し得る）
+                                let starved =
+                                    attempt.candidate.hdrHeight != nil
+                                    && loaderBytes
+                                        - loaderBytesBaseline < 131_072
                                 if starved,
                                    attemptIndex + 1
                                        < self.attempts.count {
@@ -1623,11 +1682,16 @@ final class PlayerController: ObservableObject {
 
     /// HDRトグルを押せるか。ショート（sponsorBlockEnabled
     /// =false）とMusic（音声のみ）は対象外。端末がHDR表示
-    /// 非対応なら押せない（トグル自体は常時表示）
+    /// 非対応なら押せない（トグル自体は常時表示）。
+    /// AV1 HDR候補が無くても、動画がHDR対応でVP9の
+    /// HWデコードが使える端末では、HLSのVP9.2 HDR
+    /// variant経路があるため押せるようにする
     private func hdrIsAvailable(audioOnly: Bool) -> Bool {
         !audioOnly && sponsorBlockEnabled
-            && !hdrCandidates.isEmpty
             && AVPlayer.eligibleForHDRPlayback
+            && (!hdrCandidates.isEmpty
+                || (VideoDecoderSupport.vp9HardwareSupported
+                    && qualities.contains { $0.isHDRSupported }))
     }
 
     /// 画質選択のビットレート／通信量をHDR形式の値で
@@ -1688,9 +1752,37 @@ final class PlayerController: ObservableObject {
         pickedCompositionCandidates().first
     }
 
+    /// HLSマスターからVP9 variantだけを残して再生する候補。
+    /// 使うのは、HDRオンで動画がHDR対応の時（VP9.2 HDR）と、
+    /// 1080p超を選んだ時（VP9 SDR。従来HLSはH.264が
+    /// 1080pまでしか無く、VP9 variantはAVPlayerが
+    /// 選ばなかった）。自動・1080p以下のSDRでは従来HLSで
+    /// 足りるため使わない。VP9のHWデコードが無い端末、
+    /// ショート、Musicでは使わない
+    private func vp9Candidate() -> InnerTube.StreamCandidate? {
+        guard sponsorBlockEnabled, !currentAudioOnly, !vp9Failed,
+              VideoDecoderSupport.vp9HardwareSupported
+        else { return nil }
+        let hdrWanted = hdrEnabled
+            && AVPlayer.eligibleForHDRPlayback
+            && qualities.contains { $0.isHDRSupported }
+        let highWanted = (selectedQualityHeight ?? 0) > 1080
+            && qualities.contains { $0.height > 1080 }
+        guard hdrWanted || highWanted,
+              var candidate = candidates.first(where: {
+                  $0.hdrHeight == nil && !$0.audioOnlyFormat
+                      && ($0.url.path.contains("manifest")
+                          || $0.url.pathExtension == "m3u8")
+              })
+        else { return nil }
+        candidate.vp9HLSHDR = hdrWanted
+        candidate.vp9MaxHeight = selectedQualityHeight ?? 1080
+        return candidate
+    }
+
     /// 再生候補の試行順。合成候補（HDR／SDR高画質）を
-    /// 先頭に置き、失敗したらもう一方の合成候補、それも
-    /// 失敗したら従来のHLS候補へ落ちる
+    /// 先頭に置き、失敗したらもう一方の合成候補、次に
+    /// VP9 HLS、それも失敗したら従来のHLS候補へ落ちる
     private func buildAttempts()
         -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
         func expand(_ candidate: InnerTube.StreamCandidate)
@@ -1709,6 +1801,13 @@ final class PlayerController: ObservableObject {
         for candidate in pickedCompositionCandidates() {
             result.append((candidate, Self.directBlocked))
         }
+        // VP9 HLSは合成候補の受け皿として1回だけ試す。
+        // マスター絞り込みが要るため必ずプロキシ経由。
+        // 失敗（VP9 variant無し・デコード不可・無進捗）したら
+        // 下の従来候補へ落ちる
+        if let vp9 = vp9Candidate() {
+            result.append((vp9, true))
+        }
         result += candidates.flatMap(expand)
         return result
     }
@@ -1718,6 +1817,7 @@ final class PlayerController: ObservableObject {
         Settings.hdrPlayback = enabled
         hdrEnabled = enabled
         hdrFailed = false
+        vp9Failed = false
         sdrHighFailed = false
         guard hdrAvailable, !candidates.isEmpty else { return }
         if currentTime > 1 { pendingResumeTime = currentTime }
@@ -1737,15 +1837,32 @@ final class PlayerController: ObservableObject {
         // HLSの1080p avc1のままになるため
         if height != selectedQualityHeight {
             hdrFailed = false
+            vp9Failed = false
         }
         selectedQualityHeight = height
         sdrHighFailed = false
+        // VP9 HLS経路の要否・上限が変わる場合も作り直す。
+        // 従来HLS再生中に2160pを選んでも、作り直さないと
+        // マスター内のVP9 variantは選ばれず1080p止まりになる。
+        // VP9再生中に上限が変わった場合も、絞り込み済み
+        // マスターの上限が古いままになるため作り直す
+        let vp9 = vp9Candidate()
+        let current = currentStreamCandidate
+        // 合成経路で再生中／合成候補が先に試される場合は、
+        // VP9候補があるだけでは作り直さない
+        let vp9NeedsRebuild =
+            (current?.isVP9HLS == true
+                && !(current?.vp9HLSHDR == vp9?.vp9HLSHDR
+                     && current?.vp9MaxHeight == vp9?.vp9MaxHeight))
+            || (current?.isVP9HLS != true && vp9 != nil
+                && pickedCompositionCandidate() == nil
+                && compositionActiveHeight == nil)
         // 合成経路（HDR／SDR高画質）は固定画質のため、対応する
         // 高さが変わったら位置を保持してアイテムを作り直す。
         // 2160p→1080p以下・自動のように合成が不要になった
         // 場合（picked=nil）もHLSへ作り直す
-        if pickedCompositionCandidate()?.hdrHeight
-               != compositionActiveHeight,
+        if (pickedCompositionCandidate()?.hdrHeight
+               != compositionActiveHeight || vp9NeedsRebuild),
            !candidates.isEmpty {
             if currentTime > 1 { pendingResumeTime = currentTime }
             attempts = buildAttempts()
@@ -1758,7 +1875,7 @@ final class PlayerController: ObservableObject {
             return
         }
         if let item = player.currentItem {
-            applyQuality(to: item)
+            applyQuality(to: item, candidate: currentStreamCandidate)
         }
     }
 
@@ -1800,6 +1917,7 @@ final class PlayerController: ObservableObject {
             pendingSeekTarget = position > 0 ? position : nil
             pendingSeekStartedAt = Date()
             hdrFailed = false
+            vp9Failed = false
             sdrHighFailed = false
             attempts = buildAttempts()
             candidateIndex = 0
@@ -1861,8 +1979,31 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    private func applyQuality(to item: AVPlayerItem,
-                              initial: Bool = false) {
+    private func applyQuality(
+        to item: AVPlayerItem, initial: Bool = false,
+        candidate: InnerTube.StreamCandidate? = nil) {
+        // VP9 HLSは上限高さまでABRに任せ、ビットレート上限は
+        // 付けない（画質行のビットレートはAV1形式の値で、
+        // VP9 variantのBANDWIDTHとずれて低いvariantに
+        // 張り付くことがあるため）。自動HDRの開始直後だけは
+        // 従来通り低めから始めて、準備完了後の上限解除で
+        // 1080p上限まで上げる
+        if let candidate, candidate.isVP9HLS {
+            if selectedQualityHeight == nil, initial
+                || !playbackStarted {
+                item.preferredMaximumResolution =
+                    CGSize(width: 854, height: 480)
+                item.preferredPeakBitRate = 1_500_000
+            } else {
+                let cap = candidate.vp9MaxHeight
+                    ?? selectedQualityHeight ?? 1080
+                item.preferredMaximumResolution = CGSize(
+                    width: CGFloat(cap) * 16.0 / 9.0,
+                    height: CGFloat(cap))
+                item.preferredPeakBitRate = 0
+            }
+            return
+        }
         if let height = selectedQualityHeight {
             item.preferredMaximumResolution = CGSize(
                 width: CGFloat(height) * 16.0 / 9.0, height: CGFloat(height))
@@ -1990,6 +2131,7 @@ final class PlayerController: ObservableObject {
         hdrAvailable = false
         hdrActiveHeight = nil
         hdrFailed = false
+        vp9Failed = false
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -2329,6 +2471,16 @@ final class PlayerController: ObservableObject {
         } ?? L("自動"))
         add(L("HDR表示対応"),
             AVPlayer.eligibleForHDRPlayback ? L("対応") : L("非対応"))
+        // 起動時に登録した補助デコーダ込みのHWデコード対応。
+        // VP9 HDR候補が使えるか・AV1合成がHWで回っているかの
+        // 切り分け用。対応と出ても解像度・プロファイル次第で
+        // 実際にHWで再生されるとは限らない
+        add(L("VP9 HWデコード"),
+            VideoDecoderSupport.vp9HardwareSupported
+                ? L("対応") : L("非対応"))
+        add(L("AV1 HWデコード"),
+            VideoDecoderSupport.av1HardwareSupported
+                ? L("対応") : L("非対応"))
         add(L("HDR再生"), hdrActiveHeight.map { Lf("オン（%@p）", "\($0)") }
             ?? (hdrAvailable
                 ? (hdrEnabled ? L("オフ（SDR経路）") : L("オフ"))
@@ -2350,12 +2502,20 @@ final class PlayerController: ObservableObject {
                                       failed: sdrHighFailed)
             + " / HDR " + candidateHeights(hdrCandidates,
                                            failed: hdrFailed))
+        // VP9 HLS経路が実際に使われているか、失敗して
+        // 従来HLSへ落ちたかを見分けるため
+        add("VP9 HLS",
+            currentStreamCandidate?.isVP9HLS == true
+                ? (currentStreamCandidate?.vp9HLSHDR == true
+                    ? L("再生中（HDR）") : L("再生中（SDR）"))
+                : (vp9Failed ? L("失敗")
+                    : (vp9Candidate() != nil ? L("候補あり") : nil)))
         // 合成が失敗してSDRへ落ちた時、取得側で何が
         // 起きたか（HTTP 403等）を統計で見分けられるように。
         // HLSへ落ちた後はlastLoaderStatusが上書きされるため、
         // 合成失敗時の理由・取得状態を優先して出す
         add(L("取得状態"),
-            (hdrFailed || sdrHighFailed)
+            (hdrFailed || sdrHighFailed || vp9Failed)
                 && !compositionFailureStatus.isEmpty
                 ? compositionFailureStatus : lastLoaderStatus)
         // 合成経路はgooglevideo取得にGVS PO Tokenが
@@ -2548,6 +2708,7 @@ final class PlayerController: ObservableObject {
         hdrAvailable = false
         hdrActiveHeight = nil
         hdrFailed = false
+        vp9Failed = false
         hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
@@ -5820,6 +5981,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
     /// GVS用セッション束縛PO Token。googlevideo取得URLへ &pot= で付ける。
     var gvsPoToken: String?
+    /// VP9 HLS候補のvariant選択条件。nilなら通常取得。
+    /// 設定時はHLSマスターから条件に合うVP9 variantだけを
+    /// 残してAVPlayerへ渡す（合うvariantが無ければ
+    /// 取得失敗にして、呼び出し側が従来候補へ落とす）
+    struct VP9Selection {
+        var hdr: Bool
+        var maxHeight: Int?
+    }
+    var vp9Selection: VP9Selection? = nil
     /// 先読み制限（HDR用）。再生位置+この秒数を超える分は
     /// 取得を止め、位置が進んだら範囲指定で再開する。
     /// nilなら制限なし（通常のHLS・音声のみ等は従来通り）
@@ -6063,7 +6233,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
            Self.canServe(cached.data, for: loadingRequest) {
             Self.serve(loadingRequest, data: cached.data,
                        mimeType: cached.mimeType,
-                       isPlaylist: cached.isPlaylist)
+                       isPlaylist: cached.isPlaylist,
+                       vp9Selection: vp9Selection)
             // 選ばれたvariantが先読み対象外だった場合でも、
             // ここで初回セグメント先読みを始める（マスターは
             // 先読み完了時に連鎖済みなので除く）
@@ -6423,14 +6594,35 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         return dataRequest.requestedOffset < Int64(data.count)
     }
 
-    /// キャッシュ／先読み結果をAVPlayerへ渡す
+    /// キャッシュ／先読み結果をAVPlayerへ渡す。
+    /// vp9Selection指定時はHLSマスターをVP9 variantだけに
+    /// 絞り込み、合うvariantが無ければ取得失敗にする
+    /// （通常マスターをそのまま渡すと従来経路と同じになり、
+    /// VP9を試したことにならないため）
     private static func serve(
         _ loadingRequest: AVAssetResourceLoadingRequest, data: Data,
-        mimeType: String?, isPlaylist: Bool) {
+        mimeType: String?, isPlaylist: Bool,
+        vp9Selection: VP9Selection? = nil) {
         var payload = data
         if isPlaylist, let text = String(data: data, encoding: .utf8) {
+            var playlistText = text
+            if let vp9Selection,
+               text.contains("#EXT-X-STREAM-INF") {
+                guard let filtered = filteredVP9Master(
+                    text, selection: vp9Selection),
+                      !filtered.isEmpty
+                else {
+                    loadingRequest.finishLoading(
+                        with: NSError(
+                            domain: "YTLiteStream", code: -2,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                        "No VP9 variant"]))
+                    return
+                }
+                playlistText = filtered
+            }
             // HLS プレイリスト内の URL もプロキシ経由に書き換える
-            let rewritten = text
+            let rewritten = playlistText
                 .replacingOccurrences(of: "https://manifest.googlevideo.com",
                                       with: "\(scheme)://manifest.googlevideo.com")
                 .replacingOccurrences(of: "https://rr",
@@ -6466,6 +6658,146 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         loadingRequest.finishLoading()
     }
 
+    /// HLSマスターの属性列を解析する。CODECS="vp09...,mp4a..."
+    /// のように引用符内にカンマを含むため、引用符の外の
+    /// カンマだけで区切る
+    private static func playlistAttributes(
+        _ text: Substring) -> [String: String] {
+        var attributes: [String: String] = [:]
+        var current = ""
+        var inQuotes = false
+        var parts: [String] = []
+        for character in text {
+            if character == "\"" {
+                inQuotes.toggle()
+                current.append(character)
+            } else if character == ",", !inQuotes {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+        for part in parts {
+            guard let equal = part.firstIndex(of: "=") else { continue }
+            let key = part[..<equal]
+                .trimmingCharacters(in: .whitespaces)
+            var value = part[part.index(after: equal)...]
+                .trimmingCharacters(in: .whitespaces)
+            if value.hasPrefix("\""), value.hasSuffix("\""),
+               value.count >= 2 {
+                value = String(value.dropFirst().dropLast())
+            }
+            attributes[key] = value
+        }
+        return attributes
+    }
+
+    /// HLSマスターから条件に合うVP9 variantだけを残す。
+    /// 音声等のレンディション（EXT-X-MEDIA）は、残した
+    /// variantが参照するグループだけ残す。上限高さ以下の
+    /// variantがあれば上限超は外す（自動HDRで4320pを
+    /// 掴まないため）。上限以下が1つも無ければ、最も低い
+    /// variantでも再生できるよう全て残す。
+    /// 合うvariantが無ければnil
+    private static func filteredVP9Master(
+        _ text: String, selection: VP9Selection) -> String? {
+        var otherLines: [String] = []
+        var mediaLines: [(line: String, groupID: String?)] = []
+        var variants: [(tag: String, uri: String,
+                        height: Int?, groups: Set<String>)] = []
+        let lines = text.components(separatedBy: "\n")
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            index += 1
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                // URIは次の非空行
+                var uri: String? = nil
+                while index < lines.count {
+                    let next = lines[index]
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                    index += 1
+                    if !next.isEmpty {
+                        uri = next
+                        break
+                    }
+                }
+                guard let uri, !uri.hasPrefix("#") else { continue }
+                let attributes = playlistAttributes(
+                    line.dropFirst("#EXT-X-STREAM-INF:".count))
+                let codecs = (attributes["CODECS"] ?? "")
+                    .lowercased()
+                guard codecs.contains("vp09") else { continue }
+                // HDR判定はVIDEO-RANGEを優先し、無い場合は
+                // VP9プロファイル2/3（10/12bit）をHDRとみなす
+                let range = (attributes["VIDEO-RANGE"] ?? "")
+                    .uppercased()
+                let isHDR: Bool
+                if range == "PQ" || range == "HLG" {
+                    isHDR = true
+                } else if !range.isEmpty {
+                    isHDR = false
+                } else {
+                    isHDR = codecs.contains("vp09.02")
+                        || codecs.contains("vp09.03")
+                }
+                guard isHDR == selection.hdr else { continue }
+                var height: Int? = nil
+                if let resolution = attributes["RESOLUTION"],
+                   let last = resolution.split(separator: "x").last {
+                    height = Int(last)
+                }
+                var groups = Set<String>()
+                for key in ["AUDIO", "SUBTITLES",
+                            "CLOSED-CAPTIONS"] {
+                    if let group = attributes[key],
+                       group != "NONE" {
+                        groups.insert(group)
+                    }
+                }
+                variants.append((line, uri, height, groups))
+            } else if line.hasPrefix("#EXT-X-MEDIA:") {
+                let attributes = playlistAttributes(
+                    line.dropFirst("#EXT-X-MEDIA:".count))
+                mediaLines.append((line, attributes["GROUP-ID"]))
+            } else if line.hasPrefix("#") {
+                // マスターにENDLISTは無い想定だが、残すと
+                // ライブ再取得が止まり得るため外す
+                if !line.hasPrefix("#EXT-X-ENDLIST") {
+                    otherLines.append(line)
+                }
+            }
+            // タグ無しのURI行は、落としたvariantのものとして捨てる
+        }
+        guard !variants.isEmpty else { return nil }
+        if let maxHeight = selection.maxHeight,
+           variants.contains(where: {
+               ($0.height ?? Int.max) <= maxHeight
+           }) {
+            variants = variants.filter {
+                ($0.height ?? Int.max) <= maxHeight
+            }
+        }
+        let referencedGroups = variants.reduce(
+            into: Set<String>()) { $0.formUnion($1.groups) }
+        var output = otherLines
+        for media in mediaLines
+        where media.groupID.map(referencedGroups.contains)
+            ?? false {
+            output.append(media.line)
+        }
+        for variant in variants {
+            output.append(variant.tag)
+            output.append(variant.uri)
+        }
+        return output.joined(separator: "\n") + "\n"
+    }
+
     // MARK: 先読みの開始とプレイリスト解析（Self.queue上でのみ呼ぶ）
 
     private static func startPrefetch(
@@ -6493,20 +6825,22 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// （全variantのセグメントを取ると帯域の無駄が大きいため）。
     private static func prefetchVariants(
         masterText: String, baseURL: URL,
-        userAgent: String, gvsPoToken: String?) {
-        var variants: [(url: URL, bandwidth: Int)] = []
+        userAgent: String, gvsPoToken: String?,
+        vp9Selection: VP9Selection? = nil) {
+        var variants: [(url: URL, bandwidth: Int, height: Int?)] = []
         var audioURLs: [URL] = []
         var pendingBandwidth: Int? = nil
+        var pendingHeight: Int? = nil
         for rawLine in masterText.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
-                pendingBandwidth = nil
-                for attribute in line.dropFirst("#EXT-X-STREAM-INF:".count)
-                    .split(separator: ",")
-                where attribute.hasPrefix("BANDWIDTH=") {
-                    pendingBandwidth = Int(
-                        attribute.dropFirst("BANDWIDTH=".count))
-                }
+                let attributes = playlistAttributes(
+                    line.dropFirst("#EXT-X-STREAM-INF:".count))
+                pendingBandwidth = attributes["BANDWIDTH"]
+                    .flatMap { Int($0) }
+                pendingHeight = attributes["RESOLUTION"]?
+                    .split(separator: "x").last
+                    .flatMap { Int($0) }
             } else if line.hasPrefix("#EXT-X-MEDIA:"),
                       line.contains("TYPE=AUDIO"),
                       let uri = attributeURI(line),
@@ -6515,14 +6849,29 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             } else if !line.isEmpty, !line.hasPrefix("#"),
                       let bandwidth = pendingBandwidth,
                       let url = URL(string: line, relativeTo: baseURL) {
-                variants.append((url.absoluteURL, bandwidth))
+                variants.append((url.absoluteURL, bandwidth,
+                                 pendingHeight))
                 pendingBandwidth = nil
+                pendingHeight = nil
             }
         }
         guard !variants.isEmpty || !audioURLs.isEmpty else { return }
-        let underCap = variants.filter { $0.bandwidth <= 1_600_000 }
-        let chosen = underCap.max { $0.bandwidth < $1.bandwidth }
-            ?? variants.min { $0.bandwidth < $1.bandwidth }
+        let chosen: (url: URL, bandwidth: Int, height: Int?)?
+        if let maxHeight = vp9Selection?.maxHeight {
+            // VP9経路は上限高さのvariantが選ばれる想定で、
+            // その初回セグメントまで先読みする
+            let within = variants.filter {
+                ($0.height ?? Int.max) <= maxHeight
+            }
+            chosen = within.max { $0.bandwidth < $1.bandwidth }
+                ?? variants.min { $0.bandwidth < $1.bandwidth }
+        } else {
+            let underCap = variants.filter {
+                $0.bandwidth <= 1_600_000
+            }
+            chosen = underCap.max { $0.bandwidth < $1.bandwidth }
+                ?? variants.min { $0.bandwidth < $1.bandwidth }
+        }
         // 接続枠（6本）を奪い合わないよう、選ばれそうなvariantを
         // 先に開始する
         let ordered = variants.sorted {
@@ -6580,12 +6929,26 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// プレイリスト取得完了後の次段先読み（通常取得・先読み共通）
     private static func chainPrefetch(
         playlistText: String, baseURL: URL, prefetchSegments: Bool,
-        userAgent: String, gvsPoToken: String?, keepingKey: String?) {
+        userAgent: String, gvsPoToken: String?, keepingKey: String?,
+        vp9Selection: VP9Selection? = nil) {
         if playlistText.contains("#EXT-X-STREAM-INF") {
             // 別動画のマスターが来たら古い先読みは捨てる
             responseCache = responseCache.filter { $0.key == keepingKey }
-            prefetchVariants(masterText: playlistText, baseURL: baseURL,
-                             userAgent: userAgent, gvsPoToken: gvsPoToken)
+            // VP9経路では残したvariantだけ先読みする
+            // （落としたvariantの取得で帯域を使わない。
+            // 合うvariantが無ければ先読み自体しない）
+            let masterText: String
+            if let vp9Selection {
+                guard let filtered = filteredVP9Master(
+                    playlistText, selection: vp9Selection)
+                else { return }
+                masterText = filtered
+            } else {
+                masterText = playlistText
+            }
+            prefetchVariants(masterText: masterText, baseURL: baseURL,
+                             userAgent: userAgent, gvsPoToken: gvsPoToken,
+                             vp9Selection: vp9Selection)
         } else if prefetchSegments {
             prefetchFirstSegments(playlistText: playlistText,
                                   baseURL: baseURL,
@@ -6825,7 +7188,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         Self.serve(waiter.loadingRequest,
                                    data: prefetch.data,
                                    mimeType: prefetch.mimeType,
-                                   isPlaylist: prefetch.isPlaylist)
+                                   isPlaylist: prefetch.isPlaylist,
+                                   vp9Selection:
+                                       waiter.loader?.vp9Selection)
                     } else {
                         Self.startFetch(
                             loadingRequest: waiter.loadingRequest,
@@ -6843,7 +7208,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         || !prefetch.waiters.isEmpty,
                     userAgent: prefetch.userAgent,
                     gvsPoToken: prefetch.gvsPoToken,
-                    keepingKey: prefetch.cacheKey)
+                    keepingKey: prefetch.cacheKey,
+                    vp9Selection: prefetch.waiters
+                        .compactMap { $0.loader?.vp9Selection }.first)
             }
             return
         }
@@ -6856,7 +7223,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         if let playlist = entry.playlistData {
             let text = String(data: playlist, encoding: .utf8)
             Self.serve(entry.loadingRequest, data: playlist,
-                       mimeType: entry.mimeType, isPlaylist: true)
+                       mimeType: entry.mimeType, isPlaylist: true,
+                       vp9Selection: entry.loader?.vp9Selection)
             // 次段（variant／初回セグメント）の先読みを始める。
             // AVPlayerがvariantを要求した時点でそのvariantが
             // 選ばれたことが分かるため、通常取得のvariantでも
@@ -6868,7 +7236,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     prefetchSegments: true,
                     userAgent: entry.userAgent,
                     gvsPoToken: entry.gvsPoToken,
-                    keepingKey: nil)
+                    keepingKey: nil,
+                    vp9Selection: entry.loader?.vp9Selection)
             }
             return
         }

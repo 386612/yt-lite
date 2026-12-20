@@ -53,8 +53,8 @@ enum InnerTube {
         var expectedDuration: Double? = nil
         /// HDR再生候補（adaptiveFormatsのAV1 10bit映像のみ形式）。
         /// urlは映像、hdrAudioURLは合成するAAC音声のみ形式。
-        /// HLS内のHDR variantはVP9.2のみでAVPlayer再生不可のため、
-        /// HDRはこの映像+音声をアプリ側で合成して再生する
+        /// HDRはまずこの映像+音声をアプリ側で合成して再生し、
+        /// 失敗したらHLS内のVP9.2 HDR variant経路へ落とす
         var hdrAudioURL: URL? = nil
         var hdrHeight: Int? = nil
         var hdrLabel: String? = nil
@@ -69,6 +69,19 @@ enum InnerTube {
         /// 最初の要求の前から全体長が要る
         var hdrVideoContentLength: Int64? = nil
         var hdrAudioContentLength: Int64? = nil
+        /// HLSマスターからVP9 variantだけを残して再生する候補か。
+        /// nil=通常候補、true=VP9 HDR（VP9.2／PQ・HLG）だけ、
+        /// false=VP9 SDRだけ。url自体は通常のHLSマスターで、
+        /// 絞り込みはプロキシローダーがマスター取得時に行う。
+        /// 補助デコーダ登録（iOS 26.2以降）でAVPlayerがVP9を
+        /// 選べるようになるかは実機未確認のため、失敗したら
+        /// 従来のHLS候補へ落とす受け皿付きで使う
+        var vp9HLSHDR: Bool? = nil
+        /// VP9 variantの高さ上限（自動HDRは1080、画質指定時は
+        /// その高さ）。上限以下のvariantがあれば、それより
+        /// 高いvariantはマスターから外す
+        var vp9MaxHeight: Int? = nil
+        var isVP9HLS: Bool { vp9HLSHDR != nil }
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。

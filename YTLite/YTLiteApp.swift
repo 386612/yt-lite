@@ -1,5 +1,57 @@
 import SwiftUI
+import Darwin
 import AVFoundation
+import CoreMedia
+import VideoToolbox
+
+/// VP9／AV1の補助デコーダ登録とHWデコード対応の確認。
+/// VTRegisterSupplementalVideoDecoderIfAvailableは
+/// iOS 26.2以降で追加された関数で、登録しないと
+/// 補助デコーダを使えない（未登録の間は
+/// VTIsHardwareDecodeSupportedも非対応と答える）。
+/// CIのSDKが26.2未満でもビルドできるよう、直接呼ばず
+/// dlsymで引く。シンボルが無いOS（26.2未満）では
+/// 何もしない。凌の端末はiPhone 16／iOS 27.3なので
+/// 登録経路に入る想定だが、実際にHWデコードになるか・
+/// AVPlayerのVP9再生に効くかは実機未確認。
+enum VideoDecoderSupport {
+    // kCMVideoCodecType_VP9 / _AV1。定数自体のSDK世代に
+    // 依存しないようFourCCを直接書く
+    private static let vp9Codec: CMVideoCodecType = 0x7670_3039 // 'vp09'
+    private static let av1Codec: CMVideoCodecType = 0x6176_3031 // 'av01'
+
+    private static var registered = false
+
+    /// 起動時に1回だけ呼ぶ。再生（AVPlayer／VideoToolbox）が
+    /// デコーダを選ぶ前に登録しておく必要があるため、
+    /// Appのinitから呼ぶ
+    static func registerSupplementalDecoders() {
+        guard !registered else { return }
+        registered = true
+        // RTLD_DEFAULT（-2）でプロセス全体から引く。
+        // VideoToolboxをimportしてVTIsHardwareDecodeSupportedを
+        // 使っているため、フレームワーク自体は読み込まれている
+        guard let symbol = dlsym(
+            UnsafeMutableRawPointer(bitPattern: -2),
+            "VTRegisterSupplementalVideoDecoderIfAvailable")
+        else { return }
+        typealias Register = @convention(c) (CMVideoCodecType) -> Void
+        let register = unsafeBitCast(symbol, to: Register.self)
+        register(vp9Codec)
+        register(av1Codec)
+    }
+
+    // 登録後に確認した結果を保持する（統計表示のたびに
+    // 問い合わせ直さない。対応可否は起動中に変わらない）
+    static let vp9HardwareSupported: Bool = {
+        registerSupplementalDecoders()
+        return VTIsHardwareDecodeSupported(vp9Codec)
+    }()
+    static let av1HardwareSupported: Bool = {
+        registerSupplementalDecoders()
+        return VTIsHardwareDecodeSupported(av1Codec)
+    }()
+}
 
 /// 対応向きを動的に切り替えるためのAppDelegate。
 /// 通常時は縦のみ、横全画面中だけ横のみにすることで、
@@ -18,6 +70,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct YTLiteApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
+        // VP9／AV1の補助デコーダを、再生が始まる前に登録する
+        VideoDecoderSupport.registerSupplementalDecoders()
         // 画像等のHTTPキャッシュ。デコード済み画像はImageCache側で
         // 持つため、こちらは二重保持を避けて控えめにする
         // （メモリ16MB／ディスク128MB）。
