@@ -1330,7 +1330,7 @@ struct MyPageView: View {
                 // 流れるようコンテンツ側の背景に敷き、ステータス
                 // バー下まで届くよう上へはみ出させる。中心は
                 // アイコン中心（左余白16＋半径32、上余白16＋半径32
-                // ＋先頭スペーサ1）、減衰は強めにして半径340ptで
+                // ＋先頭スペーサ1）、減衰は強めにして半径400ptで
                 // 消え切る（途中で切れない）
                 .background(alignment: .top) {
                     if let headerTint {
@@ -1354,7 +1354,7 @@ struct MyPageView: View {
                                         ? 48 / geo.size.width : 0.12,
                                     y: 149.0 / 560),
                                 startRadius: 0,
-                                endRadius: 340)
+                                endRadius: 400)
                             .frame(width: geo.size.width, height: 560)
                             .offset(y: -100)
                         }

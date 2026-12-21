@@ -536,9 +536,11 @@ struct MusicView: View {
     /// 結び付け直されて落ちた（#163・#166でも再発）ため、
     /// システムTabViewはRoot側の一つだけにした
     private func tabBody(_ index: Int) -> some View {
-        VStack(spacing: 0) {
-            header
-            ZStack {
+        // ヘッダーはsafeAreaInsetで浮かせ、中身がその下を
+        // スクロールする形にする。YTLite側ホーム上部と
+        // 同じく全デザインですりガラス（Musicは常時ダーク
+        // のため被せは黒）
+        ZStack {
                 switch index {
                 case 1: searchView
                 case 2: libraryView
@@ -556,6 +558,15 @@ struct MusicView: View {
                                 startPoint: .top, endPoint: .center)
                                 .ignoresSafeArea())
                 }
+            }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                header
+                Divider().overlay(Color.white.opacity(0.12))
+            }
+            .background {
+                YTFrostedBackground(overlay: .black)
+                    .ignoresSafeArea(edges: .top)
             }
         }
         .background(

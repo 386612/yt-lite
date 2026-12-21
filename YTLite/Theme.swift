@@ -110,8 +110,8 @@ private func ytGlass(transparency: String,
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
     // 黒0.48 tintにし、後ろのサムネイルの色と粒を透かし
     // つつ明るい背景でも白アイコンが埋もれないよう
-    // しっかりトーンダウンする（RootView側で乗算の
-    // 薄いグレーも重ね、明度だけ落とす）
+    // しっかりトーンダウンする（乗算ブレンドの重ねは
+    // バーが真っ白になったため使わない）
     if officialTabBar {
         let glass = Glass.clear.tint(
             dark ? Color.black.opacity(0.48)
@@ -143,16 +143,19 @@ private func ytGlass(transparency: String,
 }
 #endif
 
-/// ホーム上部バー用のすりガラス背景。既存デザインの
+/// ホーム／Music上部バー用のすりガラス背景。既存デザインの
 /// タブバー（RootViewのclassicTabBar、通常表示時）と
 /// 同じ素材・同じ被せ濃さにする。clearガラス＋薄い
 /// 被せでは透明すぎてすりガラスに見えなかったため戻した。
-/// デザインによらず同じ質感
+/// デザインによらず同じ質感。Musicは常時ダーク表示のため
+/// 被せ色だけ黒に差し替える（ライトテーマで白被せになると
+/// 白文字が読めなくなる）
 struct YTFrostedBackground: View {
+    var overlay: Color = YTColor.background
     var body: some View {
         ZStack {
             Rectangle().fill(.ultraThinMaterial)
-            YTColor.background.opacity(0.65)
+            overlay.opacity(0.65)
         }
     }
 }

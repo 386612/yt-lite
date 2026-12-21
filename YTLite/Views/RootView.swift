@@ -309,17 +309,11 @@ struct RootView: View {
                         interactive: true,
                         officialTabBar: true)
                     .saturation(1.35)
-                    .overlay {
-                        // 乗算の薄いグレー。黒の被せだけだと
-                        // 白っぽく霞むため、背景の色鮮やかさを
-                        // 残したまま明度だけ落とす。アイコンは
-                        // 別レイヤーのため乗算されない
-                        Capsule()
-                            .fill(dark
-                                  ? Color(white: 0.82)
-                                  : Color.clear)
-                            .blendMode(.multiply)
-                    }
+                    // 乗算の薄いグレーを重ねたらバー全体が
+                    // 真っ白になった（ガラスの背景ぼかしは
+                    // 同じ合成グループに無く、乗算先が背景に
+                    // ならなかった）ため外した。暗くするのは
+                    // clearガラス＋黒0.48 tintだけに任せる
                     .overlay {
                         Capsule().fill(LinearGradient(
                             stops: [
