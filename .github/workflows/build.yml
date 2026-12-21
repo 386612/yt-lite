@@ -15,12 +15,56 @@ on:
 
 permissions:
   contents: write
+  # watchdogがIntel再実行をdispatchし、未割当の現行runを
+  # キャンセルするために必要
+  actions: write
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # ARM（macos-15）は割り当て待ちで15分キャンセルされることがある。
+  # run開始から5分経ってもbuildジョブが未割当（queued）なら、
+  # Intel（macos-15-intel）で再実行し、現行runをキャンセルする。
+  # buildが開始したら即終了するので、通常時の所要時間は増えない。
+  # Intel指定時（再実行側）はこのジョブ自体を動かさない
+  watchdog:
+    if: inputs.runner != 'macos-15-intel'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fall back to Intel if ARM runner not allocated in 5 min
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref_name }}
+        run: |
+          CREATED=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
+          DEADLINE=$(( $(date -d "$CREATED" +%s) + 300 ))
+          while :; do
+            STATUS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
+              --jq '.jobs[] | select(.name == "build") | .status' | head -1)
+            echo "build job: ${STATUS:-unknown}"
+            case "$STATUS" in
+              in_progress|completed)
+                echo "ARM runner allocated; nothing to do"
+                exit 0
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+              break
+            fi
+            sleep 15
+          done
+          echo "ARM runner not allocated within 5 min; re-running on Intel"
+          # 先にIntel側をdispatchしてから現行runをキャンセルする
+          # （逆順だと自分自身がキャンセルされてdispatchできない）
+          gh workflow run build.yml -R "$REPO" --ref "$REF" \
+            -f runner=macos-15-intel
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
+
   build:
     runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
