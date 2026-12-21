@@ -32,13 +32,20 @@ final class MusicNavigationState: ObservableObject {
 final class MusicHomeState: ObservableObject {
     @Published var shelves: [MusicShelf] = []
     @Published var extraShelves: [MusicShelf] = []
-    @Published var expandedExtraShelfTitles: Set<String> = []
     @Published var loadingExtraShelfTitles: Set<String> = []
     @Published var extraShelfErrors: [String: String] = [:]
-    @Published var expandedHomeShelfKeys: Set<String> = []
     @Published var isLoadingHome: Bool = false
     @Published var homeError: String?
     @Published var didLoadHome: Bool = false
+}
+
+/// 棚の開閉状態。ホーム棚とライブラリ棚（いいねした曲／
+/// 登録アーティスト）で共用するため、ホーム状態とは分ける。
+/// ライブラリがホーム状態を購読しない構成でも、見出し
+/// タップで即座に再描画されるようにする
+final class MusicShelfExpansionState: ObservableObject {
+    @Published var expandedExtraShelfTitles: Set<String> = []
+    @Published var expandedHomeShelfKeys: Set<String> = []
 }
 
 /// 探すタブの検索
@@ -202,6 +209,7 @@ final class MusicLyricsState: ObservableObject {
 final class MusicState {
     let nav: MusicNavigationState
     let home = MusicHomeState()
+    let shelfExpansion = MusicShelfExpansionState()
     let search = MusicSearchState()
     let library = MusicLibraryState()
     let queueState = MusicQueueState()
@@ -251,8 +259,8 @@ final class MusicState {
         set { home.extraShelves = newValue }
     }
     var expandedExtraShelfTitles: Set<String> {
-        get { home.expandedExtraShelfTitles }
-        set { home.expandedExtraShelfTitles = newValue }
+        get { shelfExpansion.expandedExtraShelfTitles }
+        set { shelfExpansion.expandedExtraShelfTitles = newValue }
     }
     var loadingExtraShelfTitles: Set<String> {
         get { home.loadingExtraShelfTitles }
@@ -263,8 +271,8 @@ final class MusicState {
         set { home.extraShelfErrors = newValue }
     }
     var expandedHomeShelfKeys: Set<String> {
-        get { home.expandedHomeShelfKeys }
-        set { home.expandedHomeShelfKeys = newValue }
+        get { shelfExpansion.expandedHomeShelfKeys }
+        set { shelfExpansion.expandedHomeShelfKeys = newValue }
     }
     var isLoadingHome: Bool {
         get { home.isLoadingHome }
@@ -569,6 +577,8 @@ private struct MusicHomeTabHost: View {
     let part: MusicView.Part
     @ObservedObject private var nav: MusicNavigationState
     @ObservedObject private var home: MusicHomeState
+    @ObservedObject private var shelfExpansion:
+        MusicShelfExpansionState
     @ObservedObject private var library: MusicLibraryState
     @ObservedObject private var queueState: MusicQueueState
 
@@ -580,6 +590,8 @@ private struct MusicHomeTabHost: View {
         self.part = part
         _nav = ObservedObject(wrappedValue: state.nav)
         _home = ObservedObject(wrappedValue: state.home)
+        _shelfExpansion = ObservedObject(
+            wrappedValue: state.shelfExpansion)
         _library = ObservedObject(wrappedValue: state.library)
         _queueState = ObservedObject(wrappedValue: state.queueState)
     }
@@ -621,13 +633,15 @@ private struct MusicSearchTabHost: View {
 }
 
 /// ライブラリタブの購読範囲（ホーム・検索・再生画面・
-/// 波形・歌詞は購読しない）
+/// 波形・歌詞は購読しない。棚開閉は専用グループを購読する）
 private struct MusicLibraryTabHost: View {
     @Binding var isPresented: Bool
     let player: PlayerController
     let state: MusicState
     let part: MusicView.Part
     @ObservedObject private var nav: MusicNavigationState
+    @ObservedObject private var shelfExpansion:
+        MusicShelfExpansionState
     @ObservedObject private var library: MusicLibraryState
     @ObservedObject private var queueState: MusicQueueState
 
@@ -638,6 +652,8 @@ private struct MusicLibraryTabHost: View {
         self.state = state
         self.part = part
         _nav = ObservedObject(wrappedValue: state.nav)
+        _shelfExpansion = ObservedObject(
+            wrappedValue: state.shelfExpansion)
         _library = ObservedObject(wrappedValue: state.library)
         _queueState = ObservedObject(wrappedValue: state.queueState)
     }
@@ -696,6 +712,8 @@ private struct MusicAllHost: View {
     let part: MusicView.Part
     @ObservedObject private var nav: MusicNavigationState
     @ObservedObject private var home: MusicHomeState
+    @ObservedObject private var shelfExpansion:
+        MusicShelfExpansionState
     @ObservedObject private var search: MusicSearchState
     @ObservedObject private var library: MusicLibraryState
     @ObservedObject private var queueState: MusicQueueState
@@ -712,6 +730,8 @@ private struct MusicAllHost: View {
         self.part = part
         _nav = ObservedObject(wrappedValue: state.nav)
         _home = ObservedObject(wrappedValue: state.home)
+        _shelfExpansion = ObservedObject(
+            wrappedValue: state.shelfExpansion)
         _search = ObservedObject(wrappedValue: state.search)
         _library = ObservedObject(wrappedValue: state.library)
         _queueState = ObservedObject(wrappedValue: state.queueState)
@@ -1062,6 +1082,11 @@ private struct MusicViewContent: View {
         nonmutating set { state.libraryLoadRequest = newValue }
     }
     @FocusState private var searchFocused: Bool
+    /// 詳細（プレイリスト／アルバム／アーティスト等）の
+    /// 左端スワイプ戻りの追従量。詳細はNavigationStack
+    /// ではなくタブ中身への重ね表示のため、システムの
+    /// 戻るジェスチャが無く自前で付ける
+    @State private var listBackSwipeOffset: CGFloat = 0
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
@@ -1101,8 +1126,8 @@ private struct MusicViewContent: View {
     private func tabBody(_ index: Int) -> some View {
         // ヘッダーはsafeAreaInsetで浮かせ、中身がその下を
         // スクロールする形にする。YTLite側ホーム上部と
-        // 同じく全デザインですりガラス（Musicは常時ダーク
-        // のため被せは黒）
+        // 同じく全デザインですりガラス（被せも他と同じ
+        // 背景色。黒被せだと他より暗く見えたため揃えた）
         ZStack {
                 switch index {
                 case 1: searchView
@@ -1110,7 +1135,10 @@ private struct MusicViewContent: View {
                 default: homeView
                 }
                 // 詳細は開いたタブの中身の上に重ねる。
-                // タブを押すとRoot側で閉じる
+                // タブを押すとRoot側で閉じる。左端からの
+                // 右スワイプでも戻れる（指に追従し、一定量
+                // または勢いで離すと閉じ、それ以外は戻る）。
+                // 背景ごとずらして下のタブ中身を見せる
                 if index == tab, let openedList {
                     listView(openedList)
                         .background(
@@ -1120,6 +1148,11 @@ private struct MusicViewContent: View {
                                          Color.black, Color.black],
                                 startPoint: .top, endPoint: .center)
                                 .ignoresSafeArea())
+                        .offset(x: listBackSwipeOffset)
+                        .shadow(color: .black.opacity(
+                                    listBackSwipeOffset > 0 ? 0.5 : 0),
+                                radius: 12, x: -4, y: 0)
+                        .simultaneousGesture(listBackSwipeGesture)
                 }
             }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -1127,7 +1160,7 @@ private struct MusicViewContent: View {
                 header
             }
             .background {
-                YTFrostedBackground(overlay: .black)
+                YTFrostedBackground()
                     .ignoresSafeArea(edges: .top)
             }
         }
@@ -1160,6 +1193,49 @@ private struct MusicViewContent: View {
                 searchFocused = false
             }
         }
+        .onChange(of: openedList?.id) { _, _ in
+            // 開き直し・ロゴ／タブでの閉じで追従量を残さない
+            listBackSwipeOffset = 0
+        }
+    }
+
+    /// 詳細の左端スワイプ戻り。左端28pt以内から始まった
+    /// 横優勢のドラッグだけ追従する（縦スクロールや曲行
+    /// タップと競合させないため同時ジェスチャにする）。
+    /// 90pt以上、または勢いよく離したら閉じる
+    private var listBackSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                guard value.startLocation.x <= 28,
+                      value.translation.width > 0,
+                      abs(value.translation.width)
+                          > abs(value.translation.height)
+                else { return }
+                listBackSwipeOffset = value.translation.width
+            }
+            .onEnded { value in
+                guard listBackSwipeOffset > 0 else { return }
+                let flick = value.predictedEndTranslation.width
+                    - value.translation.width
+                if value.translation.width > 90 || flick > 160 {
+                    // 画面外まで滑らせてから閉じる
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        listBackSwipeOffset =
+                            UIScreen.main.bounds.width
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.22) {
+                        openedList = nil
+                        openedTracks = []
+                        listBackSwipeOffset = 0
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.86)) {
+                        listBackSwipeOffset = 0
+                    }
+                }
+            }
     }
 
     /// 再生バー／再生画面／トースト／シートのオーバーレイ。
@@ -1338,6 +1414,9 @@ private struct MusicViewContent: View {
         .onChange(of: isPresented) { _, presented in
             updateWaveformAnalyzer()
             if presented {
+                // 旧キャッシュのアートワーク補完・画質変更分の
+                // 取り直し（失敗分はセッション内で繰り返さない）
+                musicCache.refreshArtworkIfNeeded()
                 loadPersisted()
                 if !didLoadHome {
                     didLoadHome = true
@@ -2438,7 +2517,7 @@ private struct MusicViewContent: View {
         musicCache.items.map {
             MusicItem(id: $0.id, title: $0.title,
                       subtitle: $0.artist,
-                      thumbnailURL: $0.thumbnailURL,
+                      thumbnailURL: musicCache.displayThumbnailURL(for: $0),
                       videoID: $0.id, browseID: nil,
                       durationText: Format.duration(
                           $0.durationSeconds))
@@ -2453,7 +2532,7 @@ private struct MusicViewContent: View {
         musicCache.cachedItems(forPlaylistID: browseID).map {
             MusicItem(id: $0.id, title: $0.title,
                       subtitle: $0.artist,
-                      thumbnailURL: $0.thumbnailURL,
+                      thumbnailURL: musicCache.displayThumbnailURL(for: $0),
                       videoID: $0.id, browseID: nil,
                       durationText: Format.duration(
                           $0.durationSeconds))
@@ -2470,16 +2549,20 @@ private struct MusicViewContent: View {
                     id: Self.cachedPlaylistID,
                     title: L("オフライン"),
                     subtitle: Lf("%@曲", "\(musicCache.items.count)"),
-                    thumbnailURL: musicCache.items.first?
-                        .thumbnailURL,
+                    thumbnailURL: musicCache.items.first.flatMap {
+                        musicCache.displayThumbnailURL(for: $0)
+                    },
                     videoID: nil, browseID: nil)
                 openedTracks = cachedTracks
                 isLoadingList = false
             } label: {
                 HStack(spacing: 12) {
                     CachedImage(
-                        url: artwork(musicCache.items.first?
-                                     .thumbnailURL, size: 256),
+                        url: artwork(musicCache.items.first.flatMap {
+                                         musicCache
+                                             .displayThumbnailURL(
+                                                 for: $0)
+                                     }, size: 256),
                         maxPixelSize: 256)
                         .frame(width: 64, height: 64)
                         .background(Color(white: 0.15))
@@ -3176,8 +3259,16 @@ private struct MusicViewContent: View {
                                 cornerRadius: waveformStyle == .off
                                     ? 16 : geo.size.width / 2,
                                 style: .circular))
-                            .scaleEffect(player.isPlaying
-                                         ? 1.0 : 0.94)
+                            // 影はデフォルト（波形オフ）だけ
+                            .shadow(color: .black.opacity(
+                                        waveformStyle == .off
+                                        ? 0.35 : 0),
+                                    radius: 24, y: 12)
+                            .scaleEffect(waveformStyle == .off
+                                         ? (player.isPlaying
+                                            ? 0.94 : 0.799)
+                                         : (player.isPlaying
+                                            ? 1.0 : 0.94))
                             .animation(
                                 .easeInOut(duration: 0.35),
                                 value: player.isPlaying)
@@ -3452,9 +3543,20 @@ private struct MusicViewContent: View {
         let width = bar.width + (full.width - bar.width) * progress
         let centerX = bar.midX + (full.midX - bar.midX) * progress
         let centerY = bar.midY + (full.midY - bar.midY) * progress
-        // 一時停止中の縮小は展開している分だけ効かせる
-        let pauseScale = player.isPlaying
-            ? 1.0 : 1.0 - 0.06 * progress
+        // デフォルト（波形オフ）は再生時0.94倍を基準に、
+        // 停止時はその0.85倍＝0.799倍。波形（棒／膜）は従来通り
+        // 再生時1.0倍、停止時0.94倍。縮小は
+        // 展開している分だけ効かせ、ミニ表示は従来寸法
+        let pauseScale: CGFloat
+        if waveformStyle == .off {
+            pauseScale = player.isPlaying
+                ? 1.0 - 0.06 * progress
+                : 1.0 - 0.201 * progress
+        } else {
+            pauseScale = player.isPlaying
+                ? 1.0
+                : 1.0 - 0.06 * progress
+        }
         // 枠自体は全画面寸法で固定し、縮小はscaleEffect
         // （変換）でやる。以前はframeの幅・高さを直接
         // アニメーションしていたため、毎フレームレイアウトと
@@ -3508,8 +3610,13 @@ private struct MusicViewContent: View {
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
             style: .circular))
-        // 影は付けない。ぼかしの合成が遷移中の引っかかりに
-        // なるため（凌指示で削除）
+        // 影はデフォルト（波形オフ）だけ。展開度で濃さを
+        // 補間し、ミニ表示では消える。半径・ずれは固定で
+        // scaleEffectにより見た目も一緒に縮む
+        .shadow(color: .black.opacity(
+                    waveformStyle == .off
+                    ? 0.35 * progress : 0),
+                radius: 24, y: 12)
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
@@ -4600,95 +4707,19 @@ private struct MusicViewContent: View {
             forKey: "ytlite.musicRecentTracks")
     }
 
-    /// Musicの画像URLは応答時点で小さい寸法指定になっている
-    /// （検索の曲行は120px、棚は544px。2026-12-17 VM実測）ため、
-    /// そのまま表示するとRetinaでぼやける。googleusercontent系は
-    /// 末尾の寸法指定（=w120-h120-p-l90-rj等）を表示寸法×3程度へ
-    /// 書き換えて取り直す（1080px指定が通ることも実測済み）。
-    /// ただし動画サムネイル（16:9等、正方形でないもの）のw/hを
-    /// 両方とも同じ値にすると、サーバーが正方形へ黒帯で埋めた
-    /// 画像を返し、正方形枠の上下に黒帯が見える。そのため元の
-    /// 縦横比を保ち、横長なら横幅＝指定寸法、縦長なら高さ＝
-    /// 指定寸法になるよう比例させ、埋め草指定（p）も外す。
-    /// 正方形アートワークは従来通り正方形で取る。
-    /// i.ytimg系は全寸法でmaxresdefaultへ寄せる（256pxでも
-    /// hqdefaultの4:3黒帯入りを掴まないため。実際の取得先の
-    /// 振り分けはImageCache側で寸法ごとに行う）
+    /// アートワーク表示用URL。オフライン曲の保存済み
+    /// アートワークがあればそれを使い、オフラインでも
+    /// 表示できるようにする。保存画質が表示寸法に足りない
+    /// 場合だけ、オンライン時はリモートを取り直す
+    /// （寸法指定の書き換え自体はMusicArtworkURL共通）
     private func artwork(_ url: URL?, size: Int) -> URL? {
         guard let url else { return nil }
-        var text = url.absoluteString
-        if text.contains("googleusercontent.com") {
-            guard let equal = text.lastIndex(of: "="),
-                  !text[text.index(after: equal)...].contains("/") else {
-                // 縦横比が分からない時は横幅だけ指定し、
-                // 正方形への黒帯埋めを起こさせない
-                return URL(string: text + "=w\(size)-l90-rj")
-            }
-            let head = String(text[...equal])
-            let rawParts = text[text.index(after: equal)...]
-                .split(separator: "-").map(String.init)
-            func dimension(_ key: Character) -> Int? {
-                for part in rawParts where part.first == key {
-                    let digits = part.dropFirst()
-                    if !digits.isEmpty,
-                       digits.allSatisfy(\.isNumber) {
-                        return Int(digits)
-                    }
-                }
-                return nil
-            }
-            let originalWidth = dimension("w")
-            let originalHeight = dimension("h")
-            let isSquare = originalWidth == nil
-                || originalHeight == nil
-                || originalWidth == originalHeight
-            var targetWidth = size
-            var targetHeight = size
-            if let originalWidth, let originalHeight,
-               originalWidth > 0, originalHeight > 0,
-               originalWidth != originalHeight {
-                if originalWidth > originalHeight {
-                    targetHeight = max(
-                        1, (size * originalHeight
-                            + originalWidth / 2) / originalWidth)
-                } else {
-                    targetWidth = max(
-                        1, (size * originalWidth
-                            + originalHeight / 2) / originalHeight)
-                }
-            }
-            let parts = rawParts.compactMap { part -> String? in
-                let digits = part.dropFirst()
-                guard let first = part.first,
-                      "whs".contains(first),
-                      !digits.isEmpty,
-                      digits.allSatisfy(\.isNumber) else {
-                    // 正方形でない画像では黒帯で埋める
-                    // 指定（p）を外す
-                    return (!isSquare && part == "p") ? nil : part
-                }
-                switch first {
-                case "w": return "w\(targetWidth)"
-                case "h": return "h\(targetHeight)"
-                default: return "s\(size)"
-                }
-            }
-            return URL(string: head + parts.joined(separator: "-"))
+        if url.isFileURL { return url }
+        if let local = musicCache.localArtwork(forRemoteURL: url),
+           musicCache.isOffline || local.quality >= size {
+            return local.url
         }
-        if text.contains("i.ytimg.com/vi/") {
-            for name in ["hqdefault", "mqdefault", "sddefault",
-                         "hq720", "default"] {
-                if let range = text.range(of: "/\(name).jpg") {
-                    text.replaceSubrange(range, with: "/maxresdefault.jpg")
-                    if let query = text.firstIndex(of: "?") {
-                        text = String(text[..<query])
-                    }
-                    break
-                }
-            }
-            return URL(string: text)
-        }
-        return url
+        return MusicArtworkURL.transform(url, size: size)
     }
 
     private func loadLyrics(_ track: VideoItem) {
@@ -4884,11 +4915,15 @@ private struct MusicViewContent: View {
     /// よう5秒置き、その間に曲が変わっていたらやめる
     /// （高速に飛ばした曲まで貯めないため）
     private func scheduleMusicCache() {
-        guard let track = currentTrack,
-              let candidate = player.currentStreamCandidate,
+        guard let track = currentTrack else { return }
+        // 保存済み曲はアートワーク未保存・画質変更分だけ補う
+        if musicCache.isCached(track.id) {
+            musicCache.refreshArtworkIfNeeded()
+            return
+        }
+        guard let candidate = player.currentStreamCandidate,
               candidate.audioOnlyFormat,
-              musicCache.isPlaylistTrack(track.id),
-              !musicCache.isCached(track.id) else { return }
+              musicCache.isPlaylistTrack(track.id) else { return }
         cacheScheduleTask?.cancel()
         cacheScheduleTask = Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)

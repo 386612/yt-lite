@@ -2,6 +2,106 @@ import SwiftUI
 import UIKit
 import ImageIO
 
+/// MusicアートワークURLの寸法指定書き換え。
+/// 表示（MusicView）・Now Playing・オフライン保存
+/// （MusicCacheStore）で同じ取得先を使うため共通化する。
+///
+/// Musicの画像URLは応答時点で小さい寸法指定になっている
+/// （検索の曲行は120px、棚は544px。2026-12-17 VM実測）ため、
+/// そのまま表示するとRetinaでぼやける。googleusercontent系は
+/// 末尾の寸法指定（=w120-h120-p-l90-rj等）を指定寸法へ
+/// 書き換えて取り直す（1080px指定が通ることも実測済み）。
+/// ただし動画サムネイル（16:9等、正方形でないもの）のw/hを
+/// 両方とも同じ値にすると、サーバーが正方形へ黒帯で埋めた
+/// 画像を返し、正方形枠の上下に黒帯が見える。そのため元の
+/// 縦横比を保ち、横長なら横幅＝指定寸法、縦長なら高さ＝
+/// 指定寸法になるよう比例させ、埋め草指定（p）も外す。
+/// 正方形アートワークは従来通り正方形で取る。
+/// i.ytimg系は全寸法でmaxresdefaultへ寄せる（256pxでも
+/// hqdefaultの4:3黒帯入りを掴まないため。実際の取得先の
+/// 振り分けはImageCache／保存側で寸法ごとに行う）
+enum MusicArtworkURL {
+    static func transform(_ url: URL, size: Int) -> URL {
+        guard !url.isFileURL else { return url }
+        var text = url.absoluteString
+        if text.contains("googleusercontent.com") {
+            guard let equal = text.lastIndex(of: "="),
+                  !text[text.index(after: equal)...].contains("/")
+            else {
+                // 縦横比が分からない時は横幅だけ指定し、
+                // 正方形への黒帯埋めを起こさせない
+                return URL(string: text + "=w\(size)-l90-rj") ?? url
+            }
+            let head = String(text[...equal])
+            let rawParts = text[text.index(after: equal)...]
+                .split(separator: "-").map(String.init)
+            func dimension(_ key: Character) -> Int? {
+                for part in rawParts where part.first == key {
+                    let digits = part.dropFirst()
+                    if !digits.isEmpty,
+                       digits.allSatisfy(\.isNumber) {
+                        return Int(digits)
+                    }
+                }
+                return nil
+            }
+            let originalWidth = dimension("w")
+            let originalHeight = dimension("h")
+            let isSquare = originalWidth == nil
+                || originalHeight == nil
+                || originalWidth == originalHeight
+            var targetWidth = size
+            var targetHeight = size
+            if let originalWidth, let originalHeight,
+               originalWidth > 0, originalHeight > 0,
+               originalWidth != originalHeight {
+                if originalWidth > originalHeight {
+                    targetHeight = max(
+                        1, (size * originalHeight
+                            + originalWidth / 2) / originalWidth)
+                } else {
+                    targetWidth = max(
+                        1, (size * originalWidth
+                            + originalHeight / 2) / originalHeight)
+                }
+            }
+            let parts = rawParts.compactMap { part -> String? in
+                let digits = part.dropFirst()
+                guard let first = part.first,
+                      "whs".contains(first),
+                      !digits.isEmpty,
+                      digits.allSatisfy(\.isNumber) else {
+                    // 正方形でない画像では黒帯で埋める
+                    // 指定（p）を外す
+                    return (!isSquare && part == "p") ? nil : part
+                }
+                switch first {
+                case "w": return "w\(targetWidth)"
+                case "h": return "h\(targetHeight)"
+                default: return "s\(size)"
+                }
+            }
+            return URL(string: head + parts.joined(separator: "-"))
+                ?? url
+        }
+        if text.contains("i.ytimg.com/vi/") {
+            for name in ["hqdefault", "mqdefault", "sddefault",
+                         "hq720", "default"] {
+                if let range = text.range(of: "/\(name).jpg") {
+                    text.replaceSubrange(
+                        range, with: "/maxresdefault.jpg")
+                    if let query = text.firstIndex(of: "?") {
+                        text = String(text[..<query])
+                    }
+                    break
+                }
+            }
+            return URL(string: text) ?? url
+        }
+        return url
+    }
+}
+
 /// 画像キャッシュ（AsyncImage はキャッシュが弱く再取得が多いため自前で持つ）
 final class ImageCache {
     static let shared = ImageCache()
@@ -169,11 +269,25 @@ final class ImageCache {
             }
             var image: UIImage? = nil
             for candidate in urls {
-                var request = URLRequest(url: candidate)
-                request.cachePolicy = .returnCacheDataElseLoad
-                guard let (data, response) = try? await URLSession.shared
-                        .data(for: request),
-                      (response as? HTTPURLResponse)?.statusCode == 200,
+                // オフライン曲の保存済みアートワーク等の
+                // ローカルファイルは直接読む（URLSessionの
+                // file URL取得に頼らない）
+                let data: Data?
+                if candidate.isFileURL {
+                    data = try? Data(contentsOf: candidate)
+                } else {
+                    var request = URLRequest(url: candidate)
+                    request.cachePolicy = .returnCacheDataElseLoad
+                    if let (loaded, response) = try? await URLSession
+                        .shared.data(for: request),
+                       (response as? HTTPURLResponse)?.statusCode
+                           == 200 {
+                        data = loaded
+                    } else {
+                        data = nil
+                    }
+                }
+                guard let data,
                       let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else { continue }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
                 if (candidate.absoluteString.contains("maxresdefault")
@@ -214,8 +328,8 @@ extension ImageCache {
     /// 原寸デコードするとメモリとデコード時間を浪費するため。
     /// デコード自体もここ（バックグラウンド）で済ませ、描画時の
     /// メインスレッドデコードによるカクつきを避ける。
-    private static func decode(_ data: Data,
-                               maxPixelSize: Int = 1280) -> UIImage? {
+    static func decode(_ data: Data,
+                       maxPixelSize: Int = 1280) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,

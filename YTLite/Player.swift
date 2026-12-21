@@ -6271,10 +6271,26 @@ struct MiniPlayerView: View {
     /// Music曲のミニ表示（左に正方形アートワーク、右に曲名）。
     /// 枠寸法は通常ミニと同じ240×135に固定する
     private func musicArtwork(_ video: VideoItem) -> some View {
-        HStack(spacing: 0) {
+        // オフライン曲の保存済みアートワークがあれば使う
+        // （保存画質が512pxに足りない場合だけオンライン時に
+        // リモートを使う）
+        let artworkURL: URL? = {
+            if let thumbnailURL = video.thumbnailURL,
+               thumbnailURL.isFileURL {
+                return thumbnailURL
+            }
+            if let local = MusicCacheStore.shared
+                .artworkFileURL(forVideoID: video.id),
+               MusicCacheStore.shared.isOffline
+                   || local.quality >= 512 {
+                return local.url
+            }
+            return video.thumbnailURL
+        }()
+        return HStack(spacing: 0) {
             ZStack {
                 Color(white: 0.15)
-                CachedImage(url: video.thumbnailURL,
+                CachedImage(url: artworkURL,
                             maxPixelSize: 512, fadesIn: false)
             }
             .frame(width: 240 * 9.0 / 16.0, height: 240 * 9.0 / 16.0)

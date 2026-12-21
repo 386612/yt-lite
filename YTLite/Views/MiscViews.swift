@@ -2259,6 +2259,11 @@ struct SettingsSheetView: View {
                 Text("720px").tag(720)
                 Text("1080px").tag(1080)
             }
+            .onChange(of: musicArtworkQuality) { _, _ in
+                // オフライン曲の保存済みアートワークも
+                // 新しい設定画質で取り直す
+                MusicCacheStore.shared.refreshArtworkIfNeeded()
+            }
             Toggle(LK("Musicアートワークアニメーション"),
                    isOn: $musicArtworkAnimation)
             Picker(LK("アプリアイコン"), selection: $appIcon) {
@@ -2399,10 +2404,16 @@ struct SettingsSheetView: View {
             }
             Toggle(LK("プレイリスト曲をキャッシュ"),
                    isOn: $musicCacheEnabled)
+            .onChange(of: musicCacheEnabled) { _, enabled in
+                if enabled {
+                    MusicCacheStore.shared
+                        .refreshArtworkIfNeeded()
+                }
+            }
         } header: {
             Text(verbatim: L("ダウンロード"))
         } footer: {
-            Text(verbatim: L("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。"))
+            Text(verbatim: L("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声とアートワーク（設定画質）を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。"))
         }
     }
 

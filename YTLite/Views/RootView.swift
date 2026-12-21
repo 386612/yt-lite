@@ -349,13 +349,13 @@ struct RootView: View {
                         Capsule().stroke(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.14 : 0.55),
+                                          dark ? 0.10 : 0.55),
                                       location: 0),
                                 .init(color: Color.white.opacity(
                                           dark ? 0.10 : 0.20),
                                       location: 0.45),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.14 : 0.30),
+                                          dark ? 0.10 : 0.30),
                                       location: 1),
                             ],
                             startPoint: .top,

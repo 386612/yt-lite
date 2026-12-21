@@ -476,7 +476,7 @@ struct CircularWaveformView: View {
     /// 輪の後ろ／最後面）。棒では粒・輪が無いため、
     /// レイヤーの上下（呼び出し側）だけで決まる
     var artworkPosition: WaveformArtworkPosition = .back
-    /// アートワークの縮小率（一時停止中0.94）。
+    /// アートワークの縮小率（再生時0.94／停止時0.85）。
     /// 円内の消し込み半径を実物に合わせるため
     var artworkScale: CGFloat = 1
     /// 棒をグラデーションで動くレインボーにするか。

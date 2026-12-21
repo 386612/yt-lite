@@ -394,6 +394,23 @@ enum Settings {
     /// 256 / 544 / 720 / 1080、デフォルト720）
     static let musicArtworkQualityKey = "ytlite.musicArtworkQuality"
 
+    /// Musicアートワーク画質（長辺px）。オフライン曲へ
+    /// 保存するアートワークもこの画質で取る
+    static var musicArtworkQuality: Int {
+        get {
+            let value = UserDefaults.standard
+                .integer(forKey: musicArtworkQualityKey)
+            return [256, 544, 720, 1080].contains(value)
+                ? value : 720
+        }
+        set {
+            UserDefaults.standard.set(
+                [256, 544, 720, 1080].contains(newValue)
+                    ? newValue : 720,
+                forKey: musicArtworkQualityKey)
+        }
+    }
+
     /// Musicアートワークの移動アニメーション（デフォルトON）。
     /// OFFではミニ画像を常時表示し、再生画面はフェードで
     /// 開閉する（移動レイヤーを出さない分軽い）

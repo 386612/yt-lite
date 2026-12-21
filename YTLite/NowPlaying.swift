@@ -122,6 +122,18 @@ final class NowPlayingCenter {
                 canNext: Bool, canPrevious: Bool,
                 canSeek: Bool, force: Bool = false) {
         configureIfNeeded()
+        // オフライン曲の保存済みアートワークがあれば
+        // ロック画面等でもそれを使う（保存画質が512pxに
+        // 足りない場合だけオンライン時にリモートを使う）
+        let effectiveArtworkURL: URL? = {
+            guard isMusic,
+                  let local = MusicCacheStore.shared
+                      .artworkFileURL(forVideoID: videoID),
+                  MusicCacheStore.shared.isOffline
+                      || local.quality >= 512
+            else { return artworkURL }
+            return local.url
+        }()
         let signature = [
             videoID, title, artist,
             isMusic ? "music" : "video",
@@ -129,7 +141,7 @@ final class NowPlayingCenter {
             isPlaying ? "playing" : "paused",
             String(format: "%.2f", rate),
             String(format: "%.1f", duration),
-            artworkURL?.absoluteString ?? "",
+            effectiveArtworkURL?.absoluteString ?? "",
             canNext ? "next" : "-",
             canPrevious ? "prev" : "-",
             canSeek ? "seek" : "-",
@@ -174,7 +186,7 @@ final class NowPlayingCenter {
         }
         // 取得済みアートワークが同じ曲のものなら即座に載せる
         // （一時停止のたびに画像が消えて戻るのを防ぐ）
-        let artworkKey = artworkURL.map {
+        let artworkKey = effectiveArtworkURL.map {
             videoID + "|" + $0.absoluteString
         }
         if let artworkKey, artworkKey == cachedArtworkKey,
@@ -187,11 +199,11 @@ final class NowPlayingCenter {
 
         // アートワークは後から差し込む（表示を待たせない）。
         // Musicの小さい寸法指定URLは512pxへ寄せて取り直す
-        guard let artworkURL, let artworkKey,
+        guard let effectiveArtworkURL, let artworkKey,
               artworkKey != cachedArtworkKey else { return }
         artworkGeneration += 1
         let generation = artworkGeneration
-        let fetchURL = Self.artworkFetchURL(artworkURL)
+        let fetchURL = Self.artworkFetchURL(effectiveArtworkURL)
         Task { [weak self] in
             guard let image = await ImageCache.shared.image(
                 for: fetchURL, maxPixelSize: 512) else { return }
@@ -231,65 +243,10 @@ final class NowPlayingCenter {
         commands.seekBackwardCommand.isEnabled = false
     }
 
-    /// googleusercontent系の寸法指定（=w120-h120-...）を
-    /// 512pxへ書き換える。それ以外はそのまま。
-    /// 動画サムネイル（16:9等）のw/hを両方512にすると
-    /// 黒帯で埋めた正方形が返るため、元の縦横比を保って
-    /// 長辺を512にし、埋め草指定（p）も外す
+    /// Musicの小さい寸法指定URLを512pxへ寄せる
+    /// （書き換え自体はMusicArtworkURL共通。
+    /// 保存済みアートワークのローカルファイルはそのまま）
     private static func artworkFetchURL(_ url: URL) -> URL {
-        let text = url.absoluteString
-        guard text.contains("googleusercontent.com"),
-              let equal = text.lastIndex(of: "="),
-              !text[text.index(after: equal)...].contains("/")
-        else { return url }
-        let size = 512
-        let head = String(text[...equal])
-        let rawParts = text[text.index(after: equal)...]
-            .split(separator: "-").map(String.init)
-        func dimension(_ key: Character) -> Int? {
-            for part in rawParts where part.first == key {
-                let digits = part.dropFirst()
-                if !digits.isEmpty,
-                   digits.allSatisfy(\.isNumber) {
-                    return Int(digits)
-                }
-            }
-            return nil
-        }
-        let originalWidth = dimension("w")
-        let originalHeight = dimension("h")
-        let isSquare = originalWidth == nil
-            || originalHeight == nil
-            || originalWidth == originalHeight
-        var targetWidth = size
-        var targetHeight = size
-        if let originalWidth, let originalHeight,
-           originalWidth > 0, originalHeight > 0,
-           originalWidth != originalHeight {
-            if originalWidth > originalHeight {
-                targetHeight = max(
-                    1, (size * originalHeight
-                        + originalWidth / 2) / originalWidth)
-            } else {
-                targetWidth = max(
-                    1, (size * originalWidth
-                        + originalHeight / 2) / originalHeight)
-            }
-        }
-        let parts = rawParts.compactMap { part -> String? in
-            let digits = part.dropFirst()
-            guard let first = part.first,
-                  "whs".contains(first),
-                  !digits.isEmpty,
-                  digits.allSatisfy(\.isNumber) else {
-                return (!isSquare && part == "p") ? nil : part
-            }
-            switch first {
-            case "w": return "w\(targetWidth)"
-            case "h": return "h\(targetHeight)"
-            default: return "s\(size)"
-            }
-        }
-        return URL(string: head + parts.joined(separator: "-")) ?? url
+        MusicArtworkURL.transform(url, size: 512)
     }
 }

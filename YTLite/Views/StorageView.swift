@@ -190,16 +190,19 @@ struct StorageManagementView: View {
     }
 
     var body: some View {
-        Form {
-            totalSection
-            diskSection
-            downloadsSection
-            musicCacheSection
-            memorySection
-            appDataSection
-            bulkSection
+        ScrollView {
+            LazyVStack(spacing: 20) {
+                totalSection
+                diskSection
+                downloadsSection
+                musicCacheSection
+                memorySection
+                appDataSection
+                bulkSection
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
         }
-        .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("ストレージ管理"))
@@ -224,34 +227,65 @@ struct StorageManagementView: View {
     // MARK: 合計
 
     private var totalSection: some View {
-        Section {
-            HStack {
-                Text(verbatim: L("使用量（実測）"))
-                Spacer()
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: L("使用量（実測）"))
+                .font(.subheadline).foregroundColor(YTColor.secondaryText)
+            HStack(alignment: .firstTextBaseline) {
                 if measuring {
                     ProgressView()
                 } else {
                     Text(Format.fileSize(snapshot?.total ?? 0))
-                        .foregroundColor(.gray)
+                        .font(.system(size: 34, weight: .bold, design: .rounded))
+                        .foregroundColor(YTColor.primaryText)
                 }
+                Spacer()
+                Button(L("再計測")) { Task { await measure() } }
+                    .font(.subheadline.weight(.semibold))
+                    .disabled(measuring || busy)
             }
             if let free = snapshot?.freeBytes {
-                LabeledContent(LK("端末の空き容量"),
-                               value: Format.fileSize(free))
+                Text(verbatim: L("端末の空き容量") + "  " + Format.fileSize(free))
+                    .font(.caption).foregroundColor(YTColor.secondaryText)
             }
-            Button(L("再計測")) {
-                Task { await measure() }
-            }
-            .disabled(measuring || busy)
-        } footer: {
             Text(verbatim: L("アプリ内ファイルの実測値。iOS設定の表示とはアプリ本体分などでずれる。LiveContainer等のゲスト実行ではホスト側の集計と一致しない場合がある。"))
+                .font(.caption).foregroundColor(YTColor.secondaryText)
+                .padding(.top, 4)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(YTColor.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func card<Content: View>(title: String? = nil,
+                                     footer: String? = nil,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title).font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+                    .padding(.horizontal, 4)
+            }
+            VStack(spacing: 0) { content() }
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(YTColor.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            if let footer {
+                Text(footer).font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var rowDivider: some View {
+        Divider().overlay(YTColor.divider).padding(.leading, 0)
     }
 
     // MARK: ディスク内訳
 
     private var diskSection: some View {
-        Section(LK("ディスク内訳")) {
+        card(title: L("ディスク内訳")) {
             row(Lf("ダウンロード（%@件）", "\(downloads.items.count)"),
                 bytes: snapshot?.downloads)
             row(L("Musicキャッシュ（プレイリスト曲・")
@@ -262,11 +296,11 @@ struct StorageManagementView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: L("キャッシュフォルダ"))
                     Text(verbatim: L("画像等のHTTPキャッシュ（上限128MB）"))
-                        .font(.caption).foregroundColor(.gray)
+                        .font(.caption).foregroundColor(YTColor.secondaryText)
                 }
                 Spacer()
                 Text(Format.fileSize(snapshot?.caches ?? 0))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                 deleteButton { clearCacheFolder() }
             }
             ForEach(snapshot?.cacheEntries ?? []) { entry in
@@ -277,7 +311,7 @@ struct StorageManagementView: View {
                         .truncationMode(.middle)
                     Spacer()
                     Text(Format.fileSize(entry.bytes))
-                        .font(.caption).foregroundColor(.gray)
+                        .font(.caption).foregroundColor(YTColor.secondaryText)
                     deleteButton { clearCacheEntry(entry.name) }
                 }
                 .padding(.leading, 16)
@@ -286,11 +320,11 @@ struct StorageManagementView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: L("Webサイトデータ"))
                     Text(verbatim: L("Cookieログイン・公式ページ表示のWebView分"))
-                        .font(.caption).foregroundColor(.gray)
+                        .font(.caption).foregroundColor(YTColor.secondaryText)
                 }
                 Spacer()
                 Text(Format.fileSize(snapshot?.webKit ?? 0))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
             }
             Button(L("Webキャッシュのみ削除")) { clearWebCache() }
                 .disabled(busy)
@@ -302,12 +336,12 @@ struct StorageManagementView: View {
                 Text(verbatim: L("一時ファイル"))
                 Spacer()
                 Text(Format.fileSize(snapshot?.temporary ?? 0))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                 deleteButton { clearTemporary() }
             }
             row(L("その他ライブラリ"), bytes: snapshot?.otherLibrary)
             Text(verbatim: L("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。"))
-                .font(.caption).foregroundColor(.gray)
+                .font(.caption).foregroundColor(YTColor.secondaryText)
         }
     }
 
@@ -316,26 +350,24 @@ struct StorageManagementView: View {
     @ViewBuilder
     private var downloadsSection: some View {
         if !downloads.items.isEmpty {
-            Section(LK("ダウンロード済み")) {
+            card(title: L("ダウンロード済み")) {
                 ForEach(downloads.items) { item in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title).lineLimit(2)
                             Text(item.channelTitle)
-                                .font(.caption).foregroundColor(.gray)
+                                .font(.caption).foregroundColor(YTColor.secondaryText)
                                 .lineLimit(1)
                         }
                         Spacer()
                         Text(Format.fileSize(downloads.fileSize(for: item)))
-                            .font(.caption).foregroundColor(.gray)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(L("削除"), role: .destructive) {
+                            .font(.caption).foregroundColor(YTColor.secondaryText)
+                        deleteButton {
                             downloads.delete(item)
                             Task { await measure() }
                         }
-                        .tint(.red)
                     }
+                    .padding(.vertical, 8)
                 }
                 Button(L("ダウンロードをすべて削除"), role: .destructive) {
                     confirm = .allDownloads
@@ -347,9 +379,16 @@ struct StorageManagementView: View {
     // MARK: Musicキャッシュ（プレイリスト曲のみ）
 
     private var musicCacheSection: some View {
-        Section {
+        card(title: L("Musicキャッシュ"),
+             footer: L("プレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声とアートワーク（設定画質）を保存して次回からキャッシュで再生・表示する。プレイリスト全曲の一括取得はしない（曲数分のリクエストでbot判定を悪化させるため）。上限を超えたら最後に再生したのが古い順に消す。OFFにすると保存もキャッシュ再生もしない（保存済みは残る）。「キャッシュをすべてクリア」の対象外。")) {
             Toggle(LK("プレイリスト曲をキャッシュ"),
                    isOn: $musicCacheEnabled)
+            .onChange(of: musicCacheEnabled) { _, enabled in
+                if enabled {
+                    MusicCacheStore.shared
+                        .refreshArtworkIfNeeded()
+                }
+            }
             if musicCacheEnabled {
             Picker(LK("上限"), selection: $musicCacheLimitMB) {
                 Text("256MB").tag(256)
@@ -368,69 +407,54 @@ struct StorageManagementView: View {
                 Spacer()
                 if !musicCache.downloadingIDs.isEmpty {
                     Text(verbatim: Lf("取得中%@件", "\(musicCache.downloadingIDs.count)"))
-                        .font(.caption).foregroundColor(.gray)
+                        .font(.caption).foregroundColor(YTColor.secondaryText)
                 }
                 Text(Format.fileSize(musicCache.totalBytes)
                      + " / "
                      + Format.fileSize(
                          Settings.musicCacheLimitBytes))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
             }
-            ForEach(musicCache.items) { item in
+            NavigationLink {
+                MusicCacheListView()
+            } label: {
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title).lineLimit(2)
-                        Text(musicCacheSubtitle(item))
-                            .font(.caption).foregroundColor(.gray)
-                            .lineLimit(1)
-                    }
+                    Text(verbatim: L("キャッシュ済みの曲"))
+                        .foregroundColor(YTColor.primaryText)
                     Spacer()
-                    Text(Format.fileSize(musicCache.fileSize(for: item)))
-                        .font(.caption).foregroundColor(.gray)
+                    Text(verbatim: Lf("%@曲", "\(musicCache.items.count)"))
+                        .foregroundColor(YTColor.secondaryText)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(YTColor.secondaryText)
                 }
-                .swipeActions(edge: .trailing) {
-                    Button(L("削除"), role: .destructive) {
-                        musicCache.delete(item)
-                        Task { await measure() }
-                    }
-                    .tint(.red)
-                }
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
             }
+            .disabled(musicCache.items.isEmpty)
             if musicCache.items.isEmpty {
                 Text(verbatim: L("まだキャッシュがありません"))
-                    .font(.caption).foregroundColor(.gray)
+                    .font(.caption).foregroundColor(YTColor.secondaryText)
             } else {
                 Button(L("Musicキャッシュをすべて削除"),
                        role: .destructive) {
                     confirm = .allMusicCache
                 }
             }
-        } header: {
-            Text(verbatim: L("Musicキャッシュ"))
-        } footer: {
-            Text(verbatim: L("プレイリスト（いいねした曲を含む）内の曲だけ、再生した時に音声を保存して次回からキャッシュで再生する。プレイリスト全曲の一括取得はしない（曲数分のリクエストでbot判定を悪化させるため）。上限を超えたら最後に再生したのが古い順に消す。OFFにすると保存もキャッシュ再生もしない（保存済みは残る）。「キャッシュをすべてクリア」の対象外。"))
         }
     }
 
-    private func musicCacheSubtitle(
-        _ item: MusicCacheStore.Item) -> String {
-        var parts: [String] = []
-        if !item.artist.isEmpty { parts.append(item.artist) }
-        if !item.playlistTitles.isEmpty {
-            parts.append(item.playlistTitles.joined(separator: "・"))
-        }
-        return parts.joined(separator: " / ")
-    }
 
     // MARK: メモリキャッシュ
 
     private var memorySection: some View {
-        Section {
+        card(title: L("メモリキャッシュ"),
+             footer: L("メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。")) {
             HStack {
                 Text(verbatim: L("画像（デコード済み）"))
                 Spacer()
                 Text(Format.fileSize(Int64(ImageCache.shared.currentBytes)))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                 deleteButton {
                     ImageCache.shared.clear()
                     Task { await measure() }
@@ -441,7 +465,7 @@ struct StorageManagementView: View {
                 Spacer()
                 Text(Format.fileSize(
                     Int64(URLCache.shared.currentMemoryUsage)))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                 deleteButton {
                     URLCache.shared.removeAllCachedResponses()
                     Task { await measure() }
@@ -463,17 +487,14 @@ struct StorageManagementView: View {
                     Task { await measure() }
                 }
             }
-        } header: {
-            Text(verbatim: L("メモリキャッシュ"))
-        } footer: {
-            Text(verbatim: L("メモリ上のキャッシュはディスク使用量に含まれない。消すと再取得が増える。"))
         }
     }
 
     // MARK: アプリ内データ（UserDefaults）
 
     private var appDataSection: some View {
-        Section {
+        card(title: L("アプリ内データ"),
+             footer: L("設定ファイル内に保存される分で、合計には既に含まれている（二重計上していない）。")) {
             appDataRow(L("フィードキャッシュ"),
                        keys: ["ytlite.feedCache.home",
                               "ytlite.feedCache.subscriptions"]) {
@@ -494,7 +515,7 @@ struct StorageManagementView: View {
                 Text(Format.fileSize(StorageScanner.defaultsBytes(
                     keys: ["ytlite.watchHistory",
                            "ytlite.hiddenHistoryIDs"])))
-                    .foregroundColor(.gray)
+                    .foregroundColor(YTColor.secondaryText)
                 deleteButton { confirm = .history }
             }
             appDataRow(L("検索履歴"), keys: ["ytlite.searchHistory"]) {
@@ -503,21 +524,15 @@ struct StorageManagementView: View {
             appDataRow(L("視聴済みショート"), keys: ["ytlite.seenShorts"]) {
                 SeenShorts.clear()
             }
-        } header: {
-            Text(verbatim: L("アプリ内データ"))
-        } footer: {
-            Text(verbatim: L("設定ファイル内に保存される分で、合計には既に含まれている（二重計上していない）。"))
         }
     }
 
     private var bulkSection: some View {
-        Section {
+        card(footer: L("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えない。")) {
             Button(L("キャッシュをすべてクリア"), role: .destructive) {
                 confirm = .allCaches
             }
             .disabled(busy)
-        } footer: {
-            Text(verbatim: L("キャッシュフォルダ・Webキャッシュ・一時ファイル・メモリ／フィード／アバター／DeArrowキャッシュが対象。ダウンロード・Musicキャッシュ・履歴・設定・ログイン情報は消えない。"))
         }
     }
 
@@ -525,19 +540,21 @@ struct StorageManagementView: View {
 
     private func row(_ title: String, bytes: Int64?) -> some View {
         HStack {
-            Text(title)
+            Text(title).foregroundColor(YTColor.primaryText)
             Spacer()
-            Text(Format.fileSize(bytes ?? 0)).foregroundColor(.gray)
+            Text(Format.fileSize(bytes ?? 0))
+                .foregroundColor(YTColor.secondaryText)
         }
+        .padding(.vertical, 10)
     }
 
     private func appDataRow(_ title: String, keys: [String],
                             clear: @escaping () -> Void) -> some View {
         HStack {
-            Text(title)
+            Text(title).foregroundColor(YTColor.primaryText)
             Spacer()
             Text(Format.fileSize(StorageScanner.defaultsBytes(keys: keys)))
-                .foregroundColor(.gray)
+                .foregroundColor(YTColor.secondaryText)
             deleteButton {
                 clear()
                 Task { await measure() }
@@ -656,5 +673,64 @@ struct StorageManagementView: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Musicキャッシュ曲一覧（別ページ）
+
+struct MusicCacheListView: View {
+    @ObservedObject private var musicCache = MusicCacheStore.shared
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(musicCache.items) { item in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title).lineLimit(2)
+                                .foregroundColor(YTColor.primaryText)
+                            Text(subtitle(item))
+                                .font(.caption)
+                                .foregroundColor(YTColor.secondaryText)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text(Format.fileSize(musicCache.fileSize(for: item)))
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                    }
+                    .listRowBackground(YTColor.surface)
+                    .swipeActions(edge: .trailing) {
+                        Button(L("削除"), role: .destructive) {
+                            musicCache.delete(item)
+                        }
+                        .tint(.red)
+                    }
+                }
+            } header: {
+                Text(verbatim: Lf("%@曲・%@", "\(musicCache.items.count)",
+                                   Format.fileSize(musicCache.totalBytes)))
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .navigationTitle(LK("キャッシュ済みの曲"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .overlay {
+            if musicCache.items.isEmpty {
+                Text(verbatim: L("まだキャッシュがありません"))
+                    .foregroundColor(YTColor.secondaryText)
+            }
+        }
+    }
+
+    private func subtitle(_ item: MusicCacheStore.Item) -> String {
+        var parts: [String] = []
+        if !item.artist.isEmpty { parts.append(item.artist) }
+        if !item.playlistTitles.isEmpty {
+            parts.append(item.playlistTitles.joined(separator: "・"))
+        }
+        return parts.joined(separator: " / ")
     }
 }

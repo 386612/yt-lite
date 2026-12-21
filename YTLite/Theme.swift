@@ -147,9 +147,8 @@ private func ytGlass(transparency: String,
 /// タブバー（RootViewのclassicTabBar、通常表示時）と
 /// 同じ素材・同じ被せ濃さにする。clearガラス＋薄い
 /// 被せでは透明すぎてすりガラスに見えなかったため戻した。
-/// デザインによらず同じ質感。Musicは常時ダーク表示のため
-/// 被せ色だけ黒に差し替える（ライトテーマで白被せになると
-/// 白文字が読めなくなる）
+/// デザインによらず同じ質感。被せ色は全画面共通で背景色
+/// （Musicだけ黒被せだと他より暗く見えたため揃えた）
 struct YTFrostedBackground: View {
     var overlay: Color = YTColor.background
     var body: some View {
