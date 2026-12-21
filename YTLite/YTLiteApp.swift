@@ -102,7 +102,7 @@ struct YTLiteApp: App {
         #if compiler(>=6.2)
         if liquidGlass, officialLiquidGlass,
            #available(iOS 26.0, *) {
-            return 64
+            return 58
         }
         #endif
         return 0

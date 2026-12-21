@@ -2061,6 +2061,8 @@ extension InnerTubeData {
                          + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
                          + " keys=[\(json.keys.sorted().joined(separator: ","))]")
             if let info, info.avatarURL != nil {
+                Settings.accountAvatarURL =
+                    info.avatarURL?.absoluteString ?? ""
                 Settings.accountDebug = debug.joined(separator: " / ")
                 return info
             }
@@ -2069,11 +2071,16 @@ extension InnerTubeData {
                 if let guideInfo = await accountFromGuide(
                     debug: &debug, forceRefresh: forceRefresh),
                    guideInfo.avatarURL != nil {
+                    Settings.accountAvatarURL =
+                        guideInfo.avatarURL?.absoluteString ?? ""
                     Settings.accountDebug = debug.joined(separator: " / ")
                     return AccountInfo(name: info.name,
                                        handle: info.handle ?? guideInfo.handle,
                                        avatarURL: guideInfo.avatarURL)
                 }
+                // アイコンが取れなかったアカウントでは、前の
+                // アカウントのアイコンをタブに残さない
+                Settings.accountAvatarURL = ""
                 Settings.accountDebug = debug.joined(separator: " / ")
                 return info
             }
@@ -2083,6 +2090,8 @@ extension InnerTubeData {
         // 2) guide（認証あり）
         if let info = await accountFromGuide(debug: &debug,
                                              forceRefresh: forceRefresh) {
+            Settings.accountAvatarURL =
+                info.avatarURL?.absoluteString ?? ""
             Settings.accountDebug = debug.joined(separator: " / ")
             return info
         }

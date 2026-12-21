@@ -1298,6 +1298,10 @@ struct MyPageView: View {
     @State private var playlistsLoading = true
     @State private var showSettings = false
     @State private var alertMessage: String?
+    /// アカウントアイコン由来の代表色（公式のマイページ上部
+    /// グラデーション用）。アイコン未取得・未ログイン時はnil
+    @State private var headerTint: Color?
+    @Environment(\.colorScheme) private var colorScheme
 
     private let api = InnerTubeData()
 
@@ -1321,6 +1325,30 @@ struct MyPageView: View {
                     settingsSection
                 }
                 .padding(.bottom, 24 + bottomInset)
+                // 公式同様、アカウントアイコンの色が上部から
+                // 背景へ溶けるグラデーション。スクロールと一緒に
+                // 流れるようコンテンツ側の背景に敷き、ステータス
+                // バー下まで届くよう上へはみ出させる
+                .background(alignment: .top) {
+                    if let headerTint {
+                        LinearGradient(
+                            stops: [
+                                .init(color: headerTint.opacity(
+                                    colorScheme == .dark ? 0.55 : 0.32),
+                                      location: 0),
+                                .init(color: headerTint.opacity(
+                                    colorScheme == .dark ? 0.22 : 0.14),
+                                      location: 0.55),
+                                .init(color: headerTint.opacity(0),
+                                      location: 1),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing)
+                        .frame(height: 440)
+                        .offset(y: -100)
+                        .allowsHitTesting(false)
+                    }
+                }
             }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページ（履歴等）を開いた状態でマイページタブを
@@ -1346,6 +1374,7 @@ struct MyPageView: View {
                 RouteDestination(route: route, path: $path)
             }
             .task { await loadAccount() }
+            .task(id: headerAvatarURL) { await updateHeaderTint() }
             .sheet(isPresented: $showSettings) {
                 SettingsSheetView {
                     Task { await loadAccount() }
@@ -1360,6 +1389,31 @@ struct MyPageView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+        }
+    }
+
+    /// グラデーション色の元になるアイコン。アカウント取得前は
+    /// 保持済みURL（タブバー用）で先に色を出す
+    private var headerAvatarURL: URL? {
+        if let url = account?.avatarURL { return url }
+        guard Settings.isLoggedIn,
+              !Settings.accountAvatarURL.isEmpty else { return nil }
+        return URL(string: Settings.accountAvatarURL)
+    }
+
+    private func updateHeaderTint() async {
+        guard let url = headerAvatarURL else {
+            headerTint = nil
+            return
+        }
+        guard let image = await ImageCache.shared.image(
+            for: url, maxPixelSize: 128) else { return }
+        // 無彩色アイコンでは前の色を残さず消す
+        let tint = image.ytRepresentativeColor
+        // 取得中にアイコンが変わっていたら古い色を当てない
+        guard headerAvatarURL == url else { return }
+        withAnimation(.easeInOut(duration: 0.4)) {
+            headerTint = tint
         }
     }
 
@@ -1418,19 +1472,20 @@ struct MyPageView: View {
 
     private var historySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(verbatim: L("履歴"))
-                    .font(.headline)
-                    .foregroundColor(YTColor.primaryText)
-                Spacer()
-                Button(L("すべて表示")) { path.append(.history) }
-                    .font(.footnote.bold())
-                    .foregroundColor(YTColor.primaryText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(YTColor.surface)
-                    .cornerRadius(16)
+            // 公式同様「履歴 ›」見出し自体がタップで履歴一覧へ
+            Button { path.append(.history) } label: {
+                HStack(spacing: 4) {
+                    Text(verbatim: L("履歴"))
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    Image(systemName: "chevron.right")
+                        .font(.subheadline.bold())
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .padding(.horizontal, 16)
 
             if historyPreview.isEmpty, historyLoading {
@@ -1694,6 +1749,43 @@ struct MyPageView: View {
             myPlaylists = fetched
         }
         playlistsLoading = false
+    }
+}
+
+extension UIImage {
+    /// マイページ上部グラデーション用の代表色。16×16へ縮小して
+    /// 彩度の高い画素を重く平均する（単色アイコンはその色、
+    /// 写真アイコンは目立つ色に寄る）。ほぼ無彩色ならnilで
+    /// グラデーション自体を出さない
+    var ytRepresentativeColor: Color? {
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let context = CGContext(
+            data: &pixels, width: side, height: side,
+            bitsPerComponent: 8, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let cgImage else { return nil }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0,
+                                         width: side, height: side))
+        var r = 0.0, g = 0.0, b = 0.0, total = 0.0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = Double(pixels[i + 3]) / 255
+            guard alpha > 0.5 else { continue }
+            let pr = Double(pixels[i]) / 255 / alpha
+            let pg = Double(pixels[i + 1]) / 255 / alpha
+            let pb = Double(pixels[i + 2]) / 255 / alpha
+            let saturation = max(pr, pg, pb) - min(pr, pg, pb)
+            let weight = 0.05 + saturation * saturation
+            r += pr * weight
+            g += pg * weight
+            b += pb * weight
+            total += weight
+        }
+        guard total > 0 else { return nil }
+        r /= total; g /= total; b /= total
+        guard max(r, g, b) - min(r, g, b) > 0.08 else { return nil }
+        return Color(red: r, green: g, blue: b)
     }
 }
 
@@ -2386,6 +2478,9 @@ struct SettingsSheetView: View {
                     .foregroundColor(.green)
                 Button(L("ログアウト"), role: .destructive) {
                     OAuth.logout()
+                    if !Settings.isLoggedIn {
+                        Settings.accountAvatarURL = ""
+                    }
                     oauthLoggedIn = false
                     onChange()
                 }
@@ -2439,6 +2534,9 @@ struct SettingsSheetView: View {
                 }
                 Button(L("Cookieを削除"), role: .destructive) {
                     Settings.cookies = ""
+                    if !Settings.isLoggedIn {
+                        Settings.accountAvatarURL = ""
+                    }
                     cookieText = ""
                     cookieSaved = false
                     CookieLoginStore.clearWebViewCookies()

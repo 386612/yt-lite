@@ -57,6 +57,18 @@ enum Settings {
             newValue, forKey: "ytlite.bot.prefetchSuppression") }
     }
 
+    /// マイページタブに表示するアカウントアイコンのURL。
+    /// アカウント取得成功時に更新し、次回起動時も取得完了を
+    /// 待たずにタブへ出せるよう保持する。ログアウトして
+    /// ログイン手段が無くなったら空に戻す
+    static let accountAvatarURLKey = "ytlite.accountAvatarURL"
+    static var accountAvatarURL: String {
+        get { UserDefaults.standard.string(
+            forKey: accountAvatarURLKey) ?? "" }
+        set { UserDefaults.standard.set(
+            newValue, forKey: accountAvatarURLKey) }
+    }
+
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
     static var accountDebug: String {
         get { UserDefaults.standard.string(forKey: "ytlite.accountDebug") ?? "" }

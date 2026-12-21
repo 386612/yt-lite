@@ -154,10 +154,13 @@ extension View {
 
     /// ピル（カプセル）用ガラス。既存デザイン・旧iOSでは半透明黒
     /// カプセルになる（左下の時間表示など、明るい映像上でも
-    /// 読めるよう背景が要る箇所用）
-    func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65))
+    /// 読めるよう背景が要る箇所用）。interactiveは押下・
+    /// スライド時にガラスが反応する公式風タブバー用
+    func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65),
+                        interactive: Bool = false)
         -> some View {
-        modifier(YTGlassCapsuleModifier(fallback: fallback))
+        modifier(YTGlassCapsuleModifier(fallback: fallback,
+                                        interactive: interactive))
     }
 
     /// 角丸矩形用ガラス（通知ピル・スクラブ表示など小さい面だけ）
@@ -387,6 +390,7 @@ private struct YTGlassCircleModifier: ViewModifier {
 
 private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
+    var interactive: Bool = false
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
@@ -400,7 +404,8 @@ private struct YTGlassCapsuleModifier: ViewModifier {
             content.glassEffect(
                 ytGlass(transparency: transparency,
                         official: officialGlass,
-                        dark: colorScheme == .dark),
+                        dark: colorScheme == .dark,
+                        interactive: interactive),
                 in: Capsule())
         } else {
             content.background(fallback).clipShape(Capsule())

@@ -26,10 +26,24 @@ struct RootView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.officialLiquidGlassKey)
     private var officialLiquidGlass = false
+    /// マイページタブのアカウントアイコンURL（全デザイン共通。
+    /// アカウント取得時に更新され、次回起動時も保持分を出す）
+    @AppStorage(Settings.accountAvatarURLKey)
+    private var accountAvatarURLString = ""
+    /// システムタブバー用に円形へ切り抜いたアカウント画像。
+    /// tabItemは任意のビューをそのまま出せないため、
+    /// 画像として渡す（自前タブバーはAvatarViewで直接出す）
+    @State private var accountAvatarImage: UIImage?
     @Environment(\.colorScheme) private var colorScheme
     /// 自前タブバー（従来型／公式風）の実測高さ
     /// （ショート画面・マイページ・ミニプレーヤーの下端余白に使う）
     @State private var customTabBarHeight: CGFloat = 42
+    /// 公式風タブバーを指で押さえている／横スライド中か。
+    /// 選択ピルが指位置へ追従し、離した位置のタブで確定する
+    @State private var officialTabDragging = false
+    /// スライド中の選択ピル中心x（バー内座標）。nilなら
+    /// 選択中タブの中心に置く
+    @State private var officialTabDragCenterX: CGFloat?
 
     /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
     /// 旧iOSでは通常のLiquid Glassフォールバックになる）
@@ -148,6 +162,52 @@ struct RootView: View {
         musicMode ? musicState.tab : selectedTab
     }
 
+    private var accountAvatarURL: URL? {
+        accountAvatarURLString.isEmpty
+            ? nil : URL(string: accountAvatarURLString)
+    }
+
+    /// 自前タブバー（既存／公式風）のアイコン。マイページだけ
+    /// アカウントアイコンに替え、未ログイン・未取得時は
+    /// 従来の人物アイコンに戻す
+    @ViewBuilder
+    private func customTabIcon(index: Int, icon: String,
+                               iconSize: CGFloat,
+                               avatarSize: CGFloat,
+                               weight: Font.Weight = .regular)
+        -> some View {
+        if !musicMode, index == 4, let url = accountAvatarURL {
+            AvatarView(url: url, size: avatarSize)
+        } else {
+            Image(systemName: icon)
+                .font(.system(size: iconSize, weight: weight))
+        }
+    }
+
+    /// システムタブバー用にアカウント画像を円形へ切り抜く。
+    /// テンプレート画像としてタブバーの色で塗られないよう
+    /// 元の色のまま出す指定を付ける
+    private static func circularTabAvatar(_ image: UIImage)
+        -> UIImage {
+        let side: CGFloat = 28
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        return renderer.image { _ in
+            UIBezierPath(ovalIn: CGRect(
+                x: 0, y: 0, width: side, height: side)).addClip()
+            let scale = max(side / max(image.size.width, 1),
+                            side / max(image.size.height, 1))
+            let width = image.size.width * scale
+            let height = image.size.height * scale
+            image.draw(in: CGRect(
+                x: (side - width) / 2, y: (side - height) / 2,
+                width: width, height: height))
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
     /// 自前タブバーのタップ処理。従来型・公式風で共通にし、
     /// 再タップ最上部スクロール・＋の作成シート・Musicの
     /// 詳細閉じ／検索リセット／ライブラリ再取得を揃える
@@ -177,65 +237,247 @@ struct RootView: View {
     /// 黒く濃い浮遊カプセル＋ラベル無しアイコン＋選択部の
     /// 楕円背景にする。ガラス素材はTheme側で公式風tintに
     /// 揃うため、プレーヤー等の自前ガラス面と質感が合う。
-    /// Music表示中は同じカプセルのボタンだけが切り替わる
+    /// Music表示中は同じカプセルのボタンだけが切り替わる。
+    /// 指で押さえて横へスライドすると選択ピルが指に追従し、
+    /// 離した位置のタブで確定する（タップはその場で確定と
+    /// 同じ経路。再タップ最上部・＋の作成シート・Musicの
+    /// 詳細閉じ等はcustomTabBarTap共通）。バー外へ大きく
+    /// ずらして離した場合は確定しない。
+    /// 光沢はガラス面の上に上部ハイライト＋下部陰の
+    /// グラデーションと、縁の上明・下暗のグラデーション
+    /// ストロークを重ねて出す（濃いtintだけだと黒い面に
+    /// なり、公式の光沢感が出なかったため）。選択ピルにも
+    /// 同じ向きのグラデーションと縁ハイライトを付ける
     private var officialTabBar: some View {
-        let selected = customTabBarSelected
+        let items = customTabBarItems
         let dark = colorScheme == .dark
-        return HStack(spacing: 2) {
-            ForEach(Array(customTabBarItems.enumerated()),
-                    id: \.offset) { index, item in
-                Button {
-                    customTabBarTap(index)
-                } label: {
-                    Image(systemName: item.icon)
-                        .font(.system(
-                            size: !musicMode && index == 2
+        // ＋（index 2）は選択状態にならない（作成シートを
+        // 開いて元のタブへ戻る）ため、ピルは元のタブに置く
+        let displaySelected = !musicMode
+            && customTabBarSelected == 2
+            ? previousTab : customTabBarSelected
+        return GeometryReader { geo in
+            let count = max(items.count, 1)
+            let spacing: CGFloat = 2
+            let itemWidth = (geo.size.width - 12
+                - spacing * CGFloat(count - 1))
+                / CGFloat(count)
+            let step = itemWidth + spacing
+            let firstCenter = 6 + itemWidth / 2
+            let lastCenter = firstCenter
+                + step * CGFloat(count - 1)
+            let pillCenterX = officialTabDragCenterX
+                ?? (firstCenter
+                    + step * CGFloat(displaySelected))
+            // 指位置に一番近いタブ（スライド中の強調と
+            // 離した時の確定先）
+            let nearestIndex = min(
+                max(Int(((pillCenterX - firstCenter) / step)
+                            .rounded()), 0),
+                count - 1)
+            let activeIndex = officialTabDragging
+                ? nearestIndex : displaySelected
+            ZStack {
+                // ガラス面＋光沢。アイコンの下に敷くため、
+                // 光沢グラデーションでアイコンが洗われない
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .ytGlassCapsule(
+                        fallback: Color.black.opacity(0.82),
+                        interactive: true)
+                    .overlay {
+                        Capsule().fill(LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.16 : 0.38),
+                                      location: 0),
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.05 : 0.12),
+                                      location: 0.28),
+                                .init(color: Color.clear,
+                                      location: 0.55),
+                                .init(color: Color.black.opacity(
+                                          dark ? 0.14 : 0.05),
+                                      location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom))
+                    }
+                    .overlay {
+                        Capsule().stroke(LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.55 : 0.75),
+                                      location: 0),
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.12 : 0.20),
+                                      location: 0.45),
+                                .init(color: Color.black.opacity(
+                                          dark ? 0.35 : 0.14),
+                                      location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom),
+                            lineWidth: 1)
+                    }
+                    .shadow(
+                        color: Color.black.opacity(
+                            dark ? 0.35 : 0.18),
+                        radius: 14, y: 5)
+                // 選択ピル。スライド中は指中心へそのまま
+                // 追従し、少しだけ膨らむ。離すと確定先の
+                // 中心へバネで収まる
+                Capsule()
+                    .fill(LinearGradient(
+                        stops: [
+                            .init(color: dark
+                                      ? Color.white.opacity(0.24)
+                                      : Color.black.opacity(0.07),
+                                  location: 0),
+                            .init(color: dark
+                                      ? Color.white.opacity(0.13)
+                                      : Color.black.opacity(0.12),
+                                  location: 1),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom))
+                    .overlay {
+                        Capsule().stroke(LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.38 : 0.55),
+                                      location: 0),
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.06 : 0.10),
+                                      location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom),
+                            lineWidth: 0.8)
+                    }
+                    .frame(width: itemWidth, height: 42)
+                    .scaleEffect(
+                        x: officialTabDragging ? 1.04 : 1,
+                        y: officialTabDragging ? 1.08 : 1)
+                    .offset(x: pillCenterX - geo.size.width / 2)
+                    .animation(
+                        officialTabDragging
+                            ? Animation?.none
+                            : Animation.spring(
+                                response: 0.35,
+                                dampingFraction: 0.85),
+                        value: pillCenterX)
+                    .allowsHitTesting(false)
+                HStack(spacing: spacing) {
+                    ForEach(Array(items.enumerated()),
+                            id: \.offset) { index, item in
+                        customTabIcon(
+                            index: index, icon: item.icon,
+                            iconSize: !musicMode && index == 2
                                 ? 25 : 22,
-                            weight: .medium))
-                        .foregroundColor(
-                            dark ? Color.white
-                                 : YTColor.primaryText)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background {
-                            if selected == index {
-                                Capsule().fill(
-                                    dark
-                                        ? Color.white.opacity(0.16)
-                                        : Color.black.opacity(0.10))
-                            } else if !musicMode, index == 2 {
+                            avatarSize: 26, weight: .medium)
+                            .foregroundColor(
+                                dark ? Color.white
+                                     : YTColor.primaryText)
+                            .opacity(activeIndex == index
+                                     ? 1 : 0.78)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background {
                                 // 公式画像の＋は未選択でも
-                                // 円形の面が付く
-                                Circle().fill(
-                                    dark
-                                        ? Color.white.opacity(0.10)
-                                        : Color.black.opacity(0.07))
-                                    .frame(width: 44, height: 44)
+                                // 円形の面が付く。ピルが
+                                // 重なっている間は出さない
+                                if !musicMode, index == 2,
+                                   activeIndex != 2 {
+                                    Circle()
+                                        .fill(LinearGradient(
+                                            stops: [
+                                                .init(
+                                                    color: dark
+                                                        ? Color.white
+                                                            .opacity(0.16)
+                                                        : Color.black
+                                                            .opacity(0.05),
+                                                    location: 0),
+                                                .init(
+                                                    color: dark
+                                                        ? Color.white
+                                                            .opacity(0.08)
+                                                        : Color.black
+                                                            .opacity(0.09),
+                                                    location: 1),
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .bottom))
+                                        .overlay {
+                                            Circle().stroke(
+                                                Color.white.opacity(
+                                                    dark ? 0.22
+                                                         : 0.45),
+                                                lineWidth: 0.8)
+                                        }
+                                        .frame(width: 38,
+                                               height: 38)
+                                }
                             }
-                        }
-                        .contentShape(Rectangle())
+                            .contentShape(Rectangle())
+                            .accessibilityElement()
+                            .accessibilityLabel(
+                                item.label.isEmpty
+                                    ? L("作成") : item.label)
+                            // Buttonをやめてバー全体の
+                            // ドラッグで受けるため、読み上げでは
+                            // ボタンとして選べるよう特性を付ける
+                            .accessibilityAddTraits(
+                                displaySelected == index
+                                    ? [.isButton, .isSelected]
+                                    : .isButton)
+                            .accessibilityAction {
+                                customTabBarTap(index)
+                            }
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    item.label.isEmpty ? L("作成") : item.label)
-                .accessibilityAddTraits(
-                    selected == index ? .isSelected : [])
+                .padding(.horizontal, 6)
+                .animation(.easeInOut(duration: 0.15),
+                           value: activeIndex)
             }
+            .frame(height: 50)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        officialTabDragging = true
+                        officialTabDragCenterX = min(
+                            max(value.location.x, firstCenter),
+                            lastCenter)
+                    }
+                    .onEnded { value in
+                        // バーから大きく外れて離したら
+                        // 確定せず、ピルは元のタブへ戻る
+                        let cancelled = value.location.y < -24
+                            || value.location.y > 74
+                        let index = min(
+                            max(Int(((value.location.x
+                                      - firstCenter) / step)
+                                        .rounded()), 0),
+                            count - 1)
+                        officialTabDragging = false
+                        officialTabDragCenterX = nil
+                        if !cancelled {
+                            customTabBarTap(index)
+                        }
+                    })
         }
-        .padding(.horizontal, 6)
-        .frame(height: 56)
-        .ytGlassCapsule(fallback: Color.black.opacity(0.82))
-        .overlay {
-            Capsule().stroke(
-                dark ? Color.white.opacity(0.20)
-                     : Color.black.opacity(0.10),
-                lineWidth: 0.7)
-        }
-        .shadow(color: Color.black.opacity(dark ? 0.35 : 0.18),
-                radius: 14, y: 5)
-        .animation(.easeInOut(duration: 0.2), value: selected)
+        .frame(height: 50)
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
+        // Music切替で項目数が変わるため、スライド状態は
+        // 持ち越さない
+        .onChange(of: musicMode) { _, _ in
+            officialTabDragging = false
+            officialTabDragCenterX = nil
+        }
     }
 
     /// 既存デザイン用の従来型タブバー（全幅）。
@@ -264,11 +506,19 @@ struct RootView: View {
                         customTabBarTap(index)
                     } label: {
                         VStack(spacing: 1) {
-                            Image(systemName: item.icon)
-                                .font(.system(size: !musicMode
-                                               && index == 2
-                                               ? 24 : 19))
+                            customTabIcon(
+                                index: index, icon: item.icon,
+                                iconSize: !musicMode
+                                    && index == 2 ? 24 : 19,
+                                avatarSize: 24)
                                 .frame(height: 24)
+                                // アカウント画像は文字色で
+                                // 変わらないため、未選択時は
+                                // 薄くして選択状態を分ける
+                                .opacity(!musicMode && index == 4
+                                         && accountAvatarURL != nil
+                                         && selected != index
+                                         ? 0.65 : 1)
                             if !item.label.isEmpty {
                                 Text(item.label)
                                     .font(.system(size: 10))
@@ -352,8 +602,7 @@ struct RootView: View {
     // MARK: - タブ中身
 
     private var homeTabContent: some View {
-        HomeView(selectedTab: $selectedTab,
-                 onLogoTap: {
+        HomeView(onLogoTap: {
                      musicOpened = true
                      withAnimation(.easeInOut(duration: 0.25)) {
                          musicMode = true
@@ -417,6 +666,34 @@ struct RootView: View {
         }
     }
 
+    /// マイページのシステムタブバーボタン。アカウント画像が
+    /// あればそれをアイコンにし（Liquid Glass時はラベル無しで
+    /// 読み上げ名だけ残す）、無ければ従来の人物アイコン
+    @ViewBuilder
+    private var myPageTabLabel: some View {
+        if let image = accountAvatarImage {
+            if isLiquidGlassTabBar {
+                Image(uiImage: image)
+                    .renderingMode(.original)
+                    .resizable()
+                    .frame(width: 24, height: 24)
+                    .accessibilityLabel(L("マイページ"))
+            } else {
+                Label {
+                    Text(L("マイページ"))
+                } icon: {
+                    Image(uiImage: image)
+                        .renderingMode(.original)
+                        .resizable()
+                        .frame(width: 25, height: 25)
+                }
+            }
+        } else {
+            tabLabel(L("マイページ"),
+                     icon: "person.crop.circle")
+        }
+    }
+
     /// iOS 18以降のタブ構成。YTLite 5タブとMusic 3タブを
     /// 同じシステムTabViewに持ち、Music表示中はYTLite側を
     /// 隠してボタンだけを切り替える。.hiddenはタブ中身の
@@ -455,8 +732,7 @@ struct RootView: View {
             Tab(value: 4) {
                 myPageTabContent
             } label: {
-                tabLabel(L("マイページ"),
-                         icon: "person.crop.circle")
+                myPageTabLabel
             }
             .hidden(musicMode)
             Tab(value: 5) {
@@ -498,8 +774,7 @@ struct RootView: View {
                                  icon: "rectangle.stack") }
                 .tag(3)
             myPageTabContent
-                .tabItem { tabLabel(L("マイページ"),
-                         icon: "person.crop.circle") }
+                .tabItem { myPageTabLabel }
                 .tag(4)
         }
     }
@@ -725,6 +1000,26 @@ struct RootView: View {
                 session.startPiPIfPlaying()
             }
             // バックグラウンド再生ON・自動PiP OFFなら音声だけ継続
+        }
+        // マイページタブ用のアカウントアイコン取得。ホーム右上の
+        // アイコンを消した分、取得はここで行う（応答キャッシュ
+        // 600秒）。ログイン・ログアウト後の更新はアカウント
+        // 取得側と設定画面側で保持URLへ反映される
+        .task {
+            if Settings.isLoggedIn {
+                _ = await InnerTubeData().account()
+            }
+        }
+        .task(id: accountAvatarURLString) {
+            guard let url = accountAvatarURL else {
+                accountAvatarImage = nil
+                return
+            }
+            let loaded = await ImageCache.shared.image(
+                for: url, maxPixelSize: 128)
+            guard !Task.isCancelled else { return }
+            accountAvatarImage = loaded.map(
+                Self.circularTabAvatar)
         }
         .sheet(isPresented: $showCreateSheet) {
             CreateSheetView()

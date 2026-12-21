@@ -3,14 +3,11 @@ import SwiftUI
 /// ホーム：InnerTube のホームフィード（ゲストでもおすすめ風、ログイン時は個人向け）。
 /// カテゴリチップは固定クエリ検索で代替。
 struct HomeView: View {
-    @Binding var selectedTab: Int
     /// 左上ロゴタップでMusic専用UIへ切り替える
     var onLogoTap: () -> Void = {}
     @EnvironmentObject private var session: PlaybackSession
-    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
-    @State private var account: AccountInfo?
     @State private var videos: [VideoItem] = FeedCache.load("home")
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -41,9 +38,8 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             // 上部バーはsafeAreaInsetで浮かせ、フィードがその下を
-            // スクロールする形にする。既存デザインではタブバーと
-            // 同じすりガラスで、後ろのフィードがぼけて透ける。
-            // Liquid Glass時は従来通り不透明背景
+            // スクロールする形にする。デザインによらず既存と
+            // 同じすりガラスで、後ろのフィードがぼけて透ける
             VStack(spacing: 0) {
                 content
             }
@@ -52,20 +48,15 @@ struct HomeView: View {
                 VStack(spacing: 0) {
                     topBar
                     chipsRow
-                    if !liquidGlass {
-                        Divider().overlay(YTColor.divider)
-                    }
+                    Divider().overlay(YTColor.divider)
                 }
                 .background {
                     ZStack {
-                        if liquidGlass {
-                            YTColor.background
-                        } else {
-                            // タブバーと同じすりガラス＋テーマ色の
-                            // 薄い被せ。文字が読める濃さに揃える
-                            Rectangle().fill(.ultraThinMaterial)
-                            YTColor.background.opacity(0.65)
-                        }
+                        // 既存デザインのタブバーと同じすりガラス＋
+                        // テーマ色の薄い被せ。Liquid Glass／公式風
+                        // でも同じ質感にし、文字が読める濃さに揃える
+                        Rectangle().fill(.ultraThinMaterial)
+                        YTColor.background.opacity(0.65)
                     }
                     .ignoresSafeArea(edges: .top)
                 }
@@ -101,12 +92,8 @@ struct HomeView: View {
                 if showSearch { showSearch = false }
             }
             .task {
-                // フィードとアカウントは並行取得（直列だとアイコン表示が遅れる）
-                let accountTask: Task<AccountInfo?, Never>? =
-                    account == nil ? Task { await api.account() } : nil
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
                 await load()
-                if account == nil { account = await accountTask?.value }
             }
         }
     }
@@ -150,11 +137,6 @@ struct HomeView: View {
             } label: {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(YTColor.primaryText)
-            }
-            Button {
-                selectedTab = 4
-            } label: {
-                AvatarView(url: account?.avatarURL, size: 28)
             }
         }
         .font(.title3)
