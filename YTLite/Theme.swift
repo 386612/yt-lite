@@ -106,16 +106,22 @@ private func ytGlass(transparency: String,
                      official: Bool = false,
                      dark: Bool = true,
                      interactive: Bool = false,
-                     officialTabBar: Bool = false) -> Glass {
+                     officialTabBar: Bool = false,
+                     officialTabBarTintOpacity: Double = 0.60)
+    -> Glass {
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
-    // 黒0.55 tintにし、後ろのサムネイルの色と粒を透かし
-    // つつ明るい背景でも白アイコンが埋もれないよう
-    // しっかりトーンダウンする（乗算ブレンドの重ねは
-    // バーが真っ白になったため使わない）
+    // tintにし、後ろのサムネイルの色と粒を透かしつつ
+    // 明るい背景でも白アイコンが埋もれないようしっかり
+    // トーンダウンする（乗算ブレンドの重ねはバーが
+    // 真っ白になったため使わない）。tint濃さは設定→
+    // その他→実験で変えられる（初期値ダーク黒0.60／
+    // ライト白0.30）
     if officialTabBar {
         let glass = Glass.clear.tint(
-            dark ? Color.black.opacity(0.55)
-                 : Color.white.opacity(0.30))
+            dark ? Color.black.opacity(
+                       officialTabBarTintOpacity)
+                 : Color.white.opacity(
+                       officialTabBarTintOpacity))
         return interactive ? glass.interactive() : glass
     }
     // 公式風は透明感設定を使わず、公式タブバー画像のように
@@ -187,11 +193,14 @@ extension View {
     /// スライド時にガラスが反応する公式風タブバー用
     func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65),
                         interactive: Bool = false,
-                        officialTabBar: Bool = false)
+                        officialTabBar: Bool = false,
+                        officialTabBarTintOpacity: Double = 0.60)
         -> some View {
         modifier(YTGlassCapsuleModifier(
             fallback: fallback, interactive: interactive,
-            officialTabBar: officialTabBar))
+            officialTabBar: officialTabBar,
+            officialTabBarTintOpacity:
+                officialTabBarTintOpacity))
     }
 
     /// 角丸矩形用ガラス（通知ピル・スクラブ表示など小さい面だけ）
@@ -423,6 +432,7 @@ private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
     var interactive: Bool = false
     var officialTabBar: Bool = false
+    var officialTabBarTintOpacity: Double = 0.60
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
@@ -438,7 +448,9 @@ private struct YTGlassCapsuleModifier: ViewModifier {
                         official: officialGlass,
                         dark: colorScheme == .dark,
                         interactive: interactive,
-                        officialTabBar: officialTabBar),
+                        officialTabBar: officialTabBar,
+                        officialTabBarTintOpacity:
+                            officialTabBarTintOpacity),
                 in: Capsule())
         } else {
             content.background(fallback).clipShape(Capsule())

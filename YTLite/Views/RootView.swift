@@ -37,10 +37,63 @@ struct RootView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.officialLiquidGlassKey)
     private var officialLiquidGlass = false
+    // 公式風タブバー実験設定（設定→その他→実験）。
+    // AppStorageで直接監視し、変更を即時反映する
+    @AppStorage(Settings.officialTabDarkTintKey)
+    private var officialTabDarkTint = 0.60
+    @AppStorage(Settings.officialTabDarkGlossTopKey)
+    private var officialTabDarkGlossTop = 0.10
+    @AppStorage(Settings.officialTabDarkGlossMiddleKey)
+    private var officialTabDarkGlossMiddle = 0.03
+    @AppStorage(Settings.officialTabDarkGlossBottomKey)
+    private var officialTabDarkGlossBottom = 0.06
+    @AppStorage(Settings.officialTabDarkRimTopKey)
+    private var officialTabDarkRimTop = 0.10
+    @AppStorage(Settings.officialTabDarkRimMiddleKey)
+    private var officialTabDarkRimMiddle = 0.10
+    @AppStorage(Settings.officialTabDarkRimBottomKey)
+    private var officialTabDarkRimBottom = 0.10
+    @AppStorage(Settings.officialTabDarkPillKey)
+    private var officialTabDarkPill = 0.14
+    @AppStorage(Settings.officialTabDarkPillRimKey)
+    private var officialTabDarkPillRim = 0.14
+    @AppStorage(Settings.officialTabDarkShadowKey)
+    private var officialTabDarkShadow = 0.22
+    @AppStorage(Settings.officialTabLightTintKey)
+    private var officialTabLightTint = 0.30
+    @AppStorage(Settings.officialTabLightGlossTopKey)
+    private var officialTabLightGlossTop = 0.30
+    @AppStorage(Settings.officialTabLightGlossMiddleKey)
+    private var officialTabLightGlossMiddle = 0.10
+    @AppStorage(Settings.officialTabLightGlossBottomKey)
+    private var officialTabLightGlossBottom = 0.03
+    @AppStorage(Settings.officialTabLightRimTopKey)
+    private var officialTabLightRimTop = 0.55
+    @AppStorage(Settings.officialTabLightRimMiddleKey)
+    private var officialTabLightRimMiddle = 0.20
+    @AppStorage(Settings.officialTabLightRimBottomKey)
+    private var officialTabLightRimBottom = 0.30
+    @AppStorage(Settings.officialTabLightPillKey)
+    private var officialTabLightPill = 0.10
+    @AppStorage(Settings.officialTabLightPillRimKey)
+    private var officialTabLightPillRim = 0.35
+    @AppStorage(Settings.officialTabLightShadowKey)
+    private var officialTabLightShadow = 0.12
+    @AppStorage(Settings.officialTabSaturationKey)
+    private var officialTabSaturation = 1.35
+    @AppStorage(Settings.officialTabRimWidthKey)
+    private var officialTabRimWidth = 0.8
+    @AppStorage(Settings.officialTabPillRimWidthKey)
+    private var officialTabPillRimWidth = 0.7
+    @AppStorage(Settings.officialTabInactiveIconOpacityKey)
+    private var officialTabInactiveIconOpacity = 0.92
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
     private var accountAvatarURLString = ""
+    /// 通信量HUD（設定→その他→診断）。最前面に重ねる
+    @AppStorage(Settings.trafficHUDEnabledKey)
+    private var trafficHUDEnabled = false
     /// システムタブバー用に円形へ切り抜いたアカウント画像。
     /// tabItemは任意のビューをそのまま出せないため、
     /// 画像として渡す（自前タブバーはAvatarViewで直接出す）
@@ -274,6 +327,14 @@ struct RootView: View {
     /// 縁は画像通り細く薄いリムライトだけにし、白枠に
     /// 見える強いストロークは付けない。選択ピルも縁なしの
     /// 明るい面にする
+    /// 実験設定の値を表示範囲内へ収める（保存値が範囲外でも
+    /// 色や線幅が破綻しないようにする）
+    private func officialTabValue(_ value: Double,
+                                  _ range: ClosedRange<Double>)
+        -> Double {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
     private var officialTabBar: some View {
         let items = customTabBarItems
         let dark = colorScheme == .dark
@@ -318,26 +379,44 @@ struct RootView: View {
                     .ytGlassCapsule(
                         fallback: Color.black.opacity(0.45),
                         interactive: true,
-                        officialTabBar: true)
-                    .saturation(1.35)
+                        officialTabBar: true,
+                        officialTabBarTintOpacity:
+                            officialTabValue(
+                                dark ? officialTabDarkTint
+                                     : officialTabLightTint,
+                                0...0.9))
+                    .saturation(officialTabValue(
+                        officialTabSaturation, 0.5...2))
                     // 乗算の薄いグレーを重ねたらバー全体が
                     // 真っ白になった（ガラスの背景ぼかしは
                     // 同じ合成グループに無く、乗算先が背景に
                     // ならなかった）ため外した。暗くするのは
-                    // clearガラス＋黒0.55 tintだけに任せる
+                    // clearガラス＋tintだけに任せる
                     .overlay {
                         Capsule().fill(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.10 : 0.30),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossTop
+                                              : officialTabLightGlossTop,
+                                              0...0.5)),
                                       location: 0),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.03 : 0.10),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossMiddle
+                                              : officialTabLightGlossMiddle,
+                                              0...0.5)),
                                       location: 0.30),
                                 .init(color: Color.clear,
                                       location: 0.60),
                                 .init(color: Color.black.opacity(
-                                          dark ? 0.06 : 0.03),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossBottom
+                                              : officialTabLightGlossBottom,
+                                              0...0.5)),
                                       location: 1),
                             ],
                             startPoint: .top,
@@ -349,45 +428,63 @@ struct RootView: View {
                         Capsule().stroke(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.10 : 0.55),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimTop
+                                              : officialTabLightRimTop,
+                                              0...0.9)),
                                       location: 0),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.10 : 0.20),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimMiddle
+                                              : officialTabLightRimMiddle,
+                                              0...0.9)),
                                       location: 0.45),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.10 : 0.30),
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimBottom
+                                              : officialTabLightRimBottom,
+                                              0...0.9)),
                                       location: 1),
                             ],
                             startPoint: .top,
                             endPoint: .bottom),
-                            lineWidth: 0.8)
+                            lineWidth: CGFloat(
+                                officialTabValue(
+                                    officialTabRimWidth, 0...3)))
                     }
                     .shadow(
                         color: Color.black.opacity(
-                            dark ? 0.22 : 0.12),
+                            officialTabValue(
+                                dark ? officialTabDarkShadow
+                                     : officialTabLightShadow,
+                                0...0.6)),
                         radius: 10, y: 3)
                 // 選択ピル。スライド中は指中心へそのまま
                 // 追従し、少しだけ膨らむ。離すと確定先の
                 // 中心へバネで収まる
                 Capsule()
-                    .fill(LinearGradient(
-                        stops: [
-                            .init(color: dark
-                                      ? Color.white.opacity(0.15)
-                                      : Color.black.opacity(0.08),
-                                  location: 0),
-                            .init(color: dark
-                                      ? Color.white.opacity(0.13)
-                                      : Color.black.opacity(0.11),
-                                  location: 1),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom))
+                    .fill(dark
+                          ? Color.white.opacity(
+                              officialTabValue(
+                                  officialTabDarkPill, 0...0.5))
+                          : Color.black.opacity(
+                              officialTabValue(
+                                  officialTabLightPill, 0...0.5)))
                     .overlay {
                         Capsule().stroke(
                             Color.white.opacity(
-                                dark ? 0.14 : 0.35),
-                            lineWidth: 0.7)
+                                officialTabValue(
+                                    dark
+                                    ? officialTabDarkPillRim
+                                    : officialTabLightPillRim,
+                                    0...0.5)),
+                            lineWidth: CGFloat(
+                                officialTabValue(
+                                    officialTabPillRimWidth,
+                                    0...3)))
                     }
                     .frame(width: min(step * 1.16, 104),
                            height: 44)
@@ -421,7 +518,10 @@ struct RootView: View {
                                 dark ? Color.white
                                      : YTColor.primaryText)
                             .opacity(activeIndex == index
-                                     ? 1 : 0.92)
+                                     ? 1
+                                     : officialTabValue(
+                                         officialTabInactiveIconOpacity,
+                                         0...1))
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
                             .contentShape(Rectangle())
@@ -960,6 +1060,17 @@ struct RootView: View {
                                             transition: session.transition))
                     .transition(.opacity)
                     .zIndex(10)
+            }
+
+            // 通信量HUDは動画ページ・ミニプレーヤーより
+            // 手前に置く（再生中の通信量を見るため）。
+            // 左上基準のoffsetで位置を持ち、指で移動できる
+            if trafficHUDEnabled {
+                TrafficHUDView()
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity,
+                           alignment: .topLeading)
+                    .zIndex(30)
             }
 
         }

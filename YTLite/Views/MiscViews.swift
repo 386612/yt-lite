@@ -1312,8 +1312,89 @@ struct MyPageView: View {
     /// グラデーション用）。アイコン未取得・未ログイン時はnil
     @State private var headerTint: Color?
     @Environment(\.colorScheme) private var colorScheme
+    // マイページグラデーション実験設定（設定→その他→実験）
+    @AppStorage(Settings.myPageGradientDarkCenterKey)
+    private var gradientDarkCenter = 0.55
+    @AppStorage(Settings.myPageGradientDarkMiddleKey)
+    private var gradientDarkMiddle = 0.18
+    @AppStorage(Settings.myPageGradientDarkOuterKey)
+    private var gradientDarkOuter = 0.05
+    @AppStorage(Settings.myPageGradientLightCenterKey)
+    private var gradientLightCenter = 0.32
+    @AppStorage(Settings.myPageGradientLightMiddleKey)
+    private var gradientLightMiddle = 0.10
+    @AppStorage(Settings.myPageGradientLightOuterKey)
+    private var gradientLightOuter = 0.03
+    @AppStorage(Settings.myPageGradientMiddleLocationKey)
+    private var gradientMiddleLocation = 0.35
+    @AppStorage(Settings.myPageGradientOuterLocationKey)
+    private var gradientOuterLocation = 0.65
+    @AppStorage(Settings.myPageGradientRadiusKey)
+    private var gradientRadius = 400.0
+    @AppStorage(Settings.myPageGradientHeightKey)
+    private var gradientHeight = 560.0
+    @AppStorage(Settings.myPageGradientTopOverflowKey)
+    private var gradientTopOverflow = 100.0
+    @AppStorage(Settings.myPageGradientCenterXKey)
+    private var gradientCenterX = 48.0
+    @AppStorage(Settings.myPageGradientCenterYKey)
+    private var gradientCenterY = 49.0
 
     private let api = InnerTubeData()
+
+    /// 実験設定の値を表示範囲内へ収める（保存値が範囲外でも
+    /// グラデーションのstop順序や寸法を壊さない）
+    private func gradientClamped(_ value: Double,
+                                 _ range: ClosedRange<Double>) -> Double {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    private var gradientCenterOpacity: Double {
+        gradientClamped(colorScheme == .dark
+                        ? gradientDarkCenter : gradientLightCenter,
+                        0...1)
+    }
+
+    private var gradientMiddleOpacity: Double {
+        gradientClamped(colorScheme == .dark
+                        ? gradientDarkMiddle : gradientLightMiddle,
+                        0...1)
+    }
+
+    private var gradientOuterOpacity: Double {
+        gradientClamped(colorScheme == .dark
+                        ? gradientDarkOuter : gradientLightOuter,
+                        0...1)
+    }
+
+    private var gradientMiddleStop: CGFloat {
+        CGFloat(gradientClamped(gradientMiddleLocation, 0...1))
+    }
+
+    private var gradientOuterStop: CGFloat {
+        max(gradientMiddleStop,
+            CGFloat(gradientClamped(gradientOuterLocation, 0...1)))
+    }
+
+    private var gradientRadiusValue: CGFloat {
+        CGFloat(gradientClamped(gradientRadius, 50...1000))
+    }
+
+    private var gradientHeightValue: CGFloat {
+        CGFloat(gradientClamped(gradientHeight, 100...1200))
+    }
+
+    private var gradientTopOverflowValue: CGFloat {
+        CGFloat(gradientClamped(gradientTopOverflow, 0...400))
+    }
+
+    private var gradientCenterXValue: CGFloat {
+        CGFloat(gradientClamped(gradientCenterX, 0...200))
+    }
+
+    private var gradientCenterYValue: CGFloat {
+        CGFloat(gradientClamped(gradientCenterY, -100...300))
+    }
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
@@ -1338,35 +1419,39 @@ struct MyPageView: View {
                 // 公式同様、アカウントアイコン周りに色が集まり
                 // 放射状に溶けるグラデーション。スクロールと一緒に
                 // 流れるようコンテンツ側の背景に敷き、ステータス
-                // バー下まで届くよう上へはみ出させる。中心は
-                // アイコン中心（左余白16＋半径32、上余白16＋半径32
-                // ＋先頭スペーサ1）、減衰は強めにして半径400ptで
-                // 消え切る（途中で切れない）
+                // バー下まで届くよう上へはみ出させる。濃さ・減衰
+                // 位置・半径・高さ・上はみ出し・中心位置は
+                // 設定→その他→実験で変えられる（初期値は中心が
+                // アイコン中心、半径400ptで消え切る）
                 .background(alignment: .top) {
                     if let headerTint {
                         GeometryReader { geo in
                             RadialGradient(
                                 stops: [
                                     .init(color: headerTint.opacity(
-                                        colorScheme == .dark ? 0.55 : 0.32),
+                                        gradientCenterOpacity),
                                           location: 0),
                                     .init(color: headerTint.opacity(
-                                        colorScheme == .dark ? 0.18 : 0.10),
-                                          location: 0.35),
+                                        gradientMiddleOpacity),
+                                          location: gradientMiddleStop),
                                     .init(color: headerTint.opacity(
-                                        colorScheme == .dark ? 0.05 : 0.03),
-                                          location: 0.65),
+                                        gradientOuterOpacity),
+                                          location: gradientOuterStop),
                                     .init(color: headerTint.opacity(0),
                                           location: 1),
                                 ],
                                 center: UnitPoint(
                                     x: geo.size.width > 0
-                                        ? 48 / geo.size.width : 0.12,
-                                    y: 149.0 / 560),
+                                        ? gradientCenterXValue
+                                            / geo.size.width : 0.12,
+                                    y: (gradientCenterYValue
+                                        + gradientTopOverflowValue)
+                                        / gradientHeightValue),
                                 startRadius: 0,
-                                endRadius: 400)
-                            .frame(width: geo.size.width, height: 560)
-                            .offset(y: -100)
+                                endRadius: gradientRadiusValue)
+                            .frame(width: geo.size.width,
+                                   height: gradientHeightValue)
+                            .offset(y: -gradientTopOverflowValue)
                         }
                         .allowsHitTesting(false)
                     }
@@ -1811,6 +1896,66 @@ extension UIImage {
     }
 }
 
+/// 実験設定の1行。スライダーと数値入力のどちらでも
+/// 変えられ、数値は範囲内へ収めて保存する
+private struct OfficialTabBarValueRow: View {
+    var title: String
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var step: Double
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    private var clampedValue: Binding<Double> {
+        Binding(
+            get: {
+                min(max(value, range.lowerBound),
+                    range.upperBound)
+            },
+            set: { value = $0 })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(verbatim: title)
+                Spacer()
+                TextField("0.00", text: $text)
+                    .keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 76)
+                    .focused($focused)
+                    .accessibilityLabel(title)
+                    .onSubmit { commit() }
+            }
+            Slider(value: clampedValue, in: range, step: step)
+        }
+        .onAppear { text = formatted(value) }
+        .onChange(of: value) { _, newValue in
+            text = formatted(newValue)
+        }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused { commit() }
+        }
+    }
+
+    private func formatted(_ number: Double) -> String {
+        String(format: "%.2f", number)
+    }
+
+    private func commit() {
+        let normalized = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        if let number = Double(normalized) {
+            value = min(max(number, range.lowerBound),
+                        range.upperBound)
+        }
+        text = formatted(value)
+    }
+}
+
 // MARK: - 設定シート（カテゴリ分け、公式設定画面寄せのコンパクトな行）
 
 struct SettingsSheetView: View {
@@ -1918,6 +2063,84 @@ struct SettingsSheetView: View {
     @State private var confirmClearHistory = false
     @AppStorage(Settings.metalHUDEnabledKey)
     private var metalHUD = false
+    @AppStorage(Settings.trafficHUDEnabledKey)
+    private var trafficHUD = false
+    // 公式風タブバー実験設定（設定→その他→実験）
+    @AppStorage(Settings.officialTabDarkTintKey)
+    private var officialTabDarkTint = 0.60
+    @AppStorage(Settings.officialTabDarkGlossTopKey)
+    private var officialTabDarkGlossTop = 0.10
+    @AppStorage(Settings.officialTabDarkGlossMiddleKey)
+    private var officialTabDarkGlossMiddle = 0.03
+    @AppStorage(Settings.officialTabDarkGlossBottomKey)
+    private var officialTabDarkGlossBottom = 0.06
+    @AppStorage(Settings.officialTabDarkRimTopKey)
+    private var officialTabDarkRimTop = 0.10
+    @AppStorage(Settings.officialTabDarkRimMiddleKey)
+    private var officialTabDarkRimMiddle = 0.10
+    @AppStorage(Settings.officialTabDarkRimBottomKey)
+    private var officialTabDarkRimBottom = 0.10
+    @AppStorage(Settings.officialTabDarkPillKey)
+    private var officialTabDarkPill = 0.14
+    @AppStorage(Settings.officialTabDarkPillRimKey)
+    private var officialTabDarkPillRim = 0.14
+    @AppStorage(Settings.officialTabDarkShadowKey)
+    private var officialTabDarkShadow = 0.22
+    @AppStorage(Settings.officialTabLightTintKey)
+    private var officialTabLightTint = 0.30
+    @AppStorage(Settings.officialTabLightGlossTopKey)
+    private var officialTabLightGlossTop = 0.30
+    @AppStorage(Settings.officialTabLightGlossMiddleKey)
+    private var officialTabLightGlossMiddle = 0.10
+    @AppStorage(Settings.officialTabLightGlossBottomKey)
+    private var officialTabLightGlossBottom = 0.03
+    @AppStorage(Settings.officialTabLightRimTopKey)
+    private var officialTabLightRimTop = 0.55
+    @AppStorage(Settings.officialTabLightRimMiddleKey)
+    private var officialTabLightRimMiddle = 0.20
+    @AppStorage(Settings.officialTabLightRimBottomKey)
+    private var officialTabLightRimBottom = 0.30
+    @AppStorage(Settings.officialTabLightPillKey)
+    private var officialTabLightPill = 0.10
+    @AppStorage(Settings.officialTabLightPillRimKey)
+    private var officialTabLightPillRim = 0.35
+    @AppStorage(Settings.officialTabLightShadowKey)
+    private var officialTabLightShadow = 0.12
+    @AppStorage(Settings.officialTabSaturationKey)
+    private var officialTabSaturation = 1.35
+    @AppStorage(Settings.officialTabRimWidthKey)
+    private var officialTabRimWidth = 0.8
+    @AppStorage(Settings.officialTabPillRimWidthKey)
+    private var officialTabPillRimWidth = 0.7
+    @AppStorage(Settings.officialTabInactiveIconOpacityKey)
+    private var officialTabInactiveIconOpacity = 0.92
+    // マイページグラデーション実験設定（設定→その他→実験）
+    @AppStorage(Settings.myPageGradientDarkCenterKey)
+    private var myPageGradientDarkCenter = 0.55
+    @AppStorage(Settings.myPageGradientDarkMiddleKey)
+    private var myPageGradientDarkMiddle = 0.18
+    @AppStorage(Settings.myPageGradientDarkOuterKey)
+    private var myPageGradientDarkOuter = 0.05
+    @AppStorage(Settings.myPageGradientLightCenterKey)
+    private var myPageGradientLightCenter = 0.32
+    @AppStorage(Settings.myPageGradientLightMiddleKey)
+    private var myPageGradientLightMiddle = 0.10
+    @AppStorage(Settings.myPageGradientLightOuterKey)
+    private var myPageGradientLightOuter = 0.03
+    @AppStorage(Settings.myPageGradientMiddleLocationKey)
+    private var myPageGradientMiddleLocation = 0.35
+    @AppStorage(Settings.myPageGradientOuterLocationKey)
+    private var myPageGradientOuterLocation = 0.65
+    @AppStorage(Settings.myPageGradientRadiusKey)
+    private var myPageGradientRadius = 400.0
+    @AppStorage(Settings.myPageGradientHeightKey)
+    private var myPageGradientHeight = 560.0
+    @AppStorage(Settings.myPageGradientTopOverflowKey)
+    private var myPageGradientTopOverflow = 100.0
+    @AppStorage(Settings.myPageGradientCenterXKey)
+    private var myPageGradientCenterX = 48.0
+    @AppStorage(Settings.myPageGradientCenterYKey)
+    private var myPageGradientCenterY = 49.0
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
 
@@ -2018,8 +2241,12 @@ struct SettingsSheetView: View {
 
     private var otherPage: some View {
         Form {
+            Section {
+                NavigationLink(L("実験")) { experimentPage }
+            }
             downloadSection
             historySection
+            diagnosticsSection
             otherSection
         }
         .animation(.easeInOut(duration: 0.2), value: recordHistory)
@@ -2042,6 +2269,258 @@ struct SettingsSheetView: View {
         } message: {
             Text(verbatim: L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"))
         }
+    }
+
+    private var experimentPage: some View {
+        Form {
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("黒tint濃さ"),
+                    value: $officialTabDarkTint,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・上（白）"),
+                    value: $officialTabDarkGlossTop,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・中（白）"),
+                    value: $officialTabDarkGlossMiddle,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・下（黒）"),
+                    value: $officialTabDarkGlossBottom,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・上（白）"),
+                    value: $officialTabDarkRimTop,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・中（白）"),
+                    value: $officialTabDarkRimMiddle,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・下（白）"),
+                    value: $officialTabDarkRimBottom,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("ピル（白）"),
+                    value: $officialTabDarkPill,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("ピル縁（白）"),
+                    value: $officialTabDarkPillRim,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("影（黒）"),
+                    value: $officialTabDarkShadow,
+                    range: 0...0.6, step: 0.01)
+            } header: {
+                Text(verbatim: L("公式風タブバー（ダーク）"))
+            } footer: {
+                Text(verbatim: L("公式風Liquid Glassのタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
+            }
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("白tint濃さ"),
+                    value: $officialTabLightTint,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・上（白）"),
+                    value: $officialTabLightGlossTop,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・中（白）"),
+                    value: $officialTabLightGlossMiddle,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("光沢・下（黒）"),
+                    value: $officialTabLightGlossBottom,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・上（白）"),
+                    value: $officialTabLightRimTop,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・中（白）"),
+                    value: $officialTabLightRimMiddle,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁・下（白）"),
+                    value: $officialTabLightRimBottom,
+                    range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("ピル（黒）"),
+                    value: $officialTabLightPill,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("ピル縁（白）"),
+                    value: $officialTabLightPillRim,
+                    range: 0...0.5, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("影（黒）"),
+                    value: $officialTabLightShadow,
+                    range: 0...0.6, step: 0.01)
+            } header: {
+                Text(verbatim: L("公式風タブバー（ライト）"))
+            }
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("彩度"),
+                    value: $officialTabSaturation,
+                    range: 0.5...2, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("縁の太さ"),
+                    value: $officialTabRimWidth,
+                    range: 0...3, step: 0.05)
+                OfficialTabBarValueRow(
+                    title: L("ピル縁の太さ"),
+                    value: $officialTabPillRimWidth,
+                    range: 0...3, step: 0.05)
+                OfficialTabBarValueRow(
+                    title: L("非選択アイコンの不透明度"),
+                    value: $officialTabInactiveIconOpacity,
+                    range: 0...1, step: 0.01)
+            } header: {
+                Text(verbatim: L("公式風タブバー（共通）"))
+            }
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("中心の濃さ"),
+                    value: $myPageGradientDarkCenter,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("中間の濃さ"),
+                    value: $myPageGradientDarkMiddle,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("外側の濃さ"),
+                    value: $myPageGradientDarkOuter,
+                    range: 0...1, step: 0.01)
+            } header: {
+                Text(verbatim: L("マイページグラデーション（ダーク）"))
+            } footer: {
+                Text(verbatim: L("アカウントアイコンの代表色を使う放射グラデーション。値は保存され、変更はすぐ反映される。"))
+            }
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("中心の濃さ"),
+                    value: $myPageGradientLightCenter,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("中間の濃さ"),
+                    value: $myPageGradientLightMiddle,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("外側の濃さ"),
+                    value: $myPageGradientLightOuter,
+                    range: 0...1, step: 0.01)
+            } header: {
+                Text(verbatim: L("マイページグラデーション（ライト）"))
+            }
+            Section {
+                OfficialTabBarValueRow(
+                    title: L("中間位置"),
+                    value: $myPageGradientMiddleLocation,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("外側位置"),
+                    value: $myPageGradientOuterLocation,
+                    range: 0...1, step: 0.01)
+                OfficialTabBarValueRow(
+                    title: L("半径"),
+                    value: $myPageGradientRadius,
+                    range: 50...1000, step: 10)
+                OfficialTabBarValueRow(
+                    title: L("高さ"),
+                    value: $myPageGradientHeight,
+                    range: 100...1200, step: 10)
+                OfficialTabBarValueRow(
+                    title: L("上へのはみ出し"),
+                    value: $myPageGradientTopOverflow,
+                    range: 0...400, step: 10)
+                OfficialTabBarValueRow(
+                    title: L("中心X"),
+                    value: $myPageGradientCenterX,
+                    range: 0...200, step: 1)
+                OfficialTabBarValueRow(
+                    title: L("中心Y"),
+                    value: $myPageGradientCenterY,
+                    range: -100...300, step: 1)
+            } header: {
+                Text(verbatim: L("マイページグラデーション（共通）"))
+            } footer: {
+                Text(verbatim: L("中心X・中心Yはマイページ先頭からの位置（pt）。初期値はアカウントアイコンの中心。"))
+            }
+            Section {
+                Button(L("公式風タブバーを初期値に戻す"),
+                       role: .destructive) {
+                    resetOfficialTabBarValues()
+                }
+                Button(L("マイページグラデーションを初期値に戻す"),
+                       role: .destructive) {
+                    resetMyPageGradientValues()
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("実験"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button(L("完了")) {
+                    UIApplication.shared.sendAction(
+                        #selector(UIResponder.resignFirstResponder),
+                        to: nil, from: nil, for: nil)
+                }
+            }
+        }
+    }
+
+    private func resetOfficialTabBarValues() {
+        officialTabDarkTint = 0.60
+        officialTabDarkGlossTop = 0.10
+        officialTabDarkGlossMiddle = 0.03
+        officialTabDarkGlossBottom = 0.06
+        officialTabDarkRimTop = 0.10
+        officialTabDarkRimMiddle = 0.10
+        officialTabDarkRimBottom = 0.10
+        officialTabDarkPill = 0.14
+        officialTabDarkPillRim = 0.14
+        officialTabDarkShadow = 0.22
+        officialTabLightTint = 0.30
+        officialTabLightGlossTop = 0.30
+        officialTabLightGlossMiddle = 0.10
+        officialTabLightGlossBottom = 0.03
+        officialTabLightRimTop = 0.55
+        officialTabLightRimMiddle = 0.20
+        officialTabLightRimBottom = 0.30
+        officialTabLightPill = 0.10
+        officialTabLightPillRim = 0.35
+        officialTabLightShadow = 0.12
+        officialTabSaturation = 1.35
+        officialTabRimWidth = 0.8
+        officialTabPillRimWidth = 0.7
+        officialTabInactiveIconOpacity = 0.92
+    }
+
+    private func resetMyPageGradientValues() {
+        myPageGradientDarkCenter = 0.55
+        myPageGradientDarkMiddle = 0.18
+        myPageGradientDarkOuter = 0.05
+        myPageGradientLightCenter = 0.32
+        myPageGradientLightMiddle = 0.10
+        myPageGradientLightOuter = 0.03
+        myPageGradientMiddleLocation = 0.35
+        myPageGradientOuterLocation = 0.65
+        myPageGradientRadius = 400
+        myPageGradientHeight = 560
+        myPageGradientTopOverflow = 100
+        myPageGradientCenterX = 48
+        myPageGradientCenterY = 49
     }
 
     private var accountPage: some View {
@@ -2468,15 +2947,10 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var otherSection: some View {
-        Section(LK("その他")) {
+    private var diagnosticsSection: some View {
+        Section {
+            Toggle(LK("通信量HUD"), isOn: $trafficHUD)
             Toggle("Metal HUD", isOn: $metalHUD)
-            if let doneMessage {
-                Text(doneMessage)
-                    .font(.caption)
-                    .foregroundColor(.gray)
-            }
-            LabeledContent(LK("バージョン"), value: appVersion)
             if !Settings.homeDebug.isEmpty {
                 Text(verbatim: Lf("ホーム取得診断: %@", "\(Settings.homeDebug)"))
                     .font(.caption2)
@@ -2495,6 +2969,21 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
+        } header: {
+            Text(verbatim: L("診断"))
+        } footer: {
+            Text(verbatim: L("通信量HUDは指で移動できる。端末全体の通信量のため、他アプリの通信も含まれる。"))
+        }
+    }
+
+    private var otherSection: some View {
+        Section(LK("その他")) {
+            if let doneMessage {
+                Text(doneMessage)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+            LabeledContent(LK("バージョン"), value: appVersion)
             Text(verbatim: L("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。"))
                 .font(.caption)
                 .foregroundColor(.gray)

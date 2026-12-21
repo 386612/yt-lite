@@ -86,6 +86,11 @@ final class MusicCacheStore: ObservableObject {
     /// 取り直し（直列。失敗分はセッション内では繰り返さず、
     /// オフライン→オンライン復帰時に再試行する）
     private var artworkRefreshTask: Task<Void, Never>?
+    /// 補完の実行中に再度補完が要るようになった印
+    /// （画質変更・保存完了等）。実行中の対象一覧には
+    /// 入っていない分を取りこぼさないよう、完了後に
+    /// もう一度対象を数え直す
+    private var artworkRefreshPending = false
     private var artworkAttempted: Set<String> = []
 
     /// リモートのアートワークURL（寸法指定を除いた形）→
@@ -548,6 +553,12 @@ final class MusicCacheStore: ObservableObject {
                      at: 0)
         persistItems()
         enforceLimit()
+        // アートワーク取得中に画質設定が変わっていたら、
+        // 保存した旧画質のままにせず新しい画質で補う
+        // （補完が実行中なら完了後の数え直しに回る）
+        if Settings.musicArtworkQuality != artworkQuality {
+            refreshArtworkIfNeeded()
+        }
         // 上限超過で今入れた曲自体が消えた場合は失敗扱い
         return isCached(video.id)
     }
@@ -564,8 +575,15 @@ final class MusicCacheStore: ObservableObject {
     /// 失敗した曲はセッション内では繰り返さない
     /// （オンライン復帰時に再試行する）
     func refreshArtworkIfNeeded() {
-        guard Settings.musicCacheEnabled, !isOffline,
-              artworkRefreshTask == nil else { return }
+        guard Settings.musicCacheEnabled, !isOffline
+        else { return }
+        // 実行中なら対象を数え直す印だけ付ける。画質変更や
+        // 保存完了が実行中の対象一覧に入っていない分も、
+        // 完了後の数え直しで拾えるようにする
+        guard artworkRefreshTask == nil else {
+            artworkRefreshPending = true
+            return
+        }
         let quality = Settings.musicArtworkQuality
         let targets = items.filter { item in
             guard item.thumbnailURL != nil else { return false }
@@ -596,6 +614,14 @@ final class MusicCacheStore: ObservableObject {
                 let data = await Self.fetchArtwork(
                     sourceURL: target.thumbnailURL,
                     quality: quality)
+                // 取得中に画質が変わっていたら旧画質は
+                // 保存せず、新しい画質でやり直す（最後の
+                // 1曲で変わった場合も取りこぼさない）
+                guard Settings.musicArtworkQuality == quality
+                else {
+                    qualityChanged = true
+                    break
+                }
                 guard let data,
                       self.items.contains(where: {
                           $0.id == target.id
@@ -635,8 +661,18 @@ final class MusicCacheStore: ObservableObject {
                 // アートワーク分も上限に含める
                 self.enforceLimit()
             }
+            // 最後の取得の後・完了直前に画質が変わった分や、
+            // 実行中に補完が要るようになった分も拾う。
+            // ここから下は同期区間なので、判定と後始末の
+            // 間に画質変更（メインスレッド）が割り込まない
+            if Settings.musicArtworkQuality != quality {
+                qualityChanged = true
+            }
             self.artworkRefreshTask = nil
-            if qualityChanged {
+            let shouldRerun = qualityChanged
+                || self.artworkRefreshPending
+            self.artworkRefreshPending = false
+            if shouldRerun {
                 self.refreshArtworkIfNeeded()
             }
         }

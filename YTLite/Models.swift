@@ -98,6 +98,20 @@ enum Settings {
         }
     }
 
+    /// 通信量HUD表示（設定→その他→診断、デフォルトOFF）。
+    /// 指で移動でき、位置は別キーで保存する
+    static let trafficHUDEnabledKey = "ytlite.trafficHUD"
+    static var trafficHUDEnabled: Bool {
+        get {
+            UserDefaults.standard.bool(
+                forKey: trafficHUDEnabledKey)
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: trafficHUDEnabledKey)
+        }
+    }
+
     // MARK: OAuth トークン（デバイスコード方式ログイン）
 
     private static let oauthAccessTokenKey = "ytlite.oauthAccessToken"
@@ -182,6 +196,92 @@ enum Settings {
     /// APIで透明感を変えられないため対象外）
     static let liquidGlassTransparencyKey =
         "ytlite.liquidGlassTransparency"
+
+    // MARK: 公式風タブバー実験設定（設定→その他→実験）
+
+    /// 公式風タブバーの色・透明度・太さ。値はAppStorageで
+    /// 直接監視し、設定画面で変えたらタブバーへ即時反映する。
+    /// 初期値は実験設定追加時点の見た目と一致させる
+    static let officialTabDarkTintKey =
+        "ytlite.officialTab.darkTint"
+    static let officialTabDarkGlossTopKey =
+        "ytlite.officialTab.darkGlossTop"
+    static let officialTabDarkGlossMiddleKey =
+        "ytlite.officialTab.darkGlossMiddle"
+    static let officialTabDarkGlossBottomKey =
+        "ytlite.officialTab.darkGlossBottom"
+    static let officialTabDarkRimTopKey =
+        "ytlite.officialTab.darkRimTop"
+    static let officialTabDarkRimMiddleKey =
+        "ytlite.officialTab.darkRimMiddle"
+    static let officialTabDarkRimBottomKey =
+        "ytlite.officialTab.darkRimBottom"
+    static let officialTabDarkPillKey =
+        "ytlite.officialTab.darkPill"
+    static let officialTabDarkPillRimKey =
+        "ytlite.officialTab.darkPillRim"
+    static let officialTabDarkShadowKey =
+        "ytlite.officialTab.darkShadow"
+    static let officialTabLightTintKey =
+        "ytlite.officialTab.lightTint"
+    static let officialTabLightGlossTopKey =
+        "ytlite.officialTab.lightGlossTop"
+    static let officialTabLightGlossMiddleKey =
+        "ytlite.officialTab.lightGlossMiddle"
+    static let officialTabLightGlossBottomKey =
+        "ytlite.officialTab.lightGlossBottom"
+    static let officialTabLightRimTopKey =
+        "ytlite.officialTab.lightRimTop"
+    static let officialTabLightRimMiddleKey =
+        "ytlite.officialTab.lightRimMiddle"
+    static let officialTabLightRimBottomKey =
+        "ytlite.officialTab.lightRimBottom"
+    static let officialTabLightPillKey =
+        "ytlite.officialTab.lightPill"
+    static let officialTabLightPillRimKey =
+        "ytlite.officialTab.lightPillRim"
+    static let officialTabLightShadowKey =
+        "ytlite.officialTab.lightShadow"
+    static let officialTabSaturationKey =
+        "ytlite.officialTab.saturation"
+    static let officialTabRimWidthKey =
+        "ytlite.officialTab.rimWidth"
+    static let officialTabPillRimWidthKey =
+        "ytlite.officialTab.pillRimWidth"
+    static let officialTabInactiveIconOpacityKey =
+        "ytlite.officialTab.inactiveIconOpacity"
+
+    // MARK: マイページグラデーション実験設定（設定→その他→実験）
+
+    /// マイページ上部の放射グラデーション。公式風タブバーと
+    /// 同じくAppStorageで直接監視し、変更を即時反映する。
+    /// 初期値は実験設定追加時点の見た目と一致させる
+    static let myPageGradientDarkCenterKey =
+        "ytlite.myPageGradient.darkCenter"
+    static let myPageGradientDarkMiddleKey =
+        "ytlite.myPageGradient.darkMiddle"
+    static let myPageGradientDarkOuterKey =
+        "ytlite.myPageGradient.darkOuter"
+    static let myPageGradientLightCenterKey =
+        "ytlite.myPageGradient.lightCenter"
+    static let myPageGradientLightMiddleKey =
+        "ytlite.myPageGradient.lightMiddle"
+    static let myPageGradientLightOuterKey =
+        "ytlite.myPageGradient.lightOuter"
+    static let myPageGradientMiddleLocationKey =
+        "ytlite.myPageGradient.middleLocation"
+    static let myPageGradientOuterLocationKey =
+        "ytlite.myPageGradient.outerLocation"
+    static let myPageGradientRadiusKey =
+        "ytlite.myPageGradient.radius"
+    static let myPageGradientHeightKey =
+        "ytlite.myPageGradient.height"
+    static let myPageGradientTopOverflowKey =
+        "ytlite.myPageGradient.topOverflow"
+    static let myPageGradientCenterXKey =
+        "ytlite.myPageGradient.centerX"
+    static let myPageGradientCenterYKey =
+        "ytlite.myPageGradient.centerY"
 
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"

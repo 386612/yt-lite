@@ -19,7 +19,13 @@ import UIKit
 /// タブ・詳細表示など、Rootも見るナビゲーション状態
 final class MusicNavigationState: ObservableObject {
     @Published var tab: Int = 0
-    @Published var openedList: MusicItem?
+    @Published var openedList: MusicItem? {
+        // 同じ詳細の開き直しでも進める。スワイプ戻りの
+        // 遅延クローズが、途中で開いた別の詳細（同じ
+        // 詳細の開き直しを含む）を閉じないための世代
+        didSet { openedListGeneration += 1 }
+    }
+    @Published private(set) var openedListGeneration = 0
     @Published var openedTracks: [MusicItem] = []
     /// プレイリストから削除中の項目（プレイリストID＋項目ID）。
     /// 二重に押して同じ曲の別項目まで消さないため
@@ -234,6 +240,7 @@ final class MusicState {
         get { nav.openedList }
         set { nav.openedList = newValue }
     }
+    var openedListGeneration: Int { nav.openedListGeneration }
     var openedTracks: [MusicItem] {
         get { nav.openedTracks }
         set { nav.openedTracks = newValue }
@@ -747,6 +754,98 @@ private struct MusicAllHost: View {
     }
 }
 
+/// 詳細（プレイリスト／アルバム／アーティスト等）の
+/// 左端スワイプ戻り専用ラッパー。詳細はNavigationStack
+/// ではなくタブ中身への重ね表示のためシステムの戻る
+/// ジェスチャが無く自前で付ける。追従量をここに閉じ込め、
+/// 指の移動でMusicViewContent全体（下のタブ中身・
+/// ヘッダー含む）が再評価されないようにする。中身は
+/// 親が作った値をそのまま保持し、再評価範囲はこの
+/// ラッパーのoffset変換だけに絞る。影は付けない
+/// （全画面ビューへの影は移動中の再合成が重いため）
+private struct MusicListBackSwipe<Content: View>: View {
+    /// 詳細の世代。開き直し・別詳細への切替で追従量を
+    /// リセットし、遅延クローズの対象判定にも使う
+    let generation: Int
+    /// 閉じ確定時に世代を渡す。親は現在の世代と一致する
+    /// 時だけ閉じる（滑っている間に開いた別の詳細を
+    /// 閉じないため）
+    let onClose: (Int) -> Void
+    let content: Content
+
+    @State private var offset: CGFloat = 0
+    /// 方向ロック。nil=未判定、true=横（戻り）で確定、
+    /// false=このドラッグでは戻らない（縦・左端外等）。
+    /// 一度決めたらドラッグ終了まで変えない（斜め引きで
+    /// 追従が止まっては跳ぶのを防ぐ）。そのドラッグ中だけ
+    /// の判定で、他の操作は通常通り受け付ける
+    @State private var lockedHorizontal: Bool?
+
+    init(generation: Int, onClose: @escaping (Int) -> Void,
+         @ViewBuilder content: () -> Content) {
+        self.generation = generation
+        self.onClose = onClose
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .offset(x: offset)
+            .simultaneousGesture(gesture)
+            .onChange(of: generation) { _, _ in
+                // 開き直し・ロゴ／タブでの閉じで追従量を
+                // 残さない（同じ詳細の開き直しでも世代が
+                // 進むので効く）
+                offset = 0
+                lockedHorizontal = nil
+            }
+    }
+
+    /// 左端28pt以内から始まった横優勢のドラッグだけ
+    /// 追従する（縦スクロールや曲行タップと競合させない
+    /// ため同時ジェスチャにする）。90pt以上、または
+    /// 勢いよく離したら閉じる
+    private var gesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                if lockedHorizontal == nil {
+                    lockedHorizontal =
+                        value.startLocation.x <= 28
+                        && value.translation.width > 0
+                        && abs(value.translation.width)
+                            > abs(value.translation.height)
+                }
+                guard lockedHorizontal == true else { return }
+                // 認識までの12pt分を引いて、認識した瞬間に
+                // 12pt跳ばないようにする
+                offset = max(0, value.translation.width - 12)
+            }
+            .onEnded { value in
+                let wasLocked = lockedHorizontal == true
+                lockedHorizontal = nil
+                guard wasLocked, offset > 0 else { return }
+                let flick = value.predictedEndTranslation.width
+                    - value.translation.width
+                if value.translation.width > 90 || flick > 160 {
+                    // 画面外まで滑らせてから閉じる
+                    let closingGeneration = generation
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        offset = UIScreen.main.bounds.width
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.22) {
+                        onClose(closingGeneration)
+                    }
+                } else {
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.86)) {
+                        offset = 0
+                    }
+                }
+            }
+    }
+}
+
 private struct MusicViewContent: View {
     @Binding var isPresented: Bool
     /// 再生状態（isPlaying／ended等）はPlayerController側で
@@ -1082,11 +1181,6 @@ private struct MusicViewContent: View {
         nonmutating set { state.libraryLoadRequest = newValue }
     }
     @FocusState private var searchFocused: Bool
-    /// 詳細（プレイリスト／アルバム／アーティスト等）の
-    /// 左端スワイプ戻りの追従量。詳細はNavigationStack
-    /// ではなくタブ中身への重ね表示のため、システムの
-    /// 戻るジェスチャが無く自前で付ける
-    @State private var listBackSwipeOffset: CGFloat = 0
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
@@ -1140,19 +1234,28 @@ private struct MusicViewContent: View {
                 // または勢いで離すと閉じ、それ以外は戻る）。
                 // 背景ごとずらして下のタブ中身を見せる
                 if index == tab, let openedList {
-                    listView(openedList)
-                        .background(
-                            LinearGradient(
-                                colors: [Color(red: 0.16, green: 0.03,
-                                               blue: 0.05),
-                                         Color.black, Color.black],
-                                startPoint: .top, endPoint: .center)
-                                .ignoresSafeArea())
-                        .offset(x: listBackSwipeOffset)
-                        .shadow(color: .black.opacity(
-                                    listBackSwipeOffset > 0 ? 0.5 : 0),
-                                radius: 12, x: -4, y: 0)
-                        .simultaneousGesture(listBackSwipeGesture)
+                    // 追従量はラッパー側に閉じ込める（指の
+                    // 移動でタブ中身全体を再評価させない）
+                    MusicListBackSwipe(
+                        generation: state.openedListGeneration,
+                        onClose: { [state] generation in
+                            guard state.openedListGeneration
+                                    == generation else { return }
+                            state.openedList = nil
+                            state.openedTracks = []
+                        }) {
+                        listView(openedList)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color(red: 0.16,
+                                                   green: 0.03,
+                                                   blue: 0.05),
+                                             Color.black,
+                                             Color.black],
+                                    startPoint: .top,
+                                    endPoint: .center)
+                                    .ignoresSafeArea())
+                    }
                 }
             }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -1193,49 +1296,6 @@ private struct MusicViewContent: View {
                 searchFocused = false
             }
         }
-        .onChange(of: openedList?.id) { _, _ in
-            // 開き直し・ロゴ／タブでの閉じで追従量を残さない
-            listBackSwipeOffset = 0
-        }
-    }
-
-    /// 詳細の左端スワイプ戻り。左端28pt以内から始まった
-    /// 横優勢のドラッグだけ追従する（縦スクロールや曲行
-    /// タップと競合させないため同時ジェスチャにする）。
-    /// 90pt以上、または勢いよく離したら閉じる
-    private var listBackSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .onChanged { value in
-                guard value.startLocation.x <= 28,
-                      value.translation.width > 0,
-                      abs(value.translation.width)
-                          > abs(value.translation.height)
-                else { return }
-                listBackSwipeOffset = value.translation.width
-            }
-            .onEnded { value in
-                guard listBackSwipeOffset > 0 else { return }
-                let flick = value.predictedEndTranslation.width
-                    - value.translation.width
-                if value.translation.width > 90 || flick > 160 {
-                    // 画面外まで滑らせてから閉じる
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        listBackSwipeOffset =
-                            UIScreen.main.bounds.width
-                    }
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 0.22) {
-                        openedList = nil
-                        openedTracks = []
-                        listBackSwipeOffset = 0
-                    }
-                } else {
-                    withAnimation(.spring(response: 0.32,
-                                          dampingFraction: 0.86)) {
-                        listBackSwipeOffset = 0
-                    }
-                }
-            }
     }
 
     /// 再生バー／再生画面／トースト／シートのオーバーレイ。
