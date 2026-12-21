@@ -521,7 +521,16 @@ struct MusicView: View {
     let state: MusicState
     let part: Part
 
-    typealias Part = MusicViewContent.Part
+    /// このMusicViewが担う部分。RootViewから指定するため、
+    /// privateなMusicViewContent側ではなくこちらに定義する
+    enum Part {
+        /// Root側TabViewのMusicタブ中身（0=ホーム 1=探す 2=ライブラリ）
+        case tab(Int)
+        /// 再生バー／再生画面／シート等のオーバーレイ
+        case chrome
+        /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
+        case all
+    }
 
     var body: some View {
         switch part {
@@ -746,14 +755,7 @@ private struct MusicViewContent: View {
     /// このMusicViewが担う部分
     let part: Part
 
-    enum Part {
-        /// Root側TabViewのMusicタブ中身（0=ホーム 1=探す 2=ライブラリ）
-        case tab(Int)
-        /// 再生バー／再生画面／シート等のオーバーレイ
-        case chrome
-        /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
-        case all
-    }
+    typealias Part = MusicView.Part
 
     private var isAllPart: Bool {
         if case .all = part { return true }
