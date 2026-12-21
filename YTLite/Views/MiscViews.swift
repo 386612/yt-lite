@@ -1344,7 +1344,7 @@ struct MyPageView: View {
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing)
-                        .frame(height: 440)
+                        .frame(height: 700)
                         .offset(y: -100)
                         .allowsHitTesting(false)
                     }

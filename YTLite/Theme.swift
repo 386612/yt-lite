@@ -33,8 +33,9 @@ enum YTColor {
 }
 
 /// Liquid Glass（iOS 26）対応。軽量のため適用先は小さいボタン・
-/// ピル・タブバーだけに絞る。映像全体や広いパネルに掛けると
-/// 動く映像の屈折計算が常時走って重くなるため使わない。
+/// ピル・タブバーとホーム上部バーだけに絞る。映像全体や広い
+/// パネルに掛けると動く映像の屈折計算が常時走って重くなるため
+/// 使わない。
 /// 常時アニメーションも付けない（interactiveの押下反応のみ）。
 /// Xcode 26 SDK未満でビルドされた場合はコンパイル時に外れ、
 /// 従来の半透明黒で表示される（旧iOSでも同じフォールバック）。
@@ -104,7 +105,17 @@ extension EnvironmentValues {
 private func ytGlass(transparency: String,
                      official: Bool = false,
                      dark: Bool = true,
-                     interactive: Bool = false) -> Glass {
+                     interactive: Bool = false,
+                     officialTabBar: Bool = false) -> Glass {
+    // 公式風タブバーだけは提示画像に寄せてclearガラス＋
+    // 薄いtintにし、後ろのサムネイルの色と粒がそのまま
+    // 透けるようにする（濃いtintだと黒い面になる）
+    if officialTabBar {
+        let glass = Glass.clear.tint(
+            dark ? Color.black.opacity(0.20)
+                 : Color.white.opacity(0.30))
+        return interactive ? glass.interactive() : glass
+    }
     // 公式風は透明感設定を使わず、公式タブバー画像のように
     // 背景がうっすら透ける濃い面にする。ライトでは白寄り
     if official {
@@ -129,6 +140,42 @@ private func ytGlass(transparency: String,
     return interactive ? glass.interactive() : glass
 }
 #endif
+
+/// ホーム上部バー用の浅いぼかし背景。標準の
+/// .ultraThinMaterialはぼかし半径が大きく、後ろのサムネイルの
+/// 色が混ざって泥色になりやすいため、iOS 26では
+/// .glassEffect(.clear)で背景の色の粒が残る浅いぼかしにする。
+/// 暗い被せはごく薄く（0.15）して後ろの明るさをそのまま
+/// 通し、彩度を上げて色の粒を立たせる（本家寄り）。
+/// 旧iOS／旧SDKでは従来のすりガラスに被せを薄くして戻す。
+/// デザインによらず同じ質感
+struct YTShallowFrostedBackground: View {
+    @ViewBuilder
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            ZStack {
+                Color.clear
+                    .glassEffect(.clear, in: Rectangle())
+                YTColor.background.opacity(0.15)
+            }
+            .saturation(1.4)
+        } else {
+            fallback
+        }
+        #else
+        fallback
+        #endif
+    }
+
+    private var fallback: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+            YTColor.background.opacity(0.35)
+        }
+        .saturation(1.3)
+    }
+}
 
 /// 動画ページ側の自前スタック（RoutePage）の中かどうか。
 /// 自前スタックではRoutePage自身がタイトルバー＋戻るボタンを
@@ -157,10 +204,12 @@ extension View {
     /// 読めるよう背景が要る箇所用）。interactiveは押下・
     /// スライド時にガラスが反応する公式風タブバー用
     func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65),
-                        interactive: Bool = false)
+                        interactive: Bool = false,
+                        officialTabBar: Bool = false)
         -> some View {
-        modifier(YTGlassCapsuleModifier(fallback: fallback,
-                                        interactive: interactive))
+        modifier(YTGlassCapsuleModifier(
+            fallback: fallback, interactive: interactive,
+            officialTabBar: officialTabBar))
     }
 
     /// 角丸矩形用ガラス（通知ピル・スクラブ表示など小さい面だけ）
@@ -391,6 +440,7 @@ private struct YTGlassCircleModifier: ViewModifier {
 private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
     var interactive: Bool = false
+    var officialTabBar: Bool = false
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
@@ -405,7 +455,8 @@ private struct YTGlassCapsuleModifier: ViewModifier {
                 ytGlass(transparency: transparency,
                         official: officialGlass,
                         dark: colorScheme == .dark,
-                        interactive: interactive),
+                        interactive: interactive,
+                        officialTabBar: officialTabBar),
                 in: Capsule())
         } else {
             content.background(fallback).clipShape(Capsule())

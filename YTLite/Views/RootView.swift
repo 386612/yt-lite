@@ -233,21 +233,20 @@ struct RootView: View {
         }
     }
 
-    /// 公式風Liquid Glassの自前タブバー。公式画像に寄せて、
-    /// 黒く濃い浮遊カプセル＋ラベル無しアイコン＋選択部の
-    /// 楕円背景にする。ガラス素材はTheme側で公式風tintに
-    /// 揃うため、プレーヤー等の自前ガラス面と質感が合う。
+    /// 公式風Liquid Glassの自前タブバー。凌提示の公式画像に
+    /// 寄せて、clearガラスで後ろのサムネイルの色と粒が
+    /// 透ける浮遊カプセル＋ラベル無しアイコン＋幅広で
+    /// 明るい選択ピルにする（高さ約49pt・左右余白16pt・
+    /// 下端はセーフエリア直上、は画像の実測）。
     /// Music表示中は同じカプセルのボタンだけが切り替わる。
     /// 指で押さえて横へスライドすると選択ピルが指に追従し、
     /// 離した位置のタブで確定する（タップはその場で確定と
     /// 同じ経路。再タップ最上部・＋の作成シート・Musicの
     /// 詳細閉じ等はcustomTabBarTap共通）。バー外へ大きく
     /// ずらして離した場合は確定しない。
-    /// 光沢はガラス面の上に上部ハイライト＋下部陰の
-    /// グラデーションと、縁の上明・下暗のグラデーション
-    /// ストロークを重ねて出す（濃いtintだけだと黒い面に
-    /// なり、公式の光沢感が出なかったため）。選択ピルにも
-    /// 同じ向きのグラデーションと縁ハイライトを付ける
+    /// 縁は画像通り細く薄いリムライトだけにし、白枠に
+    /// 見える強いストロークは付けない。選択ピルも縁なしの
+    /// 明るい面にする
     private var officialTabBar: some View {
         let items = customTabBarItems
         let dark = colorScheme == .dark
@@ -259,11 +258,11 @@ struct RootView: View {
         return GeometryReader { geo in
             let count = max(items.count, 1)
             let spacing: CGFloat = 2
-            let itemWidth = (geo.size.width - 12
+            let itemWidth = (geo.size.width - 20
                 - spacing * CGFloat(count - 1))
                 / CGFloat(count)
             let step = itemWidth + spacing
-            let firstCenter = 6 + itemWidth / 2
+            let firstCenter = 10 + itemWidth / 2
             let lastCenter = firstCenter
                 + step * CGFloat(count - 1)
             let pillCenterX = officialTabDragCenterX
@@ -284,47 +283,51 @@ struct RootView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
                     .ytGlassCapsule(
-                        fallback: Color.black.opacity(0.82),
-                        interactive: true)
+                        fallback: Color.black.opacity(0.45),
+                        interactive: true,
+                        officialTabBar: true)
+                    .saturation(1.35)
                     .overlay {
                         Capsule().fill(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.16 : 0.38),
+                                          dark ? 0.10 : 0.30),
                                       location: 0),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.05 : 0.12),
-                                      location: 0.28),
+                                          dark ? 0.03 : 0.10),
+                                      location: 0.30),
                                 .init(color: Color.clear,
-                                      location: 0.55),
+                                      location: 0.60),
                                 .init(color: Color.black.opacity(
-                                          dark ? 0.14 : 0.05),
+                                          dark ? 0.06 : 0.03),
                                       location: 1),
                             ],
                             startPoint: .top,
                             endPoint: .bottom))
                     }
                     .overlay {
+                        // 縁ハイライト（リムライト）。画像通り
+                        // 細く薄くし、白枠に見せない
                         Capsule().stroke(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.55 : 0.75),
+                                          dark ? 0.35 : 0.55),
                                       location: 0),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.12 : 0.20),
+                                          dark ? 0.10 : 0.20),
                                       location: 0.45),
-                                .init(color: Color.black.opacity(
-                                          dark ? 0.35 : 0.14),
+                                .init(color: Color.white.opacity(
+                                          dark ? 0.18 : 0.30),
                                       location: 1),
                             ],
                             startPoint: .top,
                             endPoint: .bottom),
-                            lineWidth: 1)
+                            lineWidth: 0.8)
                     }
                     .shadow(
                         color: Color.black.opacity(
-                            dark ? 0.35 : 0.18),
-                        radius: 14, y: 5)
+                            dark ? 0.22 : 0.12),
+                        radius: 10, y: 3)
                 // 選択ピル。スライド中は指中心へそのまま
                 // 追従し、少しだけ膨らむ。離すと確定先の
                 // 中心へバネで収まる
@@ -332,34 +335,27 @@ struct RootView: View {
                     .fill(LinearGradient(
                         stops: [
                             .init(color: dark
-                                      ? Color.white.opacity(0.24)
-                                      : Color.black.opacity(0.07),
+                                      ? Color.white.opacity(0.32)
+                                      : Color.black.opacity(0.08),
                                   location: 0),
                             .init(color: dark
-                                      ? Color.white.opacity(0.13)
-                                      : Color.black.opacity(0.12),
+                                      ? Color.white.opacity(0.24)
+                                      : Color.black.opacity(0.11),
                                   location: 1),
                         ],
                         startPoint: .top,
                         endPoint: .bottom))
                     .overlay {
-                        Capsule().stroke(LinearGradient(
-                            stops: [
-                                .init(color: Color.white.opacity(
-                                          dark ? 0.38 : 0.55),
-                                      location: 0),
-                                .init(color: Color.white.opacity(
-                                          dark ? 0.06 : 0.10),
-                                      location: 1),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom),
-                            lineWidth: 0.8)
+                        Capsule().stroke(
+                            Color.white.opacity(
+                                dark ? 0.14 : 0.35),
+                            lineWidth: 0.7)
                     }
-                    .frame(width: itemWidth, height: 42)
+                    .frame(width: min(step * 1.16, 104),
+                           height: 44)
                     .scaleEffect(
-                        x: officialTabDragging ? 1.04 : 1,
-                        y: officialTabDragging ? 1.08 : 1)
+                        x: officialTabDragging ? 1.03 : 1,
+                        y: officialTabDragging ? 1.05 : 1)
                     .offset(x: pillCenterX - geo.size.width / 2)
                     .animation(
                         officialTabDragging
@@ -373,54 +369,23 @@ struct RootView: View {
                     ForEach(Array(items.enumerated()),
                             id: \.offset) { index, item in
                         customTabIcon(
-                            index: index, icon: item.icon,
+                            index: index,
+                            // 選択中は公式画像通り塗りアイコン
+                            icon: !musicMode
+                                && activeIndex == index
+                                && index != 2
+                                ? item.icon + ".fill"
+                                : item.icon,
                             iconSize: !musicMode && index == 2
-                                ? 25 : 22,
-                            avatarSize: 26, weight: .medium)
+                                ? 27 : 24,
+                            avatarSize: 30, weight: .medium)
                             .foregroundColor(
                                 dark ? Color.white
                                      : YTColor.primaryText)
                             .opacity(activeIndex == index
-                                     ? 1 : 0.78)
+                                     ? 1 : 0.92)
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
-                            .background {
-                                // 公式画像の＋は未選択でも
-                                // 円形の面が付く。ピルが
-                                // 重なっている間は出さない
-                                if !musicMode, index == 2,
-                                   activeIndex != 2 {
-                                    Circle()
-                                        .fill(LinearGradient(
-                                            stops: [
-                                                .init(
-                                                    color: dark
-                                                        ? Color.white
-                                                            .opacity(0.16)
-                                                        : Color.black
-                                                            .opacity(0.05),
-                                                    location: 0),
-                                                .init(
-                                                    color: dark
-                                                        ? Color.white
-                                                            .opacity(0.08)
-                                                        : Color.black
-                                                            .opacity(0.09),
-                                                    location: 1),
-                                            ],
-                                            startPoint: .top,
-                                            endPoint: .bottom))
-                                        .overlay {
-                                            Circle().stroke(
-                                                Color.white.opacity(
-                                                    dark ? 0.22
-                                                         : 0.45),
-                                                lineWidth: 0.8)
-                                        }
-                                        .frame(width: 38,
-                                               height: 38)
-                                }
-                            }
                             .contentShape(Rectangle())
                             .accessibilityElement()
                             .accessibilityLabel(
@@ -438,7 +403,7 @@ struct RootView: View {
                             }
                     }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 10)
                 .animation(.easeInOut(duration: 0.15),
                            value: activeIndex)
             }
@@ -471,7 +436,7 @@ struct RootView: View {
         }
         .frame(height: 50)
         .padding(.horizontal, 16)
-        .padding(.bottom, 8)
+        .padding(.bottom, 4)
         // Music切替で項目数が変わるため、スライド状態は
         // 持ち越さない
         .onChange(of: musicMode) { _, _ in

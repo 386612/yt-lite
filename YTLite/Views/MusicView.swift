@@ -942,14 +942,14 @@ struct MusicView: View {
 
     /// セーフエリア下端からタブバー上端までの高さ
     /// （再生バー・トーストの位置決め用）。従来型は42pt、
-    /// 公式風はカプセル50pt＋下余白8ptで58pt。
+    /// 公式風はカプセル50pt＋下余白4ptで54pt。
     /// システム型は浮遊カプセル／従来型とも上端まで
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
         if useFloatingTabBar { return 44 }
         #if compiler(>=6.2)
         if officialGlass, #available(iOS 26.0, *) {
-            return 58
+            return 54
         }
         #endif
         return 42

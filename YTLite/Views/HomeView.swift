@@ -38,8 +38,8 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             // 上部バーはsafeAreaInsetで浮かせ、フィードがその下を
-            // スクロールする形にする。デザインによらず既存と
-            // 同じすりガラスで、後ろのフィードがぼけて透ける
+            // スクロールする形にする。デザインによらず浅い
+            // ぼかしのすりガラスで、後ろのフィードが透ける
             VStack(spacing: 0) {
                 content
             }
@@ -51,14 +51,11 @@ struct HomeView: View {
                     Divider().overlay(YTColor.divider)
                 }
                 .background {
-                    ZStack {
-                        // 既存デザインのタブバーと同じすりガラス＋
-                        // テーマ色の薄い被せ。Liquid Glass／公式風
-                        // でも同じ質感にし、文字が読める濃さに揃える
-                        Rectangle().fill(.ultraThinMaterial)
-                        YTColor.background.opacity(0.65)
-                    }
-                    .ignoresSafeArea(edges: .top)
+                    // ぼかし半径の小さい浅いすりガラス
+                    // （Theme.swiftのYTShallowFrostedBackground）。
+                    // Liquid Glass／公式風／既存で同じ質感
+                    YTShallowFrostedBackground()
+                        .ignoresSafeArea(edges: .top)
                 }
             }
             .background(YTColor.background)
