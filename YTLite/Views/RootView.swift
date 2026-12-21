@@ -44,14 +44,12 @@ struct RootView: View {
     /// スライド中の選択ピル中心x（バー内座標）。nilなら
     /// 選択中タブの中心に置く
     @State private var officialTabDragCenterX: CGFloat?
-    /// タブ遷移の自前スライド。システムTabViewの遷移は
-    /// 常に右から左へ流れるため、選択切替時のシステム
-    /// アニメーションを止め、タブ順で方向を決めて
-    /// 入ってくる中身だけを横から滑らせる
-    /// （右のタブへは右から、左のタブへは左から）
-    @State private var tabSlideOffset: CGFloat = 0
-    @State private var tabSlideIndex: Int?
-    @State private var rootWidth: CGFloat = 393
+    /// 公式風タブバーの選択ピルが今置かれているタブ。
+    /// 画面の中身はスライドさせず即時切替にし、ピルだけを
+    /// 旧タブ位置から新タブ位置へタブ順の方向
+    /// （右のタブへは右へ、左のタブへは左へ）滑らせるため、
+    /// 選択状態とは分けて保持する
+    @State private var officialPillIndex = 0
 
     /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
     /// 旧iOSでは通常のLiquid Glassフォールバックになる）
@@ -129,28 +127,6 @@ struct RootView: View {
     /// 選択もMusic側を指す。表示切替と選択切替が同じ
     /// 更新で起きるので、隠れたタブが選択されたままに
     /// ならない
-    /// タブ切替前に呼ぶ。入ってくるタブの中身を
-    /// タブ順の方向（右のタブなら右端、左のタブなら
-    /// 左端）へ置き、切替後に中央へ滑らせる。
-    /// 選択自体はアニメーション無しで切り替えること
-    /// （システム遷移と二重にならないよう）
-    private func prepareTabSlide(from oldIndex: Int,
-                                 to newIndex: Int) {
-        guard oldIndex != newIndex else { return }
-        tabSlideIndex = newIndex
-        tabSlideOffset = newIndex > oldIndex
-            ? rootWidth : -rootWidth
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.28)) {
-                tabSlideOffset = 0
-            }
-        }
-    }
-
-    private func tabSlideOffsetX(for index: Int) -> CGFloat {
-        tabSlideIndex == index ? tabSlideOffset : 0
-    }
-
     private var tabSelection: Binding<Int> {
         Binding(
             get: { musicMode ? 5 + musicState.tab : selectedTab },
@@ -158,9 +134,6 @@ struct RootView: View {
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 if newValue >= 5 {
-                    prepareTabSlide(
-                        from: 5 + musicState.tab,
-                        to: newValue)
                     // Musicタブを押したら開いている詳細は閉じる。
                     // 詳細が無く探すタブの再タップなら、検索結果を
                     // 消して最初の検索画面（履歴表示）へ戻す
@@ -176,11 +149,6 @@ struct RootView: View {
                 } else if newValue == selectedTab, newValue != 2 {
                     scrollTopSignals[newValue] += 1
                 } else {
-                    // ＋（2）はシートで戻るため滑らせない
-                    if newValue != 2 {
-                        prepareTabSlide(from: selectedTab,
-                                        to: newValue)
-                    }
                     withTransaction(transaction) {
                         selectedTab = newValue
                     }
@@ -271,8 +239,6 @@ struct RootView: View {
             if index == 2 {
                 musicState.libraryLoadRequest += 1
             }
-            prepareTabSlide(from: 5 + musicState.tab,
-                            to: 5 + index)
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
@@ -315,9 +281,15 @@ struct RootView: View {
             let firstCenter = 10 + itemWidth / 2
             let lastCenter = firstCenter
                 + step * CGFloat(count - 1)
+            // ピル位置は選択状態でなくofficialPillIndexで
+            // 決める。選択切替はアニメーション無し（画面を
+            // スライドさせない）でも、ピルだけ旧位置から
+            // 新位置へタブ順の方向に滑る
+            let pillIndex = min(max(officialPillIndex, 0),
+                                count - 1)
             let pillCenterX = officialTabDragCenterX
                 ?? (firstCenter
-                    + step * CGFloat(displaySelected))
+                    + step * CGFloat(pillIndex))
             // 指位置に一番近いタブ（スライド中の強調と
             // 離した時の確定先）
             let nearestIndex = min(
@@ -337,6 +309,17 @@ struct RootView: View {
                         interactive: true,
                         officialTabBar: true)
                     .saturation(1.35)
+                    .overlay {
+                        // 乗算の薄いグレー。黒の被せだけだと
+                        // 白っぽく霞むため、背景の色鮮やかさを
+                        // 残したまま明度だけ落とす。アイコンは
+                        // 別レイヤーのため乗算されない
+                        Capsule()
+                            .fill(dark
+                                  ? Color(white: 0.82)
+                                  : Color.clear)
+                            .blendMode(.multiply)
+                    }
                     .overlay {
                         Capsule().fill(LinearGradient(
                             stops: [
@@ -385,11 +368,11 @@ struct RootView: View {
                     .fill(LinearGradient(
                         stops: [
                             .init(color: dark
-                                      ? Color.white.opacity(0.20)
+                                      ? Color.white.opacity(0.15)
                                       : Color.black.opacity(0.08),
                                   location: 0),
                             .init(color: dark
-                                      ? Color.white.opacity(0.16)
+                                      ? Color.white.opacity(0.13)
                                       : Color.black.opacity(0.11),
                                   location: 1),
                         ],
@@ -462,6 +445,12 @@ struct RootView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        // タップ（ほぼ動かない）ではピルを
+                        // 指位置へ飛ばさない。離した時に旧タブ
+                        // 位置から確定先へ滑らせる。実際に
+                        // 横へ動かした時だけ指に追従する
+                        guard abs(value.translation.width) > 6
+                        else { return }
                         officialTabDragging = true
                         officialTabDragCenterX = min(
                             max(value.location.x, firstCenter),
@@ -480,6 +469,16 @@ struct RootView: View {
                         officialTabDragging = false
                         officialTabDragCenterX = nil
                         if !cancelled {
+                            // ＋は選択にならないためピルは
+                            // 元のタブへ戻し、それ以外は確定先へ
+                            // タブ順の方向に滑らせる
+                            let target = !musicMode && index == 2
+                                ? displaySelected : index
+                            withAnimation(.spring(
+                                response: 0.35,
+                                dampingFraction: 0.85)) {
+                                officialPillIndex = target
+                            }
                             customTabBarTap(index)
                         }
                     })
@@ -488,10 +487,20 @@ struct RootView: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 4)
         // Music切替で項目数が変わるため、スライド状態は
-        // 持ち越さない
+        // 持ち越さず、ピルは切替先の選択位置へ置き直す
         .onChange(of: musicMode) { _, _ in
             officialTabDragging = false
             officialTabDragCenterX = nil
+            officialPillIndex = displaySelected
+        }
+        // バー以外の経路（システムタブバー等）で選択が
+        // 変わった時も、ピルを旧位置から新位置へ滑らせる
+        .onChange(of: displaySelected) { _, newValue in
+            guard officialPillIndex != newValue else { return }
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.85)) {
+                officialPillIndex = newValue
+            }
         }
     }
 
@@ -624,7 +633,6 @@ struct RootView: View {
                      }
                  },
                  scrollTopSignal: scrollTopSignals[0])
-            .offset(x: tabSlideOffsetX(for: 0))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -637,7 +645,6 @@ struct RootView: View {
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0,
                    tabBarGap: shortsTabBarGap)
-            .offset(x: tabSlideOffsetX(for: 1))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -649,7 +656,6 @@ struct RootView: View {
     private var subscriptionsTabContent: some View {
         SubscriptionsView(selectedTab: $selectedTab,
                           scrollTopSignal: scrollTopSignals[3])
-            .offset(x: tabSlideOffsetX(for: 3))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -657,14 +663,12 @@ struct RootView: View {
         MyPageView(scrollTopSignal: scrollTopSignals[4],
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0)
-            .offset(x: tabSlideOffsetX(for: 4))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private func musicTabContent(_ index: Int) -> some View {
         MusicView(isPresented: $musicMode, player: session.player,
                   state: musicState, part: .tab(index))
-            .offset(x: tabSlideOffsetX(for: 5 + index))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -961,13 +965,11 @@ struct RootView: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
-                        rootWidth = geo.size.width
                         session.interfaceIsLandscape =
                             geo.size.width > geo.size.height
                         session.capturePortraitSafeTop()
                     }
                     .onChange(of: geo.size) { _, size in
-                        rootWidth = size.width
                         let landscape = size.width > size.height
                         if session.interfaceIsLandscape != landscape {
                             session.interfaceIsLandscape = landscape

@@ -1325,29 +1325,37 @@ struct MyPageView: View {
                     settingsSection
                 }
                 .padding(.bottom, 24 + bottomInset)
-                // 公式同様、アカウントアイコンの色が上部から
-                // 背景へ溶けるグラデーション。スクロールと一緒に
+                // 公式同様、アカウントアイコン周りに色が集まり
+                // 放射状に溶けるグラデーション。スクロールと一緒に
                 // 流れるようコンテンツ側の背景に敷き、ステータス
-                // バー下まで届くよう上へはみ出させる。高さは
-                // コンテンツ下端まで伸ばし、途中で切れないようにする
+                // バー下まで届くよう上へはみ出させる。中心は
+                // アイコン中心（左余白16＋半径32、上余白16＋半径32
+                // ＋先頭スペーサ1）、減衰は強めにして半径340ptで
+                // 消え切る（途中で切れない）
                 .background(alignment: .top) {
                     if let headerTint {
                         GeometryReader { geo in
-                            LinearGradient(
+                            RadialGradient(
                                 stops: [
                                     .init(color: headerTint.opacity(
                                         colorScheme == .dark ? 0.55 : 0.32),
                                           location: 0),
                                     .init(color: headerTint.opacity(
-                                        colorScheme == .dark ? 0.22 : 0.14),
-                                          location: 0.55),
+                                        colorScheme == .dark ? 0.18 : 0.10),
+                                          location: 0.35),
+                                    .init(color: headerTint.opacity(
+                                        colorScheme == .dark ? 0.05 : 0.03),
+                                          location: 0.65),
                                     .init(color: headerTint.opacity(0),
                                           location: 1),
                                 ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing)
-                            .frame(width: geo.size.width,
-                                   height: geo.size.height + 100)
+                                center: UnitPoint(
+                                    x: geo.size.width > 0
+                                        ? 48 / geo.size.width : 0.12,
+                                    y: 149.0 / 560),
+                                startRadius: 0,
+                                endRadius: 340)
+                            .frame(width: geo.size.width, height: 560)
                             .offset(y: -100)
                         }
                         .allowsHitTesting(false)
