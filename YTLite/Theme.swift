@@ -108,13 +108,13 @@ private func ytGlass(transparency: String,
                      interactive: Bool = false,
                      officialTabBar: Bool = false) -> Glass {
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
-    // 黒0.48 tintにし、後ろのサムネイルの色と粒を透かし
+    // 黒0.55 tintにし、後ろのサムネイルの色と粒を透かし
     // つつ明るい背景でも白アイコンが埋もれないよう
     // しっかりトーンダウンする（乗算ブレンドの重ねは
     // バーが真っ白になったため使わない）
     if officialTabBar {
         let glass = Glass.clear.tint(
-            dark ? Color.black.opacity(0.48)
+            dark ? Color.black.opacity(0.55)
                  : Color.white.opacity(0.30))
         return interactive ? glass.interactive() : glass
     }

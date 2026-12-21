@@ -181,7 +181,17 @@ struct SubscriptionsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
+            // 固定上部（タイトル・すべて表示・通知）は
+            // safeAreaInsetで浮かせ、フィードがその下を
+            // スクロールする形にする。背景はホーム上部と
+            // 同じすりガラスで、デザインによらず同じ質感。
+            // アバター横並び・絞り込みチップはスクロール側の
+            // まま含めない
             VStack(spacing: 0) {
+                content
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
                 HStack {
                     Text(verbatim: L("登録チャンネル"))
                         .font(.title3.bold())
@@ -202,7 +212,10 @@ struct SubscriptionsView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                content
+                .background {
+                    YTFrostedBackground()
+                        .ignoresSafeArea(edges: .top)
+                }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)

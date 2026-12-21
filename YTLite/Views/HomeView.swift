@@ -48,7 +48,6 @@ struct HomeView: View {
                 VStack(spacing: 0) {
                     topBar
                     chipsRow
-                    Divider().overlay(YTColor.divider)
                 }
                 .background {
                     // 既存タブバーと同じすりガラス

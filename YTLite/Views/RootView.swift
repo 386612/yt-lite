@@ -313,7 +313,7 @@ struct RootView: View {
                     // 真っ白になった（ガラスの背景ぼかしは
                     // 同じ合成グループに無く、乗算先が背景に
                     // ならなかった）ため外した。暗くするのは
-                    // clearガラス＋黒0.48 tintだけに任せる
+                    // clearガラス＋黒0.55 tintだけに任せる
                     .overlay {
                         Capsule().fill(LinearGradient(
                             stops: [
@@ -338,13 +338,13 @@ struct RootView: View {
                         Capsule().stroke(LinearGradient(
                             stops: [
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.35 : 0.55),
+                                          dark ? 0.14 : 0.55),
                                       location: 0),
                                 .init(color: Color.white.opacity(
                                           dark ? 0.10 : 0.20),
                                       location: 0.45),
                                 .init(color: Color.white.opacity(
-                                          dark ? 0.18 : 0.30),
+                                          dark ? 0.14 : 0.30),
                                       location: 1),
                             ],
                             startPoint: .top,
@@ -404,8 +404,8 @@ struct RootView: View {
                                 ? item.icon + ".fill"
                                 : item.icon,
                             iconSize: !musicMode && index == 2
-                                ? 27 : 24,
-                            avatarSize: 30, weight: .medium)
+                                ? 25 : 20,
+                            avatarSize: 27, weight: .medium)
                             .foregroundColor(
                                 dark ? Color.white
                                      : YTColor.primaryText)

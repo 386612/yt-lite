@@ -562,7 +562,6 @@ struct MusicView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 header
-                Divider().overlay(Color.white.opacity(0.12))
             }
             .background {
                 YTFrostedBackground(overlay: .black)
