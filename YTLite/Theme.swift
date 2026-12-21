@@ -69,12 +69,50 @@ extension EnvironmentValues {
     }
 }
 
+/// 公式風Liquid Glassかどうか。trueの時は透明感設定より
+/// 公式タブバー画像寄りの濃いtintを優先し、自前ガラス面の
+/// 質感をタブバーと揃える
+private struct YTOfficialLiquidGlassKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var ytOfficialLiquidGlass: Bool {
+        get { self[YTOfficialLiquidGlassKey.self] }
+        set { self[YTOfficialLiquidGlassKey.self] = newValue }
+    }
+}
+
+/// 公式風タブバー（自前浮遊カプセル）の占有高さ。
+/// スクロール末尾がバーの後ろに隠れないよう、各画面が
+/// 末尾余白へ足す。通常／既存デザインでは0
+private struct YTCustomTabBarBottomInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var ytCustomTabBarBottomInset: CGFloat {
+        get { self[YTCustomTabBarBottomInsetKey.self] }
+        set { self[YTCustomTabBarBottomInsetKey.self] = newValue }
+    }
+}
+
 #if compiler(>=6.2)
 /// 透明感設定からガラス素材を作る。未知の値は従来の
 /// regular＋黒0.3 tintに戻す
 @available(iOS 26.0, *)
 private func ytGlass(transparency: String,
+                     official: Bool = false,
+                     dark: Bool = true,
                      interactive: Bool = false) -> Glass {
+    // 公式風は透明感設定を使わず、公式タブバー画像のように
+    // 背景がうっすら透ける濃い面にする。ライトでは白寄り
+    if official {
+        let glass = Glass.regular.tint(
+            dark ? Color.black.opacity(0.62)
+                 : Color.white.opacity(0.62))
+        return interactive ? glass.interactive() : glass
+    }
     let glass: Glass
     switch transparency {
     case "black015":
@@ -266,6 +304,8 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
+    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -276,6 +316,8 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
                     .frame(width: size, height: size)
                     .glassEffect(
                         ytGlass(transparency: transparency,
+                                official: officialGlass,
+                                dark: colorScheme == .dark,
                                 interactive: true),
                         in: Circle())
             }
@@ -321,6 +363,8 @@ private struct YTGlassCircleModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
+    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -328,6 +372,8 @@ private struct YTGlassCircleModifier: ViewModifier {
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
                 ytGlass(transparency: transparency,
+                        official: officialGlass,
+                        dark: colorScheme == .dark,
                         interactive: interactive),
                 in: Circle())
         } else {
@@ -344,13 +390,17 @@ private struct YTGlassCapsuleModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
+    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
-                ytGlass(transparency: transparency),
+                ytGlass(transparency: transparency,
+                        official: officialGlass,
+                        dark: colorScheme == .dark),
                 in: Capsule())
         } else {
             content.background(fallback).clipShape(Capsule())
@@ -367,13 +417,17 @@ private struct YTGlassRoundedModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
+    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
+    @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
-                ytGlass(transparency: transparency),
+                ytGlass(transparency: transparency,
+                        official: officialGlass,
+                        dark: colorScheme == .dark),
                 in: RoundedRectangle(cornerRadius: radius))
         } else {
             content.background(fallback).cornerRadius(radius)

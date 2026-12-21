@@ -8,6 +8,8 @@ struct HomeView: View {
     var onLogoTap: () -> Void = {}
     @EnvironmentObject private var session: PlaybackSession
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @State private var account: AccountInfo?
     @State private var videos: [VideoItem] = FeedCache.load("home")
     @State private var isLoading = false
@@ -229,7 +231,7 @@ struct HomeView: View {
                         ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                     }
                 }
-                .padding(.bottom, 16)
+                .padding(.bottom, 16 + tabBarBottomInset)
             }
             .refreshable { await load(forceReplace: true, forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in

@@ -171,6 +171,7 @@ struct MusicView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
@@ -924,14 +925,15 @@ struct MusicView: View {
     }
 
     /// タブバーがシステム製（YTLite側と共有）かどうか。
-    /// 既存デザイン（iOS 26）だけRoot側の従来型バーに替わり、
-    /// それ以外（Liquid Glass・旧iOS）はシステムタブバーで、
-    /// Music表示中はボタンだけが切り替わる
+    /// 既存／公式風（iOS 26）はRoot側の自前バーに替わり、
+    /// それ以外（通常Liquid Glass・旧iOS）はシステム
+    /// タブバーで、Music表示中はボタンだけが切り替わる
     private var useFloatingTabBar: Bool {
         // iOS 17（.all）はシステムバーではなく従来型バー
         if isAllPart { return false }
         #if compiler(>=6.2)
-        if !liquidGlass, #available(iOS 26.0, *) {
+        if (!liquidGlass || officialGlass),
+           #available(iOS 26.0, *) {
             return false
         }
         #endif
@@ -939,12 +941,18 @@ struct MusicView: View {
     }
 
     /// セーフエリア下端からタブバー上端までの高さ
-    /// （再生バー・トーストの位置決め用）。従来型は
-    /// アイコン枠24＋間隔1＋ラベル10pt＋上padding 4・下1で
-    /// 42pt。システム型は浮遊カプセル／従来型とも上端まで
+    /// （再生バー・トーストの位置決め用）。従来型は42pt、
+    /// 公式風はカプセル56pt＋下余白8ptで64pt。
+    /// システム型は浮遊カプセル／従来型とも上端まで
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
-        useFloatingTabBar ? 44 : 42
+        if useFloatingTabBar { return 44 }
+        #if compiler(>=6.2)
+        if officialGlass, #available(iOS 26.0, *) {
+            return 64
+        }
+        #endif
+        return 42
     }
 
     /// スクロール末尾の余白。システム型はタブバー分の

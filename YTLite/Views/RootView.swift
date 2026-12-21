@@ -24,16 +24,33 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    /// 自前従来型タブバーの実測高さ（ショート画面の下端余白に使う）
-    @State private var classicTabBarHeight: CGFloat = 42
+    @AppStorage(Settings.officialLiquidGlassKey)
+    private var officialLiquidGlass = false
+    @Environment(\.colorScheme) private var colorScheme
+    /// 自前タブバー（従来型／公式風）の実測高さ
+    /// （ショート画面・マイページ・ミニプレーヤーの下端余白に使う）
+    @State private var customTabBarHeight: CGFloat = 42
 
-    /// iOS 26で既存デザインの時だけ、システムの浮遊カプセル型
-    /// タブバーを隠して自前の従来型タブバーに替える。
-    /// toolbarBackgroundを不透明にしても形は戻らないため。
-    private var useClassicTabBar: Bool {
+    /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
+    /// 旧iOSでは通常のLiquid Glassフォールバックになる）
+    private var useOfficialTabBar: Bool {
+        #if compiler(>=6.2)
+        if liquidGlass, officialLiquidGlass,
+           #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    /// iOS 26で既存デザイン／公式風の時、システムの浮遊
+    /// カプセル型タブバーを隠して自前タブバーに替える。
+    /// 既存はtoolbarBackgroundを不透明にしても形が戻らず、
+    /// 公式風はシステム側のtintを濃くできないため。
+    private var useCustomTabBar: Bool {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            return !liquidGlass
+            return !liquidGlass || useOfficialTabBar
         }
         #endif
         return false
@@ -51,30 +68,30 @@ struct RootView: View {
         return false
     }
 
-    /// 従来型タブバーを敷くか（既存デザイン、または
+    /// 自前タブバーを敷くか（既存／公式風、または
     /// iOS 17でMusic表示中）
-    private var showClassicBar: Bool {
-        useClassicTabBar || (musicMode && !modernTabs)
+    private var showCustomBar: Bool {
+        useCustomTabBar || (musicMode && !modernTabs)
     }
 
-    /// Liquid Glassのシステムタブバーが実際に表示されるか
-    /// （iOS 26でLiquid Glass設定の時だけ）。この時だけ
+    /// 通常Liquid Glassのシステムタブバーが実際に表示されるか
+    /// （iOS 26で通常Liquid Glass設定の時だけ）。この時だけ
     /// タブバーのラベル文字を消してアイコンのみにする。
-    /// 既存デザインの自前タブバーと旧iOSのシステムタブバーは
-    /// 従来通りラベル付き
+    /// 公式風・既存の自前タブバーと旧iOSのシステムタブバーは
+    /// 対象外（公式風は自前側でラベル無し、既存はラベル付き）
     private var isLiquidGlassTabBar: Bool {
         #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
+        if liquidGlass, !useOfficialTabBar,
+           #available(iOS 26.0, *) {
             return true
         }
         #endif
         return false
     }
 
-    /// Liquid Glass（iOS 26の浮遊タブバー）時だけ、ショート下端と
+    /// 浮遊タブバー（通常／公式風）時だけ、ショート下端と
     /// タブバーの間に空ける隙間。シークバーがタブバーに近すぎて
-    /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0。
-    /// ラベルを消してタブバーが細くなってもこの隙間は変えない
+    /// 掴みにくいため。既存デザイン・旧iOSでは従来通り0
     private var shortsTabBarGap: CGFloat {
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
@@ -114,6 +131,113 @@ struct RootView: View {
         )
     }
 
+    /// 自前タブバーの項目（Music表示中はボタンだけ切り替わる）
+    private var customTabBarItems: [(icon: String, label: String)] {
+        musicMode
+            ? [("house.fill", L("ホーム")),
+               ("safari.fill", L("探す")),
+               ("music.note.list", L("ライブラリ"))]
+            : [("house", L("ホーム")),
+               ("bolt.square", L("ショート")),
+               ("plus.circle", ""),
+               ("rectangle.stack", L("登録チャンネル")),
+               ("person.crop.circle", L("マイページ"))]
+    }
+
+    private var customTabBarSelected: Int {
+        musicMode ? musicState.tab : selectedTab
+    }
+
+    /// 自前タブバーのタップ処理。従来型・公式風で共通にし、
+    /// 再タップ最上部スクロール・＋の作成シート・Musicの
+    /// 詳細閉じ／検索リセット／ライブラリ再取得を揃える
+    private func customTabBarTap(_ index: Int) {
+        if musicMode {
+            // 詳細は閉じ、ライブラリは取り直す
+            // （同じタブの再タップでも）。詳細が無く
+            // 探すタブの再タップなら、検索結果を消して
+            // 最初の検索画面（履歴表示）へ戻す
+            if musicState.openedList != nil {
+                musicState.openedList = nil
+                musicState.openedTracks = []
+            } else if index == 1,
+                      musicState.tab == 1 {
+                musicState.resetSearch()
+            }
+            if index == 2 {
+                musicState.libraryLoadRequest += 1
+            }
+            musicState.tab = index
+        } else {
+            tabSelection.wrappedValue = index
+        }
+    }
+
+    /// 公式風Liquid Glassの自前タブバー。公式画像に寄せて、
+    /// 黒く濃い浮遊カプセル＋ラベル無しアイコン＋選択部の
+    /// 楕円背景にする。ガラス素材はTheme側で公式風tintに
+    /// 揃うため、プレーヤー等の自前ガラス面と質感が合う。
+    /// Music表示中は同じカプセルのボタンだけが切り替わる
+    private var officialTabBar: some View {
+        let selected = customTabBarSelected
+        let dark = colorScheme == .dark
+        return HStack(spacing: 2) {
+            ForEach(Array(customTabBarItems.enumerated()),
+                    id: \.offset) { index, item in
+                Button {
+                    customTabBarTap(index)
+                } label: {
+                    Image(systemName: item.icon)
+                        .font(.system(
+                            size: !musicMode && index == 2
+                                ? 25 : 22,
+                            weight: .medium))
+                        .foregroundColor(
+                            dark ? Color.white
+                                 : YTColor.primaryText)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background {
+                            if selected == index {
+                                Capsule().fill(
+                                    dark
+                                        ? Color.white.opacity(0.16)
+                                        : Color.black.opacity(0.10))
+                            } else if !musicMode, index == 2 {
+                                // 公式画像の＋は未選択でも
+                                // 円形の面が付く
+                                Circle().fill(
+                                    dark
+                                        ? Color.white.opacity(0.10)
+                                        : Color.black.opacity(0.07))
+                                    .frame(width: 44, height: 44)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    item.label.isEmpty ? L("作成") : item.label)
+                .accessibilityAddTraits(
+                    selected == index ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 56)
+        .ytGlassCapsule(fallback: Color.black.opacity(0.82))
+        .overlay {
+            Capsule().stroke(
+                dark ? Color.white.opacity(0.20)
+                     : Color.black.opacity(0.10),
+                lineWidth: 0.7)
+        }
+        .shadow(color: Color.black.opacity(dark ? 0.35 : 0.18),
+                radius: 14, y: 5)
+        .animation(.easeInOut(duration: 0.2), value: selected)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 8)
+    }
+
     /// 既存デザイン用の従来型タブバー（全幅）。
     /// 常にすりガラスで、後ろのコンテンツがぼけて透ける。
     /// ショート表示中だけ、すりガラスの後ろは黒にする
@@ -123,21 +247,11 @@ struct RootView: View {
     /// Music表示中は同じバーのボタンだけが
     /// ホーム／探す／ライブラリに切り替わり、上枠の
     /// 区切り線は付けない（従来のMusic側バーと同じ）。
-    /// タップはtabSelection経由で、再タップ最上部スクロールと
-    /// ＋の作成シートもシステムタブバー時と同じ挙動になる。
     private var classicTabBar: some View {
         let isShorts = !musicMode && selectedTab == 1
         let dark = isShorts || musicMode
-        let items: [(icon: String, label: String)] = musicMode
-            ? [("house.fill", L("ホーム")),
-               ("safari.fill", L("探す")),
-               ("music.note.list", L("ライブラリ"))]
-            : [("house", L("ホーム")),
-               ("bolt.square", L("ショート")),
-               ("plus.circle", ""),
-               ("rectangle.stack", L("登録チャンネル")),
-               ("person.crop.circle", L("マイページ"))]
-        let selected = musicMode ? musicState.tab : selectedTab
+        let items = customTabBarItems
+        let selected = customTabBarSelected
         return VStack(spacing: 0) {
             if !musicMode {
                 Divider().overlay(isShorts
@@ -147,25 +261,7 @@ struct RootView: View {
             HStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     Button {
-                        if musicMode {
-                            // 詳細は閉じ、ライブラリは取り直す
-                            // （同じタブの再タップでも）。詳細が無く
-                            // 探すタブの再タップなら、検索結果を消して
-                            // 最初の検索画面（履歴表示）へ戻す
-                            if musicState.openedList != nil {
-                                musicState.openedList = nil
-                                musicState.openedTracks = []
-                            } else if index == 1,
-                                      musicState.tab == 1 {
-                                musicState.resetSearch()
-                            }
-                            if index == 2 {
-                                musicState.libraryLoadRequest += 1
-                            }
-                            musicState.tab = index
-                        } else {
-                            tabSelection.wrappedValue = index
-                        }
+                        customTabBarTap(index)
                     } label: {
                         VStack(spacing: 1) {
                             Image(systemName: item.icon)
@@ -264,7 +360,7 @@ struct RootView: View {
                      }
                  },
                  scrollTopSignal: scrollTopSignals[0])
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private var shortsTabContent: some View {
@@ -273,34 +369,34 @@ struct RootView: View {
         // ページ下端にUIが固定されるため、バーの高さ分を
         // 明示的に空ける
         ShortsView(isActive: !musicMode && selectedTab == 1,
-                   bottomInset: useClassicTabBar
-                       ? classicTabBarHeight : 0,
+                   bottomInset: useCustomTabBar
+                       ? customTabBarHeight : 0,
                    tabBarGap: shortsTabBarGap)
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private var createTabContent: some View {
         Color.clear
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private var subscriptionsTabContent: some View {
         SubscriptionsView(selectedTab: $selectedTab,
                           scrollTopSignal: scrollTopSignals[3])
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private var myPageTabContent: some View {
         MyPageView(scrollTopSignal: scrollTopSignals[4],
-                   bottomInset: useClassicTabBar
-                       ? classicTabBarHeight : 0)
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+                   bottomInset: useCustomTabBar
+                       ? customTabBarHeight : 0)
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private func musicTabContent(_ index: Int) -> some View {
         MusicView(isPresented: $musicMode, player: session.player,
                   state: musicState, part: .tab(index))
-            .modifier(YTHideSystemTabBar(hidden: showClassicBar))
+            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     /// システムタブバーのボタン。Liquid Glass時はラベル文字を
@@ -422,12 +518,13 @@ struct RootView: View {
             // 前回のタブに結び付いた画面（UIViewController）が
             // SwiftUIに再利用され、新しいUITabへ結び付け直されて
             // 「cannot be shared between multiple UITab」で落ちる
-            // （#166の.id(useClassicTabBar)がその形だった）。
+            // （#166の.id(useCustomTabBar)がその形だった）。
             // デザイン切替・Music切替はタブの表示とタブバーの
             // 表示・背景の値だけを変える
             // iOS 26はシステムのLiquid Glassタブバー、旧iOSは不透明
             // （映像が透けて茶色っぽくなるのを防ぐ）
-            .modifier(YTTabBarStyle(liquidGlass: liquidGlass))
+            .modifier(YTTabBarStyle(
+                liquidGlass: liquidGlass && !useOfficialTabBar))
             // Liquid Glass時はタブバーのラベル文字を消す。
             // tabLabel側でアイコンのみにしても、UIKit側に
             // 一度作られたタブ項目のタイトルはデザイン切替で
@@ -437,20 +534,28 @@ struct RootView: View {
                 TabBarTitleHider(enabled: isLiquidGlassTabBar)
                     .frame(width: 0, height: 0)
             }
-            // 既存デザイン（iOS 26）では自前の従来型タブバーを
-            // 下端に敷き、その分コンテンツのセーフエリアを縮める。
-            // Music表示中は同じバーのボタンだけが切り替わる
+            // 既存／公式風（iOS 26）では自前タブバーを下端に
+            // 敷く。safeAreaInsetはTabView内へ伝わらないため、
+            // コンテンツはバーの後ろをスクロールし、末尾余白は
+            // 各画面側で足す。Music表示中は同じバーのボタン
+            // だけが切り替わる
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showClassicBar {
-                    classicTabBar
+                if showCustomBar {
+                    Group {
+                        if useOfficialTabBar {
+                            officialTabBar
+                        } else {
+                            classicTabBar
+                        }
+                    }
                         .background {
                             GeometryReader { geo in
                                 Color.clear
                                     .onAppear {
-                                        classicTabBarHeight = geo.size.height
+                                        customTabBarHeight = geo.size.height
                                     }
                                     .onChange(of: geo.size.height) { _, height in
-                                        classicTabBarHeight = height
+                                        customTabBarHeight = height
                                     }
                             }
                         }
@@ -508,8 +613,8 @@ struct RootView: View {
                         }
                     }
                     .padding(.trailing, 10)
-                    .padding(.bottom, showClassicBar
-                             ? classicTabBarHeight + 7 : 58) // タブバーの上
+                    .padding(.bottom, showCustomBar
+                             ? customTabBarHeight + 7 : 58) // タブバーの上
                     // 差し替え直前（miniRevealed）から先に表示して
                     // 動画ページ側プレーヤーに重ねる。差し替えと同時に
                     // 出すと初回フレーム待ちで黒く点滅する。

@@ -41,8 +41,10 @@ enum VideoDecoderSupport {
         register(av1Codec)
     }
 
-    // 登録後に確認した結果を保持する（統計表示のたびに
-    // 問い合わせ直さない。対応可否は起動中に変わらない）
+    // 登録後に確認した結果を保持する（統計表示や候補選択の
+    // たびに問い合わせ直さない。対応可否は起動中に
+    // 変わらない）。AV1側は統計表示だけでなく、非対応
+    // 端末でAV1合成候補を外す判定にも使う
     static let vp9HardwareSupported: Bool = {
         registerSupplementalDecoders()
         return VTIsHardwareDecodeSupported(vp9Codec)
@@ -85,15 +87,35 @@ struct YTLiteApp: App {
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.officialLiquidGlassKey)
+    private var officialLiquidGlass = false
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
     @AppStorage(Settings.appLanguageKey) private var appLanguage = "ja"
     @Environment(\.scenePhase) private var scenePhase
 
+    /// 公式風タブバー（自前浮遊カプセル）の占有高さ。
+    /// safeAreaInsetはTabView内へ伝わらないため、各スクロール
+    /// 画面の末尾余白用にEnvironmentで配る。旧iOSでは自前
+    /// バーにならないため0
+    private var customTabBarBottomInset: CGFloat {
+        #if compiler(>=6.2)
+        if liquidGlass, officialLiquidGlass,
+           #available(iOS 26.0, *) {
+            return 64
+        }
+        #endif
+        return 0
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(\.ytLiquidGlass, liquidGlass)
+                .environment(\.ytOfficialLiquidGlass,
+                             liquidGlass && officialLiquidGlass)
+                .environment(\.ytCustomTabBarBottomInset,
+                             customTabBarBottomInset)
                 .environment(\.ytLiquidGlassTransparency,
                              liquidGlassTransparency)
                 // 表示言語に合わせて日付・数値書式も切り替える。

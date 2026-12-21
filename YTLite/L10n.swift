@@ -321,6 +321,7 @@ enum L10n {
         "ディスク内訳": "Disk breakdown",
         "デザイン": "Design",
         "Liquid Glass透明感": "Liquid Glass transparency",
+        "公式風Liquid Glass": "Official-style Liquid Glass",
         "標準（黒0.3）": "Standard (black 0.3)",
         "黒0.15": "Black 0.15",
         "黒0.1": "Black 0.1",

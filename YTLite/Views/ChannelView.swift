@@ -6,6 +6,8 @@ struct ChannelView: View {
     let channelID: String
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
 
     @State private var channel: ChannelItem?
     @State private var selectedTab: ChannelTab = .videos
@@ -220,7 +222,8 @@ struct ChannelView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 12 + tabBarBottomInset)
             }
         } else if selectedTab == .shorts {
             if videos.isEmpty {
@@ -253,7 +256,7 @@ struct ChannelView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 12)
-                .padding(.bottom, 8)
+                .padding(.bottom, 8 + tabBarBottomInset)
             }
         } else {
             if videos.isEmpty {
@@ -275,7 +278,7 @@ struct ChannelView: View {
                 }
                 // タブ直下に動画が張り付くと誤タップするため少し空ける
                 .padding(.top, 12)
-                .padding(.bottom, 16)
+                .padding(.bottom, 16 + tabBarBottomInset)
             }
         }
     }

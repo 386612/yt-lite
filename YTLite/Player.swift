@@ -833,7 +833,6 @@ final class PlayerController: ObservableObject {
                 if playing != self.isPlaying {
                     self.isPlaying = playing
                 }
-                self.syncHDRActiveHeightWithActualTrack()
                 self.refreshBuffering()
                 // 安全網: 再生意図があるのにrateが落ちたまま
                 // （開始直後のstallやシーク後のバッファ待ちで
@@ -1573,7 +1572,6 @@ final class PlayerController: ObservableObject {
             attempt.proxied ? L("中継") : L("直接"),
             resolveTiming)
         errorMessage = nil
-        syncHDRActiveHeightWithActualTrack()
         if pendingResumeTime > 0 {
             // 取得経路の切替・再読み込みで頭に戻らないよう位置を復帰
             let resume = pendingResumeTime
@@ -1968,13 +1966,17 @@ final class PlayerController: ObservableObject {
     /// HDRトグルを押せるか。ショート（sponsorBlockEnabled
     /// =false）とMusic（音声のみ）は対象外。端末がHDR表示
     /// 非対応なら押せない（トグル自体は常時表示）。
-    /// AV1 HDR候補が無くても、動画がHDR対応でVP9の
-    /// HWデコードが使える端末では、HLSのVP9.2 HDR
-    /// variant経路があるため押せるようにする
+    /// AV1合成経路はAV1のHWデコードが使える端末だけ
+    /// （非対応端末では合成候補自体を外すため、
+    /// pickedCompositionCandidates参照）。AV1 HDR候補が
+    /// 無くても、動画がHDR対応でVP9のHWデコードが
+    /// 使える端末では、HLSのVP9.2 HDR variant経路が
+    /// あるため押せるようにする
     private func hdrIsAvailable(audioOnly: Bool) -> Bool {
         !audioOnly && sponsorBlockEnabled
             && AVPlayer.eligibleForHDRPlayback
-            && (!hdrCandidates.isEmpty
+            && ((VideoDecoderSupport.av1HardwareSupported
+                    && !hdrCandidates.isEmpty)
                 || (VideoDecoderSupport.vp9HardwareSupported
                     && qualities.contains { $0.isHDRSupported }))
     }
@@ -2018,10 +2020,18 @@ final class PlayerController: ObservableObject {
     /// 優先してSDR高画質で再生し、それが失敗したら1080pの
     /// HDR合成を試してからHLSへ落ちる。逆にHDR 2160pが
     /// 重くて失敗した場合も、HLSの1080pへ直行せず
-    /// SDR AV1 2160pを試す
+    /// SDR AV1 2160pを試す。
+    /// AV1のHWデコードが無い端末では合成候補自体を外し、
+    /// VP9 HLS→従来HLSへ直行させる（ソフトウェアAV1で
+    /// 再生できるかは旧端末で未確認で、失敗する場合は
+    /// 構築・準備の待ちと重さだけが増えるため）。
+    /// 候補一覧（hdrCandidates／sdrHighCandidates）は
+    /// 統計表示とHDR対応判定に使うため消さない
     private func pickedCompositionCandidates()
         -> [InnerTube.StreamCandidate] {
-        [pickedHDRCandidate(), pickedSDRHighCandidate()]
+        guard VideoDecoderSupport.av1HardwareSupported
+        else { return [] }
+        return [pickedHDRCandidate(), pickedSDRHighCandidate()]
             .compactMap { $0 }
             .sorted {
                 let lhs = $0.hdrHeight ?? 0
@@ -2712,9 +2722,11 @@ final class PlayerController: ObservableObject {
 
     /// HDR再生状態を実際の映像トラックへ合わせる（HLS経路のみ。
     /// 合成経路は候補側で確定しているため触らない）。
-    /// ABRでvariantが切り替わっても追従する。トラック情報が
-    /// 取れない間は候補側の判定のままにする
-    private func syncHDRActiveHeightWithActualTrack() {
+    /// 表示用だけなので、歯車メニュー／統計の表示中だけ
+    /// 呼ぶ（再生中の定期確認はしない）。ABRでvariantが
+    /// 切り替わっても、表示中は1秒ごとの呼び出しで追従する。
+    /// トラック情報が取れない間は候補側の判定のままにする
+    func refreshHDRActiveHeightWithActualTrack() {
         guard currentStreamCandidate?.hdrHeight == nil,
               !currentAudioOnly,
               let info = actualVideoTrackInfo else { return }
@@ -2786,6 +2798,7 @@ final class PlayerController: ObservableObject {
     /// 取得できる範囲の再生統計。表示中だけ1秒ごとに呼ばれる想定で、
     /// 常時監視はしない（負荷を増やさない）
     func playbackStats() -> [PlaybackStat] {
+        refreshHDRActiveHeightWithActualTrack()
         var rows: [PlaybackStat] = []
         func add(_ label: String, _ value: String?) {
             if let value, !value.isEmpty {
@@ -8035,6 +8048,7 @@ struct PlayerSettingsSheet: View {
         .listStyle(.plain)
         .task {
             while !Task.isCancelled {
+                controller.refreshHDRActiveHeightWithActualTrack()
                 statsPreview = controller.currentResolutionLabel
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }

@@ -63,6 +63,8 @@ struct SubscriptionsView: View {
     @Binding var selectedTab: Int
     var scrollTopSignal: Int = 0
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @State private var videos: [VideoItem] = FeedCache.load("subscriptions")
     @State private var continuation: String?
     @State private var isLoading = false
@@ -324,7 +326,7 @@ struct SubscriptionsView: View {
                             }
                         }
                 }
-                .padding(.bottom, 16)
+                .padding(.bottom, 16 + tabBarBottomInset)
             }
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
@@ -568,6 +570,8 @@ struct VideoListView: View {
     @State private var removeAlert: String?
 
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
     @State private var isLoading = true
@@ -628,6 +632,13 @@ struct VideoListView: View {
                         ProgressView().tint(YTColor.primaryText)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(YTColor.background)
+                    }
+                    if tabBarBottomInset > 0 {
+                        Color.clear
+                            .frame(height: tabBarBottomInset)
+                            .listRowInsets(EdgeInsets())
                             .listRowSeparator(.hidden)
                             .listRowBackground(YTColor.background)
                     }
@@ -704,6 +715,8 @@ struct VideoListView: View {
 
 struct HistoryView: View {
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
     private let api = InnerTubeData()
@@ -837,7 +850,8 @@ struct HistoryView: View {
                             }
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.top, 10)
+                        .padding(.bottom, 10 + tabBarBottomInset)
                     }
                     .refreshable { await load(forceRefresh: true) }
                 }
@@ -967,6 +981,8 @@ struct HistoryView: View {
 struct DownloadsView: View {
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @ObservedObject private var downloads = DownloadManager.shared
 
     var body: some View {
@@ -1017,6 +1033,13 @@ struct DownloadsView: View {
                             .tint(.red)
                         }
                     }
+                    if tabBarBottomInset > 0 {
+                        Color.clear
+                            .frame(height: tabBarBottomInset)
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(YTColor.background)
+                    }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
@@ -1033,6 +1056,8 @@ struct DownloadsView: View {
 /// 登録チャンネル全一覧（公式の「すべて表示」）
 struct SubscribedChannelsView: View {
     @Binding var path: [Route]
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @State private var channels: [ChannelItem] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -1083,6 +1108,7 @@ struct SubscribedChannelsView: View {
                             }
                         }
                     }
+                    .padding(.bottom, tabBarBottomInset)
                 }
                 .refreshable { await load(forceRefresh: true) }
             }
@@ -1132,6 +1158,8 @@ struct PlaylistView: View {
 struct NotificationsView: View {
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @State private var notifications: [NotificationItem] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -1177,6 +1205,7 @@ struct NotificationsView: View {
                                 .padding(.leading, 16)
                         }
                     }
+                    .padding(.bottom, tabBarBottomInset)
                 }
                 .refreshable { await load() }
             }
@@ -1702,8 +1731,34 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.officialLiquidGlassKey)
+    private var officialLiquidGlass = false
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
+
+    /// デザイン選択肢。保存は従来のliquidGlass Bool＋
+    /// 公式風フラグの組み合わせで、既存ユーザーの設定を
+    /// そのまま引き継ぐ
+    private var designSelection: Binding<String> {
+        Binding(
+            get: {
+                if !liquidGlass { return "classic" }
+                return officialLiquidGlass ? "official" : "liquid"
+            },
+            set: { value in
+                switch value {
+                case "official":
+                    liquidGlass = true
+                    officialLiquidGlass = true
+                case "classic":
+                    liquidGlass = false
+                    officialLiquidGlass = false
+                default:
+                    liquidGlass = true
+                    officialLiquidGlass = false
+                }
+            })
+    }
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
     @AppStorage(Settings.musicArtworkQualityKey)
@@ -1825,6 +1880,8 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
         .animation(.easeInOut(duration: 0.2), value: liquidGlass)
+        .animation(.easeInOut(duration: 0.2),
+                   value: officialLiquidGlass)
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
@@ -2055,11 +2112,15 @@ struct SettingsSheetView: View {
                 Text(verbatim: L("ライト")).tag("light")
                 Text(verbatim: L("システム")).tag("system")
             }
-            Picker(LK("デザイン"), selection: $liquidGlass) {
-                Text("Liquid Glass").tag(true)
-                Text(verbatim: L("既存")).tag(false)
+            Picker(LK("デザイン"), selection: designSelection) {
+                Text("Liquid Glass").tag("liquid")
+                Text(verbatim: L("公式風Liquid Glass"))
+                    .tag("official")
+                Text(verbatim: L("既存")).tag("classic")
             }
-            if liquidGlass {
+            // 透明感は通常Liquid Glassだけ。公式風は公式
+            // タブバー寄りの濃さに固定して質感を揃える
+            if liquidGlass, !officialLiquidGlass {
                 Picker(LK("Liquid Glass透明感"),
                        selection: $liquidGlassTransparency) {
                     Text(verbatim: L("標準（黒0.3）")).tag("standard")

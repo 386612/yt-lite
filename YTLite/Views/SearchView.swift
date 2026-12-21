@@ -11,6 +11,8 @@ struct SearchView: View {
         if let onClose { onClose() } else { dismiss() }
     }
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.ytCustomTabBarBottomInset)
+    private var tabBarBottomInset
     @EnvironmentObject private var session: PlaybackSession
 
     @State private var query = ""
@@ -224,7 +226,8 @@ struct SearchView: View {
                             ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
                         }
                     }
-                    .padding(.vertical, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10 + tabBarBottomInset)
                 }
             }
         } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -236,6 +239,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.top, 4)
+                .padding(.bottom, tabBarBottomInset)
             }
         } else {
             // 検索候補
@@ -246,6 +250,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.top, 4)
+                .padding(.bottom, tabBarBottomInset)
             }
         }
     }
