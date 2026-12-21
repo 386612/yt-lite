@@ -193,7 +193,9 @@ enum InnerTube {
     private static let gateLock = NSLock()
     private static var lastPlayerRequestAt = Date.distantPast
 
-    private static func waitForPlayerSlot(minInterval: TimeInterval) async {
+    private static func waitForPlayerSlot(minInterval: TimeInterval) async throws {
+        // 切替・先読み取消し後は枠を予約せず、後続候補も送らない
+        try Task.checkCancellation()
         let minInterval = Settings.rateLimitEnabled ? minInterval : 0
         gateLock.lock()
         let now = Date()
@@ -203,8 +205,24 @@ enum InnerTube {
         gateLock.unlock()
         let wait = start.timeIntervalSinceNow
         if wait > 0 {
-            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            // 待ち中の取消しを握り潰さない（以前はtry?で
+            // キャンセル後もそのままplayerリクエストを送っていた）
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(wait * 1_000_000_000))
+            } catch {
+                // 自分が最後の予約なら枠を戻し、次動画の開始を
+                // 送らなかったリクエスト分だけ遅らせない
+                gateLock.lock()
+                if lastPlayerRequestAt == start {
+                    lastPlayerRequestAt =
+                        start.addingTimeInterval(-minInterval)
+                }
+                gateLock.unlock()
+                throw CancellationError()
+            }
         }
+        try Task.checkCancellation()
     }
 
     /// 直近にplayerリクエストを送ったか（先読みの間引き判定用）
@@ -248,12 +266,16 @@ enum InnerTube {
         var tried = Set<String>()
         /// GVS用セッション束縛PO Tokenの並行発行（player取得と重ねる）
         var gvsMintTask: Task<String?, Never>? = nil
+        // 解決を離れたら並行発行の待ちも止める。発行本体は
+        // PoTokenGenerator側で裏継続し、完了分はキャッシュされる
+        defer { gvsMintTask?.cancel() }
 
         /// 候補を1つずつ試し、成功したら即終了する
         func runWave(_ wave: [(Client, PlayerAuth)],
                      collectInfo: Bool, poToken: String? = nil,
                      gvsPoToken: String? = nil) async {
             for pair in wave {
+                if Task.isCancelled { return }
                 if !resolution.candidates.isEmpty { return }
                 // Web(BotGuard)生成のPO Tokenはプラットフォーム束縛で、
                 // IOS/ANDROID系クライアントには使えない（yt-dlp PO Token
@@ -353,6 +375,8 @@ enum InnerTube {
                         }
                     }
                     return
+                } catch is CancellationError {
+                    return
                 } catch let failure as AttemptFailure {
                     diags.append(failure.diag)
                 } catch {
@@ -368,6 +392,7 @@ enum InnerTube {
         if Settings.visitorData.isEmpty {
             _ = await rotateVisitorData()
         }
+        if Task.isCancelled { return resolution }
         // PO Tokenはbot判定後ではなく最初から付ける（attestation常時）。
         // Flow/yt-dlp系も通常リクエストに付与するのが前提で、
         // 無attestationのゲストplayerを繰り返す方がフラグが付きやすい。
@@ -375,6 +400,7 @@ enum InnerTube {
         let contentPoToken = Settings.poTokenEnabled
             ? await PoTokenGenerator.shared.mintQuick(identifier: videoID)
             : nil
+        if Task.isCancelled { return resolution }
         if Settings.poTokenEnabled, contentPoToken == nil {
             diags.append(AttemptDiag(
                 label: "PO Token", detail: L("生成失敗のため無しで開始")))
@@ -394,6 +420,7 @@ enum InnerTube {
             }
         }
         await runWave(wave1, collectInfo: true, poToken: contentPoToken)
+        if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
             clearCooldown()
             resolution.timing = diags.map(\.line).joined(separator: " / ")
@@ -404,6 +431,7 @@ enum InnerTube {
         await runWave([(.ios, .guest), (.androidVR, .guest)],
                       collectInfo: resolution.info == nil,
                       poToken: contentPoToken)
+        if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
             clearCooldown()
             return resolution
@@ -422,6 +450,7 @@ enum InnerTube {
            diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
             let contentMint = await PoTokenGenerator.shared.mintDetailed(
                 identifier: videoID, kind: "コンテンツ束縛")
+            if Task.isCancelled { return resolution }
             diags.append(AttemptDiag(label: "PO Token",
                                      detail: contentMint.diagnostic))
             if let token = contentMint.token {
@@ -430,6 +459,7 @@ enum InnerTube {
                               poToken: token)
             }
         }
+        if Task.isCancelled { return resolution }
         if resolution.candidates.isEmpty {
             var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
             lines.append(contentsOf: diags.map(\.line))
@@ -565,6 +595,7 @@ enum InnerTube {
         var candidates: [StreamCandidate] = []
         var seen = Set<String>()
         for (client, auth) in attempts {
+            if Task.isCancelled { return candidates }
             let poToken = (client == .visionOS && auth == .guest)
                 ? tokens.content : nil
             guard let (json, _, _) = try? await fetchPlayerJSON(
@@ -775,12 +806,14 @@ enum InnerTube {
             "hl": "ja", "gl": "JP",
         ]]]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard !Task.isCancelled,
+              let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data))
                   as? [String: Any],
               let visitor = (json["responseContext"] as? [String: Any])?["visitorData"]
-                  as? String, !visitor.isEmpty else { return false }
+                  as? String, !visitor.isEmpty,
+              !Task.isCancelled else { return false }
         Settings.visitorData = visitor
         return true
     }
@@ -831,6 +864,7 @@ enum InnerTube {
         if Settings.hasCookies { attempts.append((.web, .cookie)) }
         if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
         for (client, auth) in attempts {
+            if Task.isCancelled { return nil }
             guard let (json, _, authApplied) =
                     try? await fetchPlayerJSON(
                         videoID: videoID, client: client, auth: auth,
@@ -956,6 +990,7 @@ enum InnerTube {
         minInterval: TimeInterval = 0.8
     ) async throws -> (json: [String: Any], diag: AttemptDiag,
                        authApplied: Bool) {
+        try Task.checkCancellation()
         var diag = AttemptDiag(label: label(client: client, auth: auth,
                                             poToken: poToken != nil))
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
@@ -976,7 +1011,11 @@ enum InnerTube {
         case .guest:
             break
         case .oauth:
-            authApplied = await Auth.applyAsync(
+            // .oauth候補はTV文脈固定。更新失敗時にCookieへ
+            // 落とすとTV＋SAPISIDHASHの食い違いになるため、
+            // Bearerだけを付け、失敗時はゲスト扱いにする
+            // （Cookie候補はWEB文脈で別に試行済み）
+            authApplied = await Auth.applyOAuth(
                 to: &request, forceRefresh: retriedAfterRefresh)
             if !authApplied {
                 diag.detail = L("トークン取得失敗（ゲスト扱い）")
@@ -987,6 +1026,7 @@ enum InnerTube {
                 diag.detail = L("CookieにSAPISIDが無い（ゲスト扱い）")
             }
         }
+        try Task.checkCancellation()
         // visitorData はゲスト時のみ付ける。認証付きにゲスト由来の
         // visitorData を混ぜるとセッション不整合でbot判定されやすい
         // （InnerTubeData 側も OAuth 時は付けていない）。
@@ -1019,11 +1059,15 @@ enum InnerTube {
 
         // レート制限: 直前のplayerリクエストから間隔を空ける
         let fetchStart = Date()
-        await waitForPlayerSlot(minInterval: minInterval)
+        try await waitForPlayerSlot(minInterval: minInterval)
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch {
             diag.detail = error.localizedDescription
             throw AttemptFailure(
@@ -1042,6 +1086,7 @@ enum InnerTube {
         }
         if let httpStatus, httpStatus != 200 {
             // 認証付きで401/403なら、トークンを強制更新して1回だけ再試行
+            try Task.checkCancellation()
             if auth == .oauth, authApplied, !retriedAfterRefresh,
                httpStatus == 401 || httpStatus == 403 {
                 return try await fetchPlayerJSON(

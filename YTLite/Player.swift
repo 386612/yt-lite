@@ -282,6 +282,10 @@ final class PlayerController: ObservableObject {
     private var prefetchedAt: [String: Date] = [:]
     private var prefetching = Set<String>()
     private var prefetchTask: Task<Void, Never>? = nil
+    /// 現在のloadの解決タスク。動画切替・停止・ローカル再生で
+    /// キャンセルし、旧動画のplayerリクエストを次候補まで
+    /// 進ませない（世代判定だけでは通信自体は止まらなかった）
+    private var loadTask: Task<Void, Never>? = nil
     private var lastPrefetchAt = Date.distantPast
     /// 視聴記録（サーバー履歴）用。解決応答のplaybackTrackingと、
     /// 再生ごとに固定するcpn。設定OFF・未ログイン時は送らない
@@ -352,6 +356,7 @@ final class PlayerController: ObservableObject {
                 videoID: videoID, isPrefetch: true,
                 audioOnly: audioOnly)
             self.prefetching.remove(key)
+            guard !Task.isCancelled else { return }
             if !resolution.candidates.isEmpty {
                 if self.prefetched.count > 4 {
                     self.prefetched.removeAll()
@@ -1033,6 +1038,8 @@ final class PlayerController: ObservableObject {
             if autoplay && player.rate == 0 { play() }
             return
         }
+        loadTask?.cancel()
+        loadTask = nil
         flushWatchHistory()
         if audioOnly {
             // Musicは曲切替で画面が先に次の曲へ変わる。
@@ -1167,7 +1174,8 @@ final class PlayerController: ObservableObject {
         }
         // 別の動画を開いたら待機はもう次ではないので捨てる
         if standbyVideoID != nil { clearStandby() }
-        Task {
+        loadTask = Task { [weak self] in
+            guard let self else { return }
             // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
             let resolution: InnerTube.PlaybackResolution
             // 解決済み候補は10分間再利用する（同じ動画の再オープンで
@@ -1180,12 +1188,14 @@ final class PlayerController: ObservableObject {
                Date().timeIntervalSince(at) < 600 {
                 resolution = cached
             } else {
-                // 解決（通信＋JSON解析）をメインスレッドでやらない
-                resolution = await Task.detached(priority: .userInitiated) {
-                    await InnerTube.resolvePlayback(
-                        videoID: videoID, audioOnly: audioOnly)
-                }.value
+                // detachedにすると動画切替時のキャンセルが
+                // 解決へ伝わらないため、loadTaskの子として
+                // そのまま待つ（resolvePlaybackはnonisolatedで
+                // 通信・解析はメインスレッドを塞がない）
+                resolution = await InnerTube.resolvePlayback(
+                    videoID: videoID, audioOnly: audioOnly)
             }
+            guard !Task.isCancelled else { return }
             resolveTiming = resolution.timing
             resolveFinishedAt = Date()
             guard generation == loadGeneration, currentVideoID == videoID else { return }
@@ -2409,6 +2419,8 @@ final class PlayerController: ObservableObject {
         // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
         loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
         prefetchTask?.cancel()
         clearStandby()
         currentVideoID = videoID
@@ -3091,6 +3103,8 @@ final class PlayerController: ObservableObject {
         seekResumeTask = nil
         pendingSeekTarget = nil
         loadGeneration += 1
+        loadTask?.cancel()
+        loadTask = nil
         prefetchTask?.cancel()
         compositionStallTask?.cancel()
         compositionStallTask = nil
@@ -3269,9 +3283,6 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published private(set) var miniClosing = false
     private var minimizeTask: Task<Void, Never>? = nil
     private var closeTask: Task<Void, Never>? = nil
-    /// カードのサムネイル位置（画面座標）。タップ時にそこから
-    /// 動画ページのプレーヤーへ拡大する遷移の起点に使う
-    var thumbnailFrames: [String: CGRect] = [:]
     /// サムネイル起点の拡大遷移の進行度（実体はtransition側）
     var openProgress: CGFloat {
         get { transition.openProgress }
@@ -3527,6 +3538,11 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
     /// 右下から画面が現れていた。
     func open(_ video: VideoItem, fromMini: Bool = false) {
+        // 遷移に使わない開き方（ミニ起点・既表示）でも、
+        // タップ時の記録を残して後から古い位置で拡大しない
+        if fromMini || presentedVideo != nil {
+            _ = ThumbnailFrameStore.shared.consume(for: video.id)
+        }
         closeTask?.cancel()
         miniClosing = false
         // Music再生で切ったSponsorBlockを通常動画では戻す
@@ -3570,7 +3586,7 @@ final class PlaybackSession: NSObject, ObservableObject,
                 }
             }
         } else if !fromMini, !wasPresented,
-           let frame = thumbnailFrames[video.id],
+           let frame = ThumbnailFrameStore.shared.consume(for: video.id),
            frame.width > 40, frame.height > 20 {
             // サムネイルの位置・大きさからプレーヤーへ拡大
             pageDragProgress = 0
@@ -6595,6 +6611,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let prefetchSegments: Bool
         let userAgent: String
         let gvsPoToken: String?
+        let task: URLSessionDataTask
         var data = Data()
         var mimeType: String?
         var failed = false
@@ -6603,6 +6620,36 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private static var responseCache: [String: CachedResponse] = [:]
     private static var prefetches: [Int: Prefetch] = [:]
     private static var prefetchByKey: [String: Int] = [:]
+    /// 先読みの上限。variant最大8＋音声最大2を想定し、進行中は
+    /// 10本まで。完了分も件数・合計サイズで頭打ちにし、期限切れは
+    /// 次の先読み開始・格納時に掃除する（未使用分を無制限に
+    /// 抱えないため）
+    private static let maxPrefetchTasks = 10
+    private static let maxCachedPrefetches = 16
+    private static let maxCachedPrefetchBytes = 4_000_000
+    private static let maxInFlightPrefetchBytes = 8_000_000
+
+    /// 期限切れを捨て、件数・合計サイズの上限を超えた分は
+    /// 古い順に捨てる（Self.queue上でのみ呼ぶ）
+    private static func pruneResponseCache() {
+        let now = Date()
+        responseCache = responseCache.filter {
+            now.timeIntervalSince($0.value.storedAt) < $0.value.ttl
+        }
+        var totalBytes = responseCache.values.reduce(0) {
+            $0 + $1.data.count
+        }
+        guard responseCache.count > maxCachedPrefetches
+                || totalBytes > maxCachedPrefetchBytes else { return }
+        for (key, cached) in responseCache.sorted(
+            by: { $0.value.storedAt < $1.value.storedAt }) {
+            guard responseCache.count > maxCachedPrefetches
+                    || totalBytes > maxCachedPrefetchBytes
+            else { break }
+            responseCache[key] = nil
+            totalBytes -= cached.data.count
+        }
+    }
     /// URLSessionは全候補・全動画で1つを共有する。以前は候補ごとに
     /// 新規セッションを作っており、接続プールが毎回空で
     /// manifest/googlevideoへのDNS+TLSからやり直しになっていた
@@ -7328,8 +7375,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         url: URL, isPlaylist: Bool, prefetchSegments: Bool,
         userAgent: String, gvsPoToken: String?) {
         let cacheKey = url.absoluteString
+        pruneResponseCache()
         guard responseCache[cacheKey] == nil,
-              prefetchByKey[cacheKey] == nil else { return }
+              prefetchByKey[cacheKey] == nil,
+              prefetches.count < maxPrefetchTasks else { return }
         var request = URLRequest(
             url: appendingPoToken(url, token: gvsPoToken))
         request.networkServiceType = .responsiveAV
@@ -7338,7 +7387,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         prefetches[task.taskIdentifier] = Prefetch(
             cacheKey: cacheKey, url: url, isPlaylist: isPlaylist,
             prefetchSegments: prefetchSegments, userAgent: userAgent,
-            gvsPoToken: gvsPoToken)
+            gvsPoToken: gvsPoToken, task: task)
         prefetchByKey[cacheKey] = task.taskIdentifier
         task.resume()
     }
@@ -7396,21 +7445,34 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             chosen = underCap.max { $0.bandwidth < $1.bandwidth }
                 ?? variants.min { $0.bandwidth < $1.bandwidth }
         }
-        // 接続枠（6本）を奪い合わないよう、選ばれそうなvariantを
-        // 先に開始する
+        // 接続枠（6本）を奪い合わないよう、選ばれそうなvariantと
+        // 先頭の音声を先に開始する。本数もvariant最大8・音声最大2
+        // に絞る（全variant分を取っても大半は未使用で終わるため）
         let ordered = variants.sorted {
             ($0.url == chosen?.url ? 0 : 1) < ($1.url == chosen?.url ? 0 : 1)
         }
-        for variant in ordered.prefix(12) {
+        if let first = ordered.first {
+            startPrefetch(
+                url: first.url, isPlaylist: true,
+                prefetchSegments: first.url == chosen?.url,
+                userAgent: userAgent, gvsPoToken: gvsPoToken)
+        }
+        if let firstAudio = audioURLs.first {
+            startPrefetch(
+                url: firstAudio, isPlaylist: true,
+                prefetchSegments: true,
+                userAgent: userAgent, gvsPoToken: gvsPoToken)
+        }
+        for variant in ordered.dropFirst().prefix(7) {
             startPrefetch(
                 url: variant.url, isPlaylist: true,
                 prefetchSegments: variant.url == chosen?.url,
                 userAgent: userAgent, gvsPoToken: gvsPoToken)
         }
-        for (index, audioURL) in audioURLs.prefix(4).enumerated() {
+        for audioURL in audioURLs.dropFirst().prefix(1) {
             startPrefetch(
                 url: audioURL, isPlaylist: true,
-                prefetchSegments: index == 0,
+                prefetchSegments: false,
                 userAgent: userAgent, gvsPoToken: gvsPoToken)
         }
     }
@@ -7444,8 +7506,21 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         vp9Selection: VP9Selection? = nil,
         excludeHDRVariants: Bool = false) {
         if playlistText.contains("#EXT-X-STREAM-INF") {
-            // 別動画のマスターが来たら古い先読みは捨てる
+            // 別動画のマスターが来たら古い先読みは捨てる。
+            // 進行中も、実際の要求が相乗りしていない分は止める
+            // （相乗り中は再生に必要な取得なので止めない）
             responseCache = responseCache.filter { $0.key == keepingKey }
+            for (id, prefetch) in prefetches
+            where prefetch.cacheKey != keepingKey
+                    && prefetch.waiters.isEmpty {
+                prefetch.task.cancel()
+                // 完了通知を待つと上限枠を塞いで新しい先読みが
+                // 始められないため、登録もここで外す（完了通知は
+                // 登録なしで素通りする）
+                prefetches[id] = nil
+                prefetchByKey[prefetch.cacheKey] = nil
+            }
+            pruneResponseCache()
             // VP9経路・HDRオフでは残したvariantだけ先読みする
             // （落としたvariantの取得で帯域を使わない。
             // VP9で合うvariantが無ければ先読み自体しない）
@@ -7622,7 +7697,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             // 想定より大きいものは先読みを諦める（メモリ保護）。
             // 待機者は完了処理で通常取得へ落ちる
             let cap = prefetch.isPlaylist ? 2_000_000 : 8_000_000
-            if prefetch.data.count > cap {
+            // 1件ずつは上限内でも、並行分を合わせると膨らむため
+            // 合計でも頭打ちにする（超えた分はこの先読みを諦める）
+            let inFlightBytes = Self.prefetches.values.reduce(0) {
+                $0 + $1.data.count
+            } + data.count
+            if prefetch.data.count > cap
+                || inFlightBytes > Self.maxInFlightPrefetchBytes {
                 prefetch.failed = true
                 prefetch.data = Data()
                 Self.prefetches[dataTask.taskIdentifier] = prefetch
@@ -7691,10 +7772,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             let ttl: TimeInterval = isMaster ? 120
                 : (prefetch.isPlaylist && !isVOD ? 15 : 600)
             if prefetch.waiters.isEmpty {
-                Self.responseCache[prefetch.cacheKey] = CachedResponse(
-                    data: prefetch.data, mimeType: prefetch.mimeType,
-                    isPlaylist: prefetch.isPlaylist,
-                    storedAt: Date(), ttl: ttl)
+                // 合計上限より大きい1件は抱えない。格納後に
+                // 期限切れ・古い分から掃除して上限内に収める
+                if prefetch.data.count
+                    <= Self.maxCachedPrefetchBytes {
+                    Self.responseCache[prefetch.cacheKey] =
+                        CachedResponse(
+                            data: prefetch.data,
+                            mimeType: prefetch.mimeType,
+                            isPlaylist: prefetch.isPlaylist,
+                            storedAt: Date(), ttl: ttl)
+                    Self.pruneResponseCache()
+                }
             } else {
                 for waiter in prefetch.waiters {
                     if Self.canServe(prefetch.data,

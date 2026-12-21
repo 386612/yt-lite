@@ -292,7 +292,10 @@ struct InnerTubeData {
     /// Cookie認証が実際に付く条件（performPostのMWEB分岐と一致させる）。
     /// 付いていない取得の登録状態はゲスト表示なので信用しない
     private var mwebCookieAuthApplied: Bool {
-        Settings.hasCookies && Settings.oauthAccessToken.isEmpty
+        // performPostと同じ判定。アクセストークンの有無で
+        // 決めると、refreshだけ残っている状態でCookie認証の
+        // 付かない取得を認証済みと誤認する
+        Settings.hasCookies && !OAuth.isLoggedIn
     }
 
     /// チャンネル取得。Cookie認証付きが弾かれたらゲストで取り直す
@@ -384,32 +387,42 @@ struct InnerTubeData {
         }
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
-        let key = "\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
+        // アカウント状態をキーに含める。含めないとログイン／
+        // ログアウト／切替直後も最大TTL（guide・account_menuは
+        // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
+        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
             + String(data: bodyData, encoding: .utf8)!
         // プル更新時はキャッシュを読まず取り直す。取得結果は
         // 下でキャッシュへ書き戻すので、直後の通常表示も
-        // 古い応答に戻らない
-        if !forceRefresh {
-            if let hit = ResponseCache.shared.get(key) { return hit }
-            if let task = ResponseCache.shared.inFlight(key) {
-                return try await task.value
-            }
-        }
-        let task = Task<[String: Any], Error> {
-            try await performPost(endpoint, body: body,
-                                  authenticated: authenticated,
-                                  lightweight: lightweight,
-                                  forceWebAuth: forceWebAuth,
-                                  mwebCookieAuth: mwebCookieAuth)
-        }
-        ResponseCache.shared.setInFlight(key, task)
-        do {
-            let json = try await task.value
-            ResponseCache.shared.set(key, json, ttl: ttl)
+        // 古い応答に戻らない。判定と取得中登録はResponseCache
+        // 側で原的に行い、同時呼び出しで取得が二重化したり、
+        // 古い取得が新しいキャッシュを上書きしたりしない
+        switch ResponseCache.shared.begin(
+            key, forceRefresh: forceRefresh,
+            makeTask: {
+                Task<[String: Any], Error> {
+                    try await performPost(
+                        endpoint, body: body,
+                        authenticated: authenticated,
+                        lightweight: lightweight,
+                        forceWebAuth: forceWebAuth,
+                        mwebCookieAuth: mwebCookieAuth)
+                }
+            }) {
+        case .hit(let json):
             return json
-        } catch {
-            ResponseCache.shared.clearInFlight(key)
-            throw error
+        case .join(let task):
+            return try await task.value
+        case .owner(let id, let task):
+            do {
+                let json = try await task.value
+                ResponseCache.shared.finish(
+                    key, id: id, json: json, ttl: ttl)
+                return json
+            } catch {
+                ResponseCache.shared.fail(key, id: id)
+                throw error
+            }
         }
     }
 
@@ -418,7 +431,11 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              forceWebAuth: Bool = false,
                              mwebCookieAuth: Bool = false) async throws -> [String: Any] {
-        let hasOAuth = !Settings.oauthAccessToken.isEmpty
+        // OAuthログイン判定はrefresh tokenの有無（OAuth.isLoggedIn）。
+        // アクセストークンが空・期限切れでもrefreshで更新できるため、
+        // アクセスの有無で文脈を決めると「WEB文脈なのに更新後の
+        // TV発行Bearerを付ける」食い違いが起きる
+        let hasOAuth = OAuth.isLoggedIn
         let useTV = hasOAuth && authenticated && !forceWebAuth
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
@@ -471,15 +488,20 @@ struct InnerTubeData {
                 request.setValue("https://m.youtube.com",
                                  forHTTPHeaderField: "Origin")
             }
-        } else if forceWebAuth && Settings.hasCookies {
-            // WEB文脈を強制する経路（通知・Musicいいね再送等）は
-            // Cookie認証で送る。applyAsyncはOAuth Bearerを優先
-            // するが、TV発行トークン＋WEB文脈は400になるため、
-            // OAuthとCookieの両方があると再送が必ず失敗していた
+        } else if useTV {
+            // TVHTML5文脈はBearerだけ。トークン更新に失敗しても
+            // Cookieへ落とさない（TV＋SAPISIDHASHは認証が
+            // 通らない組み合わせ）。失敗時はゲストTVで送る
+            await Auth.applyOAuth(to: &request)
+        } else if !hasOAuth || forceWebAuth {
+            // WEB文脈はCookieだけ。TV発行Bearer＋WEB文脈は
+            // 400になるため付けない。WEB文脈を強制する経路
+            // （通知・Musicいいね再送等）でCookieが無い場合も、
+            // Bearerで代用せずゲストWEBで送る
             Auth.applyCookie(to: &request)
-        } else if !hasOAuth || authenticated || forceWebAuth {
-            await Auth.applyAsync(to: &request)
         }
+        // OAuthログイン中の公開WEB取得（authenticated=false）は
+        // 従来通りゲストで送り、Cookie側アカウントと混ぜない
 
         var client: [String: Any]
         if useMWEB {
@@ -2542,39 +2564,60 @@ final class ResponseCache {
     private let lock = NSLock()
     private var entries: [String: (expires: Date, json: [String: Any])] = [:]
     private var order: [String] = []
-    private var tasks: [String: Task<[String: Any], Error>] = [:]
+    /// 取得中タスクは世代ID付きで保持する。forceRefreshや
+    /// clearAllで置き換えられた古い取得が後から完了しても、
+    /// 世代が合わなければキャッシュへ書き戻さない
+    private var tasks: [String: (id: UUID,
+                                 task: Task<[String: Any], Error>)] = [:]
 
-    func get(_ key: String) -> [String: Any]? {
-        lock.lock(); defer { lock.unlock() }
-        guard let entry = entries[key], entry.expires > Date() else {
-            entries[key] = nil
-            return nil
-        }
-        return entry.json
+    enum Begin {
+        case hit([String: Any])
+        case join(Task<[String: Any], Error>)
+        case owner(UUID, Task<[String: Any], Error>)
     }
 
-    func set(_ key: String, _ json: [String: Any], ttl: TimeInterval) {
+    /// キャッシュ参照・取得中への合流・新規取得の登録を
+    /// 1回のロックで決める。参照と登録が分かれていると
+    /// 同時呼び出しで同じ取得が二重に走り、後から終わった
+    /// 古い方が新しいキャッシュを上書きし得る。
+    /// makeTaskは新規取得が確定した時だけロック内で呼ばれる
+    /// （Task生成自体は即時実行ではなく、取得本体は
+    /// ResponseCacheへ触れないためロック保持で詰まらない）
+    func begin(_ key: String, forceRefresh: Bool,
+               makeTask: () -> Task<[String: Any], Error>) -> Begin {
         lock.lock(); defer { lock.unlock() }
+        if !forceRefresh {
+            if let entry = entries[key] {
+                if entry.expires > Date() { return .hit(entry.json) }
+                entries[key] = nil
+                order.removeAll { $0 == key }
+            }
+            if let inFlight = tasks[key] {
+                return .join(inFlight.task)
+            }
+        }
+        let id = UUID()
+        let task = makeTask()
+        tasks[key] = (id, task)
+        return .owner(id, task)
+    }
+
+    func finish(_ key: String, id: UUID,
+                json: [String: Any], ttl: TimeInterval) {
+        lock.lock(); defer { lock.unlock() }
+        guard tasks[key]?.id == id else { return }
         tasks[key] = nil
-        if entries[key] == nil { order.append(key) }
+        order.removeAll { $0 == key }
+        order.append(key)
         entries[key] = (Date().addingTimeInterval(ttl), json)
         while order.count > 12 {
             entries[order.removeFirst()] = nil
         }
     }
 
-    func inFlight(_ key: String) -> Task<[String: Any], Error>? {
+    func fail(_ key: String, id: UUID) {
         lock.lock(); defer { lock.unlock() }
-        return tasks[key]
-    }
-
-    func setInFlight(_ key: String, _ task: Task<[String: Any], Error>) {
-        lock.lock(); defer { lock.unlock() }
-        tasks[key] = task
-    }
-
-    func clearInFlight(_ key: String) {
-        lock.lock(); defer { lock.unlock() }
+        guard tasks[key]?.id == id else { return }
         tasks[key] = nil
     }
 
@@ -2582,11 +2625,20 @@ final class ResponseCache {
         lock.lock(); defer { lock.unlock() }
         entries.removeAll()
         order.removeAll()
+        // 取得中も外す。外さないと書き込み後の再取得が
+        // 書き込み前の取得へ合流したり、その完了で
+        // 古い応答がキャッシュへ復活したりする。
+        // 既に合流済みの呼び出し元はタスク参照を持つので
+        // 結果自体は従来通り受け取る
+        tasks.removeAll()
     }
 
     /// ストレージ管理用
     var cachedCount: Int {
         lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        entries = entries.filter { $0.value.expires > now }
+        order = order.filter { entries[$0] != nil }
         return entries.count
     }
 }

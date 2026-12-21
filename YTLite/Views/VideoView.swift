@@ -163,10 +163,21 @@ struct VideoView: View {
     @State private var downloadPlan: DownloadManager.Plan?
     @State private var preparingDownload = false
     @ObservedObject private var downloads = DownloadManager.shared
-    @ObservedObject private var dearrow = DeArrowStore.shared
+    // DeArrowストア全体を購読すると、関連動画など他動画の
+    // エントリが1件届くたび動画ページ全体が再評価される。
+    // カード側と同じく自動画の分だけ個別に待って @State に持つ
+    @State private var dearrowTitle: String?
 
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
+
+    init(video: VideoItem, path: Binding<[Route]>) {
+        self.video = video
+        _path = path
+        // キャッシュ済みなら初回描画から置き換えタイトルを出す
+        _dearrowTitle = State(
+            initialValue: DeArrowStore.shared.title(for: video.id))
+    }
 
     var body: some View {
         // スクロール領域はプレーヤーの下だけに限定する。
@@ -183,13 +194,39 @@ struct VideoView: View {
                 Color.clear
                     .frame(height: playerHeight)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    // 関連動画を画面外分まで一斉生成しないようLazy化。
+                    // LazyVStackの中にVStackで包むとその塊が1項目として
+                    // 全件生成されるため、関連カードはここへ直接並べる
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         titleBlock
                         channelRow
                         actionRow
                         descriptionBlock
                         commentsBlock
-                        upNextBlock
+                        if upNext.isEmpty, detailLoading {
+                            // 動画一覧のスケルトン（大カードと同じ寸法で、
+                            // 取得完了時のレイアウト跳ねを小さくする）
+                            Color.clear.frame(height: 4)
+                            ForEach(0..<3, id: \.self) { _ in
+                                upNextSkeletonCard
+                                    .padding(.top, 6)
+                            }
+                        } else if !upNext.isEmpty {
+                            // ホームと同じ大カード（サムネイル全幅16:9）。
+                            // カード全体へonTapGesture/contentShapeを付けると
+                            // 中の「…」メニューやアバターが反応しなくなるため、
+                            // 開く操作はVideoCardView側のサムネイル／情報行
+                            // ボタンに任せ、ここでは外側に判定を足さない。
+                            // サムネイル判定は表示枠（16:9）に一致済み
+                            Color.clear.frame(height: 4)
+                            ForEach(upNext) { next in
+                                VideoCardView(video: next,
+                                              onVideoTap: { session.open(next) }) { channelID in
+                                    path.append(.channel(channelID))
+                                }
+                                .padding(.top, 6)
+                            }
+                        }
                     }
                     .padding(.bottom, 24)
                 }
@@ -366,6 +403,15 @@ struct VideoView: View {
             guard !Task.isCancelled else { return }
             await loadDetails()
         }
+        .task(id: video.id) {
+            // 自動画のDeArrowタイトルだけ個別に待つ（ストア全体の
+            // 購読をやめた代わり。詳細取得の遅延とは独立に進める）
+            dearrowTitle = DeArrowStore.shared.title(for: video.id)
+            if await DeArrowStore.shared.entry(for: video.id) != nil,
+               !Task.isCancelled {
+                dearrowTitle = DeArrowStore.shared.title(for: video.id)
+            }
+        }
         .onReceive(session.player.$ended) { ended in
             // 自動再生：終了後少し待って次の動画へ（公式方式）
             guard ended, Settings.autoplayNext,
@@ -435,7 +481,7 @@ struct VideoView: View {
 
     private var titleBlock: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(dearrow.title(for: current.id) ?? current.title)
+            Text(dearrowTitle ?? current.title)
                 .font(.headline)
                 .foregroundColor(YTColor.primaryText)
                 .lineLimit(1)
@@ -951,54 +997,29 @@ struct VideoView: View {
         }
     }
 
-    @ViewBuilder
-    private var upNextBlock: some View {
-        if upNext.isEmpty, detailLoading {
-            // 動画一覧のスケルトン（大カードと同じ寸法で、
-            // 取得完了時のレイアウト跳ねを小さくする）
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(0..<3, id: \.self) { _ in
-                    VStack(alignment: .leading, spacing: 0) {
-                        Rectangle()
-                            .fill(YTColor.placeholder)
-                            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                        HStack(alignment: .top, spacing: 12) {
-                            Circle()
-                                .fill(YTColor.placeholder)
-                                .frame(width: 36, height: 36)
-                            VStack(alignment: .leading, spacing: 6) {
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(YTColor.placeholder)
-                                    .frame(height: 14)
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(YTColor.placeholder)
-                                    .frame(width: 120, height: 11)
-                            }
-                            .padding(.top, 2)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                    }
+    /// 関連動画の読み込み中スケルトン1件分（大カードと同じ寸法）
+    private var upNextSkeletonCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+            HStack(alignment: .top, spacing: 12) {
+                Circle()
+                    .fill(YTColor.placeholder)
+                    .frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(height: 14)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(width: 120, height: 11)
                 }
+                .padding(.top, 2)
+                Spacer(minLength: 0)
             }
-            .padding(.top, 10)
-        } else if !upNext.isEmpty {
-            // ホームと同じ大カード（サムネイル全幅16:9）。
-            // カード全体へonTapGesture/contentShapeを付けると
-            // 中の「…」メニューやアバターが反応しなくなるため、
-            // 開く操作はVideoCardView側のサムネイル／情報行
-            // ボタンに任せ、ここでは外側に判定を足さない。
-            // サムネイル判定は表示枠（16:9）に一致済み
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(upNext) { next in
-                    VideoCardView(video: next,
-                                  onVideoTap: { session.open(next) }) { channelID in
-                        path.append(.channel(channelID))
-                    }
-                }
-            }
-            .padding(.top, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
     }
 

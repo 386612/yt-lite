@@ -8,22 +8,38 @@ enum Auth {
 
     static let origin = "https://www.youtube.com"
 
-    /// OAuthトークンがあればBearerを付ける（期限切れならここで自動更新）。
-    /// 無ければCookie認証（SAPISIDHASH）を試す。
-    /// 付けられたら true。未ログイン・更新失敗時は false（ゲスト扱い）。
-    /// forceRefresh は 401/403 を受けた時の再試行用。
-    @discardableResult
-    static func applyAsync(to request: inout URLRequest,
-                           forceRefresh: Bool = false) async -> Bool {
-        if await applyOAuth(to: &request, forceRefresh: forceRefresh) {
-            return true
-        }
-        return applyCookie(to: &request)
+    /// 応答キャッシュをアカウント状態ごとに分けるための識別子。
+    /// ログイン／ログアウト／アカウント切替の直後に、切替前の
+    /// 応答（アカウント表示・登録チャンネル・履歴等）がTTL内
+    /// 残って返らないよう、キャッシュキーへ含める。
+    /// 認証情報そのものはキーへ入れずハッシュだけを使う。
+    /// OAuthはアクセストークンの定期更新でキャッシュが毎回
+    /// 無効化されないよう、リフレッシュトークン側で識別する
+    /// （無い場合だけアクセストークン）。Cookieは文字列全体で
+    /// 識別するので、再ログインで文字列が変われば取り直す。
+    /// ゲスト時はvisitorDataでセッションを区別する
+    static var responseCacheScope: String {
+        let oauth = Settings.oauthRefreshToken.isEmpty
+            ? Settings.oauthAccessToken
+            : Settings.oauthRefreshToken
+        return "oauth=\(fingerprint(oauth))"
+            + "|cookie=\(fingerprint(Settings.cookies))"
+            + "|visitor=\(fingerprint(Settings.visitorData))"
+    }
+
+    private static func fingerprint(_ value: String) -> String {
+        guard !value.isEmpty else { return "-" }
+        return SHA256.hash(data: Data(value.utf8))
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     /// OAuth Bearerだけを付ける（Cookieへ落とさない）。
-    /// tracking URLを返した応答の認証方式と送信時の認証を
-    /// 一致させる必要がある経路用（サーバー履歴）
+    /// TV発行トークンはTVHTML5文脈とだけ組み合わせる。
+    /// WEB/MWEB文脈に付けると400になり、逆にTV文脈へ
+    /// Cookie（SAPISIDHASH）を付けても認証が通らないため、
+    /// 呼び出し側は文脈ごとにどちらか一方だけを使うこと。
+    /// 更新失敗時は false（ゲスト扱い。別方式へ落とさない）。
+    /// forceRefresh は 401/403 を受けた時の再試行用
     @discardableResult
     static func applyOAuth(to request: inout URLRequest,
                            forceRefresh: Bool = false) async -> Bool {
@@ -36,6 +52,7 @@ enum Auth {
     }
 
     /// Cookie文字列からSAPISIDを取り出してSAPISIDHASH認証を付ける。
+    /// WEB/MWEB/WEB_REMIX文脈専用（TVHTML5文脈には付けない）。
     /// 形式: Authorization: SAPISIDHASH <unix秒>_<sha1("<秒> <SAPISID> <origin>")>
     /// originは接続先に合わせる（Musicはmusic.youtube.comで
     /// ハッシュを作らないと認証が通らない）

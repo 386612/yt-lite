@@ -18,8 +18,19 @@ struct RootView: View {
     /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）。
     /// 起動画面がMusicの時は最初から開いた扱いにする
     @State private var musicOpened = Settings.startScreenIsMusic
+    /// Musicのナビゲーション状態だけを購読する（タブ選択・
+    /// 詳細表示をタブバーへ反映するため）。検索入力や再生画面
+    /// プルでRoot全体が再評価されないよう、MusicState全体は
+    /// 購読しない入れ物として保持する
+    @StateObject private var musicNav: MusicNavigationState
     /// Musicの共有状態（タブ中身と再生バー等で共有）
-    @StateObject private var musicState = MusicState()
+    @State private var musicState: MusicState
+
+    init() {
+        let nav = MusicNavigationState()
+        _musicNav = StateObject(wrappedValue: nav)
+        _musicState = State(initialValue: MusicState(nav: nav))
+    }
     /// 現在タブ再タップで増える信号（各タブが最上部へスクロール）
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase

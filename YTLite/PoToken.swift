@@ -71,7 +71,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     func mintQuick(identifier: String,
                    timeoutSeconds: TimeInterval = 1) async -> String? {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while true {
+        while !Task.isCancelled {
             if let token = cachedToken(identifier: identifier) {
                 return token
             }
@@ -102,10 +102,18 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
             if remaining <= 0 { return nil }
             // 他のidentifierの発行が終わったら、自分の分を
             // 改めて発行する（minter初期化済みなら高速）
-            try? await Task.sleep(
-                nanoseconds: UInt64(min(remaining, 0.05)
-                                    * 1_000_000_000))
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(min(remaining, 0.05)
+                                        * 1_000_000_000))
+            } catch {
+                // 呼び出し側の取消しでは待ちだけ止める。
+                // 発行本体（mintTask）は裏で続け、完了したら
+                // キャッシュへ入る
+                return nil
+            }
         }
+        return nil
     }
 
     /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
@@ -113,7 +121,17 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     func mintDetailed(identifier: String, kind: String) async -> MintResult {
         // 同時発行は直列化（WebViewは1つ）
         while minting {
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            if Task.isCancelled {
+                return MintResult(diagnostic: "キャンセル")
+            }
+            do {
+                try await Task.sleep(nanoseconds: 200_000_000)
+            } catch {
+                return MintResult(diagnostic: "キャンセル")
+            }
+        }
+        if Task.isCancelled {
+            return MintResult(diagnostic: "キャンセル")
         }
         minting = true
         defer { minting = false }
@@ -123,6 +141,9 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         // （隠しWebViewの初期化失敗・BotGuard側の一時失敗対策）。
         for attempt in 1...2 {
             let result = await mintOnce(identifier: identifier, kind: kind)
+            if Task.isCancelled {
+                return MintResult(diagnostic: "キャンセル")
+            }
             if let token = result.token, !token.isEmpty {
                 tokenCache[identifier] = (
                     token, Date().addingTimeInterval(20 * 60))

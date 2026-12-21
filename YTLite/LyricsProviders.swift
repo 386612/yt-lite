@@ -154,6 +154,9 @@ extension MusicAPI {
     static func lyricsHTTP(_ url: URL,
                            headers: [String: String] = [:],
                            timeout: TimeInterval = 8) async -> Data? {
+        // raceで確定して取り消された後に、候補ループが
+        // 次のリクエストを出さないようにする
+        guard !Task.isCancelled else { return nil }
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         request.setValue(lyricsUserAgent,
@@ -497,6 +500,9 @@ extension MusicAPI {
             (($0["byModel"] as? Bool) == true ? 1 : 0)
                 < (($1["byModel"] as? Bool) == true ? 1 : 0)
         }
+        // 照合を通った候補だけ数え、TTML取得は上位3件まで
+        // （Megalobizと同じ上限。全件直列に取らない）
+        var tried = 0
         for hit in ranked {
             guard let isrc = hit["isrc"] as? String, !isrc.isEmpty,
                   Self.lyricsNameMatches(
@@ -505,8 +511,11 @@ extension MusicAPI {
                       query: query),
                   Self.lyricsDurationMatches(
                       candidate: hit["duration"] as? Double,
-                      query: query),
-                  let ttmlURL = URL(
+                      query: query)
+            else { continue }
+            tried += 1
+            if tried > 3 { break }
+            guard let ttmlURL = URL(
                       string: "https://lrc.red/s/\(isrc).ttml"),
                   let data = await Self.lyricsHTTP(ttmlURL),
                   let body = String(data: data, encoding: .utf8),
@@ -686,6 +695,8 @@ extension MusicAPI {
               let json = await Self.lyricsJSON(searchURL),
               let results = json["results"] as? [[String: Any]]
         else { return nil }
+        // 照合を通った候補だけ数え、TTML取得は上位3件まで
+        var tried = 0
         for item in results {
             guard let trackID = item["trackId"] as? Int,
                   Self.lyricsNameMatches(
@@ -697,8 +708,11 @@ extension MusicAPI {
                   Self.lyricsDurationMatches(
                       candidate: (item["trackTimeMillis"]
                           as? Double).map { $0 / 1000 },
-                      query: query),
-                  let url = Self.lyricsURL(
+                      query: query)
+            else { continue }
+            tried += 1
+            if tried > 3 { break }
+            guard let url = Self.lyricsURL(
                       "https://lyrics.paxsenix.org/apple-music/lyrics",
                       [("id", String(trackID)), ("ttml", "true")]),
                   let data = await Self.lyricsHTTP(url, timeout: 10)
@@ -820,6 +834,9 @@ extension MusicAPI {
               let info = ((json["data"] as? [String: Any])?["info"]
                   as? [[String: Any]])
         else { return nil }
+        // 照合を通った候補だけ数え、候補取得＋ダウンロードは
+        // 上位3件まで（1件で2リクエスト使うため）
+        var tried = 0
         for song in info {
             guard let hash = song["hash"] as? String, !hash.isEmpty,
                   Self.lyricsNameMatches(
@@ -830,8 +847,11 @@ extension MusicAPI {
                       query: query),
                   Self.lyricsDurationMatches(
                       candidate: song["duration"] as? Double,
-                      query: query),
-                  let candidateURL = Self.lyricsURL(
+                      query: query)
+            else { continue }
+            tried += 1
+            if tried > 3 { break }
+            guard let candidateURL = Self.lyricsURL(
                       "https://krcs.kugou.com/search", [
                           ("ver", "1"), ("man", "yes"),
                           ("client", "mobi"), ("hash", hash),
@@ -1072,37 +1092,57 @@ extension MusicAPI {
     // MARK: - 段階内並行取得
 
     /// 同じ段階の提供元を並行に問い合わせ、優先順位順で
-    /// 最初の同期歌詞を返す。プレーンしか無ければ最初の
-    /// プレーンを候補として返す（後の段階で上書きされ得る）。
-    /// failedは取得できなかった提供元の添字（手動選択
-    /// シートで押せなくするために使う）
+    /// 最初の同期歌詞を返す。同期歌詞が届き、それより上位の
+    /// 提供元が全て終わった時点で採用が確定するので、下位の
+    /// 取得は取り消して待たない（上位が同期ならそちらが
+    /// 勝ち、プレーン・失敗なら届いた同期が勝つため）。
+    /// プレーンしか無ければ最初のプレーンを候補として返す
+    /// （後の段階で同期が見つかればそちらを優先する）。
+    /// failedは完了して取得できなかった提供元の添字（手動
+    /// 選択シートで押せなくするために使う）。確定後に
+    /// 取り消した下位は試し切っていないので含めない
     func raceLyrics(
         _ providers: [() async -> MusicLyrics?]
     ) async -> (synced: MusicLyrics?, plain: MusicLyrics?,
                 failed: [Int]) {
-        let results = await withTaskGroup(
+        await withTaskGroup(
             of: (Int, MusicLyrics?).self
-        ) { group in
+        ) { group -> (synced: MusicLyrics?,
+                      plain: MusicLyrics?, failed: [Int]) in
             for (index, provider) in providers.enumerated() {
                 group.addTask { (index, await provider()) }
             }
-            var collected: [(Int, MusicLyrics?)] = []
-            for await item in group {
-                collected.append(item)
+            var finished: Set<Int> = []
+            var results: [Int: MusicLyrics] = [:]
+            var failed: [Int] = []
+            for await (index, result) in group {
+                finished.insert(index)
+                if let result {
+                    results[index] = result
+                } else {
+                    failed.append(index)
+                }
+                // 届いた同期歌詞のうち最上位で、それより
+                // 上位が全て終わっていれば採用が確定する
+                let winner = results
+                    .filter { !$0.value.lines.isEmpty }
+                    .map { $0.key }.min()
+                if let winner,
+                   (0..<winner).allSatisfy({
+                       finished.contains($0)
+                   }) {
+                    group.cancelAll()
+                    let plain = (0..<winner)
+                        .compactMap { results[$0] }
+                        .first { $0.lines.isEmpty }
+                    return (results[winner], plain,
+                            failed.sorted())
+                }
             }
-            return collected.sorted { $0.0 < $1.0 }
+            let plain = results.keys.sorted()
+                .compactMap { results[$0] }
+                .first { $0.lines.isEmpty }
+            return (nil, plain, failed.sorted())
         }
-        let failed = results.compactMap {
-            $0.1 == nil ? $0.0 : nil
-        }
-        var plain: MusicLyrics?
-        for (_, result) in results {
-            guard let result else { continue }
-            if !result.lines.isEmpty {
-                return (result, plain, failed)
-            }
-            if plain == nil { plain = result }
-        }
-        return (nil, plain, failed)
     }
 }

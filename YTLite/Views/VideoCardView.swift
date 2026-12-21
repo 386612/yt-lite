@@ -1,9 +1,12 @@
 import SwiftUI
+import UIKit
 
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
-    @EnvironmentObject private var session: PlaybackSession
+    // sessionは購読しない（使うのはタップ時のサムネイル位置だけ。
+    // 購読するとセッション発行のたび全カードが再描画される）
+    @StateObject private var frameBox = ThumbnailFrameBox()
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     private var compact: Bool { feedDensity == "compact" }
     var onVideoTap: (() -> Void)? = nil
@@ -37,6 +40,7 @@ struct VideoCardView: View {
             // 反応しなくなるため、開く操作はサムネイルと情報行の
             // ボタンに分け、メニューはその外に置く
             Button {
+                recordThumbnailFrame()
                 onVideoTap?()
             } label: {
                 thumbnail
@@ -75,7 +79,7 @@ struct VideoCardView: View {
                     CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
                 }
                 .clipped()
-                .background(ThumbnailFrameReporter(videoID: video.id))
+                .background(ThumbnailFrameReporter(box: frameBox))
 
             if video.isLive {
                 Text(verbatim: L("ライブ"))
@@ -124,6 +128,7 @@ struct VideoCardView: View {
             .disabled(onChannelTap == nil)
 
             Button {
+                recordThumbnailFrame()
                 onVideoTap?()
             } label: {
                 HStack(alignment: .top, spacing: 0) {
@@ -176,6 +181,14 @@ struct VideoCardView: View {
         .padding(.vertical, compact ? 6 : 10)
     }
 
+    /// タップ時点のサムネイル位置を記録してから開く
+    /// （拡大遷移の起点。スクロール中の常時記録はしない）
+    private func recordThumbnailFrame() {
+        if let frame = frameBox.frame {
+            ThumbnailFrameStore.shared.record(frame, for: video.id)
+        }
+    }
+
     private var metaLine: String {
         var parts = [video.channelTitle]
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
@@ -188,12 +201,14 @@ struct VideoCardView: View {
 /// 検索結果・関連動画はホームと同じ大カードVideoCardView）
 struct VideoRowView: View {
     let video: VideoItem
-    @EnvironmentObject private var session: PlaybackSession
+    var onTap: (() -> Void)? = nil
+    @StateObject private var frameBox = ThumbnailFrameBox()
     @State private var dearrowTitle: String?
     @State private var dearrowThumbnail: URL?
 
-    init(video: VideoItem) {
+    init(video: VideoItem, onTap: (() -> Void)? = nil) {
         self.video = video
+        self.onTap = onTap
         _dearrowTitle = State(initialValue: DeArrowStore.shared.title(for: video.id))
         _dearrowThumbnail = State(
             initialValue: DeArrowStore.shared.thumbnailURL(for: video.id))
@@ -210,7 +225,7 @@ struct VideoRowView: View {
                     .frame(width: 160, height: 90)
                 .clipped()
                 .cornerRadius(8)
-                .background(ThumbnailFrameReporter(videoID: video.id))
+                .background(ThumbnailFrameReporter(box: frameBox))
 
                 if video.isLive {
                     Text(verbatim: L("ライブ"))
@@ -251,6 +266,13 @@ struct VideoRowView: View {
 
             Spacer(minLength: 0)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if let frame = frameBox.frame {
+                ThumbnailFrameStore.shared.record(frame, for: video.id)
+            }
+            onTap?()
+        }
         .task(id: video.id) {
             if await DeArrowStore.shared.entry(for: video.id) != nil {
                 dearrowTitle = DeArrowStore.shared.title(for: video.id)
@@ -268,19 +290,60 @@ struct VideoRowView: View {
 }
 
 
-/// サムネイルの画面上の位置をセッションへ記録する。
-/// タップ時にその位置から動画ページのプレーヤーへ拡大するため。
-struct ThumbnailFrameReporter: View {
-    let videoID: String
-    @EnvironmentObject private var session: PlaybackSession
+/// サムネイルの画面上の位置をタップ時にだけ取得するための箱。
+/// 以前はGeometryReader＋onChangeでスクロール中も毎フレーム
+/// 辞書へ書き込み、辞書も無制限に溜まっていた。実ビューへの
+/// 弱参照だけ持ち、タップ時点で実測する（常時書き込みなし・
+/// 購読なし）。メインスレッドからのみ触る
+final class ThumbnailFrameBox: ObservableObject {
+    weak var view: UIView?
 
-    var body: some View {
-        GeometryReader { geo in
-            Color.clear
-                .onAppear { session.thumbnailFrames[videoID] = geo.frame(in: .global) }
-                .onChange(of: geo.frame(in: .global)) { _, frame in
-                    session.thumbnailFrames[videoID] = frame
-                }
+    /// 現在の画面座標フレーム（未表示ならnil）
+    var frame: CGRect? {
+        guard let view, view.window != nil else { return nil }
+        return view.convert(view.bounds, to: nil)
+    }
+}
+
+/// タップ時に記録したサムネイル位置の受け渡し先。
+/// 開く側（PlaybackSession.open）が1回だけ消費する。
+/// 上限付きで、古いものから捨てる。メインスレッド専用
+final class ThumbnailFrameStore {
+    static let shared = ThumbnailFrameStore()
+    private var frames: [String: CGRect] = [:]
+    private var order: [String] = []
+    private let limit = 32
+
+    func record(_ frame: CGRect, for videoID: String) {
+        if frames[videoID] == nil {
+            order.append(videoID)
+            if order.count > limit {
+                frames.removeValue(forKey: order.removeFirst())
+            }
         }
+        frames[videoID] = frame
+    }
+
+    /// 記録を取り出して消す（古い位置を後から再利用しない）
+    func consume(for videoID: String) -> CGRect? {
+        order.removeAll { $0 == videoID }
+        return frames.removeValue(forKey: videoID)
+    }
+}
+
+/// サムネイル枠に重ねる透明ビュー。位置は箱経由でタップ時に実測する
+struct ThumbnailFrameReporter: UIViewRepresentable {
+    let box: ThumbnailFrameBox
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        box.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        box.view = uiView
     }
 }

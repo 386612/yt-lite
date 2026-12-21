@@ -612,9 +612,8 @@ struct VideoListView: View {
                 // 余白を従来に寄せて変えない
                 List {
                     ForEach(videos) { video in
-                        VideoRowView(video: video)
-                            .contentShape(Rectangle())
-                            .onTapGesture { session.open(video) }
+                        VideoRowView(video: video,
+                                     onTap: { session.open(video) })
                             .onAppear {
                                 if video.id == videos.last?.id {
                                     Task { await loadMore() }
@@ -827,11 +826,9 @@ struct HistoryView: View {
                             ForEach(groups, id: \.title) { group in
                                 Section {
                                     ForEach(group.videos) { video in
-                                        VideoRowView(video: video)
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                session.open(video)
-                                            }
+                                        VideoRowView(
+                                            video: video,
+                                            onTap: { session.open(video) })
                                             .onAppear {
                                                 if video.id == videos.last?.id {
                                                     Task { await loadMore() }
