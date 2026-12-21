@@ -108,11 +108,11 @@ private func ytGlass(transparency: String,
                      interactive: Bool = false,
                      officialTabBar: Bool = false) -> Glass {
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
-    // 薄いtintにし、後ろのサムネイルの色と粒がそのまま
-    // 透けるようにする（濃いtintだと黒い面になる）
+    // 黒0.32 tintにし、後ろのサムネイルの色と粒を透かし
+    // つつ白アイコンが埋もれないよう一段トーンダウンする
     if officialTabBar {
         let glass = Glass.clear.tint(
-            dark ? Color.black.opacity(0.20)
+            dark ? Color.black.opacity(0.32)
                  : Color.white.opacity(0.30))
         return interactive ? glass.interactive() : glass
     }
@@ -141,39 +141,17 @@ private func ytGlass(transparency: String,
 }
 #endif
 
-/// ホーム上部バー用の浅いぼかし背景。標準の
-/// .ultraThinMaterialはぼかし半径が大きく、後ろのサムネイルの
-/// 色が混ざって泥色になりやすいため、iOS 26では
-/// .glassEffect(.clear)で背景の色の粒が残る浅いぼかしにする。
-/// 暗い被せはごく薄く（0.15）して後ろの明るさをそのまま
-/// 通し、彩度を上げて色の粒を立たせる（本家寄り）。
-/// 旧iOS／旧SDKでは従来のすりガラスに被せを薄くして戻す。
+/// ホーム上部バー用のすりガラス背景。既存デザインの
+/// タブバー（RootViewのclassicTabBar、通常表示時）と
+/// 同じ素材・同じ被せ濃さにする。clearガラス＋薄い
+/// 被せでは透明すぎてすりガラスに見えなかったため戻した。
 /// デザインによらず同じ質感
-struct YTShallowFrostedBackground: View {
-    @ViewBuilder
+struct YTFrostedBackground: View {
     var body: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            ZStack {
-                Color.clear
-                    .glassEffect(.clear, in: Rectangle())
-                YTColor.background.opacity(0.15)
-            }
-            .saturation(1.4)
-        } else {
-            fallback
-        }
-        #else
-        fallback
-        #endif
-    }
-
-    private var fallback: some View {
         ZStack {
             Rectangle().fill(.ultraThinMaterial)
-            YTColor.background.opacity(0.35)
+            YTColor.background.opacity(0.65)
         }
-        .saturation(1.3)
     }
 }
 

@@ -1328,24 +1328,28 @@ struct MyPageView: View {
                 // 公式同様、アカウントアイコンの色が上部から
                 // 背景へ溶けるグラデーション。スクロールと一緒に
                 // 流れるようコンテンツ側の背景に敷き、ステータス
-                // バー下まで届くよう上へはみ出させる
+                // バー下まで届くよう上へはみ出させる。高さは
+                // コンテンツ下端まで伸ばし、途中で切れないようにする
                 .background(alignment: .top) {
                     if let headerTint {
-                        LinearGradient(
-                            stops: [
-                                .init(color: headerTint.opacity(
-                                    colorScheme == .dark ? 0.55 : 0.32),
-                                      location: 0),
-                                .init(color: headerTint.opacity(
-                                    colorScheme == .dark ? 0.22 : 0.14),
-                                      location: 0.55),
-                                .init(color: headerTint.opacity(0),
-                                      location: 1),
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing)
-                        .frame(height: 700)
-                        .offset(y: -100)
+                        GeometryReader { geo in
+                            LinearGradient(
+                                stops: [
+                                    .init(color: headerTint.opacity(
+                                        colorScheme == .dark ? 0.55 : 0.32),
+                                          location: 0),
+                                    .init(color: headerTint.opacity(
+                                        colorScheme == .dark ? 0.22 : 0.14),
+                                          location: 0.55),
+                                    .init(color: headerTint.opacity(0),
+                                          location: 1),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing)
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height + 100)
+                            .offset(y: -100)
+                        }
                         .allowsHitTesting(false)
                     }
                 }

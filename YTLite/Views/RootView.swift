@@ -44,6 +44,14 @@ struct RootView: View {
     /// スライド中の選択ピル中心x（バー内座標）。nilなら
     /// 選択中タブの中心に置く
     @State private var officialTabDragCenterX: CGFloat?
+    /// タブ遷移の自前スライド。システムTabViewの遷移は
+    /// 常に右から左へ流れるため、選択切替時のシステム
+    /// アニメーションを止め、タブ順で方向を決めて
+    /// 入ってくる中身だけを横から滑らせる
+    /// （右のタブへは右から、左のタブへは左から）
+    @State private var tabSlideOffset: CGFloat = 0
+    @State private var tabSlideIndex: Int?
+    @State private var rootWidth: CGFloat = 393
 
     /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
     /// 旧iOSでは通常のLiquid Glassフォールバックになる）
@@ -121,11 +129,38 @@ struct RootView: View {
     /// 選択もMusic側を指す。表示切替と選択切替が同じ
     /// 更新で起きるので、隠れたタブが選択されたままに
     /// ならない
+    /// タブ切替前に呼ぶ。入ってくるタブの中身を
+    /// タブ順の方向（右のタブなら右端、左のタブなら
+    /// 左端）へ置き、切替後に中央へ滑らせる。
+    /// 選択自体はアニメーション無しで切り替えること
+    /// （システム遷移と二重にならないよう）
+    private func prepareTabSlide(from oldIndex: Int,
+                                 to newIndex: Int) {
+        guard oldIndex != newIndex else { return }
+        tabSlideIndex = newIndex
+        tabSlideOffset = newIndex > oldIndex
+            ? rootWidth : -rootWidth
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.28)) {
+                tabSlideOffset = 0
+            }
+        }
+    }
+
+    private func tabSlideOffsetX(for index: Int) -> CGFloat {
+        tabSlideIndex == index ? tabSlideOffset : 0
+    }
+
     private var tabSelection: Binding<Int> {
         Binding(
             get: { musicMode ? 5 + musicState.tab : selectedTab },
             set: { newValue in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
                 if newValue >= 5 {
+                    prepareTabSlide(
+                        from: 5 + musicState.tab,
+                        to: newValue)
                     // Musicタブを押したら開いている詳細は閉じる。
                     // 詳細が無く探すタブの再タップなら、検索結果を
                     // 消して最初の検索画面（履歴表示）へ戻す
@@ -135,11 +170,20 @@ struct RootView: View {
                     } else if newValue == 6, musicState.tab == 1 {
                         musicState.resetSearch()
                     }
-                    musicState.tab = newValue - 5
+                    withTransaction(transaction) {
+                        musicState.tab = newValue - 5
+                    }
                 } else if newValue == selectedTab, newValue != 2 {
                     scrollTopSignals[newValue] += 1
                 } else {
-                    selectedTab = newValue
+                    // ＋（2）はシートで戻るため滑らせない
+                    if newValue != 2 {
+                        prepareTabSlide(from: selectedTab,
+                                        to: newValue)
+                    }
+                    withTransaction(transaction) {
+                        selectedTab = newValue
+                    }
                 }
             }
         )
@@ -227,7 +271,13 @@ struct RootView: View {
             if index == 2 {
                 musicState.libraryLoadRequest += 1
             }
-            musicState.tab = index
+            prepareTabSlide(from: 5 + musicState.tab,
+                            to: 5 + index)
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                musicState.tab = index
+            }
         } else {
             tabSelection.wrappedValue = index
         }
@@ -335,11 +385,11 @@ struct RootView: View {
                     .fill(LinearGradient(
                         stops: [
                             .init(color: dark
-                                      ? Color.white.opacity(0.32)
+                                      ? Color.white.opacity(0.20)
                                       : Color.black.opacity(0.08),
                                   location: 0),
                             .init(color: dark
-                                      ? Color.white.opacity(0.24)
+                                      ? Color.white.opacity(0.16)
                                       : Color.black.opacity(0.11),
                                   location: 1),
                         ],
@@ -574,6 +624,7 @@ struct RootView: View {
                      }
                  },
                  scrollTopSignal: scrollTopSignals[0])
+            .offset(x: tabSlideOffsetX(for: 0))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -586,6 +637,7 @@ struct RootView: View {
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0,
                    tabBarGap: shortsTabBarGap)
+            .offset(x: tabSlideOffsetX(for: 1))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -597,6 +649,7 @@ struct RootView: View {
     private var subscriptionsTabContent: some View {
         SubscriptionsView(selectedTab: $selectedTab,
                           scrollTopSignal: scrollTopSignals[3])
+            .offset(x: tabSlideOffsetX(for: 3))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -604,12 +657,14 @@ struct RootView: View {
         MyPageView(scrollTopSignal: scrollTopSignals[4],
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0)
+            .offset(x: tabSlideOffsetX(for: 4))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
     private func musicTabContent(_ index: Int) -> some View {
         MusicView(isPresented: $musicMode, player: session.player,
                   state: musicState, part: .tab(index))
+            .offset(x: tabSlideOffsetX(for: 5 + index))
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
@@ -906,11 +961,13 @@ struct RootView: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear {
+                        rootWidth = geo.size.width
                         session.interfaceIsLandscape =
                             geo.size.width > geo.size.height
                         session.capturePortraitSafeTop()
                     }
                     .onChange(of: geo.size) { _, size in
+                        rootWidth = size.width
                         let landscape = size.width > size.height
                         if session.interfaceIsLandscape != landscape {
                             session.interfaceIsLandscape = landscape

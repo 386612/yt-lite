@@ -38,8 +38,8 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             // 上部バーはsafeAreaInsetで浮かせ、フィードがその下を
-            // スクロールする形にする。デザインによらず浅い
-            // ぼかしのすりガラスで、後ろのフィードが透ける
+            // スクロールする形にする。デザインによらず既存
+            // タブバーと同じすりガラスで、後ろのフィードが透ける
             VStack(spacing: 0) {
                 content
             }
@@ -51,10 +51,10 @@ struct HomeView: View {
                     Divider().overlay(YTColor.divider)
                 }
                 .background {
-                    // ぼかし半径の小さい浅いすりガラス
-                    // （Theme.swiftのYTShallowFrostedBackground）。
+                    // 既存タブバーと同じすりガラス
+                    // （Theme.swiftのYTFrostedBackground）。
                     // Liquid Glass／公式風／既存で同じ質感
-                    YTShallowFrostedBackground()
+                    YTFrostedBackground()
                         .ignoresSafeArea(edges: .top)
                 }
             }
