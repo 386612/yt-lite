@@ -15,18 +15,19 @@ on:
 
 permissions:
   contents: write
-  # watchdogがIntel再実行をdispatchし、未割当の現行runを
-  # キャンセルするために必要
+  # watchdogがIntel実行を追加でdispatchするために必要
   actions: write
 
+# ARMとIntelは別グループにし、Intel追加時にARMをキャンセルしない。
+# 同じランナーの古いrunだけキャンセルする
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: true
 
 jobs:
   # ARM（macos-15）は割り当て待ちで15分キャンセルされることがある。
   # run開始から5分経ってもbuildジョブが未割当（queued）なら、
-  # Intel（macos-15-intel）で再実行し、現行runをキャンセルする。
+  # Intel（macos-15-intel）実行を追加し、ARM側も残す。
   # buildが開始したら即終了するので、通常時の所要時間は増えない。
   # Intel指定時（再実行側）はこのジョブ自体を動かさない
   watchdog:
@@ -58,12 +59,10 @@ jobs:
             fi
             sleep 15
           done
-          echo "ARM runner not allocated within 5 min; re-running on Intel"
-          # 先にIntel側をdispatchしてから現行runをキャンセルする
-          # （逆順だと自分自身がキャンセルされてdispatchできない）
+          echo "ARM runner not allocated within 5 min; adding Intel run"
+          # ARM側はキャンセルせず残し、Intel側を追加でdispatchする
           gh workflow run build.yml -R "$REPO" --ref "$REF" \
             -f runner=macos-15-intel
-          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
 
   build:
     runs-on: ${{ inputs.runner || 'macos-15' }}
