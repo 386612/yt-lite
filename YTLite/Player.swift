@@ -2414,12 +2414,6 @@ final class PlayerController: ObservableObject {
             }
     }
 
-    /// 合成経路の第一候補（画質変更で作り直しが要るかの判定用）
-    private func pickedCompositionCandidate()
-        -> InnerTube.StreamCandidate? {
-        pickedCompositionCandidates().first
-    }
-
     /// 絞り込み候補の元になるHLS候補
     private func baseHLSCandidate(
         _ context: AttemptContext)
@@ -7224,10 +7218,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// 詰まり回避で再開した時に、ここまでの取得は
         /// 上限を超えていても止めない（バイト位置）
         var graceUntilOffset: Int64 = 0
-        /// 詰まり回避の再開回数（位置が進んだら戻す）。
-        /// 中断等で位置が止まったまま無限に取り続けないため
-        var forceResumeCount = 0
-        var lastForcePlayhead: Double = -1
         /// 今回取得する範囲の末尾（排他）。区切って取る場合の
         /// 続き判定に使う
         var fetchEndOffset: Int64? = nil
@@ -7641,11 +7631,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         else { return }
         let playhead = entry.playheadBox?.value ?? 0
         guard delivered > playhead + limit else { return }
-        // 詰まり回避後に位置が進んでいたら、回避回数の
-        // 上限は戻す（次の詰まりでもまた緩められるように）
-        if playhead > entry.lastForcePlayhead + 1 {
-            entry.forceResumeCount = 0
-        }
         entry.waitingSince = Date()
         entry.waitingPlayhead = playhead
         pending[taskID] = nil
@@ -7760,8 +7745,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         8_000_000)
                     entry.graceUntilOffset =
                         entry.deliveredEndOffset + grace
-                    entry.forceResumeCount += 1
-                    entry.lastForcePlayhead = playhead
                     entry.waitingSince = nil
                     Self.restartFetch(entry)
                     continue

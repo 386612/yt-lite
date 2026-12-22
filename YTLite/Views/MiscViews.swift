@@ -2149,6 +2149,11 @@ struct SettingsSheetView: View {
     @State private var doneMessage: String?
     @State private var playlistDebug = Settings.playlistDebug
     @State private var playlistDebugLoading = false
+    // リンクから追加したプレイリスト（設定→その他）
+    @State private var linkedPlaylists = LinkedPlaylists.all()
+    @State private var linkedPlaylistInput = ""
+    @State private var linkedPlaylistError: String?
+    @State private var linkedPlaylistAdding = false
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
     private let rateOptions: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -2252,6 +2257,9 @@ struct SettingsSheetView: View {
         Form {
             Section {
                 NavigationLink(L("実験")) { experimentPage }
+                NavigationLink(L("リンクから追加したプレイリスト")) {
+                    linkedPlaylistsPage
+                }
             }
             downloadSection
             historySection
@@ -2277,6 +2285,140 @@ struct SettingsSheetView: View {
             Button(L("キャンセル"), role: .cancel) {}
         } message: {
             Text(verbatim: L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"))
+        }
+    }
+
+    /// リンクから追加したプレイリストの管理。
+    /// 別アカウントの限定公開・共同制作者プレイリストは
+    /// デバイスコードの一覧に返らないため、共有リンクの
+    /// list= のIDだけを覚えて一覧へ統合する。追加時は
+    /// タイトル等を取得できてから保存し、取得できない
+    /// リンクは追加しない（誤ったIDを残さないため）
+    private var linkedPlaylistsPage: some View {
+        Form {
+            Section {
+                TextField(LK("共有リンクまたはプレイリストID"),
+                          text: $linkedPlaylistInput,
+                          axis: .vertical)
+                    .lineLimit(1...3)
+                    .font(.caption)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                Button {
+                    addLinkedPlaylist()
+                } label: {
+                    HStack {
+                        Text(verbatim: L("追加"))
+                        if linkedPlaylistAdding {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(linkedPlaylistAdding
+                    || linkedPlaylistInput
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty)
+                if let linkedPlaylistError {
+                    Text(linkedPlaylistError)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+            } footer: {
+                Text(verbatim: L("共有リンクのlist=のIDだけを覚えます。追加したプレイリストはマイページとMusicライブラリの一覧に並びます。"))
+            }
+            Section {
+                if linkedPlaylists.isEmpty {
+                    Text(verbatim: L("追加したプレイリストはありません"))
+                        .foregroundColor(.gray)
+                } else {
+                    ForEach(linkedPlaylists) { playlist in
+                        HStack(spacing: 12) {
+                            ZStack {
+                                Rectangle()
+                                    .fill(YTColor.placeholder)
+                                CachedImage(
+                                    url: playlist.thumbnailURL,
+                                    maxPixelSize: 480)
+                            }
+                            .frame(width: 86, height: 48)
+                            .clipped()
+                            .cornerRadius(6)
+                            VStack(alignment: .leading,
+                                   spacing: 2) {
+                                Text(playlist.title)
+                                    .lineLimit(2)
+                                if let count =
+                                    playlist.videoCountText {
+                                    Text(count)
+                                        .font(.caption2)
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .swipeActions(edge: .trailing,
+                                      allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                LinkedPlaylists.remove(
+                                    id: playlist.id)
+                                linkedPlaylists =
+                                    LinkedPlaylists.all()
+                                onChange()
+                            } label: {
+                                Label(L("削除"),
+                                      systemImage: "trash")
+                            }
+                            // 全体のtintがdestructiveの赤背景を
+                            // 上書きするため赤を明示する
+                            .tint(.red)
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("リンクから追加したプレイリスト"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .onAppear {
+            linkedPlaylists = LinkedPlaylists.all()
+        }
+    }
+
+    private func addLinkedPlaylist() {
+        guard let id = LinkedPlaylists.playlistID(
+            from: linkedPlaylistInput) else {
+            linkedPlaylistError =
+                L("リンクからプレイリストIDを読み取れませんでした。")
+            return
+        }
+        guard !LinkedPlaylists.contains(id) else {
+            linkedPlaylistError =
+                L("このプレイリストは追加済みです。")
+            return
+        }
+        linkedPlaylistError = nil
+        linkedPlaylistAdding = true
+        Task {
+            let item = await InnerTubeData()
+                .playlistMetadata(id: id)
+            linkedPlaylistAdding = false
+            guard let item else {
+                linkedPlaylistError =
+                    L("プレイリストを取得できませんでした。リンクを確認してください。")
+                return
+            }
+            guard LinkedPlaylists.add(item) else {
+                linkedPlaylistError =
+                    L("このプレイリストは追加済みです。")
+                return
+            }
+            linkedPlaylists = LinkedPlaylists.all()
+            linkedPlaylistInput = ""
+            onChange()
         }
     }
 

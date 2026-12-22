@@ -378,78 +378,6 @@ struct InnerTubeData {
         var cacheHit: Bool = false
     }
 
-    /// デバイスコードOAuth BearerをTVHTML5以外の文脈で
-    /// 送るためのクライアント定義。実機診断（2026-12-22）で
-    /// TVHTML5では自分のプレイリストは返るが別アカウントの
-    /// 共有プレイリストが返らないことが確定したため、結果が
-    /// 少ない時だけ他文脈でもbrowseを試す受け皿に使う。
-    /// 文脈によっては400で弾かれる想定で、診断に残して次へ
-    struct OAuthBrowseContext {
-        var name: String
-        var version: String
-        var headerID: String
-        var userAgent: String
-        var host: String = "www.youtube.com"
-        var browseIDs: [String] = [
-            "FEplaylist_aggregation", "FElibrary",
-        ]
-        var extraClient: [String: Any] = [:]
-    }
-
-    /// 試す順はBearerが通りそうなTV系→モバイル系→WEB系。
-    /// WEB_REMIXだけMusic用browseId（FEmusic_library_playlists）
-    /// をmusic.youtube.comで叩く
-    private static var oauthPlaylistContexts:
-        [OAuthBrowseContext] {
-        [
-            OAuthBrowseContext(
-                name: "ANDROID_TV", version: "2.16.032",
-                headerID: "23",
-                userAgent: "com.google.android.youtube.tv/2.16.032 (Linux; U; Android 12) gzip",
-                extraClient: [
-                    "osName": "Android", "osVersion": "12",
-                    "androidSdkVersion": 31,
-                ]),
-            OAuthBrowseContext(
-                name: "TVHTML5_SIMPLY", version: "1.0",
-                headerID: "75",
-                userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"),
-            OAuthBrowseContext(
-                name: "ANDROID", version: "20.10.38",
-                headerID: "3",
-                userAgent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-                extraClient: [
-                    "osName": "Android", "osVersion": "14",
-                    "androidSdkVersion": 34,
-                ]),
-            OAuthBrowseContext(
-                name: "IOS", version: "21.03.1",
-                headerID: "5",
-                userAgent: "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
-                extraClient: [
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iOS", "osVersion": "18.2.22C152",
-                ]),
-            OAuthBrowseContext(
-                name: "MWEB", version: clientVersion,
-                headerID: "2", userAgent: mwebUserAgent,
-                host: "m.youtube.com"),
-            OAuthBrowseContext(
-                name: "WEB_CREATOR",
-                version: "1.20240101.00.00", headerID: "62",
-                userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"),
-            OAuthBrowseContext(
-                name: "WEB", version: clientVersion,
-                headerID: "1", userAgent: userAgent),
-            OAuthBrowseContext(
-                name: "WEB_REMIX",
-                version: "1.20241202.01.00", headerID: "67",
-                userAgent: userAgent,
-                host: "music.youtube.com",
-                browseIDs: ["FEmusic_library_playlists"]),
-        ]
-    }
-
     private static let postMetaLock = NSLock()
     private static var postMetas: [String: PostMeta] = [:]
 
@@ -511,7 +439,6 @@ struct InnerTubeData {
                       cacheTTL: TimeInterval? = nil,
                       forceRefresh: Bool = false,
                       diagnosticLabel: String? = nil,
-                      oauthContext: OAuthBrowseContext? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil) async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -527,15 +454,14 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          forceWebAuth: forceWebAuth,
                                          mwebCookieAuth: mwebCookieAuth,
-                                         diagnosticLabel: diagnosticLabel,
-                                         oauthContext: oauthContext)
+                                         diagnosticLabel: diagnosticLabel)
         }
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
         // アカウント状態をキーに含める。含めないとログイン／
         // ログアウト／切替直後も最大TTL（guide・account_menuは
         // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
-        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|\(oauthContext?.name ?? "")|"
+        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
             + String(data: bodyData, encoding: .utf8)!
         // プル更新時はキャッシュを読まず取り直す。取得結果は
         // 下でキャッシュへ書き戻すので、直後の通常表示も
@@ -552,8 +478,7 @@ struct InnerTubeData {
                         lightweight: lightweight,
                         forceWebAuth: forceWebAuth,
                         mwebCookieAuth: mwebCookieAuth,
-                        diagnosticLabel: diagnosticLabel,
-                        oauthContext: oauthContext)
+                        diagnosticLabel: diagnosticLabel)
                 }
             }) {
         case .hit(let json):
@@ -582,8 +507,7 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              forceWebAuth: Bool = false,
                              mwebCookieAuth: Bool = false,
-                             diagnosticLabel: String? = nil,
-                             oauthContext: OAuthBrowseContext? = nil) async throws -> [String: Any] {
+                             diagnosticLabel: String? = nil) async throws -> [String: Any] {
         // 応答visitorData保存用に、取得開始時のCookieアカウントを
         // 控える。取得中に切替わっていたら保存側で弾く
         let accountScope = Auth.cookieScope
@@ -592,12 +516,10 @@ struct InnerTubeData {
         // アクセスの有無で文脈を決めると「WEB文脈なのに更新後の
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
-        let useTV = oauthContext == nil
-            && hasOAuth && authenticated && !forceWebAuth
+        let useTV = hasOAuth && authenticated && !forceWebAuth
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
-        let useMWEB = oauthContext == nil
-            && lightweight && !authenticated
+        let useMWEB = lightweight && !authenticated
         // MWEB＋Cookie認証は接続先・Referer・SAPISIDHASHのoriginを
         // すべてm.youtube.comに揃える。www宛てにmのRefererと
         // wwwのX-Originを混ぜると "Origin doesn't match Host for
@@ -605,8 +527,7 @@ struct InnerTubeData {
         // ゲストMWEBは従来通りwww宛て（認証が無ければ弾かれない）
         let mwebCookie = useMWEB && mwebCookieAuth && !hasOAuth
             && Settings.hasCookies
-        let host = oauthContext?.host
-            ?? (mwebCookie ? "m.youtube.com" : "www.youtube.com")
+        let host = mwebCookie ? "m.youtube.com" : "www.youtube.com"
         guard let url = URL(string: "https://\(host)/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
         }
@@ -616,21 +537,7 @@ struct InnerTubeData {
         // gzip圧縮を明示（URLSessionは通常自動付与するが、応答が1MB級なので保証する。
         // 実測: 検索応答 wire 85KB vs 無圧縮1.35MB）
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        if let oauthContext {
-            request.setValue(oauthContext.userAgent,
-                             forHTTPHeaderField: "User-Agent")
-            request.setValue(oauthContext.headerID,
-                             forHTTPHeaderField: "X-Youtube-Client-Name")
-            request.setValue(oauthContext.version,
-                             forHTTPHeaderField: "X-Youtube-Client-Version")
-            request.setValue("https://\(host)/",
-                             forHTTPHeaderField: "Referer")
-            if oauthContext.name.hasPrefix("WEB")
-                || oauthContext.name == "MWEB" {
-                request.setValue("https://\(host)",
-                                 forHTTPHeaderField: "Origin")
-            }
-        } else if useMWEB {
+        if useMWEB {
             request.setValue(Self.mwebUserAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("2", forHTTPHeaderField: "X-Youtube-Client-Name")
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
@@ -654,12 +561,7 @@ struct InnerTubeData {
         // visitorDataの文脈は、実際に認証が付いたかで決める。
         // Cookie保存済みでもSAPISIDが無ければゲスト扱い
         var authApplied = false
-        if oauthContext != nil {
-            // 他文脈でも認証はOAuth Bearerだけ。Cookie・
-            // visitorDataは混ぜない（文脈違いで400になる場合は
-            // 呼び出し側が診断に残して次の文脈へ進む）
-            authApplied = await Auth.applyOAuth(to: &request)
-        } else if useMWEB {
+        if useMWEB {
             // MWEB＋Cookie認証（動画ページ/コメント/チャンネル用）。
             // OAuthトークンはWEB/MWEB文脈と組み合わせると400になる
             // ため付けない。originは接続先のm.youtube.comに合わせる
@@ -685,17 +587,7 @@ struct InnerTubeData {
         // 従来通りゲストで送り、Cookie側アカウントと混ぜない
 
         var client: [String: Any]
-        if let oauthContext {
-            client = [
-                "clientName": oauthContext.name,
-                "clientVersion": oauthContext.version,
-                "hl": "ja",
-                "gl": "JP",
-            ]
-            for (key, value) in oauthContext.extraClient {
-                client[key] = value
-            }
-        } else if useMWEB {
+        if useMWEB {
             client = [
                 "clientName": "MWEB",
                 "clientVersion": Self.clientVersion,
@@ -744,9 +636,8 @@ struct InnerTubeData {
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        let contextName = oauthContext?.name
-            ?? (useTV ? "TVHTML5"
-                : (useMWEB ? "MWEB" : "WEB"))
+        let contextName = useTV ? "TVHTML5"
+            : (useMWEB ? "MWEB" : "WEB")
         let data: Data
         let response: URLResponse
         do {
@@ -775,7 +666,7 @@ struct InnerTubeData {
         // 使い続ける。応答のたびに上書きすると同一IPから大量の
         // 別visitorに見え、bot判定やPO Tokenの束縛ずれの原因に
         // なる）。TV＋OAuth応答では保存しない
-        if !useTV, oauthContext == nil,
+        if !useTV,
            let visitor = (json["responseContext"]
                as? [String: Any])?["visitorData"] as? String {
             Settings.storeVisitorDataIfEmpty(
@@ -1916,13 +1807,62 @@ extension InnerTubeData {
         // なので PL 系もログイン時は認証付きで開く。ゲストだと
         // 中身が返らない
         let bareID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
+        // リンクから追加した分は限定公開前提で、デバイス
+        // コード（TV OAuth）では中身が返るか未確認のため
+        // ゲストWEBで開く。Cookie認証が付く場合はWEB＋
+        // Cookieで開く（非公開の共同制作者分も開ける）。
+        // continuationも同じ経路で辿れるよう、初回と続きで
+        // 認証の付け方を変えない
+        let isLinked = LinkedPlaylists.contains(bareID)
         let needsAuth = ["WL", "LL"].contains(bareID)
-            || (Settings.isLoggedIn && bareID.hasPrefix("PL"))
-        let json = try await post("browse", body: body, authenticated: needsAuth,
-                                  forceRefresh: forceRefresh)
+            || (isLinked && Auth.hasCookieAuth)
+            || (!isLinked && Settings.isLoggedIn
+                && bareID.hasPrefix("PL"))
+        let json = try await post(
+            "browse", body: body, authenticated: needsAuth,
+            forceWebAuth: isLinked && Auth.hasCookieAuth,
+            forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
+    }
+
+    /// リンクから追加する時のタイトル・サムネイル・件数。
+    /// 限定公開はゲストWEBで取れる。Cookie認証が付く
+    /// 場合はWEB＋Cookie、取れずOAuthログイン中なら
+    /// TV認証でも試す。タイトルが取れなければ nil
+    /// （呼び出し側は追加せず失敗表示にする）
+    func playlistMetadata(id: String) async -> PlaylistItem? {
+        let bareID = id.hasPrefix("VL")
+            ? String(id.dropFirst(2)) : id
+        var attempts: [(authenticated: Bool,
+                        forceWebAuth: Bool)] = []
+        if Auth.hasCookieAuth {
+            attempts.append((authenticated: true,
+                             forceWebAuth: true))
+            attempts.append((authenticated: false,
+                             forceWebAuth: false))
+        } else {
+            attempts.append((authenticated: false,
+                             forceWebAuth: false))
+            if OAuth.isLoggedIn {
+                attempts.append((authenticated: true,
+                                 forceWebAuth: false))
+            }
+        }
+        for attempt in attempts {
+            guard let json = try? await post(
+                "browse", body: ["browseId": "VL" + bareID],
+                authenticated: attempt.authenticated,
+                forceWebAuth: attempt.forceWebAuth,
+                forceRefresh: true) else { continue }
+            if let item = ITParse.playlistHeader(
+                in: json, id: bareID),
+               !item.title.isEmpty {
+                return item
+            }
+        }
+        return nil
     }
 
     /// チャンネルのタブ別取得（ホーム/動画/ショート/ライブ/再生リスト）
@@ -2011,6 +1951,30 @@ extension InnerTubeData {
         return channels.contains { $0.id == channelID }
     }
 
+    /// プレイリスト編集（edit_playlist）共通経路。
+    /// Cookie認証が付く場合はWEB＋Cookie、無ければ
+    /// TV OAuthで送る。共同制作者プレイリストの編集が
+    /// TV OAuthで通るかは未確認のため、拒否（HTTP 200＋
+    /// STATUS_FAILED）も失敗として返す
+    private func editPlaylist(body: [String: Any]) async -> Bool {
+        guard let json = try? await post(
+            "browse/edit_playlist", body: body,
+            authenticated: true,
+            forceWebAuth: Auth.hasCookieAuth) else {
+            return false
+        }
+        var failed = false
+        ITParse.walk(json) { dict in
+            if (dict["status"] as? String) == "STATUS_FAILED" {
+                failed = true
+            }
+        }
+        if failed { return false }
+        // 一覧の応答キャッシュ（120秒）に変更前が残らないように
+        ResponseCache.shared.clearAll()
+        return true
+    }
+
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
     func saveToWatchLater(videoID: String) async -> Bool {
         guard Settings.isLoggedIn else { return false }
@@ -2018,7 +1982,7 @@ extension InnerTubeData {
             "playlistId": "WL",
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
         ]
-        return (try? await post("browse/edit_playlist", body: body, authenticated: true)) != nil
+        return await editPlaylist(body: body)
     }
 
     // MARK: アカウント
@@ -2074,55 +2038,56 @@ extension InnerTubeData {
     /// 呼び出しでも取り直す（空で固定されないため）。
     /// guideも並行に統合する。デバイスコード（TV OAuth）
     /// ログイン時はTV文脈で自分のプレイリストは返るが、
-    /// 別アカウントの共有プレイリストが返らない実機結果
-    /// （2026-12-22）のため、結果が1件以下の時だけ
-    /// OAuth Bearerを他クライアント文脈（ANDROID_TV／
-    /// TVHTML5_SIMPLY／ANDROID／IOS／MWEB／WEB_CREATOR／
-    /// WEB／WEB_REMIX）でも送って統合する。新規が増えた
-    /// 文脈は成功文脈としてアカウント単位で覚え、次回以降は
-    /// 結果件数に関わらずその文脈でも取得して統合する
-    /// （自分のプレイリストが2件以上あっても共有分が出る
-    /// ようにするため）。成功文脈で新規が増えなくなったら
-    /// 記録を消し、結果1件以下時の探索に戻す。共有分が
-    /// 返る文脈は未確定のため、他文脈試行と文脈別診断を残す。
-    /// それでも少なければ、OAuth＋Cookie併用時の
-    /// WEB＋Cookie取得を試す。
+    /// 別アカウントの共有プレイリストは返らない実機結果
+    /// （2026-12-22。他文脈へOAuth Bearerを送る試行も
+    /// ANDROID_TV空・他400で全滅したため削除済み）。
+    /// 共有分はリンクから追加した分で補う。プレイリスト
+    /// 一覧だけは例外で、Cookie認証が実際に付く場合は
+    /// OAuthがあってもWEB＋Cookie文脈を優先する（共有分が
+    /// 返るのはWEB側のため）。WEB取得が失敗・空の場合は
+    /// OAuthがあればTV取得へフォールバックし、既存表示を
+    /// 消さない。他のデータ取得の優先順は変えない。
     /// それでも空なら、認証が通っている証拠（guideに後で
     /// 見る／高く評価が含まれる）がある時だけ本当に空として
     /// [] を返し、それ以外は nil
     /// （空と区別し、既存の一覧を空で上書きしない）。
-    /// 未ログインの場合は []。
+    /// リンクから追加した分（設定→その他）はサーバー
+    /// 取得分へID重複なしで統合する。未ログインでも
+    /// その分だけ返す（限定公開はIDだけで開けるため）。
     /// 取得の内訳は Settings.playlistDebug へ残す（設定→
     /// その他→診断。タイトル・IDは含めない）。
     func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
-        guard Settings.isLoggedIn else { return [] }
+        guard Settings.isLoggedIn else {
+            return LinkedPlaylists.all()
+        }
         let effectiveForce = forceRefresh
             || Self.shouldRetryEmptyPlaylists()
+        // プレイリスト一覧だけCookie優先。SAPISIDが無く
+        // Cookie認証が付かない場合は現行通り（OAuthが
+        // あればTV、無ければゲストWEB）
+        let preferWeb = Auth.hasCookieAuth
         Self.clearPostMetas([
             "browse:FElibrary", "browse:FEplaylist_aggregation",
             "browse:FElibrary:web",
             "browse:FEplaylist_aggregation:web",
-            "guide",
-        ] + Self.oauthPlaylistContexts.flatMap { context in
-            context.browseIDs.map {
-                "browse:\($0):\(context.name)"
-            }
-        })
-        let savedContext = OAuth.isLoggedIn
-            ? Self.savedPlaylistSuccessContext() : nil
+            "guide", "guide:web",
+        ])
         var diagnostics: [String] = [
             "login=\(OAuth.isLoggedIn ? "device-code(OAuth)" : "cookie")"
                 + " cookieAuth=\(Auth.hasCookieAuth)"
                 + " force=\(effectiveForce)"
-                + " successContext=\(savedContext?.name ?? "none")",
+                + " route=\(preferWeb ? "WEB+Cookie" : (OAuth.isLoggedIn ? "TVHTML5+OAuth" : "WEB"))",
         ]
         async let libraryTask = playlistSource(
-            browseID: "FElibrary", forceRefresh: effectiveForce)
+            browseID: "FElibrary", forceRefresh: effectiveForce,
+            forceWebAuth: preferWeb)
         async let aggregationTask = playlistSource(
             browseID: "FEplaylist_aggregation",
-            forceRefresh: effectiveForce)
+            forceRefresh: effectiveForce,
+            forceWebAuth: preferWeb)
         async let guideTask = guidePlaylists(
-            forceRefresh: effectiveForce)
+            forceRefresh: effectiveForce,
+            forceWebAuth: preferWeb)
         let library = await libraryTask
         let aggregation = await aggregationTask
         let guide = await guideTask
@@ -2160,119 +2125,62 @@ extension InnerTubeData {
         merge(aggregation.items)
         merge(guide.items)
 
-        var clearedContextName: String?
-        if OAuth.isLoggedIn, let savedContext {
-            // 覚えた成功文脈は結果件数に関わらず毎回使う。
-            // 自分のプレイリストが2件以上あっても、TV文脈で
-            // 返らない共有分をこの文脈から統合するため
-            var added = 0
-            for browseID in savedContext.browseIDs {
-                let before = result.count
-                let source = await playlistSource(
-                    browseID: browseID,
-                    forceRefresh: effectiveForce,
-                    oauthContext: savedContext)
-                diagnostics.append(source.diagnostic)
-                merge(source.items)
-                added += result.count - before
-            }
-            if added > 0 {
-                diagnostics.append(
-                    "successContext: used(\(savedContext.name))"
-                        + " added=\(added)")
-            } else {
-                // 失敗・新規0件なら記録を消し、下の探索
-                // （結果1件以下時）に戻す
-                Self.clearPlaylistSuccessContext()
-                clearedContextName = savedContext.name
-                diagnostics.append(
-                    "successContext: cleared(\(savedContext.name))")
-            }
-        }
-
-        if OAuth.isLoggedIn, result.count <= 1,
-           Self.savedPlaylistSuccessContext() == nil {
-            // TV文脈で返らない共有プレイリストの受け皿。
-            // 他文脈を順に試し、新規が2件以上増えた
-            // 文脈で打ち切る（共有分が返る文脈は通常
-            // まとめて返るため）。新規が増えた文脈は
-            // 成功文脈として覚える。全滅時の再試行は120秒
-            // 空けて通常取得の通信量を増やさない。
-            // 強制取得時は常に試す
-            if forceRefresh
-                || Self.shouldTryAltPlaylistContexts() {
-                Self.recordAltPlaylistContextAttempt()
-                var bestContext: OAuthBrowseContext?
-                var bestAdded = 0
-                contextLoop: for context
-                    in Self.oauthPlaylistContexts
-                    where context.name != clearedContextName {
-                    var contextAdded = 0
-                    for browseID in context.browseIDs {
-                        let before = result.count
-                        let source = await playlistSource(
-                            browseID: browseID,
-                            forceRefresh: effectiveForce,
-                            oauthContext: context)
-                        diagnostics.append(source.diagnostic)
-                        merge(source.items)
-                        contextAdded += result.count - before
-                        if result.count - before >= 2 {
-                            break
-                        }
-                    }
-                    if contextAdded > bestAdded {
-                        bestAdded = contextAdded
-                        bestContext = context
-                    }
-                    if contextAdded >= 2 {
-                        break contextLoop
-                    }
-                }
-                if let bestContext {
-                    Self.recordPlaylistSuccessContext(bestContext)
-                    diagnostics.append(
-                        "successContext: saved(\(bestContext.name))"
-                            + " added=\(bestAdded)")
-                }
-            } else {
-                diagnostics.append(
-                    "altContexts: skipped(recent)")
-            }
-        }
-
-        if result.count <= 1, OAuth.isLoggedIn, Auth.hasCookieAuth {
-            // Cookieも保存されている場合にWEB＋Cookie文脈で
-            // 取り直す（通常経路はOAuth優先でCookieを使わない
-            // ため、TV側で返らない共有分も拾える）
-            async let webLibraryTask = playlistSource(
+        // 空判定は経路ごとに「取得成功＋認証証拠あり」で
+        // 行う。WEBとTVの成否・証拠を混ぜると、認証が
+        // 通っていない空を本当に空と誤判定し得る
+        var emptyProven = library.succeeded
+            && aggregation.succeeded && guide.provesAuth
+        if preferWeb, OAuth.isLoggedIn,
+           result.isEmpty || !library.succeeded
+            || !aggregation.succeeded {
+            // WEB＋Cookie取得が失敗・空（Cookie失効等）の
+            // 場合はTV OAuth取得へフォールバックする。
+            // 取れた分は統合し、既存表示を空で消さない
+            async let tvLibraryTask = playlistSource(
                 browseID: "FElibrary",
-                forceRefresh: effectiveForce,
-                forceWebAuth: true)
-            async let webAggregationTask = playlistSource(
+                forceRefresh: effectiveForce)
+            async let tvAggregationTask = playlistSource(
                 browseID: "FEplaylist_aggregation",
-                forceRefresh: effectiveForce,
-                forceWebAuth: true)
-            let webLibrary = await webLibraryTask
-            let webAggregation = await webAggregationTask
-            diagnostics.append(webLibrary.diagnostic)
-            diagnostics.append(webAggregation.diagnostic)
-            merge(webLibrary.items)
-            merge(webAggregation.items)
+                forceRefresh: effectiveForce)
+            async let tvGuideTask = guidePlaylists(
+                forceRefresh: effectiveForce)
+            let tvLibrary = await tvLibraryTask
+            let tvAggregation = await tvAggregationTask
+            let tvGuide = await tvGuideTask
+            diagnostics.append(tvLibrary.diagnostic)
+            diagnostics.append(tvAggregation.diagnostic)
+            diagnostics.append(tvGuide.diagnostic)
+            merge(tvLibrary.items)
+            merge(tvAggregation.items)
+            merge(tvGuide.items)
+            // どちらか一方の経路で「取得成功＋認証証拠あり
+            // ＋空」なら本当に空と判定できる。両経路とも
+            // 失敗した空は空と断定しない
+            emptyProven = emptyProven
+                || (tvLibrary.succeeded
+                    && tvAggregation.succeeded
+                    && tvGuide.provesAuth)
         }
 
+        // リンクから追加した分を統合する。サーバー分と
+        // IDが重なれば二重表示せず、欠けた表示項目だけ補う
+        let serverCount = result.count
+        merge(LinkedPlaylists.all())
+        diagnostics.append(
+            "linked=\(LinkedPlaylists.all().count)")
         diagnostics.append("result=\(result.count)")
         Settings.playlistDebug = diagnostics.joined(separator: "\n")
-        if !result.isEmpty {
+        if serverCount > 0 {
             Self.recordPlaylistResult(empty: false)
             return result
         }
         Self.recordPlaylistResult(empty: true)
+        // サーバー分が空でもリンク追加分があればそれを
+        // 返し、既存表示を空・nilで消さない
+        if !result.isEmpty { return result }
         // 認証が通っている証拠が無い空は、認証不成立・
         // 形式不一致の可能性があるため空と断定しない
-        let authProven = guide.provesAuth
-        return library.succeeded && aggregation.succeeded
-            && authProven ? [] : nil
+        return emptyProven ? [] : nil
     }
 
     // MARK: プレイリスト取得の空再試行・診断
@@ -2294,71 +2202,6 @@ extension InnerTubeData {
             return false
         }
         return Date().timeIntervalSince(at) > 15
-    }
-
-    private static var altPlaylistContextAt: Date?
-    private static var altPlaylistContextScope = ""
-
-    /// 他文脈の試行が全滅した場合に、通常取得のたびに
-    /// 全文脈を叩き直さないための間隔（120秒）
-    private static func shouldTryAltPlaylistContexts() -> Bool {
-        playlistEmptyLock.lock()
-        defer { playlistEmptyLock.unlock() }
-        guard let at = altPlaylistContextAt,
-              altPlaylistContextScope == Auth.loginScope else {
-            return true
-        }
-        return Date().timeIntervalSince(at) > 120
-    }
-
-    private static func recordAltPlaylistContextAttempt() {
-        playlistEmptyLock.lock()
-        altPlaylistContextAt = Date()
-        altPlaylistContextScope = Auth.loginScope
-        playlistEmptyLock.unlock()
-    }
-
-    // 共有プレイリストが返った成功文脈の記録。
-    // アカウント（OAuthトークンのハッシュ）と組で保存し、
-    // アカウントが変わったら無効化する
-    private static let playlistSuccessContextNameKey =
-        "ytlite.playlistSuccessContext.name"
-    private static let playlistSuccessContextScopeKey =
-        "ytlite.playlistSuccessContext.scope"
-
-    private static func savedPlaylistSuccessContext()
-        -> OAuthBrowseContext? {
-        let defaults = UserDefaults.standard
-        guard let name = defaults.string(
-                forKey: playlistSuccessContextNameKey),
-              defaults.string(
-                forKey: playlistSuccessContextScopeKey)
-                == Auth.oauthScope,
-              let context = oauthPlaylistContexts.first(
-                where: { $0.name == name }) else {
-            // 記録なし・アカウント不一致・未知の文脈名は
-            // 記録を消して探索に戻す
-            clearPlaylistSuccessContext()
-            return nil
-        }
-        return context
-    }
-
-    private static func recordPlaylistSuccessContext(
-        _ context: OAuthBrowseContext) {
-        let defaults = UserDefaults.standard
-        defaults.set(context.name,
-                     forKey: playlistSuccessContextNameKey)
-        defaults.set(Auth.oauthScope,
-                     forKey: playlistSuccessContextScopeKey)
-    }
-
-    private static func clearPlaylistSuccessContext() {
-        let defaults = UserDefaults.standard
-        defaults.removeObject(
-            forKey: playlistSuccessContextNameKey)
-        defaults.removeObject(
-            forKey: playlistSuccessContextScopeKey)
     }
 
     private static func recordPlaylistResult(empty: Bool) {
@@ -2406,12 +2249,16 @@ extension InnerTubeData {
     /// guide項目の形式（guideEntryRenderer等）だけを拾い、
     /// 汎用スキャンはしない。WL／LLの有無は認証が通って
     /// いる証拠として使う
-    private func guidePlaylists(forceRefresh: Bool) async
+    private func guidePlaylists(forceRefresh: Bool,
+                                forceWebAuth: Bool = false) async
         -> (items: [PlaylistItem], provesAuth: Bool,
             diagnostic: String) {
-        let label = "guide"
+        let label = "guide" + (forceWebAuth ? ":web" : "")
+        let sourceName = "guide"
+            + (forceWebAuth ? "(WEB)" : "")
         guard let json = try? await post(
             "guide", body: [:], authenticated: true,
+            forceWebAuth: forceWebAuth,
             forceRefresh: forceRefresh,
             diagnosticLabel: label,
             resultTTL: { json in
@@ -2420,7 +2267,7 @@ extension InnerTubeData {
                     .isEmpty ? 15 : 600
             }) else {
             return ([], false, Self.playlistDiagnostic(
-                source: "guide", label: label, itemCount: 0,
+                source: sourceName, label: label, itemCount: 0,
                 json: nil))
         }
         let items = ITParse.playlists(
@@ -2428,7 +2275,7 @@ extension InnerTubeData {
         return (items,
                 items.contains { ["WL", "LL"].contains($0.id) },
                 Self.playlistDiagnostic(
-                    source: "guide", label: label,
+                    source: sourceName, label: label,
                     itemCount: items.count, json: json))
     }
 
@@ -2440,17 +2287,14 @@ extension InnerTubeData {
     /// 空結果の応答キャッシュは15秒だけにする
     private func playlistSource(browseID: String,
                                 forceRefresh: Bool,
-                                forceWebAuth: Bool = false,
-                                oauthContext: OAuthBrowseContext? = nil)
+                                forceWebAuth: Bool = false)
         async -> (items: [PlaylistItem], succeeded: Bool,
                   diagnostic: String) {
         let maxPages = 10
         let label = "browse:\(browseID)"
             + (forceWebAuth ? ":web" : "")
-            + (oauthContext.map { ":\($0.name)" } ?? "")
         let sourceName = browseID
             + (forceWebAuth ? "(WEB)" : "")
-            + (oauthContext.map { "(\($0.name))" } ?? "")
         var result: [PlaylistItem] = []
         var seenIDs = Set<String>()
         func merge(_ items: [PlaylistItem]) -> Int {
@@ -2489,7 +2333,6 @@ extension InnerTubeData {
                 forceWebAuth: forceWebAuth,
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
-                oauthContext: oauthContext,
                 resultTTL: { json in
                     ITParse.playlists(
                         in: json, genericScan: true)
@@ -2518,7 +2361,6 @@ extension InnerTubeData {
                 forceWebAuth: forceWebAuth,
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
-                oauthContext: oauthContext,
                 resultTTL: { json in
                     ITParse.playlists(
                         in: json, genericScan: true)
@@ -2556,16 +2398,19 @@ extension InnerTubeData {
                                 authenticated: true)) != nil
     }
 
-    /// 既存再生リストへ追加
+    /// 既存再生リストへ追加。リンクから追加した
+    /// 共同制作者プレイリストも保存先候補に入り、
+    /// 同じ経路で編集を試す
     func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
         guard Settings.isLoggedIn else { return false }
         if playlistID == "WL" { return await saveToWatchLater(videoID: videoID) }
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
         let body: [String: Any] = [
-            "playlistId": playlistID,
+            "playlistId": bareID,
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
         ]
-        return (try? await post("browse/edit_playlist", body: body,
-                                authenticated: true)) != nil
+        return await editPlaylist(body: body)
     }
 
     /// 再生リストから動画を削除。成功したら true。
@@ -2578,7 +2423,9 @@ extension InnerTubeData {
         let bareID = playlistID.hasPrefix("VL")
             ? String(playlistID.dropFirst(2)) : playlistID
         if bareID == "LL" {
-            let ok = await rate(videoID: video.id, action: .remove)
+            let ok = await rate(
+                videoID: video.id, action: .remove,
+                forceWebAuth: Auth.hasCookieAuth)
             if ok { ResponseCache.shared.clearAll() }
             return ok
         }
@@ -2595,17 +2442,7 @@ extension InnerTubeData {
             "playlistId": bareID,
             "actions": [action],
         ]
-        guard let json = try? await post("browse/edit_playlist",
-                                         body: body,
-                                         authenticated: true)
-        else { return false }
-        // edit_playlistは拒否でもHTTP 200で返り、statusで分かる
-        if (json["status"] as? String) == "STATUS_FAILED" {
-            return false
-        }
-        // 一覧の応答キャッシュ（120秒）に削除済みが残らないように
-        ResponseCache.shared.clearAll()
-        return true
+        return await editPlaylist(body: body)
     }
 
     /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、
@@ -3024,6 +2861,91 @@ extension ITParse {
         return requireTitle
             ? result.filter { !$0.title.isEmpty }
             : result
+    }
+
+    /// プレイリストページ（browse VL…）のヘッダーから
+    /// タイトル・サムネイル・件数を拾う。リンクから追加
+    /// する時の表示用。形式はWEB／TVで違うため、既知の
+    /// ヘッダー系rendererとmicroformatを防御的に見る。
+    /// 件数はヘッダー内の件数表現だけを使い、動画項目の
+    /// 再生回数等と混ざらないようヘッダー範囲に限る
+    static func playlistHeader(in json: JDict, id: String)
+        -> PlaylistItem? {
+        var title: String?
+        var thumbnailURL: URL?
+        var countText: String?
+        func countPhrase(in raw: String?) -> String? {
+            guard let raw else { return nil }
+            let units = ["本の動画", "videos", "video",
+                         "songs", "song", "tracks", "track",
+                         "items", "item", "本", "曲", "件", "個"]
+            let chars = Array(raw.lowercased())
+            for i in chars.indices where chars[i].isNumber {
+                if i > 0, chars[i - 1].isNumber
+                    || chars[i - 1] == "," { continue }
+                var j = i
+                while j < chars.count,
+                      chars[j].isNumber || chars[j] == "," {
+                    j += 1
+                }
+                var k = j
+                while k < chars.count, chars[k] == " " { k += 1 }
+                guard k < chars.count else { continue }
+                let rest = String(chars[k...])
+                if let unit = units.first(
+                    where: { rest.hasPrefix($0) }) {
+                    return String(chars[i..<j]) + unit
+                }
+            }
+            return nil
+        }
+        walk(json) { d in
+            for key in ["playlistHeaderRenderer",
+                        "playlistSidebarPrimaryInfoRenderer",
+                        "microformatDataRenderer"] {
+                guard let r = dict(d[key]) else { continue }
+                if title == nil {
+                    title = text(r["title"])
+                }
+                if thumbnailURL == nil {
+                    thumbnailURL =
+                        imageURL(r["thumbnail"])
+                        ?? imageURL(findValue(
+                            in: r["playlistHeaderBanner"],
+                            key: "thumbnail"))
+                        ?? imageURL(findValue(
+                            in: r["heroPlaylistThumbnailRenderer"],
+                            key: "thumbnail"))
+                }
+                if countText == nil {
+                    countText =
+                        countPhrase(in: text(r["numVideosText"]))
+                        ?? countPhrase(in: text(r["videoCountText"]))
+                    if countText == nil,
+                       let stats = r["stats"] as? [Any] {
+                        for stat in stats where countText == nil {
+                            countText = countPhrase(
+                                in: text(stat))
+                        }
+                    }
+                }
+            }
+        }
+        // ヘッダー形式が合わなければ、一覧形式で同じIDの
+        // 項目が拾えるかも見る（サイドバー等）
+        if title == nil || thumbnailURL == nil
+            || countText == nil {
+            let listed = playlists(in: json, genericScan: true)
+                .first { $0.id == id }
+            title = title ?? listed?.title
+            thumbnailURL = thumbnailURL ?? listed?.thumbnailURL
+            countText = countText ?? listed?.videoCountText
+        }
+        guard let title, !title.isEmpty,
+              title != L("再生リスト") else { return nil }
+        return PlaylistItem(id: id, title: title,
+                            videoCountText: countText,
+                            thumbnailURL: thumbnailURL)
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /

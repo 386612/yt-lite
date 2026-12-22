@@ -907,11 +907,116 @@ struct NotificationItem: Identifiable, Hashable {
     var isUnread: Bool = false
 }
 
-struct PlaylistItem: Identifiable, Hashable {
+struct PlaylistItem: Identifiable, Hashable, Codable {
     var id: String // playlistID
     var title: String
     var videoCountText: String?
     var thumbnailURL: URL?
+}
+
+/// リンクから追加したプレイリスト（設定→その他）。
+/// 別アカウントの限定公開・共同制作者プレイリストは
+/// デバイスコード（TV OAuth）の一覧に返らないため、
+/// 共有リンクの list= のIDだけを端末に覚えて、自分の
+/// プレイリスト一覧へ統合する。si=（共有トークン）は
+/// 保存も送信もしない。限定公開はIDだけで開ける
+enum LinkedPlaylists {
+    private static let key = "ytlite.linkedPlaylists"
+    private static let lock = NSLock()
+
+    static func all() -> [PlaylistItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let items = try? JSONDecoder().decode(
+                [PlaylistItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    static var ids: Set<String> { Set(all().map { $0.id }) }
+
+    static func contains(_ id: String) -> Bool {
+        all().contains { $0.id == id }
+    }
+
+    /// 追加する。同じIDが既にあれば追加せず false
+    @discardableResult
+    static func add(_ item: PlaylistItem) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var items = allLocked()
+        guard !items.contains(where: { $0.id == item.id })
+        else { return false }
+        items.append(item)
+        saveLocked(items)
+        return true
+    }
+
+    static func remove(id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        saveLocked(allLocked().filter { $0.id != id })
+    }
+
+    private static func allLocked() -> [PlaylistItem] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let items = try? JSONDecoder().decode(
+                [PlaylistItem].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private static func saveLocked(_ items: [PlaylistItem]) {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    /// 共有リンク／ID単体からプレイリストIDだけを抜く。
+    /// list= 以外のクエリ（si= 等）は捨てる。URLで
+    /// list= が無いもの、動画ID（11文字）・チャンネルID
+    /// （UC…）らしいものは受け付けない
+    static func playlistID(from input: String) -> String? {
+        let trimmed = input.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var candidate: String?
+        if let components = URLComponents(string: trimmed),
+           let value = components.queryItems?.first(
+            where: { $0.name == "list" })?.value,
+           !value.isEmpty {
+            candidate = value
+        } else if let range = trimmed.range(of: "list=") {
+            // URLとして解釈できない貼り付け（前後に文が
+            // 付いている等）でも list= の値だけ拾う
+            let rest = trimmed[range.upperBound...]
+            let value = rest.prefix {
+                $0.isLetter || $0.isNumber
+                    || $0 == "_" || $0 == "-"
+            }
+            if !value.isEmpty { candidate = String(value) }
+        } else if !trimmed.contains("://"),
+                  !trimmed.contains("/"),
+                  !trimmed.contains("?"),
+                  !trimmed.contains(" "),
+                  !trimmed.contains("&") {
+            candidate = trimmed
+        }
+        guard var id = candidate else { return nil }
+        if id.hasPrefix("VL"), id.count > 2 {
+            id = String(id.dropFirst(2))
+        }
+        guard id.count >= 13, id.count <= 64,
+              !id.hasPrefix("UC"),
+              id.allSatisfy({
+                  $0.isLetter || $0.isNumber
+                      || $0 == "_" || $0 == "-"
+              }) else { return nil }
+        return id
+    }
 }
 
 struct AccountInfo: Hashable {

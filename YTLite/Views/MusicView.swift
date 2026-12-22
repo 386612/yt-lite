@@ -95,6 +95,10 @@ final class MusicLibraryState: ObservableObject {
     @Published var playlistOrder: [String] = []
     @Published var hiddenPlaylistIDs: Set<String> = []
     @Published var checkedPlaylistIDs: Set<String> = []
+    /// 前回一覧へ統合したリンク追加分のID。設定→その他で
+    /// 削除された分を、サーバー分が空の時でも一覧から
+    /// 消せるように覚える（表示には使わない）
+    var knownLinkedPlaylistIDs: Set<String> = []
     @Published var libraryShelves: [MusicShelf] = []
     /// 自分のプレイリスト（いいねした曲を含む）内の曲ID。
     /// クイックピックから既に持っている曲を除くため。
@@ -107,6 +111,12 @@ final class MusicLibraryState: ObservableObject {
 /// キュー再生（曲行の現在曲・いいね表示でも使う）
 final class MusicQueueState: ObservableObject {
     @Published var queue: [VideoItem] = []
+    /// queueと並行する各曲の再生元browseID（プレイリスト
+    /// 詳細・いいねした曲等から再生した場合だけ入る。
+    /// クイックピック／検索等はnil）。自動キャッシュの
+    /// 「保存しないプレイリスト」判定に使う。表示には
+    /// 使わないため購読対象外で、queueの変更と一緒に保つ
+    var queueSourceBrowseIDs: [String?] = []
     @Published var queueIndex: Int = 0
     @Published var shuffleOn: Bool = false
     @Published var repeatMode: Int = 0
@@ -358,6 +368,10 @@ final class MusicState {
         get { library.checkedPlaylistIDs }
         set { library.checkedPlaylistIDs = newValue }
     }
+    var knownLinkedPlaylistIDs: Set<String> {
+        get { library.knownLinkedPlaylistIDs }
+        set { library.knownLinkedPlaylistIDs = newValue }
+    }
     var libraryShelves: [MusicShelf] {
         get { library.libraryShelves }
         set { library.libraryShelves = newValue }
@@ -373,6 +387,10 @@ final class MusicState {
     var queue: [VideoItem] {
         get { queueState.queue }
         set { queueState.queue = newValue }
+    }
+    var queueSourceBrowseIDs: [String?] {
+        get { queueState.queueSourceBrowseIDs }
+        set { queueState.queueSourceBrowseIDs = newValue }
     }
     var queueIndex: Int {
         get { queueState.queueIndex }
@@ -979,6 +997,10 @@ private struct MusicViewContent: View {
         get { state.checkedPlaylistIDs }
         nonmutating set { state.checkedPlaylistIDs = newValue }
     }
+    private var knownLinkedPlaylistIDs: Set<String> {
+        get { state.knownLinkedPlaylistIDs }
+        nonmutating set { state.knownLinkedPlaylistIDs = newValue }
+    }
     private var libraryShelves: [MusicShelf] {
         get { state.libraryShelves }
         nonmutating set { state.libraryShelves = newValue }
@@ -1012,6 +1034,15 @@ private struct MusicViewContent: View {
     private var queue: [VideoItem] {
         get { state.queue }
         nonmutating set { state.queue = newValue }
+    }
+    private var queueSourceBrowseIDs: [String?] {
+        get { state.queueSourceBrowseIDs }
+        nonmutating set { state.queueSourceBrowseIDs = newValue }
+    }
+    /// 現在の曲の再生元browseID（不明ならnil）
+    private var currentQueueSourceBrowseID: String? {
+        queueSourceBrowseIDs.indices.contains(queueIndex)
+            ? queueSourceBrowseIDs[queueIndex] : nil
     }
     private var queueIndex: Int {
         get { state.queueIndex }
@@ -1987,6 +2018,14 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// 棚の再生元browseID。いいねした曲の棚だけ分かり、
+    /// 他の棚（クイックピック等）は不明として従来判定
+    private func shelfSourceBrowseID(
+        _ shelf: MusicShelf) -> String? {
+        shelf.title == "いいねした曲"
+            ? MusicCacheStore.likedBrowseID : nil
+    }
+
     /// 棚1つ分。見出しの右に、その棚の曲だけを再生／
     /// シャッフル再生するボタンを置く（曲が無い棚では出さない）。
     /// collapsibleの棚（ホームの公式棚、ライブラリの
@@ -2056,7 +2095,9 @@ private struct MusicViewContent: View {
                 Spacer()
                 if expanded, !songs.isEmpty {
                     Button {
-                        playQueue(songs, startAt: 0)
+                        playQueue(songs, startAt: 0,
+                                  sourceBrowseID:
+                                      shelfSourceBrowseID(shelf))
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 13, weight: .bold))
@@ -2071,7 +2112,9 @@ private struct MusicViewContent: View {
                             shuffleOn = true
                             playQueue(songs,
                                       startAt: Int.random(
-                                        in: 0..<songs.count))
+                                        in: 0..<songs.count),
+                                      sourceBrowseID:
+                                          shelfSourceBrowseID(shelf))
                         } label: {
                             Image(systemName: "shuffle")
                                 .foregroundColor(.white)
@@ -2089,7 +2132,9 @@ private struct MusicViewContent: View {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(items) { item in
                             shelfCard(item, in: items,
-                                      size: large ? 168 : 150)
+                                      size: large ? 168 : 150,
+                                      sourceBrowseID:
+                                          shelfSourceBrowseID(shelf))
                         }
                     }
                     .padding(.horizontal, 14)
@@ -2250,12 +2295,15 @@ private struct MusicViewContent: View {
 
     private func shelfCard(_ item: MusicItem,
                            in items: [MusicItem],
-                           size: CGFloat = 150) -> some View {
+                           size: CGFloat = 150,
+                           sourceBrowseID: String? = nil)
+        -> some View {
         // アーティストは円形アートワーク＋中央揃え（本家寄せ）
         let isArtist = item.videoID == nil
             && item.subtitle.contains("アーティスト")
         return Button {
-            open(item, siblings: items)
+            open(item, siblings: items,
+                 sourceBrowseID: sourceBrowseID)
         } label: {
             VStack(alignment: isArtist ? .center : .leading,
                    spacing: 6) {
@@ -2450,10 +2498,15 @@ private struct MusicViewContent: View {
     /// 中身確認できないログイン状態では非表示判定を適用
     /// しない（表示側に倒す）
     private var visibleMyPlaylists: [PlaylistItem] {
+        // リンクから追加した分は曲なし・中身確認不可でも
+        // 消さない（限定公開・共同制作者分を明示的に
+        // 追加したもののため）
+        let linkedIDs = LinkedPlaylists.ids
         let visible = myPlaylists.filter {
-            !isEmptyPlaylist($0)
-                && (!canHideByContentCheck
-                    || !hiddenPlaylistIDs.contains($0.id))
+            linkedIDs.contains($0.id)
+                || (!isEmptyPlaylist($0)
+                    && (!canHideByContentCheck
+                        || !hiddenPlaylistIDs.contains($0.id)))
         }
         // ライブラリで並び替えた順を優先し、順番に無い
         // 新しいプレイリストは取得順のまま後ろに付ける
@@ -2892,7 +2945,8 @@ private struct MusicViewContent: View {
                     if !tracks.isEmpty {
                         HStack(spacing: 10) {
                             Button {
-                                playQueue(tracks, startAt: 0)
+                                playQueue(tracks, startAt: 0,
+                                          sourceBrowseID: list.browseID)
                             } label: {
                                 Label(L("再生"), systemImage: "play.fill")
                                     .font(.subheadline.bold())
@@ -2906,7 +2960,8 @@ private struct MusicViewContent: View {
                                 shuffleOn = true
                                 playQueue(tracks,
                                           startAt: Int.random(
-                                            in: 0..<tracks.count))
+                                            in: 0..<tracks.count),
+                                          sourceBrowseID: list.browseID)
                             } label: {
                                 Image(systemName: "shuffle")
                                     .foregroundColor(.white)
@@ -2937,7 +2992,8 @@ private struct MusicViewContent: View {
                     LazyVStack(spacing: 0) {
                         ForEach(tracks) { item in
                             trackRow(item, siblings: tracks,
-                                         playlistID: removablePlaylistID)
+                                         playlistID: removablePlaylistID,
+                                         sourceBrowseID: list.browseID)
                         }
                     }
                     // ヘッダーと並ぶVStack内のScrollViewのため
@@ -2962,13 +3018,16 @@ private struct MusicViewContent: View {
 
     private func trackRow(_ item: MusicItem,
                           siblings: [MusicItem],
-                          playlistID: String? = nil) -> some View {
+                          playlistID: String? = nil,
+                          sourceBrowseID: String? = nil)
+        -> some View {
         let isCurrent = item.videoID != nil
             && session.currentVideo?.id == item.videoID
             && currentTrack != nil
         return HStack(spacing: 0) {
           Button {
-            open(item, siblings: siblings)
+            open(item, siblings: siblings,
+                 sourceBrowseID: sourceBrowseID)
           } label: {
             HStack(spacing: 12) {
                 CachedImage(url: artwork(item.thumbnailURL, size: 256),
@@ -4538,8 +4597,21 @@ private struct MusicViewContent: View {
             return
         }
         let currentID = queue[queueIndex].id
+        // 再生元もqueueと並行に保つ。差し込む曲の再生元は
+        // 不明（nil）で、自動キャッシュは従来判定になる
+        let removedIndices = queue.indices.filter {
+            queue[$0].id == video.id && queue[$0].id != currentID
+        }
         queue.removeAll { $0.id == video.id && $0.id != currentID }
-        queue.insert(video, at: min(queueIndex + 1, queue.count))
+        for index in removedIndices.reversed()
+        where queueSourceBrowseIDs.indices.contains(index) {
+            queueSourceBrowseIDs.remove(at: index)
+        }
+        let insertIndex = min(queueIndex + 1, queue.count)
+        queue.insert(video, at: insertIndex)
+        if queueSourceBrowseIDs.count == queue.count - 1 {
+            queueSourceBrowseIDs.insert(nil, at: insertIndex)
+        }
         showToast(L("次に再生します"))
     }
 
@@ -4550,6 +4622,9 @@ private struct MusicViewContent: View {
             return
         }
         queue.append(video)
+        if queueSourceBrowseIDs.count == queue.count - 1 {
+            queueSourceBrowseIDs.append(nil)
+        }
         showToast(L("キューに追加しました"))
     }
 
@@ -4557,6 +4632,10 @@ private struct MusicViewContent: View {
         let currentID = queue.indices.contains(queueIndex)
             ? queue[queueIndex].id : nil
         queue.remove(atOffsets: offsets)
+        if queueSourceBrowseIDs.count
+            == queue.count + offsets.count {
+            queueSourceBrowseIDs.remove(atOffsets: offsets)
+        }
         if let currentID,
            let index = queue.firstIndex(where: { $0.id == currentID }) {
             queueIndex = index
@@ -4925,12 +5004,15 @@ private struct MusicViewContent: View {
 
     // MARK: - 操作
 
-    private func open(_ item: MusicItem, siblings: [MusicItem]) {
+    private func open(_ item: MusicItem, siblings: [MusicItem],
+                      sourceBrowseID: String? = nil) {
         if item.videoID != nil {
             // 同じ棚・一覧の曲をキューにして、選んだ曲から再生
             let songs = siblings.filter { $0.videoID != nil }
             let start = songs.firstIndex { $0.id == item.id } ?? 0
-            playQueue(songs.isEmpty ? [item] : songs, startAt: start)
+            playQueue(songs.isEmpty ? [item] : songs,
+                      startAt: start,
+                      sourceBrowseID: sourceBrowseID)
         } else if let browseID = item.browseID {
             openedList = item
             openedTracks = []
@@ -5015,17 +5097,26 @@ private struct MusicViewContent: View {
             musicCache.refreshArtworkIfNeeded()
             return
         }
+        // 再生元で判定する（保存しないプレイリストから
+        // 再生した曲は保存せず、除外していないプレイリスト
+        // からなら所属記録が無くても保存する）
+        let sourceBrowseID = currentQueueSourceBrowseID
         guard let candidate = player.currentStreamCandidate,
               candidate.audioOnlyFormat,
-              musicCache.isPlaylistTrack(track.id) else { return }
+              musicCache.shouldAutoCache(
+                  videoID: track.id,
+                  sourceBrowseID: sourceBrowseID) else { return }
         cacheScheduleTask?.cancel()
         cacheScheduleTask = Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard !Task.isCancelled,
                   currentTrack?.id == track.id,
-                  player.currentVideoID == track.id else { return }
-            musicCache.cacheIfEligible(video: track,
-                                       candidate: candidate)
+                  player.currentVideoID == track.id,
+                  currentQueueSourceBrowseID == sourceBrowseID
+            else { return }
+            musicCache.cacheIfEligible(
+                video: track, candidate: candidate,
+                sourceBrowseID: sourceBrowseID)
         }
     }
 
@@ -5052,7 +5143,8 @@ private struct MusicViewContent: View {
             }
             shuffleOn = true
             playQueue(songs,
-                      startAt: Int.random(in: 0..<songs.count))
+                      startAt: Int.random(in: 0..<songs.count),
+                      sourceBrowseID: "VL\(playlist.id)")
         }
     }
 
@@ -5084,7 +5176,9 @@ private struct MusicViewContent: View {
                         tracks = cachedTracks(
                             forPlaylistBrowseID: "VL\(id)")
                     }
-                    playShortcutTracks(tracks, shuffle: shuffle)
+                    playShortcutTracks(
+                        tracks, shuffle: shuffle,
+                        sourceBrowseID: "VL\(id)")
                 }
             }
         case .playLikedSongs(let shuffle, _):
@@ -5100,7 +5194,9 @@ private struct MusicViewContent: View {
                     tracks = cachedTracks(
                         forPlaylistBrowseID: "FEmusic_liked_videos")
                 }
-                playShortcutTracks(tracks, shuffle: shuffle)
+                playShortcutTracks(
+                    tracks, shuffle: shuffle,
+                    sourceBrowseID: MusicCacheStore.likedBrowseID)
             }
         case .nextTrack:
             // 再生中でなければ捨てる（後でMusicを開いた時に
@@ -5114,7 +5210,8 @@ private struct MusicViewContent: View {
     }
 
     private func playShortcutTracks(_ tracks: [MusicItem],
-                                    shuffle: Bool) {
+                                    shuffle: Bool,
+                                    sourceBrowseID: String? = nil) {
         let songs = tracks.filter { $0.videoID != nil }
         guard !songs.isEmpty else {
             showToast(L("曲を取得できませんでした"))
@@ -5123,10 +5220,12 @@ private struct MusicViewContent: View {
         shuffleOn = shuffle
         playQueue(songs,
                   startAt: shuffle
-                      ? Int.random(in: 0..<songs.count) : 0)
+                      ? Int.random(in: 0..<songs.count) : 0,
+                  sourceBrowseID: sourceBrowseID)
     }
 
-    private func playQueue(_ items: [MusicItem], startAt: Int) {
+    private func playQueue(_ items: [MusicItem], startAt: Int,
+                           sourceBrowseID: String? = nil) {
         var videos = items.compactMap { $0.asVideoItem }
         guard videos.indices.contains(startAt) else { return }
         var start = startAt
@@ -5141,6 +5240,8 @@ private struct MusicViewContent: View {
             videos = videos.filter {
                 musicCache.fileURL(for: $0.id) != nil
             }
+            // 再生元は全曲共通のため、絞り込み後も同じ値を
+            // 並べ直すだけでよい（下のqueue代入時）
             guard !videos.isEmpty else {
                 showToast(L("オフラインではキャッシュ済みの曲だけ再生できます"))
                 return
@@ -5159,6 +5260,8 @@ private struct MusicViewContent: View {
             }
         }
         queue = videos
+        queueSourceBrowseIDs = Array(
+            repeating: sourceBrowseID, count: videos.count)
         queueIndex = start
         startCurrent()
     }
@@ -5453,6 +5556,13 @@ private struct MusicViewContent: View {
         guard !isLoadingLibrary else { return }
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
+        // 設定→その他で削除されたリンク追加分は先に消す
+        // （サーバー分が空だと下の空上書き防止で残るため）
+        let currentLinkedIDs = LinkedPlaylists.ids
+        myPlaylists.removeAll {
+            knownLinkedPlaylistIDs.contains($0.id)
+                && !currentLinkedIDs.contains($0.id)
+        }
         // 取得失敗（nil）や、既存の一覧があるのに空が返った
         // 時は既存の一覧を残す。以前は失敗も空配列で上書き
         // していたため、プル更新で一覧が消えて再度プルすると
@@ -5461,6 +5571,7 @@ private struct MusicViewContent: View {
             forceRefresh: forceRefresh),
            !fetched.isEmpty || myPlaylists.isEmpty {
             myPlaylists = fetched
+            knownLinkedPlaylistIDs = currentLinkedIDs
             // Siriが新しいプレイリスト名を認識できるよう
             // 候補一覧を取り直させる（取得結果は
             // 応答キャッシュに残っているため追加通信なし）
@@ -5522,12 +5633,17 @@ private struct MusicViewContent: View {
             return
         }
         // 件数0のプレイリストは除外用曲IDも空にする
-        for playlist in myPlaylists where isEmptyPlaylist(playlist) {
+        // （リンクから追加した分は非表示判定の対象外）
+        let linkedIDs = LinkedPlaylists.ids
+        for playlist in myPlaylists
+        where isEmptyPlaylist(playlist)
+            && !linkedIDs.contains(playlist.id) {
             ownPlaylistTrackIDs[playlist.id] = []
         }
         persistOwnPlaylistTrackIDs()
         let unchecked = myPlaylists.filter {
-            !isEmptyPlaylist($0)
+            !linkedIDs.contains($0.id)
+                && !isEmptyPlaylist($0)
                 && (forceRefresh
                     || !checkedPlaylistIDs.contains($0.id))
         }

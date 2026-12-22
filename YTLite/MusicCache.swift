@@ -14,6 +14,11 @@ import UIKit
 /// 1曲ずつ貯める（追加のplayerリクエストは出さない）。
 /// 曲行「…」からの手動追加はプレイリスト外の曲も対象で、
 /// その曲だけ解決して同じ直列キューで保存する。
+/// ストレージ管理で「保存しないプレイリスト」に指定した
+/// プレイリスト（いいねした曲を含む）から再生した曲は
+/// 自動保存しない（再生元で判定。同じ曲を除外していない
+/// プレイリストから再生すれば保存し、手動追加も保存する。
+/// 保存済みの曲は指定しても消さない）。
 /// 上限を超えたら最後に再生したのが古い順に消す。
 @MainActor
 final class MusicCacheStore: ObservableObject {
@@ -58,6 +63,11 @@ final class MusicCacheStore: ObservableObject {
         }
     }
     @Published private(set) var downloadingIDs: Set<String> = []
+    /// 自動保存しないプレイリストのID（VL接頭辞を除いた
+    /// 形。いいねした曲はFEmusic_liked_videos）。
+    /// ストレージ管理の一覧で指定し、端末に保存する
+    @Published private(set) var cacheExcludedPlaylistIDs:
+        Set<String> = []
     @Published var lastError: String?
 
     /// 取得中タスクの世代。削除・全削除で世代を進め、
@@ -117,6 +127,8 @@ final class MusicCacheStore: ObservableObject {
     private let itemsKey = "ytlite.musicCache.items"
     private let membershipsKey = "ytlite.musicCache.playlists"
     private let titlesKey = "ytlite.musicCache.playlistTitles"
+    private let excludedKey =
+        "ytlite.musicCache.excludedPlaylists"
 
     private init() {
         let defaults = UserDefaults.standard
@@ -170,6 +182,10 @@ final class MusicCacheStore: ObservableObject {
            let decoded = try? JSONDecoder().decode(
                [String: String].self, from: data) {
             playlistTitles = decoded
+        }
+        if let excluded = defaults.stringArray(
+            forKey: excludedKey) {
+            cacheExcludedPlaylistIDs = Set(excluded)
         }
         rebuildTrackIDSet()
         rebuildArtworkLookup()
@@ -311,6 +327,66 @@ final class MusicCacheStore: ObservableObject {
 
     func isPlaylistTrack(_ videoID: String) -> Bool {
         playlistTrackIDs.contains(videoID)
+    }
+
+    /// いいねした曲のbrowseID（除外指定のIDも兼ねる）
+    nonisolated static let likedBrowseID = "FEmusic_liked_videos"
+
+    /// browseID（VL…／PL…／いいねした曲）を除外指定の
+    /// IDへそろえる。開き方でVL接頭辞の有無が変わっても
+    /// 同じプレイリストとして判定するため
+    nonisolated static func canonicalPlaylistID(_ browseID: String) -> String {
+        if browseID.hasPrefix("VL"), browseID.count > 2 {
+            return String(browseID.dropFirst(2))
+        }
+        return browseID
+    }
+
+    /// プレイリスト（いいねした曲を含む）のbrowseIDか。
+    /// アルバム／アーティストは対象にしない
+    nonisolated static func isPlaylistBrowseID(_ browseID: String) -> Bool {
+        browseID.hasPrefix("VL") || browseID.hasPrefix("PL")
+            || browseID.hasPrefix("OLAK")
+            || browseID == likedBrowseID
+    }
+
+    func isCacheExcluded(browseID: String) -> Bool {
+        cacheExcludedPlaylistIDs.contains(
+            Self.canonicalPlaylistID(browseID))
+    }
+
+    /// ストレージ管理の一覧からの除外指定（保存される）
+    func setCacheExcluded(_ excluded: Bool, browseID: String) {
+        let id = Self.canonicalPlaylistID(browseID)
+        if excluded {
+            cacheExcludedPlaylistIDs.insert(id)
+        } else {
+            cacheExcludedPlaylistIDs.remove(id)
+        }
+        UserDefaults.standard.set(
+            Array(cacheExcludedPlaylistIDs).sorted(),
+            forKey: excludedKey)
+    }
+
+    /// 覚えているプレイリスト名（除外一覧で、取得でき
+    /// なかった指定済み分を表示するため）
+    func knownPlaylistTitle(browseID: String) -> String? {
+        playlistTitles[browseID]
+            ?? playlistTitles["VL" + browseID]
+    }
+
+    /// 自動保存の対象か。再生元プレイリストが分かる場合は
+    /// 再生元で判定する（除外中なら保存せず、除外して
+    /// いなければ所属記録が無くても保存する）。再生元が
+    /// 不明・プレイリスト以外（クイックピック／検索／
+    /// アルバム等）は従来通り所属記録で判定する
+    func shouldAutoCache(videoID: String,
+                         sourceBrowseID: String?) -> Bool {
+        if let sourceBrowseID,
+           Self.isPlaylistBrowseID(sourceBrowseID) {
+            return !isCacheExcluded(browseID: sourceBrowseID)
+        }
+        return isPlaylistTrack(videoID)
     }
 
     /// プレイリスト（いいねした曲を含む）に属する
@@ -459,7 +535,8 @@ final class MusicCacheStore: ObservableObject {
     /// キャッシュ取得を予約する。音声のみ形式でない候補
     /// （HLS／映像一体）は保存しない（ライブ等）。
     func cacheIfEligible(video: VideoItem,
-                         candidate: InnerTube.StreamCandidate) {
+                         candidate: InnerTube.StreamCandidate,
+                         sourceBrowseID: String? = nil) {
         // 保存済みでもアートワーク未保存・画質変更分は補う
         if isCached(video.id) {
             refreshArtworkIfNeeded()
@@ -467,7 +544,8 @@ final class MusicCacheStore: ObservableObject {
         }
         guard Settings.musicCacheEnabled,
               candidate.audioOnlyFormat,
-              isPlaylistTrack(video.id),
+              shouldAutoCache(videoID: video.id,
+                              sourceBrowseID: sourceBrowseID),
               !downloadingIDs.contains(video.id),
               downloadingIDs.count < Self.maxQueuedDownloads
         else { return }
@@ -513,7 +591,8 @@ final class MusicCacheStore: ObservableObject {
             _ = await self.download(
                 video: video, candidate: candidate, token: token,
                 generation: startGeneration,
-                itemGeneration: startItemGeneration)
+                itemGeneration: startItemGeneration,
+                autoSourceBrowseID: sourceBrowseID)
         }
     }
 
@@ -587,14 +666,26 @@ final class MusicCacheStore: ObservableObject {
         return await task.value
     }
 
+    /// autoSourceBrowseIDがnilの取得は手動追加で、
+    /// 除外指定より優先して保存する。自動取得は順番待ち・
+    /// 取得の途中で除外指定されたら保存しない
     private func download(video: VideoItem,
                           candidate: InnerTube.StreamCandidate,
                           token: UUID, generation: Int,
-                          itemGeneration: Int) async -> Bool {
+                          itemGeneration: Int,
+                          autoSourceBrowseID: String? = nil)
+        async -> Bool {
+        func isExcludedAutoSource() -> Bool {
+            guard let autoSourceBrowseID,
+                  Self.isPlaylistBrowseID(autoSourceBrowseID)
+            else { return false }
+            return isCacheExcluded(browseID: autoSourceBrowseID)
+        }
         func isCurrent() -> Bool {
             self.isCurrent(videoID: video.id, token: token,
                       generation: generation,
                       itemGeneration: itemGeneration)
+                && !isExcludedAutoSource()
         }
         // 順番待ちの間にOFF／削除されていたらやめる
         guard Settings.musicCacheEnabled, !isCached(video.id),
