@@ -42,6 +42,14 @@ enum Auth {
             + "|cookie=\(fingerprint(sapisid))"
     }
 
+    /// Cookieアカウント同一性の識別子（SAPISIDのハッシュ）。
+    /// visitorData取得・player応答保存の開始時と完了時で比べ、
+    /// アカウント切替を跨いだ値を新しいアカウント側へ
+    /// 保存しないために使う
+    static var cookieScope: String {
+        fingerprint(cookieSAPISID(in: Settings.cookies) ?? "")
+    }
+
     private static var oauthIdentity: String {
         Settings.oauthRefreshToken.isEmpty
             ? Settings.oauthAccessToken

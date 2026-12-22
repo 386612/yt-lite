@@ -15,6 +15,10 @@ enum Settings {
         "ytlite.guestVisitorData"
     private static let accountVisitorDataKey =
         "ytlite.accountVisitorData"
+    /// visitorDataの読み書きとCookie切替時の消去を直列化する。
+    /// 取得中にアカウントが変わった場合に、旧アカウントの
+    /// visitorDataが消去後に書き戻される競合を防ぐ
+    private static let visitorDataLock = NSLock()
 
     // MARK: Cookieログイン（貼り付け方式、Keychain保存）
 
@@ -27,13 +31,19 @@ enum Settings {
                 in: .whitespacesAndNewlines)
             // アカウントが変わったら（削除含む）、前アカウントに
             // 結び付いたaccountVisitorDataを持ち越さない。
-            // 同じアカウントの再取得（SAPISID同一）では残す
+            // 同じアカウントの再取得（SAPISID同一）では残す。
+            // 消去とCookie保存はvisitorData保存と同じロックで
+            // 直列化し、消去直後に旧値が書き戻されないようにする
+            visitorDataLock.lock()
             if Auth.cookieSAPISID(in: cookies)
                 != Auth.cookieSAPISID(in: trimmed) {
-                accountVisitorData = ""
+                _ = visitorDataMigration
+                UserDefaults.standard.set(
+                    "", forKey: accountVisitorDataKey)
             }
             SecureStore.setString(
                 trimmed, forKey: "ytlite.cookies")
+            visitorDataLock.unlock()
         }
     }
 
@@ -187,13 +197,17 @@ enum Settings {
     static var guestVisitorData: String {
         get {
             _ = visitorDataMigration
+            visitorDataLock.lock()
+            defer { visitorDataLock.unlock() }
             return UserDefaults.standard.string(
                 forKey: guestVisitorDataKey) ?? ""
         }
         set {
             _ = visitorDataMigration
+            visitorDataLock.lock()
             UserDefaults.standard.set(
                 newValue, forKey: guestVisitorDataKey)
+            visitorDataLock.unlock()
         }
     }
 
@@ -204,13 +218,17 @@ enum Settings {
     static var accountVisitorData: String {
         get {
             _ = visitorDataMigration
+            visitorDataLock.lock()
+            defer { visitorDataLock.unlock() }
             return UserDefaults.standard.string(
                 forKey: accountVisitorDataKey) ?? ""
         }
         set {
             _ = visitorDataMigration
+            visitorDataLock.lock()
             UserDefaults.standard.set(
                 newValue, forKey: accountVisitorDataKey)
+            visitorDataLock.unlock()
         }
     }
 
@@ -219,15 +237,30 @@ enum Settings {
     /// 取得のたびに上書きすると同一IPから大量の別visitorに
     /// 見え、bot判定やPO Tokenの束縛ずれの原因になるため、
     /// 各文脈で最初に取得した1つを使い続ける
-    static func storeVisitorDataIfEmpty(_ value: String,
-                                        account: Bool) {
+    /// expectedAccountScopeは取得開始時のAuth.cookieScope。
+    /// 取得中にアカウントが変わっていたら保存しない
+    /// （旧アカウントのvisitorDataを新アカウントへ付けない）。
+    /// 省略した呼び出しでは従来通り現在のアカウント側へ保存する
+    static func storeVisitorDataIfEmpty(
+        _ value: String, account: Bool,
+        expectedAccountScope: String? = nil) {
         guard !value.isEmpty else { return }
+        _ = visitorDataMigration
+        visitorDataLock.lock()
+        defer { visitorDataLock.unlock() }
+        let defaults = UserDefaults.standard
         if account {
-            if accountVisitorData.isEmpty {
-                accountVisitorData = value
+            if let expectedAccountScope,
+               Auth.cookieScope != expectedAccountScope {
+                return
             }
-        } else if guestVisitorData.isEmpty {
-            guestVisitorData = value
+            if (defaults.string(forKey: accountVisitorDataKey)
+                ?? "").isEmpty {
+                defaults.set(value, forKey: accountVisitorDataKey)
+            }
+        } else if (defaults.string(forKey: guestVisitorDataKey)
+                   ?? "").isEmpty {
+            defaults.set(value, forKey: guestVisitorDataKey)
         }
     }
 

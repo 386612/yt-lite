@@ -207,6 +207,21 @@ final class PlayerController: ObservableObject {
     private var vp9Failed = false
     /// HDR合成アイテム構築の世代（古い構築結果を捨てるため）
     private var hdrBuildGeneration = 0
+    private var hdrBuildTask: Task<Void, Never>? = nil
+    private var hdrBuildTimeoutTask: Task<Void, Never>? = nil
+    /// 合成アイテム構築中か（統計で旧アイテムの実トラックと
+    /// 新候補の経路を混ぜないため）
+    private var isBuildingComposition = false
+    /// 候補試行の世代。画質／HDR切替で同じloadGenerationのまま
+    /// 候補列を作り直すため、旧候補のKVO・タイムアウト・readyが
+    /// 新候補を進めないようattempt単位で照合する
+    private var attemptGeneration = 0
+    /// 全候補が失敗したか。再読み込みで失効候補を繰り返さず
+    /// 解決からやり直す判定に使う
+    private var allAttemptsFailed = false
+    private var candidatesResolvedAt: Date? = nil
+    private var boosting = false
+    private var boostWasPlaying = false
     /// HDR先読み制限用に再生位置をローダー側へ渡す箱。
     /// HDR経路は映像+音声のプログレッシブ取得で、
     /// preferredForwardBufferDurationを指定しても
@@ -293,6 +308,20 @@ final class PlayerController: ObservableObject {
     /// 形になる（実機報告）。アイテム生存中は保持する
     private var compositionSourceAssets: [AVURLAsset] = []
     private var lastLoaderStatus: String = ""
+    /// lastLoaderStatusがどの候補の取得状態か。動画・候補を
+    /// またいで前候補のHTTP状態を現在候補のものとして出さない
+    private var lastLoaderStatusCandidateURL: URL? = nil
+    private func loaderStatus(
+        for attempt: (candidate: InnerTube.StreamCandidate,
+                      proxied: Bool)) -> String {
+        lastLoaderStatusCandidateURL == attempt.candidate.url
+            ? lastLoaderStatus : ""
+    }
+    private var currentLoaderStatus: String {
+        guard let candidate = currentStreamCandidate else { return "" }
+        return lastLoaderStatusCandidateURL == candidate.url
+            ? lastLoaderStatus : ""
+    }
     /// 合成候補（HDR／SDR高画質）が失敗した時の理由と
     /// 取得状態。HLSへ落ちた後はlastLoaderStatusが
     /// HLS側のHTTP 200等で上書きされ、統計を見ても
@@ -360,6 +389,13 @@ final class PlayerController: ObservableObject {
     private var standbyAttempts:
         [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
     private var standbyStatusObservation: NSKeyValueObservation?
+    private var standbyCreatedAt: Date? = nil
+    private var standbyLoginScope: String? = nil
+    private var standbyIsFresh: Bool {
+        guard let standbyCreatedAt else { return false }
+        return Date().timeIntervalSince(standbyCreatedAt) < 600
+            && standbyLoginScope == Auth.loginScope
+    }
     /// 準備完了／失敗の処理を済ませたアイテム（待機から引き継いだ
     /// アイテムは既にreadyで、KVOと手動処理が二重に走り得るため）
     private weak var readyHandledItem: AVPlayerItem?
@@ -409,7 +445,7 @@ final class PlayerController: ObservableObject {
         let key = Self.prefetchKey(videoID: videoID,
                                    audioOnly: audioOnly)
         if standby, !audioOnly {
-            if standbyVideoID == videoID { return }
+            if standbyVideoID == videoID, standbyIsFresh { return }
             // 前の待機はもう次ではないので捨てる
             clearStandby()
             // 解決済みならplayerリクエスト無しで待機アイテムを作れる
@@ -488,13 +524,16 @@ final class PlayerController: ObservableObject {
         clearStandby()
         // 取得経路の試行順はloadと同じ（直接→中継）。
         // 待機では先頭だけ試し、失敗時の切替は引き継ぎ後に行う
+        // 中継優先の間も直接取得を受け皿として残す
+        // （待機で試すのは先頭だけ、引継ぎ後の失敗切替で使う）
         let attempts: [(candidate: InnerTube.StreamCandidate,
-                        proxied: Bool)] = Self.directBlocked
-            ? resolution.candidates.map { ($0, true) }
-            : resolution.candidates.flatMap {
+                        proxied: Bool)] =
+            resolution.candidates.flatMap {
                 candidate -> [(candidate: InnerTube.StreamCandidate,
                                proxied: Bool)] in
-                [(candidate, false), (candidate, true)]
+                Self.directBlocked
+                    ? [(candidate, true), (candidate, false)]
+                    : [(candidate, false), (candidate, true)]
             }
         guard let attempt = attempts.first else { return }
         let (item, loader) = makeItem(attempt: attempt, initial: true)
@@ -504,6 +543,8 @@ final class PlayerController: ObservableObject {
         standbyLoader = loader
         standbyResolution = resolution
         standbyAttempts = attempts
+        standbyCreatedAt = Date()
+        standbyLoginScope = Auth.loginScope
         standbyStatusObservation = item.observe(
             \.status, options: [.new]
         ) { [weak self] item, _ in
@@ -545,6 +586,29 @@ final class PlayerController: ObservableObject {
         standbyAttempts = []
         standbyVideoID = nil
         standbyReady = false
+        standbyCreatedAt = nil
+        standbyLoginScope = nil
+    }
+
+    /// 合成構築とそのタイムアウトを止める。構築側の取得が
+    /// フォールバック再生と帯域を取り合わないようにする
+    private func cancelCompositionBuild() {
+        hdrBuildTask?.cancel()
+        hdrBuildTask = nil
+        hdrBuildTimeoutTask?.cancel()
+        hdrBuildTimeoutTask = nil
+        isBuildingComposition = false
+        hdrBuildGeneration += 1
+    }
+
+    /// attempt指定だけでなく、VP9絞り込み・合成・HDR variant
+    /// 除外で強制的にプロキシ経由になる場合も中継として扱う
+    private func effectiveProxied(
+        _ attempt: (candidate: InnerTube.StreamCandidate,
+                    proxied: Bool)) -> Bool {
+        attempt.proxied || attempt.candidate.isVP9HLS
+            || attempt.candidate.hdrHeight != nil
+            || excludesHDRVariants(attempt.candidate)
     }
 
     /// HDRオフ時に従来HLSマスターからHDR variantを外す
@@ -599,9 +663,12 @@ final class PlayerController: ObservableObject {
                 attempt.candidate.hdrHeight == nil
                 && (attempt.candidate.url.path.contains("manifest")
                     || attempt.candidate.url.pathExtension == "m3u8")
+            let candidateURL = attempt.candidate.url
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
-                    self?.lastLoaderStatus = status
+                    guard let self else { return }
+                    self.lastLoaderStatus = status
+                    self.lastLoaderStatusCandidateURL = candidateURL
                 }
             }
             loader = proxyLoader
@@ -762,12 +829,14 @@ final class PlayerController: ObservableObject {
         // 映像・音声のトラック取得は並行に走らせる。
         // 直列だと2160p等の合成構築だけで数秒かかり、
         // 準備タイムアウトでHLS（1080p止まり）へ落ち得る
+        guard !Task.isCancelled else { return nil }
         async let videoTracks: [AVAssetTrack] = videoAsset
             .loadTracks(withMediaType: .video)
         async let audioTracks: [AVAssetTrack] = audioAsset
             .loadTracks(withMediaType: .audio)
         guard let videoTrack = (try? await videoTracks)?.first,
-              let audioTrack = (try? await audioTracks)?.first
+              let audioTrack = (try? await audioTracks)?.first,
+              !Task.isCancelled
         else { return nil }
         // 断片化MP4は長さを約2倍に誤認することがあるため、
         // 形式側の実長（approxDurationMs）があればそれを優先する
@@ -778,6 +847,7 @@ final class PlayerController: ObservableObject {
             .load(.duration)
         let videoDuration = (try? await videoDurationValue) ?? .zero
         let audioDuration = (try? await audioDurationValue) ?? .zero
+        guard !Task.isCancelled else { return nil }
         var seconds = expected
         if seconds > 0 {
             // 実長表記がトラック長を僅かに超えると合成が
@@ -1150,19 +1220,21 @@ final class PlayerController: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         flushWatchHistory()
-        if audioOnly {
-            // Musicは曲切替で画面が先に次の曲へ変わる。
-            // 解決（bot判定等で失敗し得る）が終わるまで
-            // 前の曲のアイテムを残すと、次の曲の画面で
-            // 前の曲が流れ続けるため、読み込み開始時点で
-            // 前の再生を止めてアイテムを外す。失敗時は
-            // そのまま無音でエラー表示になる
-            player.pause()
-            player.replaceCurrentItem(with: nil)
-            statusObservation?.invalidate()
-            statusObservation = nil
-            isPlaying = false
-        }
+        // 画面が先に次の動画／曲へ変わるため、解決が終わるまで
+        // 前のアイテムを残すと新画面で旧動画が流れ、位置監視が
+        // 新動画の視聴として履歴まで送り得る。通常・Shorts・
+        // Musicとも読み込み開始時点で止めて外す。待機アイテムは
+        // 別プレーヤー側にあるため引継ぎ経路は壊れない
+        cancelCompositionBuild()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        statusObservation?.invalidate()
+        statusObservation = nil
+        isPlaying = false
+        boosting = false
+        boostWasPlaying = false
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -1199,7 +1271,10 @@ final class PlayerController: ObservableObject {
         compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
-        hdrBuildGeneration += 1
+        lastLoaderStatus = ""
+        lastLoaderStatusCandidateURL = nil
+        allAttemptsFailed = false
+        candidatesResolvedAt = nil
         extraStreamLoaders = []
         compositionSourceAssets = []
         hdrPlayheadBox = nil
@@ -1226,7 +1301,7 @@ final class PlayerController: ObservableObject {
         let generation = loadGeneration
         // 次の動画として読み込み済みなら、解決も読み込みも
         // やり直さず待機アイテムを引き継いでそのまま再生する
-        if !audioOnly, standbyVideoID == videoID,
+        if !audioOnly, standbyVideoID == videoID, standbyIsFresh,
            let item = standbyItem, let resolution = standbyResolution,
            let attempt = standbyAttempts.first {
             candidates = resolution.candidates
@@ -1248,7 +1323,8 @@ final class PlayerController: ObservableObject {
             hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
             tracking = resolution.tracking
             trackingCPN = InnerTube.makeCPN()
-            currentAttemptProxied = attempt.proxied
+            candidatesResolvedAt = standbyCreatedAt
+            currentAttemptProxied = effectiveProxied(attempt)
             currentStreamCandidate = attempt.candidate
             self.expectedDuration = attempt.candidate.audioOnlyFormat
                 ? (attempt.candidate.expectedDuration
@@ -1275,8 +1351,11 @@ final class PlayerController: ObservableObject {
             standbyAttempts = []
             standbyVideoID = nil
             standbyReady = false
+            standbyCreatedAt = nil
+            standbyLoginScope = nil
             duration = correctedDuration(item.duration.seconds)
             isLoading = freshItem.status != .readyToPlay
+            attemptGeneration += 1
             attach(item: freshItem, attempt: attempt,
                    autoplay: autoplay, generation: generation)
             startSideTasks(resolution: resolution, videoID: videoID,
@@ -1338,12 +1417,17 @@ final class PlayerController: ObservableObject {
             guard !urls.isEmpty else {
                 isLoading = false
                 isPlaying = false
+                wantsToPlay = false
+                allAttemptsFailed = true
+                compositionStallTask?.cancel()
+                compositionStallTask = nil
                 let error = resolution.error ?? InnerTube.ResolveError.noStream
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
                 return
             }
             candidates = urls
+            candidatesResolvedAt = Date()
             hdrCandidates = resolution.hdrCandidates
             sdrHighCandidates = resolution.sdrHighCandidates
             hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
@@ -1414,13 +1498,19 @@ final class PlayerController: ObservableObject {
         guard candidateIndex < attempts.count else {
             isLoading = false
             isBuffering = false
+            isPlaying = false
+            wantsToPlay = false
+            allAttemptsFailed = true
+            compositionStallTask?.cancel()
+            compositionStallTask = nil
             if errorMessage == nil {
                 errorMessage = L("再生できませんでした（ストリーム取得は成功、再生開始に失敗）")
             }
             return
         }
+        attemptGeneration += 1
         let attempt = attempts[candidateIndex]
-        currentAttemptProxied = attempt.proxied
+        currentAttemptProxied = effectiveProxied(attempt)
         currentStreamCandidate = attempt.candidate
         // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
         // 候補側で実長が取れなければ曲情報側の値を使う
@@ -1450,19 +1540,27 @@ final class PlayerController: ObservableObject {
             // アイテムを止めておく（切替前の画が流れ続けない）
             player.pause()
             isLoading = true
+            isBuildingComposition = true
             hdrBuildGeneration += 1
             let buildGeneration = hdrBuildGeneration
             let attemptIndex = candidateIndex
-            Task { [weak self] in
+            let currentAttemptGeneration = attemptGeneration
+            hdrBuildTask?.cancel()
+            hdrBuildTask = Task { [weak self] in
                 let built = await self?.makeHDRItem(attempt: attempt)
-                guard let self,
+                guard let self, !Task.isCancelled,
                       buildGeneration == self.hdrBuildGeneration,
                       generation == self.loadGeneration,
+                      currentAttemptGeneration == self.attemptGeneration,
                       attemptIndex == self.candidateIndex else { return }
                 // 構築が終わったら下の構築タイムアウトを無効化する。
                 // 以前はcurrentItemのstatusで判定していたが、
                 // 切替中は旧アイテム（readyToPlay）が残っているため
                 // タイムアウトが永遠に発火しなかった
+                self.hdrBuildTimeoutTask?.cancel()
+                self.hdrBuildTimeoutTask = nil
+                self.hdrBuildTask = nil
+                self.isBuildingComposition = false
                 self.hdrBuildGeneration += 1
                 if let (item, loaders, playheadBox, sourceAssets) = built {
                     self.streamLoader = loaders.first
@@ -1481,13 +1579,20 @@ final class PlayerController: ObservableObject {
             // 構築が詰まったら次の候補へ（中継→SDR）。
             // 2160p合成はトラック取得だけでも時間がかかるため
             // 12秒まで待つ（短いとHLSの1080pへ落ちてしまう）
-            Task { [weak self] in
+            hdrBuildTimeoutTask?.cancel()
+            hdrBuildTimeoutTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
-                guard let self,
+                guard let self, !Task.isCancelled,
                       buildGeneration == self.hdrBuildGeneration,
                       generation == self.loadGeneration,
+                      currentAttemptGeneration == self.attemptGeneration,
                       attemptIndex == self.candidateIndex
                 else { return }
+                // 構築取得自体も止めてからフォールバックする
+                self.hdrBuildTask?.cancel()
+                self.hdrBuildTask = nil
+                self.hdrBuildTimeoutTask = nil
+                self.isBuildingComposition = false
                 self.hdrBuildGeneration += 1
                 self.advanceAfterFailure(
                     attempt: attempt, autoplay: autoplay,
@@ -1514,6 +1619,9 @@ final class PlayerController: ObservableObject {
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int, reason: String = "",
         diagnostic: String = "") {
+        cancelCompositionBuild()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
         // 診断（短縮済みerrorComment）は失敗理由の一部として
         // 統計「取得状態」に残す。どのURL種別で失敗したかを
         // 次候補で再生できた後でも切り分けられるようにする
@@ -1525,12 +1633,12 @@ final class PlayerController: ObservableObject {
         }
         if attempt.candidate.hdrHeight != nil {
             compositionFailureStatus =
-                [failureReason, lastLoaderStatus]
+                [failureReason, loaderStatus(for: attempt)]
                 .filter { !$0.isEmpty }
                 .joined(separator: " / ")
         } else if attempt.candidate.isVP9HLS {
             vp9FailureStatus =
-                [failureReason, lastLoaderStatus]
+                [failureReason, loaderStatus(for: attempt)]
                 .filter { !$0.isEmpty }
                 .joined(separator: " / ")
         }
@@ -1583,6 +1691,9 @@ final class PlayerController: ObservableObject {
         } else {
             isLoading = false
             isBuffering = false
+            isPlaying = false
+            wantsToPlay = false
+            allAttemptsFailed = true
             if errorMessage == nil {
                 errorMessage = L("再生できませんでした")
                     + L("（ストリーム取得は成功、再生開始に失敗）")
@@ -1597,10 +1708,14 @@ final class PlayerController: ObservableObject {
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int) {
+        let currentAttemptGeneration = attemptGeneration
+        let attemptIndex = candidateIndex
         statusObservation?.invalidate()
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, generation == self.loadGeneration,
+                      currentAttemptGeneration == self.attemptGeneration,
+                      attemptIndex == self.candidateIndex,
                       item === self.player.currentItem else { return }
                 switch item.status {
                 case .readyToPlay:
@@ -1635,20 +1750,14 @@ final class PlayerController: ObservableObject {
         // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
         // 最初の読み込みなら表示しない（refreshBuffering側で判定）
         refreshBuffering()
-        // VP9 HLSも、readyになってもデコードできず位置が
-        // 進まない形があり得るため同じ監視を付ける
-        // （取得量での真っ暗判定は合成経路だけ。HLSは
-        // 先読みキャッシュから渡される分が取得量に
-        // 数えられず、正常再生を落とし得るため）
-        if attempt.candidate.hdrHeight != nil
-            || attempt.candidate.isVP9HLS {
-            startCompositionStallWatchdog(
-                item: item, attempt: attempt,
-                autoplay: autoplay, generation: generation)
-        } else {
-            compositionStallTask?.cancel()
-            compositionStallTask = nil
-        }
+        // 通常HLS・プログレッシブ・Music音声も、ready後に
+        // 位置が進まないまま止まる形があるため全候補に
+        // 無進捗監視を付ける（取得量での真っ暗判定は合成だけ。
+        // 一時停止・シーク中は監視側で数えない。最後の候補は
+        // 落とさず再開試行だけ続ける）
+        startCompositionStallWatchdog(
+            item: item, attempt: attempt,
+            autoplay: autoplay, generation: generation)
         // 一定時間 readyToPlay にならなければ次の候補を試す。
         // 直接取得は失敗（403等）なら即failedになる想定だが、
         // 応答が返らない形で詰まると切替が遅れるため、
@@ -1669,6 +1778,8 @@ final class PlayerController: ObservableObject {
                         : (attempt.proxied
                             ? 4_000_000_000 : 2_500_000_000)))
             guard generation == loadGeneration,
+                  currentAttemptGeneration == attemptGeneration,
+                  attemptIndex == candidateIndex,
                   item === player.currentItem,
                   item.status != .readyToPlay,
                   candidateIndex + 1 < attempts.count else { return }
@@ -1682,19 +1793,25 @@ final class PlayerController: ObservableObject {
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         generation: Int) {
-        guard readyHandledItem !== item else { return }
+        guard generation == loadGeneration,
+              item === player.currentItem,
+              attempts.indices.contains(candidateIndex),
+              attempts[candidateIndex].candidate.url
+                == attempt.candidate.url,
+              readyHandledItem !== item else { return }
         readyHandledItem = item
         isLoading = false
         readyAt = Date()
-        if !attempt.proxied, attempt.candidate.hdrHeight == nil {
-            // 直接取得が通ったので中継優先の記憶を消す
-            // （合成候補は常にローダー経由なので対象外）
+        if !effectiveProxied(attempt) {
+            // 直接取得が通ったので中継優先の記憶を消す。
+            // VP9絞り込み・合成・HDR variant除外の強制プロキシ
+            // 成功は直接取得成功として覚えない
             Self.directBlockedUntil = .distantPast
         }
         Settings.playbackDebug = String(
             format: L("タップ→準備完了 %.2f秒（%@）/ 解決: %@"),
             Date().timeIntervalSince(loadStartedAt),
-            attempt.proxied ? L("中継") : L("直接"),
+            effectiveProxied(attempt) ? L("中継") : L("直接"),
             resolveTiming)
         errorMessage = nil
         if pendingResumeTime > 0 {
@@ -1714,10 +1831,12 @@ final class PlayerController: ObservableObject {
         // 高variantへの切替が初回表示前に走り、取得済みの
         // 低variantセグメントを捨てて取り直しになり得る
         uncapTask?.cancel()
+        let currentAttemptGeneration = attemptGeneration
         uncapTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let self, !Task.isCancelled,
                   generation == self.loadGeneration,
+                  currentAttemptGeneration == self.attemptGeneration,
                   item === self.player.currentItem else { return }
             if self.selectedQualityHeight == nil {
                 item.preferredPeakBitRate = 0
@@ -1921,7 +2040,12 @@ final class PlayerController: ObservableObject {
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int) {
-        guard failedHandledItem !== item else { return }
+        guard generation == loadGeneration,
+              item === player.currentItem,
+              attempts.indices.contains(candidateIndex),
+              attempts[candidateIndex].candidate.url
+                == attempt.candidate.url,
+              failedHandledItem !== item else { return }
         failedHandledItem = item
         // 失敗したURL種別の切り分け用（無ければ従来表示のまま）
         let diagnostic = Self.sanitizedErrorComment(
@@ -1948,12 +2072,18 @@ final class PlayerController: ObservableObject {
             }
             isLoading = false
             isBuffering = false
+            isPlaying = false
+            wantsToPlay = false
+            allAttemptsFailed = true
+            compositionStallTask?.cancel()
+            compositionStallTask = nil
             let nsError = item.error as NSError?
+            let status = loaderStatus(for: attempt)
             errorMessage = L("再生エラー: ")
                 + (item.error?.localizedDescription ?? L("不明"))
                 + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
-                + (lastLoaderStatus.isEmpty
-                   ? "" : Lf(" / 取得: %@", "\(lastLoaderStatus)"))
+                + (status.isEmpty
+                   ? "" : Lf(" / 取得: %@", "\(status)"))
                 + (diagnostic.map {
                     Lf(" / 詳細: %@", "\($0)")
                 } ?? "")
@@ -1973,6 +2103,7 @@ final class PlayerController: ObservableObject {
         autoplay: Bool, generation: Int) {
         compositionStallTask?.cancel()
         let attemptIndex = candidateIndex
+        let currentAttemptGeneration = attemptGeneration
         // 真っ暗・無音検知の起点はアイテムを付けた時点。
         // 位置が進み始めてから起点を取ると、その時点で
         // 先読み分（30秒）を取り終えており、その後の
@@ -2002,6 +2133,7 @@ final class PlayerController: ObservableObject {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard let self, !Task.isCancelled,
                       generation == self.loadGeneration,
+                      currentAttemptGeneration == self.attemptGeneration,
                       attemptIndex == self.candidateIndex,
                       item === self.player.currentItem
                 else { return }
@@ -2018,6 +2150,14 @@ final class PlayerController: ObservableObject {
                 else {
                     lastPosition = position.isFinite ? position : nil
                     lastAdvanceAt = now
+                    continue
+                }
+                // Shortsのループ等で位置が頭へ戻ったら数え直す
+                // （戻った後の再生を無進捗と誤判定しない）
+                if let last = lastPosition, position < last - 1 {
+                    lastPosition = position
+                    lastAdvanceAt = now
+                    advancingSince = nil
                     continue
                 }
                 if let last = lastPosition,
@@ -2121,8 +2261,9 @@ final class PlayerController: ObservableObject {
         -> InnerTube.StreamCandidate? {
         guard hdrEnabled, hdrAvailable, !hdrFailed else { return nil }
         let cap = selectedQualityHeight ?? 1080
+        // 上限以下が無ければ合成を使わない（選択画質・自動上限を
+        // 超える固定画質で再生しない）
         return hdrCandidates.first { ($0.hdrHeight ?? 0) <= cap }
-            ?? hdrCandidates.last
     }
 
     /// 選択画質（1080p超）に合うSDR高画質候補。指定画質以下で
@@ -2247,6 +2388,12 @@ final class PlayerController: ObservableObject {
         sdrHighFailed = false
         guard hdrAvailable, !candidates.isEmpty else { return }
         if currentTime > 1 { pendingResumeTime = currentTime }
+        cancelCompositionBuild()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        allAttemptsFailed = false
         attempts = buildAttempts()
         candidateIndex = 0
         ended = false
@@ -2291,6 +2438,12 @@ final class PlayerController: ObservableObject {
                != compositionActiveHeight || vp9NeedsRebuild),
            !candidates.isEmpty {
             if currentTime > 1 { pendingResumeTime = currentTime }
+            cancelCompositionBuild()
+            compositionStallTask?.cancel()
+            compositionStallTask = nil
+            statusObservation?.invalidate()
+            statusObservation = nil
+            allAttemptsFailed = false
             attempts = buildAttempts()
             candidateIndex = 0
             ended = false
@@ -2311,8 +2464,9 @@ final class PlayerController: ObservableObject {
     /// 現在の動画を再読み込みする。再生位置・再生／一時停止・
     /// 画質・HDR・字幕・チャプターは保持し、バッファは捨てて
     /// アイテムから作り直す。終了済みの場合は頭から再生する。
-    /// 候補が解決済みなら追加のplayerリクエストは出さず、
-    /// 解決自体が失敗して候補が無い時だけ解決からやり直す
+    /// 通常は解決済み候補を使い追加のplayerリクエストを出さない。
+    /// 全候補失敗後、またはエラー中で候補が10分を超えた時だけ
+    /// 失効候補を繰り返さず解決からやり直す
     func reloadCurrentPlayback() {
         guard let videoID = currentVideoID else { return }
         let position = ended ? 0 : max(currentTime, 0)
@@ -2334,7 +2488,12 @@ final class PlayerController: ObservableObject {
             currentTime = position
             return
         }
-        if !candidates.isEmpty {
+        let candidateExpired = candidatesResolvedAt.map {
+            Date().timeIntervalSince($0) >= 600
+        } ?? false
+        let needsResolveAgain = allAttemptsFailed
+            || (errorMessage != nil && candidateExpired)
+        if !candidates.isEmpty, !needsResolveAgain {
             // 解決済み候補でアイテムだけ作り直す。旧アイテムを
             // 外した時点でそのバッファは捨てられ、マニフェスト・
             // セグメントを取り直す。HDR／SDR高画質の失敗記憶も
@@ -2355,7 +2514,9 @@ final class PlayerController: ObservableObject {
             wantsToPlay = shouldPlay
             seekResumeTask?.cancel()
             seekResumeTask = nil
-            hdrBuildGeneration += 1
+            cancelCompositionBuild()
+            compositionStallTask?.cancel()
+            compositionStallTask = nil
             statusObservation?.invalidate()
             statusObservation = nil
             player.pause()
@@ -2383,6 +2544,9 @@ final class PlayerController: ObservableObject {
         reloadResumeTime = position > 0 ? position : nil
         captionRestorePending = true
         captionRestoreID = selectedCaptionID
+        cancelCompositionBuild()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         player.pause()
@@ -2538,9 +2702,20 @@ final class PlayerController: ObservableObject {
         // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
         loadGeneration += 1
+        let generation = loadGeneration
         loadTask?.cancel()
         loadTask = nil
         prefetchTask?.cancel()
+        cancelCompositionBuild()
+        compositionStallTask?.cancel()
+        compositionStallTask = nil
+        seekResumeTask?.cancel()
+        seekResumeTask = nil
+        seekGeneration += 1
+        pendingSeekTarget = nil
+        pendingResumeTime = 0
+        boosting = false
+        boostWasPlaying = false
         clearStandby()
         currentVideoID = videoID
         currentAudioOnly = audioOnly
@@ -2550,7 +2725,16 @@ final class PlayerController: ObservableObject {
         attempts = []
         candidateIndex = 0
         statusObservation?.invalidate()
+        statusObservation = nil
         streamLoader = nil
+        currentAttemptProxied = false
+        allAttemptsFailed = false
+        candidatesResolvedAt = nil
+        lastLoaderStatus = ""
+        lastLoaderStatusCandidateURL = nil
+        // ローカルファイルに開始画質制限・前動画の固定画質は
+        // 掛けない（ファイル自体の画質で再生する）
+        selectedQualityHeight = nil
         chapters = []
         sponsorSegments = []
         qualities = []
@@ -2567,7 +2751,6 @@ final class PlayerController: ObservableObject {
         compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
-        hdrBuildGeneration += 1
         extraStreamLoaders = []
         compositionSourceAssets = []
         hdrPlayheadBox = nil
@@ -2584,11 +2767,12 @@ final class PlayerController: ObservableObject {
         firstFrameRecorded = false
         playbackStarted = false
         uncapTask?.cancel()
-        isLoading = false
+        isLoading = true
         isBuffering = false
         errorMessage = nil
         ended = false
         currentTime = 0
+        bufferedFraction = 0
         // キャッシュした音声のみ形式も長さ2倍誤認があり得る。
         // 曲情報の実長を渡し、表示・終端補正に使う
         // （終端を切るのは誤認を確認した時だけ。位置監視側）
@@ -2596,15 +2780,63 @@ final class PlayerController: ObservableObject {
         pendingExpectedDuration = 0
         duration = self.expectedDuration
         let item = AVPlayerItem(url: url)
-        applyQuality(to: item)
+        item.preferredMaximumResolution = .zero
+        item.preferredPeakBitRate = 0
+        // ファイル欠損・破損・非対応形式を黒画面／無音のままに
+        // せず、失敗をエラーとして出す
+        statusObservation = item.observe(\.status, options: [.new]) {
+            [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, generation == self.loadGeneration,
+                      item === self.player.currentItem else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.isLoading = false
+                    self.readyAt = Date()
+                    if self.wantsToPlay, self.player.rate == 0 {
+                        self.play()
+                    }
+                case .failed:
+                    self.isLoading = false
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.wantsToPlay = false
+                    self.allAttemptsFailed = true
+                    let nsError = item.error as NSError?
+                    self.errorMessage = L("再生エラー: ")
+                        + (item.error?.localizedDescription
+                           ?? L("不明"))
+                        + (nsError.map {
+                            " (\($0.domain) \($0.code))"
+                        } ?? "")
+                default:
+                    break
+                }
+            }
+        }
         player.replaceCurrentItem(with: item)
         if audioOnly {
             WaveformAnalyzer.shared.itemChanged(item)
+        }
+        if item.status == .failed {
+            isLoading = false
+            isPlaying = false
+            wantsToPlay = false
+            allAttemptsFailed = true
+            errorMessage = L("再生エラー: ")
+                + (item.error?.localizedDescription ?? L("不明"))
+            return
+        }
+        if item.status == .readyToPlay {
+            isLoading = false
+            readyAt = Date()
         }
         play()
     }
 
     func play() {
+        boosting = false
+        boostWasPlaying = false
         wantsToPlay = true
         // 音声セッションは再生開始時に有効化する（起動時に有効化すると
         // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）
@@ -2620,6 +2852,9 @@ final class PlayerController: ObservableObject {
     }
 
     func pause() {
+        boosting = false
+        boostWasPlaying = false
+        effectiveRate = rate
         wantsToPlay = false
         hdrPlayheadBox?.wantsToPlay = false
         seekResumeTask?.cancel()
@@ -2635,11 +2870,27 @@ final class PlayerController: ObservableObject {
     /// 弾幕の補間が実速度に追従できるようにする
     func setBoosting(_ on: Bool) {
         if on {
+            // 一時停止中は長押しで再生を始めない
+            guard wantsToPlay, !ended,
+                  player.currentItem != nil else { return }
+            boosting = true
+            boostWasPlaying = true
             player.rate = 2.0
             effectiveRate = 2.0
-        } else if isPlaying {
-            player.rate = rate
+            isPlaying = true
+        } else if boosting {
+            let restorePlaying = boostWasPlaying && wantsToPlay
+                && !ended
+            boosting = false
+            boostWasPlaying = false
             effectiveRate = rate
+            if restorePlaying {
+                player.rate = rate
+                isPlaying = true
+            } else {
+                player.pause()
+                isPlaying = false
+            }
         }
     }
 
@@ -2998,12 +3249,18 @@ final class PlayerController: ObservableObject {
             || excludesHDRVariants(candidate)
         return "\(source) → \(format)・"
             + (proxied ? L("中継") : L("直接"))
+            + (isBuildingComposition
+                ? "（" + L("構築中") + "）" : "")
     }
 
     /// 取得できる範囲の再生統計。表示中だけ1秒ごとに呼ばれる想定で、
     /// 常時監視はしない（負荷を増やさない）
     func playbackStats() -> [PlaybackStat] {
-        refreshHDRActiveHeightWithActualTrack()
+        // 合成構築中は旧アイテムが残るため、その実トラックで
+        // 新候補のHDR状態を上書きしない
+        if !isBuildingComposition {
+            refreshHDRActiveHeightWithActualTrack()
+        }
         var rows: [PlaybackStat] = []
         func add(_ label: String, _ value: String?) {
             if let value, !value.isEmpty {
@@ -3052,7 +3309,8 @@ final class PlayerController: ObservableObject {
         // 候補種別ではなく実際の映像トラックでも判定する
         // （従来HLSがVP9 HDR variantを掴んでいる場合に
         // 「オフ（SDR経路）」と食い違わないように）
-        let actualTrack = actualVideoTrackInfo
+        let actualTrack = isBuildingComposition
+            ? nil : actualVideoTrackInfo
         let actualHDRHeight = actualTrack?.isHDR == true
             ? (actualTrack?.height ?? hdrActiveHeight) : nil
         add(L("HDR再生"),
@@ -3109,7 +3367,7 @@ final class PlayerController: ObservableObject {
         ].compactMap { $0 }
         let fetchStatus = !failureStatuses.isEmpty
             ? failureStatuses.joined(separator: " / ")
-            : lastLoaderStatus
+            : currentLoaderStatus
         add(L("取得状態"),
             lastFailureDiagnostic.isEmpty
                 || fetchStatus.contains(lastFailureDiagnostic)
@@ -3121,12 +3379,19 @@ final class PlayerController: ObservableObject {
         // 付いていないと先頭約60秒分しか取れず403に
         // なることがある（VM実測）。付与有無と設定を
         // 統計で見分けられるようにする
-        add("PO Token",
-            (currentStreamCandidate?.gvsPoToken != nil
-                ? L("付与あり") : L("付与なし"))
-            + (Settings.poTokenEnabled
-                ? L("（設定オン）") : L("（設定オフ）")))
-        guard let item = player.currentItem else { return rows }
+        if currentFileURL != nil {
+            add("PO Token", L("対象外（ローカル）"))
+        } else {
+            add("PO Token",
+                (currentStreamCandidate?.gvsPoToken != nil
+                    ? L("付与あり") : L("付与なし"))
+                + (Settings.poTokenEnabled
+                    ? L("（設定オン）") : L("（設定オフ）")))
+        }
+        // 合成構築中は旧アイテムの解像度・トラック・エラー情報を
+        // 新候補の統計として並べない
+        guard !isBuildingComposition,
+              let item = player.currentItem else { return rows }
         let size = item.presentationSize
         if size.width > 0, size.height > 0 {
             add(L("解像度"), "\(Int(size.width.rounded()))×"
@@ -3302,6 +3567,7 @@ final class PlayerController: ObservableObject {
         prefetchTask?.cancel()
         compositionStallTask?.cancel()
         compositionStallTask = nil
+        cancelCompositionBuild()
         clearStandby()
         statusObservation?.invalidate()
         statusObservation = nil
@@ -3317,7 +3583,12 @@ final class PlayerController: ObservableObject {
         compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
-        hdrBuildGeneration += 1
+        lastLoaderStatus = ""
+        lastLoaderStatusCandidateURL = nil
+        allAttemptsFailed = false
+        candidatesResolvedAt = nil
+        boosting = false
+        boostWasPlaying = false
         extraStreamLoaders = []
         compositionSourceAssets = []
         hdrPlayheadBox = nil
@@ -8599,6 +8870,8 @@ struct EmbedPlayerView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        // ログイン状態を残さずアカウントと結び付けない
+        config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         let view = WKWebView(frame: .zero, configuration: config)

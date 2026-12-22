@@ -29,10 +29,47 @@ final class DownloadManager: ObservableObject {
         var estimatedBytes: Int64?
         var freeBytes: Int64?
         var durationText: String?
+        /// 候補取得時刻。確認表示を開いたまま放置すると
+        /// 候補URL／PO Tokenが失効するため、実行時に
+        /// 古ければ候補を取り直す
+        var createdAt = Date()
 
+        /// 合成経路は映像・音声の一時ファイルと出力が
+        /// 同時に要るため、最終容量の約2倍を見込む
+        var requiredBytes: Int64? {
+            guard let estimatedBytes else { return nil }
+            return adaptive != nil && candidates.isEmpty
+                ? estimatedBytes * 2 : estimatedBytes
+        }
+
+        var isStale: Bool {
+            if Date().timeIntervalSince(createdAt) > 600 {
+                return true
+            }
+            let urls = candidates.map(\.url)
+                + [adaptive?.video.url, adaptive?.audio.url]
+                    .compactMap { $0 }
+            return urls.contains {
+                DownloadManager.isExpiredCandidateURL($0)
+            }
+        }
+
+        /// 推定容量・空き容量が不明な場合は「十分」とは
+        /// 断定せず、確認表示にその旨を出す（spaceUnknown）。
+        /// 不明だけで保存を禁止すると推定の取れない動画が
+        /// 一切保存できなくなるため、実行時は取得中にも
+        /// 空き容量を見て足りなくなれば中断する。ここでは
+        /// 既知の不足と、空きが極端に少ない場合だけを
+        /// 不足とする
         var hasEnoughSpace: Bool {
-            guard let estimatedBytes, let freeBytes else { return true }
-            return estimatedBytes <= freeBytes
+            guard let freeBytes else { return true }
+            if freeBytes < 50 * 1024 * 1024 { return false }
+            guard let requiredBytes else { return true }
+            return requiredBytes <= freeBytes
+        }
+
+        var spaceUnknown: Bool {
+            requiredBytes == nil || freeBytes == nil
         }
 
         var summary: String {
@@ -54,6 +91,8 @@ final class DownloadManager: ObservableObject {
             }
             if !hasEnoughSpace {
                 lines.append(L("空き容量が不足しているため保存できません。"))
+            } else if spaceUnknown {
+                lines.append(L("必要容量を確認できないため、空き容量が足りなくなった時点で中断します。"))
             }
             return lines.joined(separator: "\n")
         }
@@ -65,13 +104,64 @@ final class DownloadManager: ObservableObject {
 
     private let defaultsKey = "ytlite.downloads"
 
+    /// 取得中タスクの世代。削除・全削除で世代を進め、
+    /// 完了した旧タスクが記録を復活させないようにする
+    private var generation = 0
+    private var itemGenerations: [String: Int] = [:]
+
     private init() {
-        if let data = UserDefaults.standard.data(forKey: defaultsKey),
-           let decoded = try? JSONDecoder().decode([Item].self, from: data) {
-            items = decoded.filter {
-                FileManager.default.fileExists(atPath: fileURL(for: $0).path)
+        var recordsReadable = true
+        if let data = UserDefaults.standard.data(forKey: defaultsKey) {
+            if let decoded = try? JSONDecoder()
+                .decode([Item].self, from: data) {
+                items = decoded.filter { item in
+                    let url = fileURL(for: item)
+                    let size = (try? FileManager.default
+                        .attributesOfItem(atPath: url.path)[.size]
+                        as? Int) ?? 0
+                    return size > 0
+                }
+            } else {
+                // 記録が読めない時は実ファイルを消さない
+                recordsReadable = false
             }
         }
+        if recordsReadable {
+            cleanupOrphanFiles()
+        }
+    }
+
+    /// 記録から参照されていないファイル（合成途中・
+    /// 取得途中で終了した残骸）を掃除する
+    private func cleanupOrphanFiles() {
+        let referenced = Set(items.map(\.fileName))
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path)
+        else { return }
+        for name in names where !referenced.contains(name) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name))
+        }
+    }
+
+    /// googlevideo候補URLの失効時刻（expire=）を過ぎて
+    /// いる／間近か
+    nonisolated static func isExpiredCandidateURL(
+        _ url: URL) -> Bool {
+        guard let components = URLComponents(
+                  url: url, resolvingAgainstBaseURL: false),
+              let expireText = components.queryItems?
+                  .first(where: { $0.name == "expire" })?.value,
+              let expire = TimeInterval(expireText)
+        else { return false }
+        return expire < Date().timeIntervalSince1970 + 60
+    }
+
+    private func isCurrent(videoID: String,
+                           generation: Int,
+                           itemGeneration: Int) -> Bool {
+        generation == self.generation
+            && itemGeneration == (itemGenerations[videoID] ?? 0)
     }
 
     private var directory: URL {
@@ -148,10 +238,31 @@ final class DownloadManager: ObservableObject {
         downloadingIDs.insert(video.id)
         lastError = nil
         defer { downloadingIDs.remove(video.id) }
-        let plan = (plan?.videoID == video.id) ? plan : nil
-        if let plan, !plan.hasEnoughSpace {
-            lastError = L("空き容量が不足しているため保存できません。")
-            return
+        let startGeneration = generation
+        let startItemGeneration = itemGenerations[video.id] ?? 0
+        func isCurrent() -> Bool {
+            self.isCurrent(videoID: video.id,
+                      generation: startGeneration,
+                      itemGeneration: startItemGeneration)
+        }
+        // 確認表示を開いたまま放置されたPlanは候補が
+        // 失効しているため捨てて取り直す
+        var plan = (plan?.videoID == video.id) ? plan : nil
+        if let currentPlan = plan, currentPlan.isStale {
+            plan = nil
+        }
+        if let plan {
+            // 空き容量は確認時点の値でなく今の値で見る
+            let free = freeBytes()
+            if let required = plan.requiredBytes, let free,
+               required > free {
+                lastError = L("空き容量が不足しているため保存できません。")
+                return
+            }
+            if !plan.hasEnoughSpace {
+                lastError = L("空き容量が不足しているため保存できません。")
+                return
+            }
         }
         let preferHigh = Settings.downloadQuality == "high"
         let fileName = "\(video.id).mp4"
@@ -173,19 +284,41 @@ final class DownloadManager: ObservableObject {
             botStopped = fetched.botStopped
         }
         for candidate in candidates {
-            let result = await fetchFile(candidate, to: destination)
-            if result.ok { saved = true; break }
+            guard isCurrent() else { return }
+            let result = await fetchFile(
+                candidate, to: destination,
+                expectedDuration: video.durationSeconds.map {
+                    Double($0)
+                },
+                isCurrent: isCurrent)
             if let status = result.status { lastStatus = status }
+            // 部分取得・エラーページを掴んでいないか、
+            // 映像として読めるか確かめてから成功とする
+            if result.ok,
+               await Self.isPlayableVideoFile(destination) {
+                saved = true
+                break
+            }
+            if result.ok {
+                try? FileManager.default.removeItem(at: destination)
+            }
         }
 
         // 全滅したらVISIONOSの映像+音声を別々に取って合成する。
         // bot判定で止めた場合は追加のplayerリクエストを出さない
         var adaptive = plan?.adaptive
-        if !saved, adaptive == nil, !botStopped {
+        if !saved, adaptive == nil, !botStopped, isCurrent() {
             adaptive = await InnerTube.adaptiveDownloadCandidate(
                 videoID: video.id, preferHigh: preferHigh)
         }
-        if !saved, let adaptive {
+        // 合成は一時ファイル＋出力で最終容量の約2倍要る
+        if !saved, let adaptive,
+           let estimated = adaptive.estimatedBytes,
+           let free = freeBytes(), estimated * 2 > free {
+            lastError = L("空き容量が不足しているため保存できません。")
+            return
+        }
+        if !saved, let adaptive, isCurrent() {
             let videoTemp = directory.appendingPathComponent(
                 "\(video.id).video.mp4")
             let audioTemp = directory.appendingPathComponent(
@@ -194,16 +327,28 @@ final class DownloadManager: ObservableObject {
                 try? FileManager.default.removeItem(at: videoTemp)
                 try? FileManager.default.removeItem(at: audioTemp)
             }
-            let videoResult = await fetchFile(adaptive.video, to: videoTemp)
+            let duration = video.durationSeconds.map { Double($0) }
+            let videoResult = await fetchFile(
+                adaptive.video, to: videoTemp,
+                expectedDuration: duration, isCurrent: isCurrent)
             if let status = videoResult.status { lastStatus = status }
-            if videoResult.ok {
-                let audioResult = await fetchFile(adaptive.audio,
-                                                  to: audioTemp)
+            if videoResult.ok, isCurrent() {
+                let audioResult = await fetchFile(
+                    adaptive.audio, to: audioTemp,
+                    expectedDuration: duration,
+                    isCurrent: isCurrent)
                 if let status = audioResult.status { lastStatus = status }
-                if audioResult.ok {
+                if audioResult.ok, isCurrent() {
                     saved = await mux(videoURL: videoTemp,
                                       audioURL: audioTemp,
                                       destination: destination)
+                    if saved,
+                       !(await Self.isPlayableVideoFile(
+                           destination)) {
+                        try? FileManager.default
+                            .removeItem(at: destination)
+                        saved = false
+                    }
                 }
             }
         }
@@ -220,6 +365,12 @@ final class DownloadManager: ObservableObject {
             }
             return
         }
+        // 取得中に削除・全削除されていたら復活させない
+        guard isCurrent() else {
+            try? FileManager.default.removeItem(at: destination)
+            return
+        }
+        items.removeAll { $0.id == video.id }
         items.insert(Item(id: video.id, title: video.title,
                           channelTitle: video.channelTitle,
                           thumbnailURL: video.thumbnailURL,
@@ -230,34 +381,172 @@ final class DownloadManager: ObservableObject {
     /// 候補URLをファイルへ取得する。googlevideoはRange無しの
     /// 全体取得やPO Token無しで403になることがあるため、
     /// 再生経路と同じUA・pot=付与＋Rangeで取る。
-    private func fetchFile(_ candidate: InnerTube.StreamCandidate,
-                           to destination: URL) async
-        -> (ok: Bool, status: Int?) {
+    /// 開いた範囲（bytes=0-）は長尺で403／部分応答に
+    /// なり得るため、時間換算で約25秒分ずつ区切って取り、
+    /// Content-Rangeの全体長と実長が一致した場合だけ
+    /// 成功とする（部分取得を保存成功として登録しない）。
+    private func fetchFile(
+        _ candidate: InnerTube.StreamCandidate,
+        to destination: URL,
+        expectedDuration: Double?,
+        isCurrent: () -> Bool) async -> (ok: Bool, status: Int?) {
         let url = StreamProxyLoader.appendingPoToken(
             candidate.url, token: candidate.gvsPoToken)
-        var request = AppNetwork.request(url: url)
-        request.setValue(candidate.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("bytes=0-", forHTTPHeaderField: "Range")
-        do {
-            let (tempURL, response) = try await AppNetwork.session
-                .download(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode
-            if let status, status >= 400 {
-                try? FileManager.default.removeItem(at: tempURL)
-                return (false, status)
-            }
-            let size = (try? FileManager.default
-                .attributesOfItem(atPath: tempURL.path)[.size] as? Int) ?? 0
-            guard size > 0 else {
-                try? FileManager.default.removeItem(at: tempURL)
-                return (false, status)
-            }
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: tempURL, to: destination)
-            return (true, status)
-        } catch {
-            return (false, nil)
+        // 区切り幅。全体長と長さが分かれば約25秒分、
+        // 分からなければ4MBから始めて403で半減する
+        var chunkBytes: Int64 = 4 * 1024 * 1024
+        if let estimated = candidate.estimatedBytes,
+           let expectedDuration, expectedDuration > 0 {
+            let perSecond = Double(estimated) / expectedDuration
+            chunkBytes = min(8 * 1024 * 1024,
+                             max(256 * 1024,
+                                 Int64(perSecond * 25)))
         }
+        let partialURL = directory.appendingPathComponent(
+            ".\(destination.lastPathComponent).partial-"
+                + UUID().uuidString)
+        FileManager.default.createFile(atPath: partialURL.path,
+                                       contents: nil)
+        defer {
+            try? FileManager.default.removeItem(at: partialURL)
+        }
+        guard let handle = try? FileHandle(
+            forWritingTo: partialURL) else { return (false, nil) }
+        defer { try? handle.close() }
+
+        var offset: Int64 = 0
+        var totalBytes: Int64? = nil
+        var lastStatus: Int? = nil
+        while totalBytes == nil || offset < (totalBytes ?? 0) {
+            guard isCurrent() else { return (false, lastStatus) }
+            // 推定容量不明でも空きが尽きる前に止める
+            if let free = freeBytes(),
+               free < chunkBytes + 10 * 1024 * 1024 {
+                return (false, lastStatus)
+            }
+            let end = totalBytes.map {
+                min(offset + chunkBytes, $0) - 1
+            } ?? (offset + chunkBytes - 1)
+            var request = AppNetwork.request(url: url)
+            request.setValue(candidate.userAgent,
+                             forHTTPHeaderField: "User-Agent")
+            request.setValue("bytes=\(offset)-\(end)",
+                             forHTTPHeaderField: "Range")
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await AppNetwork.session
+                    .data(for: request)
+            } catch {
+                return (false, lastStatus)
+            }
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode
+            lastStatus = status
+            if status == 403, chunkBytes > 256 * 1024 {
+                // 区切りが大きすぎて403の場合は半減して
+                // 同じ位置から取り直す
+                chunkBytes = max(256 * 1024, chunkBytes / 2)
+                continue
+            }
+            guard let status, status < 400 else {
+                return (false, status)
+            }
+            if status == 200 {
+                // Rangeが無視された。全体を1回で受け取れた
+                // 場合だけ成功とし、途中からの200は失敗
+                guard offset == 0 else { return (false, status) }
+                let declared = http?.expectedContentLength ?? -1
+                guard declared > 0,
+                      Int64(data.count) == declared else {
+                    return (false, status)
+                }
+                totalBytes = declared
+                do { try handle.write(contentsOf: data) }
+                catch { return (false, status) }
+                offset = declared
+                break
+            }
+            guard status == 206,
+                  let range = Self.parseContentRange(
+                      http?.value(forHTTPHeaderField:
+                                      "Content-Range")),
+                  range.start == offset,
+                  range.end >= range.start,
+                  Int64(data.count) == range.end - range.start + 1
+            else { return (false, status) }
+            if let knownTotal = totalBytes,
+               let rangeTotal = range.total,
+               knownTotal != rangeTotal {
+                return (false, status)
+            }
+            if totalBytes == nil {
+                totalBytes = range.total
+            }
+            // 全体長が分からない応答では完全性を
+            // 確認できないため成功にしない
+            guard totalBytes != nil else {
+                return (false, status)
+            }
+            do { try handle.write(contentsOf: data) }
+            catch { return (false, status) }
+            offset = range.end + 1
+        }
+        guard let totalBytes, offset == totalBytes, totalBytes > 0
+        else { return (false, lastStatus) }
+        // 期待サイズが分かっている場合は大きく外れた
+        // 取得を成功にしない（contentLength由来は正確、
+        // ビットレート概算でも通常は数%以内）
+        if let estimated = candidate.estimatedBytes,
+           estimated > 0,
+           abs(totalBytes - estimated) > max(1024 * 1024,
+                                             estimated / 10) {
+            return (false, lastStatus)
+        }
+        do {
+            try handle.synchronize()
+            try handle.close()
+        } catch { return (false, lastStatus) }
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: partialURL.path)[.size]
+            as? Int) ?? 0
+        guard Int64(size) == totalBytes, isCurrent() else {
+            return (false, lastStatus)
+        }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: partialURL,
+                                             to: destination)
+        } catch { return (false, lastStatus) }
+        return (true, lastStatus)
+    }
+
+    /// "bytes 0-1023/4096" 形式のContent-Rangeを読む
+    private static func parseContentRange(
+        _ text: String?) -> (start: Int64, end: Int64,
+                             total: Int64?)? {
+        guard let text, text.hasPrefix("bytes ") else {
+            return nil
+        }
+        let body = text.dropFirst(6)
+        let halves = body.split(separator: "/")
+        guard halves.count == 2 else { return nil }
+        let bounds = halves[0].split(separator: "-")
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]) else { return nil }
+        let total = halves[1] == "*" ? nil : Int64(halves[1])
+        if halves[1] != "*", total == nil { return nil }
+        return (start, end, total)
+    }
+
+    /// 保存したファイルが映像として読めるか
+    private static func isPlayableVideoFile(_ url: URL) async -> Bool {
+        let asset = AVURLAsset(url: url)
+        let tracks = (try? await asset
+            .loadTracks(withMediaType: .video)) ?? []
+        let duration = (try? await asset.load(.duration))?.seconds ?? 0
+        return !tracks.isEmpty && duration > 0
     }
 
     /// 映像のみ+音声のみのファイルを1本のmp4へ合成する（再エンコード無し）
@@ -312,7 +601,19 @@ final class DownloadManager: ObservableObject {
     }
 
     func delete(_ item: Item) {
-        try? FileManager.default.removeItem(at: fileURL(for: item))
+        // 取得中の同IDタスクが完了しても復活させない
+        itemGenerations[item.id, default: 0] += 1
+        let url = fileURL(for: item)
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            // 消せなかった場合は記録も残し、実ファイルと
+            // 一致させる（次回起動時の掃除対象にもしない）
+            if FileManager.default.fileExists(atPath: url.path) {
+                lastError = L("削除できませんでした。")
+                return
+            }
+        }
         items.removeAll { $0.id == item.id }
         persist()
     }
@@ -325,11 +626,28 @@ final class DownloadManager: ObservableObject {
     }
 
     func deleteAll() {
+        // 取得中・合成中のタスクを無効化し、完了しても
+        // 記録・ファイルが復活しないようにする
+        generation += 1
+        var remaining: [Item] = []
         for item in items {
-            try? FileManager.default.removeItem(at: fileURL(for: item))
+            let url = fileURL(for: item)
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                if FileManager.default
+                    .fileExists(atPath: url.path) {
+                    remaining.append(item)
+                }
+            }
         }
-        items = []
+        items = remaining
+        if !remaining.isEmpty {
+            lastError = L("削除できませんでした。")
+        }
         persist()
+        // 一時ファイル等の残骸も掃除する
+        cleanupOrphanFiles()
     }
 
     private func persist() {

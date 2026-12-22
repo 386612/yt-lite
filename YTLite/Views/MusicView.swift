@@ -6881,6 +6881,9 @@ struct MusicAPI {
                 + "\(endpoint)?alt=json&key="
                 + "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30")
         else { throw InnerTubeData.APIError.badResponse }
+        // 応答visitorData保存用に、取得開始時のCookieアカウントを
+        // 控える。取得中に切替わっていたら保存側で弾く
+        let accountScope = Auth.cookieScope
         var client: [String: Any] = [
             "clientName": "WEB_REMIX",
             "clientVersion": Self.clientVersion,
@@ -6950,7 +6953,9 @@ struct MusicAPI {
         if let visitor = (json["responseContext"]
             as? [String: Any])?["visitorData"] as? String {
             Settings.storeVisitorDataIfEmpty(
-                visitor, account: authApplied)
+                visitor, account: authApplied,
+                expectedAccountScope: authApplied
+                    ? accountScope : nil)
         }
         return json
     }

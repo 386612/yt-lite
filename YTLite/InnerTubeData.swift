@@ -435,6 +435,9 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              forceWebAuth: Bool = false,
                              mwebCookieAuth: Bool = false) async throws -> [String: Any] {
+        // 応答visitorData保存用に、取得開始時のCookieアカウントを
+        // 控える。取得中に切替わっていたら保存側で弾く
+        let accountScope = Auth.cookieScope
         // OAuthログイン判定はrefresh tokenの有無（OAuth.isLoggedIn）。
         // アクセストークンが空・期限切れでもrefreshで更新できるため、
         // アクセスの有無で文脈を決めると「WEB文脈なのに更新後の
@@ -585,7 +588,9 @@ struct InnerTubeData {
            let visitor = (json["responseContext"]
                as? [String: Any])?["visitorData"] as? String {
             Settings.storeVisitorDataIfEmpty(
-                visitor, account: authApplied)
+                visitor, account: authApplied,
+                expectedAccountScope: authApplied
+                    ? accountScope : nil)
         }
         return json
     }

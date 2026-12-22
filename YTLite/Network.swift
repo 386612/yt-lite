@@ -82,17 +82,27 @@ enum AppNetwork {
     /// 移行時に1回だけ、旧URLSession.sharedの共有Cookie
     /// ストレージへ溜まったYouTube/Google系Cookieを消す。
     /// 保存済み手動Cookie（Keychain/UserDefaults）は消さない。
-    /// WKWebView側の保存領域は対象外
+    /// WKWebView側の保存領域は対象外（埋め込み・報告画面は
+    /// 非永続ストアを使う）
     private static func clearLegacySharedCookiesIfNeeded() {
-        let key = "ytlite.cookieAutoHandlingDisabled.v1"
+        let key = "ytlite.cookieAutoHandlingDisabled.v2"
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: key) else { return }
+        let suffixes = [
+            "youtube.com", "youtube-nocookie.com",
+            "google.com", "googlevideo.com",
+            "googleapis.com", "googleusercontent.com",
+            "ytimg.com", "ggpht.com",
+        ]
         let storage = HTTPCookieStorage.shared
         for cookie in storage.cookies ?? [] {
-            let domain = cookie.domain.lowercased()
-            if domain.hasSuffix("youtube.com")
-                || domain.hasSuffix("google.com")
-                || domain.hasSuffix("googlevideo.com") {
+            var domain = cookie.domain.lowercased()
+            if domain.hasPrefix(".") {
+                domain.removeFirst()
+            }
+            if suffixes.contains(where: {
+                domain == $0 || domain.hasSuffix("." + $0)
+            }) {
                 storage.deleteCookie(cookie)
             }
         }

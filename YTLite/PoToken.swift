@@ -99,6 +99,11 @@ final class PoTokenGenerator {
         let context: Context
 
         private var webView: WKWebView?
+        /// スクリプト注入まで完了したか。webViewが存在する
+        /// だけでは初期化済みとみなさない（読み込み・注入に
+        /// 失敗したWebViewを使い続けると__poMintが無く
+        /// 失敗が固定化するため、失敗時は破棄して作り直す）
+        private var webViewReady = false
         private var loadContinuation: CheckedContinuation<Bool, Never>?
         private var loadGeneration = 0
         private var minting = false
@@ -289,6 +294,7 @@ final class PoTokenGenerator {
                 return MintResult(diagnostic: "Cookie無し")
             }
             guard await ensureWebView() else {
+                resetWebView()
                 return MintResult(diagnostic: lastLoadError.isEmpty
                     ? "WebView初期化失敗"
                     : "WebView初期化失敗: \(lastLoadError)")
@@ -334,6 +340,10 @@ final class PoTokenGenerator {
                 return MintResult(
                     diagnostic: "\(stage)で失敗: \(error)")
             } catch is CancellationError {
+                // Swift側のタイムアウトではJS側のBotGuard処理が
+                // 止まる保証がない。同じWebViewで次のmintと
+                // 重ならないよう、WebViewごと破棄して作り直す
+                resetWebView()
                 return MintResult(
                     diagnostic: "\(timeoutSeconds)秒タイムアウト")
             } catch {
@@ -344,6 +354,9 @@ final class PoTokenGenerator {
                    !jsMessage.isEmpty {
                     message = jsMessage
                 }
+                if message.contains("__poMint") {
+                    resetWebView()
+                }
                 return MintResult(
                     diagnostic: "JS例外（\(nsError.domain) \(nsError.code)）: \(message)")
             }
@@ -353,12 +366,17 @@ final class PoTokenGenerator {
             webView?.stopLoading()
             webView?.removeFromSuperview()
             webView = nil
+            webViewReady = false
             loadContinuation?.resume(returning: false)
             loadContinuation = nil
         }
 
         private func ensureWebView() async -> Bool {
-            if webView != nil { return true }
+            if webView != nil, webViewReady { return true }
+            if webView != nil {
+                // 初期化途中で失敗したWebViewは使い回さない
+                resetWebView()
+            }
             lastLoadError = ""
             let taskGeneration = generation
             let config = WKWebViewConfiguration()
@@ -369,9 +387,16 @@ final class PoTokenGenerator {
             // ログイン状態と混ざる
             config.websiteDataStore = .nonPersistent()
             if context == .cookie {
-                await Self.installCookies(
+                let installed = await Self.installCookies(
                     Settings.cookies,
                     into: config.websiteDataStore.httpCookieStore)
+                guard installed else {
+                    // SAPISIDを実際に入れられなければ、実質
+                    // ゲスト状態で発行したトークンをCookie文脈
+                    // として使わない
+                    lastLoadError = "SAPISIDをWebViewへ入れられませんでした"
+                    return false
+                }
                 // Cookieを入れている間にアカウントが変わったら、
                 // 旧CookieのWebViewを使わない
                 guard generation == taskGeneration,
@@ -450,7 +475,9 @@ final class PoTokenGenerator {
                           self.loadGeneration
                             == currentLoadGeneration,
                           self.loadContinuation != nil else { return }
+                    self.webViewReady = true
                     self.loadContinuation?.resume(returning: true)
+                    self.loadContinuation = nil
                 } catch {
                     guard webView === self.webView,
                           self.loadGeneration
@@ -459,9 +486,8 @@ final class PoTokenGenerator {
                     let nsError = error as NSError
                     self.lastLoadError =
                         "スクリプト注入失敗: \(nsError.localizedDescription)"
-                    self.loadContinuation?.resume(returning: false)
+                    self.resetWebView()
                 }
-                self.loadContinuation = nil
             }
         }
 
@@ -470,8 +496,7 @@ final class PoTokenGenerator {
                      withError error: Error) {
             guard webView === self.webView else { return }
             lastLoadError = error.localizedDescription
-            loadContinuation?.resume(returning: false)
-            loadContinuation = nil
+            resetWebView()
         }
 
         func webView(_ webView: WKWebView,
@@ -480,8 +505,7 @@ final class PoTokenGenerator {
                      withError error: Error) {
             guard webView === self.webView else { return }
             lastLoadError = error.localizedDescription
-            loadContinuation?.resume(returning: false)
-            loadContinuation = nil
+            resetWebView()
         }
 
         // MARK: - Cookie文字列の取り込み
@@ -525,9 +549,11 @@ final class PoTokenGenerator {
         /// ルートパス・Secureとして入れる（BotGuardの
         /// 接続先はwww.youtube.comのみ）。__Host-接頭辞は
         /// Domain属性があると弾かれるため、オリジン指定で入れる
+        /// SAPISID（または__Secure-3PAPISID）を実際に
+        /// ストアへ入れられた場合だけtrueを返す
         private static func installCookies(
             _ cookies: String,
-            into store: WKHTTPCookieStore) async {
+            into store: WKHTTPCookieStore) async -> Bool {
             let expires = Date().addingTimeInterval(
                 365 * 24 * 60 * 60)
             for pair in cookiePairs(in: cookies) {
@@ -552,14 +578,27 @@ final class PoTokenGenerator {
                     }
                 }
             }
+            let stored = await withCheckedContinuation {
+                (continuation:
+                    CheckedContinuation<[HTTPCookie], Never>) in
+                store.getAllCookies { cookies in
+                    continuation.resume(returning: cookies)
+                }
+            }
+            return stored.contains {
+                $0.name == "SAPISID"
+                    || $0.name == "__Secure-3PAPISID"
+            }
         }
     }
 
     /// BotGuard実行フロー。VM（Node+jsdom）で実測検証したJSをそのまま使う。
     private static let script = #"""
-    window.__po = { minter: null, expires: 0, stage: 'init' };
+    window.__po = { minter: null, expires: 0, stage: 'init', initPromise: null };
     async function __poInit() {
       if (window.__po.minter && Date.now() < window.__po.expires) return;
+      if (window.__po.initPromise) return window.__po.initPromise;
+      window.__po.initPromise = (async () => {
       window.__po.stage = 'Create';
       const requestKey = 'O43z0dpjhgX20SCx4KAo';
       const headers = {
@@ -625,6 +664,13 @@ final class PoTokenGenerator {
       window.__po.stage = 'minter生成';
       window.__po.minter = await webPoSignalOutput[0](b64ToU8(integrityToken));
       window.__po.expires = Date.now() + ((ttl || 3600) - 300) * 1000;
+      })();
+      try {
+        await window.__po.initPromise;
+      } catch (e) {
+        window.__po.initPromise = null;
+        throw e;
+      }
     }
     async function __poMint(identifier) {
       try {

@@ -58,6 +58,21 @@ final class MusicCacheStore: ObservableObject {
         }
     }
     @Published private(set) var downloadingIDs: Set<String> = []
+    @Published var lastError: String?
+
+    /// 取得中タスクの世代。削除・全削除で世代を進め、
+    /// 完了した旧タスクが記録を復活させないようにする
+    private var generation = 0
+    private var itemGenerations: [String: Int] = [:]
+    /// 曲ごとの現行取得タスク識別子。旧タスクの後始末が
+    /// 新タスクのdownloadingIDsを消さないようにする
+    private var activeTokens: [String: UUID] = [:]
+    /// 403で失敗した曲の再取得抑制期限。再生のたびに
+    /// 取得を繰り返さない（手動追加は抑制を無視する）
+    private var failureSuppression: [String: Date] = [:]
+    /// 直列キューの上限。これを超えた自動キャッシュは
+    /// 候補が古くなるため予約しない
+    private static let maxQueuedDownloads = 32
     /// 圏外（機内モード等）かどうか。NWPathMonitorで監視し、
     /// オフライン時はプレイリスト／いいねした曲を
     /// キャッシュ済み曲だけで再生するために使う。
@@ -105,43 +120,46 @@ final class MusicCacheStore: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: itemsKey),
-           let decoded = try? JSONDecoder().decode([Item].self,
-                                                    from: data) {
-            items = decoded.filter {
-                FileManager.default.fileExists(
-                    atPath: directory
-                        .appendingPathComponent($0.fileName).path)
-            }.map { item in
-                // アートワークだけ消えていたら未保存に戻し、
-                // 補完の対象にする
-                var item = item
-                if let artworkFileName = item.artworkFileName,
-                   !FileManager.default.fileExists(
-                       atPath: directory
-                           .appendingPathComponent(
-                               artworkFileName).path) {
-                    item.artworkFileName = nil
-                    item.artworkBytes = nil
-                    item.artworkQuality = nil
+        var recordsReadable = true
+        if let data = defaults.data(forKey: itemsKey) {
+            if let decoded = try? JSONDecoder()
+                .decode([Item].self, from: data) {
+                items = decoded.compactMap { item in
+                    var item = item
+                    let url = directory
+                        .appendingPathComponent(item.fileName)
+                    let size = (try? FileManager.default
+                        .attributesOfItem(atPath: url.path)[.size]
+                        as? Int) ?? 0
+                    // 消えた・空のファイルの記録は残さない
+                    // （オンライン再生へ落ちられるようにする）
+                    guard size > 0 else { return nil }
+                    // 容量記録を実ファイルへ合わせる
+                    item.bytes = fileSize(at: url)
+                    // アートワークだけ消えていたら未保存に
+                    // 戻し、補完の対象にする
+                    if let artworkFileName = item.artworkFileName {
+                        let artworkURL = directory
+                            .appendingPathComponent(artworkFileName)
+                        if FileManager.default.fileExists(
+                            atPath: artworkURL.path) {
+                            item.artworkBytes =
+                                fileSize(at: artworkURL)
+                        } else {
+                            item.artworkFileName = nil
+                            item.artworkBytes = nil
+                            item.artworkQuality = nil
+                        }
+                    }
+                    return item
                 }
-                return item
+            } else {
+                // 記録自体が読めない場合は実ファイルを消さない
+                recordsReadable = false
             }
-            // 参照されていないアートワークの残骸を消す
-            // （削除途中の終了等。記録自体が読めなかった
-            // 場合は消さない）
-            let referenced = Set(items.compactMap {
-                $0.artworkFileName
-            })
-            if let names = try? FileManager.default
-                .contentsOfDirectory(atPath: directory.path) {
-                for name in names
-                where name.hasSuffix(".artwork")
-                    && !referenced.contains(name) {
-                    try? FileManager.default.removeItem(
-                        at: directory.appendingPathComponent(name))
-                }
-            }
+        }
+        if recordsReadable {
+            cleanupOrphanFiles()
         }
         if let data = defaults.data(forKey: membershipsKey),
            let decoded = try? JSONDecoder().decode(
@@ -174,6 +192,47 @@ final class MusicCacheStore: ObservableObject {
         // 旧キャッシュ（アートワーク未保存）と、設定画質が
         // 変わった分を補う
         refreshArtworkIfNeeded()
+    }
+
+    /// 記録から参照されていないファイル（取得途中・
+    /// 削除途中で終了した.m4a／アートワーク／部分取得の
+    /// 残骸）を掃除し、容量管理と実ファイルを一致させる
+    private func cleanupOrphanFiles() {
+        var referenced = Set(items.map(\.fileName))
+        referenced.formUnion(items.compactMap(\.artworkFileName))
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path)
+        else { return }
+        for name in names where !referenced.contains(name) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name))
+        }
+    }
+
+    private func isCurrent(videoID: String, token: UUID,
+                           generation: Int,
+                           itemGeneration: Int) -> Bool {
+        generation == self.generation
+            && itemGeneration == (itemGenerations[videoID] ?? 0)
+            && activeTokens[videoID] == token
+    }
+
+    /// 候補URLが失効している／間近か、予約から時間が
+    /// 経ちすぎていないか
+    private static func isStaleCandidate(
+        _ candidate: InnerTube.StreamCandidate,
+        enqueuedAt: Date) -> Bool {
+        if Date().timeIntervalSince(enqueuedAt) > 600 {
+            return true
+        }
+        guard let components = URLComponents(
+                  url: candidate.url,
+                  resolvingAgainstBaseURL: false),
+              let expireText = components.queryItems?
+                  .first(where: { $0.name == "expire" })?.value,
+              let expire = TimeInterval(expireText)
+        else { return false }
+        return expire < Date().timeIntervalSince1970 + 60
     }
 
     /// 実長が無い旧キャッシュ分をファイルから補う。
@@ -409,15 +468,52 @@ final class MusicCacheStore: ObservableObject {
         guard Settings.musicCacheEnabled,
               candidate.audioOnlyFormat,
               isPlaylistTrack(video.id),
-              !downloadingIDs.contains(video.id) else { return }
+              !downloadingIDs.contains(video.id),
+              downloadingIDs.count < Self.maxQueuedDownloads
+        else { return }
+        // 403で失敗した曲は抑制期間中、再生のたびに
+        // 取得を繰り返さない
+        if let until = failureSuppression[video.id],
+           until > Date() {
+            return
+        }
+        // 上限より大きい曲は保存しない（他曲を消して
+        // 場所を作らない）
+        if let estimated = candidate.estimatedBytes,
+           estimated > Settings.musicCacheLimitBytes {
+            return
+        }
+        let token = UUID()
+        let enqueuedAt = Date()
+        let startGeneration = generation
+        let startItemGeneration = itemGenerations[video.id] ?? 0
+        activeTokens[video.id] = token
         downloadingIDs.insert(video.id)
         let previous = downloadChain
         downloadChain = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            _ = await self.download(video: video,
-                                    candidate: candidate)
-            self.downloadingIDs.remove(video.id)
+            defer {
+                if self.activeTokens[video.id] == token {
+                    self.activeTokens[video.id] = nil
+                    self.downloadingIDs.remove(video.id)
+                }
+            }
+            guard self.isCurrent(
+                videoID: video.id, token: token,
+                generation: startGeneration,
+                itemGeneration: startItemGeneration)
+            else { return }
+            // 長待ちで候補が古くなったら捨てる。自動
+            // キャッシュで再解決すると追加のplayer
+            // リクエストが出るため、次回再生時に再予約する
+            guard !Self.isStaleCandidate(candidate,
+                                         enqueuedAt: enqueuedAt)
+            else { return }
+            _ = await self.download(
+                video: video, candidate: candidate, token: token,
+                generation: startGeneration,
+                itemGeneration: startItemGeneration)
         }
     }
 
@@ -434,67 +530,118 @@ final class MusicCacheStore: ObservableObject {
             refreshArtworkIfNeeded()
             return true
         }
-        guard !downloadingIDs.contains(video.id) else { return false }
+        guard !downloadingIDs.contains(video.id),
+              downloadingIDs.count < Self.maxQueuedDownloads
+        else { return false }
+        // 手動追加は403抑制を無視して試す
+        failureSuppression[video.id] = nil
+        let token = UUID()
+        let enqueuedAt = Date()
+        let startGeneration = generation
+        let startItemGeneration = itemGenerations[video.id] ?? 0
+        activeTokens[video.id] = token
         downloadingIDs.insert(video.id)
         let previous = downloadChain
         let task = Task { [weak self] () -> Bool in
             await previous?.value
             guard let self else { return false }
-            defer { self.downloadingIDs.remove(video.id) }
+            defer {
+                if self.activeTokens[video.id] == token {
+                    self.activeTokens[video.id] = nil
+                    self.downloadingIDs.remove(video.id)
+                }
+            }
+            guard self.isCurrent(
+                videoID: video.id, token: token,
+                generation: startGeneration,
+                itemGeneration: startItemGeneration)
+            else { return false }
             var resolved = candidate
+            // 渡された候補が長待ちで古くなったら再解決する
+            if let current = resolved,
+               Self.isStaleCandidate(current,
+                                     enqueuedAt: enqueuedAt) {
+                resolved = nil
+            }
             if resolved == nil {
                 let resolution = await InnerTube.resolvePlayback(
                     videoID: video.id, audioOnly: true)
                 resolved = resolution.candidates.first
             }
-            guard let resolved, resolved.audioOnlyFormat
+            guard let resolved, resolved.audioOnlyFormat,
+                  self.isCurrent(
+                      videoID: video.id, token: token,
+                      generation: startGeneration,
+                      itemGeneration: startItemGeneration)
             else { return false }
-            return await self.download(video: video,
-                                       candidate: resolved)
+            if let estimated = resolved.estimatedBytes,
+               estimated > Settings.musicCacheLimitBytes {
+                return false
+            }
+            return await self.download(
+                video: video, candidate: resolved, token: token,
+                generation: startGeneration,
+                itemGeneration: startItemGeneration)
         }
         downloadChain = Task { _ = await task.value }
         return await task.value
     }
 
     private func download(video: VideoItem,
-                          candidate: InnerTube.StreamCandidate) async -> Bool {
+                          candidate: InnerTube.StreamCandidate,
+                          token: UUID, generation: Int,
+                          itemGeneration: Int) async -> Bool {
+        func isCurrent() -> Bool {
+            self.isCurrent(videoID: video.id, token: token,
+                      generation: generation,
+                      itemGeneration: itemGeneration)
+        }
         // 順番待ちの間にOFF／削除されていたらやめる
-        guard Settings.musicCacheEnabled, !isCached(video.id)
+        guard Settings.musicCacheEnabled, !isCached(video.id),
+              isCurrent()
         else { return isCached(video.id) }
         let fileName = "\(video.id).m4a"
         let destination = directory.appendingPathComponent(fileName)
-        let url = StreamProxyLoader.appendingPoToken(
-            candidate.url, token: candidate.gvsPoToken)
-        var request = AppNetwork.request(url: url)
-        request.setValue(candidate.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        // 再生経路と同じくRange付きで取る（無しだと403の場合がある）
-        request.setValue("bytes=0-", forHTTPHeaderField: "Range")
-        do {
-            let (tempURL, response) = try await AppNetwork.session
-                .download(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode
-            let size = (try? FileManager.default
-                .attributesOfItem(atPath: tempURL.path)[.size]
-                as? Int) ?? 0
-            guard (status ?? 200) < 400, size > 0 else {
-                try? FileManager.default.removeItem(at: tempURL)
-                return false
+        let expectedDuration = candidate.expectedDuration
+            ?? video.durationSeconds.map { Double($0) }
+        let result = await fetchAudio(
+            candidate, to: destination,
+            expectedDuration: expectedDuration,
+            isCurrent: isCurrent)
+        guard result.ok else {
+            if result.status == 403 {
+                // 再生のたびに取得を繰り返さないよう抑制する
+                failureSuppression[video.id] =
+                    Date().addingTimeInterval(30 * 60)
             }
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: tempURL,
-                                             to: destination)
-        } catch {
+            // 失敗時は記録を作らないため、次回は
+            // オンライン再生へ落ちられる
             return false
         }
+        failureSuppression[video.id] = nil
         // エラーページ等を掴んでいないか、音声として
-        // 読めるか確かめてから登録する
+        // 読めるか確かめてから登録する。実長が分かる
+        // 場合は、断片化MP4の約2倍表示も含めて
+        // 大きく外れた取得（部分取得等）を成功にしない
         let asset = AVURLAsset(url: destination)
         let audioTracks = (try? await asset
             .loadTracks(withMediaType: .audio)) ?? []
         let duration = (try? await asset.load(.duration))?.seconds ?? 0
-        guard !audioTracks.isEmpty, duration > 0,
-              Settings.musicCacheEnabled else {
+        var durationOK = duration > 0
+        if let expectedDuration, expectedDuration > 0,
+           duration > 0 {
+            let ratio = duration / expectedDuration
+            durationOK = (0.8...1.25).contains(ratio)
+                || (1.6...2.5).contains(ratio)
+        }
+        guard !audioTracks.isEmpty, durationOK,
+              Settings.musicCacheEnabled, isCurrent() else {
+            try? FileManager.default.removeItem(at: destination)
+            return false
+        }
+        // 上限より大きい曲は保存せず、他曲も消さない
+        let bytes = fileSize(at: destination)
+        guard bytes <= Settings.musicCacheLimitBytes else {
             try? FileManager.default.removeItem(at: destination)
             return false
         }
@@ -505,18 +652,27 @@ final class MusicCacheStore: ObservableObject {
             sourceURL: video.thumbnailURL, quality: artworkQuality)
         var artworkFileName: String? = nil
         var artworkBytes: Int64? = nil
-        if let artwork {
+        if let artwork, isCurrent() {
             let name = Self.artworkFileName(
                 videoID: video.id, quality: artworkQuality)
             let artworkURL = directory
                 .appendingPathComponent(name)
             if (try? artwork.write(to: artworkURL,
                                    options: .atomic)) != nil {
-                artworkFileName = name
-                artworkBytes = fileSize(at: artworkURL)
+                let size = fileSize(at: artworkURL)
+                if bytes + size
+                    <= Settings.musicCacheLimitBytes {
+                    artworkFileName = name
+                    artworkBytes = size
+                } else {
+                    // アートワークで上限を超える場合は
+                    // アートワークだけ諦める
+                    try? FileManager.default
+                        .removeItem(at: artworkURL)
+                }
             }
         }
-        guard Settings.musicCacheEnabled else {
+        guard Settings.musicCacheEnabled, isCurrent() else {
             try? FileManager.default.removeItem(at: destination)
             if let artworkFileName {
                 try? FileManager.default.removeItem(
@@ -525,7 +681,6 @@ final class MusicCacheStore: ObservableObject {
             }
             return false
         }
-        let bytes = fileSize(at: destination)
         // 同IDの旧記録が残っていたら旧アートワークも消す
         for old in items where old.id == video.id {
             if let oldArtwork = old.artworkFileName,
@@ -561,6 +716,167 @@ final class MusicCacheStore: ObservableObject {
         }
         // 上限超過で今入れた曲自体が消えた場合は失敗扱い
         return isCached(video.id)
+    }
+
+    /// 音声ファイルを区切って取得する。開いた範囲
+    /// （bytes=0-）は長尺で403／部分応答になり得るため、
+    /// 時間換算で約25秒分ずつ取り、Content-Rangeの
+    /// 全体長と実長が一致した場合だけ成功とする。
+    private func fetchAudio(
+        _ candidate: InnerTube.StreamCandidate,
+        to destination: URL,
+        expectedDuration: Double?,
+        isCurrent: () -> Bool) async -> (ok: Bool, status: Int?) {
+        let url = StreamProxyLoader.appendingPoToken(
+            candidate.url, token: candidate.gvsPoToken)
+        // 区切り幅。長さが分かれば音声ビットレート上限
+        // （256kbps想定）から約25秒分を見込む。分から
+        // なければ1MBから始めて403で半減する
+        var chunkBytes: Int64 = 1024 * 1024
+        if let estimated = candidate.estimatedBytes,
+           let expectedDuration, expectedDuration > 0 {
+            let perSecond = Double(estimated) / expectedDuration
+            chunkBytes = min(8 * 1024 * 1024,
+                             max(256 * 1024,
+                                 Int64(perSecond * 25)))
+        } else if expectedDuration != nil {
+            chunkBytes = 800 * 1024
+        }
+        let partialURL = directory.appendingPathComponent(
+            ".\(destination.lastPathComponent).partial-"
+                + UUID().uuidString)
+        FileManager.default.createFile(atPath: partialURL.path,
+                                       contents: nil)
+        defer {
+            try? FileManager.default.removeItem(at: partialURL)
+        }
+        guard let handle = try? FileHandle(
+            forWritingTo: partialURL) else { return (false, nil) }
+        defer { try? handle.close() }
+
+        var offset: Int64 = 0
+        var totalBytes: Int64? = nil
+        var lastStatus: Int? = nil
+        while totalBytes == nil || offset < (totalBytes ?? 0) {
+            guard isCurrent(), Settings.musicCacheEnabled
+            else { return (false, lastStatus) }
+            // 上限を大きく超える取得は途中で止める
+            // （アートワーク分を残すため上限そのもので切る）
+            if offset > Settings.musicCacheLimitBytes {
+                return (false, lastStatus)
+            }
+            let end = totalBytes.map {
+                min(offset + chunkBytes, $0) - 1
+            } ?? (offset + chunkBytes - 1)
+            var request = AppNetwork.request(url: url)
+            request.setValue(candidate.userAgent,
+                             forHTTPHeaderField: "User-Agent")
+            request.setValue("bytes=\(offset)-\(end)",
+                             forHTTPHeaderField: "Range")
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await AppNetwork.session
+                    .data(for: request)
+            } catch {
+                return (false, lastStatus)
+            }
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode
+            lastStatus = status
+            if status == 403, chunkBytes > 256 * 1024 {
+                chunkBytes = max(256 * 1024, chunkBytes / 2)
+                continue
+            }
+            guard let status, status < 400 else {
+                return (false, status)
+            }
+            if status == 200 {
+                // Rangeが無視された。全体を1回で受け取れた
+                // 場合だけ成功とし、途中からの200は失敗
+                guard offset == 0 else { return (false, status) }
+                let declared = http?.expectedContentLength ?? -1
+                guard declared > 0,
+                      Int64(data.count) == declared,
+                      declared <= Settings.musicCacheLimitBytes
+                else { return (false, status) }
+                totalBytes = declared
+                do { try handle.write(contentsOf: data) }
+                catch { return (false, status) }
+                offset = declared
+                break
+            }
+            guard status == 206,
+                  let range = Self.parseContentRange(
+                      http?.value(forHTTPHeaderField:
+                                      "Content-Range")),
+                  range.start == offset,
+                  range.end >= range.start,
+                  Int64(data.count) == range.end - range.start + 1
+            else { return (false, status) }
+            if let knownTotal = totalBytes,
+               let rangeTotal = range.total,
+               knownTotal != rangeTotal {
+                return (false, status)
+            }
+            if totalBytes == nil {
+                totalBytes = range.total
+            }
+            // 全体長が分からない応答では完全性を
+            // 確認できないため成功にしない
+            guard let knownTotal = totalBytes else {
+                return (false, status)
+            }
+            // 上限より大きい曲は他曲を消さずに諦める
+            guard knownTotal <= Settings.musicCacheLimitBytes
+            else { return (false, status) }
+            do { try handle.write(contentsOf: data) }
+            catch { return (false, status) }
+            offset = range.end + 1
+        }
+        guard let totalBytes, offset == totalBytes, totalBytes > 0
+        else { return (false, lastStatus) }
+        if let estimated = candidate.estimatedBytes,
+           estimated > 0,
+           abs(totalBytes - estimated) > max(1024 * 1024,
+                                             estimated / 10) {
+            return (false, lastStatus)
+        }
+        do {
+            try handle.synchronize()
+            try handle.close()
+        } catch { return (false, lastStatus) }
+        let size = (try? FileManager.default
+            .attributesOfItem(atPath: partialURL.path)[.size]
+            as? Int) ?? 0
+        guard Int64(size) == totalBytes, isCurrent() else {
+            return (false, lastStatus)
+        }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: partialURL,
+                                             to: destination)
+        } catch { return (false, lastStatus) }
+        return (true, lastStatus)
+    }
+
+    /// "bytes 0-1023/4096" 形式のContent-Rangeを読む
+    private static func parseContentRange(
+        _ text: String?) -> (start: Int64, end: Int64,
+                             total: Int64?)? {
+        guard let text, text.hasPrefix("bytes ") else {
+            return nil
+        }
+        let body = text.dropFirst(6)
+        let halves = body.split(separator: "/")
+        guard halves.count == 2 else { return nil }
+        let bounds = halves[0].split(separator: "-")
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]) else { return nil }
+        let total = halves[1] == "*" ? nil : Int64(halves[1])
+        if halves[1] != "*", total == nil { return nil }
+        return (start, end, total)
     }
 
     private static func artworkFileName(videoID: String,
@@ -755,48 +1071,120 @@ final class MusicCacheStore: ObservableObject {
     func enforceLimit() {
         let limit = Settings.musicCacheLimitBytes
         guard totalBytes > limit else { return }
-        let evictable = items
-            .filter { $0.id != protectedID }
-            .sorted { $0.lastPlayedAt < $1.lastPlayedAt }
         var removed = false
-        for item in evictable where totalBytes > limit {
-            removeFiles(of: item)
-            items.removeAll { $0.id == item.id }
-            removed = true
+        // 1曲だけで上限を超える曲は、他曲を全部消しても
+        // 上限内に収まらないため、その曲自体を先に消す
+        // （再生中の曲は消さず、他曲も巻き添えにしない）
+        for item in items
+        where item.id != protectedID
+            && item.bytes + (item.artworkBytes ?? 0) > limit {
+            if removeFiles(of: item) {
+                items.removeAll { $0.id == item.id }
+                removed = true
+            }
+        }
+        if totalBytes > limit {
+            // 再生中の曲だけで上限を超えている場合は、
+            // 他曲を消しても収まらないため何も消さない
+            let protectedBytes = items
+                .filter { $0.id == protectedID }
+                .reduce(Int64(0)) {
+                    $0 + $1.bytes + ($1.artworkBytes ?? 0)
+                }
+            if protectedBytes <= limit {
+                let evictable = items
+                    .filter { $0.id != protectedID }
+                    .sorted { $0.lastPlayedAt < $1.lastPlayedAt }
+                for item in evictable where totalBytes > limit {
+                    if removeFiles(of: item) {
+                        items.removeAll { $0.id == item.id }
+                        removed = true
+                    }
+                }
+            }
         }
         if removed { persistItems() }
     }
 
-    /// 音声とアートワークの両方を消す
-    private func removeFiles(of item: Item) {
-        try? FileManager.default.removeItem(
-            at: directory.appendingPathComponent(item.fileName))
-        if let artworkFileName = item.artworkFileName {
-            try? FileManager.default.removeItem(
-                at: directory
-                    .appendingPathComponent(artworkFileName))
+    /// 音声とアートワークの両方を消す。消せなかった
+    /// ファイルが残る場合はfalseを返し、呼び出し側は
+    /// 記録を残して実ファイルと一致させる
+    @discardableResult
+    private func removeFiles(of item: Item) -> Bool {
+        var ok = true
+        let audioURL = directory
+            .appendingPathComponent(item.fileName)
+        do {
+            try FileManager.default.removeItem(at: audioURL)
+        } catch {
+            if FileManager.default
+                .fileExists(atPath: audioURL.path) {
+                ok = false
+            }
         }
+        if let artworkFileName = item.artworkFileName {
+            let artworkURL = directory
+                .appendingPathComponent(artworkFileName)
+            do {
+                try FileManager.default.removeItem(at: artworkURL)
+            } catch {
+                if FileManager.default
+                    .fileExists(atPath: artworkURL.path) {
+                    ok = false
+                }
+            }
+        }
+        return ok
     }
 
     func delete(_ item: Item) {
-        removeFiles(of: item)
+        // 取得中の同IDタスクが完了しても復活させない
+        itemGenerations[item.id, default: 0] += 1
+        // 再生中の曲のファイルは消さない（再生が壊れる
+        // ため）。停止後に改めて削除してもらう
+        guard item.id != protectedID else {
+            lastError = L("再生中の曲は削除できません。")
+            return
+        }
+        guard removeFiles(of: item) else {
+            lastError = L("削除できませんでした。")
+            return
+        }
         items.removeAll { $0.id == item.id }
         persistItems()
     }
 
-    /// 曲行「…」からの手動削除
+    /// 曲行「…」からの手動削除。まだ保存されておらず
+    /// 取得中の場合も、完了後に復活しないよう無効化する
     func delete(videoID: String) {
+        itemGenerations[videoID, default: 0] += 1
         guard let item = items.first(where: { $0.id == videoID })
         else { return }
+        // delete(_:)側でも世代を進めるが、二重に進んでも
+        // 取得中タスクが無効になるだけで問題ない
         delete(item)
     }
 
     func deleteAll() {
+        // 取得中・待ち行列のタスクを無効化し、完了しても
+        // 記録・ファイルが復活しないようにする
+        generation += 1
+        var remaining: [Item] = []
         for item in items {
-            removeFiles(of: item)
+            if item.id == protectedID || !removeFiles(of: item) {
+                remaining.append(item)
+            }
         }
-        items = []
+        items = remaining
+        if remaining.contains(where: { $0.id == protectedID }) {
+            lastError = L("再生中の曲は削除できません。")
+        } else if !remaining.isEmpty {
+            lastError = L("削除できませんでした。")
+        }
         persistItems()
+        // 部分取得等の残骸も掃除する（再生中の曲の
+        // ファイルは記録が残るため掃除対象にならない）
+        cleanupOrphanFiles()
     }
 
     /// ストレージ管理用（音声＋アートワーク）
