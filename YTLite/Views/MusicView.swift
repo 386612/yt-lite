@@ -2432,14 +2432,28 @@ private struct MusicViewContent: View {
 
     // MARK: - ライブラリ
 
+    /// 中身確認（WEB_REMIX＋Cookie）で非表示判定してよいか。
+    /// デバイスコード（TV OAuth）ログイン中は、一覧はTV文脈
+    /// で取れても中身確認はCookie必須で、Cookieが無い／
+    /// 別アカウント／無効だと曲入りでも空に見えて誤って
+    /// 消えるため判定しない。Cookie文字列があっても
+    /// SAPISIDが無く認証が付かない場合も同じ。
+    /// Cookie単独ログインで認証が実際に付く場合だけ判定する
+    private var canHideByContentCheck: Bool {
+        !OAuth.isLoggedIn && Auth.hasCookieAuth
+    }
+
     /// Musicに表示する自分のプレイリスト（ライブラリと
-    /// ホームの棚で共通）。空のものと、曲が1件も取れない
-    /// ものは除く。通常動画が混ざっていても、曲として
-    /// 取れる項目があれば表示する
+    /// ホームの棚で共通）。件数0と確定したものと、中身確認で
+    /// 曲が1件も取れないと確定したものは除く。通常動画が
+    /// 混ざっていても、曲として取れる項目があれば表示する。
+    /// 中身確認できないログイン状態では非表示判定を適用
+    /// しない（表示側に倒す）
     private var visibleMyPlaylists: [PlaylistItem] {
         let visible = myPlaylists.filter {
             !isEmptyPlaylist($0)
-                && !hiddenPlaylistIDs.contains($0.id)
+                && (!canHideByContentCheck
+                    || !hiddenPlaylistIDs.contains($0.id))
         }
         // ライブラリで並び替えた順を優先し、順番に無い
         // 新しいプレイリストは取得順のまま後ろに付ける
@@ -5497,9 +5511,16 @@ private struct MusicViewContent: View {
         // 件数0と明示されたもの以外は全部確認する。確認済み
         // は保持し、プル更新時だけ再確認する。通信自体の
         // 取得失敗時は決めつけず表示を残す（一時的な失敗で
-        // 消えたり出たりしないため）。Cookieが無いと非公開
-        // プレイリストの中身が取れず誤判定するため対象外
-        guard Settings.hasCookies else { return }
+        // 消えたり出たりしないため）。デバイスコード
+        // （TV OAuth）ログイン中や、Cookie認証が実際に
+        // 付かない状態では非公開プレイリストの中身が
+        // 取れず誤判定するため対象外とし、以前の判定結果も
+        // 捨てて表示側に倒す
+        guard canHideByContentCheck else {
+            hiddenPlaylistIDs = []
+            checkedPlaylistIDs = []
+            return
+        }
         // 件数0のプレイリストは除外用曲IDも空にする
         for playlist in myPlaylists where isEmptyPlaylist(playlist) {
             ownPlaylistTrackIDs[playlist.id] = []
@@ -6571,8 +6592,14 @@ struct MusicAPI {
     /// 続きを辿ってから空判定する（初回分だけで「曲なし」
     /// と決めて表示すべきプレイリストを隠さないため）。
     /// 続きの取得に失敗した場合や上限まで辿っても続きが
-    /// 残る場合は、空と断定せず nil を返す
+    /// 残る場合は、空と断定せず nil を返す。
+    /// Cookie認証が実際に付かない場合（SAPISID無し等）は
+    /// ゲスト取得になって非公開分が空に見えるため、
+    /// 取得自体をせず nil（不明）を返す。本体の棚自体が
+    /// 見つからない応答（ログイン誘導・形式不一致等）も
+    /// 空と断定せず nil を返す
     func tracksOptional(browseID: String) async -> [MusicItem]? {
+        guard Auth.hasCookieAuth else { return nil }
         var body: [String: Any] = ["browseId": browseID]
         var seenTokens = Set<String>()
         for _ in 0..<5 {
@@ -6582,7 +6609,10 @@ struct MusicAPI {
             let tracks = Self.trackItems(in: json)
             if !tracks.isEmpty { return tracks }
             guard let token = Self.mainShelfContinuation(in: json)
-            else { return [] }
+            else {
+                return Self.mainShelfContents(in: json) != nil
+                    ? [] : nil
+            }
             guard seenTokens.insert(token).inserted else {
                 return nil
             }

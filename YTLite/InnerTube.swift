@@ -110,6 +110,17 @@ enum InnerTube {
         /// 高いvariantはマスターから外す
         var vp9MaxHeight: Int? = nil
         var isVP9HLS: Bool { vp9HLSHDR != nil }
+        /// HLSマスターからavc1 SDR variantだけを残して
+        /// 再生する候補の高さ上限（コーデック優先=
+        /// avc1優先、1080p以下SDRのみ）。nil=通常候補。
+        /// 絞り込みはVP9候補と同じくプロキシローダーが
+        /// マスター取得時に行い、avc1 variantが無ければ
+        /// 取得失敗にして従来HLS候補へ落とす
+        var avc1HLSMaxHeight: Int? = nil
+        var isAVC1HLS: Bool { avc1HLSMaxHeight != nil }
+        /// マスター絞り込みが要るため必ずプロキシ経由に
+        /// なるHLS候補か
+        var isFilteredHLS: Bool { isVP9HLS || isAVC1HLS }
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -164,10 +175,12 @@ enum InnerTube {
         /// HDR再生候補（AV1映像+AAC音声、高さ降順）。
         /// 成功したplayer応答から追加通信なしで抜く
         var hdrCandidates: [StreamCandidate] = []
-        /// 1080p超のSDR再生候補（AV1映像+AAC音声、高さ降順）。
-        /// HLS内の1440p/2160p variantはVP9のみでAVPlayerが
-        /// 無視し、H.264は1080pまでしか無いため、2160p等を
-        /// 選んでもHLS経路では1080p止まりになる。HDRと同じ
+        /// SDR再生候補（AV1映像+AAC音声、高さ降順）。
+        /// 1080p超はHLS内の1440p/2160p variantがVP9のみで
+        /// AVPlayerが無視し、H.264は1080pまでしか無いため、
+        /// 2160p等を選んでもHLS経路では1080p止まりになる。
+        /// 1080p以下はコーデック優先=VP9／AV1優先の時に
+        /// VP9 HLSの受け皿として使う。HDRと同じ
         /// adaptiveFormatsのAV1+AAC合成で再生するための候補
         var sdrHighCandidates: [StreamCandidate] = []
     }
@@ -2172,8 +2185,9 @@ enum InnerTube {
     /// video/mp4・av01・平文URLのみ（VP9/VP9.2はAVPlayer
     /// 再生不可、webmも不可）。
     /// hdr=true: PQ/HLG（colorInfoの伝達関数）のHDR形式。
-    /// hdr=false: HDRでない1080p超のSDR形式（HLSでは
-    /// VP9 variantしか無く1080p止まりになる高さ用）。
+    /// hdr=false: HDRでないSDR形式（1080p超はHLSでは
+    /// VP9 variantしか無く1080p止まりになる高さ用、
+    /// 1080p以下はコーデック優先=VP9／AV1優先用）。
     /// 音声は最高ビットレートのaudio/mp4（AAC）を全候補で共用。
     /// ライブは対象外。高さごとに最高ビットレート1件へ絞る
     private static func hdrCandidates(
@@ -2265,8 +2279,11 @@ enum InnerTube {
                 guard isHDR else { continue }
                 label = transfer.contains("2084") ? "PQ" : "HLG"
             } else {
-                // SDR高画質は1080p超だけ（以下はHLSで再生できる）
-                guard !isHDR, height > 1080 else { continue }
+                // SDRは全高さ分を候補に持つ。1080p以下を
+                // 実際に使うのはコーデック優先=
+                // VP9／AV1優先の時だけで、自動・avc1優先
+                // では従来通りHLSで再生する
+                guard !isHDR else { continue }
                 label = nil
             }
             // bitrate表記が無い形式（0）でも候補から

@@ -1882,9 +1882,15 @@ extension InnerTubeData {
     /// 効くため、両取得先＋continuation分も120秒間は再取得
     /// しない。
     /// 片方だけ失敗し、もう片方で1件でも取れればそれを返す。
-    /// 両方失敗、または片方失敗・もう片方成功でも空の場合は
-    /// nil（空と区別し、既存の一覧を空で上書きしない）。
-    /// 未ログイン、または両方成功して本当に空の場合は []。
+    /// 両方で1件も取れない場合は、OAuth＋Cookie併用時の
+    /// WEB＋Cookie取得と guide 取得をフォールバックに試す
+    /// （TV文脈の応答形式・認証不成立で空に見える場合の
+    /// 受け皿。デバイスコードログインで一覧が出ない報告への
+    /// 対策）。それでも空なら、認証が通っている証拠
+    /// （guideに後で見る／高く評価が含まれる）がある時だけ
+    /// 本当に空として [] を返し、それ以外は nil（空と区別し、
+    /// 既存の一覧を空で上書きしない）。
+    /// 未ログインの場合は []。
     func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
         guard Settings.isLoggedIn else { return [] }
         async let libraryTask = playlistSource(
@@ -1898,7 +1904,8 @@ extension InnerTubeData {
         var result: [PlaylistItem] = []
         var indexByID: [String: Int] = [:]
         func merge(_ items: [PlaylistItem]) {
-            for item in items {
+            for item in items
+            where !["WL", "LL"].contains(item.id) {
                 if let index = indexByID[item.id] {
                     if result[index].title.isEmpty
                         || result[index].title == L("再生リスト"),
@@ -1923,9 +1930,49 @@ extension InnerTubeData {
         merge(library.items)
         merge(aggregation.items)
 
+        // guide（左ナビ相当）のプレイリスト項目も統合する。
+        // TV文脈ではFElibrary／FEplaylist_aggregation側に
+        // 一部しか含まれない場合があり（曲入りが欠けて
+        // 非表示対象だけ残る形）、guide側で補える。
+        // guide応答は600秒キャッシュされるため追加通信は
+        // 最大10分に1回。並びは既存一覧を優先し、guideに
+        // しか無いものを後ろへ足す
+        var guideProvesAuth = false
+        if let guideJSON = try? await post(
+            "guide", body: [:], authenticated: true,
+            forceRefresh: forceRefresh) {
+            let guideItems = ITParse.playlists(
+                in: guideJSON, includeGuideEntries: true)
+            guideProvesAuth = guideItems.contains {
+                ["WL", "LL"].contains($0.id)
+            }
+            merge(guideItems)
+        }
         if !result.isEmpty { return result }
+
+        // それでも空なら、Cookieも保存されている場合に
+        // WEB＋Cookie文脈で取り直す（通常経路はOAuth優先で
+        // Cookieを使わないため、TV側の形式・認証の問題で
+        // 空になっても拾える）
+        if OAuth.isLoggedIn, Auth.hasCookieAuth {
+            async let webLibraryTask = playlistSource(
+                browseID: "FElibrary",
+                forceRefresh: forceRefresh,
+                forceWebAuth: true)
+            async let webAggregationTask = playlistSource(
+                browseID: "FEplaylist_aggregation",
+                forceRefresh: forceRefresh,
+                forceWebAuth: true)
+            let webLibrary = await webLibraryTask
+            let webAggregation = await webAggregationTask
+            merge(webLibrary.items)
+            merge(webAggregation.items)
+            if !result.isEmpty { return result }
+        }
+        // 認証が通っている証拠が無い空は、認証不成立・
+        // 形式不一致の可能性があるため空と断定しない
         return library.succeeded && aggregation.succeeded
-            ? [] : nil
+            && guideProvesAuth ? [] : nil
     }
 
     /// 再生リスト一覧の取得先1つ分。初回ページ＋
@@ -1934,7 +1981,8 @@ extension InnerTubeData {
     /// その先を辿らない。continuation取得に失敗した場合は
     /// 取れた分までを成功として返す（初回失敗だけ失敗扱い）
     private func playlistSource(browseID: String,
-                                forceRefresh: Bool)
+                                forceRefresh: Bool,
+                                forceWebAuth: Bool = false)
         async -> (items: [PlaylistItem], succeeded: Bool) {
         let maxPages = 10
         var result: [PlaylistItem] = []
@@ -1971,7 +2019,9 @@ extension InnerTubeData {
         do {
             firstJSON = try await post(
                 "browse", body: ["browseId": browseID],
-                authenticated: true, forceRefresh: forceRefresh)
+                authenticated: true,
+                forceWebAuth: forceWebAuth,
+                forceRefresh: forceRefresh)
         } catch {
             return ([], false)
         }
@@ -1989,6 +2039,7 @@ extension InnerTubeData {
             guard let json = try? await post(
                 "browse", body: ["continuation": token],
                 authenticated: true,
+                forceWebAuth: forceWebAuth,
                 forceRefresh: forceRefresh) else {
                 break
             }
@@ -2491,7 +2542,9 @@ extension ITParse {
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /
     /// compactPlaylistRenderer（MWEBのチャンネル再生リストタブ）/
     /// lockup / TV文脈の tileRenderer）
-    static func playlists(in json: JDict) -> [PlaylistItem] {
+    static func playlists(in json: JDict,
+                          includeGuideEntries: Bool = false)
+        -> [PlaylistItem] {
         var result: [PlaylistItem] = []
         var indexByID: [String: Int] = [:]
         // browseId 形式（VLPL…）で来ても素のID（PL…）に揃える。
@@ -2522,6 +2575,32 @@ extension ITParse {
                 return found != nil
             }
             return found
+        }
+        // browse遷移先（VL…）だけから拾う版。動画タイルの
+        // watchEndpoint内playlistId（再生中リスト）を
+        // プレイリスト項目と誤認しないため、tile／guide系は
+        // こちらを使う
+        func browseEndpointPlaylistID(_ node: Any?) -> String? {
+            var found: String?
+            walkUntil(node) { d in
+                if let browse = dict(d["browseEndpoint"]),
+                   let id = string(browse["browseId"]),
+                   id.hasPrefix("VL"), id.count > 2 {
+                    found = String(id.dropFirst(2))
+                }
+                return found != nil
+            }
+            return found
+        }
+        // プレイリストIDらしい形か。contentTypeが欠ける／
+        // 別表記になるTV応答でも、ID自体で判定できるように
+        func isPlaylistLikeID(_ id: String?) -> Bool {
+            guard let id else { return false }
+            let bare = normalized(id)
+            if ["WL", "LL"].contains(bare) { return true }
+            return bare.count > 10 && ["PL", "UU", "OL", "RD",
+                                       "FL", "LP"].contains(
+                                        where: { bare.hasPrefix($0) })
         }
         // 同じプレイリストが複数の形式（lockup／renderer／tile）で
         // 返ることがあり、件数が片方にしか入っていない場合がある。
@@ -2654,8 +2733,10 @@ extension ITParse {
                 ))
             }
             if let lockup = dict(d["lockupViewModel"]),
-               let contentType = string(lockup["contentType"]),
-               contentType.contains("PLAYLIST"),
+               (string(lockup["contentType"])?
+                    .contains("PLAYLIST") == true
+                || isPlaylistLikeID(
+                    string(lockup["contentId"]))),
                let rawID = string(lockup["contentId"])
                 ?? endpointPlaylistID(lockup["rendererContext"])
                 ?? endpointPlaylistID(lockup["onTap"]) {
@@ -2674,12 +2755,19 @@ extension ITParse {
                 ))
             }
             // TVHTML5 文脈（OAuthログイン時のライブラリ等）は
-            // tileRenderer で返る。以前は拾えず空になっていた
+            // tileRenderer で返る。以前は拾えず空になっていた。
+            // contentTypeが欠ける／別表記の応答でも、
+            // contentId自体がプレイリストIDらしい形か、
+            // browse遷移先がVL…なら拾う（動画タイルの
+            // watchEndpoint内playlistIdは拾わない）
             if let tile = dict(d["tileRenderer"]),
-               let contentType = string(tile["contentType"]),
-               contentType.contains("PLAYLIST"),
-               let rawID = string(tile["contentId"])
-                ?? endpointPlaylistID(tile["onSelectCommand"]) {
+               let rawID = (isPlaylistLikeID(
+                    string(tile["contentId"]))
+                    ? string(tile["contentId"]) : nil)
+                ?? browseEndpointPlaylistID(
+                    tile["onSelectCommand"]),
+               string(tile["contentType"])?
+                    .contains("CHANNEL") != true {
                 let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
                 let header = dict(dict(tile["header"])?["tileHeaderRenderer"])
                 add(PlaylistItem(
@@ -2693,6 +2781,30 @@ extension ITParse {
                             in: metadata?["lines"]),
                     thumbnailURL: imageURL(findValue(in: tile["header"],
                                                       key: "thumbnail"))
+                ))
+            }
+            // guide（左ナビ相当）の項目。遷移先がVL…のもの
+            // だけをプレイリストとして拾う（登録チャンネル等は
+            // browseIdがUC…のため混ざらない）。一覧取得の
+            // フォールバック用
+            for key in ["guideEntryRenderer",
+                        "compactLinkRenderer"]
+            where includeGuideEntries {
+                guard let r = dict(d[key]),
+                      let rawID = browseEndpointPlaylistID(
+                        r["navigationEndpoint"])
+                        ?? browseEndpointPlaylistID(r["endpoint"])
+                        ?? browseEndpointPlaylistID(r["onTap"])
+                else { continue }
+                add(PlaylistItem(
+                    id: normalized(rawID),
+                    title: text(r["title"])
+                        ?? text(r["formattedTitle"])
+                        ?? text(r["accessibility"]) ?? "",
+                    videoCountText: nil,
+                    thumbnailURL: imageURL(r["thumbnail"])
+                        ?? imageURL(findValue(
+                            in: r["icon"], key: "thumbnails"))
                 ))
             }
         }
@@ -2733,7 +2845,12 @@ extension ITParse {
             }
             if let tile = dict(d["tileRenderer"]),
                string(tile["contentType"])?
-                   .contains("PLAYLIST") == true {
+                   .contains("PLAYLIST") == true
+                || ["PL", "UU", "OL", "RD"].contains(
+                    where: {
+                        string(tile["contentId"])?
+                            .hasPrefix($0) == true
+                    }) {
                 return true
             }
             return false

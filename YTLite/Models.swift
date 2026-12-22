@@ -537,6 +537,32 @@ enum Settings {
             newValue, forKey: "ytlite.startQualityCap") }
     }
 
+    /// コーデック優先。自動は従来通り（1080p以下SDRは
+    /// 従来HLS任せ、1080p超／HDRはVP9／AV1）。
+    /// avc1優先は1080p以下SDRでHLSマスターをavc1
+    /// variantだけに絞り、VP9／AV1優先は1080p以下SDR
+    /// でもVP9 HLS→AV1合成の順に試す。1080p超／HDRは
+    /// どの設定でもVP9／AV1を許可する
+    enum CodecPreference: String {
+        case auto
+        case avc1
+        case vp9AV1 = "vp9av1"
+    }
+
+    static var codecPreference: CodecPreference {
+        get {
+            CodecPreference(
+                rawValue: UserDefaults.standard.string(
+                    forKey: "ytlite.codecPreference") ?? "")
+                ?? .auto
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue.rawValue,
+                forKey: "ytlite.codecPreference")
+        }
+    }
+
     /// HDR再生（AV1 adaptive形式、対応動画のみ。デフォルトON、
     /// 公式同様。失敗時は通常のSDR再生へ自動で落とす）
     static var hdrPlayback: Bool {

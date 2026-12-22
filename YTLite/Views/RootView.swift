@@ -1057,6 +1057,13 @@ struct RootView: View {
             if let video = session.presentedVideo {
                 VideoPageContainer(video: video)
                     .environmentObject(session)
+                    // 最小化中・除去遷移中は動画ページ全体の
+                    // タッチを受け付けない。presentedVideoをnilに
+                    // してもopacity遷移の間は階層に残る場合があり、
+                    // 不可視の下部コンテンツやプレーヤーの
+                    // ジェスチャー層がミニ表示中のタップを拾っていた
+                    .allowsHitTesting(session.presentedVideo != nil
+                                      && !session.isMinimizing)
                     // 背景はVideoView側の1枚だけ（ここにも重ねると
                     // フェードしても黒が残り、裏のフィードが透けない）
                     .modifier(OpenFromThumbnail(session: session,
