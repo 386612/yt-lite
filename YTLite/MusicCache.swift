@@ -1035,23 +1035,23 @@ final class MusicCacheStore: ObservableObject {
            estimated > 0,
            abs(totalBytes - estimated) > max(1024 * 1024,
                                              estimated / 10) {
-            return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+            return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)")
         }
         do {
             try handle.synchronize()
             try handle.close()
-        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)") }
         let size = (try? FileManager.default
             .attributesOfItem(atPath: partialURL.path)[.size]
             as? Int) ?? 0
         guard Int64(size) == totalBytes, isCurrent() else {
-            return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+            return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)")
         }
         do {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: partialURL,
                                              to: destination)
-        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)") }
         return (true, lastStatus, "offset=\(offset) total=\(totalBytes)")
     }
 
