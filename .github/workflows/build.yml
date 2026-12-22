@@ -1,4 +1,6 @@
 name: Build YTLite IPA
+# レースrunの識別用。手動実行は race が付かない
+run-name: Build ${{ inputs.runner || 'race-starter' }}${{ inputs.race && ' race' || '' }}
 
 on:
   push:
@@ -10,63 +12,67 @@ on:
         type: choice
         options:
           - macos-15
+          - macos-26
           - macos-15-intel
         default: macos-15
+      race:
+        description: "3ランナー同時レース分（push時の自動dispatch用）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
-  # watchdogがIntel実行を追加でdispatchするために必要
+  # レースrunのdispatchとキャンセルに必要
   actions: write
 
-# ARMとIntelは別グループにし、Intel追加時にARMをキャンセルしない。
-# 同じランナーの古いrunだけキャンセルする
+# ランナーごとに別グループ。同じランナーの古いrunだけキャンセルする。
+# push時のstarterは別グループにし、dispatchしたレースrunに
+# キャンセルされないようにする
 concurrency:
-  group: build-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
+  group: build-${{ github.ref }}-${{ github.event_name }}-${{ inputs.runner || 'starter' }}
   cancel-in-progress: true
 
 jobs:
-  # ARM（macos-15）は割り当て待ちで15分キャンセルされることがある。
-  # run開始から2分経ってもbuildジョブが未割当（queued）なら、
-  # Intel（macos-15-intel）実行を追加し、ARM側も残す。
-  # buildが開始したら即終了するので、通常時の所要時間は増えない。
-  # Intel指定時（再実行側）はこのジョブ自体を動かさない
-  watchdog:
-    if: inputs.runner != 'macos-15-intel'
+  # push時は3ランナー（macos-15 / macos-26 / macos-15-intel）を
+  # 同時にdispatchしてレースさせる。ARMが割り当てられた時点で
+  # 遅いIntel側をキャンセルし、公開後に残りのレースrunも止める
+  starter:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - name: Fall back to Intel if ARM runner not allocated in 2 min
+      - name: Dispatch race runs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
           REF: ${{ github.ref_name }}
         run: |
-          CREATED=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
-          DEADLINE=$(( $(date -d "$CREATED" +%s) + 120 ))
-          while :; do
-            STATUS=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" \
-              --jq '.jobs[] | select(.name == "build") | .status' | head -1)
-            echo "build job: ${STATUS:-unknown}"
-            case "$STATUS" in
-              in_progress|completed)
-                echo "ARM runner allocated; nothing to do"
-                exit 0
-                ;;
-            esac
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              break
-            fi
-            sleep 15
+          for RUNNER in macos-15 macos-26 macos-15-intel; do
+            gh workflow run build.yml -R "$REPO" --ref "$REF" \
+              -f runner="$RUNNER" -f race=true
           done
-          echo "ARM runner not allocated within 2 min; adding Intel run"
-          # ARM側はキャンセルせず残し、Intel側を追加でdispatchする
-          gh workflow run build.yml -R "$REPO" --ref "$REF" \
-            -f runner=macos-15-intel
 
   build:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
+      # ARMが割り当てられた時点で、同一コミットのIntelレースrunを止める。
+      # Intelが先に割り当てられていた場合はここでキャンセルされる
+      - name: Cancel Intel race run
+        if: inputs.race && inputs.runner != 'macos-15-intel'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | contains(\"macos-15-intel race\")) | .id" \
+          | while read -r ID; do
+              echo "cancelling Intel race run $ID"
+              gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
+            done
+
       - uses: actions/checkout@v4
 
       # Liquid Glass（glassEffect）はXcode 26 SDKでビルドした時だけ入る。
@@ -132,7 +138,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
+          if [ -z "$NOTES" ]; then
+            NOTES=$(gh api "repos/$REPO/commits/$SHA" --jq .commit.message)
+          fi
           TAG="ytlite-latest"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease
@@ -140,3 +151,18 @@ jobs:
             gh release create "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease --target "${{ github.sha }}"
           fi
           gh release upload "$TAG" YTLite.ipa --clobber
+
+      - name: Cancel remaining race runs
+        if: inputs.race
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | endswith(\" race\")) | .id" \
+          | while read -r ID; do
+              echo "cancelling race run $ID"
+              gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
+            done
