@@ -147,23 +147,109 @@ jobs:
           name: YTLite-ipa
           path: YTLite.ipa
 
+      # SideStore/AltStore用ソース（apps.json）もここで生成し、
+      # IPAと一緒に固定リリースへ上書きする。ソースURLは
+      # https://github.com/386612/yt-lite/releases/download/ytlite-latest/apps.json
+      # で、リポジトリへコミットしなくても毎ビルド最新になる
       - name: Publish to fixed release (overwrite)
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ github.event.head_commit.message }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           if [ -z "$NOTES" ]; then
             NOTES=$(gh api "repos/$REPO/commits/$SHA" --jq .commit.message)
           fi
+          export NOTES
+          python3 - <<'PY'
+          import json, os, re
+          from datetime import datetime, timezone
+
+          repo = os.environ["REPO"]
+          notes = os.environ.get("NOTES", "").strip()
+          date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          size = os.path.getsize("YTLite.ipa")
+          download_url = f"https://github.com/{repo}/releases/download/ytlite-latest/YTLite.ipa"
+          source_url = f"https://github.com/{repo}/releases/download/ytlite-latest/apps.json"
+
+          # バージョンはproject.ymlのMARKETING_VERSIONに合わせる
+          # （ビルド時のMARKETING_VERSION上書きと同じ値）
+          version = "0.4.0"
+          try:
+              with open("project.yml", encoding="utf-8") as f:
+                  m = re.search(r'MARKETING_VERSION:\s*"?([0-9][0-9A-Za-z.\-]*)', f.read())
+                  if m:
+                      version = m.group(1)
+          except OSError:
+              pass
+
+          # リポジトリのapps.jsonを雛形にし、無ければ最小構成から作る
+          try:
+              with open("apps.json", encoding="utf-8") as f:
+                  data = json.load(f)
+          except (OSError, ValueError):
+              data = {
+                  "name": "YTLite",
+                  "identifier": "com.386612.ytlite.source",
+                  "apps": [{
+                      "name": "YTLite",
+                      "bundleIdentifier": "com.386612.ytlite",
+                      "developerName": "386612",
+                      "subtitle": "軽量なYouTube / YouTube Musicクライアント",
+                      "iconURL": f"https://raw.githubusercontent.com/{repo}/main/YTLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+                      "tintColor": "#FD0132",
+                      "category": "entertainment",
+                      "beta": True,
+                      "versions": [{}],
+                      "appPermissions": {
+                          "entitlements": ["com.apple.developer.siri"],
+                          "privacy": {
+                              "NSMicrophoneUsageDescription": "音声検索にマイクを使用します。",
+                              "NSSiriUsageDescription": "SiriからMusicの再生操作に使用します。",
+                              "NSSpeechRecognitionUsageDescription": "音声検索の文字起こしに使用します。",
+                          },
+                      },
+                  }],
+                  "news": [],
+              }
+
+          data["sourceURL"] = source_url
+          app = data["apps"][0]
+          if not app.get("versions"):
+              app["versions"] = [{}]
+          latest = app["versions"][0]
+          latest.update({
+              "version": version,
+              "buildVersion": os.environ["RUN_NUMBER"],
+              "date": date,
+              "localizedDescription": notes,
+              "downloadURL": download_url,
+              "size": size,
+              "minOSVersion": "17.0",
+          })
+          # 旧AltStore形式の併記フィールドも揃える
+          app.update({
+              "version": version,
+              "versionDate": date,
+              "versionDescription": notes,
+              "downloadURL": download_url,
+              "size": size,
+          })
+
+          with open("apps.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(f"apps.json: version={version} build={os.environ['RUN_NUMBER']} size={size} date={date}")
+          PY
           TAG="ytlite-latest"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease
           else
             gh release create "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease --target "${{ github.sha }}"
           fi
-          gh release upload "$TAG" YTLite.ipa --clobber
+          gh release upload "$TAG" YTLite.ipa apps.json --clobber
 
       # 公開後に残りのレースrunを止める。Intelも含め常に止める
       # （5分条件はARM開始時のキャンセルだけ）
