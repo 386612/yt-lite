@@ -952,8 +952,8 @@ private struct MusicDetailScrollLockConfigurator:
             var ancestor = superview
             while let current = ancestor {
                 if let scrollView = current as? UIScrollView {
-                    if !scrollView.directionalLockEnabled {
-                        scrollView.directionalLockEnabled = true
+                    if !scrollView.isDirectionalLockEnabled {
+                        scrollView.isDirectionalLockEnabled = true
                     }
                     if !scrollView.canCancelContentTouches {
                         scrollView.canCancelContentTouches = true
