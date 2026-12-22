@@ -116,6 +116,11 @@ final class PoTokenGenerator {
             identifier: identifier, kind: kind)
     }
 
+    /// 直近の発行結果（診断用。トークン値・識別子は含めない）
+    func lastDiagnostic(context: Context) -> String {
+        session(for: context).lastMintDiagnostic
+    }
+
     /// 文脈1つ分のWebView・minter・トークンキャッシュ。
     /// ゲストとCookieでWebViewを共有すると、Cookieを入れた
     /// 時点からゲスト用トークンまでログイン状態に紐づいて
@@ -143,6 +148,8 @@ final class PoTokenGenerator {
         /// 落ちる形になっていた
         private var mintTask: Task<String?, Never>? = nil
         private var lastLoadError = ""
+        /// 直近の発行結果（診断用。成功／失敗理由だけ）
+        private(set) var lastMintDiagnostic = "未発行"
         /// 発行済みトークンのキャッシュ（identifier別）。
         /// GVS用セッション束縛トークンは文脈ごとのvisitorDataで
         /// 再利用できるため、
@@ -244,6 +251,7 @@ final class PoTokenGenerator {
                 guard self.generation == taskGeneration else {
                     return nil
                 }
+                self.lastMintDiagnostic = result.diagnostic
                 if let token = result.token, !token.isEmpty {
                     self.tokenCache[identifier] = (
                         token,

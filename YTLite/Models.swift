@@ -144,6 +144,18 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicTracksDebug") }
     }
 
+    /// Music再生候補・キャッシュ取得の失敗理由診断
+    /// （候補形式・pot有無・HTTP状態・取得位置。
+    /// タイトル・ID・トークン値は含めない）
+    static var musicStreamDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicStreamDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicStreamDebug") }
+    }
+    static var musicCacheDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicCacheDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicCacheDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを

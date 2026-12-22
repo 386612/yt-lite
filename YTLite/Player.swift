@@ -1428,7 +1428,7 @@ final class PlayerController: ObservableObject {
                candidate.streamKind != .hls {
                 if let token = await InnerTube.gvsPoToken(
                     context: candidate.gvsPoTokenContext,
-                    timeoutSeconds: 6, waiting: true) {
+                    timeoutSeconds: 15, waiting: true) {
                     guard !Task.isCancelled,
                           generation == loadGeneration,
                           currentVideoID == videoID else { return }

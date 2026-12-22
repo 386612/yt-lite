@@ -556,9 +556,14 @@ enum InnerTube {
                     var mintedToken: String? = nil
                     if initialGvsPoToken == nil {
                         if audioOnly, stream.kind != .hls {
+                            // コンテンツPO発行と同じセッションで
+                            // 直列のため、6秒だと発行待ちの列で
+                            // 期限切れになりpot無しで始まって
+                            // 約50秒で無音になる（実機報告）。
+                            // Music音声だけ最大15秒待つ
                             mintedToken = await Self.gvsPoToken(
                                 context: gvsContext,
-                                timeoutSeconds: 6, waiting: true)
+                                timeoutSeconds: 15, waiting: true)
                         } else if gvsContext == .cookie {
                             // Cookie文脈は事前発行しないため、
                             // 候補採用後に実際に使う分だけここで
@@ -588,6 +593,24 @@ enum InnerTube {
                             resolution.sdrHighCandidates[index]
                                 .gvsPoToken = token
                         }
+                    }
+                    if audioOnly {
+                        let candidate = resolution.candidates[
+                            resolution.candidates.count - 1]
+                        let mintDiagnostic = await PoTokenGenerator
+                            .shared.lastDiagnostic(context: gvsContext)
+                        Settings.musicStreamDebug =
+                            "client=\(routeSource.clientName)"
+                            + " auth=\(routeSource.auth)"
+                            + " kind=\(stream.kind)"
+                            + " audioOnlyFormat="
+                            + "\(candidate.audioOnlyFormat)"
+                            + " pot=\(candidate.gvsPoToken != nil)"
+                            + " potContext=\(gvsContext)"
+                            + " poEnabled="
+                            + "\(Settings.poTokenEnabled)"
+                            + " mint="
+                            + mintDiagnostic
                     }
                     return
                 } catch is CancellationError {

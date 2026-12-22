@@ -32,6 +32,11 @@ final class MusicNavigationState: ObservableObject {
     @Published var removingPlaylistTrackKeys: Set<String> = []
     @Published var isLoadingList: Bool = false
     @Published var libraryLoadRequest: Int = 0
+    /// 詳細の横ドラッグで曲行タップを抑止する状態。
+    /// ラッパー（ジェスチャ側）と曲行（Button側）が
+    /// 同じインスタンスを見る必要があるためここに置く。
+    /// @Publishedにしない（ドラッグで再評価させない）
+    let detailTapSuppressor = MusicDetailTapSuppressor()
 }
 
 /// Musicホームの棚
@@ -786,6 +791,68 @@ private struct MusicAllHost: View {
     }
 }
 
+/// 詳細内の横ドラッグで曲行タップが成立しないよう
+/// 抑止するための共有状態。縦ScrollViewは横ドラッグでは
+/// スクロール自体を始めないため、方向ロック＋
+/// canCancelContentTouchesだけではタッチがキャンセル
+/// されず、指を離した時に行のButtonが発火してしまう
+/// （実機報告 2026-12-23）。ドラッグ中と終了直後だけ
+/// タップを無効化する。ObservableObjectにしないのは、
+/// ドラッグのたびに詳細全体を再評価させないため
+/// （参照をそのまま渡し、中身の変化では再描画しない）
+final class MusicDetailTapSuppressor {
+    private var isDragActive = false
+    private var lastDragEndedAt: Date?
+    private var clearGeneration = 0
+    private var lastClearScheduledAt: Date?
+
+    /// 8pt以上のドラッグが始まった／続いている。
+    /// 軸を問わない（斜め引きでもタップにしない。
+    /// 縦スクロールは従来通りScrollView側が担う）
+    func noteDragChanged() {
+        isDragActive = true
+        // 終了通知が来なかった場合の保険。移動が続く間は
+        // 予約を先送りし、長いスライドの途中で解除しない
+        let now = Date()
+        if let last = lastClearScheduledAt,
+           now.timeIntervalSince(last) < 1 {
+            return
+        }
+        lastClearScheduledAt = now
+        clearGeneration += 1
+        let generation = clearGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+            [weak self] in
+            guard let self,
+                  self.clearGeneration == generation else { return }
+            self.isDragActive = false
+        }
+    }
+
+    func noteDragEnded() {
+        isDragActive = false
+        lastDragEndedAt = Date()
+        clearGeneration += 1
+        lastClearScheduledAt = nil
+    }
+
+    func reset() {
+        isDragActive = false
+        lastDragEndedAt = nil
+        clearGeneration += 1
+        lastClearScheduledAt = nil
+    }
+
+    /// Buttonの発火とドラッグ終了通知のどちらが先でも
+    /// 抑止できるよう、終了後0.25秒も対象にする
+    /// （通常タップはドラッグ自体が始まらないため不変）
+    var shouldSuppressTap: Bool {
+        if isDragActive { return true }
+        guard let ended = lastDragEndedAt else { return false }
+        return Date().timeIntervalSince(ended) < 0.25
+    }
+}
+
 /// 詳細（プレイリスト／アルバム／アーティスト等）の
 /// 左端スワイプ戻り専用ラッパー。詳細はNavigationStack
 /// ではなくタブ中身への重ね表示のためシステムの戻る
@@ -814,9 +881,13 @@ private struct MusicListBackSwipe<Content: View>: View {
     @State private var lockedHorizontal: Bool?
     /// 左端以外も含め、横ドラッグで確定した間だけ
     /// 詳細内の縦スクロールを止める（斜め引きで縦横
-    /// 両方が動くのを防ぐ。曲タップのキャンセルは
-    /// 曲一覧側の方向ロックが担う）
+    /// 両方が動くのを防ぐ。曲タップの抑止は
+    /// tapSuppressorが担う。方向ロックだけでは横
+    /// ドラッグ時にタッチがキャンセルされないため）
     @State private var horizontalDragLocked = false
+    /// 横スライドで曲行タップが発火しないための抑止状態。
+    /// 曲行側と同じインスタンスを親から受け取る
+    let tapSuppressor: MusicDetailTapSuppressor
     /// 横／縦の軸判定が済んだドラッグかどうか。
     /// 一度決めたらドラッグ終了まで変えない
     @State private var dragAxisDecided = false
@@ -825,9 +896,11 @@ private struct MusicListBackSwipe<Content: View>: View {
     @State private var suppressionGeneration = 0
 
     init(generation: Int, onClose: @escaping (Int) -> Void,
+         tapSuppressor: MusicDetailTapSuppressor,
          @ViewBuilder content: () -> Content) {
         self.generation = generation
         self.onClose = onClose
+        self.tapSuppressor = tapSuppressor
         self.content = content()
     }
 
@@ -846,6 +919,7 @@ private struct MusicListBackSwipe<Content: View>: View {
                 horizontalDragLocked = false
                 dragAxisDecided = false
                 suppressionGeneration += 1
+                tapSuppressor.reset()
             }
     }
 
@@ -859,6 +933,9 @@ private struct MusicListBackSwipe<Content: View>: View {
         DragGesture(minimumDistance: 8,
                     coordinateSpace: .global)
             .onChanged { value in
+                // 軸判定前でも、8pt以上動いた時点でタップ
+                // 抑止を始める（離した時のButton発火防止）
+                tapSuppressor.noteDragChanged()
                 guard !dragAxisDecided else { return }
                 let width = abs(value.translation.width)
                 let height = abs(value.translation.height)
@@ -879,6 +956,7 @@ private struct MusicListBackSwipe<Content: View>: View {
                 }
             }
             .onEnded { _ in
+                tapSuppressor.noteDragEnded()
                 dragAxisDecided = false
                 guard horizontalDragLocked else { return }
                 suppressionGeneration += 1
@@ -899,6 +977,7 @@ private struct MusicListBackSwipe<Content: View>: View {
     private var gesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
+                tapSuppressor.noteDragChanged()
                 if lockedHorizontal == nil {
                     lockedHorizontal =
                         value.startLocation.x <= 28
@@ -912,6 +991,7 @@ private struct MusicListBackSwipe<Content: View>: View {
                 offset = max(0, value.translation.width - 12)
             }
             .onEnded { value in
+                tapSuppressor.noteDragEnded()
                 let wasLocked = lockedHorizontal == true
                 lockedHorizontal = nil
                 guard wasLocked, offset > 0 else { return }
@@ -941,9 +1021,11 @@ private struct MusicListBackSwipe<Content: View>: View {
 /// 当てるための透明ビュー。曲一覧のScrollViewの中
 /// （LazyVStackの背景）に置き、祖先の実物
 /// UIScrollViewを探して設定する。横ドラッグが先に
-/// 優勢になると縦スクロールが始まらず、
-/// canCancelContentTouchesで曲行タップ（再生）も
-/// キャンセルされる。縦ドラッグは従来通り。
+/// 優勢になると縦スクロールが始まらない。ただし
+/// スクロールが始まらない分canCancelContentTouches
+/// では曲行タップがキャンセルされないため、タップ
+/// 抑止はMusicDetailTapSuppressor側で明示的に行う。
+/// 縦ドラッグは従来通り。
 /// 左端スワイプ戻りはMusicListBackSwipe側が担う
 private struct MusicDetailScrollLockConfigurator:
     UIViewRepresentable {
@@ -1400,7 +1482,8 @@ private struct MusicViewContent: View {
                                     == generation else { return }
                             state.openedList = nil
                             state.openedTracks = []
-                        }) {
+                        },
+                        tapSuppressor: state.nav.detailTapSuppressor) {
                         listView(openedList)
                             .background(
                                 YTColor.background
@@ -3166,6 +3249,9 @@ private struct MusicViewContent: View {
                     if !tracks.isEmpty {
                         HStack(spacing: 10) {
                             Button {
+                                guard !state.nav.detailTapSuppressor
+                                    .shouldSuppressTap
+                                else { return }
                                 playQueue(tracks, startAt: 0,
                                           sourceBrowseID: list.browseID)
                             } label: {
@@ -3178,6 +3264,9 @@ private struct MusicViewContent: View {
                                     .cornerRadius(18)
                             }
                             Button {
+                                guard !state.nav.detailTapSuppressor
+                                    .shouldSuppressTap
+                                else { return }
                                 shuffleOn = true
                                 playQueue(tracks,
                                           startAt: Int.random(
@@ -3214,7 +3303,8 @@ private struct MusicViewContent: View {
                         ForEach(tracks) { item in
                             trackRow(item, siblings: tracks,
                                          playlistID: removablePlaylistID,
-                                         sourceBrowseID: list.browseID)
+                                         sourceBrowseID: list.browseID,
+                                         inDetail: true)
                         }
                     }
                     // ヘッダーと並ぶVStack内のScrollViewのため
@@ -3244,13 +3334,20 @@ private struct MusicViewContent: View {
     private func trackRow(_ item: MusicItem,
                           siblings: [MusicItem],
                           playlistID: String? = nil,
-                          sourceBrowseID: String? = nil)
+                          sourceBrowseID: String? = nil,
+                          inDetail: Bool = false)
         -> some View {
         let isCurrent = item.videoID != nil
             && session.currentVideo?.id == item.videoID
             && currentTrack != nil
         return HStack(spacing: 0) {
           Button {
+            // 詳細で横スライドした直後の発火はタップとして
+            // 扱わない（方向ロックだけではキャンセルされず
+            // 再生されてしまうため）
+            guard !inDetail
+                    || !state.nav.detailTapSuppressor.shouldSuppressTap
+            else { return }
             open(item, siblings: siblings,
                  sourceBrowseID: sourceBrowseID)
           } label: {
@@ -5900,6 +5997,9 @@ private struct MusicViewContent: View {
             // 分類理由だけ。設定→その他→診断）
             var checkDebugLines = [
                 "route=\(route.rawValue)"
+                + " oauth=\(OAuth.isLoggedIn)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
+                + " hasCookies=\(Settings.hasCookies)"
                 + " total=\(candidatePlaylists.count)"
                 + " checked=\(unchecked.count)"]
             for (index, playlist) in unchecked.enumerated() {
@@ -7141,9 +7241,16 @@ struct MusicAPI {
         // TV判定では曲入りでも詳細だけ空になるずれがあった
         if browseID.hasPrefix("VL"), OAuth.isLoggedIn,
            !Auth.hasCookieAuth,
-           let tvTracks = await tvTracksOptional(
-               browseID: browseID).tracks {
-            return tvTracks
+           !LinkedPlaylists.contains(
+               String(browseID.dropFirst(2))) {
+            // 判定（TV経路・Music形式だけ）で不明／空でも
+            // WEB_REMIXゲストへ落とすと、通常動画だけの
+            // プレイリストが詳細では曲一覧として出て、
+            // 判定と詳細が食い違う（実機診断2026-12-23:
+            // route=WEB_REMIX items=22）。リンク追加分だけは
+            // 限定公開をゲストで開ける形を残す
+            return await tvTracksOptional(
+                browseID: browseID).tracks ?? []
         }
         guard let json = try? await post(
             "browse", body: ["browseId": browseID]) else { return [] }
@@ -7302,14 +7409,33 @@ struct MusicAPI {
         do {
             let channels = try await InnerTubeData()
                 .subscribedChannels()
-            let artists = channels.filter { $0.isVerifiedArtist }
+            // TV tile形式には公式アーティストバッジが入らず
+            // artists=0だった（実機診断2026-12-23:
+            // channels=32 artists=0）。自動生成のアーティスト
+            // チャンネル（名前末尾「- Topic」）も拾う。
+            // 通常チャンネル全件表示はしない（アーティスト
+            // でない登録チャンネルまで混ざるため）
+            let badgeArtists = channels.filter {
+                $0.isVerifiedArtist
+            }
+            let topicArtists = channels.filter {
+                !$0.isVerifiedArtist
+                    && $0.title.hasSuffix("- Topic")
+            }
+            let artists = badgeArtists + topicArtists
             lines.append(
                 "FEchannels: channels=\(channels.count)"
-                + " artists=\(artists.count)")
+                + " artists=\(artists.count)"
+                + " badge=\(badgeArtists.count)"
+                + " topic=\(topicArtists.count)")
             if !artists.isEmpty {
                 return finish(artists.map { channel in
                     MusicItem(id: channel.id,
-                              title: channel.title,
+                              title: channel.title.hasSuffix(
+                                  " - Topic")
+                                  ? String(channel.title
+                                      .dropLast(8))
+                                  : channel.title,
                               subtitle: "アーティスト",
                               thumbnailURL: channel.avatarURL,
                               videoID: nil,
@@ -7491,37 +7617,40 @@ struct MusicAPI {
         // 空／非表示で一致させる
         let tracks = Self.tvTrackItems(
             in: json, allowVideoFallback: false)
-        if followContinuation {
-            let followed = await followTrackContinuation(
-                firstJSON: json,
-                extract: {
-                    Self.tvTrackItems(
-                        in: $0, allowVideoFallback: false)
-                }
-            ) { token in
-                try? await InnerTubeData().tvBrowse(
-                    browseID: browseID, continuation: token)
+        if !followContinuation, !tracks.isEmpty {
+            return (tracks, "ok")
+        }
+        // 詳細は最大20ページ、曲なし判定も初回が空なら
+        // 最大5ページまで続きを辿る。初回空＋continuation
+        // ありを即「不明＝表示」にすると、通常動画だけの
+        // プレイリスト（Music形式0件・続きあり）が
+        // 消えない（実機報告2026-12-23）
+        let followed = await followTrackContinuation(
+            firstJSON: json,
+            maxPages: followContinuation ? 20 : 5,
+            extract: {
+                Self.tvTrackItems(
+                    in: $0, allowVideoFallback: false)
             }
+        ) { token in
+            try? await InnerTubeData().tvBrowse(
+                browseID: browseID, continuation: token)
+        }
+        if followContinuation {
             Settings.musicTracksDebug =
                 "route=TV pages=\(followed.pages)"
                 + " items=\(followed.items.count)"
                 + " exhausted=\(followed.exhausted)"
-            if !followed.items.isEmpty {
-                return (followed.items,
-                        "ok pages=\(followed.pages)")
-            }
-            if !followed.exhausted {
-                return (nil, "unknown-continuation")
-            }
-            // 続きまで辿って空なら下の空判定へ進む
-        } else if !tracks.isEmpty {
-            return (tracks, "ok")
         }
-        if Self.mainShelfContinuation(in: json) != nil
-            || ITParse.feedVideos(in: json)
-                .continuation != nil {
-            return (nil, "unknown-continuation")
+        if !followed.items.isEmpty {
+            return (followed.items,
+                    "ok pages=\(followed.pages)")
         }
+        if !followed.exhausted {
+            return (nil, "unknown-continuation"
+                + " pages=\(followed.pages)")
+        }
+        // 続きまで辿って空なら下の空判定へ進む
         if Self.mainShelfContents(in: json) != nil {
             return ([], "empty-shelf")
         }
@@ -7531,6 +7660,15 @@ struct MusicAPI {
         let rendererText = renderers.prefix(4)
             .map { "\($0.key):\($0.value)" }
             .joined(separator: ",")
+        // セクション一覧がありログイン誘導でなければ、
+        // ヘッダーが拾えなくても詳細（同じTV経路）では
+        // 空になる形として曲なし扱い（Cookie判定と同条件）
+        if Self.sectionListContents(in: json) != nil,
+           !renderers.contains(
+               where: { $0.key == "genericPromoRenderer" }),
+           ITParse.playlistHeader(in: json, id: bareID) == nil {
+            return ([], "empty-section[\(rendererText)]")
+        }
         guard Self.sectionListContents(in: json) != nil,
               let header = ITParse.playlistHeader(
                 in: json, id: bareID)
@@ -7552,6 +7690,7 @@ struct MusicAPI {
     /// 残っていない場合だけtrue（空判定に使う）
     private func followTrackContinuation(
         firstJSON: [String: Any],
+        maxPages: Int = 20,
         extract: ([String: Any]) -> [MusicItem],
         fetch: (String) async -> [String: Any]?
     ) async -> (items: [MusicItem], pages: Int,
@@ -7571,7 +7710,7 @@ struct MusicAPI {
         var pages = 1
         var json = firstJSON
         var seenTokens = Set<String>()
-        while pages < 20 {
+        while pages < maxPages {
             guard let token = Self.trackContinuation(in: json)
             else { return (items, pages, true) }
             guard seenTokens.insert(token).inserted else {

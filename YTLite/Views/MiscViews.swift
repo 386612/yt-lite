@@ -3164,6 +3164,18 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
+            if !Settings.musicStreamDebug.isEmpty {
+                Text(verbatim: Lf("Music再生候補診断: %@", "\(Settings.musicStreamDebug)"))
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
+            if !Settings.musicCacheDebug.isEmpty {
+                Text(verbatim: Lf("Musicキャッシュ取得診断: %@", "\(Settings.musicCacheDebug)"))
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
             // プレイリスト取得診断。デバイスコードログインで
             // 一覧が出ない場合の切り分け用に、ソースごとの
             // HTTP状態・応答サイズ・拾えた件数・renderer集計を

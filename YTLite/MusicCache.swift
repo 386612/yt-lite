@@ -604,14 +604,22 @@ final class MusicCacheStore: ObservableObject {
     func cacheManually(
         video: VideoItem,
         candidate: InnerTube.StreamCandidate? = nil) async -> Bool {
-        guard Settings.musicCacheEnabled else { return false }
+        guard Settings.musicCacheEnabled else {
+            Settings.musicCacheDebug = "stage=manual reason=cache-off"
+            return false
+        }
         if isCached(video.id) {
             refreshArtworkIfNeeded()
             return true
         }
         guard !downloadingIDs.contains(video.id),
               downloadingIDs.count < Self.maxQueuedDownloads
-        else { return false }
+        else {
+            Settings.musicCacheDebug =
+                "stage=manual reason=queue"
+                + " queued=\(downloadingIDs.count)"
+            return false
+        }
         // 手動追加は403抑制を無視して試す
         failureSuppression[video.id] = nil
         let token = UUID()
@@ -652,9 +660,21 @@ final class MusicCacheStore: ObservableObject {
                       videoID: video.id, token: token,
                       generation: startGeneration,
                       itemGeneration: startItemGeneration)
-            else { return false }
+            else {
+                Settings.musicCacheDebug =
+                    "stage=manual reason="
+                    + (resolved == nil
+                        ? "resolve-nil"
+                        : "format kind="
+                            + "\(String(describing: resolved?.streamKind))")
+                return false
+            }
             if let estimated = resolved.estimatedBytes,
                estimated > Settings.musicCacheLimitBytes {
+                Settings.musicCacheDebug =
+                    "stage=manual reason=estimated-over-limit"
+                    + " estimated=\(estimated)"
+                    + " limit=\(Settings.musicCacheLimitBytes)"
                 return false
             }
             return await self.download(
@@ -736,6 +756,15 @@ final class MusicCacheStore: ObservableObject {
             }
         }
         guard result.ok else {
+            Settings.musicCacheDebug =
+                "stage=fetch reason=\(result.detail)"
+                + " status=\(result.status.map(String.init) ?? "none")"
+                + " pot=\(fetchCandidate.gvsPoToken != nil)"
+                + " potContext=\(fetchCandidate.gvsPoTokenContext)"
+                + " poEnabled=\(Settings.poTokenEnabled)"
+                + " mint="
+                + PoTokenGenerator.shared.lastDiagnostic(
+                    context: fetchCandidate.gvsPoTokenContext)
             if result.status == 403 {
                 // 再生のたびに取得を繰り返さないよう抑制する
                 failureSuppression[video.id] =
@@ -763,12 +792,21 @@ final class MusicCacheStore: ObservableObject {
         }
         guard !audioTracks.isEmpty, durationOK,
               Settings.musicCacheEnabled, isCurrent() else {
+            Settings.musicCacheDebug =
+                "stage=verify tracks=\(audioTracks.count)"
+                + " duration=\(Int(duration))"
+                + " expected="
+                + "\(expectedDuration.map { String(Int($0)) } ?? "none")"
+                + " pot=\(fetchCandidate.gvsPoToken != nil)"
             try? FileManager.default.removeItem(at: destination)
             return false
         }
         // 上限より大きい曲は保存せず、他曲も消さない
         let bytes = fileSize(at: destination)
         guard bytes <= Settings.musicCacheLimitBytes else {
+            Settings.musicCacheDebug =
+                "stage=limit bytes=\(bytes)"
+                + " limit=\(Settings.musicCacheLimitBytes)"
             try? FileManager.default.removeItem(at: destination)
             return false
         }
@@ -841,6 +879,10 @@ final class MusicCacheStore: ObservableObject {
         if Settings.musicArtworkQuality != artworkQuality {
             refreshArtworkIfNeeded()
         }
+        Settings.musicCacheDebug =
+            "stage=done ok=\(isCached(video.id))"
+            + " bytes=\(bytes)"
+            + " pot=\(fetchCandidate.gvsPoToken != nil)"
         // 上限超過で今入れた曲自体が消えた場合は失敗扱い
         return isCached(video.id)
     }
@@ -867,7 +909,8 @@ final class MusicCacheStore: ObservableObject {
         _ candidate: InnerTube.StreamCandidate,
         to destination: URL,
         expectedDuration: Double?,
-        isCurrent: () -> Bool) async -> (ok: Bool, status: Int?) {
+        isCurrent: () -> Bool)
+        async -> (ok: Bool, status: Int?, detail: String) {
         let url = StreamProxyLoader.appendingPoToken(
             candidate.url, token: candidate.gvsPoToken)
         // 区切り幅。長さが分かれば音声ビットレート上限
@@ -903,7 +946,7 @@ final class MusicCacheStore: ObservableObject {
             try? FileManager.default.removeItem(at: partialURL)
         }
         guard let handle = try? FileHandle(
-            forWritingTo: partialURL) else { return (false, nil) }
+            forWritingTo: partialURL) else { return (false, nil, "file-handle") }
         defer { try? handle.close() }
 
         var offset: Int64 = 0
@@ -911,11 +954,11 @@ final class MusicCacheStore: ObservableObject {
         var lastStatus: Int? = nil
         while totalBytes == nil || offset < (totalBytes ?? 0) {
             guard isCurrent(), Settings.musicCacheEnabled
-            else { return (false, lastStatus) }
+            else { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
             // 上限を大きく超える取得は途中で止める
             // （アートワーク分を残すため上限そのもので切る）
             if offset > Settings.musicCacheLimitBytes {
-                return (false, lastStatus)
+                return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
             }
             let end = totalBytes.map {
                 min(offset + chunkBytes, $0) - 1
@@ -931,7 +974,7 @@ final class MusicCacheStore: ObservableObject {
                 (data, response) = try await AppNetwork.session
                     .data(for: request)
             } catch {
-                return (false, lastStatus)
+                return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
             }
             let http = response as? HTTPURLResponse
             let status = http?.statusCode
@@ -941,20 +984,20 @@ final class MusicCacheStore: ObservableObject {
                 continue
             }
             guard let status, status < 400 else {
-                return (false, status)
+                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
             }
             if status == 200 {
                 // Rangeが無視された。全体を1回で受け取れた
                 // 場合だけ成功とし、途中からの200は失敗
-                guard offset == 0 else { return (false, status) }
+                guard offset == 0 else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
                 let declared = http?.expectedContentLength ?? -1
                 guard declared > 0,
                       Int64(data.count) == declared,
                       declared <= Settings.musicCacheLimitBytes
-                else { return (false, status) }
+                else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
                 totalBytes = declared
                 do { try handle.write(contentsOf: data) }
-                catch { return (false, status) }
+                catch { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
                 offset = declared
                 break
             }
@@ -965,11 +1008,11 @@ final class MusicCacheStore: ObservableObject {
                   range.start == offset,
                   range.end >= range.start,
                   Int64(data.count) == range.end - range.start + 1
-            else { return (false, status) }
+            else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
             if let knownTotal = totalBytes,
                let rangeTotal = range.total,
                knownTotal != rangeTotal {
-                return (false, status)
+                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
             }
             if totalBytes == nil {
                 totalBytes = range.total
@@ -977,39 +1020,39 @@ final class MusicCacheStore: ObservableObject {
             // 全体長が分からない応答では完全性を
             // 確認できないため成功にしない
             guard let knownTotal = totalBytes else {
-                return (false, status)
+                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
             }
             // 上限より大きい曲は他曲を消さずに諦める
             guard knownTotal <= Settings.musicCacheLimitBytes
-            else { return (false, status) }
+            else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
             do { try handle.write(contentsOf: data) }
-            catch { return (false, status) }
+            catch { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
             offset = range.end + 1
         }
         guard let totalBytes, offset == totalBytes, totalBytes > 0
-        else { return (false, lastStatus) }
+        else { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
         if let estimated = candidate.estimatedBytes,
            estimated > 0,
            abs(totalBytes - estimated) > max(1024 * 1024,
                                              estimated / 10) {
-            return (false, lastStatus)
+            return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
         }
         do {
             try handle.synchronize()
             try handle.close()
-        } catch { return (false, lastStatus) }
+        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
         let size = (try? FileManager.default
             .attributesOfItem(atPath: partialURL.path)[.size]
             as? Int) ?? 0
         guard Int64(size) == totalBytes, isCurrent() else {
-            return (false, lastStatus)
+            return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
         }
         do {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: partialURL,
                                              to: destination)
-        } catch { return (false, lastStatus) }
-        return (true, lastStatus)
+        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+        return (true, lastStatus, "offset=\(offset) total=\(totalBytes)")
     }
 
     /// "bytes 0-1023/4096" 形式のContent-Rangeを読む

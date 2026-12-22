@@ -1,0 +1,45 @@
+{
+  "name": "YTLite",
+  "identifier": "com.386612.ytlite.source",
+  "sourceURL": "https://github.com/386612/yt-lite/releases/download/ytlite-latest/apps.json",
+  "apps": [
+    {
+      "name": "YTLite",
+      "bundleIdentifier": "com.386612.ytlite",
+      "developerName": "386612",
+      "subtitle": "軽量なYouTube / YouTube Musicクライアント",
+      "localizedDescription": "軽量な iOS 向け YouTube / YouTube Music クライアント（非公式・無料・非商用）。SwiftUI 製、サードパーティ依存なし。\n\n非公式アプリです。YouTube / Google とは無関係で、承認・提携も受けていません。データ取得・再生には非公式の InnerTube を使用しているため、仕様変更により予告なく動作しなくなる場合があります。利用は自己責任です。",
+      "iconURL": "https://raw.githubusercontent.com/386612/yt-lite/main/YTLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "tintColor": "#FD0132",
+      "category": "entertainment",
+      "beta": true,
+      "versions": [
+        {
+          "version": "0.4.0",
+          "buildVersion": "290",
+          "date": "2026-12-22T17:14:11Z",
+          "localizedDescription": "通常動画除外・Music再生前発行待ち・プレイリスト続き取得・トークン共通化",
+          "downloadURL": "https://github.com/386612/yt-lite/releases/download/ytlite-latest/YTLite.ipa",
+          "size": 2626822,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "version": "0.4.0",
+      "versionDate": "2026-12-22T17:14:11Z",
+      "versionDescription": "通常動画除外・Music再生前発行待ち・プレイリスト続き取得・トークン共通化",
+      "downloadURL": "https://github.com/386612/yt-lite/releases/download/ytlite-latest/YTLite.ipa",
+      "size": 2626822,
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.siri"
+        ],
+        "privacy": {
+          "NSMicrophoneUsageDescription": "音声検索にマイクを使用します。",
+          "NSSiriUsageDescription": "SiriからMusicの再生操作に使用します。",
+          "NSSpeechRecognitionUsageDescription": "音声検索の文字起こしに使用します。"
+        }
+      }
+    }
+  ],
+  "news": []
+}
