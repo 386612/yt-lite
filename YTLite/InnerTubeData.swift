@@ -1999,8 +1999,11 @@ extension InnerTubeData {
             forceRefresh: effectiveForce)
         async let guideTask = guidePlaylists(
             forceRefresh: effectiveForce)
+        // Data APIはTV発行トークンで403になる実機結果
+        // （2026-12-22）のため、通常取得では呼ばず、
+        // 強制取得（プル更新・診断）の時だけ試す
         let ownedTask = Task {
-            OAuth.isLoggedIn
+            OAuth.isLoggedIn && effectiveForce
                 ? await ownedPlaylistsViaDataAPI(
                     forceRefresh: effectiveForce)
                 : nil
@@ -2142,6 +2145,9 @@ extension InnerTubeData {
                         .joined(separator: ",")
                     + "]"
             }
+            if let tiles = ITParse.tileDiagnostic(in: json) {
+                line += " " + tiles
+            }
         }
         if !extra.isEmpty { line += " " + extra }
         return line
@@ -2244,6 +2250,7 @@ extension InnerTubeData {
         var bytes = 0
         var succeeded = false
         var pages = 0
+        var errorText = ""
         // 401の時だけトークンを強制更新して1回やり直す
         for attempt in 0..<2 {
             items = []
@@ -2284,6 +2291,27 @@ extension InnerTubeData {
                 status = (response as? HTTPURLResponse)?
                     .statusCode ?? 0
                 bytes += data.count
+                if status != 200,
+                   let json = (try? JSONSerialization
+                    .jsonObject(with: data))
+                    as? [String: Any],
+                   let error = ITParse.dict(json["error"]) {
+                    // 403等の理由を診断へ残す（秘密情報なし。
+                    // reasonとmessageの要旨だけ、長さ制限付き）
+                    let first = ITParse.array(error["errors"])
+                        .first.flatMap { ITParse.dict($0) }
+                    let reason = ITParse.string(first?["reason"])
+                        ?? ITParse.string(error["status"]) ?? ""
+                    let message = ITParse.string(
+                        error["message"]) ?? ""
+                    errorText = [reason, message]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: ": ")
+                    if errorText.count > 160 {
+                        errorText = String(
+                            errorText.prefix(160)) + "…"
+                    }
+                }
                 guard status == 200,
                       let json = (try? JSONSerialization
                         .jsonObject(with: data))
@@ -2330,6 +2358,7 @@ extension InnerTubeData {
         }
         let diagnostic = "dataAPI(playlists.list): HTTP \(status)"
             + " \(bytes)B pages=\(pages) items=\(items.count)"
+            + (errorText.isEmpty ? "" : " error=\(errorText)")
         Self.ownedPlaylistsLock.withLock {
             Self.ownedPlaylistsCache = (
                 Date(), scope, items, succeeded, diagnostic)
@@ -2957,6 +2986,12 @@ extension ITParse {
                           let id = string(playlist["playlistId"]),
                           !id.isEmpty {
                     found = normalized(id)
+                } else if let watchPlaylist = dict(
+                            d["watchPlaylistEndpoint"]),
+                          let id = string(
+                            watchPlaylist["playlistId"]),
+                          !id.isEmpty {
+                    found = normalized(id)
                 }
                 return found != nil
             }
@@ -3062,6 +3097,54 @@ extension ITParse {
             }
             return nil
         }
+        // TV tileのプレイリスト判定。contentTypeが
+        // TILE_CONTENT_TYPE_PLAYLIST等なら、contentIdの
+        // 接頭辞・長さが既知の形でなくてもプレイリストとして
+        // 拾う（実機診断2026-12-22: tileRendererが50/3件
+        // あるのに各1件しか拾えていなかった）。重なり表示
+        // （thumbnailOverlayStackingEffectRenderer）も
+        // プレイリスト／アルバムの印として使う
+        func tileIsPlaylist(_ tile: JDict) -> Bool {
+            let type = string(tile["contentType"]) ?? ""
+            if type.contains("CHANNEL") || type.contains("VIDEO") {
+                return false
+            }
+            if ["PLAYLIST", "ALBUM", "PODCAST", "SHOW",
+                "COURSE"].contains(where: { type.contains($0) }) {
+                return true
+            }
+            if isPlaylistLikeID(string(tile["contentId"])) {
+                return true
+            }
+            if browseEndpointPlaylistID(
+                tile["onSelectCommand"]) != nil {
+                return true
+            }
+            return findValue(
+                in: tile["header"],
+                key: "thumbnailOverlayStackingEffectRenderer")
+                != nil
+        }
+        // TV tileのプレイリストID。contentIdを最優先し、
+        // 無ければ遷移先（browse VL…／playlistEndpoint／
+        // watchPlaylistEndpoint／watchEndpoint内playlistId）
+        // から拾う。watchEndpoint内playlistIdは、動画タイルの
+        // 再生中リスト誤認を避けるため、プレイリスト判定が
+        // 付いたtileでのみ使う
+        func tilePlaylistID(_ tile: JDict) -> String? {
+            if let id = string(tile["contentId"]), !id.isEmpty,
+               !id.hasPrefix("UC"),
+               id.count != 11 || isPlaylistLikeID(id) {
+                return normalized(id)
+            }
+            for key in ["onSelectCommand", "navigationEndpoint",
+                        "onTap", "command", "endpoint"] {
+                if let id = endpointPlaylistID(tile[key]) {
+                    return id
+                }
+            }
+            return nil
+        }
         // サムネイルのバッジ／オーバーレイに入る件数。
         // lockup形式では件数はメタ行ではなく
         // collectionThumbnail のバッジ（「12 本の動画」等）側に
@@ -3078,6 +3161,11 @@ extension ITParse {
                     d["thumbnailOverlayTimeStatusRenderer"]),
                     let phrase = countPhrase(
                         in: text(overlay["text"])) {
+                    found = phrase
+                } else if let stacking = dict(
+                    d["thumbnailOverlayStackingEffectRenderer"]),
+                    let phrase = countPhrase(
+                        in: text(stacking["text"])) {
                     found = phrase
                 }
             }
@@ -3149,19 +3237,13 @@ extension ITParse {
                 ))
             }
             // TVHTML5 文脈（OAuthログイン時のライブラリ等）は
-            // tileRenderer で返る。以前は拾えず空になっていた。
-            // contentTypeが欠ける／別表記の応答でも、
-            // contentId自体がプレイリストIDらしい形か、
-            // browse遷移先がVL…なら拾う（動画タイルの
-            // watchEndpoint内playlistIdは拾わない）
+            // tileRenderer で返る。contentTypeが
+            // TILE_CONTENT_TYPE_PLAYLIST等ならcontentIdの形を
+            // 問わず拾い、重なり表示・browse遷移先VL…でも
+            // 判定する。動画／チャンネルtileは拾わない
             if let tile = dict(d["tileRenderer"]),
-               let rawID = (isPlaylistLikeID(
-                    string(tile["contentId"]))
-                    ? string(tile["contentId"]) : nil)
-                ?? browseEndpointPlaylistID(
-                    tile["onSelectCommand"]),
-               string(tile["contentType"])?
-                    .contains("CHANNEL") != true {
+               tileIsPlaylist(tile),
+               let rawID = tilePlaylistID(tile) {
                 let metadata = dict(dict(tile["metadata"])?["tileMetadataRenderer"])
                 let header = dict(dict(tile["header"])?["tileHeaderRenderer"])
                 add(PlaylistItem(
@@ -3201,6 +3283,34 @@ extension ITParse {
                             in: r["icon"], key: "thumbnails"))
                 ))
             }
+            // TV文脈のメニュー項目にプレイリスト遷移
+            // （browse VL…）が含まれる形式。タイトル付きで
+            // 遷移先がVL…のものだけ拾い、保存・共有等の
+            // 操作メニューは除外する（自分のプレイリスト
+            // 一覧取得時だけ）
+            if genericScan,
+               let r = dict(d["menuNavigationItemRenderer"]),
+               let rawID = browseEndpointPlaylistID(
+                    r["navigationEndpoint"])
+                ?? browseEndpointPlaylistID(r["endpoint"])
+                ?? browseEndpointPlaylistID(r["command"])
+                ?? browseEndpointPlaylistID(r["onTap"]),
+               let title = text(r["text"]) ?? text(r["title"])
+                ?? text(r["accessibility"]),
+               !title.isEmpty,
+               !["再生リストに保存", "保存", "共有", "開く",
+                 "再生", "シャッフル", "すべて再生",
+                 "Save to playlist", "Save", "Share",
+                 "Open", "Play", "Shuffle", "Play all"]
+                   .contains(title) {
+                add(PlaylistItem(
+                    id: normalized(rawID),
+                    title: title,
+                    videoCountText: nil,
+                    thumbnailURL: imageURL(r["thumbnail"])
+                        ?? imageURL(findValue(
+                            in: r["icon"], key: "thumbnails"))))
+            }
         }
         // 汎用スキャン（自分のプレイリスト一覧取得時だけ）。
         // 既存renderer形式で拾えない応答でも、プレイリスト
@@ -3226,16 +3336,31 @@ extension ITParse {
             }
             func endpointCandidate(_ node: Any?) -> String? {
                 guard let d = dict(node) else { return nil }
+                // browse遷移先VL…／playlistEndpointは
+                // プレイリスト遷移そのものなので、IDの
+                // 接頭辞が既知の形でなくても拾う
                 if let browse = dict(d["browseEndpoint"]),
                    let id = string(browse["browseId"]),
-                   id.hasPrefix("VL"),
-                   isPlaylistLikeID(id) {
+                   id.hasPrefix("VL"), id.count > 2 {
                     return normalized(id)
                 }
-                if let playlist = dict(d["playlistEndpoint"]),
-                   let id = string(playlist["playlistId"]),
-                   isPlaylistLikeID(id) {
-                    return normalized(id)
+                for key in ["playlistEndpoint",
+                            "watchPlaylistEndpoint"] {
+                    if let playlist = dict(d[key]),
+                       let id = string(playlist["playlistId"]),
+                       !id.isEmpty {
+                        return normalized(id)
+                    }
+                }
+                // commandExecutorCommand.commands[*] の中に
+                // 遷移先が入るTV形式
+                if let executor = dict(
+                    d["commandExecutorCommand"]) {
+                    for command in array(executor["commands"]) {
+                        if let found = endpointCandidate(command) {
+                            return found
+                        }
+                    }
                 }
                 return nil
             }
@@ -3258,8 +3383,18 @@ extension ITParse {
                     }
                     if candidate == nil,
                        let id = string(d["browseId"]),
-                       id.hasPrefix("VL"),
-                       isPlaylistLikeID(id) {
+                       id.hasPrefix("VL"), id.count > 2 {
+                        candidate = normalized(id)
+                    }
+                    // contentTypeがプレイリスト系なら
+                    // contentIdの形を問わない
+                    if candidate == nil,
+                       let type = string(d["contentType"]),
+                       ["PLAYLIST", "ALBUM", "PODCAST",
+                        "SHOW", "COURSE"].contains(
+                            where: { type.contains($0) }),
+                       let id = string(d["contentId"]),
+                       !id.isEmpty, !id.hasPrefix("UC") {
                         candidate = normalized(id)
                     }
                     if candidate == nil {
@@ -3315,6 +3450,54 @@ extension ITParse {
         return result
     }
 
+    /// 診断用に、tileRendererの内訳を集計する。
+    /// プレイリスト判定で拾えた数／動画として除外した数／
+    /// 判定不能数と、contentType別の件数だけを出し、
+    /// タイトル・IDは含めない
+    static func tileDiagnostic(in json: JDict) -> String? {
+        var picked = 0
+        var video = 0
+        var unknown = 0
+        var types: [String: Int] = [:]
+        walk(json) { d in
+            guard let tile = dict(d["tileRenderer"]) else {
+                return
+            }
+            let type = string(tile["contentType"]) ?? "(none)"
+            types[type, default: 0] += 1
+            let contentID = string(tile["contentId"]) ?? ""
+            let stacking = findValue(
+                in: tile["header"],
+                key: "thumbnailOverlayStackingEffectRenderer")
+                != nil
+            let playlistType = ["PLAYLIST", "ALBUM",
+                                "PODCAST", "SHOW", "COURSE"]
+                .contains(where: { type.contains($0) })
+            if !type.contains("CHANNEL"),
+               !type.contains("VIDEO"),
+               playlistType || stacking
+                || contentID.hasPrefix("PL")
+                || contentID.hasPrefix("OL")
+                || contentID.hasPrefix("RD")
+                || contentID.hasPrefix("UU") {
+                picked += 1
+            } else if type.contains("VIDEO")
+                        || contentID.count == 11 {
+                video += 1
+            } else {
+                unknown += 1
+            }
+        }
+        guard picked + video + unknown > 0 else { return nil }
+        let typeText = types.sorted {
+            $0.value != $1.value
+                ? $0.value > $1.value : $0.key < $1.key
+        }.prefix(6).map { "\($0.key):\($0.value)" }
+            .joined(separator: ",")
+        return "tiles=[playlist:\(picked),video:\(video),"
+            + "unknown:\(unknown)] types=[\(typeText)]"
+    }
+
     /// 診断用に、応答内のrenderer／viewModel種別を集計する
     /// （多い順に最大12種。タイトル・IDは含めない）
     static func rendererCounts(in json: JDict)
@@ -3358,15 +3541,24 @@ extension ITParse {
                    .contains("PLAYLIST") == true {
                 return true
             }
-            if let tile = dict(d["tileRenderer"]),
-               string(tile["contentType"])?
-                   .contains("PLAYLIST") == true
-                || ["PL", "UU", "OL", "RD"].contains(
-                    where: {
-                        string(tile["contentId"])?
-                            .hasPrefix($0) == true
-                    }) {
-                return true
+            if let tile = dict(d["tileRenderer"]) {
+                let type = string(tile["contentType"]) ?? ""
+                if !type.contains("CHANNEL"),
+                   !type.contains("VIDEO"),
+                   ["PLAYLIST", "ALBUM", "PODCAST",
+                    "SHOW", "COURSE"].contains(
+                        where: { type.contains($0) })
+                    || ["PL", "UU", "OL", "RD"].contains(
+                        where: {
+                            string(tile["contentId"])?
+                                .hasPrefix($0) == true
+                        })
+                    || findValue(
+                        in: tile["header"],
+                        key: "thumbnailOverlayStackingEffectRenderer")
+                        != nil {
+                    return true
+                }
             }
             return false
         }
