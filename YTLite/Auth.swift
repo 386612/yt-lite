@@ -42,6 +42,14 @@ enum Auth {
             + "|cookie=\(fingerprint(sapisid))"
     }
 
+    /// OAuthアカウント同一性の識別子（トークンのハッシュ）。
+    /// アカウント単位で覚えた記録（共有プレイリストが返る
+    /// 文脈等）が別アカウントへ引き継がれないよう、
+    /// 保存時と使用時で比べるために使う
+    static var oauthScope: String {
+        fingerprint(oauthIdentity)
+    }
+
     /// Cookieアカウント同一性の識別子（SAPISIDのハッシュ）。
     /// visitorData取得・player応答保存の開始時と完了時で比べ、
     /// アカウント切替を跨いだ値を新しいアカウント側へ
