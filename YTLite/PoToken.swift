@@ -82,6 +82,19 @@ final class PoTokenGenerator {
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
+    /// 発行完了まで待つ版（Musicキャッシュ取得用）。
+    /// mintQuickと違い、生成失敗後の5分抑制中でも発行を
+    /// 試み、発行中タスクがあればその完了を待ってから
+    /// 自分の分を発行する。再生開始には使わず、待てる
+    /// 取得経路だけで使う。timeoutSecondsを超えたらnilで
+    /// 進む（発行自体は裏で続いてキャッシュへ入る）。
+    func mintWaiting(identifier: String,
+                     timeoutSeconds: TimeInterval = 30,
+                     context: Context = .guest) async -> String? {
+        await session(for: context).mintWaiting(
+            identifier: identifier, timeoutSeconds: timeoutSeconds)
+    }
+
     /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
     /// 解けない」を切り分ける必要があるため、理由を診断文へ出す。
     func mintDetailed(identifier: String, kind: String,
@@ -183,30 +196,7 @@ final class PoTokenGenerator {
                 // （再生開始を止めない）
                 guard Date() >= mintSuppressedUntil else { return nil }
                 if mintTask == nil, !minting {
-                    minting = true
-                    let taskGeneration = generation
-                    mintTask = Task { [weak self] in
-                        guard let self else { return nil }
-                        let result = await self.mintOnce(
-                            identifier: identifier, kind: "束縛",
-                            timeoutSeconds: 25)
-                        // 発行中にCookieが変わっていたら、旧文脈の
-                        // 結果を新しい文脈へ入れない
-                        guard self.generation == taskGeneration else {
-                            return nil
-                        }
-                        if let token = result.token, !token.isEmpty {
-                            self.tokenCache[identifier] = (
-                                token,
-                                Date().addingTimeInterval(20 * 60))
-                        } else {
-                            self.mintSuppressedUntil =
-                                Date().addingTimeInterval(5 * 60)
-                        }
-                        self.minting = false
-                        self.mintTask = nil
-                        return result.token
-                    }
+                    startMintTask(identifier: identifier)
                 }
                 let remaining = deadline.timeIntervalSinceNow
                 if remaining <= 0 { return nil }
@@ -220,6 +210,68 @@ final class PoTokenGenerator {
                     // 呼び出し側の取消しでは待ちだけ止める。
                     // 発行本体（mintTask）は裏で続け、完了したら
                     // キャッシュへ入る
+                    return nil
+                }
+            }
+            return nil
+        }
+
+        /// 発行タスクを開始する。完了したらキャッシュへ入れ、
+        /// 失敗したら5分抑制を付ける（mintWaitingは抑制を
+        /// 無視して再発行できる）。発行中にCookieが変わって
+        /// いたら、旧文脈の結果を新しい文脈へ入れない
+        private func startMintTask(identifier: String) {
+            minting = true
+            let taskGeneration = generation
+            mintTask = Task { [weak self] in
+                guard let self else { return nil }
+                let result = await self.mintOnce(
+                    identifier: identifier, kind: "束縛",
+                    timeoutSeconds: 25)
+                guard self.generation == taskGeneration else {
+                    return nil
+                }
+                if let token = result.token, !token.isEmpty {
+                    self.tokenCache[identifier] = (
+                        token,
+                        Date().addingTimeInterval(20 * 60))
+                } else {
+                    self.mintSuppressedUntil =
+                        Date().addingTimeInterval(5 * 60)
+                }
+                self.minting = false
+                self.mintTask = nil
+                return result.token
+            }
+        }
+
+        /// 発行完了まで待つ。抑制中でも発行を試み、他の
+        /// identifierの発行中なら完了を待ってから自分の分を
+        /// 発行する。自分の発行が失敗したら繰り返さずnilを
+        /// 返す（失敗し続ける環境で取得のたびに長時間
+        /// 待たないため。次回の取得で改めて試みる）
+        func mintWaiting(identifier: String,
+                         timeoutSeconds: TimeInterval) async -> String? {
+            guard prepareForUse() else { return nil }
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            var attempted = false
+            while !Task.isCancelled {
+                if let token = cachedToken(identifier: identifier) {
+                    return token
+                }
+                if mintTask == nil, !minting {
+                    // 自分の発行が終わってトークンが無い＝失敗
+                    if attempted { return nil }
+                    attempted = true
+                    startMintTask(identifier: identifier)
+                }
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { return nil }
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(min(remaining, 0.05)
+                                            * 1_000_000_000))
+                } catch {
                     return nil
                 }
             }

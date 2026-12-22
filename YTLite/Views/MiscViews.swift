@@ -3152,6 +3152,12 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
+            if !Settings.musicPlaylistCheckDebug.isEmpty {
+                Text(verbatim: Lf("曲なし判定診断: %@", "\(Settings.musicPlaylistCheckDebug)"))
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
             // プレイリスト取得診断。デバイスコードログインで
             // 一覧が出ない場合の切り分け用に、ソースごとの
             // HTTP状態・応答サイズ・拾えた件数・renderer集計を

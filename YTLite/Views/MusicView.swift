@@ -2644,26 +2644,31 @@ private struct MusicViewContent: View {
     }
 
     /// ライブラリのプレイリスト一覧の並び（自動プレイリスト
-    /// 「オフライン」も含む）。並び替えた順を優先し、
-    /// 順番に無い「オフライン」は従来通り先頭、
-    /// 新しいプレイリストは取得順のまま後ろに付ける
+    /// 「オフライン」と「いいねした曲」も含む）。並び替えた
+    /// 順を優先し、順番に無い「オフライン」は従来通り先頭、
+    /// 「いいねした曲」はその次、新しいプレイリストは
+    /// 取得順のまま後ろに付ける
     private var libraryPlaylistIDs: [String] {
         var base: [String] = []
         if !musicCache.items.isEmpty {
             base.append(Self.cachedPlaylistID)
+        }
+        if let likedShelf, !likedShelf.items.isEmpty {
+            base.append(Self.likedPlaylistID)
         }
         base += visibleMyPlaylists.map { $0.id }
         guard !playlistOrder.isEmpty else { return base }
         let rank = Dictionary(
             playlistOrder.enumerated().map { ($1, $0) },
             uniquingKeysWith: { first, _ in first })
+        func defaultRank(_ id: String) -> Int {
+            if id == Self.cachedPlaylistID { return -2 }
+            if id == Self.likedPlaylistID { return -1 }
+            return Int.max
+        }
         return base.enumerated().sorted {
-            let a = rank[$0.element]
-                ?? ($0.element == Self.cachedPlaylistID
-                    ? -1 : Int.max)
-            let b = rank[$1.element]
-                ?? ($1.element == Self.cachedPlaylistID
-                    ? -1 : Int.max)
+            let a = rank[$0.element] ?? defaultRank($0.element)
+            let b = rank[$1.element] ?? defaultRank($1.element)
             return a != b ? a < b : $0.offset < $1.offset
         }.map { $0.element }
     }
@@ -2780,6 +2785,16 @@ private struct MusicViewContent: View {
     private static let cachedPlaylistID =
         MusicPlaylistEntity.offlineID
 
+    /// 「いいねした曲」のプレイリスト行ID。取得データは
+    /// 従来通り libraryShelves の棚として持ち、ライブラリ
+    /// 表示だけプレイリスト一覧の行にする
+    private static let likedPlaylistID =
+        MusicCacheStore.likedBrowseID
+
+    private var likedShelf: MusicShelf? {
+        libraryShelves.first { $0.title == "いいねした曲" }
+    }
+
     /// キャッシュ済み曲を曲一覧の形にしたもの
     /// （新しい順。キャッシュの追加・削除で即座に変わる）
     private var cachedTracks: [MusicItem] {
@@ -2875,9 +2890,83 @@ private struct MusicViewContent: View {
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
+            // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
+            .padding(.trailing, -6)
             .accessibilityLabel(LK("シャッフル再生"))
             // 上下シェブロンで1つ移動。端では押せない
             playlistMoveButtons(id: Self.cachedPlaylistID,
+                                index: index, count: count)
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 10)
+    }
+
+    /// ライブラリのプレイリスト一覧に出す
+    /// 「いいねした曲」の行。開くとプレイリスト詳細
+    /// （曲一覧）になり、再生元は従来の棚と同じ
+    /// FEmusic_liked_videos なのでキャッシュ保存元判定・
+    /// 「保存しないプレイリスト」指定もそのまま効く
+    private func likedPlaylistRow(index: Int,
+                                  count: Int) -> some View {
+        let items = likedShelf?.items ?? []
+        return HStack(spacing: 12) {
+            Button {
+                open(MusicItem(
+                    id: Self.likedPlaylistID,
+                    title: L("いいねした曲"),
+                    subtitle: Lf("%@曲", "\(items.count)"),
+                    thumbnailURL: items.first?.thumbnailURL,
+                    videoID: nil,
+                    browseID: Self.likedPlaylistID),
+                     siblings: [])
+            } label: {
+                HStack(spacing: 12) {
+                    CachedImage(
+                        url: artwork(items.first?.thumbnailURL,
+                                     size: 256),
+                        maxPixelSize: 256)
+                        .frame(width: 64, height: 64)
+                        .background(Color(white: 0.15))
+                        .cornerRadius(8)
+                        .clipped()
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(.white)
+                                .shadow(color: .black.opacity(0.6),
+                                        radius: 2)
+                                .padding(4)
+                        }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: L("いいねした曲"))
+                            .font(.callout.bold())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                        Text(verbatim: Lf("%@曲", "\(items.count)"))
+                            .font(.footnote)
+                            .foregroundColor(.gray)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            // 右端は他のプレイリストと同じシャッフル再生
+            Button {
+                shufflePlayLiked()
+            } label: {
+                Image(systemName: "shuffle")
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color(white: 0.18))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+            // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
+            .padding(.trailing, -6)
+            .accessibilityLabel(LK("シャッフル再生"))
+            playlistMoveButtons(id: Self.likedPlaylistID,
                                 index: index, count: count)
         }
         .padding(.leading, 14)
@@ -2916,7 +3005,8 @@ private struct MusicViewContent: View {
                     // （ログイン不要で、キャッシュが1曲でも
                     // あれば出す。初期位置は先頭）
                     if !visibleMyPlaylists.isEmpty
-                        || !musicCache.items.isEmpty {
+                        || !musicCache.items.isEmpty
+                        || !(likedShelf?.items.isEmpty ?? true) {
                         VStack(alignment: .leading, spacing: 0) {
                             Text(verbatim: L("プレイリスト"))
                                 .font(.title3.bold())
@@ -2926,6 +3016,11 @@ private struct MusicViewContent: View {
                                     id: \.element) { index, playlistID in
                                 if playlistID == Self.cachedPlaylistID {
                                     cachedPlaylistRow(
+                                        index: index,
+                                        count: libraryPlaylistIDs.count)
+                                } else if playlistID
+                                    == Self.likedPlaylistID {
+                                    likedPlaylistRow(
                                         index: index,
                                         count: libraryPlaylistIDs.count)
                                 } else if let playlist =
@@ -2978,6 +3073,8 @@ private struct MusicViewContent: View {
                                             .clipShape(Circle())
                                     }
                                     .buttonStyle(.plain)
+                                    // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
+                                    .padding(.trailing, -6)
                                     .accessibilityLabel(LK("シャッフル再生"))
                                     // 上下シェブロンで1つ移動。
                                     // 端では押せない
@@ -2993,14 +3090,16 @@ private struct MusicViewContent: View {
                             }
                         }
                     }
-                    // 個人向け棚（いいねした曲等）。Cookie
-                    // ログイン時のみ入る。いいねした曲と
+                    // 個人向け棚（アルバム／登録アーティスト）。
+                    // 「いいねした曲」は上のプレイリスト一覧の
+                    // 行として出すため、ここでは出さない。
                     // 登録アーティストは最初は見出しだけの
                     // 折りたたみにし、アルバムは従来通り開く
-                    ForEach(libraryShelves) { shelf in
+                    ForEach(libraryShelves.filter {
+                        $0.title != "いいねした曲"
+                    }) { shelf in
                         let collapsible =
-                            shelf.title == "いいねした曲"
-                            || shelf.title == "登録アーティスト"
+                            shelf.title == "登録アーティスト"
                         shelfSection(
                             shelf, large: false,
                             collapsible: collapsible,
@@ -3538,17 +3637,6 @@ private struct MusicViewContent: View {
                                 cornerRadius: waveformStyle == .off
                                     ? 16 : geo.size.width / 2,
                                 style: .circular))
-                            // 影はデフォルト（波形オフ）だけ。
-                            // 再生時（拡大時）は影の裾が画面端・
-                            // 上下要素へ届いて黒い膜に見えるため
-                            // 濃さだけ弱める。半径・ずれは固定
-                            // （補間すると大きいぼかしを毎フレーム
-                            // 再描画し、拡大時の引っかかりになる）
-                            .shadow(color: .black.opacity(
-                                        waveformStyle == .off
-                                        ? (player.isPlaying
-                                           ? 0.20 : 0.35) : 0),
-                                    radius: 16, y: 8)
                             // デフォルト（波形オフ）は基準
                             // 310pt、再生時そのまま310pt、
                             // 停止時270pt（270/310≒0.871）
@@ -3899,18 +3987,6 @@ private struct MusicViewContent: View {
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
             style: .circular))
-        // 影はデフォルト（波形オフ）だけ。展開度で濃さを
-        // 補間し、ミニ表示では消える。再生時（拡大時）は
-        // 影の裾が画面端・上下要素へ届いて黒い膜に見える
-        // ため濃さだけ弱める。半径・ずれは固定（補間すると
-        // 大きいぼかしを毎フレーム再描画し、拡大時の
-        // 引っかかりになる）。濃さは倍率変化と同じ
-        // 0.35秒アニメーションで補間する
-        .shadow(color: .black.opacity(
-                    waveformStyle == .off
-                    ? (player.isPlaying ? 0.20 : 0.35)
-                        * progress : 0),
-                radius: 16, y: 8)
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
@@ -4899,7 +4975,20 @@ private struct MusicViewContent: View {
         ownPlaylistTrackIDs["FEmusic_liked_videos"] = likedTrackIDs
         persistOwnPlaylistTrackIDs()
         var shelves = libraryShelves
-        if let index = shelves.firstIndex(
+        if liked, !shelves.contains(
+            where: { $0.title == "いいねした曲" }) {
+            // 棚が無い状態でいいねしたら、プレイリスト行が
+            // すぐ出るよう棚を作る（次回取得で置き換わる）
+            shelves.insert(MusicShelf(
+                title: "いいねした曲",
+                items: [MusicItem(
+                    id: track.id, title: track.title,
+                    subtitle: track.channelTitle,
+                    thumbnailURL: track.thumbnailURL,
+                    videoID: track.id, browseID: nil,
+                    durationText: track.durationText)]), at: 0)
+            libraryShelves = shelves
+        } else if let index = shelves.firstIndex(
             where: { $0.title == "いいねした曲" }) {
             if liked {
                 if !shelves[index].items.contains(
@@ -5289,6 +5378,35 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// 「いいねした曲」をその場でシャッフル再生する
+    /// （詳細を開かずに曲一覧を取得してランダムな曲から開始。
+    /// 棚表示は先頭30件までなので、行のシャッフルでは
+    /// 一覧を取り直す）
+    private func shufflePlayLiked() {
+        Task {
+            let tracks = await api.tracks(
+                browseID: Self.likedPlaylistID)
+            registerPlaylistTracks(
+                browseID: Self.likedPlaylistID,
+                title: "いいねした曲", tracks: tracks)
+            recordOwnPlaylistTracks(
+                playlistID: Self.likedPlaylistID, tracks: tracks)
+            var songs = tracks.filter { $0.videoID != nil }
+            if songs.isEmpty {
+                songs = cachedTracks(
+                    forPlaylistBrowseID: Self.likedPlaylistID)
+            }
+            guard !songs.isEmpty else {
+                showToast(L("曲を取得できませんでした"))
+                return
+            }
+            shuffleOn = true
+            playQueue(songs,
+                      startAt: Int.random(in: 0..<songs.count),
+                      sourceBrowseID: Self.likedPlaylistID)
+        }
+    }
+
     /// ショートカット（App Intents）からの操作を実行する。
     /// 再生系はRootViewがMusic画面を開いた上でここへ来る
     private func handleShortcutCommand() {
@@ -5304,40 +5422,30 @@ private struct MusicViewContent: View {
                 }
                 playShortcutTracks(cachedTracks, shuffle: shuffle)
             } else {
+                // 「いいねした曲」はbrowseIDそのものがIDで、
+                // VL接頭辞を付けない（取得経路・キャッシュ代替・
+                // 保存元判定は従来の専用アクションと同じ）
+                let browseID = id == Self.likedPlaylistID
+                    ? id : "VL\(id)"
                 Task {
-                    var tracks = await api.tracks(browseID: "VL\(id)")
+                    var tracks = await api.tracks(browseID: browseID)
                     registerPlaylistTracks(
-                        browseID: "VL\(id)",
-                        title: myPlaylists.first { $0.id == id }?.title
-                            ?? L("プレイリスト"),
+                        browseID: browseID,
+                        title: id == Self.likedPlaylistID
+                            ? "いいねした曲"
+                            : myPlaylists.first { $0.id == id }?.title
+                                ?? L("プレイリスト"),
                         tracks: tracks)
                     if tracks.isEmpty {
                         // オフライン等で取得できない時は
                         // キャッシュ済み曲だけで再生する
                         tracks = cachedTracks(
-                            forPlaylistBrowseID: "VL\(id)")
+                            forPlaylistBrowseID: browseID)
                     }
                     playShortcutTracks(
                         tracks, shuffle: shuffle,
-                        sourceBrowseID: "VL\(id)")
+                        sourceBrowseID: browseID)
                 }
-            }
-        case .playLikedSongs(let shuffle, _):
-            Task {
-                var tracks = await api.tracks(
-                    browseID: "FEmusic_liked_videos")
-                registerPlaylistTracks(
-                    browseID: "FEmusic_liked_videos",
-                    title: "いいねした曲", tracks: tracks)
-                if tracks.isEmpty {
-                    // オフライン等で取得できない時は
-                    // キャッシュ済み曲だけで再生する
-                    tracks = cachedTracks(
-                        forPlaylistBrowseID: "FEmusic_liked_videos")
-                }
-                playShortcutTracks(
-                    tracks, shuffle: shuffle,
-                    sourceBrowseID: MusicCacheStore.likedBrowseID)
             }
         case .nextTrack:
             // 再生中でなければ捨てる（後でMusicを開いた時に
@@ -5788,8 +5896,30 @@ private struct MusicViewContent: View {
             }
             let results = await classifyPlaylists(
                 unchecked, route: route)
+            // 判定診断（タイトル・IDは含めず、順番と
+            // 分類理由だけ。設定→その他→診断）
+            var checkDebugLines = [
+                "route=\(route.rawValue)"
+                + " total=\(candidatePlaylists.count)"
+                + " checked=\(unchecked.count)"]
+            for (index, playlist) in unchecked.enumerated() {
+                let result = results[playlist.id]
+                let verdict: String
+                if let tracks = result?.tracks {
+                    verdict = tracks.isEmpty
+                        ? "hidden" : "visible(\(tracks.count))"
+                } else {
+                    verdict = "unknown-visible"
+                }
+                checkDebugLines.append(
+                    "[\(index)] \(verdict)"
+                    + " \(result?.reason ?? "unknown")")
+            }
+            Settings.musicPlaylistCheckDebug =
+                checkDebugLines.joined(separator: "\n")
             for playlist in unchecked {
-                guard let tracks = results[playlist.id] else {
+                guard let tracks = results[playlist.id]?.tracks
+                else {
                     // 不明（失敗・形式不明・タイムアウト）は
                     // 表示側に倒し、次回また確認する
                     nextHiddenPlaylistIDs.remove(playlist.id)
@@ -5861,13 +5991,15 @@ private struct MusicViewContent: View {
     private func classifyPlaylists(
         _ playlists: [PlaylistItem],
         route: PlaylistContentCheckRoute
-    ) async -> [String: [MusicItem]] {
+    ) async -> [String: (tracks: [MusicItem]?, reason: String)] {
         guard !playlists.isEmpty else { return [:] }
         let api = self.api
         let deadline = Date().addingTimeInterval(12)
-        var results: [String: [MusicItem]] = [:]
+        var results: [String: (tracks: [MusicItem]?,
+                               reason: String)] = [:]
         await withTaskGroup(
-            of: (String, [MusicItem]?).self
+            of: (String, (tracks: [MusicItem]?,
+                          reason: String)).self
         ) { group in
             var nextIndex = 0
             while nextIndex < min(4, playlists.count) {
@@ -5882,10 +6014,8 @@ private struct MusicViewContent: View {
                         route: route, timeout: timeout))
                 }
             }
-            for await (playlistID, tracks) in group {
-                if let tracks {
-                    results[playlistID] = tracks
-                }
+            for await (playlistID, result) in group {
+                results[playlistID] = result
                 guard nextIndex < playlists.count else {
                     continue
                 }
@@ -5912,30 +6042,34 @@ private struct MusicViewContent: View {
         api: MusicAPI, playlist: PlaylistItem,
         route: PlaylistContentCheckRoute,
         timeout: TimeInterval
-    ) async -> [MusicItem]? {
-        guard timeout > 0 else { return nil }
+    ) async -> (tracks: [MusicItem]?, reason: String) {
+        guard timeout > 0 else {
+            return (nil, "unknown-timeout")
+        }
         return await withCheckedContinuation {
             (continuation: CheckedContinuation<
-                [MusicItem]?, Never>) in
+                (tracks: [MusicItem]?, reason: String),
+                Never>) in
             let gate = PlaylistContentCheckGate(continuation)
             let checkTask = Task {
-                let tracks: [MusicItem]?
+                let result: (tracks: [MusicItem]?,
+                             reason: String)
                 switch route {
                 case .cookie:
-                    tracks = await api.tracksOptional(
+                    result = await api.tracksOptional(
                         browseID: "VL\(playlist.id)")
                 case .tv:
-                    tracks = await api.tvTracksOptional(
+                    result = await api.tvTracksOptional(
                         browseID: "VL\(playlist.id)")
                 }
-                gate.resume(tracks)
+                gate.resume(result)
             }
             Task {
                 try? await Task.sleep(
                     nanoseconds: UInt64(
                         timeout * 1_000_000_000))
                 checkTask.cancel()
-                gate.resume(nil)
+                gate.resume((nil, "unknown-timeout"))
             }
         }
     }
@@ -5945,20 +6079,21 @@ private struct MusicViewContent: View {
     private final class PlaylistContentCheckGate:
         @unchecked Sendable {
         private let lock = NSLock()
-        private var continuation:
-            CheckedContinuation<[MusicItem]?, Never>?
+        private var continuation: CheckedContinuation<
+            (tracks: [MusicItem]?, reason: String), Never>?
 
         init(_ continuation: CheckedContinuation<
-            [MusicItem]?, Never>) {
+            (tracks: [MusicItem]?, reason: String), Never>) {
             self.continuation = continuation
         }
 
-        func resume(_ tracks: [MusicItem]?) {
+        func resume(_ result: (tracks: [MusicItem]?,
+                               reason: String)) {
             lock.lock()
             let continuation = self.continuation
             self.continuation = nil
             lock.unlock()
-            continuation?.resume(returning: tracks)
+            continuation?.resume(returning: result)
         }
     }
 }
@@ -7000,6 +7135,15 @@ struct MusicAPI {
            !Settings.hasCookies, OAuth.isLoggedIn {
             return await tvLikedItems()
         }
+        // プレイリスト詳細も曲なし判定と同じ経路に揃える。
+        // デバイスコードのみ時にWEB_REMIXゲストで開くと、
+        // TV判定では曲入りでも詳細だけ空になるずれがあった
+        if browseID.hasPrefix("VL"), OAuth.isLoggedIn,
+           !Auth.hasCookieAuth,
+           let tvTracks = await tvTracksOptional(
+               browseID: browseID).tracks {
+            return tvTracks
+        }
         guard let json = try? await post(
             "browse", body: ["browseId": browseID]) else { return [] }
         return Self.trackItems(in: json)
@@ -7059,44 +7203,121 @@ struct MusicAPI {
         }
     }
 
-    /// デバイスコードログイン時の「登録アーティスト」試行。
-    /// いいねした曲と同じくTVHTML5＋Bearerで、Cookie経路と
-    /// 同じID（FEmusic_library_corpus_track_artists）と
-    /// 登録（購読）側のID（FEmusic_library_corpus_artists）
-    /// を順に叩き、アーティストが拾えた方を返す。失敗は
-    /// 無言で空にし、結果だけ診断に残す
+    /// デバイスコードログイン時の「登録アーティスト」取得。
+    /// 実機診断（2026-12-23）: corpus_track_artistsは
+    /// TV文脈で400、corpus_artistsはタブ付きシェル
+    /// （tabRenderer等）だけ返り項目なし。そこで
+    /// ①corpus_artists応答のタブ遷移先（browseId+params）
+    /// を辿る ②駄目なら登録チャンネル（FEchannels、
+    /// TV文脈で取得可）から公式アーティストバッジ付き
+    /// だけを拾う、の順で試す。失敗は無言で空にし、
+    /// 結果だけ診断に残す（タイトル・IDは含めない）
     private func tvArtistItems() async -> [MusicItem] {
         guard OAuth.isLoggedIn, !Settings.hasCookies else {
             return []
         }
         var lines: [String] = []
-        for browseID in ["FEmusic_library_corpus_track_artists",
-                         "FEmusic_library_corpus_artists"] {
-            do {
-                let json = try await InnerTubeData()
-                    .tvBrowse(browseID: browseID)
-                let items = Self.tvArtistItems(in: json)
-                let renderers = ITParse.rendererCounts(in: json)
-                    .prefix(6)
-                    .map { "\($0.key):\($0.value)" }
-                    .joined(separator: ",")
-                lines.append(
-                    "\(browseID): items=\(items.count)"
-                    + " renderers=[\(renderers)]")
-                if !items.isEmpty {
-                    Settings.musicArtistsDebug =
-                        lines.joined(separator: "\n")
-                    return items
-                }
-            } catch {
-                lines.append(
-                    "\(browseID): error="
-                    + "\(error.localizedDescription)")
-            }
+        func finish(_ items: [MusicItem]) -> [MusicItem] {
+            Settings.musicArtistsDebug =
+                lines.joined(separator: "\n")
+            return items
         }
-        Settings.musicArtistsDebug =
-            lines.joined(separator: "\n")
-        return []
+        // ① corpus_artists本体とタブ遷移先
+        do {
+            let json = try await InnerTubeData().tvBrowse(
+                browseID: "FEmusic_library_corpus_artists")
+            let items = Self.tvArtistItems(in: json)
+            lines.append(
+                "FEmusic_library_corpus_artists:"
+                + " items=\(items.count)")
+            if !items.isEmpty { return finish(items) }
+            let tabs = Self.tabEndpoints(in: json)
+            lines.append("tabs=\(tabs.count)")
+            for (index, tab) in tabs.prefix(5).enumerated() {
+                do {
+                    let tabJSON = try await InnerTubeData()
+                        .tvBrowse(browseID: tab.browseID,
+                                  params: tab.params)
+                    let tabItems = Self.tvArtistItems(in: tabJSON)
+                    let renderers = ITParse
+                        .rendererCounts(in: tabJSON)
+                        .prefix(6)
+                        .map { "\($0.key):\($0.value)" }
+                        .joined(separator: ",")
+                    lines.append(
+                        "tab[\(index)] \(tab.browseID)"
+                        + " params=\(tab.params != nil)"
+                        + " items=\(tabItems.count)"
+                        + " renderers=[\(renderers)]")
+                    if !tabItems.isEmpty {
+                        return finish(tabItems)
+                    }
+                } catch {
+                    lines.append(
+                        "tab[\(index)] \(tab.browseID)"
+                        + " error="
+                        + "\(error.localizedDescription)")
+                }
+            }
+        } catch {
+            lines.append(
+                "FEmusic_library_corpus_artists: error="
+                + "\(error.localizedDescription)")
+        }
+        // ② 登録チャンネルから公式アーティストだけ
+        do {
+            let channels = try await InnerTubeData()
+                .subscribedChannels()
+            let artists = channels.filter { $0.isVerifiedArtist }
+            lines.append(
+                "FEchannels: channels=\(channels.count)"
+                + " artists=\(artists.count)")
+            if !artists.isEmpty {
+                return finish(artists.map { channel in
+                    MusicItem(id: channel.id,
+                              title: channel.title,
+                              subtitle: "アーティスト",
+                              thumbnailURL: channel.avatarURL,
+                              videoID: nil,
+                              browseID: channel.id)
+                })
+            }
+        } catch {
+            lines.append(
+                "FEchannels: error="
+                + "\(error.localizedDescription)")
+        }
+        return finish([])
+    }
+
+    /// tabRendererの遷移先（browseId+params）を重複なしで
+    /// 拾う。paramsの値は診断に出さない
+    private static func tabEndpoints(
+        in json: [String: Any])
+        -> [(browseID: String, params: String?)] {
+        var result: [(String, String?)] = []
+        var seen = Set<String>()
+        walk(json) { dict in
+            guard let tab = dict["tabRenderer"]
+                    as? [String: Any] else { return }
+            var endpoint: [String: Any]?
+            walk(tab) { inner in
+                if endpoint == nil,
+                   let browse = inner["browseEndpoint"]
+                       as? [String: Any],
+                   browse["browseId"] is String {
+                    endpoint = browse
+                }
+            }
+            guard let endpoint,
+                  let browseID = endpoint["browseId"] as? String
+            else { return }
+            let params = endpoint["params"] as? String
+            let key = browseID + "|" + (params ?? "")
+            guard seen.insert(key).inserted else { return }
+            result.append((browseID, params))
+        }
+        return result
     }
 
     /// TV文脈応答からアーティストを拾う。Music形式
@@ -7162,27 +7383,48 @@ struct MusicAPI {
     /// 取得自体をせず nil（不明）を返す。本体の棚自体が
     /// 見つからない応答（ログイン誘導・形式不一致等）も
     /// 空と断定せず nil を返す
-    func tracksOptional(browseID: String) async -> [MusicItem]? {
-        guard Auth.hasCookieAuth else { return nil }
+    func tracksOptional(browseID: String)
+        async -> (tracks: [MusicItem]?, reason: String) {
+        guard Auth.hasCookieAuth else {
+            return (nil, "unknown-no-cookie-auth")
+        }
         var body: [String: Any] = ["browseId": browseID]
         var seenTokens = Set<String>()
         for _ in 0..<5 {
             guard let json = try? await performPost(
                 "browse", body: body,
-                authenticated: true) else { return nil }
+                authenticated: true) else {
+                return (nil, "unknown-fetch")
+            }
             let tracks = Self.trackItems(in: json)
-            if !tracks.isEmpty { return tracks }
+            if !tracks.isEmpty {
+                return (tracks, "ok")
+            }
             guard let token = Self.mainShelfContinuation(in: json)
             else {
-                return Self.mainShelfContents(in: json) != nil
-                    ? [] : nil
+                if Self.mainShelfContents(in: json) != nil {
+                    return ([], "empty-shelf")
+                }
+                // 認証付き応答でセクション一覧があり、
+                // ログイン誘導（genericPromo）でなければ、
+                // 詳細表示でも空になる形として曲なし扱い
+                let renderers = ITParse.rendererCounts(in: json)
+                let rendererText = renderers.prefix(4)
+                    .map { "\($0.key):\($0.value)" }
+                    .joined(separator: ",")
+                if Self.sectionListContents(in: json) != nil,
+                   !renderers.contains(
+                       where: { $0.key == "genericPromoRenderer" }) {
+                    return ([], "empty-section[\(rendererText)]")
+                }
+                return (nil, "unknown-no-shelf[\(rendererText)]")
             }
             guard seenTokens.insert(token).inserted else {
-                return nil
+                return (nil, "unknown-continuation-loop")
             }
             body = ["continuation": token]
         }
-        return nil
+        return (nil, "unknown-continuation-limit")
     }
 
     /// デバイスコード（TV OAuth）のみログイン時の
@@ -7197,34 +7439,42 @@ struct MusicAPI {
     /// （continuation）があるのに初回分が空の形も、
     /// 空と断定せず nil を返す
     func tvTracksOptional(
-        browseID: String) async -> [MusicItem]? {
-        guard OAuth.isLoggedIn, !Auth.hasCookieAuth,
-              let json = try? await InnerTubeData()
-                .tvBrowse(browseID: browseID)
-        else { return nil }
+        browseID: String)
+        async -> (tracks: [MusicItem]?, reason: String) {
+        guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
+            return (nil, "unknown-no-tv-auth")
+        }
+        guard let json = try? await InnerTubeData()
+            .tvBrowse(browseID: browseID)
+        else { return (nil, "unknown-fetch") }
         let tracks = Self.tvTrackItems(in: json)
-        if !tracks.isEmpty { return tracks }
+        if !tracks.isEmpty { return (tracks, "ok") }
         if Self.mainShelfContinuation(in: json) != nil
             || ITParse.feedVideos(in: json)
                 .continuation != nil {
-            return nil
+            return (nil, "unknown-continuation")
         }
         if Self.mainShelfContents(in: json) != nil {
-            return []
+            return ([], "empty-shelf")
         }
         let bareID = browseID.hasPrefix("VL")
             ? String(browseID.dropFirst(2)) : browseID
+        let renderers = ITParse.rendererCounts(in: json)
+        let rendererText = renderers.prefix(4)
+            .map { "\($0.key):\($0.value)" }
+            .joined(separator: ",")
         guard Self.sectionListContents(in: json) != nil,
               let header = ITParse.playlistHeader(
                 in: json, id: bareID)
-        else { return nil }
-        // 件数が明示されていて0でないのに曲が拾えない
-        // 場合は、形式不一致の可能性として不明に倒す
-        if let countText = header.videoCountText,
-           !countText.hasPrefix("0") {
-            return nil
+        else {
+            return (nil, "unknown-no-header[\(rendererText)]")
         }
-        return []
+        // ヘッダーでプレイリスト自体が確認でき、続きも
+        // 無いのに曲が拾えない場合は、件数表示が0でなく
+        // ても詳細（同じTV経路・同じ解析）では空になる。
+        // 削除・非公開動画だけのプレイリストもここに入る
+        let count = header.videoCountText ?? "none"
+        return ([], "empty-header[count=\(count)]")
     }
 
     /// 本体の棚（trackItemsが見る棚）の中にある

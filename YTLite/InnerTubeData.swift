@@ -2026,10 +2026,14 @@ extension InnerTubeData {
     /// 曲」をデバイスコードログイン時にも出せるかの試行用）。
     /// post(authenticated: true) はOAuthがあればTV文脈になる。
     /// 空応答を120秒キャッシュしないようキャッシュは切る
-    func tvBrowse(browseID: String) async throws -> [String: Any] {
-        try await post("browse", body: ["browseId": browseID],
-                       authenticated: true, cacheTTL: 0,
-                       diagnosticLabel: "browse:\(browseID):tv")
+    func tvBrowse(browseID: String,
+                  params: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["browseId": browseID]
+        if let params, !params.isEmpty { body["params"] = params }
+        return try await post(
+            "browse", body: body,
+            authenticated: true, cacheTTL: 0,
+            diagnosticLabel: "browse:\(browseID):tv")
     }
 
     /// 自分の再生リスト一覧（ライブラリ）。
@@ -2831,6 +2835,25 @@ extension ITParse {
 
     /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）。
     /// requireTitle=false は登録状態のID照合用
+    /// 公式アーティストバッジの有無。ownerBadges等の
+    /// metadataBadgeRendererに style
+    /// BADGE_STYLE_TYPE_VERIFIED_ARTIST / iconType
+    /// OFFICIAL_ARTIST_BADGE として入る想定で、renderer内
+    /// の文字列を防御的に探す（TV tile形式は未確認）
+    private static func isVerifiedArtist(in renderer: JDict) -> Bool {
+        var found = false
+        walk(renderer) { d in
+            for value in d.values {
+                if let text = value as? String,
+                   text.contains("VERIFIED_ARTIST")
+                    || text.contains("OFFICIAL_ARTIST") {
+                    found = true
+                }
+            }
+        }
+        return found
+    }
+
     static func channels(in json: JDict,
                          requireTitle: Bool = true) -> [ChannelItem] {
         var result: [ChannelItem] = []
@@ -2851,7 +2874,8 @@ extension ITParse {
                     descriptionText: "",
                     avatarURL: imageURL(r["thumbnail"]),
                     subscriberText: text(r["subscriberCountText"])
-                        ?? text(r["videoCountText"])))
+                        ?? text(r["videoCountText"]),
+                    isVerifiedArtist: isVerifiedArtist(in: r)))
             }
             if let tile = dict(d["tileRenderer"]),
                subscribedState(in: tile) != false,
@@ -2865,7 +2889,8 @@ extension ITParse {
                     id: id,
                     title: text(metadata?["title"]) ?? "",
                     descriptionText: "",
-                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"))))
+                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail")),
+                    isVerifiedArtist: isVerifiedArtist(in: tile)))
             }
         }
         return requireTitle

@@ -130,6 +130,13 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicArtistsDebug") }
     }
 
+    /// Music曲なしプレイリスト判定診断（プレイリストごとの
+    /// 分類理由。タイトル・IDは含めない）
+    static var musicPlaylistCheckDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicPlaylistCheckDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicPlaylistCheckDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを
@@ -893,6 +900,8 @@ struct ChannelItem: Identifiable, Hashable {
     var subscriberText: String? = nil
     var videoCountText: String? = nil
     var customURL: String? = nil
+    /// 公式アーティストバッジ付き（Music登録アーティスト判定用）
+    var isVerifiedArtist: Bool = false
 }
 
 struct CommentItem: Identifiable, Hashable {

@@ -838,8 +838,10 @@ final class MusicCacheStore: ObservableObject {
 
     /// 候補の認証文脈に合わせたGVS PO Tokenを発行する
     /// （ゲスト候補はゲストvisitorData、Cookie候補は
-    /// アカウント用）。最大6秒待ち、間に合わなければ
-    /// nilで進む（発行自体は裏で続いてキャッシュへ入る）
+    /// アカウント用）。キャッシュ取得は再生開始と違い
+    /// 待てるため、発行完了まで最大30秒待つ（抑制中でも
+    /// 発行を試みる）。間に合わなければnilで進む
+    /// （短い曲はpot無しでも取れる場合があるため）
     private func mintGvsPoToken(
         for candidate: InnerTube.StreamCandidate) async -> String? {
         guard Settings.poTokenEnabled else { return nil }
@@ -847,8 +849,8 @@ final class MusicCacheStore: ObservableObject {
             ? Settings.accountVisitorData
             : Settings.guestVisitorData
         guard !identifier.isEmpty else { return nil }
-        return await PoTokenGenerator.shared.mintQuick(
-            identifier: identifier, timeoutSeconds: 6,
+        return await PoTokenGenerator.shared.mintWaiting(
+            identifier: identifier, timeoutSeconds: 30,
             context: candidate.gvsPoTokenContext)
     }
 

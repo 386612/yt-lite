@@ -4,7 +4,7 @@ import Foundation
 /// iOSショートカット（App Intents）連携。Music関連の操作を
 /// 純正ショートカットアプリ／Siriへ出す。
 ///
-/// プレイリスト／いいねした曲の再生は
+/// プレイリスト（いいねした曲・オフライン含む）の再生は
 /// AudioPlaybackIntentとして裏で実行し、
 /// 「アプリを開く」トグルがオンの時だけ前面へ出す
 /// （iOS 26のsupportedModes＋continueInForeground。
@@ -30,7 +30,6 @@ import Foundation
 /// 「何を再生するか」だけを保持し、実行はMusicView側で行う
 enum MusicShortcutCommand: Equatable {
     case playPlaylist(id: String, shuffle: Bool, opensMusic: Bool)
-    case playLikedSongs(shuffle: Bool, opensMusic: Bool)
     case nextTrack
     case previousTrack
 
@@ -38,7 +37,6 @@ enum MusicShortcutCommand: Equatable {
     var opensMusic: Bool {
         switch self {
         case .playPlaylist(_, _, let opensMusic): return opensMusic
-        case .playLikedSongs(_, let opensMusic): return opensMusic
         case .nextTrack, .previousTrack: return false
         }
     }
@@ -48,7 +46,7 @@ enum MusicShortcutCommand: Equatable {
     /// 実行系が無いとコマンドが消費されず再生が始まらない
     var needsMusicExecution: Bool {
         switch self {
-        case .playPlaylist, .playLikedSongs: return true
+        case .playPlaylist: return true
         case .nextTrack, .previousTrack: return false
         }
     }
@@ -119,6 +117,10 @@ struct MusicPlaylistEntity: AppEntity {
     /// MusicViewのライブラリ表示と共通）
     static let offlineID = "ytlite-cached-playlist"
 
+    /// 「いいねした曲」のID（MusicのbrowseIDそのもの。
+    /// ライブラリのプレイリスト行・キャッシュ保存元判定と共通）
+    static let likedID = MusicCacheStore.likedBrowseID
+
     var id: String
     var title: String
     var countText: String?
@@ -130,7 +132,8 @@ struct MusicPlaylistEntity: AppEntity {
 
     var displayRepresentation: DisplayRepresentation {
         let icon = id == Self.offlineID
-            ? "arrow.down.circle.fill" : "music.note.list"
+            ? "arrow.down.circle.fill"
+            : id == Self.likedID ? "heart.fill" : "music.note.list"
         // 動的なプレイリスト名はstringLiteralで渡す。
         // 文字列補間で作るとSiri側の名前照合に
         // 使われない場合があるため
@@ -165,6 +168,16 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 id: MusicPlaylistEntity.offlineID,
                 title: "オフライン", countText: nil))
         }
+        // 「いいねした曲」も同様に、未ログイン等で一覧に
+        // 無くても保存済みショートカットから解決できるようにする
+        if identifiers.contains(MusicPlaylistEntity.likedID),
+           !entities.contains(where: {
+               $0.id == MusicPlaylistEntity.likedID
+           }) {
+            entities.append(MusicPlaylistEntity(
+                id: MusicPlaylistEntity.likedID,
+                title: "いいねした曲", countText: nil))
+        }
         return entities
     }
 
@@ -182,7 +195,8 @@ struct MusicPlaylistQuery: EntityStringQuery {
     /// 自分のプレイリスト一覧（ライブラリと同じ取得経路。
     /// ログインしていないと空になる）。キャッシュ済み曲が
     /// 1曲でもあれば、先頭に自動プレイリスト「オフライン」
-    /// を出す（ログイン不要。ライブラリの初期位置と同じ先頭）
+    /// を出し（ログイン不要）、ログイン時はその次に
+    /// 「いいねした曲」を出す
     private func allPlaylists() async -> [MusicPlaylistEntity] {
         let cachedCount = await MainActor.run {
             MusicCacheStore.shared.items.count
@@ -193,6 +207,14 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 id: MusicPlaylistEntity.offlineID,
                 title: "オフライン",
                 countText: "\(cachedCount)曲"))
+        }
+        // 「いいねした曲」はログイン時のみ（Cookie経路／
+        // デバイスコード時はTV経路で取得。ライブラリの
+        // プレイリスト行と同じ並びでオフラインの次）
+        if Settings.isLoggedIn {
+            entities.append(MusicPlaylistEntity(
+                id: MusicPlaylistEntity.likedID,
+                title: "いいねした曲", countText: nil))
         }
         let playlists = (await InnerTubeData().myPlaylists()) ?? []
         entities += playlists.map {
@@ -208,7 +230,7 @@ struct MusicPlaylistQuery: EntityStringQuery {
 struct PlayPlaylistIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "プレイリストを再生"
     static var description = IntentDescription(
-        "選んだプレイリストをMusicで再生します。シャッフルと、アプリを開くかどうかを選べます。オフライン時はキャッシュ済みの曲だけを再生します（「オフライン」を選ぶとキャッシュ済みの曲すべてが対象です）。")
+        "選んだプレイリストをMusicで再生します。「いいねした曲」も選べます。シャッフルと、アプリを開くかどうかを選べます。オフライン時はキャッシュ済みの曲だけを再生します（「オフライン」を選ぶとキャッシュ済みの曲すべてが対象です）。")
     /// 裏で実行する（AudioPlaybackIntentとしてアプリの
     /// プロセスで動き、音声再生を始められる）。前面化は
     /// 「アプリを開く」オンの時だけperform内で行う
@@ -262,67 +284,6 @@ struct PlayPlaylistIntent: AudioPlaybackIntent {
     /// （再生自体は裏で始まり、次にアプリを開いた時に
     /// RootViewがMusic画面へ切り替える）。前面化が
     /// 拒否されても再生は続けるため、失敗は握り潰す
-    private func bringAppToForeground() async {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *),
-           systemContext.currentMode.canContinueInForeground {
-            try? await continueInForeground(alwaysConfirm: false)
-        }
-        #endif
-    }
-}
-
-/// 型名は旧「シャッフル再生」時代のまま
-/// （変えると既存ショートカットのアクションが消えるため）
-struct ShufflePlayLikedSongsIntent: AudioPlaybackIntent {
-    static var title: LocalizedStringResource =
-        "いいねした曲を再生"
-    static var description = IntentDescription(
-        "いいねした曲をMusicで再生します。シャッフルと、アプリを開くかどうかを選べます（Cookieログインが必要です）。オフライン時はキャッシュ済みの曲だけを再生します。")
-    /// プレイリスト再生と同じく裏で実行し、前面化は
-    /// 「アプリを開く」オンの時だけperform内で行う
-    static let openAppWhenRun: Bool = false
-
-    #if compiler(>=6.2)
-    @available(iOS 26.0, *)
-    static var supportedModes: IntentModes {
-        [.background, .foreground(.dynamic)]
-    }
-    #endif
-
-    @Parameter(title: "シャッフル", default: true)
-    var shuffle: Bool
-
-    @Parameter(title: "アプリを開く", default: true)
-    var openApp: Bool
-
-    static var parameterSummary: some ParameterSummary {
-        Summary("いいねした曲を再生") {
-            \.$shuffle
-            \.$openApp
-        }
-    }
-
-    func perform() async throws -> some IntentResult {
-        let shuffleValue = shuffle
-        let openAppValue = openApp
-        await MainActor.run {
-            MusicShortcutCenter.shared.enqueue(
-                .playLikedSongs(shuffle: shuffleValue,
-                                opensMusic: openAppValue))
-        }
-        if openAppValue {
-            await bringAppToForeground()
-        } else {
-            await MusicShortcutCenter.shared
-                .waitForMusicPlaybackStart()
-        }
-        return .result()
-    }
-
-    /// 「アプリを開く」オンの時だけ前面へ出す
-    /// （PlayPlaylistIntentと同じ。iOS 26未満では
-    /// 前面化できず、次に開いた時にMusic画面へ切り替わる）
     private func bringAppToForeground() async {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *),
@@ -420,16 +381,6 @@ struct YTLiteShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "プレイリストを再生",
             systemImageName: "music.note.list")
-        AppShortcut(
-            intent: ShufflePlayLikedSongsIntent(),
-            phrases: [
-                "\(.applicationName)でいいねした曲を再生",
-                "\(.applicationName)でいいねした曲をシャッフル再生",
-                "\(.applicationName)でいいねを再生",
-                "\(.applicationName)でいいねした曲をかけて",
-            ],
-            shortTitle: "いいねした曲を再生",
-            systemImageName: "heart.fill")
         AppShortcut(
             intent: ToggleMusicPlaybackIntent(),
             phrases: [
