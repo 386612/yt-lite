@@ -6060,7 +6060,8 @@ private struct MusicViewContent: View {
                         browseID: "VL\(playlist.id)")
                 case .tv:
                     result = await api.tvTracksOptional(
-                        browseID: "VL\(playlist.id)")
+                        browseID: "VL\(playlist.id)",
+                        followContinuation: false)
                 }
                 gate.resume(result)
             }
@@ -7146,7 +7147,20 @@ struct MusicAPI {
         }
         guard let json = try? await post(
             "browse", body: ["browseId": browseID]) else { return [] }
-        return Self.trackItems(in: json)
+        // 初回ページ分だけだと長いプレイリストが途中で
+        // 切れるため、continuationを辿って全件取る
+        let followed = await followTrackContinuation(
+            firstJSON: json,
+            extract: { Self.trackItems(in: $0) }
+        ) { token in
+            try? await self.post(
+                "browse", body: ["continuation": token])
+        }
+        Settings.musicTracksDebug =
+            "route=WEB_REMIX pages=\(followed.pages)"
+            + " items=\(followed.items.count)"
+            + " exhausted=\(followed.exhausted)"
+        return followed.items
     }
 
     /// デバイスコードログイン時の「いいねした曲」試行。
@@ -7164,19 +7178,34 @@ struct MusicAPI {
             do {
                 let json = try await InnerTubeData()
                     .tvBrowse(browseID: browseID)
-                let items = Self.tvTrackItems(in: json)
+                let firstItems = Self.tvTrackItems(in: json)
                 let renderers = ITParse.rendererCounts(in: json)
                     .prefix(6)
                     .map { "\($0.key):\($0.value)" }
                     .joined(separator: ",")
-                lines.append(
-                    "\(browseID): items=\(items.count)"
-                    + " renderers=[\(renderers)]")
-                if !items.isEmpty {
+                if !firstItems.isEmpty {
+                    // 詳細・シャッフル・ショートカット再生が
+                    // 初回ページ分だけにならないよう続きも取る
+                    let followed = await followTrackContinuation(
+                        firstJSON: json,
+                        extract: { Self.tvTrackItems(in: $0) }
+                    ) { token in
+                        try? await InnerTubeData().tvBrowse(
+                            browseID: browseID,
+                            continuation: token)
+                    }
+                    lines.append(
+                        "\(browseID): items=\(followed.items.count)"
+                        + " pages=\(followed.pages)"
+                        + " exhausted=\(followed.exhausted)"
+                        + " renderers=[\(renderers)]")
                     Settings.musicLikedDebug =
                         lines.joined(separator: "\n")
-                    return items
+                    return followed.items
                 }
+                lines.append(
+                    "\(browseID): items=0"
+                    + " renderers=[\(renderers)]")
             } catch {
                 lines.append(
                     "\(browseID): error="
@@ -7189,11 +7218,16 @@ struct MusicAPI {
 
     /// TV文脈応答から曲を拾う。Music形式（listItem）が
     /// 返ればそれを、TV形式（tileRenderer等）なら
-    /// ITParseの動画収集をMusicItemへ変換する
+    /// ITParseの動画収集をMusicItemへ変換する。
+    /// プレイリストでは通常動画を混ぜないため、
+    /// allowVideoFallback=falseでMusic形式だけを拾う
     private static func tvTrackItems(
-        in json: [String: Any]) -> [MusicItem] {
+        in json: [String: Any],
+        allowVideoFallback: Bool = true) -> [MusicItem] {
         let musicItems = trackItems(in: json)
-        if !musicItems.isEmpty { return musicItems }
+        if !musicItems.isEmpty || !allowVideoFallback {
+            return musicItems
+        }
         return ITParse.videos(in: json).map { video in
             MusicItem(id: video.id, title: video.title,
                       subtitle: video.channelTitle,
@@ -7437,9 +7471,14 @@ struct MusicAPI {
     /// （認証失敗時のログイン誘導や形式不一致で、
     /// 曲入りプレイリストまで消さないため）。続き
     /// （continuation）があるのに初回分が空の形も、
-    /// 空と断定せず nil を返す
+    /// 空と断定せず nil を返す。
+    /// 詳細表示（followContinuation=true）は続きを辿って
+    /// 全件取る（TV文脈の1ページは15件程度しか返らない
+    /// 実機報告2026-12-23）。曲なし判定は初回ページで
+    /// 確定させるため辿らない（判定の時間上限に掛かる）
     func tvTracksOptional(
-        browseID: String)
+        browseID: String,
+        followContinuation: Bool = true)
         async -> (tracks: [MusicItem]?, reason: String) {
         guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
             return (nil, "unknown-no-tv-auth")
@@ -7447,8 +7486,37 @@ struct MusicAPI {
         guard let json = try? await InnerTubeData()
             .tvBrowse(browseID: browseID)
         else { return (nil, "unknown-fetch") }
-        let tracks = Self.tvTrackItems(in: json)
-        if !tracks.isEmpty { return (tracks, "ok") }
+        // プレイリスト詳細・曲なし判定ともMusic形式だけを
+        // 曲として扱い、通常動画だけのプレイリストは
+        // 空／非表示で一致させる
+        let tracks = Self.tvTrackItems(
+            in: json, allowVideoFallback: false)
+        if followContinuation {
+            let followed = await followTrackContinuation(
+                firstJSON: json,
+                extract: {
+                    Self.tvTrackItems(
+                        in: $0, allowVideoFallback: false)
+                }
+            ) { token in
+                try? await InnerTubeData().tvBrowse(
+                    browseID: browseID, continuation: token)
+            }
+            Settings.musicTracksDebug =
+                "route=TV pages=\(followed.pages)"
+                + " items=\(followed.items.count)"
+                + " exhausted=\(followed.exhausted)"
+            if !followed.items.isEmpty {
+                return (followed.items,
+                        "ok pages=\(followed.pages)")
+            }
+            if !followed.exhausted {
+                return (nil, "unknown-continuation")
+            }
+            // 続きまで辿って空なら下の空判定へ進む
+        } else if !tracks.isEmpty {
+            return (tracks, "ok")
+        }
         if Self.mainShelfContinuation(in: json) != nil
             || ITParse.feedVideos(in: json)
                 .continuation != nil {
@@ -7475,6 +7543,67 @@ struct MusicAPI {
         // 削除・非公開動画だけのプレイリストもここに入る
         let count = header.videoCountText ?? "none"
         return ([], "empty-header[count=\(count)]")
+    }
+
+    /// continuationを辿って曲一覧を統合する。初回応答を
+    /// 渡し、続きはfetchで取る。上限20ページ、ID重複は
+    /// 除去。トークン繰り返し・新規0件・取得失敗で
+    /// 打ち切り、取得済み分を返す。exhaustedは続きが
+    /// 残っていない場合だけtrue（空判定に使う）
+    private func followTrackContinuation(
+        firstJSON: [String: Any],
+        extract: ([String: Any]) -> [MusicItem],
+        fetch: (String) async -> [String: Any]?
+    ) async -> (items: [MusicItem], pages: Int,
+                exhausted: Bool) {
+        var items: [MusicItem] = []
+        var seenIDs = Set<String>()
+        func merge(_ page: [MusicItem]) -> Int {
+            var added = 0
+            for item in page
+            where seenIDs.insert(item.id).inserted {
+                items.append(item)
+                added += 1
+            }
+            return added
+        }
+        _ = merge(extract(firstJSON))
+        var pages = 1
+        var json = firstJSON
+        var seenTokens = Set<String>()
+        while pages < 20 {
+            guard let token = Self.trackContinuation(in: json)
+            else { return (items, pages, true) }
+            guard seenTokens.insert(token).inserted else {
+                return (items, pages, false)
+            }
+            guard let next = await fetch(token) else {
+                return (items, pages, false)
+            }
+            pages += 1
+            json = next
+            if merge(extract(next)) == 0 {
+                // 新規が無いページで止める（別棚のトークンを
+                // 辿った場合や形式不一致での無限取得防止）。
+                // 続きが残るかは分からないのでexhausted=false
+                return (items, pages, false)
+            }
+        }
+        return (items, pages,
+                Self.trackContinuation(in: json) == nil)
+    }
+
+    /// 曲一覧のcontinuationトークン。本体の棚がある応答
+    /// では棚の中のトークンだけを使い、おすすめ等の後続棚
+    /// の続きを辿らない。棚が無い形式（TV文脈・continuation
+    /// 応答）では応答全体から拾う
+    private static func trackContinuation(
+        in json: [String: Any]) -> String? {
+        if mainShelfContents(in: json) != nil {
+            return mainShelfContinuation(in: json)
+        }
+        return mainShelfContinuation(in: json)
+            ?? ITParse.feedVideos(in: json).continuation
     }
 
     /// 本体の棚（trackItemsが見る棚）の中にある

@@ -695,16 +695,24 @@ final class MusicCacheStore: ObservableObject {
         let destination = directory.appendingPathComponent(fileName)
         let expectedDuration = candidate.expectedDuration
             ?? video.durationSeconds.map { Double($0) }
+        // 全体長が上限を超える曲は取得を始めない
+        if let contentLength = candidate.contentLength,
+           contentLength > Settings.musicCacheLimitBytes {
+            return false
+        }
         var fetchCandidate = candidate
-        // 解決時はGVS PO Tokenの発行完了を待たないため、
-        // 候補に付いていないことがある。pot無しでは先頭
-        // 約60秒分を超える範囲取得が403になる（VM実測）ので、
-        // 取得前に文脈に合った識別子で発行を待って補う
-        // （ダウンロード／合成経路と同じ扱い。player
-        // リクエストは増えない）
-        if fetchCandidate.gvsPoToken == nil {
-            fetchCandidate.gvsPoToken =
-                await mintGvsPoToken(for: fetchCandidate)
+        // トークンは通常再生と全く同じ共通経路
+        // （InnerTube.gvsPoToken）で、取得直前に取り直す。
+        // 候補に付いている分が古い／識別子が変わっていた
+        // 場合も現在の文脈・識別子のトークンに揃う。
+        // pot無しでは先頭約60秒分を超える範囲取得が403に
+        // なる（VM実測）ため、キャッシュ取得は発行完了まで
+        // 最大30秒待つ。発行できなければ候補の既存トークン
+        // （無ければ無し）のまま進む。playerリクエストは
+        // 増えない
+        if let token = await mintGvsPoToken(
+            for: fetchCandidate) {
+            fetchCandidate.gvsPoToken = token
         }
         guard isCurrent() else { return false }
         var result = await fetchAudio(
@@ -712,12 +720,13 @@ final class MusicCacheStore: ObservableObject {
             expectedDuration: expectedDuration,
             isCurrent: isCurrent)
         if !result.ok, result.status == 403, isCurrent(),
-           let token = await mintGvsPoToken(for: fetchCandidate),
+           let token = await mintGvsPoToken(
+               for: fetchCandidate, fresh: true),
            token != fetchCandidate.gvsPoToken {
-            // 発行が取得中に完了していた／候補のトークンが
-            // 古かった場合は、新しいトークンで1回だけ
-            // 取り直す。同じトークンしか得られない場合は
-            // 同じ403を繰り返すだけなので再試行しない
+            // 403時はキャッシュを捨てて発行し直し、新しい
+            // トークンで1回だけ取り直す。従来は20分
+            // キャッシュの同じトークンが返って再試行が
+            // 発火しなかった
             fetchCandidate.gvsPoToken = token
             if isCurrent() {
                 result = await fetchAudio(
@@ -836,22 +845,18 @@ final class MusicCacheStore: ObservableObject {
         return isCached(video.id)
     }
 
-    /// 候補の認証文脈に合わせたGVS PO Tokenを発行する
-    /// （ゲスト候補はゲストvisitorData、Cookie候補は
-    /// アカウント用）。キャッシュ取得は再生開始と違い
-    /// 待てるため、発行完了まで最大30秒待つ（抑制中でも
-    /// 発行を試みる）。間に合わなければnilで進む
-    /// （短い曲はpot無しでも取れる場合があるため）
+    /// 通常再生と同じ共通経路でGVS PO Tokenを取る。
+    /// 識別子（文脈別visitorData、無ければ取得）・文脈・
+    /// 発行方法はInnerTube.gvsPoTokenに一本化してあり、
+    /// ここではキャッシュ取得が待てる分だけ待ち時間を
+    /// 長くする（最大30秒、抑制中でも発行を試みる）。
+    /// fresh=trueは403時の発行し直し用
     private func mintGvsPoToken(
-        for candidate: InnerTube.StreamCandidate) async -> String? {
-        guard Settings.poTokenEnabled else { return nil }
-        let identifier = candidate.gvsPoTokenContext == .cookie
-            ? Settings.accountVisitorData
-            : Settings.guestVisitorData
-        guard !identifier.isEmpty else { return nil }
-        return await PoTokenGenerator.shared.mintWaiting(
-            identifier: identifier, timeoutSeconds: 30,
-            context: candidate.gvsPoTokenContext)
+        for candidate: InnerTube.StreamCandidate,
+        fresh: Bool = false) async -> String? {
+        await InnerTube.gvsPoToken(
+            context: candidate.gvsPoTokenContext,
+            timeoutSeconds: 30, waiting: true, fresh: fresh)
     }
 
     /// 音声ファイルを区切って取得する。開いた範囲
@@ -869,7 +874,18 @@ final class MusicCacheStore: ObservableObject {
         // （256kbps想定）から約25秒分を見込む。分から
         // なければ1MBから始めて403で半減する
         var chunkBytes: Int64 = 1024 * 1024
-        if let estimated = candidate.estimatedBytes,
+        if let contentLength = candidate.contentLength,
+           let expectedDuration, expectedDuration > 0 {
+            // 合成経路のローダー（fetchChunkLimit）と同じ
+            // 時間換算。候補に全体長が入るようになったため、
+            // 固定800KB（低ビットレートでは約60秒分の上限を
+            // 超えて403になる）で始める形を避ける
+            let perSecond = Double(contentLength)
+                / expectedDuration
+            chunkBytes = min(8 * 1024 * 1024,
+                             max(256 * 1024,
+                                 Int64(perSecond * 25)))
+        } else if let estimated = candidate.estimatedBytes,
            let expectedDuration, expectedDuration > 0 {
             let perSecond = Double(estimated) / expectedDuration
             chunkBytes = min(8 * 1024 * 1024,

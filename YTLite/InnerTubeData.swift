@@ -2027,9 +2027,20 @@ extension InnerTubeData {
     /// post(authenticated: true) はOAuthがあればTV文脈になる。
     /// 空応答を120秒キャッシュしないようキャッシュは切る
     func tvBrowse(browseID: String,
-                  params: String? = nil) async throws -> [String: Any] {
-        var body: [String: Any] = ["browseId": browseID]
-        if let params, !params.isEmpty { body["params"] = params }
+                  params: String? = nil,
+                  continuation: String? = nil)
+        async throws -> [String: Any] {
+        // 続き取得はbrowseIdの代わりにcontinuationだけを
+        // 送る（他経路のcontinuation取得と同じ形）
+        var body: [String: Any]
+        if let continuation, !continuation.isEmpty {
+            body = ["continuation": continuation]
+        } else {
+            body = ["browseId": browseID]
+            if let params, !params.isEmpty {
+                body["params"] = params
+            }
+        }
         return try await post(
             "browse", body: body,
             authenticated: true, cacheTTL: 0,

@@ -79,6 +79,11 @@ enum InnerTube {
         /// AVPlayerが長さを約2倍に誤認して後半を無音で
         /// 再生し続けることがあるため、表示・終端の補正に使う
         var expectedDuration: Double? = nil
+        /// 音声のみ／プログレッシブ形式の全体長
+        /// （contentLength）。Musicキャッシュ取得の区切りを
+        /// 合成経路のローダーと同じ時間換算（約25秒分）で
+        /// 決めるため、最初の要求の前から持つ
+        var contentLength: Int64? = nil
         /// HDR再生候補（adaptiveFormatsのAV1 10bit映像のみ形式）。
         /// urlは映像、hdrAudioURLは合成するAAC音声のみ形式。
         /// HDRはまずこの映像+音声をアプリ側で合成して再生し、
@@ -500,9 +505,6 @@ enum InnerTube {
                         ? .cookie : .guest
                     let initialGvsPoToken =
                         gvsContext == .cookie ? nil : gvsPoToken
-                    let gvsVisitorData = gvsContext == .cookie
-                        ? Settings.accountVisitorData
-                        : Settings.guestVisitorData
                     if !audioOnly, resolution.hdrCandidates.isEmpty {
                         resolution.hdrCandidates = hdrCandidates(
                             from: json,
@@ -527,7 +529,8 @@ enum InnerTube {
                         gvsPoToken: initialGvsPoToken,
                         gvsPoTokenContext: gvsContext,
                         audioOnlyFormat: stream.audioOnlyFormat,
-                        expectedDuration: stream.expectedDuration))
+                        expectedDuration: stream.expectedDuration,
+                        contentLength: stream.contentLength))
                     // GVS用セッション束縛PO Tokenはplayerリクエストと
                     // 並行して発行中（gvsMintTask）。HDR／2160p等の
                     // 合成経路はトークン無しだと先頭約60秒分しか
@@ -543,27 +546,31 @@ enum InnerTube {
                     // 場合はmakeHDRItem側で発行を待つ。Cookie文脈
                     // だけは事前発行が無いため、下で採用後に
                     // 最大1秒だけ発行を待つ
+                    // 例外はMusic音声（audioOnlyの非HLS候補）。
+                    // 直接取得のURLはアイテム作成時に固定され、
+                    // 後から発行が終わっても付け直せないため、
+                    // トークン無しだと先頭約60秒分で取得が止まって
+                    // 無音になる。候補確定後・アイテム作成前に
+                    // 発行完了を最大6秒待つ（抑制中でも試みる）。
+                    // 通常動画・ショートは従来通り待たない
                     var mintedToken: String? = nil
-                    if Settings.poTokenEnabled,
-                       initialGvsPoToken == nil,
-                       !gvsVisitorData.isEmpty {
-                        if gvsContext == .cookie {
+                    if initialGvsPoToken == nil {
+                        if audioOnly, stream.kind != .hls {
+                            mintedToken = await Self.gvsPoToken(
+                                context: gvsContext,
+                                timeoutSeconds: 6, waiting: true)
+                        } else if gvsContext == .cookie {
                             // Cookie文脈は事前発行しないため、
                             // 候補採用後に実際に使う分だけここで
                             // 発行する。コンテンツPO発行でminterは
                             // 初期化済みのため通常はすぐ返る。
                             // 最大1秒で諦め、発行自体は裏で続く
                             // （AV1合成時はmakeHDRItem側でも待つ）
-                            mintedToken = await PoTokenGenerator.shared
-                                .mintQuick(
-                                    identifier: gvsVisitorData,
-                                    timeoutSeconds: 1,
-                                    context: .cookie)
+                            mintedToken = await Self.gvsPoToken(
+                                context: .cookie, timeoutSeconds: 1)
                         } else {
-                            mintedToken = await PoTokenGenerator.shared
-                                .cachedToken(
-                                    identifier: gvsVisitorData,
-                                    context: gvsContext)
+                            mintedToken = await Self.gvsPoToken(
+                                context: gvsContext)
                         }
                     }
                     if let token = mintedToken {
@@ -623,17 +630,15 @@ enum InnerTube {
         // ゲストGVS用トークンはplayerリクエストの往復と並行して
         // 発行する（成功後に直列で発行すると再生開始がその分
         // 遅れる）。識別子はゲストvisitorData
-        if Settings.poTokenEnabled,
-           !Settings.guestVisitorData.isEmpty {
-            let visitorData = Settings.guestVisitorData
+        if Settings.poTokenEnabled {
             gvsMintTask = Task {
                 // BotGuard初期化は数秒かかることがある。
                 // 1秒で諦めるとHDR／2160p取得に必要な
                 // GVS PO Tokenが付かないため長めに待つ
                 // （playerリクエストと並行。待つかどうかは
                 // 候補が揃った時点で決める）
-                await PoTokenGenerator.shared.mintQuick(
-                    identifier: visitorData, timeoutSeconds: 10)
+                await Self.gvsPoToken(context: .guest,
+                                      timeoutSeconds: 10)
             }
         }
         await runWave(wave1, collectInfo: true,
@@ -755,6 +760,47 @@ enum InnerTube {
         "\(client.clientName)(\(auth.label)\(poToken ? "+PO" : ""))"
     }
 
+    /// GVS PO Token取得の共通経路。通常再生・Music再生・
+    /// Musicキャッシュ・ダウンロードで識別子・文脈・発行方法を
+    /// 揃えるための唯一の入口。識別子は候補の認証文脈に
+    /// 合わせたvisitorData（ゲスト候補はゲスト用、Cookie候補は
+    /// アカウント用）で、無ければ通常再生と同じ
+    /// ensureVisitorDataで取得してから発行する。
+    /// timeoutSeconds=nilは発行済みキャッシュだけ返す
+    /// （HLS再生開始を止めない確認用）。waiting=trueは
+    /// 抑制中でも発行完了まで待つ版で、待てる経路
+    /// （Music音声の開始前・キャッシュ取得）だけで使う。
+    /// fresh=trueはキャッシュを捨てて発行し直す
+    /// （403で古いトークンが弾かれた場合の取り直し用）
+    static func gvsPoToken(
+        context: PoTokenGenerator.Context,
+        timeoutSeconds: TimeInterval? = nil,
+        waiting: Bool = false,
+        fresh: Bool = false) async -> String? {
+        guard Settings.poTokenEnabled else { return nil }
+        let identifier = await ensureVisitorData(
+            account: context == .cookie)
+        guard !identifier.isEmpty else { return nil }
+        if fresh {
+            return await PoTokenGenerator.shared.mintFresh(
+                identifier: identifier,
+                timeoutSeconds: timeoutSeconds ?? 30,
+                context: context)
+        }
+        guard let timeoutSeconds else {
+            return await PoTokenGenerator.shared.cachedToken(
+                identifier: identifier, context: context)
+        }
+        if waiting {
+            return await PoTokenGenerator.shared.mintWaiting(
+                identifier: identifier,
+                timeoutSeconds: timeoutSeconds, context: context)
+        }
+        return await PoTokenGenerator.shared.mintQuick(
+            identifier: identifier,
+            timeoutSeconds: timeoutSeconds, context: context)
+    }
+
 
     /// ダウンロード用のゲスト文脈PO Token（再生経路と同じ
     /// 付け方）。以前はダウンロードだけPO Token無しで、
@@ -768,15 +814,9 @@ enum InnerTube {
         guard Settings.poTokenEnabled else { return (nil, nil) }
         let content = await PoTokenGenerator.shared.mintQuick(
             identifier: videoID, context: .guest)
-        var gvs: String? = nil
-        // GVS識別子はゲストvisitorData。無ければCookie無しで
-        // 取得する（初回・移行直後のみ追加リクエスト）
-        let guestVisitorData =
-            await ensureVisitorData(account: false)
-        if !guestVisitorData.isEmpty {
-            gvs = await PoTokenGenerator.shared.mintQuick(
-                identifier: guestVisitorData, context: .guest)
-        }
+        // GVSは通常再生と同じ共通経路（ゲストvisitorData識別子）
+        let gvs = await gvsPoToken(context: .guest,
+                                   timeoutSeconds: 1)
         return (content, gvs)
     }
 
@@ -846,14 +886,8 @@ enum InnerTube {
         var result = candidates
         for index in result.indices
         where result[index].gvsPoToken == nil {
-            let context = result[index].gvsPoTokenContext
-            let identifier = context == .cookie
-                ? Settings.accountVisitorData
-                : Settings.guestVisitorData
-            guard !identifier.isEmpty else { continue }
-            result[index].gvsPoToken =
-                await PoTokenGenerator.shared.cachedToken(
-                    identifier: identifier, context: context)
+            result[index].gvsPoToken = await gvsPoToken(
+                context: result[index].gvsPoTokenContext)
         }
         return result
     }
@@ -969,16 +1003,14 @@ enum InnerTube {
             // Cookie文脈GVSは、対象itagの平文URLが実際に
             // 取れた場合だけ発行する（候補確定後の実使用分）
             if gvsContext == .cookie, Settings.poTokenEnabled,
-               !Settings.accountVisitorData.isEmpty,
                formats.contains(where: {
                    let itag = $0["itag"] as? Int
                    return (itag == preferredItag
                            || itag == fallbackItag)
                        && $0["url"] is String
                }) {
-                gvsPoToken = await PoTokenGenerator.shared.mintQuick(
-                    identifier: Settings.accountVisitorData,
-                    timeoutSeconds: 1, context: .cookie)
+                gvsPoToken = await Self.gvsPoToken(
+                    context: .cookie, timeoutSeconds: 1)
                 if Task.isCancelled {
                     return (fallbackCandidates, botDetected)
                 }
@@ -1106,11 +1138,8 @@ enum InnerTube {
         else { return nil }
         // player取得中にGVS発行が完了していたら付け直す
         var gvsPoToken = guestTokens.gvs
-        if gvsPoToken == nil, Settings.poTokenEnabled,
-           !Settings.guestVisitorData.isEmpty {
-            gvsPoToken = await PoTokenGenerator.shared.cachedToken(
-                identifier: Settings.guestVisitorData,
-                context: .guest)
+        if gvsPoToken == nil {
+            gvsPoToken = await Self.gvsPoToken(context: .guest)
         }
         let routeSource = StreamCandidate.RouteSource(
             clientName: Client.visionOS.clientName,
@@ -1997,6 +2026,21 @@ enum InnerTube {
         return nil
     }
 
+    /// 形式の全体長（contentLength）。推定ではなく
+    /// サーバー申告の実値だけを返す
+    private static func contentLength(
+        of format: [String: Any]) -> Int64? {
+        if let text = format["contentLength"] as? String,
+           let value = Int64(text), value > 0 {
+            return value
+        }
+        if let value = format["contentLength"] as? Int,
+           value > 0 {
+            return Int64(value)
+        }
+        return nil
+    }
+
     /// audioOnlyFormatはadaptiveFormatsの音声のみ形式を
     /// 選んだ場合だけtrue（Musicキャッシュ保存の判定用）。
     /// expectedDurationはその形式の実長（長さ2倍誤認の補正用）
@@ -2005,7 +2049,8 @@ enum InnerTube {
                                   audioOnly: Bool = false) throws
         -> (url: URL, audioOnlyFormat: Bool,
             expectedDuration: Double?,
-            kind: StreamCandidate.StreamKind) {
+            kind: StreamCandidate.StreamKind,
+            contentLength: Int64?) {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -2056,14 +2101,15 @@ enum InnerTube {
                 return (audioURL, true,
                         expectedDuration(from: json, format: audio,
                                          url: audioURL),
-                        .audioOnly)
+                        .audioOnly,
+                        contentLength(of: audio))
             }
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
-            return (hlsURL, false, nil, .hls)
+            return (hlsURL, false, nil, .hls, nil)
         }
 
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
@@ -2073,7 +2119,8 @@ enum InnerTube {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {
-                        return (streamURL, false, nil, .progressive)
+                        return (streamURL, false, nil, .progressive,
+                                contentLength(of: format))
                     }
                 }
             }
@@ -2081,7 +2128,8 @@ enum InnerTube {
             for format in formats {
                 if let urlText = format["url"] as? String,
                    let streamURL = URL(string: urlText) {
-                    return (streamURL, false, nil, .progressive)
+                    return (streamURL, false, nil, .progressive,
+                            contentLength(of: format))
                 }
             }
         }

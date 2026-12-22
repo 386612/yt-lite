@@ -137,6 +137,13 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicPlaylistCheckDebug") }
     }
 
+    /// Music曲一覧取得診断（経路・ページ数・件数。
+    /// タイトル・IDは含めない）
+    static var musicTracksDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicTracksDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicTracksDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを

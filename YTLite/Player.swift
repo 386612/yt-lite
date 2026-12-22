@@ -811,19 +811,14 @@ final class PlayerController: ObservableObject {
         // 途中位置からの再生や索引取得は60秒より先を
         // 最初から読むため、待たずに始めると構築自体が
         // 403で失敗して1080pへ落ちる
-        // GVS識別子は候補の認証文脈に合わせる（ゲスト候補は
-        // ゲストvisitorData、Cookie候補はアカウント用）
-        let gvsVisitorData =
-            attempt.candidate.gvsPoTokenContext == .cookie
-            ? Settings.accountVisitorData
-            : Settings.guestVisitorData
+        // GVSトークンは通常再生・Musicキャッシュと同じ
+        // 共通経路で取る（識別子・文脈の揃え方は
+        // InnerTube.gvsPoTokenに一本化）
         if attempt.candidate.gvsPoToken == nil,
-           Settings.poTokenEnabled,
-           !gvsVisitorData.isEmpty {
-            let visitorData = gvsVisitorData
-            if let token = await PoTokenGenerator.shared.mintQuick(
-                identifier: visitorData, timeoutSeconds: 6,
-                context: attempt.candidate.gvsPoTokenContext) {
+           Settings.poTokenEnabled {
+            if let token = await InnerTube.gvsPoToken(
+                context: attempt.candidate.gvsPoTokenContext,
+                timeoutSeconds: 6) {
                 for loader in loaders {
                     loader.gvsPoToken = token
                 }
@@ -833,12 +828,10 @@ final class PlayerController: ObservableObject {
                 }
             } else {
                 Task { [weak self] in
-                    guard let token = await PoTokenGenerator.shared
-                        .mintQuick(
-                            identifier: visitorData,
-                            timeoutSeconds: 15,
-                            context: attempt.candidate
-                                .gvsPoTokenContext)
+                    guard let token = await InnerTube.gvsPoToken(
+                        context: attempt.candidate
+                            .gvsPoTokenContext,
+                        timeoutSeconds: 15)
                     else { return }
                     for loader in loaders {
                         loader.gvsPoToken = token
@@ -1395,7 +1388,8 @@ final class PlayerController: ObservableObject {
         loadTask = Task { [weak self] in
             guard let self else { return }
             // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
-            let resolution: InnerTube.PlaybackResolution
+            var resolution: InnerTube.PlaybackResolution
+            var usedCachedResolution = false
             // 解決済み候補は10分間再利用する（同じ動画の再オープンで
             // playerリクエストからやり直さない。URL期限切れ回避のため
             // 長くは保持しない）
@@ -1405,6 +1399,7 @@ final class PlayerController: ObservableObject {
                let at = prefetchedAt[cacheKey],
                Date().timeIntervalSince(at) < 600 {
                 resolution = cached
+                usedCachedResolution = true
             } else {
                 // detachedにすると動画切替時のキャンセルが
                 // 解決へ伝わらないため、loadTaskの子として
@@ -1420,6 +1415,29 @@ final class PlayerController: ObservableObject {
             resolveTiming = resolution.timing
             resolveFinishedAt = Date()
             guard generation == loadGeneration, currentVideoID == videoID else { return }
+            // Music音声の先読み済み候補にGVSトークンが付いて
+            // いない場合は、アイテム作成前に発行完了を最大6秒
+            // 待って付け直す。直接取得のURLは作成時に固定され、
+            // トークン無しだと先頭約60秒分で無音になるため。
+            // 新規解決分はresolvePlayback側で待ち済みなので、
+            // ここでは再利用分だけ待つ（二重に待たない）
+            if audioOnly, usedCachedResolution,
+               Settings.poTokenEnabled,
+               let candidate = resolution.candidates.first,
+               candidate.gvsPoToken == nil,
+               candidate.streamKind != .hls {
+                if let token = await InnerTube.gvsPoToken(
+                    context: candidate.gvsPoTokenContext,
+                    timeoutSeconds: 6, waiting: true) {
+                    guard !Task.isCancelled,
+                          generation == loadGeneration,
+                          currentVideoID == videoID else { return }
+                    resolution.candidates[0].gvsPoToken = token
+                }
+                guard !Task.isCancelled,
+                      generation == loadGeneration,
+                      currentVideoID == videoID else { return }
+            }
             // 次回の再オープン用に解決結果を保持する
             if !resolution.candidates.isEmpty {
                 if prefetched.count > 4 {

@@ -82,16 +82,29 @@ final class PoTokenGenerator {
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
-    /// 発行完了まで待つ版（Musicキャッシュ取得用）。
+    /// 発行完了まで待つ版（Musicキャッシュ取得と、Music
+    /// 音声の再生開始前用）。
     /// mintQuickと違い、生成失敗後の5分抑制中でも発行を
     /// 試み、発行中タスクがあればその完了を待ってから
-    /// 自分の分を発行する。再生開始には使わず、待てる
-    /// 取得経路だけで使う。timeoutSecondsを超えたらnilで
-    /// 進む（発行自体は裏で続いてキャッシュへ入る）。
+    /// 自分の分を発行する。通常動画・ショートの再生開始
+    /// には使わず、待てる経路だけで使う。
+    /// timeoutSecondsを超えたらnilで進む（発行自体は裏で
+    /// 続いてキャッシュへ入る）。
     func mintWaiting(identifier: String,
                      timeoutSeconds: TimeInterval = 30,
                      context: Context = .guest) async -> String? {
         await session(for: context).mintWaiting(
+            identifier: identifier, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// キャッシュを捨てて発行し直す版。403で古いトークンが
+    /// 弾かれた場合用。mintWaitingは20分キャッシュが
+    /// 残っていると同じトークンを返して再試行が発火しないため、
+    /// 取り直しでは先にキャッシュを無効化する
+    func mintFresh(identifier: String,
+                   timeoutSeconds: TimeInterval = 30,
+                   context: Context = .guest) async -> String? {
+        await session(for: context).mintFresh(
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
@@ -276,6 +289,15 @@ final class PoTokenGenerator {
                 }
             }
             return nil
+        }
+
+        func mintFresh(identifier: String,
+                       timeoutSeconds: TimeInterval) async -> String? {
+            guard prepareForUse() else { return nil }
+            tokenCache[identifier] = nil
+            return await mintWaiting(
+                identifier: identifier,
+                timeoutSeconds: timeoutSeconds)
         }
 
         func mintDetailed(identifier: String,

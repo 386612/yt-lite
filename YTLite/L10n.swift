@@ -393,6 +393,7 @@ enum L10n {
         "いいねした曲取得診断: %@": "Liked songs fetch diagnostics: %@",
         "登録アーティスト取得診断: %@": "Subscribed artists fetch diagnostics: %@",
         "曲なし判定診断: %@": "Empty-playlist check diagnostics: %@",
+        "曲一覧取得診断: %@": "Track list fetch diagnostics: %@",
         "ホーム取得診断: %@": "Home fetch diagnostics: %@",
         "ポッドキャスト": "Podcasts",
         "ポルトガル語": "Portuguese",
