@@ -2147,6 +2147,8 @@ struct SettingsSheetView: View {
     private var myPageGradientSaturation = 1.0
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
+    @State private var playlistDebug = Settings.playlistDebug
+    @State private var playlistDebugLoading = false
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
     private let rateOptions: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -2995,6 +2997,36 @@ struct SettingsSheetView: View {
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
+            }
+            // プレイリスト取得診断。デバイスコードログインで
+            // 一覧が出ない場合の切り分け用に、ソースごとの
+            // HTTP状態・応答サイズ・拾えた件数・renderer集計を
+            // 出す（タイトル・IDは含めない）
+            Button {
+                playlistDebugLoading = true
+                Task {
+                    _ = await InnerTubeData().myPlaylists(
+                        forceRefresh: true)
+                    playlistDebug = Settings.playlistDebug
+                    playlistDebugLoading = false
+                }
+            } label: {
+                HStack {
+                    Text(verbatim: L("プレイリスト取得診断"))
+                    if playlistDebugLoading {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(playlistDebugLoading)
+            if !playlistDebug.isEmpty {
+                Text(verbatim: playlistDebug)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+                Button(L("診断をコピー")) {
+                    UIPasteboard.general.string = playlistDebug
+                }
             }
         } header: {
             Text(verbatim: L("診断"))

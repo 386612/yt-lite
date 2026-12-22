@@ -414,6 +414,8 @@ enum L10n {
         "ブラウザで %@ を開き、下のコードを入力してください。": "Open %@ in your browser and enter the code below.",
         "ブラウザで開く": "Open in browser",
         "プレイリスト": "Playlist",
+        "診断をコピー": "Copy diagnostics",
+        "プレイリスト取得診断": "Playlist fetch diagnostics",
         "プレイリストから削除しました": "Removed from playlist",
         "プレイリストから削除できませんでした": "Couldn't remove from playlist",
         "プレイリストがありません": "No playlists",

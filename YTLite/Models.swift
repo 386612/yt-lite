@@ -109,6 +109,13 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
     }
 
+    /// プレイリスト取得診断（ソースごとのHTTP状態・応答サイズ・
+    /// 拾えた件数・renderer集計。タイトルやIDは含めない）
+    static var playlistDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.playlistDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.playlistDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを
