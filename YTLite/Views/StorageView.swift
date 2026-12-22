@@ -1028,8 +1028,11 @@ private enum AppDataKind: CaseIterable {
     func clear() {
         switch self {
         case .feed: FeedCache.clear()
-        case .avatar: AvatarStore.shared.clearAll()
-        case .dearrow: DeArrowStore.shared.clearAll()
+        // 呼び出しはUI操作（メインスレッド）だけ
+        case .avatar:
+            MainActor.assumeIsolated { AvatarStore.shared.clearAll() }
+        case .dearrow:
+            MainActor.assumeIsolated { DeArrowStore.shared.clearAll() }
         case .history:
             LocalWatchHistory.clear()
             Settings.hiddenHistoryIDs = []
