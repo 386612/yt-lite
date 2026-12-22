@@ -807,6 +807,17 @@ private struct MusicListBackSwipe<Content: View>: View {
     /// 追従が止まっては跳ぶのを防ぐ）。そのドラッグ中だけ
     /// の判定で、他の操作は通常通り受け付ける
     @State private var lockedHorizontal: Bool?
+    /// 左端以外も含め、横ドラッグで確定した間だけ
+    /// 詳細内の縦スクロールを止める（斜め引きで縦横
+    /// 両方が動くのを防ぐ。曲タップのキャンセルは
+    /// 曲一覧側の方向ロックが担う）
+    @State private var horizontalDragLocked = false
+    /// 横／縦の軸判定が済んだドラッグかどうか。
+    /// 一度決めたらドラッグ終了まで変えない
+    @State private var dragAxisDecided = false
+    /// 解除予約の世代。古い予約で新しいドラッグの
+    /// ロックを外さないため
+    @State private var suppressionGeneration = 0
 
     init(generation: Int, onClose: @escaping (Int) -> Void,
          @ViewBuilder content: () -> Content) {
@@ -817,14 +828,62 @@ private struct MusicListBackSwipe<Content: View>: View {
 
     var body: some View {
         content
+            .scrollDisabled(horizontalDragLocked)
             .offset(x: offset)
             .simultaneousGesture(gesture)
+            .simultaneousGesture(horizontalDragGesture)
             .onChange(of: generation) { _, _ in
                 // 開き直し・ロゴ／タブでの閉じで追従量を
                 // 残さない（同じ詳細の開き直しでも世代が
                 // 進むので効く）
                 offset = 0
                 lockedHorizontal = nil
+                horizontalDragLocked = false
+                dragAxisDecided = false
+                suppressionGeneration += 1
+            }
+    }
+
+    /// 開始位置を問わず、横優勢のドラッグで確定したら
+    /// 縦スクロールを止める。縦優勢なら何もしない。
+    /// 通常タップは8pt未満で確定しないため不変。
+    /// 解除は終了80ms後（離した瞬間の勢いの持ち越し
+    /// 回避）。終了が来なかった場合の保険として
+    /// 4秒で強制解除する
+    private var horizontalDragGesture: some Gesture {
+        DragGesture(minimumDistance: 8,
+                    coordinateSpace: .global)
+            .onChanged { value in
+                guard !dragAxisDecided else { return }
+                let width = abs(value.translation.width)
+                let height = abs(value.translation.height)
+                if width > height * 1.15 {
+                    dragAxisDecided = true
+                    horizontalDragLocked = true
+                    suppressionGeneration += 1
+                    let token = suppressionGeneration
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 4) {
+                        guard suppressionGeneration == token
+                        else { return }
+                        horizontalDragLocked = false
+                        dragAxisDecided = false
+                    }
+                } else if height > width * 1.15 {
+                    dragAxisDecided = true
+                }
+            }
+            .onEnded { _ in
+                dragAxisDecided = false
+                guard horizontalDragLocked else { return }
+                suppressionGeneration += 1
+                let token = suppressionGeneration
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.08) {
+                    guard suppressionGeneration == token
+                    else { return }
+                    horizontalDragLocked = false
+                }
             }
     }
 
@@ -873,119 +932,52 @@ private struct MusicListBackSwipe<Content: View>: View {
     }
 }
 
-/// 横棚ドラッグ中の縦スクロール停止を共有する入れ物。
-/// ホーム／ライブラリの縦ScrollView側ラッパーだけが購読し、
-/// MusicViewContent全体は再評価されない。所有者トークンで、
-/// 遅延解除が次のドラッグのロックを外さないようにする
-private final class MusicShelfScrollLock: ObservableObject {
-    @Published private(set) var verticalDisabled = false
-    private var owner: UUID?
-
-    func acquire(_ token: UUID) {
-        owner = token
-        verticalDisabled = true
-    }
-
-    func release(_ token: UUID) {
-        guard owner == token else { return }
-        owner = nil
-        verticalDisabled = false
-    }
-}
-
-/// 縦ScrollView側。横棚が横優勢でロックしている間だけ
-/// 縦スクロールを止める。中身は親が作った値を保持し、
-/// 再評価はこのラッパーのscrollDisabledだけに絞る
-private struct MusicVerticalScrollLock<Content: View>: View {
-    @ObservedObject var lock: MusicShelfScrollLock
-    let content: Content
-
-    init(lock: MusicShelfScrollLock,
-         @ViewBuilder content: () -> Content) {
-        self.lock = lock
-        self.content = content()
-    }
-
-    var body: some View {
-        content.scrollDisabled(lock.verticalDisabled)
-    }
-}
-
-/// 横棚（横ScrollView）の方向ロック。斜めドラッグで
-/// 縦スクロールと横スクロールが同時に動いたり、離した
-/// 瞬間にカードのタップ（再生）が発火したりするのを防ぐ。
-/// 指の移動8pt以降、優勢な軸（相手の1.15倍超）で確定し
-/// ドラッグ終了まで変えない。横優勢なら縦スクロールを
-/// 止め、縦優勢ならこの棚の横スクロールを止める。
-/// どちらでも確定後はカードの当たり判定を切り、タップを
-/// 無効化する（通常タップは8pt未満で確定しないため不変）。
-/// 解除は終了の80ms後（離した瞬間のタップ発火と縦の
-/// 勢いの持ち越しを避けるため）。中身は親が作った値を
-/// 保持し、再評価はこのラッパーだけに絞る
-private struct MusicHorizontalShelf<Content: View>: View {
-    let lock: MusicShelfScrollLock
-    let content: Content
-
-    private enum Axis { case horizontal, vertical }
-    @State private var axis: Axis?
-    @State private var generation = 0
-    /// 所有者トークンは再評価で変わると解除できなくなるため
-    /// Stateで固定する
-    @State private var token = UUID()
-
-    init(lock: MusicShelfScrollLock,
-         @ViewBuilder content: () -> Content) {
-        self.lock = lock
-        self.content = content()
-    }
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            content.allowsHitTesting(axis == nil)
+/// プレイリスト詳細の曲一覧スクロールへ方向ロックを
+/// 当てるための透明ビュー。曲一覧のScrollViewの中
+/// （LazyVStackの背景）に置き、祖先の実物
+/// UIScrollViewを探して設定する。横ドラッグが先に
+/// 優勢になると縦スクロールが始まらず、
+/// canCancelContentTouchesで曲行タップ（再生）も
+/// キャンセルされる。縦ドラッグは従来通り。
+/// 左端スワイプ戻りはMusicListBackSwipe側が担う
+private struct MusicDetailScrollLockConfigurator:
+    UIViewRepresentable {
+    final class ConfiguratorView: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { configure() }
         }
-        .scrollDisabled(axis == .vertical)
-        .simultaneousGesture(drag)
+
+        func configure() {
+            var ancestor = superview
+            while let current = ancestor {
+                if let scrollView = current as? UIScrollView {
+                    if !scrollView.directionalLockEnabled {
+                        scrollView.directionalLockEnabled = true
+                    }
+                    if !scrollView.canCancelContentTouches {
+                        scrollView.canCancelContentTouches = true
+                    }
+                    if !scrollView.delaysContentTouches {
+                        scrollView.delaysContentTouches = true
+                    }
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
     }
 
-    private var drag: some Gesture {
-        DragGesture(minimumDistance: 8)
-            .onChanged { value in
-                guard axis == nil else { return }
-                let width = abs(value.translation.width)
-                let height = abs(value.translation.height)
-                if width > height * 1.15 {
-                    axis = .horizontal
-                    lock.acquire(token)
-                } else if height > width * 1.15 {
-                    axis = .vertical
-                }
-                if axis != nil {
-                    // ジェスチャがキャンセルされonEndedが
-                    // 来なかった場合の保険。4秒で強制解除し、
-                    // 縦スクロールが止まったままにならない
-                    // ようにする（通常のドラッグはそれ以内）
-                    generation += 1
-                    let locked = generation
-                    DispatchQueue.main.asyncAfter(
-                        deadline: .now() + 4) {
-                        guard generation == locked else { return }
-                        axis = nil
-                        lock.release(token)
-                    }
-                }
-                // 拮抗している間は未確定のまま次の移動で判定
-            }
-            .onEnded { _ in
-                guard axis != nil else { return }
-                generation += 1
-                let ended = generation
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.08) {
-                    guard generation == ended else { return }
-                    axis = nil
-                    lock.release(token)
-                }
-            }
+    func makeUIView(context: Context) -> ConfiguratorView {
+        let view = ConfiguratorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: ConfiguratorView,
+                      context: Context) {
+        if uiView.window != nil { uiView.configure() }
     }
 }
 
@@ -1011,9 +1003,6 @@ private struct MusicViewContent: View {
     /// 再生画面フェードの別処理にする
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
-    /// 横棚の方向ロック共有入れ物。購読は縦ScrollView側
-    /// ラッパーだけが担当し、こちらは保持だけする
-    @State private var shelfScrollLock = MusicShelfScrollLock()
     /// タブ中身とオーバーレイで共有する状態
     /// 購読はホスト側が担当し、こちらは入れ物だけ持つ
     let state: MusicState
@@ -1409,14 +1398,7 @@ private struct MusicViewContent: View {
                         }) {
                         listView(openedList)
                             .background(
-                                LinearGradient(
-                                    colors: [Color(red: 0.16,
-                                                   green: 0.03,
-                                                   blue: 0.05),
-                                             Color.black,
-                                             Color.black],
-                                    startPoint: .top,
-                                    endPoint: .center)
+                                YTColor.background
                                     .ignoresSafeArea())
                     }
                 }
@@ -1430,13 +1412,13 @@ private struct MusicViewContent: View {
                     .ignoresSafeArea(edges: .top)
             }
         }
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.16, green: 0.03, blue: 0.05),
-                         Color.black, Color.black],
-                startPoint: .top, endPoint: .center)
-                .ignoresSafeArea())
+        // 背景はYTLiteと同じ単色。暗赤グラデーションだと
+        // 上部すりガラスの後ろが固定色で透けて見えなかった
+        .background(YTColor.background.ignoresSafeArea())
         .foregroundColor(.white)
+        // Musicは白文字前提の常時ダーク配色。ライトテーマでも
+        // 背景と上部すりガラスの被せが白にならないよう固定する
+        .environment(\.colorScheme, .dark)
         // iOS 17（.all）では従来型バーがこの下に敷かれるため、
         // その分だけ中身を上げてバーを覆わないようにする
         .padding(.bottom, isAllPart ? tabBarFootprint : 0)
@@ -1921,7 +1903,6 @@ private struct MusicViewContent: View {
             }
             Spacer()
         } else {
-            MusicVerticalScrollLock(lock: shelfScrollLock) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     greetingHeader
@@ -1962,7 +1943,6 @@ private struct MusicViewContent: View {
                     currentTrack == nil ? 0 : 72))
             }
             .refreshable { await loadHome(forceRefresh: true) }
-            }
         }
     }
 
@@ -2094,7 +2074,7 @@ private struct MusicViewContent: View {
                 .foregroundColor(.gray)
             }
             .padding(.horizontal, 14)
-            MusicHorizontalShelf(lock: shelfScrollLock) {
+            ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(Array(visibleMyPlaylists.enumerated()),
                                     id: \.element.id) { index, playlist in
@@ -2249,7 +2229,7 @@ private struct MusicViewContent: View {
             }
             .padding(.horizontal, 14)
             if expanded {
-                MusicHorizontalShelf(lock: shelfScrollLock) {
+                ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(items) { item in
                             shelfCard(item, in: items,
@@ -2360,7 +2340,7 @@ private struct MusicViewContent: View {
             .padding(.horizontal, 14)
             if expanded {
                 if let shelf {
-                    MusicHorizontalShelf(lock: shelfScrollLock) {
+                    ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 14) {
                             ForEach(shelf.items) { item in
                                 shelfCard(item, in: shelf.items,
@@ -2888,7 +2868,6 @@ private struct MusicViewContent: View {
     // ビューが差し替わって更新タスクがキャンセルされ、
     // 取得が失敗して一覧が消える原因になる
     private var libraryView: some View {
-        MusicVerticalScrollLock(lock: shelfScrollLock) {
         ScrollView {
             if isLoadingLibrary && myPlaylists.isEmpty
                 && libraryShelves.isEmpty
@@ -3019,7 +2998,6 @@ private struct MusicViewContent: View {
             }
         }
         .refreshable { await loadLibrary(forceRefresh: true) }
-        }
     }
 
     // MARK: - プレイリスト／アルバム詳細
@@ -3130,6 +3108,10 @@ private struct MusicViewContent: View {
                     // 持たせて144にする
                     .padding(.bottom, contentBottomPadding(144)
                         + searchScrollBottomExtra)
+                    // 横ドラッグ時に縦スクロールと曲タップを
+                    // 止める方向ロックを実物へ当てる
+                    .background(
+                        MusicDetailScrollLockConfigurator())
                 }
                 .ignoresSafeArea(.container,
                                  edges: useFloatingTabBar || isAllPart
@@ -3537,17 +3519,20 @@ private struct MusicViewContent: View {
                             // 影はデフォルト（波形オフ）だけ。
                             // 再生時（拡大時）は影の裾が画面端・
                             // 上下要素へ届いて黒い膜に見えるため
-                            // 弱める。停止時は従来通り
+                            // 濃さだけ弱める。半径・ずれは固定
+                            // （補間すると大きいぼかしを毎フレーム
+                            // 再描画し、拡大時の引っかかりになる）
                             .shadow(color: .black.opacity(
                                         waveformStyle == .off
                                         ? (player.isPlaying
                                            ? 0.20 : 0.35) : 0),
-                                    radius: player.isPlaying
-                                        ? 14 : 24,
-                                    y: player.isPlaying ? 8 : 12)
+                                    radius: 16, y: 8)
+                            // デフォルト（波形オフ）は基準
+                            // 310pt、再生時そのまま310pt、
+                            // 停止時270pt（270/310≒0.871）
                             .scaleEffect(waveformStyle == .off
                                          ? (player.isPlaying
-                                            ? 0.94 : 0.799)
+                                            ? 1.0 : 0.871)
                                          : (player.isPlaying
                                             ? 1.0 : 0.94))
                             .animation(
@@ -3562,7 +3547,7 @@ private struct MusicViewContent: View {
                 // 波形表示中は周りの棒／膜が画面からはみ出さない
                 // ようアートワークを少し小さくする。膜の内側の
                 // 波が見えるよう、波形の内側との間に隙間を取る
-                .frame(maxWidth: waveformStyle == .off ? 340 : 268)
+                .frame(maxWidth: waveformStyle == .off ? 310 : 268)
                 .animation(.easeInOut(duration: 0.3),
                            value: waveformStyle)
                 .cornerRadius(16)
@@ -3824,15 +3809,16 @@ private struct MusicViewContent: View {
         let width = bar.width + (full.width - bar.width) * progress
         let centerX = bar.midX + (full.midX - bar.midX) * progress
         let centerY = bar.midY + (full.midY - bar.midY) * progress
-        // デフォルト（波形オフ）は再生時0.94倍を基準に、
-        // 停止時はその0.85倍＝0.799倍。波形（棒／膜）は従来通り
-        // 再生時1.0倍、停止時0.94倍。縮小は
-        // 展開している分だけ効かせ、ミニ表示は従来寸法
+        // デフォルト（波形オフ）は基準310pt、再生時は
+        // そのまま310pt、停止時は270pt（270/310≒0.871）。
+        // 波形（棒／膜）は従来通り再生時1.0倍、停止時
+        // 0.94倍。縮小は展開している分だけ効かせ、
+        // ミニ表示は従来寸法
         let pauseScale: CGFloat
         if waveformStyle == .off {
             pauseScale = player.isPlaying
-                ? 1.0 - 0.06 * progress
-                : 1.0 - 0.201 * progress
+                ? 1.0
+                : 1.0 - 0.129 * progress
         } else {
             pauseScale = player.isPlaying
                 ? 1.0
@@ -3894,14 +3880,15 @@ private struct MusicViewContent: View {
         // 影はデフォルト（波形オフ）だけ。展開度で濃さを
         // 補間し、ミニ表示では消える。再生時（拡大時）は
         // 影の裾が画面端・上下要素へ届いて黒い膜に見える
-        // ため弱める。停止時は従来通り。倍率変化と同じ
+        // ため濃さだけ弱める。半径・ずれは固定（補間すると
+        // 大きいぼかしを毎フレーム再描画し、拡大時の
+        // 引っかかりになる）。濃さは倍率変化と同じ
         // 0.35秒アニメーションで補間する
         .shadow(color: .black.opacity(
                     waveformStyle == .off
                     ? (player.isPlaying ? 0.20 : 0.35)
                         * progress : 0),
-                radius: player.isPlaying ? 14 : 24,
-                y: player.isPlaying ? 8 : 12)
+                radius: 16, y: 8)
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）

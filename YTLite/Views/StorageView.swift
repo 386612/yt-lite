@@ -313,7 +313,7 @@ struct StorageManagementView: View {
     @AppStorage(Settings.musicCacheLimitMBKey)
     private var musicCacheLimitMB = 512
     @State private var snapshot: StorageSnapshot?
-    @State private var measuring = false
+    @State private var measuring = true
     @State private var busy = false
     @State private var confirm: ConfirmAction?
     @State private var info: StorageInfo?
@@ -407,19 +407,23 @@ struct StorageManagementView: View {
                 .disabled(measuring || busy)
                 .accessibilityLabel(L("再計測"))
             }
-            if measuring && snapshot == nil {
-                ProgressView()
-                    .padding(.vertical, 6)
-            } else {
-                Text(Format.fileSize(total))
-                    .font(.system(size: 34, weight: .bold, design: .rounded))
-                    .foregroundColor(YTColor.primaryText)
+            // 合計・空き容量の高さを先に予約し、測定完了でバーが下へずれないようにする
+            Group {
+                if measuring && snapshot == nil {
+                    ProgressView()
+                } else {
+                    Text(Format.fileSize(total))
+                        .font(.system(size: 34, weight: .bold,
+                                      design: .rounded))
+                        .foregroundColor(YTColor.primaryText)
+                }
             }
-            if let free = snapshot?.freeBytes {
-                Text(verbatim: L("端末の空き容量") + "  "
-                     + Format.fileSize(free))
-                    .font(.caption).foregroundColor(YTColor.secondaryText)
-            }
+            .frame(height: 41, alignment: .leading)
+            Text(verbatim: L("端末の空き容量") + "  "
+                 + Format.fileSize(snapshot?.freeBytes ?? 0))
+                .font(.caption).foregroundColor(YTColor.secondaryText)
+                .frame(height: 15, alignment: .leading)
+                .opacity(snapshot?.freeBytes == nil ? 0 : 1)
             stackedBar
                 .padding(.top, 8)
         }
