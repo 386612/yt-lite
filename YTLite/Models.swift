@@ -116,6 +116,20 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.playlistDebug") }
     }
 
+    /// Musicいいねした曲のTV文脈取得診断（デバイスコード
+    /// ログイン時の試行結果。タイトル・IDは含めない）
+    static var musicLikedDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicLikedDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicLikedDebug") }
+    }
+
+    /// Music登録アーティストのTV文脈取得診断（デバイスコード
+    /// ログイン時の試行結果。タイトル・IDは含めない）
+    static var musicArtistsDebug: String {
+        get { UserDefaults.standard.string(forKey: "ytlite.musicArtistsDebug") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicArtistsDebug") }
+    }
+
     /// Music膜（Metal）レイヤーのMetal HUD表示
     /// （設定→その他、デフォルトOFF）。
     /// ONで膜レイヤーのdeveloperHUDPropertiesを

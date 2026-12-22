@@ -695,10 +695,37 @@ final class MusicCacheStore: ObservableObject {
         let destination = directory.appendingPathComponent(fileName)
         let expectedDuration = candidate.expectedDuration
             ?? video.durationSeconds.map { Double($0) }
-        let result = await fetchAudio(
-            candidate, to: destination,
+        var fetchCandidate = candidate
+        // 解決時はGVS PO Tokenの発行完了を待たないため、
+        // 候補に付いていないことがある。pot無しでは先頭
+        // 約60秒分を超える範囲取得が403になる（VM実測）ので、
+        // 取得前に文脈に合った識別子で発行を待って補う
+        // （ダウンロード／合成経路と同じ扱い。player
+        // リクエストは増えない）
+        if fetchCandidate.gvsPoToken == nil {
+            fetchCandidate.gvsPoToken =
+                await mintGvsPoToken(for: fetchCandidate)
+        }
+        guard isCurrent() else { return false }
+        var result = await fetchAudio(
+            fetchCandidate, to: destination,
             expectedDuration: expectedDuration,
             isCurrent: isCurrent)
+        if !result.ok, result.status == 403, isCurrent(),
+           let token = await mintGvsPoToken(for: fetchCandidate),
+           token != fetchCandidate.gvsPoToken {
+            // 発行が取得中に完了していた／候補のトークンが
+            // 古かった場合は、新しいトークンで1回だけ
+            // 取り直す。同じトークンしか得られない場合は
+            // 同じ403を繰り返すだけなので再試行しない
+            fetchCandidate.gvsPoToken = token
+            if isCurrent() {
+                result = await fetchAudio(
+                    fetchCandidate, to: destination,
+                    expectedDuration: expectedDuration,
+                    isCurrent: isCurrent)
+            }
+        }
         guard result.ok else {
             if result.status == 403 {
                 // 再生のたびに取得を繰り返さないよう抑制する
@@ -807,6 +834,22 @@ final class MusicCacheStore: ObservableObject {
         }
         // 上限超過で今入れた曲自体が消えた場合は失敗扱い
         return isCached(video.id)
+    }
+
+    /// 候補の認証文脈に合わせたGVS PO Tokenを発行する
+    /// （ゲスト候補はゲストvisitorData、Cookie候補は
+    /// アカウント用）。最大6秒待ち、間に合わなければ
+    /// nilで進む（発行自体は裏で続いてキャッシュへ入る）
+    private func mintGvsPoToken(
+        for candidate: InnerTube.StreamCandidate) async -> String? {
+        guard Settings.poTokenEnabled else { return nil }
+        let identifier = candidate.gvsPoTokenContext == .cookie
+            ? Settings.accountVisitorData
+            : Settings.guestVisitorData
+        guard !identifier.isEmpty else { return nil }
+        return await PoTokenGenerator.shared.mintQuick(
+            identifier: identifier, timeoutSeconds: 6,
+            context: candidate.gvsPoTokenContext)
     }
 
     /// 音声ファイルを区切って取得する。開いた範囲

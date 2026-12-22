@@ -3140,6 +3140,18 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
             }
+            if !Settings.musicLikedDebug.isEmpty {
+                Text(verbatim: Lf("いいねした曲取得診断: %@", "\(Settings.musicLikedDebug)"))
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
+            if !Settings.musicArtistsDebug.isEmpty {
+                Text(verbatim: Lf("登録アーティスト取得診断: %@", "\(Settings.musicArtistsDebug)"))
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .textSelection(.enabled)
+            }
             // プレイリスト取得診断。デバイスコードログインで
             // 一覧が出ない場合の切り分け用に、ソースごとの
             // HTTP状態・応答サイズ・拾えた件数・renderer集計を

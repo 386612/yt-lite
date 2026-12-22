@@ -2022,6 +2022,16 @@ extension InnerTubeData {
 
     // MARK: 再生リスト作成・編集 / 登録チャンネル一覧 / コメント投稿 / ライブチャット
 
+    /// TVHTML5＋OAuth Bearerでbrowseする（Music「いいねした
+    /// 曲」をデバイスコードログイン時にも出せるかの試行用）。
+    /// post(authenticated: true) はOAuthがあればTV文脈になる。
+    /// 空応答を120秒キャッシュしないようキャッシュは切る
+    func tvBrowse(browseID: String) async throws -> [String: Any] {
+        try await post("browse", body: ["browseId": browseID],
+                       authenticated: true, cacheTTL: 0,
+                       diagnosticLabel: "browse:\(browseID):tv")
+    }
+
     /// 自分の再生リスト一覧（ライブラリ）。
     /// FElibraryとFEplaylist_aggregationは含まれる一覧が
     /// 一致しないことがあるため、片方で取れた時点で打ち切らず

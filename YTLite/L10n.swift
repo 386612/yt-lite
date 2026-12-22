@@ -392,6 +392,8 @@ enum L10n {
         "ベトナム語": "Vietnamese",
         "ページ読み込み15秒タイムアウト": "Page load timed out after 15 seconds",
         "ホーム": "Home",
+        "いいねした曲取得診断: %@": "Liked songs fetch diagnostics: %@",
+        "登録アーティスト取得診断: %@": "Subscribed artists fetch diagnostics: %@",
         "ホーム取得診断: %@": "Home fetch diagnostics: %@",
         "ポッドキャスト": "Podcasts",
         "ポルトガル語": "Portuguese",

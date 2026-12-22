@@ -95,6 +95,11 @@ final class MusicLibraryState: ObservableObject {
     @Published var playlistOrder: [String] = []
     @Published var hiddenPlaylistIDs: Set<String> = []
     @Published var checkedPlaylistIDs: Set<String> = []
+    /// hidden／checkedがどの取得経路（cookie／tv）で
+    /// 判定した結果か。ログイン状態が変わって経路が
+    /// 変わったら、前経路の判定結果は使わず判定し直す
+    /// （表示には使わないため購読対象外）
+    var playlistContentCheckRoute: String?
     /// 前回一覧へ統合したリンク追加分のID。設定→その他で
     /// 削除された分を、サーバー分が空の時でも一覧から
     /// 消せるように覚える（表示には使わない）
@@ -2580,15 +2585,32 @@ private struct MusicViewContent: View {
 
     // MARK: - ライブラリ
 
-    /// 中身確認（WEB_REMIX＋Cookie）で非表示判定してよいか。
-    /// デバイスコード（TV OAuth）ログイン中は、一覧はTV文脈
-    /// で取れても中身確認はCookie必須で、Cookieが無い／
-    /// 別アカウント／無効だと曲入りでも空に見えて誤って
-    /// 消えるため判定しない。Cookie文字列があっても
-    /// SAPISIDが無く認証が付かない場合も同じ。
-    /// Cookie単独ログインで認証が実際に付く場合だけ判定する
+    /// 曲なしプレイリストの中身確認経路。
+    /// Cookie単独ログインで認証が実際に付く場合は
+    /// WEB_REMIX＋Cookie、デバイスコード（TV OAuth）のみ
+    /// （Cookie認証が付かない場合を含む）の場合は
+    /// TVHTML5＋Bearerで中身を確認する。併用時は
+    /// Cookie側アカウントとTV側アカウントが同一とは
+    /// 限らないため判定しない（表示側に倒す）。
+    /// 未ログインも判定しない
+    private enum PlaylistContentCheckRoute: String {
+        case cookie
+        case tv
+    }
+
+    private var playlistContentCheckRoute:
+        PlaylistContentCheckRoute? {
+        if !OAuth.isLoggedIn && Auth.hasCookieAuth {
+            return .cookie
+        }
+        if OAuth.isLoggedIn && !Auth.hasCookieAuth {
+            return .tv
+        }
+        return nil
+    }
+
     private var canHideByContentCheck: Bool {
-        !OAuth.isLoggedIn && Auth.hasCookieAuth
+        playlistContentCheckRoute != nil
     }
 
     /// Musicに表示する自分のプレイリスト（ライブラリと
@@ -5682,32 +5704,130 @@ private struct MusicViewContent: View {
             knownLinkedPlaylistIDs.contains($0.id)
                 && !currentLinkedIDs.contains($0.id)
         }
+        // 取得した一覧はすぐ描画へ出さず、曲なし判定
+        // （仕分け）が終わってから判定結果と一緒に公開する。
+        // 先に一覧だけ出すと、曲なしプレイリストが一瞬
+        // 見えてから消えるため。初回は既存の読み込み表示
+        // （ProgressView）のまま待ち、更新時は仕分け済みの
+        // 既存一覧を表示したまま裏で仕分けて差し替える。
         // 取得失敗（nil）や、既存の一覧があるのに空が返った
         // 時は既存の一覧を残す。以前は失敗も空配列で上書き
         // していたため、プル更新で一覧が消えて再度プルすると
         // 戻る、という出たり消えたりになった
+        var candidatePlaylists = myPlaylists
+        var fetchedNewPlaylists = false
         if let fetched = await dataAPI.myPlaylists(
             forceRefresh: forceRefresh),
-           !fetched.isEmpty || myPlaylists.isEmpty {
-            myPlaylists = fetched
+           !fetched.isEmpty || candidatePlaylists.isEmpty {
+            candidatePlaylists = fetched
+            fetchedNewPlaylists = true
+        }
+        // 削除されたプレイリスト分の除外用曲IDを掃除する
+        // （いいねした曲分は残す）。公開までは手元の
+        // コピーだけを更新し、描画側へは出さない
+        var nextOwnPlaylistTrackIDs = ownPlaylistTrackIDs
+        if !candidatePlaylists.isEmpty {
+            let currentIDs = Set(candidatePlaylists.map { $0.id })
+                .union(["FEmusic_liked_videos"])
+            nextOwnPlaylistTrackIDs =
+                nextOwnPlaylistTrackIDs.filter {
+                    currentIDs.contains($0.key)
+                }
+        }
+        // 個人向け棚の取得は仕分けと並行に進めるが、公開は
+        // プレイリスト一覧の公開後にし、ライブラリ全体が
+        // 仕分け前に描画されないようにする
+        let apiForShelves = api
+        let shelvesTask = Task {
+            await apiForShelves.libraryShelves()
+        }
+        // プレイリストの中身を確認し、曲が1件も取れない
+        // もの（開いても「曲を取得できませんでした」になる
+        // ゲーム系等）は非表示にする。曲系の通常動画の
+        // ように曲として取れる項目があれば、通常動画が
+        // 混ざっていても表示する。一覧側の件数だけでは
+        // 取れるかどうか分からない（件数は取れている）ため、
+        // 件数0と明示されたもの以外は全部確認する。確認済み
+        // は保持し、プル更新時だけ再確認する。取得失敗・
+        // 形式不明・タイムアウトは曲なしと決めつけず
+        // 表示側に倒し、確認済みにもしない（次回再試行）。
+        // Cookie単独時はWEB_REMIX＋Cookie、デバイスコード
+        // のみ時はTVHTML5＋Bearerで確認する。併用時・
+        // 未ログイン時は判定せず表示側に倒す
+        let route = playlistContentCheckRoute
+        var nextHiddenPlaylistIDs = hiddenPlaylistIDs
+        var nextCheckedPlaylistIDs = checkedPlaylistIDs
+        if state.library.playlistContentCheckRoute
+            != route?.rawValue {
+            // 経路が変わったら前経路の判定結果は使わない
+            nextHiddenPlaylistIDs = []
+            nextCheckedPlaylistIDs = []
+        }
+        let linkedIDs = LinkedPlaylists.ids
+        // 件数0のプレイリストは除外用曲IDも空にする
+        // （リンクから追加した分は非表示判定の対象外）
+        for playlist in candidatePlaylists
+        where isEmptyPlaylist(playlist)
+            && !linkedIDs.contains(playlist.id) {
+            nextOwnPlaylistTrackIDs[playlist.id] = []
+        }
+        if let route {
+            let candidateIDs =
+                Set(candidatePlaylists.map { $0.id })
+            nextHiddenPlaylistIDs.formIntersection(candidateIDs)
+            nextCheckedPlaylistIDs.formIntersection(candidateIDs)
+            // リンクから追加した分は判定対象外で、常に表示
+            nextHiddenPlaylistIDs.subtract(linkedIDs)
+            nextCheckedPlaylistIDs.subtract(linkedIDs)
+            let unchecked = candidatePlaylists.filter {
+                !linkedIDs.contains($0.id)
+                    && !isEmptyPlaylist($0)
+                    && (forceRefresh
+                        || !nextCheckedPlaylistIDs
+                            .contains($0.id))
+            }
+            let results = await classifyPlaylists(
+                unchecked, route: route)
+            for playlist in unchecked {
+                guard let tracks = results[playlist.id] else {
+                    // 不明（失敗・形式不明・タイムアウト）は
+                    // 表示側に倒し、次回また確認する
+                    nextHiddenPlaylistIDs.remove(playlist.id)
+                    nextCheckedPlaylistIDs.remove(playlist.id)
+                    continue
+                }
+                nextCheckedPlaylistIDs.insert(playlist.id)
+                // 中身確認で取れた曲IDをクイックピック
+                // 除外用に覚える（追加の通信はしない）
+                nextOwnPlaylistTrackIDs[playlist.id] =
+                    tracks.compactMap { $0.videoID }
+                if tracks.isEmpty {
+                    nextHiddenPlaylistIDs.insert(playlist.id)
+                } else {
+                    nextHiddenPlaylistIDs.remove(playlist.id)
+                }
+            }
+        } else {
+            nextHiddenPlaylistIDs = []
+            nextCheckedPlaylistIDs = []
+        }
+        // 仕分け済み一覧と判定結果を、awaitを挟まず
+        // 一括で公開する（途中の状態を描画させない）
+        myPlaylists = candidatePlaylists
+        hiddenPlaylistIDs = nextHiddenPlaylistIDs
+        checkedPlaylistIDs = nextCheckedPlaylistIDs
+        ownPlaylistTrackIDs = nextOwnPlaylistTrackIDs
+        state.library.playlistContentCheckRoute =
+            route?.rawValue
+        if fetchedNewPlaylists {
             knownLinkedPlaylistIDs = currentLinkedIDs
             // Siriが新しいプレイリスト名を認識できるよう
             // 候補一覧を取り直させる（取得結果は
             // 応答キャッシュに残っているため追加通信なし）
             SiriShortcutUpdater.refresh()
         }
-        // 削除されたプレイリスト分の除外用曲IDを掃除する
-        // （いいねした曲分は残す）
-        if !myPlaylists.isEmpty {
-            let currentIDs = Set(myPlaylists.map { $0.id })
-                .union(["FEmusic_liked_videos"])
-            ownPlaylistTrackIDs = ownPlaylistTrackIDs.filter {
-                currentIDs.contains($0.key)
-            }
-            persistOwnPlaylistTrackIDs()
-        }
-        // 個人向け棚はプレイリスト表示を待たせないよう後から足す
-        if let fetchedShelves = await api.libraryShelves(),
+        persistOwnPlaylistTrackIDs()
+        if let fetchedShelves = await shelvesTask.value,
            !fetchedShelves.isEmpty || libraryShelves.isEmpty {
             libraryShelves = fetchedShelves
         }
@@ -5732,53 +5852,113 @@ private struct MusicViewContent: View {
                                           forKey: Self.likedKey)
             }
         }
-        // プレイリストの中身を確認し、曲が1件も取れない
-        // もの（開いても「曲を取得できませんでした」になる
-        // ゲーム系等）は非表示にする。曲系の通常動画の
-        // ように曲として取れる項目があれば、通常動画が
-        // 混ざっていても表示する。一覧側の件数だけでは
-        // 取れるかどうか分からない（件数は取れている）ため、
-        // 件数0と明示されたもの以外は全部確認する。確認済み
-        // は保持し、プル更新時だけ再確認する。通信自体の
-        // 取得失敗時は決めつけず表示を残す（一時的な失敗で
-        // 消えたり出たりしないため）。デバイスコード
-        // （TV OAuth）ログイン中や、Cookie認証が実際に
-        // 付かない状態では非公開プレイリストの中身が
-        // 取れず誤判定するため対象外とし、以前の判定結果も
-        // 捨てて表示側に倒す
-        guard canHideByContentCheck else {
-            hiddenPlaylistIDs = []
-            checkedPlaylistIDs = []
-            return
-        }
-        // 件数0のプレイリストは除外用曲IDも空にする
-        // （リンクから追加した分は非表示判定の対象外）
-        let linkedIDs = LinkedPlaylists.ids
-        for playlist in myPlaylists
-        where isEmptyPlaylist(playlist)
-            && !linkedIDs.contains(playlist.id) {
-            ownPlaylistTrackIDs[playlist.id] = []
-        }
-        persistOwnPlaylistTrackIDs()
-        let unchecked = myPlaylists.filter {
-            !linkedIDs.contains($0.id)
-                && !isEmptyPlaylist($0)
-                && (forceRefresh
-                    || !checkedPlaylistIDs.contains($0.id))
-        }
-        for playlist in unchecked {
-            guard let tracks = await api.tracksOptional(
-                browseID: "VL\(playlist.id)") else { continue }
-            checkedPlaylistIDs.insert(playlist.id)
-            // 中身確認で取れた曲IDをクイックピック除外用に
-            // 覚える（追加の通信はしない）
-            recordOwnPlaylistTracks(playlistID: playlist.id,
-                                    tracks: tracks)
-            if tracks.isEmpty {
-                hiddenPlaylistIDs.insert(playlist.id)
-            } else {
-                hiddenPlaylistIDs.remove(playlist.id)
+    }
+
+    /// 曲なし判定を最大4件並行で行う。1件あたり6秒、
+    /// 全体で12秒を上限にし、間に合わなかった分は
+    /// 結果に含めない（呼び出し側で不明＝表示側に倒す）。
+    /// 仕分け待ちで一覧表示が固まらないようにするため
+    private func classifyPlaylists(
+        _ playlists: [PlaylistItem],
+        route: PlaylistContentCheckRoute
+    ) async -> [String: [MusicItem]] {
+        guard !playlists.isEmpty else { return [:] }
+        let api = self.api
+        let deadline = Date().addingTimeInterval(12)
+        var results: [String: [MusicItem]] = [:]
+        await withTaskGroup(
+            of: (String, [MusicItem]?).self
+        ) { group in
+            var nextIndex = 0
+            while nextIndex < min(4, playlists.count) {
+                let playlist = playlists[nextIndex]
+                nextIndex += 1
+                let timeout = min(
+                    6, max(0, deadline.timeIntervalSinceNow))
+                group.addTask {
+                    (playlist.id,
+                     await Self.playlistTracksForContentCheck(
+                        api: api, playlist: playlist,
+                        route: route, timeout: timeout))
+                }
             }
+            for await (playlistID, tracks) in group {
+                if let tracks {
+                    results[playlistID] = tracks
+                }
+                guard nextIndex < playlists.count else {
+                    continue
+                }
+                let playlist = playlists[nextIndex]
+                nextIndex += 1
+                let timeout = min(
+                    6, max(0, deadline.timeIntervalSinceNow))
+                group.addTask {
+                    (playlist.id,
+                     await Self.playlistTracksForContentCheck(
+                        api: api, playlist: playlist,
+                        route: route, timeout: timeout))
+                }
+            }
+        }
+        return results
+    }
+
+    /// 判定1件分。タイムアウトしたら取得タスクを取り消し、
+    /// 不明（nil）として返す。取り消しに応じない取得が
+    /// 残っても、描画側は待たずに先へ進めるよう
+    /// continuationの競合で先に確定した方だけを採用する
+    private static func playlistTracksForContentCheck(
+        api: MusicAPI, playlist: PlaylistItem,
+        route: PlaylistContentCheckRoute,
+        timeout: TimeInterval
+    ) async -> [MusicItem]? {
+        guard timeout > 0 else { return nil }
+        return await withCheckedContinuation {
+            (continuation: CheckedContinuation<
+                [MusicItem]?, Never>) in
+            let gate = PlaylistContentCheckGate(continuation)
+            let checkTask = Task {
+                let tracks: [MusicItem]?
+                switch route {
+                case .cookie:
+                    tracks = await api.tracksOptional(
+                        browseID: "VL\(playlist.id)")
+                case .tv:
+                    tracks = await api.tvTracksOptional(
+                        browseID: "VL\(playlist.id)")
+                }
+                gate.resume(tracks)
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(
+                        timeout * 1_000_000_000))
+                checkTask.cancel()
+                gate.resume(nil)
+            }
+        }
+    }
+
+    /// タイムアウト競合でcontinuationを二重に再開
+    /// しないための門。先に確定した結果だけを通す
+    private final class PlaylistContentCheckGate:
+        @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation:
+            CheckedContinuation<[MusicItem]?, Never>?
+
+        init(_ continuation: CheckedContinuation<
+            [MusicItem]?, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(_ tracks: [MusicItem]?) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: tracks)
         }
     }
 }
@@ -6813,9 +6993,158 @@ struct MusicAPI {
     }
 
     func tracks(browseID: String) async -> [MusicItem] {
+        // いいねした曲はCookieが無いとWEB_REMIXゲストでは
+        // 空になるため、デバイスコード時はTV文脈で試す
+        // （詳細一覧・ショートカット再生も同じ経路）
+        if browseID == "FEmusic_liked_videos",
+           !Settings.hasCookies, OAuth.isLoggedIn {
+            return await tvLikedItems()
+        }
         guard let json = try? await post(
             "browse", body: ["browseId": browseID]) else { return [] }
         return Self.trackItems(in: json)
+    }
+
+    /// デバイスコードログイン時の「いいねした曲」試行。
+    /// TVHTML5＋BearerでMusic用browseId（FEmusic_liked_videos）
+    /// とプレイリスト形式（VLLM）を順に叩き、曲が拾えた
+    /// 方を返す。TV文脈がMusic用IDを受け付けるかは実機で
+    /// しか分からないため、失敗は無言で空にし、結果だけ
+    /// 診断（設定→その他→診断）に残す
+    private func tvLikedItems() async -> [MusicItem] {
+        guard OAuth.isLoggedIn, !Settings.hasCookies else {
+            return []
+        }
+        var lines: [String] = []
+        for browseID in ["FEmusic_liked_videos", "VLLM"] {
+            do {
+                let json = try await InnerTubeData()
+                    .tvBrowse(browseID: browseID)
+                let items = Self.tvTrackItems(in: json)
+                let renderers = ITParse.rendererCounts(in: json)
+                    .prefix(6)
+                    .map { "\($0.key):\($0.value)" }
+                    .joined(separator: ",")
+                lines.append(
+                    "\(browseID): items=\(items.count)"
+                    + " renderers=[\(renderers)]")
+                if !items.isEmpty {
+                    Settings.musicLikedDebug =
+                        lines.joined(separator: "\n")
+                    return items
+                }
+            } catch {
+                lines.append(
+                    "\(browseID): error="
+                    + "\(error.localizedDescription)")
+            }
+        }
+        Settings.musicLikedDebug = lines.joined(separator: "\n")
+        return []
+    }
+
+    /// TV文脈応答から曲を拾う。Music形式（listItem）が
+    /// 返ればそれを、TV形式（tileRenderer等）なら
+    /// ITParseの動画収集をMusicItemへ変換する
+    private static func tvTrackItems(
+        in json: [String: Any]) -> [MusicItem] {
+        let musicItems = trackItems(in: json)
+        if !musicItems.isEmpty { return musicItems }
+        return ITParse.videos(in: json).map { video in
+            MusicItem(id: video.id, title: video.title,
+                      subtitle: video.channelTitle,
+                      thumbnailURL: video.thumbnailURL,
+                      videoID: video.id, browseID: nil,
+                      durationText: video.durationText)
+        }
+    }
+
+    /// デバイスコードログイン時の「登録アーティスト」試行。
+    /// いいねした曲と同じくTVHTML5＋Bearerで、Cookie経路と
+    /// 同じID（FEmusic_library_corpus_track_artists）と
+    /// 登録（購読）側のID（FEmusic_library_corpus_artists）
+    /// を順に叩き、アーティストが拾えた方を返す。失敗は
+    /// 無言で空にし、結果だけ診断に残す
+    private func tvArtistItems() async -> [MusicItem] {
+        guard OAuth.isLoggedIn, !Settings.hasCookies else {
+            return []
+        }
+        var lines: [String] = []
+        for browseID in ["FEmusic_library_corpus_track_artists",
+                         "FEmusic_library_corpus_artists"] {
+            do {
+                let json = try await InnerTubeData()
+                    .tvBrowse(browseID: browseID)
+                let items = Self.tvArtistItems(in: json)
+                let renderers = ITParse.rendererCounts(in: json)
+                    .prefix(6)
+                    .map { "\($0.key):\($0.value)" }
+                    .joined(separator: ",")
+                lines.append(
+                    "\(browseID): items=\(items.count)"
+                    + " renderers=[\(renderers)]")
+                if !items.isEmpty {
+                    Settings.musicArtistsDebug =
+                        lines.joined(separator: "\n")
+                    return items
+                }
+            } catch {
+                lines.append(
+                    "\(browseID): error="
+                    + "\(error.localizedDescription)")
+            }
+        }
+        Settings.musicArtistsDebug =
+            lines.joined(separator: "\n")
+        return []
+    }
+
+    /// TV文脈応答からアーティストを拾う。Music形式
+    /// （listItem／twoRowItemで遷移先がUC…／MPLAUC…）が
+    /// 返ればそれを、TV形式（tileRenderer等）なら
+    /// ITParseのチャンネル収集をMusicItemへ変換する
+    private static func tvArtistItems(
+        in json: [String: Any]) -> [MusicItem] {
+        func isArtist(_ item: MusicItem) -> Bool {
+            guard item.videoID == nil,
+                  let browseID = item.browseID else { return false }
+            return browseID.hasPrefix("UC")
+                || browseID.hasPrefix("MPLAUC")
+        }
+        var items: [MusicItem] = []
+        if let contents = mainShelfContents(in: json) {
+            items = shelfItems(contents).filter(isArtist)
+        }
+        if items.isEmpty {
+            var seen = Set<String>()
+            walk(json) { dict in
+                let item = listItem(dict) ?? twoRowItem(dict)
+                if let item, isArtist(item),
+                   !seen.contains(item.id) {
+                    seen.insert(item.id)
+                    items.append(item)
+                }
+            }
+        }
+        if !items.isEmpty {
+            // 円形アートワーク判定（subtitleに「アーティスト」）
+            // に合わせる。曲数等のsubtitleは残す
+            return items.map { item in
+                var item = item
+                if !item.subtitle.contains("アーティスト") {
+                    item.subtitle = item.subtitle.isEmpty
+                        ? "アーティスト"
+                        : "アーティスト • " + item.subtitle
+                }
+                return item
+            }
+        }
+        return ITParse.channels(in: json).map { channel in
+            MusicItem(id: channel.id, title: channel.title,
+                      subtitle: "アーティスト",
+                      thumbnailURL: channel.avatarURL,
+                      videoID: nil, browseID: channel.id)
+        }
     }
 
     /// プレイリストの曲一覧。取得失敗時は nil（曲が1件も
@@ -6854,6 +7183,48 @@ struct MusicAPI {
             body = ["continuation": token]
         }
         return nil
+    }
+
+    /// デバイスコード（TV OAuth）のみログイン時の
+    /// プレイリスト中身確認。TVHTML5＋Bearerで
+    /// browseし、曲として拾える項目を返す。取得失敗・
+    /// 形式不明は nil（不明）で、曲なしとは断定しない。
+    /// 空と断定するのは、Music形式の本体棚が確認できる
+    /// 場合か、プレイリストのヘッダーとセクション一覧が
+    /// 確認できて件数表示も0／無しの場合だけにする
+    /// （認証失敗時のログイン誘導や形式不一致で、
+    /// 曲入りプレイリストまで消さないため）。続き
+    /// （continuation）があるのに初回分が空の形も、
+    /// 空と断定せず nil を返す
+    func tvTracksOptional(
+        browseID: String) async -> [MusicItem]? {
+        guard OAuth.isLoggedIn, !Auth.hasCookieAuth,
+              let json = try? await InnerTubeData()
+                .tvBrowse(browseID: browseID)
+        else { return nil }
+        let tracks = Self.tvTrackItems(in: json)
+        if !tracks.isEmpty { return tracks }
+        if Self.mainShelfContinuation(in: json) != nil
+            || ITParse.feedVideos(in: json)
+                .continuation != nil {
+            return nil
+        }
+        if Self.mainShelfContents(in: json) != nil {
+            return []
+        }
+        let bareID = browseID.hasPrefix("VL")
+            ? String(browseID.dropFirst(2)) : browseID
+        guard Self.sectionListContents(in: json) != nil,
+              let header = ITParse.playlistHeader(
+                in: json, id: bareID)
+        else { return nil }
+        // 件数が明示されていて0でないのに曲が拾えない
+        // 場合は、形式不一致の可能性として不明に倒す
+        if let countText = header.videoCountText,
+           !countText.hasPrefix("0") {
+            return nil
+        }
+        return []
     }
 
     /// 本体の棚（trackItemsが見る棚）の中にある
@@ -6995,7 +7366,27 @@ struct MusicAPI {
     /// 全部の取得に失敗した場合は nil（空と区別し、既存の
     /// 棚を空で上書きしないため）
     func libraryShelves() async -> [MusicShelf]? {
-        guard Settings.hasCookies else { return [] }
+        guard Settings.hasCookies else {
+            // デバイスコード（TV OAuth）のみの場合、TV文脈で
+            // Music用IDを叩いて「いいねした曲」と
+            // 「登録アーティスト」を試す。取れなければ
+            // 従来通り空（案内表示も維持）
+            async let likedTask = tvLikedItems()
+            async let artistsTask = tvArtistItems()
+            let (liked, artists) = await (likedTask, artistsTask)
+            var shelves: [MusicShelf] = []
+            if !liked.isEmpty {
+                shelves.append(MusicShelf(
+                    title: "いいねした曲",
+                    items: Array(liked.prefix(30))))
+            }
+            if !artists.isEmpty {
+                shelves.append(MusicShelf(
+                    title: "登録アーティスト",
+                    items: Array(artists.prefix(30))))
+            }
+            return shelves
+        }
         let targets: [(String, String)] = [
             ("いいねした曲", "FEmusic_liked_videos"),
             ("アルバム", "FEmusic_liked_albums"),
