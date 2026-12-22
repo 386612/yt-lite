@@ -17,14 +17,35 @@ enum Auth {
     /// 無効化されないよう、リフレッシュトークン側で識別する
     /// （無い場合だけアクセストークン）。Cookieは文字列全体で
     /// 識別するので、再ログインで文字列が変われば取り直す。
-    /// ゲスト時はvisitorDataでセッションを区別する
+    /// visitorDataはゲスト用・アカウント用を分けて含める。
+    /// どちらかを取得・移行した直後に、旧文脈の応答を
+    /// 返さないため
     static var responseCacheScope: String {
-        let oauth = Settings.oauthRefreshToken.isEmpty
+        return "oauth=\(fingerprint(oauthIdentity))"
+            + "|cookie=\(fingerprint(Settings.cookies))"
+            + "|guestVisitor="
+            + fingerprint(Settings.guestVisitorData)
+            + "|accountVisitor="
+            + fingerprint(Settings.accountVisitorData)
+    }
+
+    /// ログイン状態そのものの識別子。設定シートを開いた時と
+    /// 閉じた時で比べ、ログイン／ログアウト／アカウント切替が
+    /// あった時だけ個人向け表示を取り直すために使う。
+    /// visitorData（ゲスト用・アカウント用とも）はログインと
+    /// 無関係に取得され得るため含めない。
+    /// Cookieは文字列全体ではなく認証に使うSAPISIDで識別し、
+    /// 同じアカウントで他のCookieだけ変わった場合は含めない
+    static var loginScope: String {
+        let sapisid = cookieSAPISID(in: Settings.cookies) ?? ""
+        return "oauth=\(fingerprint(oauthIdentity))"
+            + "|cookie=\(fingerprint(sapisid))"
+    }
+
+    private static var oauthIdentity: String {
+        Settings.oauthRefreshToken.isEmpty
             ? Settings.oauthAccessToken
             : Settings.oauthRefreshToken
-        return "oauth=\(fingerprint(oauth))"
-            + "|cookie=\(fingerprint(Settings.cookies))"
-            + "|visitor=\(fingerprint(Settings.visitorData))"
     }
 
     private static func fingerprint(_ value: String) -> String {
@@ -62,8 +83,7 @@ enum Auth {
         let origin = origin ?? Self.origin
         let cookies = Settings.cookies
         guard !cookies.isEmpty,
-              let sapisid = cookieValue(named: "SAPISID", in: cookies)
-                ?? cookieValue(named: "__Secure-3PAPISID", in: cookies)
+              let sapisid = cookieSAPISID(in: cookies)
         else { return false }
         let timestamp = Int(Date().timeIntervalSince1970)
         let digest = Insecure.SHA1.hash(
@@ -75,6 +95,20 @@ enum Auth {
         request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
         request.setValue(origin, forHTTPHeaderField: "X-Origin")
         return true
+    }
+
+    /// Cookie文字列中のSAPISID（無ければ__Secure-3PAPISID）。
+    /// アカウント同一性の判定と、認証を実際に付けられるかの
+    /// 事前判定（visitorDataの文脈選択）に使う
+    static func cookieSAPISID(in cookies: String) -> String? {
+        cookieValue(named: "SAPISID", in: cookies)
+            ?? cookieValue(named: "__Secure-3PAPISID", in: cookies)
+    }
+
+    /// 保存済みCookieで実際にSAPISIDHASH認証を付けられるか。
+    /// Cookie文字列があってもSAPISIDが無ければゲスト扱い
+    static var hasCookieAuth: Bool {
+        cookieSAPISID(in: Settings.cookies) != nil
     }
 
     private static func cookieValue(named name: String,

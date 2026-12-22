@@ -34,11 +34,39 @@ enum InnerTube {
     /// クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
     /// 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
     struct StreamCandidate {
+        /// 候補URLがどの形式として選ばれたか。統計の再生経路表示で
+        /// URL文字列から推測せず、候補生成時点で確定させる
+        enum StreamKind {
+            case hls
+            case progressive
+            case audioOnly
+            case av1Composition
+            case adaptive
+        }
+
+        /// この候補を返したplayer応答の解決元。統計表示用で、
+        /// 再生候補の選択や取得経路には影響しない
+        struct RouteSource {
+            var clientName: String
+            /// 実際に適用できた認証方式。CookieにSAPISIDが無い等で
+            /// 認証を付けられなかった場合はゲストになる
+            var auth: PlayerAuth
+            /// playerリクエストへ実際に付けたコンテンツ束縛
+            /// PO Tokenの生成文脈。付けていない場合はnil
+            var contentPoTokenContext: PoTokenGenerator.Context?
+        }
+
         let url: URL
         let userAgent: String
+        var routeSource: RouteSource? = nil
+        var streamKind: StreamKind? = nil
         /// GVS（googlevideo取得）用セッション束縛PO Token。
         /// 取得できた候補ではストリームURLへ &pot= で付与する。
         var gvsPoToken: String? = nil
+        /// GVS PO Tokenを発行する文脈。Cookie候補のURLへ
+        /// ゲスト文脈のトークンを付けないよう、候補の認証方式に
+        /// 合わせて保持する（合成経路で後から発行する場合も同じ）
+        var gvsPoTokenContext: PoTokenGenerator.Context = .guest
         /// ダウンロード確認表示用（画質ラベルと推定容量）。
         /// 再生候補では未設定のまま。
         var qualityLabel: String? = nil
@@ -234,10 +262,16 @@ enum InnerTube {
 
     /// audioOnly=true はMusic再生用。adaptiveFormatsの
     /// 音声のみ形式（audio/mp4）を選び、映像を取得しない。
-    /// 音声形式が無い応答（ライブ等）では通常候補へ落とす
+    /// 音声形式が無い応答（ライブ等）では通常候補へ落とす。
+    /// interactive=true（ユーザーが再生を始めた解決）では、
+    /// bot判定（LOGIN_REQUIRED）後に他の候補へ進む前に確認を出す。
+    /// 先読み・キャッシュ保存等の非対話解決では確認を出さず、
+    /// bot判定の時点で他候補を試さずに止める（判定悪化防止）
     static func resolvePlayback(videoID: String,
                                 isPrefetch: Bool = false,
-                                audioOnly: Bool = false) async -> PlaybackResolution {
+                                audioOnly: Bool = false,
+                                interactive: Bool = false)
+        async -> PlaybackResolution {
         var resolution = PlaybackResolution()
         // クールダウン中はplayerリクエストを一切送らない
         let cooldown = cooldownRemainingMinutes
@@ -252,8 +286,10 @@ enum InnerTube {
         // 以前は並行一斉取得で、動画1本に最大20回超のplayerリクエストが
         // 飛んでいた（botフラグの原因と推定）。
         let loggedIn = Settings.isLoggedIn
-        // 認証付きはTVトークンと組み合わせが正しいTVHTML5のみ。
-        // VISIONOS/IOS/ANDROID文脈+TVトークンはHTTP400確定（2026-12-14実機）。
+        // TVHTML5+OAuthは再生候補に入れない。HTTP 200でも
+        // UNPLAYABLE・形式0件で、n/signature復号なしでは使えないため
+        // （2026-12-22実機）。デバイスコードログイン自体と、
+        // サーバー履歴用tracking取得（authenticatedTracking）は残す。
         // Cookie認証はWEB文脈+SAPISIDHASH（yt-dlp系で最も確実とされる経路）。
         // VISIONOSゲストを先頭に。Cookie(WEB文脈)は通常動画だと
         // DASH/暗号化形式しか返らず平文ストリームが取れないことが多く、
@@ -261,18 +297,43 @@ enum InnerTube {
         // 再生開始が遅れていた。bot判定時のフォールバックとして2番目に置く
         var wave1: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
         if Settings.hasCookies { wave1.append((.web, .cookie)) }
-        if OAuth.isLoggedIn { wave1.append((.tv, .oauth)) }
         var diags: [AttemptDiag] = []
         var tried = Set<String>()
-        /// GVS用セッション束縛PO Tokenの並行発行（player取得と重ねる）
+        /// ゲスト文脈GVS用セッション束縛PO Tokenの並行発行
+        /// （player取得と重ねる）。Cookie文脈はアカウント汚染を
+        /// 減らすため事前発行せず、WEB＋Cookie候補へ実際に
+        /// 到達した時点（fetchPlayerJSON内）でのみ発行する
         var gvsMintTask: Task<String?, Never>? = nil
         // 解決を離れたら並行発行の待ちも止める。発行本体は
         // PoTokenGenerator側で裏継続し、完了分はキャッシュされる
         defer { gvsMintTask?.cancel() }
+        // bot判定後の他候補試行の確認状態。この解決の中で
+        // 一度「試す」と答えたら残り候補は確認なしで進み、
+        // 「試さない」（非対話解決含む）なら以降は試さない
+        var botFallbackApproved = false
+        var botFallbackDeclined = false
+        func mayProceedAfterBot() async -> Bool {
+            if botFallbackApproved { return true }
+            if botFallbackDeclined { return false }
+            guard interactive else {
+                botFallbackDeclined = true
+                return false
+            }
+            let approved = await BotFallbackConfirmationCenter
+                .shared.request()
+            if approved {
+                botFallbackApproved = true
+            } else {
+                botFallbackDeclined = true
+            }
+            return approved
+        }
 
         /// 候補を1つずつ試し、成功したら即終了する
         func runWave(_ wave: [(Client, PlayerAuth)],
-                     collectInfo: Bool, poToken: String? = nil,
+                     collectInfo: Bool,
+                     guestPoToken: String? = nil,
+                     cookiePoToken: String? = nil,
                      gvsPoToken: String? = nil) async {
             for pair in wave {
                 if Task.isCancelled { return }
@@ -280,19 +341,45 @@ enum InnerTube {
                 // Web(BotGuard)生成のPO Tokenはプラットフォーム束縛で、
                 // IOS/ANDROID系クライアントには使えない（yt-dlp PO Token
                 // Guide）。無効なattestationを付けると逆効果になり得るため、
-                // Web系に近いVISIONOSにだけ付ける。
-                let effectivePoToken = (pair.1 == .guest && pair.0 == .visionOS)
-                    ? poToken : nil
+                // 本来のWEB（Cookie）と、Web系に近いVISIONOSゲストにだけ
+                // 付ける。生成文脈も候補に合わせる。VISIONOSゲストへは
+                // 未ログインWebView、WEB＋Cookieへは保存済みCookieを
+                // 入れたログイン状態のWebViewで発行したトークンだけを
+                // 渡す（食い違う文脈のトークンは付けない）。
+                // WEB＋CookieはvisitorData・sts等と合わせて
+                // 公式WEBのplayerリクエストの形に揃える（fetchPlayerJSON。
+                // cookiePoTokenが無ければそちらでCookie文脈から発行する）
+                let effectivePoToken: String?
+                if pair.1 == .guest, pair.0 == .visionOS {
+                    effectivePoToken = guestPoToken
+                } else if pair.1 == .cookie, pair.0 == .web {
+                    effectivePoToken = cookiePoToken
+                } else {
+                    effectivePoToken = nil
+                }
                 let key = label(client: pair.0, auth: pair.1,
                                 poToken: effectivePoToken != nil)
                 if tried.contains(key) { continue }
+                // bot判定が出た後の他候補は、確認なしでは試さない。
+                // 最後の候補でbot判定なら次が無いので確認も出ない
+                if !tried.isEmpty,
+                   diags.contains(where: {
+                       $0.playability == "LOGIN_REQUIRED"
+                   }),
+                   !(await mayProceedAfterBot()) {
+                    return
+                }
+                if Task.isCancelled { return }
                 tried.insert(key)
                 do {
-                    let (json, diag, authApplied) =
+                    let (json, diag, authApplied,
+                         contentPoTokenContext) =
                         try await fetchPlayerJSON(
                             videoID: videoID, client: pair.0,
                             auth: pair.1,
                             poToken: effectivePoToken,
+                            poTokenContext: pair.1 == .cookie
+                                ? .cookie : .guest,
                             minInterval: isPrefetch ? 2.0 : 0.3)
                     let stream = try streamURL(from: json, diag: diag,
                                                audioOnly: audioOnly)
@@ -319,21 +406,49 @@ enum InnerTube {
                         resolution.tracking = parsePlaybackTracking(
                             json, auth: authApplied ? pair.1 : .guest)
                     }
+                    // 統計表示用の解決元。認証は実際に付けられた
+                    // 場合だけその方式にし、コンテンツPOは
+                    // fetchPlayerJSONが実際に付けた文脈だけを持つ
+                    // （WEB＋Cookieの内部発行もここへ反映される）
+                    let routeSource = StreamCandidate.RouteSource(
+                        clientName: pair.0.clientName,
+                        auth: authApplied ? pair.1 : .guest,
+                        contentPoTokenContext: contentPoTokenContext)
+                    // GVSトークンの生成文脈と識別子（visitorData）は
+                    // 実際に認証が付いたかどうかで決める。Cookie
+                    // 保存済みでもSAPISIDが無くゲスト扱いなら
+                    // ゲスト文脈＋ゲストvisitorData
+                    let gvsContext: PoTokenGenerator.Context =
+                        authApplied && pair.1 == .cookie
+                        ? .cookie : .guest
+                    let initialGvsPoToken =
+                        gvsContext == .cookie ? nil : gvsPoToken
+                    let gvsVisitorData = gvsContext == .cookie
+                        ? Settings.accountVisitorData
+                        : Settings.guestVisitorData
                     if !audioOnly, resolution.hdrCandidates.isEmpty {
                         resolution.hdrCandidates = hdrCandidates(
                             from: json,
                             userAgent: pair.0.userAgent,
-                            gvsPoToken: gvsPoToken)
+                            gvsPoToken: initialGvsPoToken,
+                            gvsPoTokenContext: gvsContext,
+                            routeSource: routeSource)
                     }
                     if !audioOnly, resolution.sdrHighCandidates.isEmpty {
                         resolution.sdrHighCandidates = hdrCandidates(
                             from: json,
                             userAgent: pair.0.userAgent,
-                            gvsPoToken: gvsPoToken, hdr: false)
+                            gvsPoToken: initialGvsPoToken,
+                            gvsPoTokenContext: gvsContext,
+                            hdr: false,
+                            routeSource: routeSource)
                     }
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
-                        gvsPoToken: gvsPoToken,
+                        routeSource: routeSource,
+                        streamKind: stream.kind,
+                        gvsPoToken: initialGvsPoToken,
+                        gvsPoTokenContext: gvsContext,
                         audioOnlyFormat: stream.audioOnlyFormat,
                         expectedDuration: stream.expectedDuration))
                     // GVS用セッション束縛PO Tokenはplayerリクエストと
@@ -343,19 +458,35 @@ enum InnerTube {
                     // 使われ得る場合だけ発行完了まで待つ。
                     // HLSだけの再生は待たず、発行済みキャッシュが
                     // あればそれだけ受け取る（開始を止めない）
-                    // 解決時点でGVS発行完了を待たない。
-                    // HDR候補があるだけで最大10秒待つ形だと
-                    // HDR開始が10秒超になる（実機報告）。
-                    // VP9 HLS／従来HLSはトークン無しで開始でき、
-                    // AV1合成へ落ちた場合はmakeHDRItem側で
-                    // 発行を待つ（その頃にはキャッシュ済みの
-                    // ことが多い）。ここでは発行済みだけ受け取る
+                    // ゲスト文脈は解決時点でGVS発行完了を待たず、
+                    // 発行済みキャッシュだけ受け取る。HDR候補が
+                    // あるだけで最大10秒待つ形だとHDR開始が
+                    // 10秒超になる（実機報告）。VP9 HLS／従来HLSは
+                    // トークン無しで開始でき、AV1合成へ落ちた
+                    // 場合はmakeHDRItem側で発行を待つ。Cookie文脈
+                    // だけは事前発行が無いため、下で採用後に
+                    // 最大1秒だけ発行を待つ
                     var mintedToken: String? = nil
-                    if Settings.poTokenEnabled, gvsPoToken == nil {
-                        if !Settings.visitorData.isEmpty {
+                    if Settings.poTokenEnabled,
+                       initialGvsPoToken == nil,
+                       !gvsVisitorData.isEmpty {
+                        if gvsContext == .cookie {
+                            // Cookie文脈は事前発行しないため、
+                            // 候補採用後に実際に使う分だけここで
+                            // 発行する。コンテンツPO発行でminterは
+                            // 初期化済みのため通常はすぐ返る。
+                            // 最大1秒で諦め、発行自体は裏で続く
+                            // （AV1合成時はmakeHDRItem側でも待つ）
+                            mintedToken = await PoTokenGenerator.shared
+                                .mintQuick(
+                                    identifier: gvsVisitorData,
+                                    timeoutSeconds: 1,
+                                    context: .cookie)
+                        } else {
                             mintedToken = await PoTokenGenerator.shared
                                 .cachedToken(
-                                    identifier: Settings.visitorData)
+                                    identifier: gvsVisitorData,
+                                    context: gvsContext)
                         }
                     }
                     if let token = mintedToken {
@@ -386,13 +517,20 @@ enum InnerTube {
             }
         }
 
-        // visitorDataは安定した1つを使い続ける（公式クライアント同様）。
-        // 無い場合だけ取得して保存する。毎回変えると同一IPから
-        // 大量の別visitorに見えてbot判定されやすい。
-        if Settings.visitorData.isEmpty {
-            _ = await rotateVisitorData()
-        }
+        // visitorDataはゲスト用とアカウント用を分け、各文脈で
+        // 安定した1つを使い続ける。ここではゲスト用だけを
+        // Cookie無しで取得する（移行直後の初回解決で1回だけ
+        // 追加リクエスト）。アカウント用はWEB＋Cookie候補へ
+        // 実際に到達した時点でだけ取得し、ゲスト再生成功時に
+        // アカウントを叩かない。毎回変えると同一IPから大量の
+        // 別visitorに見えてbot判定されやすいため回さない
+        _ = await ensureVisitorData(account: false)
         if Task.isCancelled { return resolution }
+        // Cookie文脈PO Tokenはここでは発行しない。ゲスト候補が
+        // 成功する通常再生・先読み・Musicキャッシュ解決でも
+        // ログイン状態のBotGuardを回すとアカウント汚染になるため、
+        // WEB＋Cookie候補へ実際に到達した時点でのみ発行する
+        // （fetchPlayerJSON内のmintQuick最大3秒）
         // PO Tokenはbot判定後ではなく最初から付ける（attestation常時）。
         // Flow/yt-dlp系も通常リクエストに付与するのが前提で、
         // 無attestationのゲストplayerを繰り返す方がフラグが付きやすい。
@@ -405,10 +543,12 @@ enum InnerTube {
             diags.append(AttemptDiag(
                 label: "PO Token", detail: L("生成失敗のため無しで開始")))
         }
-        // GVS用トークンはplayerリクエストの往復と並行して発行する
-        // （成功後に直列で発行すると再生開始がその分遅れる）
-        if Settings.poTokenEnabled, !Settings.visitorData.isEmpty {
-            let visitorData = Settings.visitorData
+        // ゲストGVS用トークンはplayerリクエストの往復と並行して
+        // 発行する（成功後に直列で発行すると再生開始がその分
+        // 遅れる）。識別子はゲストvisitorData
+        if Settings.poTokenEnabled,
+           !Settings.guestVisitorData.isEmpty {
+            let visitorData = Settings.guestVisitorData
             gvsMintTask = Task {
                 // BotGuard初期化は数秒かかることがある。
                 // 1秒で諦めるとHDR／2160p取得に必要な
@@ -419,7 +559,8 @@ enum InnerTube {
                     identifier: visitorData, timeoutSeconds: 10)
             }
         }
-        await runWave(wave1, collectInfo: true, poToken: contentPoToken)
+        await runWave(wave1, collectInfo: true,
+                      guestPoToken: contentPoToken)
         if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
             clearCooldown()
@@ -430,7 +571,7 @@ enum InnerTube {
         // 第2波: まだ試していないゲスト文脈を逐次に（最大2本）
         await runWave([(.ios, .guest), (.androidVR, .guest)],
                       collectInfo: resolution.info == nil,
-                      poToken: contentPoToken)
+                      guestPoToken: contentPoToken)
         if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
             clearCooldown()
@@ -438,16 +579,41 @@ enum InnerTube {
         }
 
         // bot判定時のvisitorDataローテーションはしない。
-        // 調査結果（yt-dlp/他クライアント知見）: visitorDataは安定した
-        // 1つを使い続けるのが正しく、判定後に新規visitorへ変えると
+        // 調査結果（yt-dlp/他クライアント知見）: visitorDataは
+        // 文脈ごとに安定した1つを使い続けるのが正しく、判定後に
+        // 新規visitorへ変えると
         // 同一IPから別visitorが現れた形になって悪化しやすい。
         // 追加のplayerリクエストも増えるため、ここで打ち切って
         // クールダウンに入る。
         // 最終手段: 最初のPO生成に失敗していた場合だけ、詳細診断付きで
-        // 生成し直して再試行する（最初から付けている場合はここに来ない）
+        // 生成し直して再試行する（最初から付けている場合はここに来ない）。
+        // Cookie候補がトークン無しで試行されていた場合は、ログイン
+        // 状態の文脈で発行し直してCookie候補だけ再試行する
+        if Settings.poTokenEnabled,
+           resolution.candidates.isEmpty, Settings.hasCookies,
+           diags.contains(where: {
+               $0.playability == "LOGIN_REQUIRED"
+           }),
+           !diags.contains(where: { $0.label == "WEB(Cookie+PO)" }),
+           await mayProceedAfterBot() {
+            let cookieMint = await PoTokenGenerator.shared
+                .mintDetailed(identifier: videoID,
+                              kind: "Cookieコンテンツ束縛",
+                              context: .cookie)
+            if Task.isCancelled { return resolution }
+            diags.append(AttemptDiag(label: "PO Token",
+                                     detail: cookieMint.diagnostic))
+            if let token = cookieMint.token {
+                await runWave([(.web, .cookie)],
+                              collectInfo: resolution.info == nil,
+                              cookiePoToken: token)
+            }
+        }
+        if Task.isCancelled { return resolution }
         if Settings.poTokenEnabled,
            resolution.candidates.isEmpty, contentPoToken == nil,
-           diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
+           diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }),
+           await mayProceedAfterBot() {
             let contentMint = await PoTokenGenerator.shared.mintDetailed(
                 identifier: videoID, kind: "コンテンツ束縛")
             if Task.isCancelled { return resolution }
@@ -456,13 +622,16 @@ enum InnerTube {
             if let token = contentMint.token {
                 await runWave([(.visionOS, .guest), (.ios, .guest)],
                               collectInfo: resolution.info == nil,
-                              poToken: token)
+                              guestPoToken: token)
             }
         }
         if Task.isCancelled { return resolution }
         if resolution.candidates.isEmpty {
             var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
             lines.append(contentsOf: diags.map(\.line))
+            if botFallbackDeclined {
+                lines.append(L("bot判定のため、他の候補は試していません。"))
+            }
             // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
             if Settings.cooldownEnabled,
                diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
@@ -510,18 +679,26 @@ enum InnerTube {
     }
 
 
-    /// ダウンロード用のPO Token（再生経路と同じ付け方）。
-    /// 以前はダウンロードだけPO Token無しで、WEB(Cookie)候補の
-    /// googlevideo URLをそのまま取得して403になっていた。
-    private static func downloadPoTokens(videoID: String) async
+    /// ダウンロード用のゲスト文脈PO Token（再生経路と同じ
+    /// 付け方）。以前はダウンロードだけPO Token無しで、
+    /// WEB(Cookie)候補のgooglevideo URLをそのまま取得して
+    /// 403になっていた。Cookie文脈はアカウント汚染を減らす
+    /// ため事前発行せず、WEB＋Cookie候補へ実際に到達した
+    /// 時点でのみ発行する（コンテンツはfetchPlayerJSON内、
+    /// GVSはprogressiveCandidates内で候補確定後）
+    private static func downloadGuestPoTokens(videoID: String) async
         -> (content: String?, gvs: String?) {
         guard Settings.poTokenEnabled else { return (nil, nil) }
         let content = await PoTokenGenerator.shared.mintQuick(
-            identifier: videoID)
+            identifier: videoID, context: .guest)
         var gvs: String? = nil
-        if !Settings.visitorData.isEmpty {
+        // GVS識別子はゲストvisitorData。無ければCookie無しで
+        // 取得する（初回・移行直後のみ追加リクエスト）
+        let guestVisitorData =
+            await ensureVisitorData(account: false)
+        if !guestVisitorData.isEmpty {
             gvs = await PoTokenGenerator.shared.mintQuick(
-                identifier: Settings.visitorData)
+                identifier: guestVisitorData, context: .guest)
         }
         return (content, gvs)
     }
@@ -581,46 +758,160 @@ enum InnerTube {
     }
 
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）の候補一覧。
-    /// 1本目が403でも次を試せるよう、候補を全部返す。
-    /// WEB(Cookie)はGVS PO Token必須で403になりやすいため最後に置く。
+    /// 設定画質の優先itag（preferHighなら22、そうでなければ18）が
+    /// 取れた時点で打ち切り、それ以降のplayerリクエストは送らない。
+    /// 同じ応答内の非優先itagは追加リクエスト無しのフォールバックとして
+    /// 保持する。非優先itagしか取れていない間は、優先itagを探して
+    /// 次候補へ進む。WEB(Cookie)はGVS PO Token必須で403になりやすい
+    /// ため最後に置く。
+    /// bot判定が出たら、再生解決と同じく他候補へ進む前に確認する
+    /// （interactive=falseでは確認を出さず止める）。止めた場合は
+    /// botStopped=trueで返し、呼び出し側は合成用取得
+    /// （adaptiveDownloadCandidate）へも進まない
     static func progressiveCandidates(videoID: String,
-                                      preferHigh: Bool = true)
-        async -> [StreamCandidate] {
-        if cooldownRemainingMinutes > 0 { return [] }
-        let tokens = await downloadPoTokens(videoID: videoID)
+                                      preferHigh: Bool = true,
+                                      interactive: Bool = false)
+        async -> (candidates: [StreamCandidate], botStopped: Bool) {
+        if cooldownRemainingMinutes > 0 { return ([], false) }
+        let guestTokens = await downloadGuestPoTokens(videoID: videoID)
         var attempts: [(Client, PlayerAuth)] = [
             (.visionOS, .guest), (.ios, .guest), (.androidVR, .guest),
         ]
         if Settings.hasCookies { attempts.append((.web, .cookie)) }
-        var candidates: [StreamCandidate] = []
-        var seen = Set<String>()
-        for (client, auth) in attempts {
-            if Task.isCancelled { return candidates }
-            let poToken = (client == .visionOS && auth == .guest)
-                ? tokens.content : nil
-            guard let (json, _, _) = try? await fetchPlayerJSON(
-                videoID: videoID, client: client, auth: auth,
-                poToken: poToken),
-                  isPlayable(json),
+        let preferredItag = preferHigh ? 22 : 18
+        let fallbackItag = preferHigh ? 18 : 22
+        // 優先itagがまだ取れていない間に得た非優先itag候補。
+        // 後段で優先itagが取れたら、その後ろへ回す
+        var fallbackCandidates: [StreamCandidate] = []
+        var botDetected = false
+        var botFallbackApproved = false
+        for (index, pair) in attempts.enumerated() {
+            let (client, auth) = pair
+            if Task.isCancelled { return (fallbackCandidates, false) }
+            if index > 0, botDetected, !botFallbackApproved {
+                var approved = false
+                if interactive {
+                    approved = await BotFallbackConfirmationCenter
+                        .shared.request()
+                }
+                guard approved else {
+                    // 止めた直後に再試行で叩き直さないよう、
+                    // 再生解決と同じくクールダウンに入る
+                    if Settings.cooldownEnabled { startCooldown() }
+                    return (fallbackCandidates, true)
+                }
+                botFallbackApproved = true
+                if Task.isCancelled { return (fallbackCandidates, false) }
+            }
+            // PO TokenはVISIONOSゲストとWEB＋Cookieだけ
+            // （runWaveと同じ付け方。生成文脈も候補に合わせる）
+            // Cookie候補のコンテンツPOはfetchPlayerJSON内で
+            // 実際に到達した時点に発行されるため、ここでは
+            // 渡さない（事前発行しない）
+            let poToken: String? =
+                (client == .visionOS && auth == .guest)
+                ? guestTokens.content : nil
+            let json: [String: Any]
+            let routeSource: StreamCandidate.RouteSource
+            // GVS文脈・識別子は実際に認証が付いたかで決める
+            // （SAPISIDが無くゲスト扱いならゲスト側）
+            var gvsContext: PoTokenGenerator.Context = .guest
+            var gvsPoToken: String? = guestTokens.gvs
+            do {
+                let fetched = try await fetchPlayerJSON(
+                    videoID: videoID, client: client, auth: auth,
+                    poToken: poToken,
+                    poTokenContext: auth == .cookie
+                        ? .cookie : .guest)
+                json = fetched.json
+                routeSource = StreamCandidate.RouteSource(
+                    clientName: client.clientName,
+                    auth: fetched.authApplied ? auth : .guest,
+                    contentPoTokenContext:
+                        fetched.contentPoTokenContext)
+                if fetched.authApplied, auth == .cookie {
+                    gvsContext = .cookie
+                    gvsPoToken = nil
+                }
+                if fetched.diag.playability == "LOGIN_REQUIRED" {
+                    botDetected = true
+                }
+            } catch let failure as AttemptFailure {
+                if failure.diag.playability == "LOGIN_REQUIRED" {
+                    botDetected = true
+                }
+                continue
+            } catch {
+                continue
+            }
+            guard isPlayable(json),
                   let streaming = json["streamingData"] as? [String: Any],
                   let formats = streaming["formats"] as? [[String: Any]]
             else { continue }
-            // itag 22=720p / 18=360p。設定のダウンロード画質で優先順を変える
-            for preferred in (preferHigh ? [22, 18] : [18, 22]) {
-                for format in formats where (format["itag"] as? Int) == preferred {
-                    if let urlText = format["url"] as? String,
-                       let url = URL(string: urlText),
-                       seen.insert(urlText).inserted {
-                        candidates.append(StreamCandidate(
-                            url: url, userAgent: client.userAgent,
-                            gvsPoToken: tokens.gvs,
-                            qualityLabel: qualityLabel(format),
-                            estimatedBytes: estimatedBytes(format)))
-                    }
+            // Cookie文脈GVSは、対象itagの平文URLが実際に
+            // 取れた場合だけ発行する（候補確定後の実使用分）
+            if gvsContext == .cookie, Settings.poTokenEnabled,
+               !Settings.accountVisitorData.isEmpty,
+               formats.contains(where: {
+                   let itag = $0["itag"] as? Int
+                   return (itag == preferredItag
+                           || itag == fallbackItag)
+                       && $0["url"] is String
+               }) {
+                gvsPoToken = await PoTokenGenerator.shared.mintQuick(
+                    identifier: Settings.accountVisitorData,
+                    timeoutSeconds: 1, context: .cookie)
+                if Task.isCancelled {
+                    return (fallbackCandidates, false)
                 }
             }
+            // itag 22=720p / 18=360p。設定のダウンロード画質で優先順を変える。
+            // playableでも対象itagの平文URLが無ければ成功扱いにしない
+            func candidates(forItag itag: Int) -> [StreamCandidate] {
+                var result: [StreamCandidate] = []
+                for format in formats where (format["itag"] as? Int) == itag {
+                    guard let urlText = format["url"] as? String,
+                          let url = URL(string: urlText),
+                          !result.contains(where: { $0.url == url })
+                    else { continue }
+                    result.append(StreamCandidate(
+                        url: url, userAgent: client.userAgent,
+                        routeSource: routeSource,
+                        streamKind: .progressive,
+                        gvsPoToken: gvsPoToken,
+                        gvsPoTokenContext: gvsContext,
+                        qualityLabel: qualityLabel(format),
+                        estimatedBytes: estimatedBytes(format)))
+                }
+                return result
+            }
+            let preferredCandidates = candidates(forItag: preferredItag)
+            let responseFallbackCandidates =
+                candidates(forItag: fallbackItag)
+            if !preferredCandidates.isEmpty {
+                // 優先itagが取れたら即返す。同じ応答内の非優先itagと、
+                // それまでに集めたフォールバックは後ろへ回す。
+                // 同じURLが重なる場合は優先側・同一応答側を残す
+                let retainedFallbacks = fallbackCandidates.filter {
+                    fallback in
+                    !preferredCandidates.contains {
+                        $0.url == fallback.url
+                    } && !responseFallbackCandidates.contains {
+                        $0.url == fallback.url
+                    }
+                }
+                return (preferredCandidates
+                        + responseFallbackCandidates
+                        + retainedFallbacks, false)
+            }
+            for candidate in responseFallbackCandidates
+            where !fallbackCandidates.contains(where: {
+                $0.url == candidate.url
+            }) {
+                fallbackCandidates.append(candidate)
+            }
         }
-        return candidates
+        return (fallbackCandidates, false)
     }
 
     /// プログレッシブが全滅した時の最終手段: VISIONOSの
@@ -642,20 +933,28 @@ enum InnerTube {
                                           preferHigh: Bool = true)
         async -> AdaptiveDownload? {
         if cooldownRemainingMinutes > 0 { return nil }
-        let tokens = await downloadPoTokens(videoID: videoID)
-        guard let (json, _, _) = try? await fetchPlayerJSON(
-            videoID: videoID, client: .visionOS, auth: .guest,
-            poToken: tokens.content),
+        let guestTokens = await downloadGuestPoTokens(videoID: videoID)
+        guard let (json, _, _,
+                   contentPoTokenContext) =
+                try? await fetchPlayerJSON(
+                    videoID: videoID, client: .visionOS, auth: .guest,
+                    poToken: guestTokens.content),
               isPlayable(json),
               let streaming = json["streamingData"] as? [String: Any],
               let formats = streaming["adaptiveFormats"] as? [[String: Any]]
         else { return nil }
+        let routeSource = StreamCandidate.RouteSource(
+            clientName: Client.visionOS.clientName,
+            auth: .guest,
+            contentPoTokenContext: contentPoTokenContext)
         func candidate(_ format: [String: Any]) -> StreamCandidate? {
             guard let urlText = format["url"] as? String,
                   let url = URL(string: urlText) else { return nil }
             return StreamCandidate(url: url,
                                    userAgent: Client.visionOS.userAgent,
-                                   gvsPoToken: tokens.gvs,
+                                   routeSource: routeSource,
+                                   streamKind: .adaptive,
+                                   gvsPoToken: guestTokens.gvs,
                                    qualityLabel: qualityLabel(format),
                                    estimatedBytes: estimatedBytes(format))
         }
@@ -738,7 +1037,7 @@ enum InnerTube {
         var userAgent: String {
             switch self {
             case .visionOS:
-                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+                return PoTokenBrowserEnvironment.userAgent
             case .ios:
                 return "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
             case .android:
@@ -747,7 +1046,12 @@ enum InnerTube {
                 return "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             case .tv:
                 return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
-            case .web, .webCreator:
+            case .web:
+                // Cookie文脈PO Tokenの生成WebViewとUAを揃える。
+                // 候補userAgentとしてCDN／ダウンロード取得へも
+                // この値が伝播する
+                return PoTokenBrowserEnvironment.userAgent
+            case .webCreator:
                 return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
             }
         }
@@ -787,35 +1091,98 @@ enum InnerTube {
         }
     }
 
-    /// visitor_id エンドポイントで新規visitorDataを取得して保存する。
-    /// bot判定された古いvisitorDataを捨てるためのローテーション。
-    /// VM実測（2026-12-14）: WEB文脈で200、responseContextにvisitorData。
-    private static func rotateVisitorData() async -> Bool {
+    // MARK: - visitorData（ゲスト／アカウント分離）
+
+    private static let visitorFetchLock = NSLock()
+    private static var visitorFetchTasks:
+        [Bool: (id: UUID, task: Task<String, Never>)] = [:]
+    private static var visitorFetchFailedAt: [Bool: Date] = [:]
+
+    /// 文脈に一致するvisitorDataを返す。無ければ
+    /// visitor_idで取得して保存する（同時取得は合流し、
+    /// 失敗時は10分間再取得を止める）。
+    /// ゲスト用はCookie無し、アカウント用は保存済みCookieの
+    /// 認証付きで取る。アカウント用は実際にアカウント経路を
+    /// 使う時点でのみ呼ぶこと（事前取得でアカウントを
+    /// 叩かない）。bot判定後も回さない
+    /// VM実測（2026-12-14）: WEB文脈で200、
+    /// responseContextにvisitorData
+    static func ensureVisitorData(account: Bool) async -> String {
+        let existing = account ? Settings.accountVisitorData
+            : Settings.guestVisitorData
+        if !existing.isEmpty { return existing }
+        if account, !Auth.hasCookieAuth { return "" }
+        visitorFetchLock.lock()
+        if let failedAt = visitorFetchFailedAt[account],
+           Date().timeIntervalSince(failedAt) < 600 {
+            visitorFetchLock.unlock()
+            return ""
+        }
+        if let inFlight = visitorFetchTasks[account] {
+            visitorFetchLock.unlock()
+            return await inFlight.task.value
+        }
+        let id = UUID()
+        let task = Task<String, Never> {
+            await fetchVisitorData(account: account)
+        }
+        visitorFetchTasks[account] = (id, task)
+        visitorFetchLock.unlock()
+        let fetched = await task.value
+        visitorFetchLock.lock()
+        if visitorFetchTasks[account]?.id == id {
+            visitorFetchTasks[account] = nil
+        }
+        if fetched.isEmpty {
+            visitorFetchFailedAt[account] = Date()
+        }
+        visitorFetchLock.unlock()
+        return fetched
+    }
+
+    private static func fetchVisitorData(account: Bool)
+        async -> String {
         guard let url = URL(string:
-            "https://www.youtube.com/youtubei/v1/visitor_id") else { return false }
-        var request = URLRequest(url: url)
+            "https://www.youtube.com/youtubei/v1/visitor_id")
+        else { return "" }
+        var request = AppNetwork.request(url: url)
         request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(Client.web.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
+        request.timeoutInterval = 10
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+        request.setValue(Client.web.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue("1",
+                         forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(Client.web.clientVersion,
                          forHTTPHeaderField: "X-Youtube-Client-Version")
+        if account {
+            // アカウント用は認証付きで取る。付けられなければ
+            // ゲスト取得した値をアカウント側へ保存しない
+            guard Auth.applyCookie(to: &request) else { return "" }
+            request.setValue("https://www.youtube.com",
+                             forHTTPHeaderField: "Origin")
+            request.setValue("https://www.youtube.com/",
+                             forHTTPHeaderField: "Referer")
+        }
         let body: [String: Any] = ["context": ["client": [
             "clientName": "WEB",
             "clientVersion": Client.web.clientVersion,
             "hl": "ja", "gl": "JP",
         ]]]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard !Task.isCancelled,
-              let (data, response) = try? await URLSession.shared.data(for: request),
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: body)
+        guard let (data, response) = try? await AppNetwork.session
+                .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = (try? JSONSerialization.jsonObject(with: data))
-                  as? [String: Any],
-              let visitor = (json["responseContext"] as? [String: Any])?["visitorData"]
-                  as? String, !visitor.isEmpty,
-              !Task.isCancelled else { return false }
-        Settings.visitorData = visitor
-        return true
+              let json = (try? JSONSerialization.jsonObject(
+                with: data)) as? [String: Any],
+              let visitor = (json["responseContext"]
+                as? [String: Any])?["visitorData"] as? String,
+              !visitor.isEmpty else { return "" }
+        Settings.storeVisitorDataIfEmpty(visitor, account: account)
+        return account ? Settings.accountVisitorData
+            : Settings.guestVisitorData
     }
 
     // MARK: - player 取得
@@ -865,7 +1232,7 @@ enum InnerTube {
         if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
         for (client, auth) in attempts {
             if Task.isCancelled { return nil }
-            guard let (json, _, authApplied) =
+            guard let (json, _, authApplied, _) =
                     try? await fetchPlayerJSON(
                         videoID: videoID, client: client, auth: auth,
                         minInterval: 2.0),
@@ -925,7 +1292,7 @@ enum InnerTube {
         }
         components?.queryItems = items
         guard let url = components?.url else { return }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
         // 認証方式はtrackingを返した応答に合わせる。
@@ -954,6 +1321,13 @@ enum InnerTube {
         request.setValue(client.clientVersion,
                          forHTTPHeaderField: "X-Youtube-Client-Version")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
+        // 視聴記録はアカウント経路。WEB＋Cookie時は
+        // アカウントvisitorDataを併送する（TV＋OAuth時は付けない。
+        // 取得はtracking取得側で済んでいるためここでは取らない）
+        if client == .web, !Settings.accountVisitorData.isEmpty {
+            request.setValue(Settings.accountVisitorData,
+                             forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
         if client == .web {
             // SAPISIDHASHのoriginと揃える。書き込み系は
             // Origin不一致で弾かれることがある（InnerTubeDataと
@@ -972,7 +1346,7 @@ enum InnerTube {
         if let finalURL = components?.url {
             request.url = finalURL
         }
-        _ = try? await URLSession.shared.data(for: request)
+        _ = try? await AppNetwork.session.data(for: request)
     }
 
     private static func appendClientParams(
@@ -984,19 +1358,121 @@ enum InnerTube {
         components?.queryItems = items
     }
 
+    // MARK: - signatureTimestamp（WEB＋Cookie用）
+
+    /// 公式WEBのplayerリクエストは
+    /// playbackContext.contentPlaybackContext.signatureTimestamp
+    /// （現在のWebプレーヤーの版を表すsts）を送る。欠けると
+    /// UNPLAYABLE「ページを再読み込みする必要があります」に
+    /// なることがある。値はホームページのytcfg（"STS":数値）
+    /// から取る。ホーム取得は重いため12時間キャッシュし、
+    /// WEB＋Cookie候補を試す時だけ取得する（通常のVISIONOS
+    /// ゲスト再生では追加リクエストは発生しない）。
+    /// 取得失敗時は10分間再取得を止め、古いキャッシュがあれば
+    /// それを使う（無ければsts無しで従来通り送る）
+    private static let signatureTimestampKey =
+        "ytlite.webSignatureTimestamp"
+    private static let signatureTimestampAtKey =
+        "ytlite.webSignatureTimestampAt"
+    private static let signatureTimestampLock = NSLock()
+    private static var signatureTimestampTask: Task<Int?, Never>? = nil
+    private static var signatureTimestampFailedAt = Date.distantPast
+
+    private static func signatureTimestamp() async -> Int? {
+        let defaults = UserDefaults.standard
+        let cached = defaults.integer(
+            forKey: signatureTimestampKey)
+        let cachedAt = defaults.double(
+            forKey: signatureTimestampAtKey)
+        let stale: Int? = cached > 0 ? cached : nil
+        if let stale,
+           Date().timeIntervalSince1970 - cachedAt < 12 * 3600 {
+            return stale
+        }
+        signatureTimestampLock.lock()
+        if Date().timeIntervalSince(
+            signatureTimestampFailedAt) < 600 {
+            signatureTimestampLock.unlock()
+            return stale
+        }
+        if let task = signatureTimestampTask {
+            signatureTimestampLock.unlock()
+            return await task.value ?? stale
+        }
+        let task = Task { await fetchSignatureTimestamp() }
+        signatureTimestampTask = task
+        signatureTimestampLock.unlock()
+        let fetched = await task.value
+        signatureTimestampLock.lock()
+        signatureTimestampTask = nil
+        if fetched == nil {
+            signatureTimestampFailedAt = Date()
+        }
+        signatureTimestampLock.unlock()
+        return fetched ?? stale
+    }
+
+    private static func fetchSignatureTimestamp() async -> Int? {
+        guard let url = URL(
+            string: "https://www.youtube.com/?hl=ja&gl=JP")
+        else { return nil }
+        var request = AppNetwork.request(url: url)
+        request.timeoutInterval = 5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue(Client.web.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue("ja-JP,ja;q=0.9",
+                         forHTTPHeaderField: "Accept-Language")
+        // セッションのCookieを付けて、ログイン中のページの
+        // ytcfgを読む（送信先はyoutube.comのみ）
+        if Settings.hasCookies {
+            request.setValue(Settings.cookies,
+                             forHTTPHeaderField: "Cookie")
+        }
+        guard let (data, response) = try? await AppNetwork.session
+                .data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let html = String(data: data, encoding: .utf8)
+        else { return nil }
+        for pattern in ["\"STS\"\\s*:\\s*([0-9]{5,})",
+                        "\"signatureTimestamp\"\\s*:\\s*([0-9]{5,})"] {
+            guard let regex = try? NSRegularExpression(
+                    pattern: pattern),
+                  let match = regex.firstMatch(
+                    in: html,
+                    range: NSRange(
+                        location: 0,
+                        length: (html as NSString).length)),
+                  match.numberOfRanges > 1,
+                  let value = Int((html as NSString).substring(
+                    with: match.range(at: 1))),
+                  value > 0
+            else { continue }
+            let defaults = UserDefaults.standard
+            defaults.set(value, forKey: signatureTimestampKey)
+            defaults.set(Date().timeIntervalSince1970,
+                         forKey: signatureTimestampAtKey)
+            return value
+        }
+        return nil
+    }
+
     private static func fetchPlayerJSON(
         videoID: String, client: Client, auth: PlayerAuth,
         retriedAfterRefresh: Bool = false, poToken: String? = nil,
+        poTokenContext: PoTokenGenerator.Context = .guest,
         minInterval: TimeInterval = 0.8
     ) async throws -> (json: [String: Any], diag: AttemptDiag,
-                       authApplied: Bool) {
+                       authApplied: Bool,
+                       contentPoTokenContext:
+                           PoTokenGenerator.Context?) {
         try Task.checkCancellation()
         var diag = AttemptDiag(label: label(client: client, auth: auth,
                                             poToken: poToken != nil))
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.httpMethod = "POST"
         // 既定60秒だと詰まった時に候補切替まで長く待つ
         request.timeoutInterval = 10
@@ -1027,17 +1503,94 @@ enum InnerTube {
             }
         }
         try Task.checkCancellation()
-        // visitorData はゲスト時のみ付ける。認証付きにゲスト由来の
-        // visitorData を混ぜるとセッション不整合でbot判定されやすい
-        // （InnerTubeData 側も OAuth 時は付けていない）。
-        let visitorData = authApplied ? "" : Settings.visitorData
+        let isWebCookie = client == .web && auth == .cookie
+        if client == .web {
+            // 公式WEBと同じOrigin／Referer（末尾スラッシュ無しの
+            // OriginはSAPISIDHASHのoriginと揃える）。データ取得側
+            // （InnerTubeData）や視聴記録送信は付けていたが、
+            // player経路だけ欠けていた
+            request.setValue("https://www.youtube.com",
+                             forHTTPHeaderField: "Origin")
+            request.setValue(
+                "https://www.youtube.com/watch?v=\(videoID)",
+                forHTTPHeaderField: "Referer")
+        }
+        // visitorDataは実際に認証が付いたかで文脈を分ける。
+        // WEB＋Cookie認証時はアカウント用（公式WEBは認証時も
+        // 併送し、欠けるとUNPLAYABLE「ページを再読み込みする
+        // 必要があります」になることがある。実測記録あり）、
+        // ゲスト時はゲスト用。Cookie保存済みでもSAPISIDが無く
+        // ゲスト扱いならゲスト用。TV＋OAuthだけはvisitorDataを
+        // 混ぜるとセッション不整合になるため従来通り外す
+        // （InnerTubeData側も同じ）。アカウント用が無い場合の
+        // 取得は、候補へ実際に到達したここでのみ行う
+        let visitorData: String
+        if authApplied, client != .web {
+            visitorData = ""
+        } else if authApplied {
+            visitorData = await ensureVisitorData(account: true)
+            try Task.checkCancellation()
+        } else {
+            visitorData = await ensureVisitorData(account: false)
+            try Task.checkCancellation()
+        }
         if !visitorData.isEmpty {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+
+        // WEB＋Cookieだけ公式WEBの形に揃える残り2点:
+        // signatureTimestamp（sts）とコンテンツ束縛PO Token。
+        // PO Tokenは保存済みCookieを入れたログイン状態の
+        // WebViewで発行したものだけを使う。呼び出し側から
+        // 渡されたトークンは生成文脈をここで保証できないため
+        // 使わず、Cookie文脈のキャッシュ／発行へ寄せる
+        // （発行済みならキャッシュが即返る。サーバー履歴用
+        // tracking取得もこの経路でログイン状態のトークンになる）。
+        // PO Token設定OFF時は発行しない。stsが取れなければ
+        // 付けずに送る（従来通り）
+        var effectivePoToken = poToken
+        var effectivePoTokenContext:
+            PoTokenGenerator.Context? =
+                poToken == nil ? nil : poTokenContext
+        var signatureTimestamp: Int? = nil
+        // SAPISIDが無くゲスト扱いのWEBでは、Cookie文脈POも
+        // sts取得（Cookie付きホームページ）も行わない
+        if isWebCookie, authApplied {
+            effectivePoToken = nil
+            effectivePoTokenContext = nil
+            if Settings.poTokenEnabled {
+                // Cookie文脈は事前発行しないため、候補へ実際に
+                // 到達したここでログイン状態のminter初期化を
+                // 最大3秒待つ。トークン無しのCookieリクエストを
+                // 送るより、フォールバック候補で数秒待つ方が
+                // bot判定を悪化させにくい
+                effectivePoToken = await PoTokenGenerator.shared
+                    .mintQuick(identifier: videoID,
+                               timeoutSeconds: 3,
+                               context: .cookie)
+                if effectivePoToken != nil {
+                    effectivePoTokenContext = .cookie
+                }
+                try Task.checkCancellation()
+            }
+            signatureTimestamp = await Self.signatureTimestamp()
+            try Task.checkCancellation()
+        }
+        if effectivePoToken != nil {
+            diag.label = label(client: client, auth: auth,
+                               poToken: true)
         }
 
         var contextClient = client.contextClient
         if !visitorData.isEmpty {
             contextClient["visitorData"] = visitorData
+        }
+        var contentPlaybackContext: [String: Any] = [
+            "html5Preference": "HTML5_PREF_WANTS",
+        ]
+        if let signatureTimestamp {
+            contentPlaybackContext["signatureTimestamp"] =
+                signatureTimestamp
         }
         var body: [String: Any] = [
             "context": ["client": contextClient,
@@ -1047,13 +1600,14 @@ enum InnerTube {
             // 送る。欠けていると非公式リクエストとして目立ちやすい。
             "cpn": Self.makeCPN(),
             "playbackContext": [
-                "contentPlaybackContext": ["html5Preference": "HTML5_PREF_WANTS"]
+                "contentPlaybackContext": contentPlaybackContext
             ],
             "racyCheckOk": true,
             "contentCheckOk": true,
         ]
-        if let poToken {
-            body["serviceIntegrityDimensions"] = ["poToken": poToken]
+        if let effectivePoToken {
+            body["serviceIntegrityDimensions"] =
+                ["poToken": effectivePoToken]
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
@@ -1063,7 +1617,7 @@ enum InnerTube {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await AppNetwork.session.data(for: request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -1092,6 +1646,7 @@ enum InnerTube {
                 return try await fetchPlayerJSON(
                     videoID: videoID, client: client, auth: auth,
                     retriedAfterRefresh: true, poToken: poToken,
+                    poTokenContext: poTokenContext,
                     minInterval: minInterval)
             }
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
@@ -1103,9 +1658,17 @@ enum InnerTube {
             diag.detail = L("応答がJSONでない")
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
+        // 応答のvisitorDataは取得文脈に一致する側だけへ、
+        // 空の場合のみ保存する。TV＋OAuth応答では保存しない
+        if client != .tv,
+           let visitor = (json["responseContext"]
+               as? [String: Any])?["visitorData"] as? String {
+            Settings.storeVisitorDataIfEmpty(
+                visitor, account: authApplied)
+        }
         diag.detail = (diag.detail.isEmpty ? "" : diag.detail + " ")
             + String(format: L("%.2f秒"), Date().timeIntervalSince(fetchStart))
-        return (json, diag, authApplied)
+        return (json, diag, authApplied, effectivePoTokenContext)
     }
 
     /// 音声のみ形式の実長（秒）。形式のapproxDurationMsを
@@ -1140,7 +1703,8 @@ enum InnerTube {
                                   diag: AttemptDiag,
                                   audioOnly: Bool = false) throws
         -> (url: URL, audioOnlyFormat: Bool,
-            expectedDuration: Double?) {
+            expectedDuration: Double?,
+            kind: StreamCandidate.StreamKind) {
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -1190,14 +1754,15 @@ enum InnerTube {
                let audioURL = URL(string: urlText) {
                 return (audioURL, true,
                         expectedDuration(from: json, format: audio,
-                                         url: audioURL))
+                                         url: audioURL),
+                        .audioOnly)
             }
         }
 
         // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
-            return (hlsURL, false, nil)
+            return (hlsURL, false, nil, .hls)
         }
 
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
@@ -1207,7 +1772,7 @@ enum InnerTube {
                 for format in formats where (format["itag"] as? Int) == preferred {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {
-                        return (streamURL, false, nil)
+                        return (streamURL, false, nil, .progressive)
                     }
                 }
             }
@@ -1215,7 +1780,7 @@ enum InnerTube {
             for format in formats {
                 if let urlText = format["url"] as? String,
                    let streamURL = URL(string: urlText) {
-                    return (streamURL, false, nil)
+                    return (streamURL, false, nil, .progressive)
                 }
             }
         }
@@ -1325,7 +1890,11 @@ enum InnerTube {
     /// ライブは対象外。高さごとに最高ビットレート1件へ絞る
     private static func hdrCandidates(
         from json: [String: Any], userAgent: String,
-        gvsPoToken: String?, hdr: Bool = true) -> [StreamCandidate] {
+        gvsPoToken: String?,
+        gvsPoTokenContext: PoTokenGenerator.Context = .guest,
+        hdr: Bool = true,
+        routeSource: StreamCandidate.RouteSource? = nil)
+        -> [StreamCandidate] {
         if let details = json["videoDetails"] as? [String: Any],
            (details["isLive"] as? Bool) == true {
             return []
@@ -1420,7 +1989,10 @@ enum InnerTube {
             bestBitrate[height] = rate
             bestByHeight[height] = StreamCandidate(
                 url: url, userAgent: userAgent,
+                routeSource: routeSource,
+                streamKind: .av1Composition,
                 gvsPoToken: gvsPoToken,
+                gvsPoTokenContext: gvsPoTokenContext,
                 expectedDuration: expectedDuration(
                     from: json, format: format, url: url),
                 hdrAudioURL: audioURL, hdrHeight: height,
@@ -1564,7 +2136,8 @@ enum InnerTube {
         items.append(URLQueryItem(name: "fmt", value: "json3"))
         components?.queryItems = items
         guard let url = components?.url,
-              let (data, _) = try? await URLSession.shared.data(from: url),
+              let (data, _) = try? await AppNetwork.session.data(
+                  for: AppNetwork.request(url: url)),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let events = json["events"] as? [[String: Any]] else { return [] }
         var cues: [CaptionCue] = []

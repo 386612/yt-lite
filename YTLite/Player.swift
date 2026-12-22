@@ -30,6 +30,89 @@ final class ScrubState: ObservableObject {
     @Published var value: Double = 0
 }
 
+/// bot判定（LOGIN_REQUIRED）後に他の候補を試してよいかの確認。
+/// 解決側（InnerTube）はここで待ち、RootViewのアラートで
+/// 「試す／試さない」を選んでもらう。bot判定後は他候補も
+/// ほぼ失敗し、試すほど判定が悪化し得るため、自動では進まない。
+/// 複数の解決が重なったら1件ずつ順に出す。バックグラウンド
+/// （PiP・バックグラウンド再生・ショートカット）では確認できない
+/// ため試さない側に倒す。動画切替等で解決がキャンセルされたら
+/// 待ちも解いて試さない
+@MainActor
+final class BotFallbackConfirmationCenter: ObservableObject {
+    static let shared = BotFallbackConfirmationCenter()
+
+    @Published private(set) var isPresented = false
+    private struct Pending {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private var current: Pending?
+    private var queue: [Pending] = []
+
+    private init() {}
+
+    func request() async -> Bool {
+        guard UIApplication.shared.applicationState != .background
+        else { return false }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                queue.append(Pending(id: id,
+                                     continuation: continuation))
+                presentNextIfNeeded()
+            }
+        } onCancel: {
+            Task { @MainActor in
+                BotFallbackConfirmationCenter.shared.cancel(id: id)
+            }
+        }
+    }
+
+    /// アラートのボタンから呼ぶ。表示中でなければ何もしない
+    /// （ボタン操作後の自動dismissで二重に呼ばれても安全）
+    func resolve(approved: Bool) {
+        guard let pending = current else { return }
+        current = nil
+        isPresented = false
+        pending.continuation.resume(returning: approved)
+        scheduleNext()
+    }
+
+    private func cancel(id: UUID) {
+        if let index = queue.firstIndex(where: { $0.id == id }) {
+            queue.remove(at: index).continuation
+                .resume(returning: false)
+            return
+        }
+        guard current?.id == id, let pending = current else { return }
+        current = nil
+        isPresented = false
+        pending.continuation.resume(returning: false)
+        scheduleNext()
+    }
+
+    private func presentNextIfNeeded() {
+        guard current == nil, !queue.isEmpty else { return }
+        current = queue.removeFirst()
+        isPresented = true
+    }
+
+    /// 次の確認はアラートのdismissが終わってから出す
+    /// （同時に出し替えると表示されないことがあるため）
+    private func scheduleNext() {
+        guard !queue.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            self?.presentNextIfNeeded()
+        }
+    }
+}
+
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
 final class PlayerController: ObservableObject {
@@ -155,6 +238,11 @@ final class PlayerController: ObservableObject {
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
     /// 失われる（サムネタップで再生が始まらない不具合の真因）。
     private var wantsToPlay = false
+    /// 再生中か（読み込み・stall中含む）。通信量HUDが
+    /// バックグラウンドで加算するか判定するために使う。
+    /// isPlayingは実rate由来でstall中にfalseへ落ちるため、
+    /// 意図側（wantsToPlay）で見る
+    var isPlaybackActive: Bool { wantsToPlay && !ended }
     /// シークの世代。古いシークの完了通知で再開判定しないため
     private var seekGeneration = 0
     /// 実行中シークの目標位置。完了前に位置監視（0.25秒ごと）が
@@ -299,12 +387,15 @@ final class PlayerController: ObservableObject {
 
     /// 先読みキャッシュのキー。音声のみ（Music）と通常再生で
     /// 候補が違うため、同じ動画でも混ざらないようにする。
-    /// Musicは音質設定を変えたら古い音質の先読みを使わない
+    /// Musicは音質設定を変えたら古い音質の先読みを使わない。
+    /// ログイン状態も含め、Cookie候補で解決した結果を
+    /// ログアウト後・アカウント切替後に再利用しない
     private static func prefetchKey(videoID: String,
                                     audioOnly: Bool) -> String {
-        audioOnly
+        let base = audioOnly
             ? videoID + "#audio#\(Settings.musicAudioQualityKbps)"
             : videoID
+        return base + "#" + Auth.loginScope
     }
 
     /// 次に再生する動画のストリーム候補を事前解決しておく。
@@ -524,6 +615,10 @@ final class PlayerController: ObservableObject {
                     "AVURLAssetHTTPHeaderFieldsKey": [
                         "User-Agent": attempt.candidate.userAgent,
                     ],
+                    // 共有Cookieストアを読ませない明示。
+                    // CDN取得にCookieは付けない（ゲスト／
+                    // アカウントの結び付け防止）
+                    AVURLAssetHTTPCookiesKey: [HTTPCookie](),
                 ])
             asset.resourceLoader.setDelegate(
                 proxyLoader, queue: StreamProxyLoader.queue)
@@ -536,6 +631,10 @@ final class PlayerController: ObservableObject {
                     "AVURLAssetHTTPHeaderFieldsKey": [
                         "User-Agent": attempt.candidate.userAgent,
                     ],
+                    // 共有Cookieストアを読ませない明示。
+                    // CDN取得にCookieは付けない（ゲスト／
+                    // アカウントの結び付け防止）
+                    AVURLAssetHTTPCookiesKey: [HTTPCookie](),
                 ])
         }
         return (asset, loader)
@@ -620,12 +719,19 @@ final class PlayerController: ObservableObject {
         // 途中位置からの再生や索引取得は60秒より先を
         // 最初から読むため、待たずに始めると構築自体が
         // 403で失敗して1080pへ落ちる
+        // GVS識別子は候補の認証文脈に合わせる（ゲスト候補は
+        // ゲストvisitorData、Cookie候補はアカウント用）
+        let gvsVisitorData =
+            attempt.candidate.gvsPoTokenContext == .cookie
+            ? Settings.accountVisitorData
+            : Settings.guestVisitorData
         if attempt.candidate.gvsPoToken == nil,
            Settings.poTokenEnabled,
-           !Settings.visitorData.isEmpty {
-            let visitorData = Settings.visitorData
+           !gvsVisitorData.isEmpty {
+            let visitorData = gvsVisitorData
             if let token = await PoTokenGenerator.shared.mintQuick(
-                identifier: visitorData, timeoutSeconds: 6) {
+                identifier: visitorData, timeoutSeconds: 6,
+                context: attempt.candidate.gvsPoTokenContext) {
                 for loader in loaders {
                     loader.gvsPoToken = token
                 }
@@ -636,8 +742,11 @@ final class PlayerController: ObservableObject {
             } else {
                 Task { [weak self] in
                     guard let token = await PoTokenGenerator.shared
-                        .mintQuick(identifier: visitorData,
-                                   timeoutSeconds: 15)
+                        .mintQuick(
+                            identifier: visitorData,
+                            timeoutSeconds: 15,
+                            context: attempt.candidate
+                                .gvsPoTokenContext)
                     else { return }
                     for loader in loaders {
                         loader.gvsPoToken = token
@@ -1152,7 +1261,10 @@ final class PlayerController: ObservableObject {
             // 取得済みデータは引き継がれる）
             let freshItem = AVPlayerItem(asset: item.asset)
             freshItem.preferredForwardBufferDuration = 3
-            applyQuality(to: freshItem, initial: true)
+            // 候補も渡す（VP9自動HDRの1080p上限を、開始画質
+            // 制限OFFでも外さないため）
+            applyQuality(to: freshItem, initial: true,
+                         candidate: currentStreamCandidate)
             standbyStatusObservation?.invalidate()
             standbyStatusObservation = nil
             standbyPlayer.pause()
@@ -1192,8 +1304,11 @@ final class PlayerController: ObservableObject {
                 // 解決へ伝わらないため、loadTaskの子として
                 // そのまま待つ（resolvePlaybackはnonisolatedで
                 // 通信・解析はメインスレッドを塞がない）
+                // ユーザーが再生を始めた解決。bot判定後に
+                // 他候補へ進む前は確認を出す（先読みは出さず止める）
                 resolution = await InnerTube.resolvePlayback(
-                    videoID: videoID, audioOnly: audioOnly)
+                    videoID: videoID, audioOnly: audioOnly,
+                    interactive: true)
             }
             guard !Task.isCancelled else { return }
             resolveTiming = resolution.timing
@@ -2296,11 +2411,12 @@ final class PlayerController: ObservableObject {
         // VP9 HLSは上限高さまでABRに任せ、ビットレート上限は
         // 付けない（画質行のビットレートはAV1形式の値で、
         // VP9 variantのBANDWIDTHとずれて低いvariantに
-        // 張り付くことがあるため）。自動HDRの開始直後だけは
-        // 従来通り低めから始めて、準備完了後の上限解除で
-        // 1080p上限まで上げる
+        // 張り付くことがあるため）。開始画質制限がONの時だけ、
+        // 自動HDRの開始直後を低めから始めて、準備完了後の
+        // 上限解除で1080p上限まで上げる
         if let candidate, candidate.isVP9HLS {
-            if selectedQualityHeight == nil, initial
+            if Settings.startQualityCapEnabled,
+               selectedQualityHeight == nil, initial
                 || !playbackStarted {
                 item.preferredMaximumResolution =
                     CGSize(width: 854, height: 480)
@@ -2325,6 +2441,7 @@ final class PlayerController: ObservableObject {
                 item.preferredPeakBitRate = 0
             }
         } else {
+            // 開始画質制限（デフォルトOFF）がONの時だけ、
             // 自動画質の開始直後は低めのvariantから始めて初回フレームを
             // 早くする（再生開始3秒後に上限を外す）。上限無しだと
             // 高ビットレートvariantの初回セグメント待ちが長くなる。
@@ -2335,15 +2452,17 @@ final class PlayerController: ObservableObject {
             // マスター→variant→初回セグメントが直列になるため、
             // 解像度も開始直後だけ480pまでに絞って初回セグメント
             // 自体を小さくする（実測: 解決0.63秒/準備完了1.55秒・直接）。
-            // ショート（sponsorBlockEnabled=false）は短く、画質が上がる前に終わる
-            // ため絞らない
-            if self.playbackStarted && !initial {
+            // ショート／Music（sponsorBlockEnabled=false）は短く、
+            // 画質が上がる前に終わるため解像度もビットレートも
+            // 絞らない。制限OFFでは最初から上限なし
+            if !Settings.startQualityCapEnabled
+                || !self.sponsorBlockEnabled
+                || (self.playbackStarted && !initial) {
                 item.preferredMaximumResolution = .zero
                 item.preferredPeakBitRate = 0
             } else {
-                item.preferredMaximumResolution = !self.sponsorBlockEnabled
-                    ? .zero
-                    : CGSize(width: 854, height: 480)
+                item.preferredMaximumResolution =
+                    CGSize(width: 854, height: 480)
                 item.preferredPeakBitRate = 1_500_000
             }
         }
@@ -2807,6 +2926,80 @@ final class PlayerController: ObservableObject {
         return String(format: "%.0f MB", bytes / 1_000_000)
     }
 
+    /// 統計表示用の再生経路。解決元は候補生成時に保持した
+    /// メタ情報を使い、直接／中継はattemptの指定だけでなく
+    /// VP9 HLS・AV1合成・HDR variant除外で強制的に
+    /// プロキシローダー経由になる場合も中継として出す。
+    /// HLS中継でもセグメント自体はAVPlayerが直接取得する
+    /// 現仕様のため、ここでの「中継」は既存の再生開始診断と
+    /// 同じくマニフェスト等の取得経路を指す
+    private var playbackRouteLabel: String? {
+        guard currentVideoID != nil else { return nil }
+        if currentFileURL != nil {
+            return Lf("%@→ローカル",
+                      currentAudioOnly
+                        ? L("Musicキャッシュ")
+                        : L("ダウンロード済み"))
+        }
+        guard let candidate = currentStreamCandidate else {
+            return isLoading ? L("解決中") : nil
+        }
+        let source: String
+        if let routeSource = candidate.routeSource {
+            let poLabel: String?
+            switch routeSource.contentPoTokenContext {
+            case .some(.guest):
+                poLabel = L("ゲストPO")
+            case .some(.cookie):
+                poLabel = "Cookie PO"
+            case nil:
+                poLabel = nil
+            }
+            if let poLabel {
+                source = "\(routeSource.clientName)"
+                    + "（\(routeSource.auth.label)／\(poLabel)）"
+            } else {
+                source = "\(routeSource.clientName)"
+                    + "（\(routeSource.auth.label)）"
+            }
+        } else {
+            source = L("解決元不明")
+        }
+        let format: String
+        if candidate.isVP9HLS {
+            format = Lf("VP9 HLS（%@）",
+                        candidate.vp9HLSHDR == true
+                            ? "HDR" : "SDR")
+        } else if let height = candidate.hdrHeight {
+            format = Lf("AV1合成（%@ %@p）",
+                        candidate.hdrLabel != nil
+                            ? "HDR" : "SDR",
+                        "\(height)")
+        } else {
+            switch candidate.streamKind {
+            case .some(.hls):
+                format = L("通常HLS")
+            case .some(.progressive):
+                format = L("プログレッシブ")
+            case .some(.audioOnly):
+                format = L("音声のみ")
+            case .some(.av1Composition):
+                format = L("AV1合成")
+            case .some(.adaptive):
+                format = "adaptive"
+            case nil:
+                format = candidate.audioOnlyFormat
+                    ? L("音声のみ") : L("形式不明")
+            }
+        }
+        let proxied = currentAttemptProxied
+            || candidate.isVP9HLS
+            || candidate.hdrHeight != nil
+            || excludesHDRVariants(candidate)
+        return "\(source) → \(format)・"
+            + (proxied ? L("中継") : L("直接"))
+    }
+
     /// 取得できる範囲の再生統計。表示中だけ1秒ごとに呼ばれる想定で、
     /// 常時監視はしない（負荷を増やさない）
     func playbackStats() -> [PlaybackStat] {
@@ -2837,6 +3030,7 @@ final class PlayerController: ObservableObject {
             state = L("一時停止")
         }
         add(L("状態"), state)
+        add(L("再生経路"), playbackRouteLabel)
         add(L("再生位置"), Format.timeLabel(currentTime)
             + (duration > 0 ? " / " + Format.timeLabel(duration) : ""))
         add(L("再生速度"), String(format: L("%g倍"), rate))
@@ -6666,22 +6860,25 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             totalBytes -= cached.data.count
         }
     }
-    /// URLSessionは全候補・全動画で1つを共有する。以前は候補ごとに
-    /// 新規セッションを作っており、接続プールが毎回空で
-    /// manifest/googlevideoへのDNS+TLSからやり直しになっていた
-    /// （初回再生が特に引っかかる要因と推定）。
+    /// プロキシ取得用セッションは全候補・全動画で1つを共有する。
+    /// 以前は候補ごとに新規セッションを作っており、接続プールが
+    /// 毎回空でmanifest/googlevideoへのDNS+TLSからやり直しに
+    /// なっていた（初回再生が特に引っかかる要因と推定）。
+    /// デリゲートが要るため通常取得用（AppNetwork.session）と
+    /// セッション自体は分けるが、設定は同じCookie自動処理
+    /// なし（AppNetwork.configuration）で、事前接続も
+    /// それぞれのプールへ効かせる
     private static let sessionDelegate = StreamProxyLoader()
     private static let session: URLSession = {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 6
         queue.underlyingQueue = StreamProxyLoader.queue
-        let configuration = URLSessionConfiguration.default
         // マニフェスト→variant→セグメントを並行に取れるよう接続数を確保
-        configuration.httpMaximumConnectionsPerHost = 6
-        configuration.timeoutIntervalForRequest = 20
-        return URLSession(configuration: configuration,
-                          delegate: StreamProxyLoader.sessionDelegate,
-                          delegateQueue: queue)
+        return AppNetwork.makeSession(
+            delegate: StreamProxyLoader.sessionDelegate,
+            delegateQueue: queue,
+            timeoutIntervalForRequest: 20,
+            httpMaximumConnectionsPerHost: 6)
     }()
 
     /// 起動時にmanifestホストへ事前接続しておく（DNS+TLSを先に済ませ、
@@ -6694,20 +6891,20 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         guard Date().timeIntervalSince(lastPreconnectAt) > 60 else { return }
         lastPreconnectAt = Date()
         if let url = URL(string: "https://manifest.googlevideo.com/") {
-            var request = URLRequest(url: url)
+            var request = AppNetwork.request(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 5
             session.dataTask(with: request).resume()
         }
         if manifestOnly { return }
         // playerリクエスト先（www.youtube.com）も事前接続する。
-        // URLSession.sharedの接続プールにDNS+TLS済み接続を残し、
+        // AppNetwork.sessionの接続プールにDNS+TLS済み接続を残し、
         // 初回タップ時の解決を往復1回分だけにする
         if let url = URL(string: "https://www.youtube.com/") {
-            var request = URLRequest(url: url)
+            var request = AppNetwork.request(url: url)
             request.httpMethod = "HEAD"
             request.timeoutInterval = 5
-            URLSession.shared.dataTask(with: request).resume()
+            AppNetwork.session.dataTask(with: request).resume()
         }
     }
 
@@ -6758,7 +6955,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // リダイレクトされず-12881になる（HDRオフ実機報告）
         if isHLSProxy,
            originalURL.pathExtension != "m3u8" {
-            var redirect = URLRequest(url: url)
+            var redirect = AppNetwork.request(url: url)
             redirect.setValue(userAgent,
                               forHTTPHeaderField: "User-Agent")
             loadingRequest.redirect = redirect
@@ -6807,7 +7004,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         loadingRequest: AVAssetResourceLoadingRequest, url: URL,
         cacheKey: String, userAgent: String, gvsPoToken: String?,
         loader: StreamProxyLoader?) {
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         // サムネイル等の通常取得より優先させる
         request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -7011,7 +7208,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             entry.gvsPoToken = token
             entry.url = appendingPoToken(entry.url, token: token)
         }
-        var request = URLRequest(url: entry.url)
+        var request = AppNetwork.request(url: entry.url)
         request.networkServiceType = .responsiveAV
         request.setValue(entry.userAgent,
                          forHTTPHeaderField: "User-Agent")
@@ -7395,7 +7592,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         guard responseCache[cacheKey] == nil,
               prefetchByKey[cacheKey] == nil,
               prefetches.count < maxPrefetchTasks else { return }
-        var request = URLRequest(
+        var request = AppNetwork.request(
             url: appendingPoToken(url, token: gvsPoToken))
         request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")

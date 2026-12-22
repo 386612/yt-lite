@@ -1246,13 +1246,11 @@ struct NotificationsView: View {
                 }
             }
             Spacer(minLength: 0)
-            AsyncImage(url: notification.thumbnailURL) { phase in
-                switch phase {
-                case .success(let image):
-                    image.resizable().aspectRatio(contentMode: .fill)
-                default:
-                    Rectangle().fill(YTColor.placeholder)
-                }
+            // AsyncImageは共有セッションでCookie自動処理を
+            // するため使わず、自前キャッシュ経由にする
+            ZStack {
+                Rectangle().fill(YTColor.placeholder)
+                CachedImage(url: notification.thumbnailURL, maxPixelSize: 480)
             }
             .frame(width: 86, height: 48)
             .clipped()
@@ -1339,6 +1337,8 @@ struct MyPageView: View {
     private var gradientCenterX = 48.0
     @AppStorage(Settings.myPageGradientCenterYKey)
     private var gradientCenterY = 49.0
+    @AppStorage(Settings.myPageGradientSaturationKey)
+    private var gradientSaturation = 1.0
 
     private let api = InnerTubeData()
 
@@ -1394,6 +1394,10 @@ struct MyPageView: View {
 
     private var gradientCenterYValue: CGFloat {
         CGFloat(gradientClamped(gradientCenterY, -100...300))
+    }
+
+    private var gradientSaturationValue: Double {
+        gradientClamped(gradientSaturation, 0...2)
     }
 
     private var appVersion: String {
@@ -1452,6 +1456,7 @@ struct MyPageView: View {
                             .frame(width: geo.size.width,
                                    height: gradientHeightValue)
                             .offset(y: -gradientTopOverflowValue)
+                            .saturation(gradientSaturationValue)
                         }
                         .allowsHitTesting(false)
                     }
@@ -1632,14 +1637,11 @@ struct MyPageView: View {
                         ForEach(historyPreview) { video in
                             VStack(alignment: .leading, spacing: 4) {
                                 ZStack(alignment: .bottomTrailing) {
-                                    AsyncImage(url: video.thumbnailURL) { phase in
-                                        switch phase {
-                                        case .success(let image):
-                                            image.resizable()
-                                                .aspectRatio(contentMode: .fill)
-                                        default:
-                                            Rectangle().fill(YTColor.placeholder)
-                                        }
+                                    // AsyncImageは共有セッションでCookie自動処理を
+                                    // するため使わず、自前キャッシュ経由にする
+                                    ZStack {
+                                        Rectangle().fill(YTColor.placeholder)
+                                        CachedImage(url: video.thumbnailURL, maxPixelSize: 480)
                                     }
                                     .frame(width: 160, height: 90)
                                     .clipped()
@@ -1747,13 +1749,11 @@ struct MyPageView: View {
         } label: {
             HStack(spacing: 14) {
                 ZStack(alignment: .bottomTrailing) {
-                    AsyncImage(url: playlist.thumbnailURL) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().aspectRatio(contentMode: .fill)
-                        default:
-                            Rectangle().fill(YTColor.placeholder)
-                        }
+                    // AsyncImageは共有セッションでCookie自動処理を
+                    // するため使わず、自前キャッシュ経由にする
+                    ZStack {
+                        Rectangle().fill(YTColor.placeholder)
+                        CachedImage(url: playlist.thumbnailURL, maxPixelSize: 480)
                     }
                     .frame(width: 86, height: 48)
                     .clipped()
@@ -1975,6 +1975,7 @@ struct SettingsSheetView: View {
 
     // 再生
     @State private var defaultQuality = Settings.defaultQualityHeight
+    @State private var startQualityCap = Settings.startQualityCapEnabled
     @State private var musicAudioQuality = Settings.musicAudioQualityKbps
     @State private var defaultRate = Settings.defaultRate
     @State private var autoplayNext = Settings.autoplayNext
@@ -2141,6 +2142,8 @@ struct SettingsSheetView: View {
     private var myPageGradientCenterX = 48.0
     @AppStorage(Settings.myPageGradientCenterYKey)
     private var myPageGradientCenterY = 49.0
+    @AppStorage(Settings.myPageGradientSaturationKey)
+    private var myPageGradientSaturation = 1.0
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
 
@@ -2181,6 +2184,9 @@ struct SettingsSheetView: View {
                 cookieText = cookies
                 cookieSaved = Settings.hasCookies
                 doneMessage = L("Cookieを取得して保存しました。")
+                if Settings.poTokenEnabled {
+                    PoTokenGenerator.shared.warmUp()
+                }
                 onChange()
             }
             .ytSheetBackground()
@@ -2446,6 +2452,10 @@ struct SettingsSheetView: View {
                     title: L("中心Y"),
                     value: $myPageGradientCenterY,
                     range: -100...300, step: 1)
+                OfficialTabBarValueRow(
+                    title: L("彩度"),
+                    value: $myPageGradientSaturation,
+                    range: 0...2, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（共通）"))
             } footer: {
@@ -2521,6 +2531,7 @@ struct SettingsSheetView: View {
         myPageGradientTopOverflow = 100
         myPageGradientCenterX = 48
         myPageGradientCenterY = 49
+        myPageGradientSaturation = 1.0
     }
 
     private var accountPage: some View {
@@ -2575,6 +2586,10 @@ struct SettingsSheetView: View {
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
             }
+            Toggle(LK("開始画質を480pに制限"), isOn: $startQualityCap)
+                .onChange(of: startQualityCap) { _, value in
+                    Settings.startQualityCapEnabled = value
+                }
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)
@@ -2972,7 +2987,7 @@ struct SettingsSheetView: View {
         } header: {
             Text(verbatim: L("診断"))
         } footer: {
-            Text(verbatim: L("通信量HUDは指で移動できる。端末全体の通信量のため、他アプリの通信も含まれる。"))
+            Text(verbatim: L("通信量HUDは指で移動できる。端末全体の通信量のため他アプリ分も混ざるが、加算はアプリ表示中とPiP／バックグラウンド再生中だけ。"))
         }
     }
 
@@ -3079,6 +3094,9 @@ struct SettingsSheetView: View {
                 Button(L("Cookieを保存")) {
                     Settings.cookies = cookieText
                     cookieSaved = Settings.hasCookies
+                    if Settings.poTokenEnabled {
+                        PoTokenGenerator.shared.warmUp()
+                    }
                     onChange()
                 }
                 .disabled(cookieText.trimmingCharacters(

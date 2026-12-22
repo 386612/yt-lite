@@ -79,6 +79,11 @@ struct YTLiteApp: App {
         // （メモリ16MB／ディスク128MB）。
         URLCache.shared = URLCache(memoryCapacity: 16 * 1024 * 1024,
                                    diskCapacity: 128 * 1024 * 1024)
+        // Cookie自動処理をしない共有セッションを用意し、
+        // 旧共有CookieストレージのYouTube/Google系Cookieを
+        // 最初の取得より前に消す（ゲストとアカウントの
+        // 結び付け防止。手動Cookieは消さない）
+        AppNetwork.prepare()
         // バックグラウンド再生用。Info.plist の UIBackgroundModes=audio と対。
         // 有効化（setActive）は再生開始時まで遅らせる。起動時に有効化すると
         // 他アプリで再生中の音楽を止めてしまうため。

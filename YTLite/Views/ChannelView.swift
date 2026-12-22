@@ -23,7 +23,14 @@ struct ChannelView: View {
 
     private let api = InnerTubeData()
     @State private var continuation: String?
+    /// 再生リストタブ専用の続きトークン待ち行列と、
+    /// 使用済みトークン（同じ続きを繰り返し辿らないため）
+    @State private var playlistContinuations: [String] = []
+    @State private var seenContinuationTokens: Set<String> = []
     @State private var isLoadingMore = false
+    /// タブ切替・再読み込みの世代。古い取得が後から
+    /// 届いて今のタブの一覧を上書きしないようにする
+    @State private var loadGeneration = 0
 
     var body: some View {
         ScrollView {
@@ -208,7 +215,18 @@ struct ChannelView: View {
                 .padding(.vertical, 40)
         } else if selectedTab == .playlists {
             if playlists.isEmpty {
-                emptyText(L("再生リストがありません"))
+                if playlistContinuations.isEmpty {
+                    emptyText(L("再生リストがありません"))
+                } else {
+                    // 初回ページに項目が無く続きだけある形。
+                    // 空表示で止めず続きを取りに行く
+                    ProgressView().tint(YTColor.primaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                        .onAppear {
+                            Task { await loadMore() }
+                        }
+                }
             } else {
                 LazyVStack(spacing: 14) {
                     ForEach(playlists) { playlist in
@@ -219,6 +237,15 @@ struct ChannelView: View {
                                                       title: playlist.title,
                                                       removable: false))
                             }
+                            .onAppear {
+                                if playlist.id == playlists.last?.id {
+                                    Task { await loadMore() }
+                                }
+                            }
+                    }
+                    if isLoadingMore {
+                        ProgressView().tint(YTColor.primaryText)
+                            .padding(.vertical, 12)
                     }
                 }
                 .padding(.horizontal, 12)
@@ -315,9 +342,14 @@ struct ChannelView: View {
             errorMessage = L("チャンネル情報を取得できませんでした。")
             return
         }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
         continuation = nil
+        playlistContinuations = []
+        seenContinuationTokens = []
         do {
             let page: ChannelPage
             if tab == .videos && channel == nil {
@@ -326,6 +358,9 @@ struct ChannelView: View {
             } else {
                 page = try await api.channel(id: channelID, tab: tab)
             }
+            // タブ切替等で新しい取得が始まっていたら、
+            // 古い応答で今の表示を上書きしない
+            guard generation == loadGeneration else { return }
             let isInitial = channel == nil
             if let fetched = page.channel {
                 channel = fetched
@@ -357,28 +392,118 @@ struct ChannelView: View {
             videos = page.videos
             playlists = page.playlists
             continuation = page.continuation
+            playlistContinuations = page.playlistContinuations
             if channel == nil {
                 errorMessage = L("チャンネル情報を取得できませんでした。")
             }
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        isLoading = false
+        if generation == loadGeneration {
+            isLoading = false
+        }
     }
 
     private func loadMore() async {
-        guard let token = continuation, !isLoadingMore, !isLoading else { return }
+        guard !isLoadingMore, !isLoading else { return }
+        let tab = selectedTab
+        let generation = loadGeneration
+        if tab == .playlists {
+            guard !playlistContinuations.isEmpty else { return }
+        } else {
+            guard continuation != nil else { return }
+        }
         isLoadingMore = true
-        if let page = try? await api.channel(id: channelID, tab: selectedTab,
-                                             continuation: token) {
-            let known = Set(videos.map(\.id))
-            videos += page.videos.filter { !known.contains($0.id) }
-            continuation = page.continuation
+        defer {
+            // タブ切替後の新しい取得が所有する表示状態を、
+            // 古い追加読み込みの終了で戻さない
+            if generation == loadGeneration {
+                isLoadingMore = false
+            }
+        }
+        // 新規追加が無いページが続いても末尾表示で止まらない
+        // よう、次のトークンまで最大5ページ辿る。失敗・
+        // トークン繰り返しでは続きを止める
+        for _ in 0..<5 {
+            guard generation == loadGeneration,
+                  tab == selectedTab else { return }
+            let token: String
+            if tab == .playlists {
+                guard !playlistContinuations.isEmpty else {
+                    return
+                }
+                token = playlistContinuations.removeFirst()
+            } else {
+                guard let current = continuation else { return }
+                token = current
+                continuation = nil
+            }
+            guard seenContinuationTokens.insert(token).inserted
+            else {
+                if tab == .playlists {
+                    playlistContinuations = []
+                }
+                return
+            }
+            guard let page = try? await api.channel(
+                id: channelID, tab: tab, continuation: token)
+            else {
+                if tab == .playlists {
+                    playlistContinuations = []
+                }
+                return
+            }
+            guard generation == loadGeneration,
+                  tab == selectedTab else { return }
+            if tab == .playlists {
+                var added = 0
+                for item in page.playlists {
+                    if let index = playlists.firstIndex(
+                        where: { $0.id == item.id }) {
+                        if playlists[index].title.isEmpty
+                            || playlists[index].title
+                                == L("再生リスト"),
+                           !item.title.isEmpty,
+                           item.title != L("再生リスト") {
+                            playlists[index].title = item.title
+                        }
+                        if playlists[index].videoCountText == nil {
+                            playlists[index].videoCountText =
+                                item.videoCountText
+                        }
+                        if playlists[index].thumbnailURL == nil {
+                            playlists[index].thumbnailURL =
+                                item.thumbnailURL
+                        }
+                    } else {
+                        playlists.append(item)
+                        added += 1
+                    }
+                }
+                for next in page.playlistContinuations
+                where !seenContinuationTokens.contains(next)
+                    && !playlistContinuations.contains(next) {
+                    playlistContinuations.append(next)
+                }
+                if added > 0 { return }
+            } else {
+                let known = Set(videos.map(\.id))
+                let fresh = page.videos.filter {
+                    !known.contains($0.id)
+                }
+                videos += fresh
+                continuation = page.continuation
+                if !fresh.isEmpty { return }
+            }
+        }
+        // 上限まで辿って新規追加が無ければ続きを止める
+        if tab == .playlists {
+            playlistContinuations = []
         } else {
             continuation = nil
         }
-        isLoadingMore = false
     }
 }
 
@@ -389,13 +514,11 @@ struct PlaylistRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
-                AsyncImage(url: playlist.thumbnailURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().aspectRatio(contentMode: .fill)
-                    default:
-                        Rectangle().fill(YTColor.placeholder)
-                    }
+                // AsyncImageは共有セッションでCookie自動処理を
+                // するため使わず、自前キャッシュ経由にする
+                ZStack {
+                    Rectangle().fill(YTColor.placeholder)
+                    CachedImage(url: playlist.thumbnailURL, maxPixelSize: 480)
                 }
                 .frame(width: 160, height: 90)
                 .clipped()

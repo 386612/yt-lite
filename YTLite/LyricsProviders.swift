@@ -157,14 +157,14 @@ extension MusicAPI {
         // raceで確定して取り消された後に、候補ループが
         // 次のリクエストを出さないようにする
         guard !Task.isCancelled else { return nil }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.timeoutInterval = timeout
         request.setValue(lyricsUserAgent,
                          forHTTPHeaderField: "User-Agent")
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        guard let (data, response) = try? await URLSession.shared
+        guard let (data, response) = try? await AppNetwork.session
                 .data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200, !data.isEmpty

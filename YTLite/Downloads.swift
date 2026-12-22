@@ -22,6 +22,9 @@ final class DownloadManager: ObservableObject {
         var videoID: String
         var candidates: [InnerTube.StreamCandidate]
         var adaptive: InnerTube.AdaptiveDownload?
+        /// bot判定で他候補を試さず止めたか。実行時に候補取得が
+        /// 失敗しても、adaptive取得でplayerを叩き直さないため保持する
+        var botStopped: Bool
         var qualityLabel: String?
         var estimatedBytes: Int64?
         var freeBytes: Int64?
@@ -109,21 +112,28 @@ final class DownloadManager: ObservableObject {
             return nil
         }
         let preferHigh = Settings.downloadQuality == "high"
-        let candidates = await InnerTube.progressiveCandidates(
-            videoID: video.id, preferHigh: preferHigh)
+        // ユーザー操作で始めた取得。bot判定後に他候補へ
+        // 進む前は確認を出す
+        let fetched = await InnerTube.progressiveCandidates(
+            videoID: video.id, preferHigh: preferHigh,
+            interactive: true)
+        let candidates = fetched.candidates
         var adaptive: InnerTube.AdaptiveDownload? = nil
-        if candidates.isEmpty {
+        if candidates.isEmpty, !fetched.botStopped {
             adaptive = await InnerTube.adaptiveDownloadCandidate(
                 videoID: video.id, preferHigh: preferHigh)
         }
         guard !candidates.isEmpty || adaptive != nil else {
-            lastError = L("ダウンロード可能な形式が見つかりませんでした。")
+            lastError = fetched.botStopped
+                ? L("bot判定のため、他の候補は試していません。")
+                : L("ダウンロード可能な形式が見つかりませんでした。")
             return nil
         }
         return Plan(
             videoID: video.id,
             candidates: candidates,
             adaptive: adaptive,
+            botStopped: fetched.botStopped,
             qualityLabel: candidates.first?.qualityLabel
                 ?? adaptive?.qualityLabel,
             estimatedBytes: candidates.first?.estimatedBytes
@@ -152,11 +162,15 @@ final class DownloadManager: ObservableObject {
         // プログレッシブ候補を順に試す。以前は1本目（WEB Cookie候補）が
         // 403だと即失敗していた。確認表示で取得済みの候補があれば使う。
         let candidates: [InnerTube.StreamCandidate]
+        var botStopped = plan?.botStopped ?? false
         if let plan {
             candidates = plan.candidates
         } else {
-            candidates = await InnerTube.progressiveCandidates(
-                videoID: video.id, preferHigh: preferHigh)
+            let fetched = await InnerTube.progressiveCandidates(
+                videoID: video.id, preferHigh: preferHigh,
+                interactive: true)
+            candidates = fetched.candidates
+            botStopped = fetched.botStopped
         }
         for candidate in candidates {
             let result = await fetchFile(candidate, to: destination)
@@ -164,9 +178,10 @@ final class DownloadManager: ObservableObject {
             if let status = result.status { lastStatus = status }
         }
 
-        // 全滅したらVISIONOSの映像+音声を別々に取って合成する
+        // 全滅したらVISIONOSの映像+音声を別々に取って合成する。
+        // bot判定で止めた場合は追加のplayerリクエストを出さない
         var adaptive = plan?.adaptive
-        if !saved, adaptive == nil {
+        if !saved, adaptive == nil, !botStopped {
             adaptive = await InnerTube.adaptiveDownloadCandidate(
                 videoID: video.id, preferHigh: preferHigh)
         }
@@ -196,6 +211,8 @@ final class DownloadManager: ObservableObject {
         guard saved else {
             if let lastStatus {
                 lastError = Lf("ダウンロードに失敗しました (HTTP %@)。", "\(lastStatus)")
+            } else if botStopped {
+                lastError = L("bot判定のため、他の候補は試していません。")
             } else if candidates.isEmpty {
                 lastError = L("ダウンロード可能な形式が見つかりませんでした。")
             } else {
@@ -218,11 +235,11 @@ final class DownloadManager: ObservableObject {
         -> (ok: Bool, status: Int?) {
         let url = StreamProxyLoader.appendingPoToken(
             candidate.url, token: candidate.gvsPoToken)
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.setValue(candidate.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("bytes=0-", forHTTPHeaderField: "Range")
         do {
-            let (tempURL, response) = try await URLSession.shared
+            let (tempURL, response) = try await AppNetwork.session
                 .download(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
             if let status, status >= 400 {

@@ -135,6 +135,11 @@ final class MusicNowPlayingState: ObservableObject {
 /// シート・トースト・スリープタイマー等、オーバーレイ側の状態
 final class MusicChromeState: ObservableObject {
     @Published var showSettings: Bool = false
+    /// 設定シートを開いた時点のログイン状態。閉じた時に
+    /// 比べて、変わっていた時だけホーム／ライブラリを
+    /// 取り直す（クイックピック等を設定開閉のたびに
+    /// 更新しないため）。表示には使わないので購読対象外
+    var settingsLoginScope: String?
     @Published var showQueue: Bool = false
     @Published var saveTarget: VideoItem?
     @Published var toast: String?
@@ -416,6 +421,10 @@ final class MusicState {
     var showSettings: Bool {
         get { chrome.showSettings }
         set { chrome.showSettings = newValue }
+    }
+    var settingsLoginScope: String? {
+        get { chrome.settingsLoginScope }
+        set { chrome.settingsLoginScope = newValue }
     }
     var showQueue: Bool {
         get { chrome.showQueue }
@@ -1051,6 +1060,10 @@ private struct MusicViewContent: View {
         get { state.showSettings }
         nonmutating set { state.showSettings = newValue }
     }
+    private var settingsLoginScope: String? {
+        get { state.settingsLoginScope }
+        nonmutating set { state.settingsLoginScope = newValue }
+    }
     private var showQueue: Bool {
         get { state.showQueue }
         nonmutating set { state.showQueue = newValue }
@@ -1442,8 +1455,12 @@ private struct MusicViewContent: View {
         .sheet(isPresented: Binding(
             get: { showSettings },
             set: { showSettings = $0 }), onDismiss: {
-            // 設定でログイン状態が変わっている可能性があるため、
-            // 個人向け表示へ切り替わるよう再取得する
+            // 設定を開いた時からログイン状態が変わった時だけ
+            // 個人向け表示を取り直す。変わっていなければ
+            // クイックピック等の棚をそのまま残す
+            let scopeAtOpen = settingsLoginScope
+            settingsLoginScope = nil
+            guard scopeAtOpen != Auth.loginScope else { return }
             Task {
                 await loadHome()
                 await loadLibrary()
@@ -1632,6 +1649,9 @@ private struct MusicViewContent: View {
             }
             // 旧「YTLiteへ」の場所に歯車（設定）
             Button {
+                // 閉じた時にログイン変更があったか比べるため、
+                // 開く直前のログイン状態を覚えておく
+                settingsLoginScope = Auth.loginScope
                 showSettings = true
             } label: {
                 Image(systemName: "gearshape")
@@ -6277,11 +6297,11 @@ struct MusicAPI {
         }
         components?.queryItems = query
         guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.timeoutInterval = 12
         request.setValue("YTLite/0.4.0 (https://github.com/386612/yt-lite)",
                          forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared
+        guard let (data, response) = try? await AppNetwork.session
                 .data(for: request),
               let http = response as? HTTPURLResponse,
               http.statusCode == 200,
@@ -6546,12 +6566,56 @@ struct MusicAPI {
     /// 取れない空と区別する）。ライブラリの非表示判定用に
     /// ゲスト再試行はせず、Cookie認証の結果だけを使う
     /// （無効Cookieでゲスト取得になると非公開プレイリスト
-    /// が空に見えて誤って非表示になるため）
+    /// が空に見えて誤って非表示になるため）。
+    /// 初回ページで曲が取れずcontinuationだけある形では、
+    /// 続きを辿ってから空判定する（初回分だけで「曲なし」
+    /// と決めて表示すべきプレイリストを隠さないため）。
+    /// 続きの取得に失敗した場合や上限まで辿っても続きが
+    /// 残る場合は、空と断定せず nil を返す
     func tracksOptional(browseID: String) async -> [MusicItem]? {
-        guard let json = try? await performPost(
-            "browse", body: ["browseId": browseID],
-            authenticated: true) else { return nil }
-        return Self.trackItems(in: json)
+        var body: [String: Any] = ["browseId": browseID]
+        var seenTokens = Set<String>()
+        for _ in 0..<5 {
+            guard let json = try? await performPost(
+                "browse", body: body,
+                authenticated: true) else { return nil }
+            let tracks = Self.trackItems(in: json)
+            if !tracks.isEmpty { return tracks }
+            guard let token = Self.mainShelfContinuation(in: json)
+            else { return [] }
+            guard seenTokens.insert(token).inserted else {
+                return nil
+            }
+            body = ["continuation": token]
+        }
+        return nil
+    }
+
+    /// 本体の棚（trackItemsが見る棚）の中にある
+    /// continuationトークン。おすすめ等の後続棚の続きを
+    /// プレイリスト本体の続きとして辿らない
+    private static func mainShelfContinuation(
+        in json: [String: Any]) -> String? {
+        func token(in node: Any?) -> String? {
+            var found: String?
+            walk(node) { dict in
+                guard found == nil else { return }
+                if let item = dict["continuationItemRenderer"]
+                    as? [String: Any],
+                   let endpoint = item["continuationEndpoint"]
+                    as? [String: Any],
+                   let command = endpoint["continuationCommand"]
+                    as? [String: Any],
+                   let value = command["token"] as? String {
+                    found = value
+                }
+            }
+            return found
+        }
+        if let contents = mainShelfContents(in: json) {
+            return token(in: contents)
+        }
+        return token(in: json)
     }
 
     private static func trackItems(
@@ -6822,15 +6886,22 @@ struct MusicAPI {
             "clientVersion": Self.clientVersion,
             "hl": "ja", "gl": "JP",
         ]
-        // 公式WEB_REMIXは認証時もvisitorDataを併送する。
-        // ゲストでもフィードの一貫性のため付ける
-        if !Settings.visitorData.isEmpty {
-            client["visitorData"] = Settings.visitorData
+        // visitorDataは実際に認証が付くかで文脈を分ける。
+        // 認証優先で失敗してゲスト再試行する場合はゲスト用。
+        // Cookie保存済みでもSAPISIDが無ければゲスト扱い。
+        // アカウント用が無い場合の取得は、実際にアカウント
+        // 経路を使うここでのみ行う
+        let authApplied = authenticated && Auth.hasCookieAuth
+        let visitorData = authApplied
+            ? await InnerTube.ensureVisitorData(account: true)
+            : Settings.guestVisitorData
+        if !visitorData.isEmpty {
+            client["visitorData"] = visitorData
         }
         var payload = body
         payload["context"] = ["client": client,
                               "user": ["lockedSafetyMode": false]]
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json",
                          forHTTPHeaderField: "Content-Type")
@@ -6854,7 +6925,7 @@ struct MusicAPI {
                          forHTTPHeaderField: "Origin")
         request.setValue("https://music.youtube.com/",
                          forHTTPHeaderField: "Referer")
-        if authenticated {
+        if authApplied {
             // 個人向け取得。SAPISIDHASHは接続先originで作る
             Auth.applyCookie(to: &request,
                              origin: "https://music.youtube.com")
@@ -6864,7 +6935,7 @@ struct MusicAPI {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await AppNetwork.session.data(for: request)
         } catch {
             throw InnerTubeData.APIError.network(error.localizedDescription)
         }
@@ -6874,13 +6945,12 @@ struct MusicAPI {
             throw InnerTubeData.APIError.http(http.statusCode, nil)
         }
         guard let json else { throw InnerTubeData.APIError.badResponse }
-        // visitorDataは最初に取得した1つを使い続ける
-        // （InnerTubeData側と同じ方針）
-        if Settings.visitorData.isEmpty,
-           let visitor = (json["responseContext"]
-               as? [String: Any])?["visitorData"] as? String,
-           !visitor.isEmpty {
-            Settings.visitorData = visitor
+        // 応答のvisitorDataは取得文脈に一致する側だけへ、
+        // 空の場合のみ保存する（InnerTubeData側と同じ方針）
+        if let visitor = (json["responseContext"]
+            as? [String: Any])?["visitorData"] as? String {
+            Settings.storeVisitorDataIfEmpty(
+                visitor, account: authApplied)
         }
         return json
     }

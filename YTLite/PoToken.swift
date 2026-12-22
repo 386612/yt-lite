@@ -1,54 +1,62 @@
 import Foundation
 import UIKit
 import WebKit
+import CryptoKit
 
 /// PO Token（Proof of Origin Token）生成。
-/// ゲスト経路がbot判定（LOGIN_REQUIRED）された時の最終手段。
 /// 隠しWKWebView（youtube.comオリジン）の中でBotGuardを実行し、
 /// integrity tokenを取得してセッション／コンテンツ束縛トークンを発行する。
 /// フローはVMで実測検証済み（2026-12-14）:
 ///   POST youtube.com/api/jnn/v1/Create [requestKey] → BotGuard VM実行
 ///   → snapshot → POST /api/jnn/v1/GenerateIT → integrity token
 ///   → minter(identifier) でトークン発行（integrity tokenは約12時間有効）
+///
+/// 生成文脈はゲストとCookieログインで分ける。WEB＋Cookieの
+/// playerリクエストへ、未ログインWebViewで発行したトークンを
+/// 付けるとセッションが食い違うため、Cookie候補用は保存済み
+/// Cookieを入れたWebViewでBotGuard（Create/GenerateIT）を実行し、
+/// ログイン状態に紐づいたトークンを使う。VISIONOSゲスト用は
+/// 従来通りCookie無しのWebViewで発行する。
+
+/// PO Token生成WebViewと、そのトークンを使うVISIONOS／WEB
+/// player・CDN取得で共有するUser-Agent。生成環境と使用側で
+/// UAが食い違わないよう、文字列はここだけで定義する。
+enum PoTokenBrowserEnvironment {
+    static let userAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+}
+
 @MainActor
-final class PoTokenGenerator: NSObject, WKNavigationDelegate {
+final class PoTokenGenerator {
     static let shared = PoTokenGenerator()
+
+    /// トークンを発行するWebViewのログイン状態。
+    /// 候補の認証方式と必ず揃える（ゲスト候補へCookie文脈の
+    /// トークン、Cookie候補へゲスト文脈のトークンを付けない）
+    enum Context {
+        case guest
+        case cookie
+    }
 
     struct MintResult {
         var token: String? = nil
         var diagnostic: String = ""
     }
 
-    private var webView: WKWebView?
-    private var loadContinuation: CheckedContinuation<Bool, Never>?
-    private var minting = false
-    /// 発行中のタスク。呼び出し側が短時間で諦めても
-    /// BotGuard初期化自体は裏で続け、完了したら
-    /// キャッシュへ入れる（次の再生・HDR取得で使う）。
-    /// 以前は1秒タイムアウトで呼び出しを打ち切り、
-    /// さらに5分間発行自体を抑制していたため、初回再生で
-    /// GVS PO Tokenがほぼ付かず、HDR／2160pの取得が
-    /// 先頭約60秒分を超えた所で403になってSDRへ
-    /// 落ちる形になっていた
-    private var mintTask: Task<String?, Never>? = nil
-    private var lastLoadError = ""
-    /// 発行済みトークンのキャッシュ（identifier別）。
-    /// GVS用セッション束縛トークンは同じvisitorDataで再利用できるため、
-    /// 動画ごとに発行し直して再生開始を待たせない
-    private var tokenCache: [String: (token: String, expires: Date)] = [:]
-    /// 生成失敗後の抑制期限。失敗し続けている環境で動画を開くたび
-    /// タイムアウトまで待つと再生開始が毎回数秒遅れるため、
-    /// 一度失敗したらしばらく生成自体を試みない（詳細診断経路は除く）
-    private var mintSuppressedUntil = Date.distantPast
+    private let guestSession = Session(context: .guest)
+    private let cookieSession = Session(context: .cookie)
 
-    private override init() { super.init() }
+    private init() {}
 
+    private func session(for context: Context) -> Session {
+        context == .cookie ? cookieSession : guestSession
+    }
 
-    /// 起動時にWebViewだけ用意しておく（最初のmintを速くする）。
-    /// BotGuard実行（Create/GenerateIT）は最初のmintまで遅らせる。
+    /// WebViewだけ用意しておく（最初のmintを速くする）。
+    /// BotGuard初期化（Create/GenerateIT）までバックグラウンドで
+    /// 済ませる。Cookie文脈はアカウント汚染を減らすため
+    /// 温めず、WEB＋Cookie候補を実際に使う時点でのみ発行する
     func warmUp() {
-        // WebView用意だけでなくBotGuard初期化（Create/GenerateIT）まで
-        // バックグラウンドで済ませる。初回mintが再生開始を数秒止めるため
         Task {
             _ = await mintQuick(identifier: "warmup",
                                 timeoutSeconds: 25)
@@ -57,10 +65,9 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
 
     /// 発行済みキャッシュだけを返す（待たない）。
     /// HLS再生開始をトークン発行待ちで止めないための確認用
-    func cachedToken(identifier: String) -> String? {
-        guard let cached = tokenCache[identifier],
-              cached.expires > Date() else { return nil }
-        return cached.token
+    func cachedToken(identifier: String,
+                     context: Context = .guest) -> String? {
+        session(for: context).cachedToken(identifier: identifier)
     }
 
     /// 通常再生用: timeoutSecondsまで待って発行する。
@@ -69,233 +76,483 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
     /// だけで5分間抑制し、HDR取得が403になる形を避ける）。
     /// minter初期化済みならローカル発行で高速。
     func mintQuick(identifier: String,
-                   timeoutSeconds: TimeInterval = 1) async -> String? {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while !Task.isCancelled {
-            if let token = cachedToken(identifier: identifier) {
-                return token
-            }
-            // 生成失敗が続いている間は即座に諦める
-            // （再生開始を止めない）
-            guard Date() >= mintSuppressedUntil else { return nil }
-            if mintTask == nil, !minting {
-                minting = true
-                mintTask = Task { [weak self] in
-                    guard let self else { return nil }
-                    let result = await self.mintOnce(
-                        identifier: identifier, kind: "束縛",
-                        timeoutSeconds: 25)
-                    if let token = result.token, !token.isEmpty {
-                        self.tokenCache[identifier] = (
-                            token,
-                            Date().addingTimeInterval(20 * 60))
-                    } else {
-                        self.mintSuppressedUntil =
-                            Date().addingTimeInterval(5 * 60)
-                    }
-                    self.minting = false
-                    self.mintTask = nil
-                    return result.token
-                }
-            }
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 { return nil }
-            // 他のidentifierの発行が終わったら、自分の分を
-            // 改めて発行する（minter初期化済みなら高速）
-            do {
-                try await Task.sleep(
-                    nanoseconds: UInt64(min(remaining, 0.05)
-                                        * 1_000_000_000))
-            } catch {
-                // 呼び出し側の取消しでは待ちだけ止める。
-                // 発行本体（mintTask）は裏で続け、完了したら
-                // キャッシュへ入る
-                return nil
-            }
-        }
-        return nil
+                   timeoutSeconds: TimeInterval = 1,
+                   context: Context = .guest) async -> String? {
+        await session(for: context).mintQuick(
+            identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
     /// 失敗理由まで返す版。実機では生成失敗と「生成できたがbot判定が
     /// 解けない」を切り分ける必要があるため、理由を診断文へ出す。
-    func mintDetailed(identifier: String, kind: String) async -> MintResult {
-        // 同時発行は直列化（WebViewは1つ）
-        while minting {
-            if Task.isCancelled {
-                return MintResult(diagnostic: "キャンセル")
-            }
-            do {
-                try await Task.sleep(nanoseconds: 200_000_000)
-            } catch {
-                return MintResult(diagnostic: "キャンセル")
-            }
-        }
-        if Task.isCancelled {
-            return MintResult(diagnostic: "キャンセル")
-        }
-        minting = true
-        defer { minting = false }
-
-        var failures: [String] = []
-        // 初回失敗時はWebViewを作り直して1回だけ再試行する
-        // （隠しWebViewの初期化失敗・BotGuard側の一時失敗対策）。
-        for attempt in 1...2 {
-            let result = await mintOnce(identifier: identifier, kind: kind)
-            if Task.isCancelled {
-                return MintResult(diagnostic: "キャンセル")
-            }
-            if let token = result.token, !token.isEmpty {
-                tokenCache[identifier] = (
-                    token, Date().addingTimeInterval(20 * 60))
-                let retry = attempt > 1 ? "（再試行で成功）" : ""
-                return MintResult(
-                    token: token,
-                    diagnostic: "\(kind)生成成功 len=\(token.count)\(retry)")
-            }
-            failures.append("\(attempt)回目: \(result.diagnostic)")
-            resetWebView()
-        }
-        return MintResult(
-            diagnostic: "\(kind)生成失敗（" + failures.joined(separator: " / ") + "）")
+    func mintDetailed(identifier: String, kind: String,
+                      context: Context = .guest) async -> MintResult {
+        await session(for: context).mintDetailed(
+            identifier: identifier, kind: kind)
     }
 
-    private func mintOnce(identifier: String, kind: String, timeoutSeconds: UInt64 = 25) async -> MintResult {
-        guard await ensureWebView() else {
-            return MintResult(diagnostic: lastLoadError.isEmpty
-                ? "WebView初期化失敗" : "WebView初期化失敗: \(lastLoadError)")
+    /// 文脈1つ分のWebView・minter・トークンキャッシュ。
+    /// ゲストとCookieでWebViewを共有すると、Cookieを入れた
+    /// 時点からゲスト用トークンまでログイン状態に紐づいて
+    /// しまうため、完全に分離する
+    @MainActor
+    private final class Session: NSObject, WKNavigationDelegate {
+        let context: Context
+
+        private var webView: WKWebView?
+        private var loadContinuation: CheckedContinuation<Bool, Never>?
+        private var loadGeneration = 0
+        private var minting = false
+        /// 発行中のタスク。呼び出し側が短時間で諦めても
+        /// BotGuard初期化自体は裏で続け、完了したら
+        /// キャッシュへ入れる（次の再生・HDR取得で使う）。
+        /// 以前は1秒タイムアウトで呼び出しを打ち切り、
+        /// さらに5分間発行自体を抑制していたため、初回再生で
+        /// GVS PO Tokenがほぼ付かず、HDR／2160pの取得が
+        /// 先頭約60秒分を超えた所で403になってSDRへ
+        /// 落ちる形になっていた
+        private var mintTask: Task<String?, Never>? = nil
+        private var lastLoadError = ""
+        /// 発行済みトークンのキャッシュ（identifier別）。
+        /// GVS用セッション束縛トークンは文脈ごとのvisitorDataで
+        /// 再利用できるため、
+        /// 動画ごとに発行し直して再生開始を待たせない
+        private var tokenCache: [String: (token: String, expires: Date)] = [:]
+        /// 生成失敗後の抑制期限。失敗し続けている環境で動画を開くたび
+        /// タイムアウトまで待つと再生開始が毎回数秒遅れるため、
+        /// 一度失敗したらしばらく生成自体を試みない（詳細診断経路は除く）
+        private var mintSuppressedUntil = Date.distantPast
+        /// Cookie文脈でWebViewへ入れたCookie文字列の指紋。
+        /// ログイン／ログアウト／アカウント切替で変わったら
+        /// WebView・minter・キャッシュを捨て、旧アカウントに
+        /// 紐づいたトークンを新しいCookie候補へ付けない。
+        /// 認証情報そのものは保持しない
+        private var cookieScope: String? = nil
+        /// Cookie変更で無効化するたびに進む世代。旧Cookieで
+        /// 発行中だったタスクが完了しても、新しい文脈の
+        /// キャッシュ・抑制・発行中フラグへ触らせない
+        private var generation = 0
+
+        init(context: Context) {
+            self.context = context
+            super.init()
         }
-        guard let webView else {
-            return MintResult(diagnostic: "WebView無し")
+
+        /// 現在のCookieで発行できる状態か確認し、変わって
+        /// いれば旧文脈を捨てる。ゲスト文脈は常に使える
+        @discardableResult
+        private func prepareForUse() -> Bool {
+            guard context == .cookie else { return true }
+            let scope = Self.fingerprint(Settings.cookies)
+            if cookieScope != scope {
+                invalidate()
+                cookieScope = scope
+            }
+            return Self.hasSAPISID(in: Settings.cookies)
         }
-        do {
-            let result = try await withThrowingTaskGroup(of: Any?.self) { group in
-                group.addTask { @MainActor in
-                    try await webView.callAsyncJavaScript(
-                        "return await __poMint(identifier);",
-                        arguments: ["identifier": identifier],
-                        in: nil, contentWorld: .page)
+
+        private func invalidate() {
+            generation += 1
+            resetWebView()
+            tokenCache.removeAll()
+            mintSuppressedUntil = .distantPast
+            minting = false
+            mintTask = nil
+        }
+
+        func cachedToken(identifier: String) -> String? {
+            guard prepareForUse(),
+                  let cached = tokenCache[identifier],
+                  cached.expires > Date() else { return nil }
+            return cached.token
+        }
+
+        func mintQuick(identifier: String,
+                       timeoutSeconds: TimeInterval) async -> String? {
+            guard prepareForUse() else { return nil }
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            while !Task.isCancelled {
+                if let token = cachedToken(identifier: identifier) {
+                    return token
                 }
-                group.addTask {
-                    try await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
-                    throw CancellationError()
+                // 生成失敗が続いている間は即座に諦める
+                // （再生開始を止めない）
+                guard Date() >= mintSuppressedUntil else { return nil }
+                if mintTask == nil, !minting {
+                    minting = true
+                    let taskGeneration = generation
+                    mintTask = Task { [weak self] in
+                        guard let self else { return nil }
+                        let result = await self.mintOnce(
+                            identifier: identifier, kind: "束縛",
+                            timeoutSeconds: 25)
+                        // 発行中にCookieが変わっていたら、旧文脈の
+                        // 結果を新しい文脈へ入れない
+                        guard self.generation == taskGeneration else {
+                            return nil
+                        }
+                        if let token = result.token, !token.isEmpty {
+                            self.tokenCache[identifier] = (
+                                token,
+                                Date().addingTimeInterval(20 * 60))
+                        } else {
+                            self.mintSuppressedUntil =
+                                Date().addingTimeInterval(5 * 60)
+                        }
+                        self.minting = false
+                        self.mintTask = nil
+                        return result.token
+                    }
                 }
-                let value = try await group.next() ?? nil
-                group.cancelAll()
-                return value
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 { return nil }
+                // 他のidentifierの発行が終わったら、自分の分を
+                // 改めて発行する（minter初期化済みなら高速）
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(min(remaining, 0.05)
+                                            * 1_000_000_000))
+                } catch {
+                    // 呼び出し側の取消しでは待ちだけ止める。
+                    // 発行本体（mintTask）は裏で続け、完了したら
+                    // キャッシュへ入る
+                    return nil
+                }
             }
-            // JS側は {ok, token, stage, error} のJSON文字列を返す
-            guard let text = result as? String,
-                  let data = text.data(using: .utf8),
-                  let json = (try? JSONSerialization.jsonObject(with: data))
-                    as? [String: Any] else {
-                return MintResult(
-                    diagnostic: "JS応答が不正（\(String(describing: result))）")
+            return nil
+        }
+
+        func mintDetailed(identifier: String,
+                          kind: String) async -> MintResult {
+            guard prepareForUse() else {
+                return MintResult(diagnostic: "Cookie無し")
             }
-            if (json["ok"] as? Bool) == true,
-               let token = json["token"] as? String, !token.isEmpty {
-                return MintResult(token: token, diagnostic: "生成成功")
+            // 同時発行は直列化（文脈ごとにWebViewは1つ）
+            while minting {
+                if Task.isCancelled {
+                    return MintResult(diagnostic: "キャンセル")
+                }
+                do {
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                } catch {
+                    return MintResult(diagnostic: "キャンセル")
+                }
             }
-            let stage = (json["stage"] as? String) ?? "不明"
-            let error = (json["error"] as? String) ?? "詳細無し"
-            return MintResult(diagnostic: "\(stage)で失敗: \(error)")
-        } catch is CancellationError {
-            return MintResult(diagnostic: "\(timeoutSeconds)秒タイムアウト")
-        } catch {
-            let nsError = error as NSError
-            var message = nsError.localizedDescription
-            if let jsMessage = nsError.userInfo["WKJavaScriptExceptionMessage"]
-                as? String, !jsMessage.isEmpty {
-                message = jsMessage
+            if Task.isCancelled {
+                return MintResult(diagnostic: "キャンセル")
+            }
+            // 待っている間にCookieが変わっていたら旧文脈の
+            // トークンを発行しない
+            guard prepareForUse() else {
+                return MintResult(diagnostic: "Cookie無し")
+            }
+            minting = true
+            let taskGeneration = generation
+            defer {
+                if generation == taskGeneration {
+                    minting = false
+                }
+            }
+
+            var failures: [String] = []
+            // 初回失敗時はWebViewを作り直して1回だけ再試行する
+            // （隠しWebViewの初期化失敗・BotGuard側の一時失敗対策）。
+            for attempt in 1...2 {
+                let result = await mintOnce(identifier: identifier,
+                                            kind: kind)
+                if Task.isCancelled {
+                    return MintResult(diagnostic: "キャンセル")
+                }
+                guard generation == taskGeneration else {
+                    return MintResult(
+                        diagnostic: "Cookie変更のため中止")
+                }
+                if let token = result.token, !token.isEmpty {
+                    tokenCache[identifier] = (
+                        token, Date().addingTimeInterval(20 * 60))
+                    let retry = attempt > 1 ? "（再試行で成功）" : ""
+                    return MintResult(
+                        token: token,
+                        diagnostic: "\(kind)生成成功 len=\(token.count)\(retry)")
+                }
+                failures.append("\(attempt)回目: \(result.diagnostic)")
+                resetWebView()
             }
             return MintResult(
-                diagnostic: "JS例外（\(nsError.domain) \(nsError.code)）: \(message)")
+                diagnostic: "\(kind)生成失敗（"
+                    + failures.joined(separator: " / ") + "）")
         }
-    }
 
-    private func resetWebView() {
-        webView?.stopLoading()
-        webView?.removeFromSuperview()
-        webView = nil
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
-    }
-
-    private func ensureWebView() async -> Bool {
-        if webView != nil { return true }
-        lastLoadError = ""
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240),
-                             configuration: config)
-        view.navigationDelegate = self
-        view.isUserInteractionEnabled = false
-        view.alpha = 0.01
-        // BotGuardはブラウザ環境を見る。WKWebView実体（WebKit）と
-        // 食い違うChrome UAは避け、Safari UAで実行する。
-        view.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) "
-            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-        webView = view
-        // 階層外のWKWebViewはJSタイマー等が止まることがあるため、
-        // ほぼ透明でウィンドウへ載せる。
-        if let window = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap(\.windows)
-            .first(where: \.isKeyWindow) {
-            window.addSubview(view)
-        }
-        // loadHTMLString+baseURLでは実オリジンにならず、youtube.comへの
-        // fetchがCORSで落ちる可能性がある。実在するyoutube.comの
-        // 軽いページを読み込んでからスクリプトを注入する。
-        return await withCheckedContinuation { continuation in
-            loadContinuation = continuation
-            if let url = URL(string: "https://www.youtube.com/robots.txt") {
-                view.load(URLRequest(url: url))
-            } else {
-                loadContinuation?.resume(returning: false)
-                loadContinuation = nil
+        private func mintOnce(identifier: String, kind: String,
+                              timeoutSeconds: UInt64 = 25)
+            async -> MintResult {
+            guard prepareForUse() else {
+                return MintResult(diagnostic: "Cookie無し")
             }
-            // 読み込みが終わらない場合の保険
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                guard let self, self.loadContinuation != nil else { return }
-                self.lastLoadError = "ページ読み込み15秒タイムアウト"
-                self.loadContinuation?.resume(returning: false)
-                self.loadContinuation = nil
-                self.resetWebView()
+            guard await ensureWebView() else {
+                return MintResult(diagnostic: lastLoadError.isEmpty
+                    ? "WebView初期化失敗"
+                    : "WebView初期化失敗: \(lastLoadError)")
             }
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        Task { @MainActor [weak self] in
-            guard let self, self.loadContinuation != nil else { return }
+            guard let webView else {
+                return MintResult(diagnostic: "WebView無し")
+            }
             do {
-                _ = try await webView.evaluateJavaScript(Self.script)
-                self.loadContinuation?.resume(returning: true)
+                let result = try await withThrowingTaskGroup(
+                    of: Any?.self) { group in
+                    group.addTask { @MainActor in
+                        try await webView.callAsyncJavaScript(
+                            "return await __poMint(identifier);",
+                            arguments: ["identifier": identifier],
+                            in: nil, contentWorld: .page)
+                    }
+                    group.addTask {
+                        try await Task.sleep(
+                            nanoseconds: timeoutSeconds
+                                * 1_000_000_000)
+                        throw CancellationError()
+                    }
+                    let value = try await group.next() ?? nil
+                    group.cancelAll()
+                    return value
+                }
+                // JS側は {ok, token, stage, error} のJSON文字列を返す
+                guard let text = result as? String,
+                      let data = text.data(using: .utf8),
+                      let json = (try? JSONSerialization.jsonObject(
+                        with: data)) as? [String: Any] else {
+                    return MintResult(
+                        diagnostic: "JS応答が不正（\(String(describing: result))）")
+                }
+                if (json["ok"] as? Bool) == true,
+                   let token = json["token"] as? String,
+                   !token.isEmpty {
+                    return MintResult(token: token,
+                                      diagnostic: "生成成功")
+                }
+                let stage = (json["stage"] as? String) ?? "不明"
+                let error = (json["error"] as? String) ?? "詳細無し"
+                return MintResult(
+                    diagnostic: "\(stage)で失敗: \(error)")
+            } catch is CancellationError {
+                return MintResult(
+                    diagnostic: "\(timeoutSeconds)秒タイムアウト")
             } catch {
                 let nsError = error as NSError
-                self.lastLoadError =
-                    "スクリプト注入失敗: \(nsError.localizedDescription)"
-                self.loadContinuation?.resume(returning: false)
+                var message = nsError.localizedDescription
+                if let jsMessage = nsError.userInfo[
+                    "WKJavaScriptExceptionMessage"] as? String,
+                   !jsMessage.isEmpty {
+                    message = jsMessage
+                }
+                return MintResult(
+                    diagnostic: "JS例外（\(nsError.domain) \(nsError.code)）: \(message)")
             }
-            self.loadContinuation = nil
         }
-    }
 
-    func webView(_ webView: WKWebView,
-                 didFail navigation: WKNavigation!, withError error: Error) {
-        lastLoadError = error.localizedDescription
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
-    }
+        private func resetWebView() {
+            webView?.stopLoading()
+            webView?.removeFromSuperview()
+            webView = nil
+            loadContinuation?.resume(returning: false)
+            loadContinuation = nil
+        }
 
-    func webView(_ webView: WKWebView,
-                 didFailProvisionalNavigation navigation: WKNavigation!,
-                 withError error: Error) {
-        lastLoadError = error.localizedDescription
-        loadContinuation?.resume(returning: false)
-        loadContinuation = nil
+        private func ensureWebView() async -> Bool {
+            if webView != nil { return true }
+            lastLoadError = ""
+            let taskGeneration = generation
+            let config = WKWebViewConfiguration()
+            // ゲスト／Cookieとも永続ストアは使わない。Cookie文脈は
+            // 保存済みCookieをこの非永続ストアへ入れてから読み込み、
+            // BotGuardのCreate/GenerateITへログイン状態を付ける。
+            // 永続ストアを共有すると、ゲスト文脈や公式ページ表示の
+            // ログイン状態と混ざる
+            config.websiteDataStore = .nonPersistent()
+            if context == .cookie {
+                await Self.installCookies(
+                    Settings.cookies,
+                    into: config.websiteDataStore.httpCookieStore)
+                // Cookieを入れている間にアカウントが変わったら、
+                // 旧CookieのWebViewを使わない
+                guard generation == taskGeneration,
+                      prepareForUse() else {
+                    lastLoadError = "Cookie変更のため中止"
+                    return false
+                }
+            }
+            let view = WKWebView(
+                frame: CGRect(x: 0, y: 0, width: 320, height: 240),
+                configuration: config)
+            view.navigationDelegate = self
+            view.isUserInteractionEnabled = false
+            view.alpha = 0.01
+            // BotGuardはブラウザ環境を見る。WKWebView実体（WebKit）と
+            // 食い違うChrome UAは避け、VISIONOS／WEBのplayer・
+            // CDN取得と同じSafari UAで実行する。
+            view.customUserAgent =
+                PoTokenBrowserEnvironment.userAgent
+            webView = view
+            // 階層外のWKWebViewはJSタイマー等が止まることがあるため、
+            // ほぼ透明でウィンドウへ載せる。
+            if let window = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap(\.windows)
+                .first(where: \.isKeyWindow) {
+                window.addSubview(view)
+            }
+            // loadHTMLString+baseURLでは実オリジンにならず、youtube.comへの
+            // fetchがCORSで落ちる可能性がある。実在するyoutube.comの
+            // 軽いページを読み込んでからスクリプトを注入する。
+            // Cookie文脈ではこの読み込み自体もログイン状態で行われる
+            loadGeneration += 1
+            let currentLoadGeneration = loadGeneration
+            return await withCheckedContinuation { continuation in
+                loadContinuation = continuation
+                if let url = URL(
+                    string: "https://www.youtube.com/robots.txt") {
+                    view.load(URLRequest(url: url))
+                } else {
+                    loadContinuation?.resume(returning: false)
+                    loadContinuation = nil
+                }
+                // 読み込みが終わらない場合の保険。作り直した後の
+                // 新しいWebViewを旧読み込みの期限で消さないよう
+                // 世代で見分ける
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(
+                        nanoseconds: 15_000_000_000)
+                    guard let self,
+                          self.loadGeneration
+                            == currentLoadGeneration,
+                          self.loadContinuation != nil else { return }
+                    self.lastLoadError =
+                        "ページ読み込み15秒タイムアウト"
+                    self.loadContinuation?.resume(returning: false)
+                    self.loadContinuation = nil
+                    self.resetWebView()
+                }
+            }
+        }
+
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            guard webView === self.webView,
+                  loadContinuation != nil else { return }
+            let currentLoadGeneration = loadGeneration
+            Task { @MainActor [weak self] in
+                guard let self, webView === self.webView,
+                      self.loadGeneration == currentLoadGeneration,
+                      self.loadContinuation != nil else { return }
+                do {
+                    _ = try await webView.evaluateJavaScript(
+                        PoTokenGenerator.script)
+                    guard webView === self.webView,
+                          self.loadGeneration
+                            == currentLoadGeneration,
+                          self.loadContinuation != nil else { return }
+                    self.loadContinuation?.resume(returning: true)
+                } catch {
+                    guard webView === self.webView,
+                          self.loadGeneration
+                            == currentLoadGeneration,
+                          self.loadContinuation != nil else { return }
+                    let nsError = error as NSError
+                    self.lastLoadError =
+                        "スクリプト注入失敗: \(nsError.localizedDescription)"
+                    self.loadContinuation?.resume(returning: false)
+                }
+                self.loadContinuation = nil
+            }
+        }
+
+        func webView(_ webView: WKWebView,
+                     didFail navigation: WKNavigation!,
+                     withError error: Error) {
+            guard webView === self.webView else { return }
+            lastLoadError = error.localizedDescription
+            loadContinuation?.resume(returning: false)
+            loadContinuation = nil
+        }
+
+        func webView(_ webView: WKWebView,
+                     didFailProvisionalNavigation
+                        navigation: WKNavigation!,
+                     withError error: Error) {
+            guard webView === self.webView else { return }
+            lastLoadError = error.localizedDescription
+            loadContinuation?.resume(returning: false)
+            loadContinuation = nil
+        }
+
+        // MARK: - Cookie文字列の取り込み
+
+        private static func fingerprint(_ value: String) -> String {
+            guard !value.isEmpty else { return "-" }
+            return SHA256.hash(data: Data(value.utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+
+        private static func cookiePairs(
+            in cookies: String) -> [(name: String, value: String)] {
+            var seen = Set<String>()
+            var pairs: [(name: String, value: String)] = []
+            for part in cookies.split(separator: ";") {
+                let pair = part.split(separator: "=",
+                                      maxSplits: 1)
+                guard pair.count == 2 else { continue }
+                let name = pair[0].trimmingCharacters(
+                    in: .whitespaces)
+                let value = pair[1].trimmingCharacters(
+                    in: .whitespaces)
+                guard !name.isEmpty, !value.isEmpty,
+                      !name.contains(" "),
+                      seen.insert(name).inserted else { continue }
+                pairs.append((name, value))
+            }
+            return pairs
+        }
+
+        private static func hasSAPISID(in cookies: String) -> Bool {
+            cookiePairs(in: cookies).contains {
+                $0.name == "SAPISID"
+                    || $0.name == "__Secure-3PAPISID"
+            }
+        }
+
+        /// 保存済みCookie（youtube.com分）をWebViewの
+        /// 非永続ストアへ入れる。貼り付け方式の文字列には
+        /// ドメイン・パス・期限が無いため、youtube.comの
+        /// ルートパス・Secureとして入れる（BotGuardの
+        /// 接続先はwww.youtube.comのみ）。__Host-接頭辞は
+        /// Domain属性があると弾かれるため、オリジン指定で入れる
+        private static func installCookies(
+            _ cookies: String,
+            into store: WKHTTPCookieStore) async {
+            let expires = Date().addingTimeInterval(
+                365 * 24 * 60 * 60)
+            for pair in cookiePairs(in: cookies) {
+                var properties: [HTTPCookiePropertyKey: Any] = [
+                    .name: pair.name,
+                    .value: pair.value,
+                    .path: "/",
+                    .secure: "TRUE",
+                    .expires: expires,
+                ]
+                if pair.name.hasPrefix("__Host-") {
+                    properties[.originURL] =
+                        "https://www.youtube.com/"
+                } else {
+                    properties[.domain] = ".youtube.com"
+                }
+                guard let cookie = HTTPCookie(
+                    properties: properties) else { continue }
+                await withCheckedContinuation { continuation in
+                    store.setCookie(cookie) {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
     }
 
     /// BotGuard実行フロー。VM（Node+jsdom）で実測検証したJSをそのまま使う。
@@ -311,7 +568,8 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
         'x-user-agent': 'grpc-web-javascript/0.1'
       };
       const createRes = await fetch('https://www.youtube.com/api/jnn/v1/Create', {
-        method: 'POST', headers, body: JSON.stringify([requestKey])
+        method: 'POST', headers, credentials: 'include',
+        body: JSON.stringify([requestKey])
       });
       if (!createRes.ok) throw new Error('Create HTTP ' + createRes.status);
       const raw = await createRes.json();
@@ -350,7 +608,7 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
       });
       window.__po.stage = 'GenerateIT';
       const itRes = await fetch('https://www.youtube.com/api/jnn/v1/GenerateIT', {
-        method: 'POST', headers,
+        method: 'POST', headers, credentials: 'include',
         body: JSON.stringify([requestKey, botguardResponse])
       });
       if (!itRes.ok) throw new Error('GenerateIT HTTP ' + itRes.status);
@@ -367,19 +625,6 @@ final class PoTokenGenerator: NSObject, WKNavigationDelegate {
       window.__po.stage = 'minter生成';
       window.__po.minter = await webPoSignalOutput[0](b64ToU8(integrityToken));
       window.__po.expires = Date.now() + ((ttl || 3600) - 300) * 1000;
-    }
-    async function __poVisitor() {
-      try {
-        const res = await fetch('https://www.youtube.com/youtubei/v1/visitor_id', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ context: { client: {
-            clientName: 'WEB', clientVersion: '2.20261123.08.00',
-            hl: 'ja', gl: 'JP' } } })
-        });
-        const json = await res.json();
-        return (json.responseContext && json.responseContext.visitorData) || '';
-      } catch (e) { return ''; }
     }
     async function __poMint(identifier) {
       try {

@@ -465,13 +465,13 @@ final class MusicCacheStore: ObservableObject {
         let destination = directory.appendingPathComponent(fileName)
         let url = StreamProxyLoader.appendingPoToken(
             candidate.url, token: candidate.gvsPoToken)
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.setValue(candidate.userAgent,
                          forHTTPHeaderField: "User-Agent")
         // 再生経路と同じくRange付きで取る（無しだと403の場合がある）
         request.setValue("bytes=0-", forHTTPHeaderField: "Range")
         do {
-            let (tempURL, response) = try await URLSession.shared
+            let (tempURL, response) = try await AppNetwork.session
                 .download(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
             let size = (try? FileManager.default
@@ -706,12 +706,12 @@ final class MusicCacheStore: ObservableObject {
             candidates = [transformed]
         }
         for candidate in candidates {
-            var request = URLRequest(url: candidate)
+            var request = AppNetwork.request(url: candidate)
             // 表示時に取得済みならHTTPキャッシュから使う
             request.cachePolicy = .returnCacheDataElseLoad
             request.timeoutInterval = 15
-            guard let (data, response) = try? await URLSession
-                    .shared.data(for: request),
+            guard let (data, response) = try? await AppNetwork
+                    .session.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   !data.isEmpty, data.count <= 12 * 1024 * 1024
             else { continue }

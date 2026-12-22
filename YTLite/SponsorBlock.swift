@@ -53,10 +53,10 @@ enum SponsorBlock {
             URLQueryItem(name: "categories", value: categoriesJSON),
         ]
         guard let url = components?.url else { return [] }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
         var result: [Segment] = []
-        if let (data, response) = try? await URLSession.shared.data(for: request),
+        if let (data, response) = try? await AppNetwork.session.data(for: request),
            let http = response as? HTTPURLResponse, http.statusCode == 200,
            let array = try? JSONSerialization.jsonObject(with: data)
                as? [[String: Any]] {

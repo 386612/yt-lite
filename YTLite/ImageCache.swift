@@ -276,10 +276,10 @@ final class ImageCache {
                 if candidate.isFileURL {
                     data = try? Data(contentsOf: candidate)
                 } else {
-                    var request = URLRequest(url: candidate)
+                    var request = AppNetwork.request(url: candidate)
                     request.cachePolicy = .returnCacheDataElseLoad
-                    if let (loaded, response) = try? await URLSession
-                        .shared.data(for: request),
+                    if let (loaded, response) = try? await AppNetwork
+                        .session.data(for: request),
                        (response as? HTTPURLResponse)?.statusCode
                            == 200 {
                         data = loaded

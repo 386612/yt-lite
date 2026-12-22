@@ -1617,7 +1617,7 @@ enum CommentTranslator {
         let target = normalized(targetLanguage)
         let key = "\(target)|\(id)"
         if let cached = translationCache[key] { return cached }
-        var request = URLRequest(
+        var request = AppNetwork.request(
             url: URL(string: "https://translate.googleapis.com/translate_a/single")!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded",
@@ -1628,7 +1628,7 @@ enum CommentTranslator {
             ?? ""
         request.httpBody = "client=gtx&sl=auto&tl=\(target)&dt=t&q=\(encoded)"
             .data(using: .utf8)
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await AppNetwork.session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
               let segments = root.first as? [Any] else { return nil }

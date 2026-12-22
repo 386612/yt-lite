@@ -10,7 +10,11 @@ extension Notification.Name {
 // MARK: - 設定
 
 enum Settings {
-    private static let visitorDataKey = "ytlite.visitorData"
+    private static let legacyVisitorDataKey = "ytlite.visitorData"
+    private static let guestVisitorDataKey =
+        "ytlite.guestVisitorData"
+    private static let accountVisitorDataKey =
+        "ytlite.accountVisitorData"
 
     // MARK: Cookieログイン（貼り付け方式、Keychain保存）
 
@@ -18,9 +22,19 @@ enum Settings {
     /// SAPISIDHASH認証に使う。Keychain保存（使えない環境ではフォールバック）。
     static var cookies: String {
         get { SecureStore.string(forKey: "ytlite.cookies") }
-        set { SecureStore.setString(
-            newValue.trimmingCharacters(in: .whitespacesAndNewlines),
-            forKey: "ytlite.cookies") }
+        set {
+            let trimmed = newValue.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            // アカウントが変わったら（削除含む）、前アカウントに
+            // 結び付いたaccountVisitorDataを持ち越さない。
+            // 同じアカウントの再取得（SAPISID同一）では残す
+            if Auth.cookieSAPISID(in: cookies)
+                != Auth.cookieSAPISID(in: trimmed) {
+                accountVisitorData = ""
+            }
+            SecureStore.setString(
+                trimmed, forKey: "ytlite.cookies")
+        }
     }
 
     static var hasCookies: Bool { !cookies.isEmpty }
@@ -151,10 +165,70 @@ enum Settings {
         OAuth.isLoggedIn || hasCookies
     }
 
-    /// InnerTube が返す visitorData（フィードの一貫性のため保持）
-    static var visitorData: String {
-        get { UserDefaults.standard.string(forKey: visitorDataKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: visitorDataKey) }
+    // MARK: visitorData（ゲスト／アカウント分離）
+
+    /// 旧visitorDataはゲスト・アカウント両経路で使われて
+    /// アカウントと結び付いているため、移行時はアカウント側へ
+    /// 移し、ゲスト側は空にして新規取得する。旧キーは消す
+    private static let visitorDataMigration: Void = {
+        let defaults = UserDefaults.standard
+        if let legacy = defaults.string(
+            forKey: legacyVisitorDataKey), !legacy.isEmpty,
+           (defaults.string(forKey: accountVisitorDataKey)
+            ?? "").isEmpty {
+            defaults.set(legacy, forKey: accountVisitorDataKey)
+        }
+        defaults.removeObject(forKey: legacyVisitorDataKey)
+    }()
+
+    /// ゲスト経路（VISIONOS/IOS/ANDROID_VR player、ゲスト
+    /// データ取得・Music、ゲストGVS PO識別子）専用。
+    /// 認証付きリクエストには付けない
+    static var guestVisitorData: String {
+        get {
+            _ = visitorDataMigration
+            return UserDefaults.standard.string(
+                forKey: guestVisitorDataKey) ?? ""
+        }
+        set {
+            _ = visitorDataMigration
+            UserDefaults.standard.set(
+                newValue, forKey: guestVisitorDataKey)
+        }
+    }
+
+    /// アカウント経路（WEB+Cookie player、認証付きデータ
+    /// 取得・Music、Cookie GVS PO識別子、サーバー履歴）
+    /// 専用。ゲストリクエストには付けない。
+    /// TV+OAuth経路は従来通りvisitorDataを付けない
+    static var accountVisitorData: String {
+        get {
+            _ = visitorDataMigration
+            return UserDefaults.standard.string(
+                forKey: accountVisitorDataKey) ?? ""
+        }
+        set {
+            _ = visitorDataMigration
+            UserDefaults.standard.set(
+                newValue, forKey: accountVisitorDataKey)
+        }
+    }
+
+    /// 文脈に一致する側だけへ、空の場合のみ保存する。
+    /// ゲスト応答でアカウント側を上書きしない（逆も同じ）。
+    /// 取得のたびに上書きすると同一IPから大量の別visitorに
+    /// 見え、bot判定やPO Tokenの束縛ずれの原因になるため、
+    /// 各文脈で最初に取得した1つを使い続ける
+    static func storeVisitorDataIfEmpty(_ value: String,
+                                        account: Bool) {
+        guard !value.isEmpty else { return }
+        if account {
+            if accountVisitorData.isEmpty {
+                accountVisitorData = value
+            }
+        } else if guestVisitorData.isEmpty {
+            guestVisitorData = value
+        }
     }
 
     private static let searchHistoryKey = "ytlite.searchHistory"
@@ -282,6 +356,8 @@ enum Settings {
         "ytlite.myPageGradient.centerX"
     static let myPageGradientCenterYKey =
         "ytlite.myPageGradient.centerY"
+    static let myPageGradientSaturationKey =
+        "ytlite.myPageGradient.saturation"
 
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
@@ -415,6 +491,17 @@ enum Settings {
     static var defaultQualityHeight: Int {
         get { UserDefaults.standard.integer(forKey: "ytlite.defaultQuality") }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultQuality") }
+    }
+
+    /// 開始直後だけ画質を480p・1.5Mbpsまでに制限して
+    /// 初回フレームを早くする（デフォルトOFF。OFFでは
+    /// 最初から上限なしで、自動画質はABR任せ・VP9自動HDRは
+    /// 1080p上限のまま）
+    static var startQualityCapEnabled: Bool {
+        get { UserDefaults.standard.bool(
+            forKey: "ytlite.startQualityCap") }
+        set { UserDefaults.standard.set(
+            newValue, forKey: "ytlite.startQualityCap") }
     }
 
     /// HDR再生（AV1 adaptive形式、対応動画のみ。デフォルトON、

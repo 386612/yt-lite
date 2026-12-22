@@ -181,9 +181,9 @@ final class DeArrowStore: ObservableObject {
         guard let url = URL(string:
             "https://sponsor.ajay.app/api/branding?videoID=\(videoID)")
         else { return nil }
-        var request = URLRequest(url: url)
+        var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await AppNetwork.session.data(for: request),
               let http = response as? HTTPURLResponse else { return nil }
         if http.statusCode == 404 {
             return Entry(title: nil, thumbnailTime: nil, fetchedAt: Date())

@@ -232,7 +232,7 @@ enum OAuth {
         guard let endpoint = URL(string: url) else {
             throw OAuthError.server(L("URLが不正です。"))
         }
-        var request = URLRequest(url: endpoint)
+        var request = AppNetwork.request(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded",
                          forHTTPHeaderField: "Content-Type")
@@ -241,7 +241,7 @@ enum OAuth {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await AppNetwork.session.data(for: request)
         } catch {
             throw OAuthError.network(error.localizedDescription)
         }

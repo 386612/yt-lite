@@ -7,8 +7,10 @@ import Darwin
 /// pdp_ip*＝モバイル回線）の送受信カウンタ差分。
 /// AVPlayerが直接取得するHLS等、URLSessionを通らない
 /// 通信も含めて拾える代わりに、端末全体の通信量なので
-/// 他アプリのバックグラウンド通信も混ざる（アプリ単体の
-/// 正確な通信量ではない）。
+/// 他アプリ分も混ざる（アプリ単体の正確な通信量では
+/// ない）。混ざりを減らすため、加算はアプリ表示中と
+/// PiP／バックグラウンド再生中だけに絞る（それ以外は
+/// カウンタの基準だけ進めて合計へ入れない）。
 @MainActor
 final class TrafficMonitor: ObservableObject {
     /// 受信速度（bytes/秒、平滑化済み）
@@ -18,16 +20,33 @@ final class TrafficMonitor: ObservableObject {
     /// HUD表示開始からの合計（受信＋送信、bytes）
     @Published private(set) var totalBytes: Int64 = 0
 
+    /// 再生中（PiP／バックグラウンド再生含む）か。
+    /// View側がセッションから差し込む
+    var isPlaybackActive: () -> Bool = { false }
+
     private var timer: Timer?
     /// インターフェース名ごとの前回カウンタ
     /// （32bitカウンタの巻き戻りを差分で吸収するため）
     private var previous: [String: (rx: UInt32, tx: UInt32)] = [:]
     private var previousDate: Date?
+    /// 前回サンプルで加算対象だったか。対象外→対象へ
+    /// 戻った最初の差分は、対象外だった期間（サスペンド中
+    /// の他アプリ通信等）を含むため捨てる
+    private var wasCounting = false
+    private var foregroundObserver: NSObjectProtocol?
+
+    /// 加算対象か。アプリ表示中（inactive含む）は常に対象、
+    /// バックグラウンドでは再生中だけ対象
+    private var isCounting: Bool {
+        UIApplication.shared.applicationState != .background
+            || isPlaybackActive()
+    }
 
     func start() {
         guard timer == nil else { return }
         previous = Self.counters()
         previousDate = Date()
+        wasCounting = isCounting
         let timer = Timer(timeInterval: 0.5, repeats: true) {
             [weak self] _ in
             Task { @MainActor in self?.sample() }
@@ -35,13 +54,37 @@ final class TrafficMonitor: ObservableObject {
         // スクロール中も更新が止まらないようcommonへ
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+        // サスペンド中はタイマーが止まり、復帰直後の差分に
+        // 離れていた期間の端末全体の通信が丸ごと入るため、
+        // フォアグラウンドへ戻る時点で基準を取り直す
+        foregroundObserver = NotificationCenter.default
+            .addObserver(
+                forName: UIApplication
+                    .willEnterForegroundNotification,
+                object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.timer != nil else {
+                        return
+                    }
+                    self.previous = Self.counters()
+                    self.previousDate = Date()
+                    self.wasCounting = true
+                }
+            }
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        if let foregroundObserver {
+            NotificationCenter.default
+                .removeObserver(foregroundObserver)
+            self.foregroundObserver = nil
+        }
         previous = [:]
         previousDate = nil
+        wasCounting = false
         downRate = 0
         upRate = 0
     }
@@ -49,13 +92,25 @@ final class TrafficMonitor: ObservableObject {
     private func sample() {
         let now = Date()
         let current = Self.counters()
+        let counting = isCounting
         defer {
             previous = current
             previousDate = now
+            wasCounting = counting
+        }
+        // 加算対象外（バックグラウンドで再生していない間）は
+        // 基準だけ進めて合計へ入れない。対象へ戻った最初の
+        // 差分も、対象外だった期間分を含むため捨てる
+        guard counting, wasCounting else {
+            downRate = 0
+            upRate = 0
+            return
         }
         guard let previousDate else { return }
         let elapsed = now.timeIntervalSince(previousDate)
-        guard elapsed > 0.1 else { return }
+        // 間隔が大きく空いた差分はサスペンド等で止まって
+        // いた期間分を含むため捨てる（通常は0.5秒間隔）
+        guard elapsed > 0.1, elapsed < 10 else { return }
         var downDelta: UInt64 = 0
         var upDelta: UInt64 = 0
         for (name, counter) in current {
@@ -109,6 +164,8 @@ final class TrafficMonitor: ObservableObject {
 /// 同じ場所に出る。Rootの最前面（動画ページ・ミニ
 /// プレーヤーより上）に重ねる
 struct TrafficHUDView: View {
+    /// 再生状態の確認用（購読はしない。参照だけ保持）
+    let player: PlayerController
     @StateObject private var monitor = TrafficMonitor()
     /// 左上からの位置（保存あり）
     @AppStorage("ytlite.trafficHUD.x") private var storedX = 12.0
@@ -153,7 +210,14 @@ struct TrafficHUDView: View {
                     storedY = end.y
                     dragTranslation = .zero
                 })
-        .onAppear { monitor.start() }
+        .onAppear {
+            // バックグラウンドでは再生中だけ加算する
+            let player = self.player
+            monitor.isPlaybackActive = { [weak player] in
+                player?.isPlaybackActive ?? false
+            }
+            monitor.start()
+        }
         .onDisappear { monitor.stop() }
     }
 
