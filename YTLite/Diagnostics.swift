@@ -43,31 +43,31 @@ enum Diag {
     static let entries: [(key: String, label: String)] = [
         (auth, "認証状態"),
         (token, "pot／visitorData／抑制"),
-        (home, "ホーム取得診断"),
-        (data, "データ取得診断"),
-        (account, "アカウント取得診断"),
-        (playlist, "プレイリスト取得診断"),
-        (musicLiked, "いいねした曲取得診断"),
-        (musicArtists, "登録アーティスト取得診断"),
-        (musicCheck, "曲なし判定診断"),
-        (musicTracks, "曲一覧取得診断"),
-        (playback, "再生開始診断"),
-        (resolve, "再生解決診断"),
-        (musicStream, "Music再生候補診断"),
-        (stall, "stall／停止診断"),
-        (cacheReserve, "自動キャッシュ予約診断"),
-        (musicCache, "Musicキャッシュ取得診断"),
-        (download, "ダウンロード診断"),
-        (history, "サーバー履歴診断"),
-        (write, "書き込み診断"),
-        (liveChat, "ライブチャット診断"),
-        (lyrics, "歌詞取得診断"),
-        (subtitle, "字幕取得診断"),
-        (sponsor, "SponsorBlock診断"),
-        (dearrow, "DeArrow／画像診断"),
-        (shorts, "ショート先読み診断"),
-        (shortcut, "ショートカット診断"),
-        (storage, "ストレージ診断"),
+        (home, "ホーム取得"),
+        (data, "データ取得"),
+        (account, "アカウント取得"),
+        (playlist, "プレイリスト取得"),
+        (musicLiked, "いいねした曲"),
+        (musicArtists, "登録アーティスト"),
+        (musicCheck, "曲なし判定"),
+        (musicTracks, "曲一覧"),
+        (playback, "再生開始"),
+        (resolve, "再生解決"),
+        (musicStream, "Music再生候補"),
+        (stall, "stall／停止"),
+        (cacheReserve, "自動キャッシュ予約"),
+        (musicCache, "Musicキャッシュ取得"),
+        (download, "ダウンロード"),
+        (history, "サーバー履歴"),
+        (write, "書き込み"),
+        (liveChat, "ライブチャット"),
+        (lyrics, "歌詞取得"),
+        (subtitle, "字幕取得"),
+        (sponsor, "SponsorBlock"),
+        (dearrow, "DeArrow／画像"),
+        (shorts, "ショート先読み"),
+        (shortcut, "ショートカット"),
+        (storage, "ストレージ"),
     ]
 
     private static func storageKey(_ key: String) -> String {
@@ -113,16 +113,90 @@ enum Diag {
         recordLock.lock()
         defer { recordLock.unlock() }
         let stamp = timeFormatter.string(from: Date())
+        // 既存値を読み戻して再記録する経路（サーバー履歴等）で
+        // 前置が積み上がらないよう、旧前置は剥がしてから付ける
         let text = "[\(stamp) v\(appVersion) auth=\(authForm)] "
-            + value
+            + stripPrefixes(value)
         UserDefaults.standard.set(text, forKey: storageKey(key))
     }
 
+    /// 前置 "[MM-dd HH:mm:ss v版 (build) auth=形態] " を分解する
+    private static func splitPrefix(_ text: String)
+        -> (stamp: String, version: String, auth: String,
+            rest: String)? {
+        guard text.hasPrefix("["),
+              let close = text.range(of: "] ") else {
+            return nil
+        }
+        let inside = text[text.index(after: text.startIndex)
+            ..< close.lowerBound]
+        let tokens = inside.split(separator: " ")
+            .map(String.init)
+        guard tokens.count == 5,
+              tokens[2].hasPrefix("v"),
+              tokens[4].hasPrefix("auth=") else {
+            return nil
+        }
+        return (stamp: tokens[0] + " " + tokens[1],
+                version: String(tokens[2].dropFirst())
+                    + " " + tokens[3],
+                auth: String(tokens[4].dropFirst(5)),
+                rest: String(text[close.upperBound...]))
+    }
+
+    /// 先頭に積み上がった旧前置を全部剥がす
+    private static func stripPrefixes(_ text: String) -> String {
+        var rest = text
+        while let parts = splitPrefix(rest) {
+            rest = parts.rest
+        }
+        return rest
+    }
+
+    /// 前置なしの本文（読み戻して再記録する経路用）。
+    /// 未記録はnil
+    static func body(_ key: String) -> String? {
+        guard let stored = UserDefaults.standard
+            .string(forKey: storageKey(key)) else {
+            return nil
+        }
+        return stripPrefixes(stored)
+    }
+
     /// 記録済みの値。未記録は「未取得」と明示する
-    /// （行ごと消すと未実行・対象外・失敗が区別できない）
+    /// （行ごと消すと未実行・対象外・失敗が区別できない）。
+    /// 前置は表示時に短縮する：当日・現行版・現認証形態なら
+    /// 時刻だけ、違う分だけ版・認証形態を添える
+    /// （現在状態スナップショットと重複するため）
     static func value(_ key: String) -> String {
-        UserDefaults.standard.string(forKey: storageKey(key))
-            ?? "未取得"
+        guard let stored = UserDefaults.standard
+            .string(forKey: storageKey(key)) else {
+            return "未取得"
+        }
+        guard let parts = splitPrefix(stored) else {
+            return stored
+        }
+        // DateFormatterはスレッド安全でないため記録と
+        // 同じロックで直列化する
+        recordLock.lock()
+        let today = String(
+            timeFormatter.string(from: Date()).prefix(5))
+        recordLock.unlock()
+        var head = parts.stamp.hasPrefix(today + " ")
+            ? String(parts.stamp.dropFirst(6))
+            : parts.stamp
+        if parts.version != appVersion {
+            // "0.4.305 (305)" → "v305"
+            let build = parts.version
+                .split(separator: "(").last?
+                .dropLast() ?? ""
+            head += build.isEmpty
+                ? " v\(parts.version)" : " v\(build)"
+        }
+        if parts.auth != authForm {
+            head += " auth=\(parts.auth)"
+        }
+        return "[\(head)] " + stripPrefixes(parts.rest)
     }
 
     /// 現在状態のスナップショット（記録ではなく表示時に生成）。
@@ -133,29 +207,45 @@ enum Diag {
         lines.append("版: \(appVersion) 認証形態: \(authForm)")
         lines.append("OAuth: \(OAuth.diagnostic)")
         lines.append(
-            "Cookie: 文字列=\(Settings.hasCookies)"
-                + " SAPISID=\(Auth.hasCookieAuth)")
+            "Cookie: 文字列="
+                + "\(Settings.hasCookies ? "有" : "無")"
+                + " SAPISID="
+                + "\(Auth.hasCookieAuth ? "有" : "無")")
         lines.append(
             "visitorData: guest="
                 + "\(Settings.guestVisitorData.isEmpty ? "無" : "有")"
                 + " account="
                 + "\(Settings.accountVisitorData.isEmpty ? "無" : "有")")
         lines.append(
-            "PO設定=\(Settings.poTokenEnabled)"
+            "PO設定="
+                + "\(Settings.poTokenEnabled ? "有" : "無")"
                 + " クールダウン残り="
                 + "\(InnerTube.cooldownRemainingMinutes)分"
-                + " レート制限=\(Settings.rateLimitEnabled)"
+                + " レート制限="
+                + "\(Settings.rateLimitEnabled ? "有" : "無")"
                 + " 先読み抑制="
-                + "\(Settings.prefetchSuppressionEnabled)")
+                + "\(Settings.prefetchSuppressionEnabled ? "有" : "無")")
         lines.append(PoTokenGenerator.snapshotText())
         return lines.joined(separator: "\n")
     }
 
-    /// 全項目をコピー用テキストにする
+    /// 全項目をコピー用テキストにする。未取得の項目は
+    /// 1行にまとめる（未実行・対象外・失敗の区別は
+    /// 項目名が残ることで保つ）
     static func allText() -> String {
         var lines = ["[現在状態]", liveSnapshot(), ""]
+        var missing: [String] = []
         for entry in entries {
-            lines.append("\(entry.label): \(value(entry.key))")
+            let text = value(entry.key)
+            if text == "未取得" {
+                missing.append(entry.label)
+            } else {
+                lines.append("\(entry.label): \(text)")
+            }
+        }
+        if !missing.isEmpty {
+            lines.append(
+                "未取得: " + missing.joined(separator: ","))
         }
         return lines.joined(separator: "\n")
     }

@@ -439,10 +439,13 @@ final class PlayerController: ObservableObject {
         guard sponsorBlockEnabled || audioOnly,
               currentAudioOnly == audioOnly,
               Settings.poTokenEnabled else { return }
+        // Web製PO Tokenの後付けはWEB＋Cookie候補だけ。
+        // VISIONOS／IOS_PRODUCER候補へ付けても受理されない
         let contexts: [PoTokenGenerator.Context] =
             [.guest, .cookie].filter { context in
                 candidates.contains {
-                    $0.gvsPoToken == nil
+                    $0.webPoTokenEligible
+                        && $0.gvsPoToken == nil
                         && $0.gvsPoTokenContext == context
                 }
             }
@@ -481,7 +484,8 @@ final class PlayerController: ObservableObject {
               Auth.loginScope == loginScope else { return }
         func needsToken(
             _ candidate: InnerTube.StreamCandidate) -> Bool {
-            candidate.gvsPoToken == nil
+            candidate.webPoTokenEligible
+                && candidate.gvsPoToken == nil
                 && candidate.gvsPoTokenContext == context
         }
         for index in candidates.indices
@@ -875,8 +879,8 @@ final class PlayerController: ObservableObject {
     /// 完結しPlayer側では取得できないため、ここでは
     /// 認証付き／ゲストの別と送信条件を記録する
     private func recordHistorySendDiag(_ line: String) {
-        let existing = Diag.value(Diag.history)
-        guard existing != "未取得" else {
+        // 前置なし本文を読む（value()だと前置が積み上がる）
+        guard let existing = Diag.body(Diag.history) else {
             Diag.record(Diag.history, line)
             return
         }

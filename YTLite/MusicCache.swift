@@ -84,7 +84,8 @@ final class MusicCacheStore: ObservableObject {
     /// 上書きのため、早期終了の理由が次の記録（予約成功
     /// 等）で潰れないよう、ここで直近分を束ねてから
     /// 記録する。タイトル・曲ID・プレイリストIDは含めない
-    private var cacheReserveDiagLines: [String] = []
+    private var cacheReserveDiagLines:
+        [(seq: Int, text: String, count: Int)] = []
     private var cacheReserveDiagSeq = 0
     /// 直列キューの上限。これを超えた自動キャッシュは
     /// 候補が古くなるため予約しない
@@ -438,15 +439,27 @@ final class MusicCacheStore: ObservableObject {
     /// 手動追加分は呼び出し側でmanual=を付ける
     func recordCacheReserveDiagnostic(_ text: String) {
         cacheReserveDiagSeq += 1
-        cacheReserveDiagLines.append(
-            "#\(cacheReserveDiagSeq) \(text)")
-        if cacheReserveDiagLines.count > 16 {
+        // 同じ失敗の繰り返しは×Nに畳む
+        if var last = cacheReserveDiagLines.last,
+           last.text == text {
+            last.count += 1
+            cacheReserveDiagLines[
+                cacheReserveDiagLines.count - 1] = last
+        } else {
+            cacheReserveDiagLines.append(
+                (seq: cacheReserveDiagSeq, text: text,
+                 count: 1))
+        }
+        if cacheReserveDiagLines.count > 12 {
             cacheReserveDiagLines.removeFirst(
-                cacheReserveDiagLines.count - 16)
+                cacheReserveDiagLines.count - 12)
         }
         Diag.record(Diag.cacheReserve,
-                    cacheReserveDiagLines
-                        .joined(separator: "\n"))
+                    cacheReserveDiagLines.map {
+                        "#\($0.seq) \($0.text)"
+                            + ($0.count > 1
+                               ? " ×\($0.count)" : "")
+                    }.joined(separator: "\n"))
     }
 
     /// プレイリスト（いいねした曲を含む）に属する
@@ -817,7 +830,7 @@ final class MusicCacheStore: ObservableObject {
                     + (resolved == nil
                         ? "resolve-nil"
                         : "format kind="
-                            + "\(String(describing: resolved?.streamKind))")
+                            + "\(resolved.map { String(describing: $0.streamKind) } ?? "none")")
                 // 解決できても取得開始直前に無効化されていた
                 // 場合は形式理由と区別する
                 if let resolved, resolved.audioOnlyFormat {
@@ -828,7 +841,7 @@ final class MusicCacheStore: ObservableObject {
                         resolved == nil
                             ? "manual=resolve-nil"
                             : "manual=not-audio-format kind="
-                                + "\(String(describing: resolved?.streamKind))")
+                                + "\(resolved.map { String(describing: $0.streamKind) } ?? "none")")
                 }
                 return false
             }
@@ -915,7 +928,7 @@ final class MusicCacheStore: ObservableObject {
         }
         let fileName = "\(video.id).m4a"
         let destination = directory.appendingPathComponent(fileName)
-        let expectedDuration = candidate.expectedDuration
+        var expectedDuration = candidate.expectedDuration
             ?? video.durationSeconds.map { Double($0) }
         // 全体長が上限を超える曲は取得を始めない
         if let contentLength = candidate.contentLength,
@@ -932,7 +945,7 @@ final class MusicCacheStore: ObservableObject {
             return false
         }
         var fetchCandidate = candidate
-        let fetchResult = await GoogleVideoFetcher.fetch(
+        var fetchResult = await GoogleVideoFetcher.fetch(
             fetchCandidate, to: destination,
             expectedDuration: expectedDuration,
             fallbackChunk: expectedDuration != nil
@@ -942,9 +955,55 @@ final class MusicCacheStore: ObservableObject {
             isCurrent: { isCurrent()
                 && Settings.musicCacheEnabled })
         fetchCandidate = fetchResult.candidate
+        var recoveryDetail = ""
+        if !fetchResult.ok, fetchResult.status == 403,
+           isCurrent(), Settings.musicCacheEnabled {
+            // 再生候補をそのまま使った自動取得や、解決直後でも
+            // visitor割当で403になる場合の受け皿。再解決側で
+            // AAC末尾probe・visitor引き直し・IOS_PRODUCER
+            // 落下を行い、候補が変わった場合だけ1回取り直す
+            let resolution = await InnerTube.resolvePlayback(
+                videoID: video.id, audioOnly: true)
+            if let retry = resolution.candidates.first,
+               retry.audioOnlyFormat,
+               retry.url != fetchCandidate.url
+                   || retry.routeSource?.clientName
+                       != fetchCandidate.routeSource?.clientName,
+               isCurrent(), Settings.musicCacheEnabled {
+                if let contentLength = retry.contentLength,
+                   contentLength
+                       > Settings.musicCacheLimitBytes {
+                    recoveryDetail =
+                        " recovery=over-limit client="
+                        + "\(retry.routeSource?.clientName ?? \"不明\")"
+                } else {
+                    recoveryDetail =
+                        " recovery=reresolved client="
+                        + "\(retry.routeSource?.clientName ?? \"不明\")"
+                    fetchCandidate = retry
+                    expectedDuration =
+                        retry.expectedDuration
+                        ?? expectedDuration
+                    fetchResult = await GoogleVideoFetcher.fetch(
+                        fetchCandidate, to: destination,
+                        expectedDuration: expectedDuration,
+                        fallbackChunk: expectedDuration != nil
+                            ? 800 * 1024 : 1024 * 1024,
+                        maxBytes:
+                            Settings.musicCacheLimitBytes,
+                        alwaysRefreshToken: true,
+                        isCurrent: { isCurrent()
+                            && Settings.musicCacheEnabled })
+                    fetchCandidate = fetchResult.candidate
+                }
+            } else {
+                recoveryDetail = " recovery=same-or-no-candidate"
+            }
+        }
         let result = (ok: fetchResult.ok,
                       status: fetchResult.status,
-                      detail: fetchResult.detail)
+                      detail: fetchResult.detail
+                          + recoveryDetail)
         guard result.ok else {
             Settings.musicCacheDebug =
                 "stage=fetch reason=\(result.detail)"
@@ -1100,7 +1159,7 @@ final class MusicCacheStore: ObservableObject {
                           cachedAt: Date(), lastPlayedAt: Date(),
                           playlistTitles: titles(for: video.id),
                           durationSeconds:
-                              candidate.expectedDuration
+                              fetchCandidate.expectedDuration
                                   .map { Int($0.rounded()) }
                               ?? video.durationSeconds,
                           artworkFileName: artworkFileName,

@@ -742,8 +742,7 @@ struct InnerTubeData {
             Self.recordDiagLine(
                 key: Diag.data, label: diagLabel,
                 line: "\(diagLabel): cache=hit"
-                    + " ttl=\(Int(ttl))s"
-                    + " 経過\(Int(Date().timeIntervalSince(diagStartedAt) * 1000))ms",
+                    + " ttl=\(Int(ttl))s",
                 minInterval: 5)
             return json
         case .join(let task):
@@ -751,7 +750,7 @@ struct InnerTubeData {
             // performPostが記録する
             Self.recordDiagLine(
                 key: Diag.data, label: diagLabel,
-                line: "\(diagLabel): cache=join（取得中へ合流）",
+                line: "\(diagLabel): cache=join",
                 minInterval: 5)
             return try await task.value
         case .owner(let id, let task):
@@ -920,11 +919,15 @@ struct InnerTubeData {
             let elapsed = Int(
                 Date().timeIntervalSince(diagStartedAt) * 1000)
             let line = "\(diagLabel): \(ok ? "ok" : "失敗")"
-                + " http=\(http) \(bytes)B ctx=\(contextName)"
+                + " http=\(http) \(bytes / 1024)KB"
+                + " ctx=\(contextName)"
                 + " auth=\(authApplied ? "yes" : "no")"
                 + (authenticated && !authApplied
                    ? "（認証要求だが未適用）" : "")
-                + " 経過\(elapsed)ms"
+                // 成功の経過は遅い時だけ（通常は切り分けに
+                // 使わず、行が長くなるだけ）
+                + (!ok || elapsed >= 1000
+                   ? " 経過\(elapsed)ms" : "")
                 + (extra.isEmpty ? "" : " " + extra)
             if endpoint == "live_chat/get_live_chat"
                 || endpoint == "live_chat/get_live_chat_replay" {
@@ -1024,14 +1027,17 @@ struct InnerTubeData {
                     rejected = true
                 }
             }
-            let keys = json.keys.sorted().prefix(8)
-                .joined(separator: ",")
+            // keysは拒否時の形状切り分け用だけ
+            let keys = rejected
+                ? " keys=[" + json.keys.sorted().prefix(8)
+                    .joined(separator: ",") + "]"
+                : ""
             recordDiag(ok: !rejected, http: httpStatus,
                        bytes: data.count,
                        extra: (rejected
-                           ? "STATUS_FAILED（サーバー拒否） "
+                           ? "STATUS_FAILED（サーバー拒否）"
                            : "")
-                           + "keys=[\(keys)]")
+                           + keys)
         } else {
             recordDiag(ok: true, http: httpStatus,
                        bytes: data.count)
@@ -2701,22 +2707,31 @@ extension InnerTubeData {
         json: [String: Any]?, extra: String = "") -> String {
         let meta = postMeta(label)
         var line = "\(source): "
-        if let meta {
-            line += "HTTP \(meta.status) \(meta.bytes)B"
+        if let meta, meta.cacheHit {
+            // キャッシュ命中時はHTTP・文脈・認証が実態を
+            // 表さない（ctx=cache auth=no cacheの三重表示に
+            // なっていた）ため cache だけ出す
+            line += "cache"
+        } else if let meta {
+            line += "HTTP \(meta.status) \(meta.bytes / 1024)KB"
                 + " ctx=\(meta.context)"
                 + " auth=\(meta.authApplied ? "yes" : "no")"
-                + (meta.cacheHit ? " cache" : "")
         } else {
             line += "HTTP ?"
         }
         line += " items=\(itemCount)"
         if let json {
-            let counts = ITParse.rendererCounts(in: json)
-            if !counts.isEmpty {
-                line += " renderers=["
-                    + counts.map { "\($0.key):\($0.value)" }
-                        .joined(separator: ",")
-                    + "]"
+            // renderer集計は0件の切り分け用。取れている時は
+            // 全列挙が診断の大半を占めるだけなので出さない
+            if itemCount == 0 {
+                let counts = ITParse.rendererCounts(in: json)
+                if !counts.isEmpty {
+                    line += " renderers=["
+                        + counts.prefix(6)
+                            .map { "\($0.key):\($0.value)" }
+                            .joined(separator: ",")
+                        + "]"
+                }
             }
             if let tiles = ITParse.tileDiagnostic(in: json) {
                 line += " " + tiles
@@ -3188,9 +3203,15 @@ extension InnerTubeData {
                                       authenticated: true,
                                       forceRefresh: forceRefresh) {
             let info = ITParse.account(in: json)
+            // keysは名前・アイコンが欠けた時だけ
+            let menuKeys = (info?.name.isEmpty != false
+                            || info?.avatarURL == nil)
+                ? " keys=[" + json.keys.sorted().prefix(8)
+                    .joined(separator: ",") + "]"
+                : ""
             debug.append(Lf("menu: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
                          + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
-                         + " keys=[\(json.keys.sorted().joined(separator: ","))]")
+                         + menuKeys)
             if let info, info.avatarURL != nil {
                 Settings.accountAvatarURL =
                     info.avatarURL?.absoluteString ?? ""
@@ -3238,9 +3259,14 @@ extension InnerTubeData {
             return nil
         }
         let info = ITParse.account(in: json)
+        let guideKeys = (info?.name.isEmpty != false
+                         || info?.avatarURL == nil)
+            ? " keys=[" + json.keys.sorted().prefix(8)
+                .joined(separator: ",") + "]"
+            : ""
         debug.append(Lf("guide: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
                      + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
-                     + " keys=[\(json.keys.sorted().joined(separator: ","))]")
+                     + guideKeys)
         return info
     }
 }
@@ -4063,13 +4089,22 @@ extension ITParse {
             }
         }
         guard picked + video + unknown > 0 else { return nil }
-        let typeText = types.sorted {
-            $0.value != $1.value
-                ? $0.value > $1.value : $0.key < $1.key
-        }.prefix(6).map { "\($0.key):\($0.value)" }
-            .joined(separator: ",")
-        return "tiles=[playlist:\(picked),video:\(video),"
-            + "unknown:\(unknown)] types=[\(typeText)]"
+        var text = "tiles=[playlist:\(picked),video:\(video),"
+            + "unknown:\(unknown)]"
+        // contentType内訳は判定不能がある時だけ
+        // （tilesと重複し、名前も長い）
+        if unknown > 0 {
+            let typeText = types.sorted {
+                $0.value != $1.value
+                    ? $0.value > $1.value : $0.key < $1.key
+            }.prefix(6).map {
+                "\($0.key.replacingOccurrences(
+                    of: "TILE_CONTENT_TYPE_", with: ""))"
+                    + ":\($0.value)"
+            }.joined(separator: ",")
+            text += " types=[\(typeText)]"
+        }
+        return text
     }
 
     /// 診断用に、応答内のrenderer／viewModel種別を集計する

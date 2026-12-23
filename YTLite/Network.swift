@@ -138,7 +138,12 @@ enum GoogleVideoFetcher {
         isCurrent: () -> Bool) async -> Result {
         var candidate = candidate
         var potDetail: String
-        if alwaysRefreshToken {
+        if !candidate.webPoTokenEligible {
+            // 非WEB候補（VISIONOS／IOS_PRODUCER）へWeb製
+            // potは付けない。付けても受理されず403になる
+            candidate.gvsPoToken = nil
+            potDetail = "pot=対象外（非WEB候補）"
+        } else if alwaysRefreshToken {
             if let token = await InnerTube.gvsPoToken(
                 context: candidate.gvsPoTokenContext,
                 timeoutSeconds: 30, waiting: true) {
@@ -250,7 +255,8 @@ enum GoogleVideoFetcher {
                 chunkHalvings += 1
                 continue
             }
-            if status == 403, !freshRetried, isCurrent() {
+            if status == 403, !freshRetried, isCurrent(),
+               candidate.webPoTokenEligible {
                 freshRetried = true
                 if let token = await InnerTube.gvsPoToken(
                     context: candidate.gvsPoTokenContext,

@@ -6047,21 +6047,29 @@ private struct MusicViewContent: View {
                 "route=\(route.rawValue)"
                 + " oauth=\(OAuth.isLoggedIn)"
                 + " cookieAuth=\(Auth.hasCookieAuth)"
-                + " hasCookies=\(Settings.hasCookies)"
                 + " total=\(candidatePlaylists.count)"
                 + " checked=\(unchecked.count)"]
+            // visibleは件数だけ1行に集約し、hidden／不明は
+            // 理由が切り分けに要るため個別に出す
+            var visibleCounts: [String] = []
             for (index, playlist) in unchecked.enumerated() {
                 let result = results[playlist.id]
-                let verdict: String
-                if let tracks = result?.tracks {
-                    verdict = tracks.isEmpty
-                        ? "hidden" : "visible(\(tracks.count))"
-                } else {
-                    verdict = "unknown-visible"
+                if let tracks = result?.tracks,
+                   !tracks.isEmpty {
+                    visibleCounts.append("\(tracks.count)")
+                    continue
                 }
+                let verdict = result?.tracks != nil
+                    ? "hidden" : "unknown-visible"
                 checkDebugLines.append(
                     "[\(index)] \(verdict)"
                     + " \(result?.reason ?? "unknown")")
+            }
+            if !visibleCounts.isEmpty {
+                checkDebugLines.insert(
+                    "visible="
+                        + visibleCounts.joined(separator: ","),
+                    at: 1)
             }
             Settings.musicPlaylistCheckDebug =
                 checkDebugLines.joined(separator: "\n")
@@ -7420,8 +7428,9 @@ struct MusicAPI {
                 let json = try await InnerTubeData()
                     .tvBrowse(browseID: browseID)
                 let firstPage = Self.tvLikedPage(in: json)
+                // renderer集計は0件の切り分け用だけに出す
                 let renderers = ITParse.rendererCounts(in: json)
-                    .prefix(6)
+                    .prefix(5)
                     .map { "\($0.key):\($0.value)" }
                     .joined(separator: ",")
                 if !firstPage.items.isEmpty {
@@ -7447,8 +7456,7 @@ struct MusicAPI {
                         + " first=\(firstPage.items.count)"
                         + " scope=\(firstPage.scope)"
                         + " pages=\(followed.pages)"
-                        + " exhausted=\(followed.exhausted)"
-                        + " renderers=[\(renderers)]")
+                        + " exhausted=\(followed.exhausted)")
                     Settings.musicLikedDebug =
                         lines.joined(separator: "\n")
                     return followed.items
@@ -7953,12 +7961,12 @@ struct MusicAPI {
                     let tabItems = Self.tvArtistItems(in: tabJSON)
                     let renderers = ITParse
                         .rendererCounts(in: tabJSON)
-                        .prefix(6)
+                        .prefix(4)
                         .map { "\($0.key):\($0.value)" }
                         .joined(separator: ",")
                     lines.append(
                         "tab[\(index)] \(tab.browseID)"
-                        + " params=\(tab.params != nil)"
+                        + (tab.params != nil ? " params=有" : "")
                         + " items=\(tabItems.count)"
                         + " renderers=[\(renderers)]")
                     if !tabItems.isEmpty {
