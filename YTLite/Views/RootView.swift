@@ -40,25 +40,25 @@ struct RootView: View {
     // 公式風タブバー実験設定（設定→その他→実験）。
     // AppStorageで直接監視し、変更を即時反映する
     @AppStorage(Settings.officialTabDarkTintKey)
-    private var officialTabDarkTint = 0.60
+    private var officialTabDarkTint = 0.70
     @AppStorage(Settings.officialTabDarkGlossTopKey)
-    private var officialTabDarkGlossTop = 0.10
+    private var officialTabDarkGlossTop = 0.00
     @AppStorage(Settings.officialTabDarkGlossMiddleKey)
-    private var officialTabDarkGlossMiddle = 0.03
+    private var officialTabDarkGlossMiddle = 0.00
     @AppStorage(Settings.officialTabDarkGlossBottomKey)
-    private var officialTabDarkGlossBottom = 0.06
+    private var officialTabDarkGlossBottom = 0.00
     @AppStorage(Settings.officialTabDarkRimTopKey)
-    private var officialTabDarkRimTop = 0.10
+    private var officialTabDarkRimTop = 0.05
     @AppStorage(Settings.officialTabDarkRimMiddleKey)
-    private var officialTabDarkRimMiddle = 0.10
+    private var officialTabDarkRimMiddle = 0.05
     @AppStorage(Settings.officialTabDarkRimBottomKey)
-    private var officialTabDarkRimBottom = 0.10
+    private var officialTabDarkRimBottom = 0.05
     @AppStorage(Settings.officialTabDarkPillKey)
-    private var officialTabDarkPill = 0.14
+    private var officialTabDarkPill = 0.12
     @AppStorage(Settings.officialTabDarkPillRimKey)
-    private var officialTabDarkPillRim = 0.14
+    private var officialTabDarkPillRim = 0.12
     @AppStorage(Settings.officialTabDarkShadowKey)
-    private var officialTabDarkShadow = 0.22
+    private var officialTabDarkShadow = 0.00
     @AppStorage(Settings.officialTabLightTintKey)
     private var officialTabLightTint = 0.30
     @AppStorage(Settings.officialTabLightGlossTopKey)

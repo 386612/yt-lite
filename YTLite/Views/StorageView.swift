@@ -95,14 +95,19 @@ enum StorageScanner {
             if let cachesURL,
                let names = try? FileManager.default
                    .contentsOfDirectory(atPath: cachesURL.path) {
-                snapshot.cacheEntries = names.map { name in
-                    StorageSnapshot.CacheEntry(
-                        name: name,
-                        bytes: size(of: cachesURL
-                            .appendingPathComponent(name)))
-                }
-                .filter { $0.bytes > 0 }
-                .sorted { $0.bytes > $1.bytes }
+                // Snapshotsはシステム管理（アプリスイッチャー用）で
+                // 削除できず（NSCocoaErrorDomain 513）、
+                // 個別削除の対象として出さない
+                snapshot.cacheEntries = names
+                    .filter { !systemManagedCacheEntries.contains($0) }
+                    .map { name in
+                        StorageSnapshot.CacheEntry(
+                            name: name,
+                            bytes: size(of: cachesURL
+                                .appendingPathComponent(name)))
+                    }
+                    .filter { $0.bytes > 0 }
+                    .sorted { $0.bytes > $1.bytes }
             }
             if let documents {
                 snapshot.freeBytes = try? documents.resourceValues(
@@ -137,10 +142,60 @@ enum StorageScanner {
         return total
     }
 
+    /// Library/Caches直下のシステム管理項目。
+    /// Snapshots（アプリスイッチャー用）は削除しようとすると
+    /// NSCocoaErrorDomain 513（権限なし）で必ず失敗し、
+    /// 消す必要もないため、削除・個別表示の対象から外す
+    static let systemManagedCacheEntries: Set<String> = ["Snapshots"]
+
+    /// 1項目を消す。失敗時は中身を先に消してから再試行し、
+    /// 空のフォルダだけ残る・既に無い場合は成功扱いにする
+    /// （システムが即座に作り直す項目や、フォルダ自体だけ
+    /// 保護されている項目で513を失敗として出さないため）。
+    /// 戻り値は失敗時の「domain code」（ファイル名は含めない）
+    static func removeEntry(at url: URL) -> String? {
+        do {
+            try FileManager.default.removeItem(at: url)
+            return nil
+        } catch {
+            if let names = try? FileManager.default
+                .contentsOfDirectory(atPath: url.path) {
+                for name in names {
+                    _ = removeEntry(
+                        at: url.appendingPathComponent(name))
+                }
+            }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return nil
+            } catch {
+                if !FileManager.default
+                    .fileExists(atPath: url.path)
+                    || remainingBytes(of: url) == 0 {
+                    return nil
+                }
+                let nsError = error as NSError
+                return "\(nsError.domain) \(nsError.code)"
+            }
+        }
+    }
+
+    /// 削除後に残っている実ファイル容量
+    private static func remainingBytes(of url: URL) -> Int64 {
+        let values = try? url.resourceValues(
+            forKeys: [.isRegularFileKey, .fileSizeKey])
+        if values?.isRegularFile == true {
+            return Int64(values?.fileSize ?? 0)
+        }
+        return size(of: url)
+    }
+
     /// ディレクトリの中身だけ消す（フォルダ自体は残す）。
     /// 失敗は「domain code」の列で返す（ファイル名は
-    /// 含めない。呼び出し側で診断・画面表示に使う）
-    static func clearContents(of url: URL?) -> [String] {
+    /// 含めない。呼び出し側で診断・画面表示に使う）。
+    /// excludingはシステム管理項目など消さない名前
+    static func clearContents(
+        of url: URL?, excluding: Set<String> = []) -> [String] {
         guard let url else { return ["対象フォルダ不明"] }
         let names: [String]
         do {
@@ -151,14 +206,10 @@ enum StorageScanner {
             return ["一覧取得失敗 \(nsError.domain) \(nsError.code)"]
         }
         var failures: [String] = []
-        for name in names {
-            do {
-                try FileManager.default.removeItem(
-                    at: url.appendingPathComponent(name))
-            } catch {
-                let nsError = error as NSError
-                failures.append(
-                    "\(nsError.domain) \(nsError.code)")
+        for name in names where !excluding.contains(name) {
+            if let failure = removeEntry(
+                at: url.appendingPathComponent(name)) {
+                failures.append(failure)
             }
         }
         return failures
@@ -169,23 +220,28 @@ enum StorageScanner {
     static func clearCacheFolder() async -> [String] {
         URLCache.shared.removeAllCachedResponses()
         return await Task.detached(priority: .utility) {
-            StorageScanner.clearContents(of: StorageScanner.cachesURL)
+            StorageScanner.clearContents(
+                of: StorageScanner.cachesURL,
+                excluding: StorageScanner
+                    .systemManagedCacheEntries)
         }.value
     }
 
     static func clearCacheEntry(_ name: String) async -> [String] {
         URLCache.shared.removeAllCachedResponses()
         return await Task.detached(priority: .utility) {
+            // システム管理項目は消せないため対象外
+            // （一覧にも出していない）
+            guard !StorageScanner.systemManagedCacheEntries
+                .contains(name)
+            else { return [] }
             guard let url = StorageScanner.cachesURL?
                 .appendingPathComponent(name)
             else { return ["対象フォルダ不明"] }
-            do {
-                try FileManager.default.removeItem(at: url)
-                return []
-            } catch {
-                let nsError = error as NSError
-                return ["\(nsError.domain) \(nsError.code)"]
+            if let failure = StorageScanner.removeEntry(at: url) {
+                return [failure]
             }
+            return []
         }.value
     }
 
@@ -196,6 +252,11 @@ enum StorageScanner {
         }.value
     }
 
+    // WKWebsiteDataStoreはメインスレッド専用。呼び出し側の
+    // Taskが背景で走っても（@StateだけのViewのヘルパー経由等）
+    // WebKitを背景スレッドで触らないようMainActorに固定する。
+    // 背景から呼ぶとクラッシュする
+    @MainActor
     static func clearWebCache() async {
         let types: Set<String> = [WKWebsiteDataTypeDiskCache,
                                   WKWebsiteDataTypeMemoryCache,
@@ -208,6 +269,7 @@ enum StorageScanner {
         }
     }
 
+    @MainActor
     static func clearAllWebData() async {
         await withCheckedContinuation { continuation in
             WKWebsiteDataStore.default().removeData(
@@ -820,7 +882,9 @@ struct StorageManagementView: View {
                 let failures = await Task.detached(
                     priority: .utility) {
                     StorageScanner.clearContents(
-                        of: StorageScanner.cachesURL)
+                        of: StorageScanner.cachesURL,
+                        excluding: StorageScanner
+                            .systemManagedCacheEntries)
                         + StorageScanner.clearContents(
                             of: FileManager.default
                                 .temporaryDirectory)
@@ -1049,7 +1113,9 @@ private struct CacheDetailView: View {
         _ operation: @escaping () async -> [String]) {
         busy = true
         deleteError = nil
-        Task {
+        // @State更新を背景スレッドで行わないようMainActor固定
+        // （ファイル削除自体はdetached側で走る）
+        Task { @MainActor in
             let failures = await operation()
             try? await Task.sleep(nanoseconds: 600_000_000)
             await measure()
@@ -1135,7 +1201,10 @@ private struct WebDataDetailView: View {
 
     private func run(_ operation: @escaping () async -> Void) {
         busy = true
-        Task {
+        // @StateだけのViewではヘルパー経由のTaskが背景で走り、
+        // WebKit削除と@State更新が背景スレッドになるため
+        // MainActorに固定する
+        Task { @MainActor in
             await operation()
             // WebKitは反映が遅れるため少し待って再計測
             try? await Task.sleep(nanoseconds: 600_000_000)

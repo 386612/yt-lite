@@ -107,14 +107,14 @@ private func ytGlass(transparency: String,
                      dark: Bool = true,
                      interactive: Bool = false,
                      officialTabBar: Bool = false,
-                     officialTabBarTintOpacity: Double = 0.60)
+                     officialTabBarTintOpacity: Double = 0.70)
     -> Glass {
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
     // tintにし、後ろのサムネイルの色と粒を透かしつつ
     // 明るい背景でも白アイコンが埋もれないようしっかり
     // トーンダウンする（乗算ブレンドの重ねはバーが
     // 真っ白になったため使わない）。tint濃さは設定→
-    // その他→実験で変えられる（初期値ダーク黒0.60／
+    // その他→実験で変えられる（初期値ダーク黒0.70／
     // ライト白0.30）
     if officialTabBar {
         let glass = Glass.clear.tint(
@@ -194,7 +194,7 @@ extension View {
     func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65),
                         interactive: Bool = false,
                         officialTabBar: Bool = false,
-                        officialTabBarTintOpacity: Double = 0.60)
+                        officialTabBarTintOpacity: Double = 0.70)
         -> some View {
         modifier(YTGlassCapsuleModifier(
             fallback: fallback, interactive: interactive,
@@ -432,7 +432,7 @@ private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
     var interactive: Bool = false
     var officialTabBar: Bool = false
-    var officialTabBarTintOpacity: Double = 0.60
+    var officialTabBarTintOpacity: Double = 0.70
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency

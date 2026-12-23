@@ -732,7 +732,6 @@ struct HistoryView: View {
     @Binding var path: [Route]
     @EnvironmentObject private var session: PlaybackSession
     private let api = InnerTubeData()
-    @State private var paused = Settings.historyPaused
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
     @State private var isLoading = true
@@ -796,20 +795,7 @@ struct HistoryView: View {
 
     var body: some View {
         Group {
-            if paused {
-                VStack(spacing: 14) {
-                    Image(systemName: "pause.circle")
-                        .font(.largeTitle)
-                        .foregroundColor(.gray)
-                    Text(verbatim: L("履歴は一時停止中です"))
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    Text(verbatim: L("このアプリでは履歴を表示しません。"))
-                        .font(.footnote)
-                        .foregroundColor(YTColor.secondaryText)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isLoading && videos.isEmpty {
+            if isLoading && videos.isEmpty {
                 ProgressView().tint(YTColor.primaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, videos.isEmpty {
@@ -873,16 +859,11 @@ struct HistoryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
-            if !paused { await load() }
+            await load()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button(paused ? L("履歴を再開") : L("履歴を一時停止")) {
-                        paused.toggle()
-                        Settings.historyPaused = paused
-                        if !paused { Task { await load() } }
-                    }
                     Button(L("表示中の履歴をすべて非表示"), role: .destructive) {
                         for video in videos {
                             Settings.hideHistoryItem(video.id)
@@ -1324,21 +1305,21 @@ struct MyPageView: View {
     @AppStorage(Settings.myPageGradientLightOuterKey)
     private var gradientLightOuter = 0.03
     @AppStorage(Settings.myPageGradientMiddleLocationKey)
-    private var gradientMiddleLocation = 0.35
+    private var gradientMiddleLocation = 0.45
     @AppStorage(Settings.myPageGradientOuterLocationKey)
     private var gradientOuterLocation = 0.65
     @AppStorage(Settings.myPageGradientRadiusKey)
-    private var gradientRadius = 400.0
+    private var gradientRadius = 450.0
     @AppStorage(Settings.myPageGradientHeightKey)
-    private var gradientHeight = 560.0
+    private var gradientHeight = 600.0
     @AppStorage(Settings.myPageGradientTopOverflowKey)
     private var gradientTopOverflow = 100.0
     @AppStorage(Settings.myPageGradientCenterXKey)
-    private var gradientCenterX = 48.0
+    private var gradientCenterX = 45.0
     @AppStorage(Settings.myPageGradientCenterYKey)
     private var gradientCenterY = 49.0
     @AppStorage(Settings.myPageGradientSaturationKey)
-    private var gradientSaturation = 1.0
+    private var gradientSaturation = 2.0
 
     private let api = InnerTubeData()
 
@@ -2066,7 +2047,7 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
     // 履歴
-    @State private var recordHistory = !Settings.historyPaused
+    @State private var localHistory = Settings.localHistoryEnabled
     @State private var serverHistory = Settings.serverHistoryEnabled
     @State private var confirmClearHistory = false
     @AppStorage(Settings.metalHUDEnabledKey)
@@ -2075,25 +2056,25 @@ struct SettingsSheetView: View {
     private var trafficHUD = false
     // 公式風タブバー実験設定（設定→その他→実験）
     @AppStorage(Settings.officialTabDarkTintKey)
-    private var officialTabDarkTint = 0.60
+    private var officialTabDarkTint = 0.70
     @AppStorage(Settings.officialTabDarkGlossTopKey)
-    private var officialTabDarkGlossTop = 0.10
+    private var officialTabDarkGlossTop = 0.00
     @AppStorage(Settings.officialTabDarkGlossMiddleKey)
-    private var officialTabDarkGlossMiddle = 0.03
+    private var officialTabDarkGlossMiddle = 0.00
     @AppStorage(Settings.officialTabDarkGlossBottomKey)
-    private var officialTabDarkGlossBottom = 0.06
+    private var officialTabDarkGlossBottom = 0.00
     @AppStorage(Settings.officialTabDarkRimTopKey)
-    private var officialTabDarkRimTop = 0.10
+    private var officialTabDarkRimTop = 0.05
     @AppStorage(Settings.officialTabDarkRimMiddleKey)
-    private var officialTabDarkRimMiddle = 0.10
+    private var officialTabDarkRimMiddle = 0.05
     @AppStorage(Settings.officialTabDarkRimBottomKey)
-    private var officialTabDarkRimBottom = 0.10
+    private var officialTabDarkRimBottom = 0.05
     @AppStorage(Settings.officialTabDarkPillKey)
-    private var officialTabDarkPill = 0.14
+    private var officialTabDarkPill = 0.12
     @AppStorage(Settings.officialTabDarkPillRimKey)
-    private var officialTabDarkPillRim = 0.14
+    private var officialTabDarkPillRim = 0.12
     @AppStorage(Settings.officialTabDarkShadowKey)
-    private var officialTabDarkShadow = 0.22
+    private var officialTabDarkShadow = 0.00
     @AppStorage(Settings.officialTabLightTintKey)
     private var officialTabLightTint = 0.30
     @AppStorage(Settings.officialTabLightGlossTopKey)
@@ -2136,21 +2117,21 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.myPageGradientLightOuterKey)
     private var myPageGradientLightOuter = 0.03
     @AppStorage(Settings.myPageGradientMiddleLocationKey)
-    private var myPageGradientMiddleLocation = 0.35
+    private var myPageGradientMiddleLocation = 0.45
     @AppStorage(Settings.myPageGradientOuterLocationKey)
     private var myPageGradientOuterLocation = 0.65
     @AppStorage(Settings.myPageGradientRadiusKey)
-    private var myPageGradientRadius = 400.0
+    private var myPageGradientRadius = 450.0
     @AppStorage(Settings.myPageGradientHeightKey)
-    private var myPageGradientHeight = 560.0
+    private var myPageGradientHeight = 600.0
     @AppStorage(Settings.myPageGradientTopOverflowKey)
     private var myPageGradientTopOverflow = 100.0
     @AppStorage(Settings.myPageGradientCenterXKey)
-    private var myPageGradientCenterX = 48.0
+    private var myPageGradientCenterX = 45.0
     @AppStorage(Settings.myPageGradientCenterYKey)
     private var myPageGradientCenterY = 49.0
     @AppStorage(Settings.myPageGradientSaturationKey)
-    private var myPageGradientSaturation = 1.0
+    private var myPageGradientSaturation = 2.0
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
     @State private var playlistDebug = Settings.playlistDebug
@@ -2273,7 +2254,6 @@ struct SettingsSheetView: View {
             historySection
             otherSection
         }
-        .animation(.easeInOut(duration: 0.2), value: recordHistory)
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
@@ -2477,52 +2457,52 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("黒tint濃さ"),
                     value: $officialTabDarkTint,
-                    defaultValue: 0.60,
+                    defaultValue: 0.70,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・上（白）"),
                     value: $officialTabDarkGlossTop,
-                    defaultValue: 0.10,
+                    defaultValue: 0.00,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・中（白）"),
                     value: $officialTabDarkGlossMiddle,
-                    defaultValue: 0.03,
+                    defaultValue: 0.00,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・下（黒）"),
                     value: $officialTabDarkGlossBottom,
-                    defaultValue: 0.06,
+                    defaultValue: 0.00,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・上（白）"),
                     value: $officialTabDarkRimTop,
-                    defaultValue: 0.10,
+                    defaultValue: 0.05,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・中（白）"),
                     value: $officialTabDarkRimMiddle,
-                    defaultValue: 0.10,
+                    defaultValue: 0.05,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・下（白）"),
                     value: $officialTabDarkRimBottom,
-                    defaultValue: 0.10,
+                    defaultValue: 0.05,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル（白）"),
                     value: $officialTabDarkPill,
-                    defaultValue: 0.14,
+                    defaultValue: 0.12,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル縁（白）"),
                     value: $officialTabDarkPillRim,
-                    defaultValue: 0.14,
+                    defaultValue: 0.12,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("影（黒）"),
                     value: $officialTabDarkShadow,
-                    defaultValue: 0.22,
+                    defaultValue: 0.00,
                     range: 0...0.6, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（ダーク）"))
@@ -2651,7 +2631,7 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中間位置"),
                     value: $myPageGradientMiddleLocation,
-                    defaultValue: 0.35,
+                    defaultValue: 0.45,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側位置"),
@@ -2661,12 +2641,12 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("半径"),
                     value: $myPageGradientRadius,
-                    defaultValue: 400.0,
+                    defaultValue: 450.0,
                     range: 50...1000, step: 10)
                 OfficialTabBarValueRow(
                     title: L("高さ"),
                     value: $myPageGradientHeight,
-                    defaultValue: 560.0,
+                    defaultValue: 600.0,
                     range: 100...1200, step: 10)
                 OfficialTabBarValueRow(
                     title: L("上へのはみ出し"),
@@ -2676,7 +2656,7 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中心X"),
                     value: $myPageGradientCenterX,
-                    defaultValue: 48.0,
+                    defaultValue: 45.0,
                     range: 0...200, step: 1)
                 OfficialTabBarValueRow(
                     title: L("中心Y"),
@@ -2686,7 +2666,7 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $myPageGradientSaturation,
-                    defaultValue: 1.0,
+                    defaultValue: 2.0,
                     range: 0...2, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（共通）"))
@@ -2731,23 +2711,23 @@ struct SettingsSheetView: View {
                    defaultValue: Double)])] {
         [
             (L("公式風タブバー（ダーク）"), [
-                (L("黒tint濃さ"), officialTabDarkTint, 0.60),
+                (L("黒tint濃さ"), officialTabDarkTint, 0.70),
                 (L("光沢・上（白）"),
-                 officialTabDarkGlossTop, 0.10),
+                 officialTabDarkGlossTop, 0.00),
                 (L("光沢・中（白）"),
-                 officialTabDarkGlossMiddle, 0.03),
+                 officialTabDarkGlossMiddle, 0.00),
                 (L("光沢・下（黒）"),
-                 officialTabDarkGlossBottom, 0.06),
+                 officialTabDarkGlossBottom, 0.00),
                 (L("縁・上（白）"),
-                 officialTabDarkRimTop, 0.10),
+                 officialTabDarkRimTop, 0.05),
                 (L("縁・中（白）"),
-                 officialTabDarkRimMiddle, 0.10),
+                 officialTabDarkRimMiddle, 0.05),
                 (L("縁・下（白）"),
-                 officialTabDarkRimBottom, 0.10),
-                (L("ピル（白）"), officialTabDarkPill, 0.14),
+                 officialTabDarkRimBottom, 0.05),
+                (L("ピル（白）"), officialTabDarkPill, 0.12),
                 (L("ピル縁（白）"),
-                 officialTabDarkPillRim, 0.14),
-                (L("影（黒）"), officialTabDarkShadow, 0.22),
+                 officialTabDarkPillRim, 0.12),
+                (L("影（黒）"), officialTabDarkShadow, 0.00),
             ]),
             (L("公式風タブバー（ライト）"), [
                 (L("白tint濃さ"), officialTabLightTint, 0.30),
@@ -2794,16 +2774,16 @@ struct SettingsSheetView: View {
             ]),
             (L("マイページグラデーション（共通）"), [
                 (L("中間位置"),
-                 myPageGradientMiddleLocation, 0.35),
+                 myPageGradientMiddleLocation, 0.45),
                 (L("外側位置"),
                  myPageGradientOuterLocation, 0.65),
-                (L("半径"), myPageGradientRadius, 400.0),
-                (L("高さ"), myPageGradientHeight, 560.0),
+                (L("半径"), myPageGradientRadius, 450.0),
+                (L("高さ"), myPageGradientHeight, 600.0),
                 (L("上へのはみ出し"),
                  myPageGradientTopOverflow, 100.0),
-                (L("中心X"), myPageGradientCenterX, 48.0),
+                (L("中心X"), myPageGradientCenterX, 45.0),
                 (L("中心Y"), myPageGradientCenterY, 49.0),
-                (L("彩度"), myPageGradientSaturation, 1.0),
+                (L("彩度"), myPageGradientSaturation, 2.0),
             ]),
         ]
     }
@@ -2854,16 +2834,16 @@ struct SettingsSheetView: View {
     }
 
     private func resetOfficialTabBarValues() {
-        officialTabDarkTint = 0.60
-        officialTabDarkGlossTop = 0.10
-        officialTabDarkGlossMiddle = 0.03
-        officialTabDarkGlossBottom = 0.06
-        officialTabDarkRimTop = 0.10
-        officialTabDarkRimMiddle = 0.10
-        officialTabDarkRimBottom = 0.10
-        officialTabDarkPill = 0.14
-        officialTabDarkPillRim = 0.14
-        officialTabDarkShadow = 0.22
+        officialTabDarkTint = 0.70
+        officialTabDarkGlossTop = 0.00
+        officialTabDarkGlossMiddle = 0.00
+        officialTabDarkGlossBottom = 0.00
+        officialTabDarkRimTop = 0.05
+        officialTabDarkRimMiddle = 0.05
+        officialTabDarkRimBottom = 0.05
+        officialTabDarkPill = 0.12
+        officialTabDarkPillRim = 0.12
+        officialTabDarkShadow = 0.00
         officialTabLightTint = 0.30
         officialTabLightGlossTop = 0.30
         officialTabLightGlossMiddle = 0.10
@@ -2887,14 +2867,14 @@ struct SettingsSheetView: View {
         myPageGradientLightCenter = 0.32
         myPageGradientLightMiddle = 0.10
         myPageGradientLightOuter = 0.03
-        myPageGradientMiddleLocation = 0.35
+        myPageGradientMiddleLocation = 0.45
         myPageGradientOuterLocation = 0.65
-        myPageGradientRadius = 400
-        myPageGradientHeight = 560
+        myPageGradientRadius = 450
+        myPageGradientHeight = 600
         myPageGradientTopOverflow = 100
-        myPageGradientCenterX = 48
+        myPageGradientCenterX = 45
         myPageGradientCenterY = 49
-        myPageGradientSaturation = 1.0
+        myPageGradientSaturation = 2.0
     }
 
     private var accountPage: some View {
@@ -3274,17 +3254,14 @@ struct SettingsSheetView: View {
 
     private var historySection: some View {
         Section {
-            Toggle(LK("視聴履歴を記録"), isOn: $recordHistory)
-                .onChange(of: recordHistory) { _, value in
-                    Settings.historyPaused = !value
-                    onChange()
+            Toggle(LK("ローカル履歴を保存"), isOn: $localHistory)
+                .onChange(of: localHistory) { _, value in
+                    Settings.localHistoryEnabled = value
                 }
-            if recordHistory {
-                Toggle(LK("サーバー履歴に記録"), isOn: $serverHistory)
-                    .onChange(of: serverHistory) { _, value in
-                        Settings.serverHistoryEnabled = value
-                    }
-            }
+            Toggle(LK("サーバー履歴に記録"), isOn: $serverHistory)
+                .onChange(of: serverHistory) { _, value in
+                    Settings.serverHistoryEnabled = value
+                }
             Button(L("視聴履歴をクリア"), role: .destructive) {
                 confirmClearHistory = true
             }
@@ -3295,7 +3272,7 @@ struct SettingsSheetView: View {
         } header: {
             Text(verbatim: L("履歴とプライバシー"))
         } footer: {
-            Text(verbatim: L("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。OFFでもこのアプリ内の履歴表示は残る。"))
+            Text(verbatim: L("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。"))
         }
     }
 

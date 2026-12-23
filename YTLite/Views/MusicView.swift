@@ -98,13 +98,13 @@ final class MusicLibraryState: ObservableObject {
     /// 端末に保存して次回も使う。ここに無い新しい
     /// プレイリストは取得順で後ろに付く
     @Published var playlistOrder: [String] = []
-    @Published var hiddenPlaylistIDs: Set<String> = []
-    @Published var checkedPlaylistIDs: Set<String> = []
-    /// hidden／checkedがどの取得経路（cookie／tv）で
-    /// 判定した結果か。ログイン状態が変わって経路が
-    /// 変わったら、前経路の判定結果は使わず判定し直す
-    /// （表示には使わないため購読対象外）
-    var playlistContentCheckRoute: String?
+    /// 手動で非表示にしたプレイリストID（「オフライン」
+    /// 「いいねした曲」の行IDを含む）。端末に保存する
+    @Published var manuallyHiddenPlaylistIDs: Set<String> = []
+    /// ライブラリのプレイリスト選択（編集）中か。
+    /// 編集時は非表示分もチェック外れで表示し、
+    /// シャッフル位置の丸チェックで表示／非表示を切り替える
+    @Published var isEditingPlaylists: Bool = false
     /// 前回一覧へ統合したリンク追加分のID。設定→その他で
     /// 削除された分を、サーバー分が空の時でも一覧から
     /// 消せるように覚える（表示には使わない）
@@ -370,13 +370,13 @@ final class MusicState {
         get { library.playlistOrder }
         set { library.playlistOrder = newValue }
     }
-    var hiddenPlaylistIDs: Set<String> {
-        get { library.hiddenPlaylistIDs }
-        set { library.hiddenPlaylistIDs = newValue }
+    var manuallyHiddenPlaylistIDs: Set<String> {
+        get { library.manuallyHiddenPlaylistIDs }
+        set { library.manuallyHiddenPlaylistIDs = newValue }
     }
-    var checkedPlaylistIDs: Set<String> {
-        get { library.checkedPlaylistIDs }
-        set { library.checkedPlaylistIDs = newValue }
+    var isEditingPlaylists: Bool {
+        get { library.isEditingPlaylists }
+        set { library.isEditingPlaylists = newValue }
     }
     var knownLinkedPlaylistIDs: Set<String> {
         get { library.knownLinkedPlaylistIDs }
@@ -1184,13 +1184,15 @@ private struct MusicViewContent: View {
         get { state.playlistOrder }
         nonmutating set { state.playlistOrder = newValue }
     }
-    private var hiddenPlaylistIDs: Set<String> {
-        get { state.hiddenPlaylistIDs }
-        nonmutating set { state.hiddenPlaylistIDs = newValue }
+    private var manuallyHiddenPlaylistIDs: Set<String> {
+        get { state.manuallyHiddenPlaylistIDs }
+        nonmutating set {
+            state.manuallyHiddenPlaylistIDs = newValue
+        }
     }
-    private var checkedPlaylistIDs: Set<String> {
-        get { state.checkedPlaylistIDs }
-        nonmutating set { state.checkedPlaylistIDs = newValue }
+    private var isEditingPlaylists: Bool {
+        get { state.isEditingPlaylists }
+        nonmutating set { state.isEditingPlaylists = newValue }
     }
     private var knownLinkedPlaylistIDs: Set<String> {
         get { state.knownLinkedPlaylistIDs }
@@ -2668,57 +2670,26 @@ private struct MusicViewContent: View {
 
     // MARK: - ライブラリ
 
-    /// 曲なしプレイリストの中身確認経路。
-    /// 判定・詳細ともWEB_REMIXで統一する（TV文脈では
-    /// 曲もTV形式で返り、Music形式で拾えない分まで
-    /// 曲なし扱いになったため。実機報告2026-12-23）。
-    /// Cookie認証が実際に付く場合はWEB_REMIX＋Cookie、
-    /// デバイスコードのみ（Cookie認証が付かない場合を
-    /// 含む）の場合はWEB_REMIXゲストで確認する。
-    /// ゲストでは非公開プレイリストが空に見える可能性が
-    /// ある。併用時はCookie側アカウントとTV側アカウント
-    /// が同一とは限らないため判定しない（表示側に倒す）。
-    /// 未ログインも判定しない
-    private enum PlaylistContentCheckRoute: String {
-        case webRemix = "WEB_REMIX"
-    }
-
-    private var playlistContentCheckRoute:
-        PlaylistContentCheckRoute? {
-        if OAuth.isLoggedIn == Auth.hasCookieAuth {
-            return nil
-        }
-        return .webRemix
-    }
-
-    private var canHideByContentCheck: Bool {
-        playlistContentCheckRoute != nil
-    }
-
     /// Musicに表示する自分のプレイリスト（ライブラリと
-    /// ホームの棚で共通）。件数0と確定したものと、中身確認で
-    /// 曲が1件も取れないと確定したものは除く。通常動画が
-    /// 混ざっていても、曲として取れる項目があれば表示する。
-    /// 中身確認できないログイン状態では非表示判定を適用
-    /// しない（表示側に倒す）
+    /// ホームの「自分のプレイリスト」棚で共通）。
+    /// 手動で非表示にした分だけ除く（曲なし等の自動判定は
+    /// しない）。保存先選択はmyPlaylistsを直接使うため、
+    /// 非表示分も保存先には出る
     private var visibleMyPlaylists: [PlaylistItem] {
-        // リンクから追加した分は曲なし・中身確認不可でも
-        // 消さない（限定公開・共同制作者分を明示的に
-        // 追加したもののため）
-        let linkedIDs = LinkedPlaylists.ids
-        let visible = myPlaylists.filter {
-            linkedIDs.contains($0.id)
-                || (!isEmptyPlaylist($0)
-                    && (!canHideByContentCheck
-                        || !hiddenPlaylistIDs.contains($0.id)))
+        orderedMyPlaylists.filter {
+            !manuallyHiddenPlaylistIDs.contains($0.id)
         }
-        // ライブラリで並び替えた順を優先し、順番に無い
-        // 新しいプレイリストは取得順のまま後ろに付ける
-        guard !playlistOrder.isEmpty else { return visible }
+    }
+
+    /// 自分のプレイリスト全部（非表示分含む）を、
+    /// ライブラリで並び替えた順に並べたもの。順番に無い
+    /// 新しいプレイリストは取得順で後ろに付く
+    private var orderedMyPlaylists: [PlaylistItem] {
+        guard !playlistOrder.isEmpty else { return myPlaylists }
         let rank = Dictionary(
             playlistOrder.enumerated().map { ($1, $0) },
             uniquingKeysWith: { first, _ in first })
-        return visible.enumerated().sorted {
+        return myPlaylists.enumerated().sorted {
             let a = rank[$0.element.id] ?? Int.max
             let b = rank[$1.element.id] ?? Int.max
             return a != b ? a < b : $0.offset < $1.offset
@@ -2729,16 +2700,25 @@ private struct MusicViewContent: View {
     /// 「オフライン」と「いいねした曲」も含む）。並び替えた
     /// 順を優先し、順番に無い「オフライン」は従来通り先頭、
     /// 「いいねした曲」はその次、新しいプレイリストは
-    /// 取得順のまま後ろに付ける
-    private var libraryPlaylistIDs: [String] {
+    /// 取得順のまま後ろに付ける。手動非表示分は通常時は
+    /// 出さず、選択（編集）時だけチェック外れで出す
+    private func libraryPlaylistIDs(
+        includeHidden: Bool) -> [String] {
+        func shown(_ id: String) -> Bool {
+            includeHidden
+                || !manuallyHiddenPlaylistIDs.contains(id)
+        }
         var base: [String] = []
-        if !musicCache.items.isEmpty {
+        if !musicCache.items.isEmpty,
+           shown(Self.cachedPlaylistID) {
             base.append(Self.cachedPlaylistID)
         }
-        if let likedShelf, !likedShelf.items.isEmpty {
+        if let likedShelf, !likedShelf.items.isEmpty,
+           shown(Self.likedPlaylistID) {
             base.append(Self.likedPlaylistID)
         }
-        base += visibleMyPlaylists.map { $0.id }
+        base += orderedMyPlaylists.map { $0.id }
+            .filter { shown($0) }
         guard !playlistOrder.isEmpty else { return base }
         let rank = Dictionary(
             playlistOrder.enumerated().map { ($1, $0) },
@@ -2755,21 +2735,51 @@ private struct MusicViewContent: View {
         }.map { $0.element }
     }
 
+    private static let manuallyHiddenPlaylistsKey =
+        "ytlite.musicManuallyHiddenPlaylistIDs"
+
+    /// 選択（編集）時の丸チェック。チェック＝表示、
+    /// 外す＝非表示。変更は即保存する
+    private func playlistVisibilityCheck(
+        id: String) -> some View {
+        let visible = !manuallyHiddenPlaylistIDs.contains(id)
+        return Button {
+            if visible {
+                manuallyHiddenPlaylistIDs.insert(id)
+            } else {
+                manuallyHiddenPlaylistIDs.remove(id)
+            }
+            UserDefaults.standard.set(
+                Array(manuallyHiddenPlaylistIDs),
+                forKey: Self.manuallyHiddenPlaylistsKey)
+        } label: {
+            Image(systemName: visible
+                  ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 24))
+                .foregroundColor(visible ? .white : .gray)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, -6)
+        .accessibilityLabel(LK(visible
+                               ? "非表示にする" : "表示する"))
+    }
+
     private static let playlistOrderKey =
         "ytlite.musicPlaylistOrder"
     /// プレイリスト行右端の上下シェブロンで1つ移動する。
     /// 端ではボタン自体を押せなくする。「オフライン」も
     /// 同じ並びの中で移動し、順番は保存される
     private func movePlaylist(id: String, by delta: Int) {
-        var ids = libraryPlaylistIDs
+        var ids = libraryPlaylistIDs(includeHidden: true)
         guard let index = ids.firstIndex(of: id)
         else { return }
         let target = index + delta
         guard ids.indices.contains(target) else { return }
         ids.swapAt(index, target)
-        // 表示されていない分（空・非表示・キャッシュが
-        // 空の間の「オフライン」）の順番は元の位置に
-        // 残して保持する
+        // 一覧に出ていない分（キャッシュが空の間の
+        // 「オフライン」等）の順番は元の位置に残して保持する
         var full = ids
         for (oldIndex, restID) in playlistOrder.enumerated()
         where !ids.contains(restID) {
@@ -2825,42 +2835,6 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// 件数が0と明示されたプレイリストを空とみなす。
-    /// それ以外は loadLibrary で中身を確認し、曲が1件も
-    /// 取れなかったものが hiddenPlaylistIDs に入る
-    private func isEmptyPlaylist(_ playlist: PlaylistItem) -> Bool {
-        guard let raw = playlist.videoCountText else { return false }
-        var normalized = raw
-        for (full, half) in zip("０１２３４５６７８９",
-                                "0123456789") {
-            normalized = normalized.replacingOccurrences(
-                of: String(full), with: String(half))
-        }
-        let text = normalized.lowercased()
-            .filter { !$0.isWhitespace && $0 != "," }
-        if text == "0" || text.contains("動画なし")
-            || text.contains("曲なし")
-            || text.contains("novideos")
-            || text.contains("nosongs") {
-            return true
-        }
-        // 「0本」「0曲」「0videos」等。10本等の途中にある0は除く
-        let units = ["本の動画", "videos", "video", "songs",
-                     "song", "tracks", "track", "items",
-                     "item", "episodes", "episode",
-                     "本", "曲", "件", "個"]
-        let chars = Array(text)
-        for i in chars.indices where chars[i] == "0" {
-            if i > 0, chars[i - 1].isNumber { continue }
-            guard i + 1 < chars.count else { continue }
-            let rest = String(chars[(i + 1)...])
-            if units.contains(where: { rest.hasPrefix($0) }) {
-                return true
-            }
-        }
-        return false
-    }
-
     /// キャッシュ済み曲だけの自動プレイリストのID
     /// （サーバー上のプレイリストではないためbrowseIDは持たない。
     /// ショートカットのプレイリスト選択と共通）
@@ -2911,6 +2885,7 @@ private struct MusicViewContent: View {
                                    count: Int) -> some View {
         HStack(spacing: 12) {
             Button {
+                guard !isEditingPlaylists else { return }
                 openedList = MusicItem(
                     id: Self.cachedPlaylistID,
                     title: L("オフライン"),
@@ -2957,31 +2932,39 @@ private struct MusicViewContent: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            // 右端は他のプレイリストと同じシャッフル再生
-            Button {
-                let songs = cachedTracks
-                guard !songs.isEmpty else { return }
-                shuffleOn = true
-                playQueue(songs,
-                          startAt: Int.random(in: 0..<songs.count))
-            } label: {
-                Image(systemName: "shuffle")
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color(white: 0.18))
-                    .clipShape(Circle())
+            // 選択（編集）時はシャッフルの位置に丸チェック、
+            // 上下シェブロンは編集時だけ出す
+            if isEditingPlaylists {
+                playlistVisibilityCheck(
+                    id: Self.cachedPlaylistID)
+                playlistMoveButtons(id: Self.cachedPlaylistID,
+                                    index: index, count: count)
+            } else {
+                Button {
+                    let songs = cachedTracks
+                    guard !songs.isEmpty else { return }
+                    shuffleOn = true
+                    playQueue(songs,
+                              startAt: Int.random(
+                                in: 0..<songs.count))
+                } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color(white: 0.18))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(LK("シャッフル再生"))
             }
-            .buttonStyle(.plain)
-            // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
-            .padding(.trailing, -6)
-            .accessibilityLabel(LK("シャッフル再生"))
-            // 上下シェブロンで1つ移動。端では押せない
-            playlistMoveButtons(id: Self.cachedPlaylistID,
-                                index: index, count: count)
         }
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .padding(.vertical, 10)
+        .opacity(isEditingPlaylists
+                 && manuallyHiddenPlaylistIDs
+                     .contains(Self.cachedPlaylistID)
+                 ? 0.5 : 1)
     }
 
     /// ライブラリのプレイリスト一覧に出す
@@ -2994,6 +2977,7 @@ private struct MusicViewContent: View {
         let items = likedShelf?.items ?? []
         return HStack(spacing: 12) {
             Button {
+                guard !isEditingPlaylists else { return }
                 open(MusicItem(
                     id: Self.likedPlaylistID,
                     title: L("いいねした曲"),
@@ -3034,26 +3018,32 @@ private struct MusicViewContent: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            // 右端は他のプレイリストと同じシャッフル再生
-            Button {
-                shufflePlayLiked()
-            } label: {
-                Image(systemName: "shuffle")
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color(white: 0.18))
-                    .clipShape(Circle())
+            if isEditingPlaylists {
+                playlistVisibilityCheck(
+                    id: Self.likedPlaylistID)
+                playlistMoveButtons(id: Self.likedPlaylistID,
+                                    index: index, count: count)
+            } else {
+                Button {
+                    shufflePlayLiked()
+                } label: {
+                    Image(systemName: "shuffle")
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Color(white: 0.18))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(LK("シャッフル再生"))
             }
-            .buttonStyle(.plain)
-            // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
-            .padding(.trailing, -6)
-            .accessibilityLabel(LK("シャッフル再生"))
-            playlistMoveButtons(id: Self.likedPlaylistID,
-                                index: index, count: count)
         }
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .padding(.vertical, 10)
+        .opacity(isEditingPlaylists
+                 && manuallyHiddenPlaylistIDs
+                     .contains(Self.likedPlaylistID)
+                 ? 0.5 : 1)
     }
 
     // ScrollView自体は常駐させ、中身だけ切り替える。
@@ -3068,7 +3058,7 @@ private struct MusicViewContent: View {
                 ProgressView().tint(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 200)
-            } else if visibleMyPlaylists.isEmpty
+            } else if myPlaylists.isEmpty
                 && libraryShelves.isEmpty
                 && musicCache.items.isEmpty {
                 Text(Settings.isLoggedIn
@@ -3086,30 +3076,62 @@ private struct MusicViewContent: View {
                     // 入れて上下シェブロンで並び替えできる
                     // （ログイン不要で、キャッシュが1曲でも
                     // あれば出す。初期位置は先頭）
-                    if !visibleMyPlaylists.isEmpty
+                    // 全件非表示でも「選択」から戻せるよう、
+                    // 見出しは非表示分しか無くても出す
+                    if !myPlaylists.isEmpty
                         || !musicCache.items.isEmpty
                         || !(likedShelf?.items.isEmpty ?? true) {
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(verbatim: L("プレイリスト"))
-                                .font(.title3.bold())
-                                .padding(.horizontal, 14)
-                                .padding(.bottom, 6)
-                            ForEach(Array(libraryPlaylistIDs.enumerated()),
+                            HStack {
+                                Text(verbatim: L("プレイリスト"))
+                                    .font(.title3.bold())
+                                Spacer()
+                                Button {
+                                    withAnimation(
+                                        .easeInOut(duration: 0.2)) {
+                                        isEditingPlaylists.toggle()
+                                    }
+                                } label: {
+                                    Text(verbatim: L(isEditingPlaylists
+                                         ? "完了" : "選択"))
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(
+                                            isEditingPlaylists
+                                            ? .white : .gray)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(
+                                                isEditingPlaylists
+                                                ? Color.blue
+                                                : Color.white
+                                                    .opacity(0.12)))
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 6)
+                            let playlistIDs = libraryPlaylistIDs(
+                                includeHidden: isEditingPlaylists)
+                            ForEach(Array(playlistIDs.enumerated()),
                                     id: \.element) { index, playlistID in
                                 if playlistID == Self.cachedPlaylistID {
                                     cachedPlaylistRow(
                                         index: index,
-                                        count: libraryPlaylistIDs.count)
+                                        count: playlistIDs.count)
                                 } else if playlistID
                                     == Self.likedPlaylistID {
                                     likedPlaylistRow(
                                         index: index,
-                                        count: libraryPlaylistIDs.count)
+                                        count: playlistIDs.count)
                                 } else if let playlist =
-                                    visibleMyPlaylists.first(
+                                    orderedMyPlaylists.first(
                                         where: { $0.id == playlistID }) {
                                 HStack(spacing: 12) {
                                     Button {
+                                        guard !isEditingPlaylists
+                                        else { return }
                                         open(MusicItem(
                                             id: "VL\(playlist.id)",
                                             title: playlist.title,
@@ -3144,30 +3166,40 @@ private struct MusicViewContent: View {
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    // 右端は矢印ではなくシャッフル再生
-                                    Button {
-                                        shufflePlayPlaylist(playlist)
-                                    } label: {
-                                        Image(systemName: "shuffle")
-                                            .foregroundColor(.white)
-                                            .frame(width: 36, height: 36)
-                                            .background(Color(white: 0.18))
-                                            .clipShape(Circle())
+                                    if isEditingPlaylists {
+                                        playlistVisibilityCheck(
+                                            id: playlist.id)
+                                        playlistMoveButtons(
+                                            id: playlist.id,
+                                            index: index,
+                                            count: libraryPlaylistIDs(
+                                                includeHidden: true)
+                                                .count)
+                                    } else {
+                                        Button {
+                                            shufflePlayPlaylist(
+                                                playlist)
+                                        } label: {
+                                            Image(systemName: "shuffle")
+                                                .foregroundColor(.white)
+                                                .frame(width: 36,
+                                                       height: 36)
+                                                .background(
+                                                    Color(white: 0.18))
+                                                .clipShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(
+                                            LK("シャッフル再生"))
                                     }
-                                    .buttonStyle(.plain)
-                                    // シェブロン側へ少し寄せる（当たり判定は36ptのまま）
-                                    .padding(.trailing, -6)
-                                    .accessibilityLabel(LK("シャッフル再生"))
-                                    // 上下シェブロンで1つ移動。
-                                    // 端では押せない
-                                    playlistMoveButtons(
-                                        id: playlist.id,
-                                        index: index,
-                                        count: libraryPlaylistIDs.count)
                                 }
                                 .padding(.leading, 14)
                                 .padding(.trailing, 6)
                                 .padding(.vertical, 10)
+                                .opacity(isEditingPlaylists
+                                         && manuallyHiddenPlaylistIDs
+                                             .contains(playlist.id)
+                                         ? 0.5 : 1)
                                 }
                             }
                         }
@@ -3190,7 +3222,7 @@ private struct MusicViewContent: View {
                                 : nil)
                     }
                     if Settings.isLoggedIn, !Auth.hasCookieAuth {
-                        Text(verbatim: L("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です"))
+                        Text(verbatim: L("アルバム等の一部の個人向け表示にはCookieログインが必要です"))
                             .font(.caption).foregroundColor(.gray)
                             .padding(.horizontal, 14)
                     }
@@ -5156,6 +5188,9 @@ private struct MusicViewContent: View {
             forKey: Self.searchHistoryKey) ?? []
         playlistOrder = UserDefaults.standard.stringArray(
             forKey: Self.playlistOrderKey) ?? []
+        manuallyHiddenPlaylistIDs = Set(
+            UserDefaults.standard.stringArray(
+                forKey: Self.manuallyHiddenPlaylistsKey) ?? [])
         let savedProviders = UserDefaults.standard.dictionary(
             forKey: Self.lyricsProviderKey) as? [String: String]
             ?? [:]
@@ -5939,176 +5974,35 @@ private struct MusicViewContent: View {
             knownLinkedPlaylistIDs.contains($0.id)
                 && !currentLinkedIDs.contains($0.id)
         }
-        // 取得した一覧はすぐ描画へ出さず、曲なし判定
-        // （仕分け）が終わってから判定結果と一緒に公開する。
-        // 先に一覧だけ出すと、曲なしプレイリストが一瞬
-        // 見えてから消えるため。初回は既存の読み込み表示
-        // （ProgressView）のまま待ち、更新時は仕分け済みの
-        // 既存一覧を表示したまま裏で仕分けて差し替える。
         // 取得失敗（nil）や、既存の一覧があるのに空が返った
         // 時は既存の一覧を残す。以前は失敗も空配列で上書き
         // していたため、プル更新で一覧が消えて再度プルすると
-        // 戻る、という出たり消えたりになった
-        var candidatePlaylists = myPlaylists
+        // 戻る、という出たり消えたりになった。
+        // 曲なし等の自動非表示判定はしない（非表示は
+        // ライブラリの「選択」での手動指定だけ）。中身確認の
+        // 通信も無くなるため、一覧は取得でき次第そのまま出す
         var fetchedNewPlaylists = false
-        if let fetched = await dataAPI.myPlaylists(
-            forceRefresh: forceRefresh),
-           !fetched.isEmpty || candidatePlaylists.isEmpty {
-            candidatePlaylists = fetched
-            fetchedNewPlaylists = true
-        }
-        // 削除されたプレイリスト分の除外用曲IDを掃除する
-        // （いいねした曲分は残す）。公開までは手元の
-        // コピーだけを更新し、描画側へは出さない
-        var nextOwnPlaylistTrackIDs = ownPlaylistTrackIDs
-        if !candidatePlaylists.isEmpty {
-            let currentIDs = Set(candidatePlaylists.map { $0.id })
-                .union(["FEmusic_liked_videos"])
-            nextOwnPlaylistTrackIDs =
-                nextOwnPlaylistTrackIDs.filter {
-                    currentIDs.contains($0.key)
-                }
-        }
-        // 個人向け棚の取得は仕分けと並行に進めるが、公開は
-        // プレイリスト一覧の公開後にし、ライブラリ全体が
-        // 仕分け前に描画されないようにする
+        // 個人向け棚はプレイリスト一覧と並行に取得する
         let apiForShelves = api
         let shelvesTask = Task {
             await apiForShelves.libraryShelves()
         }
-        // プレイリストの中身を確認し、曲が1件も取れない
-        // もの（開いても「曲を取得できませんでした」になる
-        // ゲーム系等）は非表示にする。曲系の通常動画の
-        // ように曲として取れる項目があれば、通常動画が
-        // 混ざっていても表示する。一覧側の件数だけでは
-        // 取れるかどうか分からない（件数は取れている）ため、
-        // 件数0と明示されたもの以外は全部確認する。確認済み
-        // は保持し、プル更新時だけ再確認する。取得失敗・
-        // 形式不明・タイムアウトは曲なしと決めつけず
-        // 表示側に倒し、確認済みにもしない（次回再試行）。
-        // 判定はWEB_REMIXで統一する（Cookie認証時は認証
-        // 付き、デバイスコードのみ時はゲスト。ゲストでは
-        // 非公開分が空に見える可能性がある）。併用時・
-        // 未ログイン時は判定せず表示側に倒す
-        let route = playlistContentCheckRoute
-        // 保持キーは経路名だけでなく認証有無とログイン範囲
-        // まで含める。Cookie単独（認証付き判定）から
-        // デバイスコードのみ（ゲスト判定）へ直接切り替えた
-        // 場合に、前経路のhidden/checkedが残って再判定
-        // されない形を防ぐ
-        let routeKey = route.map {
-            $0.rawValue
-                + "|cookieAuth=\(Auth.hasCookieAuth)"
-                + "|scope=" + Auth.loginScope
-        }
-        var nextHiddenPlaylistIDs = hiddenPlaylistIDs
-        var nextCheckedPlaylistIDs = checkedPlaylistIDs
-        if state.library.playlistContentCheckRoute
-            != routeKey {
-            // 経路が変わったら前経路の判定結果は使わない
-            nextHiddenPlaylistIDs = []
-            nextCheckedPlaylistIDs = []
-        }
-        let linkedIDs = LinkedPlaylists.ids
-        // 件数0のプレイリストは除外用曲IDも空にする
-        // （リンクから追加した分は非表示判定の対象外）
-        for playlist in candidatePlaylists
-        where isEmptyPlaylist(playlist)
-            && !linkedIDs.contains(playlist.id) {
-            nextOwnPlaylistTrackIDs[playlist.id] = []
-        }
-        if let route {
-            let candidateIDs =
-                Set(candidatePlaylists.map { $0.id })
-            nextHiddenPlaylistIDs.formIntersection(candidateIDs)
-            nextCheckedPlaylistIDs.formIntersection(candidateIDs)
-            // リンクから追加した分は判定対象外で、常に表示
-            nextHiddenPlaylistIDs.subtract(linkedIDs)
-            nextCheckedPlaylistIDs.subtract(linkedIDs)
-            let unchecked = candidatePlaylists.filter {
-                !linkedIDs.contains($0.id)
-                    && !isEmptyPlaylist($0)
-                    && (forceRefresh
-                        || !nextCheckedPlaylistIDs
-                            .contains($0.id))
+        if let fetched = await dataAPI.myPlaylists(
+            forceRefresh: forceRefresh),
+           !fetched.isEmpty || myPlaylists.isEmpty {
+            myPlaylists = fetched
+            fetchedNewPlaylists = true
+            // 削除されたプレイリスト分の除外用曲IDを掃除する
+            // （いいねした曲分は残す）
+            if !fetched.isEmpty {
+                let currentIDs = Set(fetched.map { $0.id })
+                    .union(["FEmusic_liked_videos"])
+                ownPlaylistTrackIDs =
+                    ownPlaylistTrackIDs.filter {
+                        currentIDs.contains($0.key)
+                    }
             }
-            let results = await classifyPlaylists(
-                unchecked, route: route)
-            // 判定診断（タイトル・IDは含めず、順番と
-            // 分類理由だけ。設定→診断）
-            var checkDebugLines = [
-                "route=\(route.rawValue)"
-                + " oauth=\(OAuth.isLoggedIn)"
-                + " cookieAuth=\(Auth.hasCookieAuth)"
-                + " total=\(candidatePlaylists.count)"
-                + " checked=\(unchecked.count)"]
-            // visibleは件数だけ1行に集約し、hidden／不明は
-            // 理由が切り分けに要るため個別に出す
-            var visibleCounts: [String] = []
-            for (index, playlist) in unchecked.enumerated() {
-                let result = results[playlist.id]
-                if let tracks = result?.tracks,
-                   !tracks.isEmpty {
-                    visibleCounts.append("\(tracks.count)")
-                    continue
-                }
-                let verdict = result?.tracks != nil
-                    ? "hidden" : "unknown-visible"
-                checkDebugLines.append(
-                    "[\(index)] \(verdict)"
-                    + " \(result?.reason ?? "unknown")")
-            }
-            if !visibleCounts.isEmpty {
-                checkDebugLines.insert(
-                    "visible="
-                        + visibleCounts.joined(separator: ","),
-                    at: 1)
-            }
-            Settings.musicPlaylistCheckDebug =
-                checkDebugLines.joined(separator: "\n")
-            for playlist in unchecked {
-                guard let tracks = results[playlist.id]?.tracks
-                else {
-                    // 不明（失敗・形式不明・タイムアウト）は
-                    // 表示側に倒し、次回また確認する
-                    nextHiddenPlaylistIDs.remove(playlist.id)
-                    nextCheckedPlaylistIDs.remove(playlist.id)
-                    continue
-                }
-                nextCheckedPlaylistIDs.insert(playlist.id)
-                // 中身確認で取れた曲IDをクイックピック
-                // 除外用に覚える（追加の通信はしない）
-                nextOwnPlaylistTrackIDs[playlist.id] =
-                    tracks.compactMap { $0.videoID }
-                if tracks.isEmpty {
-                    nextHiddenPlaylistIDs.insert(playlist.id)
-                } else {
-                    nextHiddenPlaylistIDs.remove(playlist.id)
-                }
-            }
-        } else {
-            // 判定しない場合（併用・未ログイン）も毎回記録し、
-            // 前回の判定結果が今回の結果に見えないようにする
-            Settings.musicPlaylistCheckDebug =
-                "route=none"
-                + " reason="
-                + (OAuth.isLoggedIn && Auth.hasCookieAuth
-                    ? "both-auth" : "no-auth")
-                + " oauth=\(OAuth.isLoggedIn)"
-                + " cookieAuth=\(Auth.hasCookieAuth)"
-                + " hasCookies=\(Settings.hasCookies)"
-                + " total=\(candidatePlaylists.count)"
-                + " checked=0"
-            nextHiddenPlaylistIDs = []
-            nextCheckedPlaylistIDs = []
         }
-        // 仕分け済み一覧と判定結果を、awaitを挟まず
-        // 一括で公開する（途中の状態を描画させない）
-        myPlaylists = candidatePlaylists
-        hiddenPlaylistIDs = nextHiddenPlaylistIDs
-        checkedPlaylistIDs = nextCheckedPlaylistIDs
-        ownPlaylistTrackIDs = nextOwnPlaylistTrackIDs
-        state.library.playlistContentCheckRoute = routeKey
         if fetchedNewPlaylists {
             knownLinkedPlaylistIDs = currentLinkedIDs
             // Siriが新しいプレイリスト名を認識できるよう
@@ -6144,113 +6038,6 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// 曲なし判定を最大4件並行で行う。1件あたり6秒、
-    /// 全体で12秒を上限にし、間に合わなかった分は
-    /// 結果に含めない（呼び出し側で不明＝表示側に倒す）。
-    /// 仕分け待ちで一覧表示が固まらないようにするため
-    private func classifyPlaylists(
-        _ playlists: [PlaylistItem],
-        route: PlaylistContentCheckRoute
-    ) async -> [String: (tracks: [MusicItem]?, reason: String)] {
-        guard !playlists.isEmpty else { return [:] }
-        let api = self.api
-        let deadline = Date().addingTimeInterval(12)
-        var results: [String: (tracks: [MusicItem]?,
-                               reason: String)] = [:]
-        await withTaskGroup(
-            of: (String, (tracks: [MusicItem]?,
-                          reason: String)).self
-        ) { group in
-            var nextIndex = 0
-            while nextIndex < min(4, playlists.count) {
-                let playlist = playlists[nextIndex]
-                nextIndex += 1
-                let timeout = min(
-                    6, max(0, deadline.timeIntervalSinceNow))
-                group.addTask {
-                    (playlist.id,
-                     await Self.playlistTracksForContentCheck(
-                        api: api, playlist: playlist,
-                        route: route, timeout: timeout))
-                }
-            }
-            for await (playlistID, result) in group {
-                results[playlistID] = result
-                guard nextIndex < playlists.count else {
-                    continue
-                }
-                let playlist = playlists[nextIndex]
-                nextIndex += 1
-                let timeout = min(
-                    6, max(0, deadline.timeIntervalSinceNow))
-                group.addTask {
-                    (playlist.id,
-                     await Self.playlistTracksForContentCheck(
-                        api: api, playlist: playlist,
-                        route: route, timeout: timeout))
-                }
-            }
-        }
-        return results
-    }
-
-    /// 判定1件分。タイムアウトしたら取得タスクを取り消し、
-    /// 不明（nil）として返す。取り消しに応じない取得が
-    /// 残っても、描画側は待たずに先へ進めるよう
-    /// continuationの競合で先に確定した方だけを採用する
-    private static func playlistTracksForContentCheck(
-        api: MusicAPI, playlist: PlaylistItem,
-        route: PlaylistContentCheckRoute,
-        timeout: TimeInterval
-    ) async -> (tracks: [MusicItem]?, reason: String) {
-        guard timeout > 0 else {
-            return (nil, "unknown-timeout")
-        }
-        return await withCheckedContinuation {
-            (continuation: CheckedContinuation<
-                (tracks: [MusicItem]?, reason: String),
-                Never>) in
-            let gate = PlaylistContentCheckGate(continuation)
-            let checkTask = Task {
-                let result: (tracks: [MusicItem]?,
-                             reason: String)
-                _ = route
-                result = await api.tracksOptional(
-                    browseID: "VL\(playlist.id)")
-                gate.resume(result)
-            }
-            Task {
-                try? await Task.sleep(
-                    nanoseconds: UInt64(
-                        timeout * 1_000_000_000))
-                checkTask.cancel()
-                gate.resume((nil, "unknown-timeout"))
-            }
-        }
-    }
-
-    /// タイムアウト競合でcontinuationを二重に再開
-    /// しないための門。先に確定した結果だけを通す
-    private final class PlaylistContentCheckGate:
-        @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<
-            (tracks: [MusicItem]?, reason: String), Never>?
-
-        init(_ continuation: CheckedContinuation<
-            (tracks: [MusicItem]?, reason: String), Never>) {
-            self.continuation = continuation
-        }
-
-        func resume(_ result: (tracks: [MusicItem]?,
-                               reason: String)) {
-            lock.lock()
-            let continuation = self.continuation
-            self.continuation = nil
-            lock.unlock()
-            continuation?.resume(returning: result)
-        }
-    }
 }
 
 /// 再生バー下端の細い進捗線（PlaybackClockだけ購読）
@@ -7339,8 +7126,8 @@ struct MusicAPI {
                 "route=TV liked=true items=\(items.count)"
             return items
         }
-        // プレイリスト詳細も曲なし判定と同じWEB_REMIX
-        // 経路で統一する。Music形式だけを拾うため通常動画
+        // プレイリスト詳細はWEB_REMIX経路で取得する。
+        // Music形式だけを拾うため通常動画
         // は出ない。Cookie認証が付かない場合（デバイス
         // コードのみ等）はゲスト取得になり、非公開
         // プレイリストは空に見える可能性がある
@@ -8361,17 +8148,19 @@ struct MusicAPI {
     }
 
     /// ライブラリの個人向け棚（いいねした曲／アルバム／
-    /// 登録アーティスト）。Cookieログイン時のみ取得し、
-    /// 取れなかった棚は省く。ゲストではログイン誘導だけが
-    /// 返り項目は無い（VM実測2026-12-17）。
-    /// 全部の取得に失敗した場合は nil（空と区別し、既存の
-    /// 棚を空で上書きしないため）
+    /// 登録アーティスト）。Cookie経路と、デバイスコード
+    /// のみのTV経路（いいねした曲／登録アーティスト）で
+    /// 取得する。登録アーティストは0件でも棚を返し、
+    /// それ以外の空棚は省く。
+    /// Cookie経路で全部の取得に失敗した場合は nil（空と
+    /// 区別し、既存の棚を空で上書きしないため）
     func libraryShelves() async -> [MusicShelf]? {
         guard Auth.hasCookieAuth else {
             // デバイスコード（TV OAuth）のみの場合、TV文脈で
             // Music用IDを叩いて「いいねした曲」と
-            // 「登録アーティスト」を試す。取れなければ
-            // 従来通り空（案内表示も維持）
+            // 「登録アーティスト」を試す。登録アーティストは
+            // 0件でも棚自体を出し、見出しと「0件」を表示する
+            // （未ログインでは出さない）
             async let likedTask = tvLikedItems()
             async let artistsTask = tvArtistItems()
             let (liked, artists) = await (likedTask, artistsTask)
@@ -8381,7 +8170,7 @@ struct MusicAPI {
                     title: "いいねした曲",
                     items: Array(liked.prefix(30))))
             }
-            if !artists.isEmpty {
+            if OAuth.isLoggedIn {
                 shelves.append(MusicShelf(
                     title: "登録アーティスト",
                     items: Array(artists.prefix(30))))
@@ -8448,7 +8237,11 @@ struct MusicAPI {
                     Settings.musicArtistsDebug = line
                 }
             }
-            if !items.isEmpty {
+            // 登録アーティストは取得成功なら0件でも棚を出す
+            // （デバイスコード経路と表示を揃える）。取得失敗
+            // （throw）時はここへ来ないため、失敗を0件とは
+            // 表示しない
+            if !items.isEmpty || isArtists {
                 shelves.append(MusicShelf(
                     title: title, items: Array(items.prefix(30))))
             }

@@ -892,7 +892,7 @@ final class PlayerController: ObservableObject {
     /// いる場合だけ送る。解決応答がゲスト（通常のVISIONOS）の
     /// trackingはアカウントに束縛されておらず履歴に残らない
     /// ため、2秒確認後に認証付きplayer応答のtrackingを取り直して
-    /// 差し替える（取れなければゲスト分で従来通り送る）。
+    /// 差し替える（取れなければ送信しない）。
     /// 取り直しは裏で行い、再生開始は止めない
     /// サーバー履歴の送信結果をDiag.historyへ記録する。
     /// tracking取得段階の記録（InnerTube側担当）を消さない
@@ -933,7 +933,6 @@ final class PlayerController: ObservableObject {
             + " 認証付き="
             + "\(tracking?.isAuthenticated ?? false)"
             + " serverHistory=\(Settings.serverHistoryEnabled)"
-            + " paused=\(Settings.historyPaused)"
             + " login=\(Settings.isLoggedIn)"
             + " pos=" + String(format: "%.1f", position) + "s"
     }
@@ -949,18 +948,21 @@ final class PlayerController: ObservableObject {
                   !self.trackingReported,
                   self.currentTime >= 1 || self.isPlaying else { return }
             var effective = self.tracking
-            if effective?.isAuthenticated != true,
-               let fetched = await InnerTube.authenticatedTracking(
-                   videoID: videoID) {
-                effective = fetched
+            if effective?.isAuthenticated != true {
+                effective = await InnerTube.authenticatedTracking(
+                    videoID: videoID)
             }
             guard !Task.isCancelled,
                   self.currentVideoID == videoID,
                   !self.trackingReported else { return }
-            guard let tracking = effective else {
+            guard let tracking = effective,
+                  tracking.isAuthenticated else {
+                // ゲストtrackingではアカウント履歴に残らないため、
+                // 認証付きtrackingが取れなければ送信しない
+                self.tracking = nil
                 self.recordHistorySendDiag(
                     self.historySendLine(
-                        kind: "開始記録・tracking無しで中止",
+                        kind: "開始記録・認証付きtracking無しで中止",
                         tracking: nil,
                         position: self.currentTime))
                 return
@@ -977,7 +979,6 @@ final class PlayerController: ObservableObject {
             // 送信後に記録する（InnerTube側がHTTP状態を
             // 記録していれば、それを残したまま足す）
             let gated = !Settings.serverHistoryEnabled
-                || Settings.historyPaused
                 || !Settings.isLoggedIn
             self.recordHistorySendDiag(
                 self.historySendLine(

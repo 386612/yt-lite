@@ -134,13 +134,6 @@ enum Settings {
         set { Diag.record(Diag.musicArtists, newValue) }
     }
 
-    /// Music曲なしプレイリスト判定診断（プレイリストごとの
-    /// 分類理由。タイトル・IDは含めない）
-    static var musicPlaylistCheckDebug: String {
-        get { Diag.value(Diag.musicCheck) }
-        set { Diag.record(Diag.musicCheck, newValue) }
-    }
-
     /// Music曲一覧取得診断（経路・ページ数・件数。
     /// タイトル・IDは含めない）
     static var musicTracksDebug: String {
@@ -477,22 +470,49 @@ enum Settings {
     private static let historyPausedKey = "ytlite.historyPaused"
     private static let hiddenHistoryKey = "ytlite.hiddenHistoryIDs"
 
-    /// 履歴の一時停止（ONの間はローカル記録もサーバー送信もしない）
-    static var historyPaused: Bool {
-        get { UserDefaults.standard.bool(forKey: historyPausedKey) }
-        set { UserDefaults.standard.set(newValue, forKey: historyPausedKey) }
+    /// 旧「視聴履歴を記録」親トグル（OFF＝一時停止）の移行。
+    /// 親がOFFだった端末では、個別トグルを両方OFFにして
+    /// 実効状態を保ったまま親キーを消す
+    private static func migrateHistoryPausedIfNeeded() {
+        guard UserDefaults.standard.bool(forKey: historyPausedKey)
+        else { return }
+        UserDefaults.standard.set(false, forKey: "ytlite.localHistory")
+        UserDefaults.standard.set(false, forKey: "ytlite.serverHistory")
+        UserDefaults.standard.removeObject(forKey: historyPausedKey)
+    }
+
+    /// ローカル視聴履歴の保存（デフォルトON）。OFFでも
+    /// サーバー履歴への記録は止まらないため、サーバー履歴
+    /// だけを使う場合はこちらをOFFにする。既存のローカル
+    /// 履歴は消えず、新規視聴の保存だけ止まる
+    static var localHistoryEnabled: Bool {
+        get {
+            migrateHistoryPausedIfNeeded()
+            return UserDefaults.standard
+                .object(forKey: "ytlite.localHistory") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.localHistory")
+        }
+        set {
+            migrateHistoryPausedIfNeeded()
+            UserDefaults.standard.set(newValue, forKey: "ytlite.localHistory")
+        }
     }
 
     /// サーバー履歴への記録（デフォルトON）。再生自体はVISIONOS
     /// ゲストのままで、視聴記録（videostats）だけ認証付き
     /// player応答のtrackingで送ってYouTube側の履歴に残す。
-    /// 未ログイン時と履歴一時停止中は送らない
+    /// 未ログイン時は送らない
     static var serverHistoryEnabled: Bool {
         get {
-            UserDefaults.standard.object(forKey: "ytlite.serverHistory") == nil
+            migrateHistoryPausedIfNeeded()
+            return UserDefaults.standard
+                .object(forKey: "ytlite.serverHistory") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.serverHistory")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.serverHistory") }
+        set {
+            migrateHistoryPausedIfNeeded()
+            UserDefaults.standard.set(newValue, forKey: "ytlite.serverHistory")
+        }
     }
 
     /// ローカルで非表示にした履歴動画ID
@@ -1198,7 +1218,8 @@ enum LocalWatchHistory {
     }
 
     static func record(_ video: VideoItem, isShort: Bool = false) {
-        guard !video.id.isEmpty, !Settings.historyPaused else { return }
+        guard !video.id.isEmpty,
+              Settings.localHistoryEnabled else { return }
         var list = records.filter { $0.video.id != video.id }
         list.insert(WatchRecord(video: video, watchedAt: Date(),
                                 isShort: isShort), at: 0)

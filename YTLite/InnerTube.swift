@@ -1639,17 +1639,11 @@ enum InnerTube {
         videoID: String) async -> PlaybackTracking? {
         // tracking取得の段階を診断へ残す（送信HTTPは
         // Player側担当が記録するため、ここは取得段階まで。
-        // 失敗時は呼び出し側がゲストtrackingで送る形になる）
+        // 失敗時は呼び出し側が送信しない）
         guard Settings.serverHistoryEnabled else {
             Diag.record(
                 Diag.history,
                 "tracking取得: 設定OFF（サーバー履歴OFF）")
-            return nil
-        }
-        guard !Settings.historyPaused else {
-            Diag.record(
-                Diag.history,
-                "tracking取得: 履歴一時停止中")
             return nil
         }
         guard Settings.isLoggedIn else {
@@ -1664,7 +1658,7 @@ enum InnerTube {
                 Diag.history,
                 "tracking取得: クールダウン中"
                     + " 残り約\(cooldown)分"
-                    + "（ゲストtrackingへフォールバック）")
+                    + "（サーバー履歴は送信しない）")
             return nil
         }
         var attempts: [(Client, PlayerAuth)] = []
@@ -1675,7 +1669,7 @@ enum InnerTube {
                 Diag.history,
                 "tracking取得: 認証経路なし"
                     + "（Cookie認証／OAuthとも無し）"
-                    + "（ゲストtrackingへフォールバック）")
+                    + "（サーバー履歴は送信しない）")
             return nil
         }
         var attemptLines: [String] = []
@@ -1689,7 +1683,7 @@ enum InnerTube {
                     "tracking取得失敗: bot判定のため"
                         + "他候補を試さず中止"
                         + " 試行=[\(attemptLines.joined(separator: " / "))]"
-                        + "（ゲストtrackingへフォールバック）")
+                        + "（サーバー履歴は送信しない）")
                 return nil
             }
             let fetched: (json: [String: Any], diag: AttemptDiag,
@@ -1723,10 +1717,16 @@ enum InnerTube {
                         + "（ゲスト扱いのため不使用）")
                 continue
             }
-            // LOGIN_REQUIRED等の応答はゲスト同等なので使わない
+            // LOGIN_REQUIREDはbot判定でゲスト同等なので使わない。
+            // 一方TV＋OAuthは形式が取れずUNPLAYABLEでも、
+            // 認証付き応答のplaybackTracking自体はアカウント
+            // 束縛で返るため、履歴用途ではUNPLAYABLEでも使う
+            // （デバイスコードのみでサーバー履歴が送信されなかった
+            // 原因。再生候補としては使わない）
             let state = (fetched.json["playabilityStatus"]
                 as? [String: Any])?["status"] as? String
-            guard state == nil || state == "OK" else {
+            guard state == nil || state == "OK"
+                    || state == "UNPLAYABLE" else {
                 attemptLines.append(
                     fetched.diag.line
                         + " authApplied=true"
@@ -1737,11 +1737,17 @@ enum InnerTube {
             if let tracking = parsePlaybackTracking(
                     fetched.json, auth: auth),
                tracking.playbackURL != nil {
-                clearCooldown()
+                // UNPLAYABLEでのtracking採用だけではbot
+                // クールダウンを解除しない（再生可否とは別）
+                if state == nil || state == "OK" {
+                    clearCooldown()
+                }
                 Diag.record(
                     Diag.history,
                     "tracking取得成功: \(fetched.diag.line)"
                         + " authApplied=true"
+                        + (state == "UNPLAYABLE"
+                            ? " UNPLAYABLEでもtracking採用" : "")
                         + " watchtimeURL="
                         + "\(tracking.watchtimeURL != nil)"
                         + "（ゲストtrackingは使わない）")
@@ -1767,7 +1773,7 @@ enum InnerTube {
                 + (startedCooldownMinutes.map {
                     " クールダウン開始=\($0)分"
                   } ?? "")
-                + "（ゲストtrackingへフォールバック）")
+                + "（サーバー履歴は送信しない）")
         return nil
     }
 
@@ -1775,8 +1781,8 @@ enum InnerTube {
     /// （履歴に載る）、true は視聴位置の記録（途中までの進捗）。
     /// 認証・クライアント文脈はtrackingを返した応答に合わせる
     /// （Cookie応答ならWEB+SAPISIDHASH、OAuth応答なら
-    /// TVHTML5+Bearer）。ゲスト応答のURLしか無い場合は
-    /// 従来通りCookie優先で付ける（残らない場合がある）。
+    /// TVHTML5+Bearer）。ゲスト応答のURLはアカウント履歴に
+    /// 残らないため送信しない。
     /// 失敗しても再生には影響させない（呼び出し側は結果を見ない）
     static func reportWatchHistory(tracking: PlaybackTracking,
                                    cpn: String,
@@ -1784,8 +1790,9 @@ enum InnerTube {
                                    segmentStart: Double,
                                    isWatchtime: Bool,
                                    isFinal: Bool) async {
-        guard Settings.serverHistoryEnabled, !Settings.historyPaused,
+        guard Settings.serverHistoryEnabled,
               Settings.isLoggedIn,
+              tracking.isAuthenticated,
               let base = isWatchtime ? tracking.watchtimeURL
                   : tracking.playbackURL
         else { return }
@@ -1818,7 +1825,7 @@ enum InnerTube {
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
         // 認証方式はtrackingを返した応答に合わせる。
-        // ゲスト応答のURLしか無い場合だけCookie優先で付ける
+        // ゲストtrackingは上のguardで送信対象から外れている
         let client: Client
         switch tracking.auth {
         case .cookie:
@@ -1828,13 +1835,7 @@ enum InnerTube {
             guard await Auth.applyOAuth(to: &request) else { return }
             client = .tv
         case .guest:
-            if Auth.applyCookie(to: &request) {
-                client = .web
-            } else if await Auth.applyOAuth(to: &request) {
-                client = .tv
-            } else {
-                return
-            }
+            return
         }
         request.setValue(client.userAgent,
                          forHTTPHeaderField: "User-Agent")
