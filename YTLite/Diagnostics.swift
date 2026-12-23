@@ -15,7 +15,6 @@ enum Diag {
     static let account = "account"
     static let playlist = "playlist"
     static let musicLiked = "musicLiked"
-    static let musicArtists = "musicArtists"
     static let musicTracks = "musicTracks"
     static let musicStream = "musicStream"
     static let musicCache = "musicCache"
@@ -47,7 +46,6 @@ enum Diag {
         (account, "アカウント取得"),
         (playlist, "プレイリスト取得"),
         (musicLiked, "いいねした曲"),
-        (musicArtists, "登録アーティスト"),
         (musicTracks, "曲一覧"),
         (playback, "再生開始"),
         (resolve, "再生解決"),

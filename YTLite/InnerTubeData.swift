@@ -41,8 +41,6 @@ struct WatchPage {
     var liveChatAllContinuation: String? = nil
     /// 初期表示モードがトップチャットかどうか（メニューで判定できた場合）
     var liveChatStartsWithTop: Bool? = nil
-    /// チャット投稿用パラメータ（取れた場合のみ）
-    var liveChatSendParams: String? = nil
     /// 配信終了後のチャットリプレイかどうか
     /// （liveChatRenderer.isReplay。終了済みライブのみ true）
     var liveChatIsReplay: Bool = false
@@ -79,7 +77,6 @@ struct InnerTubeData {
         case http(Int, String?)
         case badResponse
         case loginRequired
-        case notificationsUnavailable
 
         var errorDescription: String? {
             switch self {
@@ -94,8 +91,6 @@ struct InnerTubeData {
                 return L("応答を読み取れませんでした。YouTube側の仕様変更の可能性があります。")
             case .loginRequired:
                 return L("ログインが必要です。マイページからログインしてください。")
-            case .notificationsUnavailable:
-                return L("通知を取得できませんでした")
             }
         }
     }
@@ -249,9 +244,9 @@ struct InnerTubeData {
 
     /// 動画ページ。MWEB文脈が大幅に軽い（VM実測2026-12-15:
     /// wire 59KB/展開825KB vs WEB 115KB/1.35MB）ためMWEBを優先し、
-    /// 形が合わない場合だけ従来のWEBへフォールバックする。
-    /// Cookieログイン時はMWEBにもCookie認証を付ける（登録/いいね状態の
-    /// 反映用。OAuthトークンはMWEBと組み合わせられないため付けない）。
+    /// 形が合わない場合だけWEBゲストへフォールバックする。
+    /// Cookieがあっても読み取りには付けないため、登録/いいね
+    /// 初期状態はゲスト表示になる（登録状態はFEchannels照合）。
     /// createCommentParamsはMWEB応答に無いため、投稿時に
     /// createCommentParams(videoID:) で遅延取得する
     func watch(videoID: String) async throws -> WatchPage {
@@ -259,7 +254,6 @@ struct InnerTubeData {
         do {
             let json = try await post("next", body: ["videoId": videoID],
                                       lightweight: true,
-                                      mwebCookieAuth: true,
                                       diagName: "watch:mweb")
             let page = ITParse.watchPage(in: json, videoID: videoID)
             mwebPage = page
@@ -305,6 +299,7 @@ struct InnerTubeData {
                     + " \(Self.diagErrorText(error))→WEB")
         }
         let json = try await post("next", body: ["videoId": videoID],
+                                  guestOnly: true,
                                   diagName: "watch:web")
         let page = ITParse.watchPage(in: json, videoID: videoID)
         // WEB側が空振りしたらMWEBで取れていた分を返す
@@ -331,12 +326,14 @@ struct InnerTubeData {
         return page
     }
 
-    /// コメント投稿用パラメータの遅延取得（WEB文脈）。
+    /// コメント投稿用パラメータの遅延取得（WEBゲスト文脈）。
+    /// paramsはゲスト応答から取り、投稿自体はTV＋OAuthで送る。
     /// MWEBのnext応答には含まれないため、実際に投稿する時だけ取る
     func createCommentParams(videoID: String) async -> String? {
         do {
             let json = try await post(
                 "next", body: ["videoId": videoID],
+                guestOnly: true,
                 diagName: "watch:commentParams")
             let params = ITParse.findText(
                 in: json, key: "createCommentParams")
@@ -366,7 +363,7 @@ struct InnerTubeData {
         do {
             let json = try await post(
                 "next", body: ["continuation": continuation],
-                lightweight: true, mwebCookieAuth: true,
+                lightweight: true,
                 diagName: "comments:mweb")
             let parsed = ITParse.comments(in: json)
             if !parsed.isEmpty {
@@ -384,6 +381,7 @@ struct InnerTubeData {
         }
         let json = try await post(
             "next", body: ["continuation": continuation],
+            guestOnly: true,
             diagName: "comments:web")
         let comments = ITParse.comments(in: json)
         if comments.isEmpty {
@@ -398,42 +396,17 @@ struct InnerTubeData {
 
     // MARK: - チャンネル
 
-    /// Cookie認証が実際に付く条件（performPostのMWEB分岐と一致させる）。
-    /// 付いていない取得の登録状態はゲスト表示なので信用しない
-    private var mwebCookieAuthApplied: Bool {
-        // performPostと同じ判定。アクセストークンの有無で
-        // 決めると、refreshだけ残っている状態でCookie認証の
-        // 付かない取得を認証済みと誤認する
-        Auth.hasCookieAuth && !OAuth.isLoggedIn
-    }
-
-    /// チャンネル取得。Cookie認証付きが弾かれたらゲストで取り直す
-    /// （登録状態が取れないだけで、ページ自体は開けるようにする。
-    /// 認証エラーでチャンネルページが開けなくなる事故の再発防止）。
-    /// 戻り値のBoolは登録状態を信用してよいか
+    /// チャンネル取得はMWEBゲスト固定。Cookieがあっても
+    /// 読み取りには付けないため、登録状態は不明として返す
+    /// （呼び出し側がFEchannels照合で補う）
     private func channelBrowse(body: [String: Any],
                                forceRefresh: Bool = false,
                                diagName: String = "channel")
-        async throws -> (json: [String: Any], cookieAuth: Bool) {
-        do {
-            let json = try await post("browse", body: body,
-                                      lightweight: true,
-                                      mwebCookieAuth: true,
-                                      forceRefresh: forceRefresh,
-                                      diagName: diagName)
-            return (json, mwebCookieAuthApplied)
-        } catch {
-            Self.recordDiagLine(
-                key: Diag.data, label: diagName + ":fallback",
-                line: "\(diagName): Cookie認証付き取得失敗"
-                    + " \(Self.diagErrorText(error))"
-                    + "→ゲストで再取得")
-            let json = try await post("browse", body: body,
-                                      lightweight: true,
-                                      forceRefresh: forceRefresh,
-                                      diagName: diagName + ":guest")
-            return (json, false)
-        }
+        async throws -> [String: Any] {
+        try await post("browse", body: body,
+                       lightweight: true,
+                       forceRefresh: forceRefresh,
+                       diagName: diagName)
     }
 
     func channel(id: String, continuation: String? = nil,
@@ -446,14 +419,12 @@ struct InnerTubeData {
             // 「動画」タブの params
             body["params"] = "EgZ2aWRlb3PyBgQKAjoA"
         }
-        // 登録状態を取るためCookie認証を付ける（動画ページと同じ方式。
-        // OAuthのみの場合は付かず、状態は不明として返す）
-        var (json, cookieAuth) = try await channelBrowse(
+        var json = try await channelBrowse(
             body: body, forceRefresh: forceRefresh)
         var page = ITParse.channelPage(in: json, channelID: id)
         // 動画タブで取れなければトップ（ホームタブ）で再試行
         if continuation == nil && page.videos.isEmpty {
-            (json, cookieAuth) = try await channelBrowse(
+            json = try await channelBrowse(
                 body: ["browseId": id], forceRefresh: forceRefresh)
             let retry = ITParse.channelPage(in: json, channelID: id)
             if !retry.videos.isEmpty || page.channel == nil {
@@ -464,10 +435,9 @@ struct InnerTubeData {
             Self.recordDataZero(
                 label: "channel", json: json,
                 detail: "channel有無=\(page.channel != nil)"
-                    + " cookieAuth=\(cookieAuth)"
                     + " cont=\(continuation != nil)")
         }
-        if !cookieAuth { page.isSubscribed = nil }
+        page.isSubscribed = nil
         return page
     }
 
@@ -480,7 +450,7 @@ struct InnerTubeData {
     private static let mwebUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    /// authenticated=true の取得（登録チャンネル/履歴/通知/書き込み等）。
+    /// authenticated=true の取得（登録チャンネル/履歴/書き込み等）。
     /// OAuth トークン（TVクライアント発行）は WEB 文脈と組み合わせると
     /// 400 "request contain an invalid argument" になるため、
     /// 認証が要る取得は TVHTML5 文脈、公開フィードはゲスト WEB 文脈で送る。
@@ -601,7 +571,6 @@ struct InnerTubeData {
             || endpoint.hasPrefix("comment/")
             || endpoint == "browse/edit_playlist"
             || endpoint == "playlist/create"
-            || endpoint == "live_chat/send_message"
     }
 
     /// 診断用ラベル。browseIdはFE系（画面名）だけ出し、
@@ -641,8 +610,6 @@ struct InnerTubeData {
         case .http(let code, _): return "http\(code)"
         case .badResponse: return "badResponse"
         case .loginRequired: return "loginRequired"
-        case .notificationsUnavailable:
-            return "notificationsUnavailable"
         }
     }
 
@@ -673,6 +640,7 @@ struct InnerTubeData {
         recordDiagLine(
             key: Diag.write, label: action,
             line: "\(action): 中止 \(reason)"
+                + " route=TVHTML5+OAuth"
                 + " login=\(Settings.isLoggedIn)"
                 + " cookieAuth=\(Auth.hasCookieAuth)"
                 + " oauth=\(OAuth.isLoggedIn)")
@@ -681,8 +649,7 @@ struct InnerTubeData {
     private func post(_ endpoint: String, body: [String: Any],
                       authenticated: Bool = false,
                       lightweight: Bool = false,
-                      forceWebAuth: Bool = false,
-                      mwebCookieAuth: Bool = false,
+                      guestOnly: Bool = false,
                       cacheTTL: TimeInterval? = nil,
                       forceRefresh: Bool = false,
                       diagnosticLabel: String? = nil,
@@ -700,8 +667,7 @@ struct InnerTubeData {
             return try await performPost(endpoint, body: body,
                                          authenticated: authenticated,
                                          lightweight: lightweight,
-                                         forceWebAuth: forceWebAuth,
-                                         mwebCookieAuth: mwebCookieAuth,
+                                         guestOnly: guestOnly,
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName)
         }
@@ -713,7 +679,7 @@ struct InnerTubeData {
         // アカウント状態をキーに含める。含めないとログイン／
         // ログアウト／切替直後も最大TTL（guide・account_menuは
         // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
-        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(forceWebAuth)|\(mwebCookieAuth)|"
+        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(guestOnly)|"
             + String(data: bodyData, encoding: .utf8)!
         // プル更新時はキャッシュを読まず取り直す。取得結果は
         // 下でキャッシュへ書き戻すので、直後の通常表示も
@@ -728,8 +694,7 @@ struct InnerTubeData {
                         endpoint, body: body,
                         authenticated: authenticated,
                         lightweight: lightweight,
-                        forceWebAuth: forceWebAuth,
-                        mwebCookieAuth: mwebCookieAuth,
+                        guestOnly: guestOnly,
                         diagnosticLabel: diagnosticLabel,
                         diagName: diagName)
                 }
@@ -772,8 +737,7 @@ struct InnerTubeData {
     private func performPost(_ endpoint: String, body: [String: Any],
                              authenticated: Bool = false,
                              lightweight: Bool = false,
-                             forceWebAuth: Bool = false,
-                             mwebCookieAuth: Bool = false,
+                                    guestOnly: Bool = false,
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil) async throws -> [String: Any] {
         let diagStartedAt = Date()
@@ -787,19 +751,24 @@ struct InnerTubeData {
         // アクセスの有無で文脈を決めると「WEB文脈なのに更新後の
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
-        let useTV = hasOAuth && authenticated && !forceWebAuth
+        let useTV = hasOAuth && authenticated
+        // 書き込みはTVHTML5＋OAuth固定。Cookie単独・
+        // 未ログインではWEB＋Cookieへ落とさず送らない
+        if Self.isWriteEndpoint(endpoint), !useTV {
+            Self.recordWriteGuard(
+                action: diagLabel,
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
+            throw APIError.loginRequired
+        }
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
         let useMWEB = lightweight && !authenticated
-        // MWEB＋Cookie認証は接続先・Referer・SAPISIDHASHのoriginを
-        // すべてm.youtube.comに揃える。www宛てにmのRefererと
-        // wwwのX-Originを混ぜると "Origin doesn't match Host for
-        // XD3" で弾かれる（チャンネルページで実機発生、2026-12-17）。
-        // ゲストMWEBは従来通りwww宛て（認証が無ければ弾かれない）
-        let mwebCookie = useMWEB && mwebCookieAuth && !hasOAuth
-            && Auth.hasCookieAuth
-        let host = mwebCookie ? "m.youtube.com" : "www.youtube.com"
-        guard let url = URL(string: "https://\(host)/youtubei/v1/\(endpoint)") else {
+        // MWEB読み取りはゲスト固定でwww宛て。guestOnlyは
+        // WEBフォールバックでもCookieを付けない指定
+        guard let url = URL(
+            string: "https://www.youtube.com/youtubei/v1/\(endpoint)")
+        else {
             throw APIError.badResponse
         }
         var request = AppNetwork.request(url: url)
@@ -814,7 +783,9 @@ struct InnerTubeData {
             request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
             request.setValue("https://m.youtube.com/", forHTTPHeaderField: "Referer")
         } else if useTV {
-            request.setValue("Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
+            // サーバー履歴用TV取得と同じPS4名乗りに揃える
+            // （同じOAuthがTizenとPS4の2台に見えないように）
+            request.setValue(InnerTube.tvUserAgent,
                              forHTTPHeaderField: "User-Agent")
             request.setValue("7", forHTTPHeaderField: "X-Youtube-Client-Name")
             request.setValue(Self.tvClientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
@@ -833,25 +804,17 @@ struct InnerTubeData {
         // Cookie保存済みでもSAPISIDが無ければゲスト扱い
         var authApplied = false
         if useMWEB {
-            // MWEB＋Cookie認証（動画ページ/コメント/チャンネル用）。
-            // OAuthトークンはWEB/MWEB文脈と組み合わせると400になる
-            // ため付けない。originは接続先のm.youtube.comに合わせる
-            if mwebCookie {
-                authApplied = Auth.applyCookie(
-                    to: &request, origin: "https://m.youtube.com")
-                request.setValue("https://m.youtube.com",
-                                 forHTTPHeaderField: "Origin")
-            }
+            // MWEB読み取りはゲスト固定。CookieもOAuthも付けない
         } else if useTV {
             // TVHTML5文脈はBearerだけ。トークン更新に失敗しても
             // Cookieへ落とさない（TV＋SAPISIDHASHは認証が
             // 通らない組み合わせ）。失敗時はゲストTVで送る
             authApplied = await Auth.applyOAuth(to: &request)
-        } else if !hasOAuth || forceWebAuth {
+        } else if !guestOnly && !hasOAuth {
             // WEB文脈はCookieだけ。TV発行Bearer＋WEB文脈は
-            // 400になるため付けない。WEB文脈を強制する経路
-            // （通知・Musicいいね再送等）でCookieが無い場合も、
-            // Bearerで代用せずゲストWEBで送る
+            // 400になるため付けない。書き込みは下の中央
+            // ガードでOAuth必須とし、ここへは来ない。
+            // 残るのはCookie単独時の個人向け読み取りだけ
             authApplied = Auth.applyCookie(to: &request)
         }
         // OAuthログイン中の公開WEB取得（authenticated=false）は
@@ -865,12 +828,8 @@ struct InnerTubeData {
                 "hl": "ja",
                 "gl": "JP",
             ]
-            // 認証が付いた時だけアカウント用、無ければゲスト用。
-            // アカウント用が無い場合の取得は、実際にアカウント
-            // 経路を使うここでのみ行う
-            let visitorData = authApplied
-                ? await InnerTube.ensureVisitorData(account: true)
-                : Settings.guestVisitorData
+            // MWEBはゲスト用visitorDataだけを使う
+            let visitorData = Settings.guestVisitorData
             if !visitorData.isEmpty {
                 client["visitorData"] = visitorData
             }
@@ -880,6 +839,9 @@ struct InnerTubeData {
                 "clientVersion": Self.tvClientVersion,
                 "hl": "ja",
                 "gl": "JP",
+                // ヘッダーと同値をcontextにも入れる
+                // （サーバー履歴用TV取得と同じ形）
+                "userAgent": InnerTube.tvUserAgent,
             ]
         } else {
             client = [
@@ -888,10 +850,15 @@ struct InnerTubeData {
                 "hl": "ja",
                 "gl": "JP",
             ]
-            // 公式WEBは認証時もvisitorDataを併送する。forceWebAuth
-            // （通知取得）ではそれに合わせ、通常の認証取得では従来通り外す。
-            // 付ける場合は認証の実適用で文脈を分ける
-            if !hasOAuth || forceWebAuth {
+            // 公式WEBは認証時もvisitorDataを併送する。
+            // guestOnly（動画/コメントのWEBフォールバック）は
+            // ゲスト用を付ける
+            if guestOnly {
+                if !Settings.guestVisitorData.isEmpty {
+                    client["visitorData"] =
+                        Settings.guestVisitorData
+                }
+            } else if !hasOAuth {
                 let visitorData = authApplied
                     ? await InnerTube.ensureVisitorData(account: true)
                     : Settings.guestVisitorData
@@ -899,6 +866,16 @@ struct InnerTubeData {
                     client["visitorData"] = visitorData
                 }
             }
+        }
+        // 公式WEB／MWEBはcontext内のvisitorDataと同値を
+        // X-Goog-Visitor-Idヘッダーでも送る。contextへ入れた
+        // 場合だけ同値を付け、TV＋OAuth（visitorData無し）や
+        // visitorDataを外した経路では付けない（ゲスト／
+        // アカウント分離と認証文脈を変えない）
+        if let visitorData = client["visitorData"] as? String,
+           !visitorData.isEmpty {
+            request.setValue(visitorData,
+                             forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
         var payload = body
         payload["context"] = [
@@ -921,6 +898,8 @@ struct InnerTubeData {
             let line = "\(diagLabel): \(ok ? "ok" : "失敗")"
                 + " http=\(http) \(bytes / 1024)KB"
                 + " ctx=\(contextName)"
+                + (Self.isWriteEndpoint(endpoint)
+                   ? " route=TVHTML5+OAuth" : "")
                 + " auth=\(authApplied ? "yes" : "no")"
                 + (authenticated && !authApplied
                    ? "（認証要求だが未適用）" : "")
@@ -1716,7 +1695,6 @@ enum ITParse {
                          liveChatTopContinuation: chat.top,
                          liveChatAllContinuation: chat.all,
                          liveChatStartsWithTop: chat.startsWithTop,
-                         liveChatSendParams: chat.sendParams,
                          liveChatIsReplay: chat.isReplay)
     }
 
@@ -1786,15 +1764,14 @@ enum ITParse {
                                continuation: continuation)
     }
 
-    /// ライブチャットの継続トークン・表示モード切替トークン・
-    /// 投稿用パラメータを liveChatRenderer からまとめて読む。
+    /// ライブチャットの継続トークン・表示モード切替トークンを
+    /// liveChatRenderer からまとめて読む。
     /// 形状が合わない部分は nil のまま劣化させる
     private static func liveChatInfo(in json: JDict)
         -> (continuation: String?, top: String?, all: String?,
-            startsWithTop: Bool?, sendParams: String?,
-            isReplay: Bool) {
+            startsWithTop: Bool?, isReplay: Bool) {
         guard let renderer = dict(findValue(in: json, key: "liveChatRenderer")) else {
-            return (nil, nil, nil, nil, nil, false)
+            return (nil, nil, nil, nil, false)
         }
         var top: String?
         var all: String?
@@ -1816,13 +1793,8 @@ enum ITParse {
                 if isAll, !isTop { startsWithTop = false }
             }
         }
-        var sendParams: String?
-        if let endpoint = dict(findValue(
-            in: renderer, key: "sendLiveChatMessageEndpoint")) {
-            sendParams = string(endpoint["params"])
-        }
         return (findText(in: renderer, key: "continuation"),
-                top, all, startsWithTop, sendParams,
+                top, all, startsWithTop,
                 renderer["isReplay"] as? Bool ?? false)
     }
 
@@ -2091,7 +2063,7 @@ enum ITParse {
     }
 }
 
-// MARK: - 追加エンドポイント（候補・ショート・通知・操作・アカウント）
+// MARK: - 追加エンドポイント（候補・ショート・操作・アカウント）
 
 extension InnerTubeData {
 
@@ -2194,52 +2166,6 @@ extension InnerTubeData {
                         continuation: ITParse.feedContinuation(in: json))
     }
 
-    // MARK: 通知
-
-    func notifications(continuation: String? = nil) async throws -> [NotificationItem] {
-        guard Settings.isLoggedIn else {
-            Self.recordDiagLine(
-                key: Diag.data, label: "notifications",
-                line: "notifications: 未ログインで中止")
-            throw APIError.loginRequired
-        }
-        // 実測(2026-12-14 VM): browse FEnotifications は TV/WEB とも
-        // 400 "Request contains an invalid argument"（無効なbrowseId）。
-        // notification/get_notification_menu は WEB/WEB_CREATOR 文脈専用で、
-        // MWEB/TVHTML5/IOS/ANDROID 文脈はゲストでも全て
-        // 400 "Precondition check failed."（同日VM実測）。
-        // 以前は最後にTV文脈を試していたため、そのpreconditionエラーが
-        // そのまま表示されていた。TV発行OAuthトークン＋WEB文脈は
-        // 他エンドポイント同様に弾かれる可能性が高く、通る組み合わせは
-        // 未確認のため、WEB文脈＋認証（visitorData併送）の1回だけ試し、
-        // ダメなら穏やかな文面で失敗させる。
-        var body: [String: Any] = [
-            "notificationsMenuRequestType": "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX",
-        ]
-        if let continuation {
-            body["continuation"] = continuation
-        }
-        do {
-            let json = try await post("notification/get_notification_menu",
-                                      body: body,
-                                      authenticated: true,
-                                      forceWebAuth: true,
-                                      diagName: "notifications")
-            let items = ITParse.notifications(in: json)
-            if !items.isEmpty { return items }
-            let tiles = ITParse.notificationsFromTiles(in: json)
-            if !tiles.isEmpty { return tiles }
-            // 空でも成功応答なら「通知なし」として返す。
-            // 本当に通知なしなのか形式不一致なのかは
-            // renderer集計で切り分ける
-            Self.recordDataZero(label: "notifications",
-                                json: json)
-            return []
-        } catch {
-            throw APIError.notificationsUnavailable
-        }
-    }
-
     // MARK: 再生リスト（後で見る VLWL / 高く評価 VLLL / チャンネルの再生リスト）
 
     func playlist(id: String, continuation: String? = nil,
@@ -2254,25 +2180,62 @@ extension InnerTubeData {
         // なので PL 系もログイン時は認証付きで開く。ゲストだと
         // 中身が返らない
         let bareID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
-        // リンクから追加した分は限定公開前提で、デバイス
-        // コード（TV OAuth）では中身が返るか未確認のため
-        // ゲストWEBで開く。Cookie認証が付く場合はWEB＋
-        // Cookieで開く（非公開の共同制作者分も開ける）。
-        // continuationも同じ経路で辿れるよう、初回と続きで
-        // 認証の付け方を変えない
         let isLinked = LinkedPlaylists.contains(bareID)
-        let needsAuth = ["WL", "LL"].contains(bareID)
-            || (isLinked && Auth.hasCookieAuth)
-            || (!isLinked && Settings.isLoggedIn
-                && bareID.hasPrefix("PL"))
         let kind = ["WL", "LL"].contains(bareID)
             ? bareID : (isLinked ? "linked" : "playlist")
+        let diagName = "playlist:\(kind)"
+            + (continuation != nil ? ":cont" : "")
+        if isLinked {
+            // リンクから追加した分は限定公開前提で、まず
+            // ゲストWEBで開く。空・失敗でOAuthログイン中なら
+            // TVHTML5＋OAuthでも試す（非公開の共同制作者分は
+            // TVで返るか未確認）。Cookie経路は使わない。
+            // continuationも同じ順で試す（トークンの発行元
+            // 文脈と合わない場合は空・失敗になり、次へ進む）
+            var guestPage: FeedPage?
+            do {
+                let json = try await post(
+                    "browse", body: body, authenticated: false,
+                    guestOnly: true,
+                    forceRefresh: forceRefresh,
+                    diagName: diagName)
+                let parsed = ITParse.feedVideos(in: json)
+                if !parsed.videos.isEmpty {
+                    return FeedPage(
+                        videos: parsed.videos,
+                        continuation: parsed.continuation)
+                }
+                guestPage = FeedPage(
+                    videos: parsed.videos,
+                    continuation: parsed.continuation)
+            } catch {
+                if !OAuth.isLoggedIn { throw error }
+            }
+            if OAuth.isLoggedIn {
+                let json = try await post(
+                    "browse", body: body, authenticated: true,
+                    forceRefresh: forceRefresh,
+                    diagName: diagName)
+                let parsed = ITParse.feedVideos(in: json)
+                if parsed.videos.isEmpty {
+                    Self.recordDataZero(
+                        label: "playlist:\(kind)", json: json,
+                        detail: "linked=true route=guest→TV"
+                            + " continuation有無="
+                            + "\(parsed.continuation != nil)")
+                }
+                return FeedPage(videos: parsed.videos,
+                                continuation: parsed.continuation)
+            }
+            return guestPage
+                ?? FeedPage(videos: [], continuation: nil)
+        }
+        let needsAuth = ["WL", "LL"].contains(bareID)
+            || (Settings.isLoggedIn && bareID.hasPrefix("PL"))
         let json = try await post(
             "browse", body: body, authenticated: needsAuth,
-            forceWebAuth: isLinked && Auth.hasCookieAuth,
             forceRefresh: forceRefresh,
-            diagName: "playlist:\(kind)"
-                + (continuation != nil ? ":cont" : ""))
+            diagName: diagName)
         let parsed = ITParse.feedVideos(in: json)
         if parsed.videos.isEmpty {
             Self.recordDataZero(
@@ -2287,33 +2250,20 @@ extension InnerTubeData {
     }
 
     /// リンクから追加する時のタイトル・サムネイル・件数。
-    /// 限定公開はゲストWEBで取れる。Cookie認証が付く
-    /// 場合はWEB＋Cookie、取れずOAuthログイン中なら
-    /// TV認証でも試す。タイトルが取れなければ nil
+    /// 限定公開はゲストWEBで取れる。取れずOAuthログイン中
+    /// ならTV認証でも試す。Cookie経路は使わない。
+    /// タイトルが取れなければ nil
     /// （呼び出し側は追加せず失敗表示にする）
     func playlistMetadata(id: String) async -> PlaylistItem? {
         let bareID = id.hasPrefix("VL")
             ? String(id.dropFirst(2)) : id
-        var attempts: [(authenticated: Bool,
-                        forceWebAuth: Bool)] = []
-        if Auth.hasCookieAuth {
-            attempts.append((authenticated: true,
-                             forceWebAuth: true))
-            attempts.append((authenticated: false,
-                             forceWebAuth: false))
-        } else {
-            attempts.append((authenticated: false,
-                             forceWebAuth: false))
-            if OAuth.isLoggedIn {
-                attempts.append((authenticated: true,
-                                 forceWebAuth: false))
-            }
-        }
-        for attempt in attempts {
+        // ゲスト→TVの順（playlist() のリンク分と同じ）
+        for authenticated in [false, true]
+        where !authenticated || OAuth.isLoggedIn {
             guard let json = try? await post(
                 "browse", body: ["browseId": "VL" + bareID],
-                authenticated: attempt.authenticated,
-                forceWebAuth: attempt.forceWebAuth,
+                authenticated: authenticated,
+                guestOnly: !authenticated,
                 forceRefresh: true) else { continue }
             if let item = ITParse.playlistHeader(
                 in: json, id: bareID),
@@ -2335,7 +2285,7 @@ extension InnerTubeData {
             body["browseId"] = id
             if let params = tab.params { body["params"] = params }
         }
-        let (json, cookieAuth) = try await channelBrowse(
+        let json = try await channelBrowse(
             body: body, forceRefresh: forceRefresh,
             diagName: "channelTab:\(tab.rawValue)")
         var page = ITParse.channelPage(in: json, channelID: id)
@@ -2357,27 +2307,41 @@ extension InnerTubeData {
                 label: "channelTab:\(tab.rawValue)",
                 json: json,
                 detail: "channel有無=\(page.channel != nil)"
-                    + " cookieAuth=\(cookieAuth)"
                     + " cont=\(continuation != nil)")
         }
-        if !cookieAuth { page.isSubscribed = nil }
+        page.isSubscribed = nil
         return page
     }
 
-    // MARK: 書き込み操作（要ログイン）
+    // MARK: 書き込み操作（要デバイスコードログイン）
+    // 全書き込みはTVHTML5＋OAuth固定。Cookie単独・
+    // 未ログインでは実行しない（performPost中央ガードでも
+    // 同じ判定をする）。TVで実際に通るかは実機検証待ち。
+
+    /// HTTP 200でもSTATUS_FAILEDで拒否される形を失敗にする
+    private static func writeSucceeded(_ json: [String: Any]) -> Bool {
+        var failed = false
+        ITParse.walk(json) { dict in
+            if (dict["status"] as? String) == "STATUS_FAILED" {
+                failed = true
+            }
+        }
+        return !failed
+    }
 
     /// いいね/低評価/取り消し。成功したら true。
-    func rate(videoID: String, action: RateAction,
-              forceWebAuth: Bool = false) async -> Bool {
+    func rate(videoID: String, action: RateAction) async -> Bool {
         let actionName: String
         switch action {
         case .like: actionName = "like"
         case .dislike: actionName = "dislike"
         case .remove: actionName = "removeLike"
         }
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: actionName,
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: actionName,
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let endpoint: String
@@ -2389,17 +2353,8 @@ extension InnerTubeData {
         guard let json = try? await post(
             endpoint, body: ["target": ["videoId": videoID]],
             authenticated: true,
-            forceWebAuth: forceWebAuth,
             diagName: actionName) else { return false }
-        // 拒否でもHTTP 200で返る場合がある（edit_playlistで
-        // 確認済み）ため、応答内の STATUS_FAILED も失敗扱い
-        var failed = false
-        ITParse.walk(json) { dict in
-            if (dict["status"] as? String) == "STATUS_FAILED" {
-                failed = true
-            }
-        }
-        if failed { return false }
+        if !Self.writeSucceeded(json) { return false }
         // 一覧の応答キャッシュ（120秒）に変更前が残らないように
         ResponseCache.shared.clearAll()
         return true
@@ -2410,9 +2365,11 @@ extension InnerTubeData {
     /// チャンネル登録/解除。成功したら true。
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
         let actionName = subscribed ? "subscribe" : "unsubscribe"
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: actionName,
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: actionName,
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         guard !channelID.isEmpty else {
@@ -2421,7 +2378,11 @@ extension InnerTubeData {
             return false
         }
         let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
-        let ok = (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true, diagName: actionName)) != nil
+        guard let json = try? await post(
+            endpoint, body: ["channelIds": [channelID]],
+            authenticated: true, diagName: actionName)
+        else { return false }
+        let ok = Self.writeSucceeded(json)
         // 応答キャッシュ（チャンネル/動画ページ最大180秒）に
         // 変更前の登録状態が残らないようにする
         if ok { ResponseCache.shared.clearAll() }
@@ -2434,34 +2395,34 @@ extension InnerTubeData {
     /// ページ・動画ページの表示を一覧で補正する。タイトルが取れず
     /// 一覧表示から除かれる項目もIDだけで照合する。取得失敗時は nil
     func subscriptionState(channelID: String) async -> Bool? {
-        guard Settings.isLoggedIn, !channelID.isEmpty else { return nil }
+        guard OAuth.isLoggedIn, !channelID.isEmpty else { return nil }
         guard let channels = try? await subscribedChannels(
             includeTitleless: true) else { return nil }
         return channels.contains { $0.id == channelID }
     }
 
     /// プレイリスト編集（edit_playlist）共通経路。
-    /// Cookie認証が付く場合はWEB＋Cookie、無ければ
-    /// TV OAuthで送る。共同制作者プレイリストの編集が
-    /// TV OAuthで通るかは未確認のため、拒否（HTTP 200＋
+    /// TVHTML5＋OAuth固定（Cookie経路は削除済み）。
+    /// TVで実際に通るかは実機未確認。共同制作者
+    /// プレイリストの編集も含め、拒否（HTTP 200＋
     /// STATUS_FAILED）も失敗として返す
     private func editPlaylist(body: [String: Any],
                               action: String = "editPlaylist")
         async -> Bool {
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: action,
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
+            return false
+        }
         guard let json = try? await post(
             "browse/edit_playlist", body: body,
             authenticated: true,
-            forceWebAuth: Auth.hasCookieAuth,
             diagName: action) else {
             return false
         }
-        var failed = false
-        ITParse.walk(json) { dict in
-            if (dict["status"] as? String) == "STATUS_FAILED" {
-                failed = true
-            }
-        }
-        if failed { return false }
+        if !Self.writeSucceeded(json) { return false }
         // 一覧の応答キャッシュ（120秒）に変更前が残らないように
         ResponseCache.shared.clearAll()
         return true
@@ -2469,9 +2430,11 @@ extension InnerTubeData {
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
     func saveToWatchLater(videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "saveToWatchLater",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "saveToWatchLater",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let body: [String: Any] = [
@@ -2558,17 +2521,15 @@ extension InnerTubeData {
     /// 使わず取り直す（プル更新用）。空結果のキャッシュは
     /// 15秒だけにし、前回空だった場合は15秒経過後の通常
     /// 呼び出しでも取り直す（空で固定されないため）。
-    /// guideも並行に統合する。デバイスコード（TV OAuth）
-    /// ログイン時はTV文脈で自分のプレイリストは返るが、
-    /// 別アカウントの共有プレイリストは返らない実機結果
-    /// （2026-12-22。他文脈へOAuth Bearerを送る試行も
-    /// ANDROID_TV空・他400で全滅したため削除済み）。
-    /// 共有分はリンクから追加した分で補う。プレイリスト
-    /// 一覧だけは例外で、Cookie認証が実際に付く場合は
-    /// OAuthがあってもWEB＋Cookie文脈を優先する（共有分が
-    /// 返るのはWEB側のため）。WEB取得が失敗・空の場合は
-    /// OAuthがあればTV取得へフォールバックし、既存表示を
-    /// 消さない。他のデータ取得の優先順は変えない。
+    /// guideも並行に統合する。一覧はTVHTML5＋OAuth固定
+    /// （Cookie優先WEB取得は削除済み）。TV文脈では自分の
+    /// プレイリストは返るが、別アカウントの共有・共同
+    /// 制作者プレイリストは返らない実機結果（2026-12-22。
+    /// 他文脈へOAuth Bearerを送る試行もANDROID_TV空・
+    /// 他400で全滅したため削除済み）。共有分が一覧に
+    /// 出ないのは許容し、リンクから追加した分で補う。
+    /// OAuth未ログイン（未ログイン／Cookie単独）では
+    /// サーバー分は取らず、リンク追加分だけ返す。
     /// それでも空なら、認証が通っている証拠（guideに後で
     /// 見る／高く評価が含まれる）がある時だけ本当に空として
     /// [] を返し、それ以外は nil
@@ -2579,37 +2540,28 @@ extension InnerTubeData {
     /// 取得の内訳は Settings.playlistDebug へ残す（設定→
     /// 設定→診断。タイトル・IDは含めない）。
     func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
-        guard Settings.isLoggedIn else {
+        guard OAuth.isLoggedIn else {
             return LinkedPlaylists.all()
         }
         let effectiveForce = forceRefresh
             || Self.shouldRetryEmptyPlaylists()
-        // プレイリスト一覧だけCookie優先。SAPISIDが無く
-        // Cookie認証が付かない場合は現行通り（OAuthが
-        // あればTV、無ければゲストWEB）
-        let preferWeb = Auth.hasCookieAuth
         Self.clearPostMetas([
             "browse:FElibrary", "browse:FEplaylist_aggregation",
-            "browse:FElibrary:web",
-            "browse:FEplaylist_aggregation:web",
-            "guide", "guide:web",
+            "guide",
         ])
         var diagnostics: [String] = [
-            "login=\(OAuth.isLoggedIn ? "device-code(OAuth)" : "cookie")"
+            "login=device-code(OAuth)"
                 + " cookieAuth=\(Auth.hasCookieAuth)"
                 + " force=\(effectiveForce)"
-                + " route=\(preferWeb ? "WEB+Cookie" : (OAuth.isLoggedIn ? "TVHTML5+OAuth" : "WEB"))",
+                + " route=TVHTML5+OAuth",
         ]
         async let libraryTask = playlistSource(
-            browseID: "FElibrary", forceRefresh: effectiveForce,
-            forceWebAuth: preferWeb)
+            browseID: "FElibrary", forceRefresh: effectiveForce)
         async let aggregationTask = playlistSource(
             browseID: "FEplaylist_aggregation",
-            forceRefresh: effectiveForce,
-            forceWebAuth: preferWeb)
+            forceRefresh: effectiveForce)
         async let guideTask = guidePlaylists(
-            forceRefresh: effectiveForce,
-            forceWebAuth: preferWeb)
+            forceRefresh: effectiveForce)
         let library = await libraryTask
         let aggregation = await aggregationTask
         let guide = await guideTask
@@ -2647,42 +2599,10 @@ extension InnerTubeData {
         merge(aggregation.items)
         merge(guide.items)
 
-        // 空判定は経路ごとに「取得成功＋認証証拠あり」で
-        // 行う。WEBとTVの成否・証拠を混ぜると、認証が
-        // 通っていない空を本当に空と誤判定し得る
-        var emptyProven = library.succeeded
+        // 空判定は「取得成功＋認証証拠あり」で行う。
+        // 認証が通っていない空を本当に空と誤判定しない
+        let emptyProven = library.succeeded
             && aggregation.succeeded && guide.provesAuth
-        if preferWeb, OAuth.isLoggedIn,
-           result.isEmpty || !library.succeeded
-            || !aggregation.succeeded {
-            // WEB＋Cookie取得が失敗・空（Cookie失効等）の
-            // 場合はTV OAuth取得へフォールバックする。
-            // 取れた分は統合し、既存表示を空で消さない
-            async let tvLibraryTask = playlistSource(
-                browseID: "FElibrary",
-                forceRefresh: effectiveForce)
-            async let tvAggregationTask = playlistSource(
-                browseID: "FEplaylist_aggregation",
-                forceRefresh: effectiveForce)
-            async let tvGuideTask = guidePlaylists(
-                forceRefresh: effectiveForce)
-            let tvLibrary = await tvLibraryTask
-            let tvAggregation = await tvAggregationTask
-            let tvGuide = await tvGuideTask
-            diagnostics.append(tvLibrary.diagnostic)
-            diagnostics.append(tvAggregation.diagnostic)
-            diagnostics.append(tvGuide.diagnostic)
-            merge(tvLibrary.items)
-            merge(tvAggregation.items)
-            merge(tvGuide.items)
-            // どちらか一方の経路で「取得成功＋認証証拠あり
-            // ＋空」なら本当に空と判定できる。両経路とも
-            // 失敗した空は空と断定しない
-            emptyProven = emptyProven
-                || (tvLibrary.succeeded
-                    && tvAggregation.succeeded
-                    && tvGuide.provesAuth)
-        }
 
         // リンクから追加した分を統合する。サーバー分と
         // IDが重なれば二重表示せず、欠けた表示項目だけ補う
@@ -2780,16 +2700,13 @@ extension InnerTubeData {
     /// guide項目の形式（guideEntryRenderer等）だけを拾い、
     /// 汎用スキャンはしない。WL／LLの有無は認証が通って
     /// いる証拠として使う
-    private func guidePlaylists(forceRefresh: Bool,
-                                forceWebAuth: Bool = false) async
+    private func guidePlaylists(forceRefresh: Bool) async
         -> (items: [PlaylistItem], provesAuth: Bool,
             diagnostic: String) {
-        let label = "guide" + (forceWebAuth ? ":web" : "")
+        let label = "guide"
         let sourceName = "guide"
-            + (forceWebAuth ? "(WEB)" : "")
         guard let json = try? await post(
             "guide", body: [:], authenticated: true,
-            forceWebAuth: forceWebAuth,
             forceRefresh: forceRefresh,
             diagnosticLabel: label,
             resultTTL: { json in
@@ -2817,15 +2734,12 @@ extension InnerTubeData {
     /// 取れた分までを成功として返す（初回失敗だけ失敗扱い）。
     /// 空結果の応答キャッシュは15秒だけにする
     private func playlistSource(browseID: String,
-                                forceRefresh: Bool,
-                                forceWebAuth: Bool = false)
+                                forceRefresh: Bool)
         async -> (items: [PlaylistItem], succeeded: Bool,
                   diagnostic: String) {
         let maxPages = 10
         let label = "browse:\(browseID)"
-            + (forceWebAuth ? ":web" : "")
         let sourceName = browseID
-            + (forceWebAuth ? "(WEB)" : "")
         var result: [PlaylistItem] = []
         var seenIDs = Set<String>()
         func merge(_ items: [PlaylistItem]) -> Int {
@@ -2861,7 +2775,6 @@ extension InnerTubeData {
             firstJSON = try await post(
                 "browse", body: ["browseId": browseID],
                 authenticated: true,
-                forceWebAuth: forceWebAuth,
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
                 resultTTL: { json in
@@ -2891,7 +2804,6 @@ extension InnerTubeData {
                 json = try await post(
                     "browse", body: ["continuation": token],
                     authenticated: true,
-                    forceWebAuth: forceWebAuth,
                     forceRefresh: forceRefresh,
                     diagnosticLabel: label,
                     diagName: "browse:\(browseID):cont",
@@ -2935,11 +2847,15 @@ extension InnerTubeData {
 
     /// 再生リスト新規作成（動画を1件入れて作る）
     func createPlaylist(title: String, videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "createPlaylist",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "createPlaylist",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
+        // プレイリスト作成はTVHTML5＋OAuth固定
+        // （TVで通るかは実機未確認）
         let body: [String: Any] = [
             "title": title,
             "privacyStatus": "PRIVATE",
@@ -2949,6 +2865,7 @@ extension InnerTubeData {
             "playlist/create", body: body,
             authenticated: true,
             diagName: "createPlaylist") else { return false }
+        if !Self.writeSucceeded(json) { return false }
         if ITParse.findText(in: json, key: "playlistId") == nil {
             Self.recordDiagLine(
                 key: Diag.write, label: "createPlaylist:shape",
@@ -2962,9 +2879,11 @@ extension InnerTubeData {
     /// 共同制作者プレイリストも保存先候補に入り、
     /// 同じ経路で編集を試す
     func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "addToPlaylist",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "addToPlaylist",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         if playlistID == "WL" { return await saveToWatchLater(videoID: videoID) }
@@ -2984,17 +2903,20 @@ extension InnerTubeData {
     /// 高く評価（LL）はいいね取り消しが削除に当たる
     func removeFromPlaylist(playlistID: String,
                             video: VideoItem) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "removeFromPlaylist",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "removeFromPlaylist",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let bareID = playlistID.hasPrefix("VL")
             ? String(playlistID.dropFirst(2)) : playlistID
         if bareID == "LL" {
+            // いいね取り消しもプレイリスト編集として
+            // TVHTML5＋OAuth固定にする
             let ok = await rate(
-                videoID: video.id, action: .remove,
-                forceWebAuth: Auth.hasCookieAuth)
+                videoID: video.id, action: .remove)
             if ok { ResponseCache.shared.clearAll() }
             return ok
         }
@@ -3041,47 +2963,59 @@ extension InnerTubeData {
 
     /// コメント投稿
     func postComment(params: String, text: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "postComment",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "postComment",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let body: [String: Any] = [
             "createCommentParams": params,
             "commentText": text,
         ]
-        return (try? await post("comment/create_comment", body: body,
-                                authenticated: true,
-                                diagName: "postComment")) != nil
+        guard let json = try? await post(
+            "comment/create_comment", body: body,
+            authenticated: true, diagName: "postComment")
+        else { return false }
+        return Self.writeSucceeded(json)
     }
 
     /// コメント返信
     func postReply(params: String, text: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "postReply",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "postReply",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let body: [String: Any] = [
             "createReplyParams": params,
             "commentText": text,
         ]
-        return (try? await post("comment/create_comment_reply", body: body,
-                                authenticated: true,
-                                diagName: "postReply")) != nil
+        guard let json = try? await post(
+            "comment/create_comment_reply", body: body,
+            authenticated: true, diagName: "postReply")
+        else { return false }
+        return Self.writeSucceeded(json)
     }
 
     /// コメントいいね
     func likeComment(commentID: String) async -> Bool {
-        guard Settings.isLoggedIn else {
-            Self.recordWriteGuard(action: "likeComment",
-                                  reason: "未ログイン")
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "likeComment",
+                reason: "デバイスコード未ログイン"
+                    + "（Cookie経路削除）")
             return false
         }
         let body: [String: Any] = ["target": ["commentId": commentID]]
-        return (try? await post("like/like", body: body,
-                                authenticated: true,
-                                diagName: "likeComment")) != nil
+        guard let json = try? await post(
+            "like/like", body: body,
+            authenticated: true, diagName: "likeComment")
+        else { return false }
+        return Self.writeSucceeded(json)
     }
 
     struct LiveChatMessage: Identifiable, Hashable {
@@ -3204,28 +3138,6 @@ extension InnerTubeData {
                 minInterval: 30)
         }
         return (messages, next)
-    }
-
-    /// ライブチャット投稿。投稿用パラメータは動画ページ応答の
-    /// liveChatRenderer から取れた場合のみ使える。認証はWEB文脈＋
-    /// Cookie（TV文脈のOAuthトークンでは送れない）
-    func sendLiveChat(params: String, text: String) async -> Bool {
-        guard Auth.hasCookieAuth else {
-            Self.recordWriteGuard(
-                action: "sendLiveChat",
-                reason: "Cookie認証無し"
-                    + "（デバイスコードのみでは投稿不可）")
-            return false
-        }
-        let body: [String: Any] = [
-            "params": params,
-            "clientMessageId": UUID().uuidString,
-            "richMessage": ["textSegments": [["text": text]]],
-        ]
-        return (try? await post("live_chat/send_message", body: body,
-                                authenticated: true,
-                                forceWebAuth: true,
-                                diagName: "sendLiveChat")) != nil
     }
 
     func account(forceRefresh: Bool = false) async -> AccountInfo? {
@@ -3419,73 +3331,8 @@ extension ITParse {
         )
     }
 
-    /// 通知リスト（notificationRenderer）
-    static func notifications(in json: JDict) -> [NotificationItem] {
-        var result: [NotificationItem] = []
-        var seen = Set<String>()
-        walk(json) { d in
-            guard let r = dict(d["notificationRenderer"]) else { return }
-            let message = text(r["shortMessage"]) ?? text(r["longMessage"]) ?? ""
-            guard !message.isEmpty else { return }
-            let id = string(r["notificationId"]) ?? message
-            guard !seen.contains(id) else { return }
-            seen.insert(id)
-
-            var videoID: String?
-            if let watch = dict(findValue(in: r["navigationEndpoint"],
-                                          key: "watchEndpoint")) {
-                videoID = string(watch["videoId"])
-            }
-            result.append(NotificationItem(
-                id: id,
-                message: message,
-                timeText: text(r["sentTimeText"]),
-                thumbnailURL: imageURL(r["thumbnail"]),
-                videoID: videoID,
-                channelID: channelID(in: r),
-                isUnread: (r["read"] as? Bool) == false
-            ))
-        }
-        return result
-    }
-
-    /// 通知のフォールバック（TV文脈 tile 形式）
-    static func notificationsFromTiles(in json: JDict) -> [NotificationItem] {
-        videos(in: json).map { video in
-            NotificationItem(
-                id: video.id,
-                message: video.channelTitle.isEmpty
-                    ? video.title
-                    : "\(video.channelTitle): \(video.title)",
-                timeText: video.publishedText,
-                thumbnailURL: video.thumbnailURL,
-                videoID: video.id,
-                channelID: video.channelID.isEmpty ? nil : video.channelID,
-                isUnread: false)
-        }
-    }
-
     /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）。
     /// requireTitle=false は登録状態のID照合用
-    /// 公式アーティストバッジの有無。ownerBadges等の
-    /// metadataBadgeRendererに style
-    /// BADGE_STYLE_TYPE_VERIFIED_ARTIST / iconType
-    /// OFFICIAL_ARTIST_BADGE として入る想定で、renderer内
-    /// の文字列を防御的に探す（TV tile形式は未確認）
-    private static func isVerifiedArtist(in renderer: JDict) -> Bool {
-        var found = false
-        walk(renderer) { d in
-            for value in d.values {
-                if let text = value as? String,
-                   text.contains("VERIFIED_ARTIST")
-                    || text.contains("OFFICIAL_ARTIST") {
-                    found = true
-                }
-            }
-        }
-        return found
-    }
-
     static func channels(in json: JDict,
                          requireTitle: Bool = true) -> [ChannelItem] {
         var result: [ChannelItem] = []
@@ -3506,8 +3353,7 @@ extension ITParse {
                     descriptionText: "",
                     avatarURL: imageURL(r["thumbnail"]),
                     subscriberText: text(r["subscriberCountText"])
-                        ?? text(r["videoCountText"]),
-                    isVerifiedArtist: isVerifiedArtist(in: r)))
+                        ?? text(r["videoCountText"])))
             }
             if let tile = dict(d["tileRenderer"]),
                subscribedState(in: tile) != false,
@@ -3521,8 +3367,7 @@ extension ITParse {
                     id: id,
                     title: text(metadata?["title"]) ?? "",
                     descriptionText: "",
-                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail")),
-                    isVerifiedArtist: isVerifiedArtist(in: tile)))
+                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"))))
             }
         }
         return requireTitle

@@ -933,7 +933,7 @@ final class PlayerController: ObservableObject {
             + " 認証付き="
             + "\(tracking?.isAuthenticated ?? false)"
             + " serverHistory=\(Settings.serverHistoryEnabled)"
-            + " login=\(Settings.isLoggedIn)"
+            + " login=\(OAuth.isLoggedIn)"
             + " pos=" + String(format: "%.1f", position) + "s"
     }
 
@@ -948,7 +948,10 @@ final class PlayerController: ObservableObject {
                   !self.trackingReported,
                   self.currentTime >= 1 || self.isPlaying else { return }
             var effective = self.tracking
-            if effective?.isAuthenticated != true {
+            // サーバー履歴はTV＋OAuth応答のtrackingだけを使う。
+            // 再生解決がWEB＋Cookieでも、そのtrackingは送らず
+            // TV応答を取り直す（OAuthが無ければ送信しない）
+            if effective?.auth != .oauth {
                 effective = await InnerTube.authenticatedTracking(
                     videoID: videoID)
             }
@@ -956,7 +959,7 @@ final class PlayerController: ObservableObject {
                   self.currentVideoID == videoID,
                   !self.trackingReported else { return }
             guard let tracking = effective,
-                  tracking.isAuthenticated else {
+                  tracking.auth == .oauth else {
                 // ゲストtrackingではアカウント履歴に残らないため、
                 // 認証付きtrackingが取れなければ送信しない
                 self.tracking = nil
@@ -979,7 +982,7 @@ final class PlayerController: ObservableObject {
             // 送信後に記録する（InnerTube側がHTTP状態を
             // 記録していれば、それを残したまま足す）
             let gated = !Settings.serverHistoryEnabled
-                || !Settings.isLoggedIn
+                || !OAuth.isLoggedIn
             self.recordHistorySendDiag(
                 self.historySendLine(
                     kind: gated

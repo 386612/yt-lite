@@ -181,7 +181,7 @@ struct SubscriptionsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            // 固定上部（タイトル・すべて表示・通知）は
+            // 固定上部（タイトル・すべて表示）は
             // safeAreaInsetで浮かせ、フィードがその下を
             // スクロールする形にする。背景はホーム上部と
             // 同じすりガラスで、デザインによらず同じ質感。
@@ -202,13 +202,6 @@ struct SubscriptionsView: View {
                     }
                     .font(.footnote.bold())
                     .foregroundColor(YTColor.primaryText)
-                    Button {
-                        path.append(.notifications)
-                    } label: {
-                        Image(systemName: "bell")
-                            .foregroundColor(YTColor.primaryText)
-                            .font(.title3)
-                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -1144,131 +1137,6 @@ struct PlaylistView: View {
     }
 }
 
-// MARK: - 通知
-
-struct NotificationsView: View {
-    @Binding var path: [Route]
-    @EnvironmentObject private var session: PlaybackSession
-    @Environment(\.ytCustomTabBarBottomInset)
-    private var tabBarBottomInset
-    @State private var notifications: [NotificationItem] = []
-    @State private var isLoading = true
-    @State private var errorMessage: String?
-
-    private let api = InnerTubeData()
-
-    var body: some View {
-        Group {
-            if !Settings.isLoggedIn {
-                VStack(spacing: 14) {
-                    Image(systemName: "bell")
-                        .font(.largeTitle)
-                        .foregroundColor(.gray)
-                    Text(verbatim: L("通知"))
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    Text(verbatim: L("ログインすると通知がここに表示されます。\nマイページからログインしてください。"))
-                        .font(.footnote)
-                        .foregroundColor(YTColor.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if isLoading && notifications.isEmpty {
-                ProgressView().tint(YTColor.primaryText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let errorMessage, notifications.isEmpty {
-                ErrorStateView(message: errorMessage) {
-                    Task { await load() }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if notifications.isEmpty {
-                Text(verbatim: L("通知はありません"))
-                    .font(.footnote)
-                    .foregroundColor(YTColor.secondaryText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(notifications) { notification in
-                            notificationRow(notification)
-                            Divider().background(YTColor.divider)
-                                .padding(.leading, 16)
-                        }
-                    }
-                    .padding(.bottom, tabBarBottomInset)
-                }
-                .refreshable { await load() }
-            }
-        }
-        .background(YTColor.background)
-        .navigationTitle(LK("通知"))
-        .ytLegacyBackButton(path: $path)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
-        .task { await load() }
-    }
-
-    private func notificationRow(_ notification: NotificationItem) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Circle()
-                .fill(notification.isUnread ? Color.blue : Color.clear)
-                .frame(width: 6, height: 6)
-                .padding(.top, 6)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(notification.message)
-                    .font(.footnote)
-                    .foregroundColor(YTColor.primaryText)
-                    .lineLimit(3)
-                if let time = notification.timeText {
-                    Text(time)
-                        .font(.caption2)
-                        .foregroundColor(YTColor.secondaryText)
-                }
-            }
-            Spacer(minLength: 0)
-            // AsyncImageは共有セッションでCookie自動処理を
-            // するため使わず、自前キャッシュ経由にする
-            ZStack {
-                Rectangle().fill(YTColor.placeholder)
-                CachedImage(url: notification.thumbnailURL, maxPixelSize: 480)
-            }
-            .frame(width: 86, height: 48)
-            .clipped()
-            .cornerRadius(6)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if let videoID = notification.videoID {
-                session.open(VideoItem(id: videoID, title: "",
-                                       channelID: notification.channelID ?? "",
-                                       channelTitle: ""))
-            } else if let channelID = notification.channelID,
-                      ITParse.isValidChannelID(channelID) {
-                path.append(.channel(channelID))
-            }
-        }
-    }
-
-    private func load() async {
-        guard Settings.isLoggedIn else {
-            isLoading = false
-            return
-        }
-        isLoading = true
-        errorMessage = nil
-        do {
-            notifications = try await api.notifications()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription
-                ?? error.localizedDescription
-        }
-        isLoading = false
-    }
-}
-
 // MARK: - マイページ（公式レイアウト寄せ）
 
 struct MyPageView: View {
@@ -1547,7 +1415,7 @@ struct MyPageView: View {
 
     private var loginPrompt: some View {
         VStack(spacing: 12) {
-            Text(verbatim: L("ログインすると、登録チャンネル・履歴・通知が使えます。"))
+            Text(verbatim: L("ログインすると、登録チャンネル・履歴が使えます。"))
                 .font(.footnote)
                 .foregroundColor(YTColor.secondaryText)
                 .multilineTextAlignment(.center)
@@ -3296,7 +3164,7 @@ struct SettingsSheetView: View {
         } header: {
             Text(verbatim: L("履歴とプライバシー"))
         } footer: {
-            Text(verbatim: L("サーバー履歴はログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。"))
+            Text(verbatim: L("サーバー履歴はデバイスコードログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。"))
         }
     }
 

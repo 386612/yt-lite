@@ -127,13 +127,6 @@ enum Settings {
         set { Diag.record(Diag.musicLiked, newValue) }
     }
 
-    /// Music登録アーティストのTV文脈取得診断（デバイスコード
-    /// ログイン時の試行結果。タイトル・IDは含めない）
-    static var musicArtistsDebug: String {
-        get { Diag.value(Diag.musicArtists) }
-        set { Diag.record(Diag.musicArtists, newValue) }
-    }
-
     /// Music曲一覧取得診断（経路・ページ数・件数。
     /// タイトル・IDは含めない）
     static var musicTracksDebug: String {
@@ -259,8 +252,8 @@ enum Settings {
     }
 
     /// アカウント経路（WEB+Cookie player、認証付きデータ
-    /// 取得・Music、Cookie GVS PO識別子、サーバー履歴）
-    /// 専用。ゲストリクエストには付けない。
+    /// 取得・Music、Cookie GVS PO識別子）専用。
+    /// ゲストリクエストには付けない。
     /// TV+OAuth経路は従来通りvisitorDataを付けない
     static var accountVisitorData: String {
         get {
@@ -499,9 +492,9 @@ enum Settings {
     }
 
     /// サーバー履歴への記録（デフォルトON）。再生自体はVISIONOS
-    /// ゲストのままで、視聴記録（videostats）だけ認証付き
+    /// ゲストのままで、視聴記録（videostats）だけTV＋OAuth
     /// player応答のtrackingで送ってYouTube側の履歴に残す。
-    /// 未ログイン時は送らない
+    /// OAuth未ログイン時は送らない
     static var serverHistoryEnabled: Bool {
         get {
             migrateHistoryPausedIfNeeded()
@@ -945,8 +938,6 @@ struct ChannelItem: Identifiable, Hashable {
     var subscriberText: String? = nil
     var videoCountText: String? = nil
     var customURL: String? = nil
-    /// 公式アーティストバッジ付き（Music登録アーティスト判定用）
-    var isVerifiedArtist: Bool = false
 }
 
 struct CommentItem: Identifiable, Hashable {
@@ -963,16 +954,6 @@ struct CommentItem: Identifiable, Hashable {
     var replyParams: String? = nil
     /// 返信一覧の継続トークン（commentThreadRendererのrepliesから）
     var repliesToken: String? = nil
-}
-
-struct NotificationItem: Identifiable, Hashable {
-    var id: String
-    var message: String
-    var timeText: String?
-    var thumbnailURL: URL?
-    var videoID: String?
-    var channelID: String?
-    var isUnread: Bool = false
 }
 
 struct PlaylistItem: Identifiable, Hashable, Codable {
@@ -1096,7 +1077,6 @@ struct AccountInfo: Hashable {
 /// NavigationStack の遷移先（動画ページは PlaybackSession 経由で全面表示）
 enum Route: Hashable {
     case channel(String) // channelID
-    case notifications
     /// removable=自分の再生リスト（後で見る等）でスワイプ削除可
     case playlist(id: String, title: String, removable: Bool)
     case history

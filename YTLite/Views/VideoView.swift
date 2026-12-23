@@ -141,7 +141,6 @@ struct VideoView: View {
     @State private var liveChatTopContinuation: String?
     @State private var liveChatAllContinuation: String?
     @State private var liveChatStartsWithTop: Bool?
-    @State private var liveChatSendParams: String?
     // 配信終了後のチャットリプレイかどうか。公式同様、終了後は
     // コメントプレビューが先に出て、カード全体を横スライドすると
     // 「チャットのリプレイ」のカードへ切り替わる
@@ -286,7 +285,6 @@ struct VideoView: View {
                         topContinuation: liveChatTopContinuation,
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
-                        sendParams: liveChatSendParams,
                         player: session.player,
                         defaultHeight: panelHeight,
                         maxHeight: panelHeight,
@@ -301,8 +299,7 @@ struct VideoView: View {
                         transition: session.transition,
                         hitTestingOnlyAtRest: true))
                     // コメントパネルと同じく、キーボードでパネル自体が
-                    // 持ち上がらないようセーフエリアは無視し、入力欄の
-                    // 持ち上げはパネル側でキーボード高さ分だけ行う
+                    // 持ち上がらないようセーフエリアは無視する
                     .ignoresSafeArea(.keyboard, edges: .bottom)
                     .transition(.move(edge: .bottom))
                 }
@@ -354,7 +351,6 @@ struct VideoView: View {
                         topContinuation: liveChatTopContinuation,
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
-                        sendParams: liveChatSendParams,
                         isReplay: liveChatIsReplay,
                         player: session.player,
                         onHide: { fullscreenChatOpen = false })
@@ -1130,7 +1126,6 @@ struct VideoView: View {
         liveChatTopContinuation = page.liveChatTopContinuation
         liveChatAllContinuation = page.liveChatAllContinuation
         liveChatStartsWithTop = page.liveChatStartsWithTop
-        liveChatSendParams = page.liveChatSendParams
         liveChatIsReplay = page.liveChatIsReplay
         chatReplayShown = false
         commentPagerPage = 0
@@ -2065,19 +2060,18 @@ struct SaveToPlaylistSheet: View {
     }
 }
 
-/// ライブチャット欄。
+/// ライブチャット欄（表示のみ。投稿はCookie経路削除に
+/// 伴い廃止）。
 /// 縦画面ではコメント欄のスペース（「ライブ」）を押すと
 /// コメントと同じパネルで開き、ヘッダー左の表示モード
-/// （トップチャット／すべてのチャット）切替と右の×（閉じる）、
-/// 下部の投稿欄を持つ。横全画面では右側パネルとして同じものを出す
+/// （トップチャット／すべてのチャット）切替と右の×（閉じる）
+/// を持つ。横全画面では右側パネルとして同じものを出す
 struct LiveChatView: View {
     let initialContinuation: String
     var topContinuation: String? = nil
     var allContinuation: String? = nil
     var startsWithTop: Bool? = nil
-    var sendParams: String? = nil
-    /// 配信終了後のチャットリプレイ（再生位置に合わせて表示し、
-    /// 投稿欄は出さない）
+    /// 配信終了後のチャットリプレイ（再生位置に合わせて表示）
     var isReplay: Bool = false
     /// リプレイの再生位置同期用
     var player: PlayerController? = nil
@@ -2093,8 +2087,7 @@ struct LiveChatView: View {
     @StateObject private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
-    @State private var keyboardHeight: CGFloat = 0
-    @State private var messages: [InnerTubeData.LiveChatMessage] = []
+        @State private var messages: [InnerTubeData.LiveChatMessage] = []
     /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
     @State private var replayVisibleCount: Int = 0
     /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
@@ -2103,9 +2096,6 @@ struct LiveChatView: View {
     @State private var continuation: String?
     @State private var modeToken: String?
     @State private var showingTop: Bool?
-    @State private var draft = ""
-    @State private var sending = false
-    @State private var sendFailed = false
     private let api = InnerTubeData()
 
     private var canSwitchMode: Bool {
@@ -2245,10 +2235,6 @@ struct LiveChatView: View {
                     }
                 }
             }
-            if !isReplay {
-                Divider().background(YTColor.divider)
-                inputBar
-            }
         }
         // パネル表示時は枠モディファイア側の角丸背景を使うため、
         // ここで四角い背景を敷かない（上端の角が四角く残る）
@@ -2261,31 +2247,13 @@ struct LiveChatView: View {
             layout: panelLayout,
             defaultHeight: defaultHeight,
             maxHeight: maxHeight,
-            keyboardHeight: keyboardHeight))
-        .onReceive(NotificationCenter.default.publisher(
-            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            guard defaultHeight != nil,
-                  let frame = note.userInfo?[
-                    UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-            else { return }
-            let screenHeight = UIScreen.main.bounds.height
-            let height = max(0, screenHeight - frame.minY)
-            let duration = note.userInfo?[
-                UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
-            withAnimation(.easeOut(duration: duration)) {
-                keyboardHeight = height
-            }
-        }
+            keyboardHeight: 0))
         .task(id: modeToken ?? initialContinuation) {
             if isReplay {
                 await pollReplay()
             } else {
                 await poll(from: modeToken ?? initialContinuation)
             }
-        }
-        .alert(LK("チャットを送信できませんでした"),
-               isPresented: $sendFailed) {
-            Button("OK", role: .cancel) { sendFailed = false }
         }
     }
 
@@ -2336,49 +2304,6 @@ struct LiveChatView: View {
             }
     }
 
-    /// 下部の投稿欄（公式同様チャット下端に固定）。
-    /// Cookieログイン＋投稿用パラメータが取れた場合のみ送信できる
-    private var inputBar: some View {
-        HStack(spacing: 8) {
-            if Auth.hasCookieAuth, sendParams != nil {
-                TextField(LK("チャット…"), text: $draft)
-                    .font(.footnote)
-                    .foregroundColor(YTColor.primaryText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(YTColor.surface)
-                    .cornerRadius(18)
-                    .onSubmit { send() }
-                Button {
-                    send()
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .foregroundColor(
-                            draft.trimmingCharacters(in: .whitespaces).isEmpty
-                                ? YTColor.secondaryText : YTColor.primaryText)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .disabled(sending
-                          || draft.trimmingCharacters(
-                              in: .whitespaces).isEmpty)
-            } else {
-                Text(Auth.hasCookieAuth
-                     ? L("この配信ではチャットに投稿できません")
-                     : L("ログインするとチャットに参加できます"))
-                    .font(.footnote)
-                    .foregroundColor(YTColor.secondaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(YTColor.surface)
-                    .cornerRadius(18)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-    }
-
     /// 最下部へスクロールする。初回だけアニメーション無しで
     /// 置いてから一覧を見せ、以降の新着は滑らかに追従する
     private func scrollToBottom(_ proxy: ScrollViewProxy, id: String) {
@@ -2399,21 +2324,6 @@ struct LiveChatView: View {
         showingTop = top
         messages = []
         modeToken = token
-    }
-
-    private func send() {
-        let text = draft.trimmingCharacters(in: .whitespaces)
-        guard let sendParams, !text.isEmpty, !sending else { return }
-        sending = true
-        Task {
-            let ok = await api.sendLiveChat(params: sendParams, text: text)
-            sending = false
-            if ok {
-                draft = ""
-            } else {
-                sendFailed = true
-            }
-        }
     }
 
     /// チャットリプレイ：再生位置に合わせてメッセージを表示する。

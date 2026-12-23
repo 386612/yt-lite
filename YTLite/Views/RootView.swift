@@ -1222,7 +1222,6 @@ struct RoutePage: View {
     private var title: String {
         switch route {
         case .channel: return ""
-        case .notifications: return L("通知")
         case .playlist(_, let title, _): return title
         case .history: return L("履歴")
         case .downloads: return L("オフライン")
@@ -1286,8 +1285,6 @@ struct RouteDestination: View {
         switch route {
         case .channel(let channelID):
             ChannelView(channelID: channelID, path: $path)
-        case .notifications:
-            NotificationsView(path: $path)
         case .playlist(let id, let title, let removable):
             PlaylistView(playlistID: id, title: title,
                          removable: removable, path: $path)

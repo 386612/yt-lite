@@ -15,8 +15,8 @@ import UIKit
 /// 1曲ずつ貯める（追加のplayerリクエストは出さない）。
 /// 曲行「…」からの手動追加はプレイリスト外の曲も対象で、
 /// その曲だけ解決して同じ直列キューで保存する。
-/// ストレージ管理で「保存しないプレイリスト」に指定した
-/// プレイリスト（いいねした曲を含む）から再生した曲は
+/// Musicライブラリのプレイリスト選択でキャッシュ保存を
+/// 無効にしたプレイリスト（いいねした曲を含む）から再生した曲は
 /// 自動保存しない（再生元で判定。同じ曲を除外していない
 /// プレイリストから再生すれば保存し、手動追加も保存する。
 /// 保存済みの曲は指定しても消さない）。
@@ -66,7 +66,7 @@ final class MusicCacheStore: ObservableObject {
     @Published private(set) var downloadingIDs: Set<String> = []
     /// 自動保存しないプレイリストのID（VL接頭辞を除いた
     /// 形。いいねした曲はFEmusic_liked_videos）。
-    /// ストレージ管理の一覧で指定し、端末に保存する
+    /// Musicライブラリのプレイリスト選択で指定し、端末に保存する
     @Published private(set) var cacheExcludedPlaylistIDs:
         Set<String> = []
     @Published var lastError: String?
@@ -381,7 +381,7 @@ final class MusicCacheStore: ObservableObject {
             Self.canonicalPlaylistID(browseID))
     }
 
-    /// ストレージ管理の一覧からの除外指定（保存される）
+    /// Musicライブラリのプレイリスト選択からの除外指定（保存される）
     func setCacheExcluded(_ excluded: Bool, browseID: String) {
         let id = Self.canonicalPlaylistID(browseID)
         if excluded {
@@ -392,13 +392,6 @@ final class MusicCacheStore: ObservableObject {
         UserDefaults.standard.set(
             Array(cacheExcludedPlaylistIDs).sorted(),
             forKey: excludedKey)
-    }
-
-    /// 覚えているプレイリスト名（除外一覧で、取得でき
-    /// なかった指定済み分を表示するため）
-    func knownPlaylistTitle(browseID: String) -> String? {
-        playlistTitles[browseID]
-            ?? playlistTitles["VL" + browseID]
     }
 
     /// 自動保存の対象か。再生元プレイリストが分かる場合は

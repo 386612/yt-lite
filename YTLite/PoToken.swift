@@ -15,12 +15,14 @@ import CryptoKit
 /// playerリクエストへ、未ログインWebViewで発行したトークンを
 /// 付けるとセッションが食い違うため、Cookie候補用は保存済み
 /// Cookieを入れたWebViewでBotGuard（Create/GenerateIT）を実行し、
-/// ログイン状態に紐づいたトークンを使う。VISIONOSゲスト用は
-/// 従来通りCookie無しのWebViewで発行する。
+/// ログイン状態に紐づいたトークンを使う。ゲスト文脈用は
+/// 従来通りCookie無しのWebViewで発行する。トークンを付ける
+/// のはWEB＋Cookie候補だけで、VISIONOSへは付けない。
 
-/// PO Token生成WebViewと、そのトークンを使うVISIONOS／WEB
-/// player・CDN取得で共有するUser-Agent。生成環境と使用側で
+/// PO Token生成WebViewと、そのトークンを使うWEB player・
+/// CDN取得で共有するUser-Agent。生成環境と使用側で
 /// UAが食い違わないよう、文字列はここだけで定義する。
+/// （VISIONOSのUAは同文字列だがクライアント定義側で持つ）
 enum PoTokenBrowserEnvironment {
     static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
@@ -704,7 +706,7 @@ final class PoTokenGenerator {
             view.isUserInteractionEnabled = false
             view.alpha = 0.01
             // BotGuardはブラウザ環境を見る。WKWebView実体（WebKit）と
-            // 食い違うChrome UAは避け、VISIONOS／WEBのplayer・
+            // 食い違うChrome UAは避け、WEBのplayer・
             // CDN取得と同じSafari UAで実行する。
             view.customUserAgent =
                 PoTokenBrowserEnvironment.userAgent

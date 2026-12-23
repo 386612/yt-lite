@@ -123,12 +123,6 @@ struct HomeView: View {
             .buttonStyle(.plain)
             Spacer()
             Button {
-                path.append(.notifications)
-            } label: {
-                Image(systemName: "bell")
-                    .foregroundColor(YTColor.primaryText)
-            }
-            Button {
                 showSearch = true
             } label: {
                 Image(systemName: "magnifyingglass")

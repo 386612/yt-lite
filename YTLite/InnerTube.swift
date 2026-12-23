@@ -1241,6 +1241,15 @@ enum InnerTube {
 
     // MARK: - クライアント定義
 
+    /// TVHTML5文脈のUA。サーバー履歴用tracking取得・送信と
+    /// データ取得で同じPS4名乗りに揃える。Tizen／Cobalt系
+    /// UAではTVHTML5 playerがUNPLAYABLEになりtrackingも
+    /// 返らなかったが、PS4 UA＋STSでは取得・送信でき、
+    /// YouTube側履歴へ載ることも実機確認済み
+    /// （2026-12-23、params=2AMB無し）
+    static let tvUserAgent =
+        "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
     private enum Client {
         case visionOS
         case tv
@@ -1270,14 +1279,15 @@ enum InnerTube {
         var userAgent: String {
             switch self {
             case .visionOS:
-                return PoTokenBrowserEnvironment.userAgent
+                // visionOSのSafari／YouTubeアプリはMacintosh UAを
+                // 名乗るのが実機の形（yt-dlpのvisionosクライアント
+                // 定義もこの文字列）で、contextのvisionOS表記と
+                // 食い違っているわけではない。PO Tokenは
+                // VISIONOSへ付けないため、生成WebViewのUA定数とは
+                // 共有せず、クライアント定義としてここに持つ
+                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
             case .tv:
-                // InnerTube側のTV文脈はサーバー履歴用tracking
-                // 取得・送信だけに使う。Tizen／Cobalt系UAでは
-                // TVHTML5 playerがUNPLAYABLEになりtrackingも
-                // 返らなかったため、外部実測でOKだったPS4 UAへ
-                // 寄せる（データ取得側InnerTubeDataのTV UAは別）
-                return "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+                return InnerTube.tvUserAgent
             case .web:
                 // Cookie文脈PO Tokenの生成WebViewとUAを揃える。
                 // 候補userAgentとしてCDN／ダウンロード取得へも
@@ -1298,6 +1308,10 @@ enum InnerTube {
                 client["osVersion"] = "26.5.23O471"
                 client["deviceMake"] = "Apple"
                 client["deviceModel"] = "RealityDevice17,1"
+                // 公式／yt-dlp定義ではcontext内にもuserAgentが
+                // 入る。ヘッダーだけにあってcontextに無い形は
+                // 不完全なので、ヘッダーと同値を入れる
+                client["userAgent"] = userAgent
             case .tv:
                 client["userAgent"] = userAgent
             case .web:
@@ -1638,12 +1652,51 @@ enum InnerTube {
             ? nil : result
     }
 
-    /// サーバー履歴用のtrackingを認証付きplayer応答から取る。
-    /// 再生自体はVISIONOSゲストのままで、履歴送信だけ
-    /// アカウント束縛のURLを使う（BoomTube方式）。
-    /// Cookie（WEB文脈）を優先し、取れなければOAuth（TV文脈）。
-    /// TV取得はPS4 UA＋signatureTimestamp付き
-    /// （fetchPlayerJSON参照）。
+    /// tracking取得失敗の内訳。URL自体は出さず、キーと
+    /// URLの有無・形式数だけを分けて残す
+    /// （「tracking無し」だけでは、応答にplaybackTracking
+    /// 自体が無いのか、watchtimeだけあるのか分からないため）
+    private static func playbackTrackingDiag(
+        _ json: [String: Any]) -> String {
+        let streaming = json["streamingData"] as? [String: Any]
+        let formatCount =
+            ((streaming?["formats"] as? [Any])?.count ?? 0)
+            + ((streaming?["adaptiveFormats"] as? [Any])?.count ?? 0)
+        guard let tracking = json["playbackTracking"]
+                as? [String: Any] else {
+            let presence = json["playbackTracking"] == nil
+                ? "無" : "形式違い"
+            return "trackingキー=\(presence)"
+                + " playback=無 watchtime=無"
+                + " 形式=\(formatCount)"
+        }
+        func urlState(_ key: String) -> String {
+            guard let node = tracking[key] else { return "キー無" }
+            guard let dict = node as? [String: Any] else {
+                return "形式違い"
+            }
+            guard let text = dict["baseUrl"] as? String else {
+                return "URL無"
+            }
+            return URL(string: text) == nil ? "URL不正" : "有"
+        }
+        let sortedKeys = tracking.keys.sorted()
+        let shownKeys = sortedKeys.prefix(12)
+            .joined(separator: ",")
+        let keySuffix = sortedKeys.count > 12
+            ? ",…+\(sortedKeys.count - 12)" : ""
+        return "trackingキー=有[\(shownKeys)\(keySuffix)]"
+            + " playback=\(urlState("videostatsPlaybackUrl"))"
+            + " watchtime=\(urlState("videostatsWatchtimeUrl"))"
+            + " 形式=\(formatCount)"
+    }
+
+    /// サーバー履歴用のtrackingをTVHTML5＋OAuthのplayer応答
+    /// から取る。再生自体はVISIONOSゲストのままで、履歴送信
+    /// だけアカウント束縛のURLを使う（BoomTube方式）。
+    /// Cookie経路は使わない（Cookie単独・未ログインでは
+    /// サーバー履歴を送らない）。TV取得はPS4 UA＋
+    /// signatureTimestamp付き（fetchPlayerJSON参照）。
     /// 再生開始後（2秒視聴確認後）に裏で1回だけ呼ぶ想定で、
     /// 再生開始は止めない。botクールダウン中は叩かない
     static func authenticatedTracking(
@@ -1657,10 +1710,11 @@ enum InnerTube {
                 "tracking取得: 設定OFF（サーバー履歴OFF）")
             return nil
         }
-        guard Settings.isLoggedIn else {
+        guard OAuth.isLoggedIn else {
             Diag.record(
                 Diag.history,
-                "tracking取得: 未ログイン")
+                "tracking取得: OAuth未ログイン"
+                    + "（サーバー履歴は送信しない）")
             return nil
         }
         let cooldown = cooldownRemainingMinutes
@@ -1672,81 +1726,44 @@ enum InnerTube {
                     + "（サーバー履歴は送信しない）")
             return nil
         }
-        var attempts: [(Client, PlayerAuth)] = []
-        if Auth.hasCookieAuth { attempts.append((.web, .cookie)) }
-        if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
-        guard !attempts.isEmpty else {
-            Diag.record(
-                Diag.history,
-                "tracking取得: 認証経路なし"
-                    + "（Cookie認証／OAuthとも無し）"
-                    + "（サーバー履歴は送信しない）")
-            return nil
-        }
-        var attemptLines: [String] = []
+        if Task.isCancelled { return nil }
+        var attemptLine: String
         var botDetected = false
-        for (index, pair) in attempts.enumerated() {
-            let (client, auth) = pair
-            if Task.isCancelled { return nil }
-            if index > 0, botDetected {
-                Diag.record(
-                    Diag.history,
-                    "tracking取得失敗: bot判定のため"
-                        + "他候補を試さず中止"
-                        + " 試行=[\(attemptLines.joined(separator: " / "))]"
-                        + "（サーバー履歴は送信しない）")
-                return nil
-            }
-            let fetched: (json: [String: Any], diag: AttemptDiag,
-                          authApplied: Bool,
-                          contentPoTokenContext:
-                              PoTokenGenerator.Context?)
-            do {
-                fetched = try await fetchPlayerJSON(
-                    videoID: videoID, client: client, auth: auth,
-                    minInterval: 2.0)
-            } catch let failure as AttemptFailure {
-                if failure.diag.playability == "LOGIN_REQUIRED" {
-                    botDetected = true
-                }
-                attemptLines.append(failure.diag.line)
-                continue
-            } catch {
-                if Task.isCancelled { return nil }
-                attemptLines.append(
-                    label(client: client, auth: auth)
-                        + ": " + error.localizedDescription)
-                continue
-            }
+        do {
+            let fetched = try await fetchPlayerJSON(
+                videoID: videoID, client: .tv, auth: .oauth,
+                minInterval: 2.0)
             if fetched.diag.playability == "LOGIN_REQUIRED" {
                 botDetected = true
             }
             guard fetched.authApplied else {
-                attemptLines.append(
-                    fetched.diag.line
-                        + " authApplied=false"
-                        + "（ゲスト扱いのため不使用）")
-                continue
+                attemptLine = fetched.diag.line
+                    + " authApplied=false"
+                    + "（ゲスト扱いのため不使用）"
+                return finishTrackingFailure(
+                    attemptLine: attemptLine,
+                    botDetected: botDetected)
             }
             // LOGIN_REQUIREDはbot判定でゲスト同等なので使わない。
             // 一方TV＋OAuthは形式が取れずUNPLAYABLEでも、
             // 認証付き応答のplaybackTracking自体はアカウント
             // 束縛で返るため、履歴用途ではUNPLAYABLEでも使う
-            // （デバイスコードのみでサーバー履歴が送信されなかった
-            // 原因。再生候補としては使わない）
+            // （再生候補としては使わない）
             let state = (fetched.json["playabilityStatus"]
                 as? [String: Any])?["status"] as? String
             guard state == nil || state == "OK"
                     || state == "UNPLAYABLE" else {
-                attemptLines.append(
-                    fetched.diag.line
-                        + " authApplied=true"
-                        + " 不採用=playability"
-                        + "\(state ?? "不明")")
-                continue
+                attemptLine = fetched.diag.line
+                    + " authApplied=true"
+                    + " 不採用=playability"
+                    + "\(state ?? "不明")"
+                    + " " + playbackTrackingDiag(fetched.json)
+                return finishTrackingFailure(
+                    attemptLine: attemptLine,
+                    botDetected: botDetected)
             }
             if let tracking = parsePlaybackTracking(
-                    fetched.json, auth: auth),
+                    fetched.json, auth: .oauth),
                tracking.playbackURL != nil {
                 // UNPLAYABLEでのtracking採用だけではbot
                 // クールダウンを解除しない（再生可否とは別）
@@ -1764,14 +1781,27 @@ enum InnerTube {
                         + "（ゲストtrackingは使わない）")
                 return tracking
             }
-            attemptLines.append(
-                fetched.diag.line
-                    + " authApplied=true"
-                    + " tracking無し／playbackURL無し")
+            attemptLine = fetched.diag.line
+                + " authApplied=true"
+                + " " + playbackTrackingDiag(fetched.json)
+        } catch let failure as AttemptFailure {
+            if failure.diag.playability == "LOGIN_REQUIRED" {
+                botDetected = true
+            }
+            attemptLine = failure.diag.line
+        } catch {
+            if Task.isCancelled { return nil }
+            attemptLine = label(client: .tv, auth: .oauth)
+                + ": " + error.localizedDescription
         }
-        // 全候補が失敗しbot判定が出ていたらクールダウンに入る
-        // （WEB・TV両方bot判定の場合を含む）。確認を断って
-        // 途中で止めた場合はここへ来ない
+        return finishTrackingFailure(
+            attemptLine: attemptLine,
+            botDetected: botDetected)
+    }
+
+    private static func finishTrackingFailure(
+        attemptLine: String,
+        botDetected: Bool) -> PlaybackTracking? {
         var startedCooldownMinutes: Int? = nil
         if botDetected, Settings.cooldownEnabled {
             startedCooldownMinutes = startCooldown()
@@ -1780,7 +1810,7 @@ enum InnerTube {
             Diag.history,
             "tracking取得失敗: bot判定="
                 + "\(botDetected ? "有" : "無")"
-                + " 試行=[\(attemptLines.joined(separator: " / "))]"
+                + " 試行=[\(attemptLine)]"
                 + (startedCooldownMinutes.map {
                     " クールダウン開始=\($0)分"
                   } ?? "")
@@ -1790,10 +1820,8 @@ enum InnerTube {
 
     /// 視聴記録を1回送る。isWatchtime=false は再生開始の記録
     /// （履歴に載る）、true は視聴位置の記録（途中までの進捗）。
-    /// 認証・クライアント文脈はtrackingを返した応答に合わせる
-    /// （Cookie応答ならWEB+SAPISIDHASH、OAuth応答なら
-    /// TVHTML5+Bearer）。ゲスト応答のURLはアカウント履歴に
-    /// 残らないため送信しない。
+    /// TVHTML5＋OAuth応答のtrackingだけを、TV文脈＋Bearerで
+    /// 送る。ゲスト／Cookie応答のURLは送信しない。
     /// 失敗しても再生には影響させない（呼び出し側は結果を見ない）
     static func reportWatchHistory(tracking: PlaybackTracking,
                                    cpn: String,
@@ -1802,8 +1830,8 @@ enum InnerTube {
                                    isWatchtime: Bool,
                                    isFinal: Bool) async {
         guard Settings.serverHistoryEnabled,
-              Settings.isLoggedIn,
-              tracking.isAuthenticated,
+              OAuth.isLoggedIn,
+              tracking.auth == .oauth,
               let base = isWatchtime ? tracking.watchtimeURL
                   : tracking.playbackURL
         else { return }
@@ -1835,19 +1863,8 @@ enum InnerTube {
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        // 認証方式はtrackingを返した応答に合わせる。
-        // ゲストtrackingは上のguardで送信対象から外れている
-        let client: Client
-        switch tracking.auth {
-        case .cookie:
-            guard Auth.applyCookie(to: &request) else { return }
-            client = .web
-        case .oauth:
-            guard await Auth.applyOAuth(to: &request) else { return }
-            client = .tv
-        case .guest:
-            return
-        }
+        guard await Auth.applyOAuth(to: &request) else { return }
+        let client = Client.tv
         request.setValue(client.userAgent,
                          forHTTPHeaderField: "User-Agent")
         request.setValue(client.clientNameHeader,
@@ -1855,26 +1872,7 @@ enum InnerTube {
         request.setValue(client.clientVersion,
                          forHTTPHeaderField: "X-Youtube-Client-Version")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
-        // 視聴記録はアカウント経路。WEB＋Cookie時は
-        // アカウントvisitorDataを併送する（TV＋OAuth時は付けない。
-        // 取得はtracking取得側で済んでいるためここでは取らない）
-        if client == .web, !Settings.accountVisitorData.isEmpty {
-            request.setValue(Settings.accountVisitorData,
-                             forHTTPHeaderField: "X-Goog-Visitor-Id")
-        }
-        if client == .web {
-            // SAPISIDHASHのoriginと揃える。書き込み系は
-            // Origin不一致で弾かれることがある（InnerTubeDataと
-            // 同じ形。以前はOrigin/Referer無しで送っていた）
-            request.setValue("https://www.youtube.com",
-                             forHTTPHeaderField: "Origin")
-            let docID = items.first { $0.name == "docid" }?.value
-            request.setValue(
-                docID.map { "https://www.youtube.com/watch?v=\($0)" }
-                    ?? "https://www.youtube.com/",
-                forHTTPHeaderField: "Referer")
-        }
-        // クライアント文脈は認証方式に合わせる。元のURLの
+        // クライアント文脈はTVに合わせる。元のURLの
         // c=VISIONOS のままだと認証と文脈が食い違う
         appendClientParams(&components, client: client)
         if let finalURL = components?.url {
@@ -1885,7 +1883,12 @@ enum InnerTube {
 
     private static func appendClientParams(
         _ components: inout URLComponents?, client: Client) {
-        var items = components?.queryItems ?? []
+        // 元URLにc/cver/cbrverが残っていると同名パラメータが
+        // 重複し、どちらが効くか不明で認証文脈と食い違う
+        // 可能性があるため、既存分を消してから付け直す
+        var items = (components?.queryItems ?? []).filter {
+            !["c", "cver", "cbrver"].contains($0.name)
+        }
         items.append(URLQueryItem(name: "c", value: client.clientName))
         items.append(URLQueryItem(name: "cver", value: client.clientVersion))
         items.append(URLQueryItem(name: "cbrver", value: client.clientVersion))
