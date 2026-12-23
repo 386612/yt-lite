@@ -21,6 +21,14 @@ struct FeedPage {
     var continuationSource: String? = nil
 }
 
+/// コメント並び替え（人気順／新しい順）の継続トークン。
+/// WEB応答の並び替えメニュー（sortFilterSubMenuRenderer）から拾う。
+/// MWEB応答にはメニューが無いため、切り替え時にWEBで取り直す
+struct CommentSortTokens {
+    var top: String?
+    var newest: String?
+}
+
 struct WatchPage {
     var video: VideoItem?
     var channel: ChannelItem?
@@ -443,9 +451,13 @@ struct InnerTubeData {
 
     /// コメント＋次ページトークン（弾幕の複数ページ取得用）。
     /// コメント数はMWEBのwatch応答に無いため、ここで一緒に返す
-    func commentsPage(continuation: String) async throws
+    func commentsPage(continuation: String,
+                      forceWeb: Bool = false) async throws
         -> (comments: [CommentItem], continuation: String?,
-            commentCount: Int64?) {
+            commentCount: Int64?, sortTokens: CommentSortTokens?) {
+        // forceWebは並び替えメニューを拾う時だけ使う
+        // （MWEB応答にメニューが無いため）
+        if !forceWeb {
         do {
             let json = try await post(
                 "next", body: ["continuation": continuation],
@@ -454,7 +466,8 @@ struct InnerTubeData {
             let parsed = ITParse.comments(in: json)
             if !parsed.isEmpty {
                 return (parsed, ITParse.feedContinuation(in: json),
-                        ITParse.commentCount(in: json))
+                        ITParse.commentCount(in: json),
+                        ITParse.commentSortTokens(in: json))
             }
             Self.recordDiagLine(
                 key: Diag.data, label: "comments:fallback",
@@ -464,6 +477,7 @@ struct InnerTubeData {
                 key: Diag.data, label: "comments:fallback",
                 line: "comments: MWEB取得失敗"
                     + " \(Self.diagErrorText(error))→WEB")
+        }
         }
         let json = try await post(
             "next", body: ["continuation": continuation],
@@ -476,7 +490,8 @@ struct InnerTubeData {
                     + "\(ITParse.feedContinuation(in: json) != nil)")
         }
         return (comments, ITParse.feedContinuation(in: json),
-                ITParse.commentCount(in: json))
+                ITParse.commentCount(in: json),
+                ITParse.commentSortTokens(in: json))
     }
 
     // MARK: - チャンネル
@@ -1888,6 +1903,35 @@ enum ITParse {
         return token
     }
 
+    /// コメント並び替えメニューから人気順／新しい順のトークンを拾う。
+    /// ライブチャットの表示モードメニュー（トップチャット等）と
+    /// 混ざらないよう、チャット系タイトルは除外する。
+    /// 初期順は人気順（WEB応答でselected。VM実測2026-12-24）
+    static func commentSortTokens(in json: JDict)
+        -> CommentSortTokens? {
+        var top: String?
+        var newest: String?
+        walk(json) { d in
+            guard let item = dict(d["sortFilterSubMenuItemRenderer"])
+            else { return }
+            let title = text(item["title"]) ?? ""
+            if title.contains("チャット")
+                || title.lowercased().contains("chat") { return }
+            let token = findText(in: item, key: "continuation")
+                ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
+            guard let token else { return }
+            if title.contains("人気") || title == "Top"
+                || title.lowercased().contains("top comments") {
+                if top == nil { top = token }
+            } else if title.contains("新しい")
+                || title.lowercased().contains("newest") {
+                if newest == nil { newest = token }
+            }
+        }
+        if top == nil, newest == nil { return nil }
+        return CommentSortTokens(top: top, newest: newest)
+    }
+
     private static func likeCountText(in primary: JDict) -> String? {
         // 新形式: likeButtonViewModel 配下の buttonViewModel.title
         if let likeButton = findValue(in: primary, key: "likeButtonViewModel"),
@@ -2005,7 +2049,12 @@ enum ITParse {
             likeCountText: text(r["voteCount"]),
             publishedText: text(r["publishedTimeText"]),
             replyCount: 0,
-            replyParams: findText(in: r, key: "createReplyParams")
+            replyParams: findText(in: r, key: "createReplyParams"),
+            // 投稿主判定。authorCommentBadgeRendererは
+            // MWEB／WEB実測では返らず、このBoolが正
+            isCreator: (r["authorIsChannelOwner"] as? Bool ?? false)
+                || findValue(in: r,
+                             key: "authorCommentBadgeRenderer") != nil
         )
     }
 
@@ -2023,7 +2072,8 @@ enum ITParse {
             likeCountText: string(toolbar?["likeCountNotliked"]),
             publishedText: string(properties?["publishedTime"]),
             replyCount: 0,
-            replyCountText: string(toolbar?["replyCount"])
+            replyCountText: string(toolbar?["replyCount"]),
+            isCreator: author?["isCreator"] as? Bool ?? false
         )
     }
 
@@ -3051,13 +3101,75 @@ extension InnerTubeData {
     }
 
     struct LiveChatMessage: Identifiable, Hashable {
+        /// スパチャ（liveChatPaidMessageRenderer）の
+        /// 金額と公式色指定（ARGB整数）
+        struct SuperChat: Hashable {
+            var amount: String
+            var headerBackground: UInt32?
+            var headerText: UInt32?
+            var bodyBackground: UInt32?
+            var bodyText: UInt32?
+            var authorNameText: UInt32?
+        }
         var id: String
         var author: String
         var text: String
         var avatarURL: URL?
+        /// authorBadgesのOWNER判定（投稿主）
+        var isOwner: Bool = false
+        /// authorBadgesのMODERATOR判定
+        var isModerator: Bool = false
+        /// authorBadgesのカスタムサムネイル判定（メンバー）
+        var isMember: Bool = false
+        var superChat: SuperChat? = nil
         /// チャットリプレイでの動画内時刻（ミリ秒）。
         /// ライブ中のメッセージでは nil
         var offsetMs: Int64? = nil
+    }
+
+    /// ライブチャットのテキスト／スパチャrendererを
+    /// 共通で解析する。バッジはauthorBadgesの
+    /// liveChatAuthorBadgeRenderer.icon.iconType
+    /// （OWNER／MODERATOR）とcustomThumbnail（メンバー）
+    private static func liveChatMessage(
+        from r: [String: Any], paid: Bool,
+        offsetMs: Int64? = nil) -> LiveChatMessage {
+        var isOwner = false
+        var isModerator = false
+        var isMember = false
+        for badge in ITParse.array(r["authorBadges"]) {
+            guard let renderer = ITParse.dict(
+                ITParse.dict(badge)?["liveChatAuthorBadgeRenderer"])
+            else { continue }
+            switch ITParse.string(
+                ITParse.dict(renderer["icon"])?["iconType"]) {
+            case "OWNER": isOwner = true
+            case "MODERATOR": isModerator = true
+            default: break
+            }
+            if renderer["customThumbnail"] != nil {
+                isMember = true
+            }
+        }
+        func color(_ key: String) -> UInt32? {
+            (r[key] as? NSNumber)?.uint32Value
+        }
+        return LiveChatMessage(
+            id: ITParse.string(r["id"]) ?? UUID().uuidString,
+            author: ITParse.text(r["authorName"]) ?? "",
+            text: ITParse.text(r["message"]) ?? "",
+            avatarURL: ITParse.imageURL(r["authorPhoto"]),
+            isOwner: isOwner,
+            isModerator: isModerator,
+            isMember: isMember,
+            superChat: paid ? LiveChatMessage.SuperChat(
+                amount: ITParse.text(r["purchaseAmountText"]) ?? "",
+                headerBackground: color("headerBackgroundColor"),
+                headerText: color("headerTextColor"),
+                bodyBackground: color("bodyBackgroundColor"),
+                bodyText: color("bodyTextColor"),
+                authorNameText: color("authorNameTextColor")) : nil,
+            offsetMs: offsetMs)
     }
 
     /// ライブチャット取得（継続トークンでポーリング）
@@ -3072,14 +3184,22 @@ extension InnerTubeData {
             diagName: "liveChat")
         else { return ([], nil, 5000) }
         var messages: [LiveChatMessage] = []
+        var seenIDs = Set<String>()
         ITParse.walk(json) { d in
-            guard let r = ITParse.dict(d["liveChatTextMessageRenderer"]) else { return }
-            let id = ITParse.string(r["id"]) ?? UUID().uuidString
-            messages.append(LiveChatMessage(
-                id: id,
-                author: ITParse.text(r["authorName"]) ?? "",
-                text: ITParse.text(r["message"]) ?? "",
-                avatarURL: ITParse.imageURL(r["authorPhoto"])))
+            // バナー内などに同じrendererが重複して
+            // 入る場合があるためidで重複を除く
+            let message: LiveChatMessage?
+            if let r = ITParse.dict(d["liveChatTextMessageRenderer"]) {
+                message = Self.liveChatMessage(from: r, paid: false)
+            } else if let r = ITParse.dict(
+                d["liveChatPaidMessageRenderer"]) {
+                message = Self.liveChatMessage(from: r, paid: true)
+            } else {
+                message = nil
+            }
+            if let message, seenIDs.insert(message.id).inserted {
+                messages.append(message)
+            }
         }
         var next: String?
         var timeout = 5000
@@ -3131,20 +3251,28 @@ extension InnerTubeData {
             diagName: "liveChatReplay")
         else { return ([], nil) }
         var messages: [LiveChatMessage] = []
+        var seenIDs = Set<String>()
         ITParse.walk(json) { d in
             guard let action = ITParse.dict(d["replayChatItemAction"])
             else { return }
             let offset = Int64(ITParse.string(
                 action["videoOffsetTimeMsec"]) ?? "")
             ITParse.walk(action) { inner in
-                guard let r = ITParse.dict(
-                    inner["liveChatTextMessageRenderer"]) else { return }
-                messages.append(LiveChatMessage(
-                    id: ITParse.string(r["id"]) ?? UUID().uuidString,
-                    author: ITParse.text(r["authorName"]) ?? "",
-                    text: ITParse.text(r["message"]) ?? "",
-                    avatarURL: ITParse.imageURL(r["authorPhoto"]),
-                    offsetMs: offset))
+                let message: LiveChatMessage?
+                if let r = ITParse.dict(
+                    inner["liveChatTextMessageRenderer"]) {
+                    message = Self.liveChatMessage(
+                        from: r, paid: false, offsetMs: offset)
+                } else if let r = ITParse.dict(
+                    inner["liveChatPaidMessageRenderer"]) {
+                    message = Self.liveChatMessage(
+                        from: r, paid: true, offsetMs: offset)
+                } else {
+                    message = nil
+                }
+                if let message, seenIDs.insert(message.id).inserted {
+                    messages.append(message)
+                }
             }
         }
         var next: String?

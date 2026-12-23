@@ -24,6 +24,11 @@ enum YTColor {
                                        dark: UIColor(red: 0.667, green: 0.667, blue: 0.667, alpha: 1))
     static let divider = dynamic(light: UIColor(white: 0.88, alpha: 1),
                                  dark: UIColor(white: 0.2, alpha: 1))
+    /// 投稿主コメントの名前ピル背景（公式風）。
+    /// ダークは濃いグレー、ライトは薄グレー。
+    /// 文字はprimaryText（ダーク白／ライト黒）
+    static let creatorPill = dynamic(light: UIColor(white: 0.90, alpha: 1),
+                                     dark: UIColor(white: 0.24, alpha: 1))
     static let placeholder = dynamic(light: UIColor(white: 0.9, alpha: 1),
                                      dark: UIColor(white: 0.18, alpha: 1))
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)

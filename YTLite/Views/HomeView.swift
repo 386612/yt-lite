@@ -97,41 +97,9 @@ struct HomeView: View {
     // MARK: - 上部バー
 
     private var topBar: some View {
-        HStack(spacing: 18) {
-            // 左上ロゴタップでMusic専用UIへ切り替わる
-            Button {
-                onLogoTap()
-            } label: {
-                HStack(spacing: 5) {
-                    // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
-                    // 中央やや右の白い三角。SFシンボルだと比率が違う
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
-                            .frame(width: 30, height: 21)
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10))
-                            .foregroundColor(.white)
-                            .offset(x: 1)
-                    }
-                    Text("YTLite")
-                        .font(.title3.bold())
-                        .foregroundColor(YTColor.primaryText)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Spacer()
-            Button {
-                showSearch = true
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .foregroundColor(YTColor.primaryText)
-            }
+        YTLogoSearchBar(onLogoTap: onLogoTap) {
+            showSearch = true
         }
-        .font(.title3)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
     }
 
     private var chipsRow: some View {
@@ -307,6 +275,52 @@ struct HomeView: View {
         return try await api.home(continuation: continuation,
                                   source: continuationSource,
                                   forceRefresh: forceRefresh)
+    }
+}
+
+/// ホーム／登録チャンネル共通の上部バー（ロゴ＋虫眼鏡だけ）。
+/// アバターはタブバーにあるため置かない。すりガラス背景は
+/// 呼び出し側で付ける（ホームはチップ行も含めて一体）
+struct YTLogoSearchBar: View {
+    var onLogoTap: () -> Void = {}
+    var onSearchTap: () -> Void = {}
+
+    var body: some View {
+        HStack(spacing: 18) {
+            // 左上ロゴタップでMusic専用UIへ切り替わる
+            Button {
+                onLogoTap()
+            } label: {
+                HStack(spacing: 5) {
+                    // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
+                    // 中央やや右の白い三角。SFシンボルだと比率が違う
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
+                            .frame(width: 30, height: 21)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white)
+                            .offset(x: 1)
+                    }
+                    Text("YTLite")
+                        .font(.title3.bold())
+                        .foregroundColor(YTColor.primaryText)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button {
+                onSearchTap()
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(YTColor.primaryText)
+            }
+        }
+        .font(.title3)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 }
 

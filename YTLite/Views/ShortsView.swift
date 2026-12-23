@@ -487,6 +487,8 @@ private struct ShortPageView: View {
     @State private var shortComments: [CommentItem] = []
     @State private var shortCreateParams: String?
     @State private var shortCommentsToken: String?
+    @State private var shortCommentsInitialToken: String?
+    @State private var shortCommentsSortTokens: CommentSortTokens?
     @State private var shortCommentCount: Int64?
     @State private var shortLikeCountText: String?
     /// 音源名・サムネイル（reel_item_watch応答から。
@@ -689,6 +691,8 @@ private struct ShortPageView: View {
                             createCommentParams: shortCreateParams,
                             videoID: short.id,
                             continuation: shortCommentsToken,
+                            initialContinuation: shortCommentsInitialToken,
+                            initialSortTokens: shortCommentsSortTokens,
                             onSeek: { player.seek(to: $0) },
                             defaultHeight: panelHeight,
                             maxHeight: geo.size.height * 0.9,
@@ -724,11 +728,13 @@ private struct ShortPageView: View {
             guard showComments, shortComments.isEmpty else { return }
             if let page = try? await api.watch(videoID: short.id) {
                 shortCreateParams = page.createCommentParams
+                shortCommentsInitialToken = page.commentsContinuation
                 if let token = page.commentsContinuation,
                    let fetched = try? await api.commentsPage(
                        continuation: token) {
                     shortComments = fetched.comments
                     shortCommentsToken = fetched.continuation
+                    shortCommentsSortTokens = fetched.sortTokens
                     shortCommentCount = fetched.commentCount
                 }
             }

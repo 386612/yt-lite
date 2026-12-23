@@ -136,6 +136,7 @@ struct VideoView: View {
     @State private var timedToken: String?
     @State private var commentsToken: String?
     @State private var commentsNextToken: String?
+    @State private var commentsSortTokens: CommentSortTokens?
     @State private var createCommentParams: String?
     @State private var liveChatContinuation: String?
     @State private var liveChatTopContinuation: String?
@@ -252,6 +253,8 @@ struct VideoView: View {
                                       createCommentParams: createCommentParams,
                                       videoID: current.id,
                                       continuation: commentsNextToken,
+                                      initialContinuation: commentsToken,
+                                      initialSortTokens: commentsSortTokens,
                                       onSeek: { session.player.seek(to: $0) },
                                       defaultHeight: defaultHeight,
                                       maxHeight: defaultHeight,
@@ -1151,6 +1154,7 @@ struct VideoView: View {
            let fetched = try? await api.commentsPage(continuation: token) {
             comments = fetched.comments
             commentsNextToken = fetched.continuation
+            commentsSortTokens = fetched.sortTokens
             if let count = fetched.commentCount {
                 detail?.commentCount = count
             }
@@ -1205,6 +1209,25 @@ struct LinkedTextView: View {
         pattern: "https?://[^\\s]+|www\\.[^\\s]+")
     private static let timeRegex = try? NSRegularExpression(
         pattern: "(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])")
+
+    /// 本文にタイムスタンプ（0:12 / 1:23:45等）が含まれるか。
+    /// 秒は2桁必須のため16:9等の比率は拾わない。URL内の
+    /// 時刻っぽい並びも対象外にする
+    static func hasTimestamp(_ text: String) -> Bool {
+        guard let regex = timeRegex else { return false }
+        var stripped = text
+        if let urlRegex {
+            stripped = urlRegex.stringByReplacingMatches(
+                in: stripped,
+                range: NSRange(location: 0,
+                               length: (stripped as NSString).length),
+                withTemplate: " ")
+        }
+        return regex.firstMatch(
+            in: stripped,
+            range: NSRange(location: 0,
+                           length: (stripped as NSString).length)) != nil
+    }
 
     var body: some View {
         Text(attributed)
@@ -1324,10 +1347,22 @@ struct CommentRowView: View {
                 // プレビューはアイコン＋本文2行だけ（名前・時刻は出さない）
                 if !preview {
                     HStack(spacing: 6) {
-                        Text(comment.authorName)
-                            .font(.caption.bold())
-                            .foregroundColor(YTColor.secondaryText)
-                            .lineLimit(1)
+                        // 投稿主は公式風に名前をグレーの丸ピルで強調
+                        if comment.isCreator {
+                            Text(comment.authorName)
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.primaryText)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(YTColor.creatorPill,
+                                            in: Capsule())
+                        } else {
+                            Text(comment.authorName)
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.secondaryText)
+                                .lineLimit(1)
+                        }
                         if let age = comment.publishedText ?? Format.relativeTime(comment.publishedAt) {
                             Text(age)
                                 .font(.caption2)
@@ -1655,15 +1690,21 @@ private struct CommentPanelFrameModifier: ViewModifier {
     let defaultHeight: CGFloat?
     let maxHeight: CGFloat?
     let keyboardHeight: CGFloat
+    /// パネル下端から画面下端までの距離。ショートではタブバー分
+    /// パネル下端が画面下端より上にあるため、画面下端基準の
+    /// キーボード高さをそのまま持ち上げ量にすると、その分だけ
+    /// 入力欄がキーボードより上へ行きすぎる
+    let panelBottomOffset: CGFloat
 
     func body(content: Content) -> some View {
         let currentHeight = layout.height ?? defaultHeight
+        let keyboardLift = max(0, keyboardHeight - panelBottomOffset)
         content
             // パネル表示時：キーボードが出たら入力欄だけをその高さ分
             // 持ち上げる（パネル自体は動かさず、下に背景を見せない）。
             // キーボードが無い時はホームインジケータ分を空ける
             .padding(.bottom, defaultHeight == nil ? 0
-                     : (keyboardHeight > 0 ? keyboardHeight : 24))
+                     : (keyboardHeight > 0 ? keyboardLift : 24))
             .frame(height: defaultHeight == nil ? nil : currentHeight)
             .background(alignment: .top) {
                 if let defaultHeight {
@@ -1697,6 +1738,11 @@ struct CommentsSheetView: View {
     var videoID: String? = nil
     /// 次ページの継続トークン（末尾までスクロールしたら追加取得）
     var continuation: String? = nil
+    /// 初回コメント取得用トークン（並び替えメニューを
+    /// WEBで取り直す時に使う。MWEB応答にメニューが無いため）
+    var initialContinuation: String? = nil
+    /// 初回取得で拾えた並び替えトークン（WEB取得時のみ）
+    var initialSortTokens: CommentSortTokens? = nil
     var onSeek: ((Double) -> Void)? = nil
     /// パネル表示時の初期高さ（プレーヤーの下から画面下部まで）。
     /// nil の場合は従来のシート表示として全高を使う
@@ -1709,6 +1755,10 @@ struct CommentsSheetView: View {
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
     @State private var keyboardHeight: CGFloat = 0
+    /// パネル下端から画面下端までの距離（キーボード無し・
+    /// プル下げ無しの静止時に実測する）。入力欄の持ち上げ量から
+    /// 差し引く。通常動画はパネル下端が画面下端なので0になる
+    @State private var panelBottomOffset: CGFloat = 0
     @State private var draft = ""
     @State private var posting = false
     @State private var postError: String?
@@ -1718,10 +1768,31 @@ struct CommentsSheetView: View {
     @State private var nextToken: String?
     @State private var loadingMore = false
     @State private var loadMoreFailed = false
+    /// 並び替え（初期は人気順＝現行の取得順）。
+    /// 切り替え後はsortedBaseが初回分に代わる
+    @State private var sortNewest = false
+    @State private var sortTokens: CommentSortTokens?
+    @State private var sortedBase: [CommentItem]?
+    @State private var sorting = false
+    @State private var sortFailed = false
+    /// タイムスタンプ付きコメントだけに絞る
+    @State private var timestampOnly = false
 
     private var allComments: [CommentItem] {
         var seen = Set<String>()
-        return (comments + extraComments).filter { seen.insert($0.id).inserted }
+        return ((sortedBase ?? comments) + extraComments)
+            .filter { seen.insert($0.id).inserted }
+    }
+    /// 表示分。絞り込み中は本文にタイムスタンプを含むものだけ
+    private var displayedComments: [CommentItem] {
+        timestampOnly
+            ? allComments.filter { LinkedTextView.hasTimestamp($0.text) }
+            : allComments
+    }
+    private var displayedPostedTexts: [String] {
+        timestampOnly
+            ? postedTexts.filter { LinkedTextView.hasTimestamp($0) }
+            : postedTexts
     }
     private let api = InnerTubeData()
 
@@ -1745,6 +1816,19 @@ struct CommentsSheetView: View {
                             .font(.subheadline)
                             .foregroundColor(YTColor.secondaryText)
                     }
+                    // 並び替え（人気順／新しい順）。取得順自体を
+                    // サーバー側で切り替える。タイムスタンプ絞り込みも
+                    // 同じ列に置き、狭い幅では横スクロールする
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            sortChip(title: L("人気順"), newest: false)
+                            sortChip(title: L("新しい順"), newest: true)
+                            timestampChip
+                        }
+                    }
+                    if sorting {
+                        ProgressView().controlSize(.small)
+                    }
                     Spacer()
                     if let onClose {
                         Button(action: onClose) {
@@ -1764,9 +1848,12 @@ struct CommentsSheetView: View {
 
             Divider().background(YTColor.divider)
 
+            ScrollViewReader { scrollProxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
-                    ForEach(postedTexts, id: \.self) { text in
+                    Color.clear.frame(height: 1)
+                        .id("commentsTop")
+                    ForEach(displayedPostedTexts, id: \.self) { text in
                         HStack(alignment: .top, spacing: 10) {
                             AvatarView(url: nil, size: 32, initial: "あ")
                             VStack(alignment: .leading, spacing: 3) {
@@ -1780,17 +1867,25 @@ struct CommentsSheetView: View {
                             Spacer()
                         }
                     }
-                    ForEach(allComments) { comment in
+                    ForEach(displayedComments) { comment in
                         CommentRowView(comment: comment, videoID: videoID,
                                        onSeek: onSeek)
                             .onAppear {
                                 // 末尾付近で次ページを先読みする
                                 // （以前は初回ページだけでコメントが
                                 // 少なく見えていた）
-                                if comment.id == allComments.last?.id {
+                                if comment.id == displayedComments.last?.id {
                                     Task { await loadMore() }
                                 }
                             }
+                    }
+                    if timestampOnly, displayedComments.isEmpty,
+                       displayedPostedTexts.isEmpty, !loadingMore {
+                        Text(verbatim: L("タイムスタンプ付きコメントはありません"))
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 16)
                     }
                     if loadingMore {
                         HStack {
@@ -1812,8 +1907,22 @@ struct CommentsSheetView: View {
                 }
                 .padding(16)
             }
+            .onChange(of: sortNewest) { _, _ in
+                scrollProxy.scrollTo("commentsTop", anchor: .top)
+            }
+            .onChange(of: timestampOnly) { _, _ in
+                scrollProxy.scrollTo("commentsTop", anchor: .top)
+            }
+            }
 
             Divider().background(YTColor.divider)
+            if sortFailed {
+                Text(verbatim: L("並び替えできませんでした。"))
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
             if let postError {
                 Text(postError)
                     .font(.caption)
@@ -1846,7 +1955,20 @@ struct CommentsSheetView: View {
             layout: panelLayout,
             defaultHeight: defaultHeight,
             maxHeight: maxHeight,
-            keyboardHeight: keyboardHeight))
+            keyboardHeight: keyboardHeight,
+            panelBottomOffset: panelBottomOffset))
+        // パネル下端の画面内位置を実測する。表示遷移中は下端が
+        // 画面外から上がってくるため、変化のたびに測り直す。
+        // キーボード表示中・プル下げ中は静止位置ではないので測らない
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { measurePanelBottomOffset(geo) }
+                    .onChange(of: geo.frame(in: .global).maxY) { _, _ in
+                        measurePanelBottomOffset(geo)
+                    }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard defaultHeight != nil,
@@ -1865,6 +1987,110 @@ struct CommentsSheetView: View {
         // ショート等、表示後にトークンが届く場合に追従する
         .onChange(of: continuation) { _, token in
             if nextToken == nil { nextToken = token }
+        }
+    }
+
+    private func measurePanelBottomOffset(_ geo: GeometryProxy) {
+        guard defaultHeight != nil, keyboardHeight == 0,
+              panelLayout.offset == 0 else { return }
+        let offset = max(0, UIScreen.main.bounds.height
+                         - geo.frame(in: .global).maxY)
+        if abs(offset - panelBottomOffset) > 0.5 {
+            panelBottomOffset = offset
+        }
+    }
+
+    private func sortChip(title: String, newest: Bool) -> some View {
+        let selected = sortNewest == newest
+        return Button {
+            Task { await switchSort(newest: newest) }
+        } label: {
+            Text(title)
+                .font(.caption.bold())
+                .foregroundColor(selected
+                                 ? YTColor.background
+                                 : YTColor.primaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected
+                            ? YTColor.primaryText : YTColor.surface)
+                .cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+        .disabled(sorting)
+    }
+
+    /// タイムスタンプ付きだけに絞るトグル。並び替えチップと
+    /// 同じ見た目で、選択中は白地に黒文字
+    private var timestampChip: some View {
+        Button {
+            timestampOnly.toggle()
+            if timestampOnly {
+                Task { await fillTimestampComments() }
+            }
+        } label: {
+            Text(verbatim: L("時間指定"))
+                .font(.caption.bold())
+                .foregroundColor(timestampOnly
+                                 ? YTColor.background
+                                 : YTColor.primaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(timestampOnly
+                            ? YTColor.primaryText : YTColor.surface)
+                .cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 絞り込み中の表示が少ない時は続きを自動で追加取得する
+    /// （最大5ページ、表示10件で打ち切り）。末尾到達後の
+    /// 追加取得は従来通りスクロール末尾のonAppearが担う
+    private func fillTimestampComments() async {
+        var pages = 0
+        while timestampOnly, displayedComments.count < 10,
+              nextToken != nil, !loadMoreFailed, pages < 5 {
+            await loadMore()
+            pages += 1
+        }
+    }
+
+    /// 並び替え切り替え。トークンが無ければ初回トークンを
+    /// WEBで取り直してメニューを拾い（MWEB応答に無い）、
+    /// 対象順のトークンで先頭から取得し直す。
+    /// 続き取得はその応答の継続トークンで同じ順序が続く
+    private func switchSort(newest: Bool) async {
+        guard sortNewest != newest, !sorting else { return }
+        sorting = true
+        sortFailed = false
+        var tokens = sortTokens ?? initialSortTokens
+        var target = newest ? tokens?.newest : tokens?.top
+        if target == nil, let initialContinuation,
+           let menu = try? await api.commentsPage(
+               continuation: initialContinuation, forceWeb: true) {
+            tokens = menu.sortTokens
+            sortTokens = tokens
+            target = newest ? tokens?.newest : tokens?.top
+        }
+        guard let target,
+              let fetched = try? await api.commentsPage(
+                  continuation: target),
+              !fetched.comments.isEmpty else {
+            sortFailed = true
+            sorting = false
+            return
+        }
+        if let fetchedTokens = fetched.sortTokens {
+            sortTokens = fetchedTokens
+        }
+        sortedBase = fetched.comments
+        extraComments = []
+        nextToken = fetched.continuation
+        loadMoreFailed = false
+        sortNewest = newest
+        sorting = false
+        if timestampOnly {
+            await fillTimestampComments()
         }
     }
 
@@ -2204,21 +2430,8 @@ struct LiveChatView: View {
                         ForEach(isReplay
                                 ? Array(messages.prefix(replayVisibleCount))
                                 : messages) { message in
-                            // 公式同様、アバターの横に名前＋本文を
-                            // 1つの段落として流す
-                            HStack(alignment: .top, spacing: 8) {
-                                AvatarView(url: message.avatarURL, size: 24,
-                                           initial: message.author)
-                                (Text(message.author + "  ")
-                                    .font(.footnote.bold())
-                                    .foregroundColor(YTColor.secondaryText)
-                                 + Text(message.text)
-                                    .font(.footnote)
-                                    .foregroundColor(YTColor.primaryText))
-                                    .frame(maxWidth: .infinity,
-                                           alignment: .leading)
-                            }
-                            .id(message.id)
+                            chatRow(message)
+                                .id(message.id)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -2261,7 +2474,8 @@ struct LiveChatView: View {
             layout: panelLayout,
             defaultHeight: defaultHeight,
             maxHeight: maxHeight,
-            keyboardHeight: 0))
+            keyboardHeight: 0,
+            panelBottomOffset: 0))
         .task(id: modeToken ?? initialContinuation) {
             if isReplay {
                 await pollReplay()
@@ -2269,6 +2483,108 @@ struct LiveChatView: View {
                 await poll(from: modeToken ?? initialContinuation)
             }
         }
+    }
+
+    /// チャット1件。スパチャは公式色指定の色付きカード、
+    /// 通常はアバターの横に名前＋本文。投稿主は名前を
+    /// グレーピル強調、モデレーターは青、メンバーは緑
+    /// （公式の名前色）
+    @ViewBuilder
+    private func chatRow(
+        _ message: InnerTubeData.LiveChatMessage) -> some View {
+        if let paid = message.superChat {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 8) {
+                    AvatarView(url: message.avatarURL, size: 32,
+                               initial: message.author)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(message.author)
+                            .font(.footnote.bold())
+                            .foregroundColor(argbColor(
+                                paid.authorNameText ?? paid.headerText)
+                                ?? .white)
+                            .lineLimit(1)
+                        Text(paid.amount)
+                            .font(.subheadline.bold())
+                            .foregroundColor(argbColor(paid.headerText)
+                                             ?? .white)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(argbColor(paid.headerBackground)
+                            ?? Color(red: 0, green: 0.6, blue: 0.8))
+                if !message.text.isEmpty {
+                    Text(message.text)
+                        .font(.footnote)
+                        .foregroundColor(argbColor(paid.bodyText)
+                                         ?? .white)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(argbColor(paid.bodyBackground)
+                                    ?? Color(red: 0, green: 0.7,
+                                             blue: 0.9))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else {
+            HStack(alignment: .top, spacing: 8) {
+                AvatarView(url: message.avatarURL, size: 24,
+                           initial: message.author)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    authorName(message)
+                    Text(message.text)
+                        .font(.footnote)
+                        .foregroundColor(YTColor.primaryText)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func authorName(
+        _ message: InnerTubeData.LiveChatMessage) -> some View {
+        if message.isOwner {
+            Text(message.author)
+                .font(.footnote.bold())
+                .foregroundColor(YTColor.primaryText)
+                .lineLimit(1)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(YTColor.creatorPill, in: Capsule())
+        } else if message.isModerator {
+            Text(message.author)
+                .font(.footnote.bold())
+                .foregroundColor(Color(red: 0.37, green: 0.52,
+                                       blue: 0.95))
+                .lineLimit(1)
+        } else if message.isMember {
+            Text(message.author)
+                .font(.footnote.bold())
+                .foregroundColor(Color(red: 0.17, green: 0.65,
+                                       blue: 0.25))
+                .lineLimit(1)
+        } else {
+            Text(message.author)
+                .font(.footnote.bold())
+                .foregroundColor(YTColor.secondaryText)
+                .lineLimit(1)
+        }
+    }
+
+    /// 応答のARGB整数色をColorへ
+    private func argbColor(_ value: UInt32?) -> Color? {
+        guard let value else { return nil }
+        return Color(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255,
+            opacity: Double((value >> 24) & 0xFF) / 255)
     }
 
     /// 上のバー＋ヘッダーのドラッグ（プル）。コメント欄と同じ挙動で、

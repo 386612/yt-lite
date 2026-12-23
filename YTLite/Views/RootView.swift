@@ -760,6 +760,12 @@ struct RootView: View {
 
     private var subscriptionsTabContent: some View {
         SubscriptionsView(selectedTab: $selectedTab,
+                          onLogoTap: {
+                              musicOpened = true
+                              withAnimation(.easeInOut(duration: 0.25)) {
+                                  musicMode = true
+                              }
+                          },
                           scrollTopSignal: scrollTopSignals[3])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }

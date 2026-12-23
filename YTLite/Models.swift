@@ -824,6 +824,11 @@ struct CommentItem: Identifiable, Hashable {
     var replyParams: String? = nil
     /// 返信一覧の継続トークン（commentThreadRendererのrepliesから）
     var repliesToken: String? = nil
+    /// 投稿主（動画のチャンネル主）のコメントか。
+    /// MWEB commentRendererのauthorIsChannelOwner／
+    /// WEB commentEntityPayload author.isCreator
+    /// （VM実測2026-12-24、trueの実例あり）
+    var isCreator: Bool = false
 }
 
 struct PlaylistItem: Identifiable, Hashable, Codable {

@@ -122,7 +122,8 @@ final class DanmakuController: ObservableObject {
                 guard let current = nextToken else { break }
                 let page: (comments: [CommentItem],
                            continuation: String?,
-                           commentCount: Int64?)
+                           commentCount: Int64?,
+                           sortTokens: CommentSortTokens?)
                 do {
                     page = try await api.commentsPage(
                         continuation: current)

@@ -61,7 +61,10 @@ struct CreateSheetView: View {
 
 struct SubscriptionsView: View {
     @Binding var selectedTab: Int
+    /// 左上ロゴタップでMusic専用UIへ切り替える（ホームと同じ）
+    var onLogoTap: () -> Void = {}
     var scrollTopSignal: Int = 0
+    @State private var showSearch = false
     @EnvironmentObject private var session: PlaybackSession
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
@@ -96,7 +99,8 @@ struct SubscriptionsView: View {
     @ObservedObject private var avatarStore = AvatarStore.shared
 
     private let api = InnerTubeData()
-    private let filters = ["すべて", "動画", "ライブ"]
+    private let filters = ["すべて", "今日", "動画", "ショート", "ライブ",
+                           "続きを見る", "未視聴"]
 
     private var filteredVideos: [VideoItem] {
         var result = videos
@@ -109,9 +113,29 @@ struct SubscriptionsView: View {
                 + videos.filter { $0.channelID == selectedChannelID })
                 .filter { seen.insert($0.id).inserted }
         }
+        // 手元データでの絞り込み
+        let watchedIDs = Set(LocalWatchHistory.records.map(\.video.id))
+        func isShort(_ video: VideoItem) -> Bool {
+            !video.isLive && (video.durationSeconds ?? .max) <= 180
+        }
+        func isToday(_ video: VideoItem) -> Bool {
+            if let publishedAt = video.publishedAt {
+                return Calendar.current.isDateInToday(publishedAt)
+            }
+            let text = video.publishedText ?? ""
+            return text.contains("秒前") || text.contains("分前")
+                || text.contains("時間前")
+        }
         switch selectedFilter {
+        case "今日": return result.filter(isToday)
         case "ライブ": return result.filter(\.isLive)
-        case "動画": return result.filter { !$0.isLive }
+        case "動画": return result.filter { !$0.isLive && !isShort($0) }
+        case "ショート": return result.filter(isShort)
+        case "続きを見る":
+            // 再生位置を保存していないため未実装
+            return []
+        case "未視聴":
+            return result.filter { !watchedIDs.contains($0.id) }
         default: return result
         }
     }
@@ -181,34 +205,38 @@ struct SubscriptionsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            // 固定上部（タイトル・すべて表示）は
-            // safeAreaInsetで浮かせ、フィードがその下を
-            // スクロールする形にする。背景はホーム上部と
-            // 同じすりガラスで、デザインによらず同じ質感。
-            // アバター横並び・絞り込みチップはスクロール側の
-            // まま含めない
+            // 固定上部はホームと同じロゴ＋虫眼鏡だけ
+            // （カテゴリチップは付けない）。safeAreaInsetで
+            // 浮かせ、フィードがその下をスクロールする形。
+            // 背景はホーム上部と同じすりガラスで、デザインに
+            // よらず同じ質感。アバター横並び・絞り込みチップは
+            // スクロール側のまま含めない
             VStack(spacing: 0) {
                 content
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
-                HStack {
-                    Text(verbatim: L("登録チャンネル"))
-                        .font(.title3.bold())
-                        .foregroundColor(YTColor.primaryText)
-                    Spacer()
-                    Button(L("すべて表示")) {
-                        path.append(.subscribedChannels)
-                    }
-                    .font(.footnote.bold())
-                    .foregroundColor(YTColor.primaryText)
+                YTLogoSearchBar(onLogoTap: onLogoTap) {
+                    showSearch = true
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
                 .background {
                     YTFrostedBackground()
                         .ignoresSafeArea(edges: .top)
                 }
+            }
+            // 検索はホームと同じ同一階層オーバーレイ
+            // （タブバーは残る、アニメーションなし）
+            .overlay {
+                if showSearch {
+                    SearchView(path: $path) {
+                        showSearch = false
+                    }
+                    .transition(.identity)
+                }
+            }
+            .animation(nil, value: showSearch)
+            .onChange(of: scrollTopSignal) { _, _ in
+                if showSearch { showSearch = false }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)
@@ -288,11 +316,14 @@ struct SubscriptionsView: View {
                             }
                         }
                     }
-                    if filtered.isEmpty && !hasMoreToLoad
+                    if filtered.isEmpty
+                        && (!hasMoreToLoad || selectedFilter == "続きを見る")
                         && !(selectedChannelID.map {
                             loadingChannelIDs.contains($0)
                         } ?? false) {
-                        Text(selectedChannelID != nil
+                        Text(selectedFilter == "続きを見る"
+                             ? L("未実装です")
+                             : selectedChannelID != nil
                              && channelLoadFailed.contains(selectedChannelID!)
                              ? L("このチャンネルの動画を取得できませんでした")
                              : (selectedChannelID == nil && videos.isEmpty
@@ -350,8 +381,11 @@ struct SubscriptionsView: View {
         }
     }
 
-    /// 公式方式：上部に登録チャンネルのアバター横スクロール
+    /// 公式方式：上部に登録チャンネルのアバター横スクロール。
+    /// 右端の青文字「すべて」は公式iOS同様、横スクロール
+    /// しても右端に固定表示され、タップで全一覧へ行く
     private var channelAvatarRow: some View {
+        HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
             // 登録チャンネル全部を出すため、画面外まで全部作らない
             LazyHStack(spacing: 16) {
@@ -398,8 +432,23 @@ struct SubscriptionsView: View {
                     .buttonStyle(YTNoDimButtonStyle())
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
+            .padding(.trailing, 4)
             .padding(.vertical, 8)
+        }
+        Button {
+            path.append(.subscribedChannels)
+        } label: {
+            Text(verbatim: L("すべて"))
+                .font(.system(size: 13))
+                .foregroundColor(.blue)
+                .fixedSize()
+                .padding(.leading, 4)
+                .padding(.trailing, 4)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
         }
     }
 
