@@ -722,6 +722,14 @@ enum Settings {
         }
     }
 
+    /// Music再生画面のアートワーク枠を画像の縦横比に
+    /// 合わせる（デフォルトOFF＝従来通り正方形枠で
+    /// 中央切り抜き）。表示だけの切り替えで、取得・
+    /// 保存するアートワーク自体は変わらないため
+    /// キャッシュは増えない
+    static let musicArtworkMatchAspectKey =
+        "ytlite.musicArtworkMatchAspect"
+
     /// Musicアートワークの移動アニメーション（デフォルトON）。
     /// OFFではミニ画像を常時表示し、再生画面はフェードで
     /// 開閉する（移動レイヤーを出さない分軽い）

@@ -2013,6 +2013,8 @@ struct SettingsSheetView: View {
     private var musicArtworkQuality = 720
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
+    @AppStorage(Settings.musicArtworkMatchAspectKey)
+    private var musicArtworkMatchAspect = false
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = "ja"
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -2025,6 +2027,7 @@ struct SettingsSheetView: View {
     @State private var appIconError: String?
     // ショート
     @State private var shortsAutoScroll = Settings.shortsAutoScroll
+    @State private var prefetchSuppression = Settings.prefetchSuppressionEnabled
     // DeArrow・SponsorBlock
     @State private var dearrowThumbnail = Settings.dearrowThumbnailEnabled
     @State private var dearrowTitle = Settings.dearrowTitleEnabled
@@ -2037,7 +2040,6 @@ struct SettingsSheetView: View {
     @State private var poToken = Settings.poTokenEnabled
     @State private var rateLimit = Settings.rateLimitEnabled
     @State private var cooldown = Settings.cooldownEnabled
-    @State private var prefetchSuppression = Settings.prefetchSuppressionEnabled
     // Cookieログイン
     @State private var cookieText = Settings.cookies
     @State private var cookieSaved = Settings.hasCookies
@@ -2142,6 +2144,10 @@ struct SettingsSheetView: View {
     @State private var linkedPlaylistError: String?
     @State private var linkedPlaylistAdding = false
     @State private var experimentCopied = false
+    // その他（更新確認）
+    @State private var updateChecking = false
+    @State private var updateMessage: String?
+    @State private var updateAvailable = false
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
     private let rateOptions: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -2906,10 +2912,6 @@ struct SettingsSheetView: View {
                 .onChange(of: cooldown) { _, value in
                     Settings.cooldownEnabled = value
                 }
-            Toggle(LK("ショート先読み抑制"), isOn: $prefetchSuppression)
-                .onChange(of: prefetchSuppression) { _, value in
-                    Settings.prefetchSuppressionEnabled = value
-                }
         } header: {
             Text(verbatim: L("bot対策"))
         } footer: {
@@ -3052,107 +3054,125 @@ struct SettingsSheetView: View {
 
     // MARK: 表示
 
+    // 表示ページは項目が多いため、外観／フィードと起動／
+    // Musicアートワーク／言語／通信に分けて出す
+    // （DeArrow・SponsorBlockは別セクションのまま）
     private var displaySection: some View {
-        Section(LK("表示")) {
-            Picker(LK("テーマ"), selection: $themeMode) {
-                Text(verbatim: L("ダーク")).tag("dark")
-                Text(verbatim: L("ライト")).tag("light")
-                Text(verbatim: L("システム")).tag("system")
-            }
-            Picker(LK("デザイン"), selection: designSelection) {
-                Text("Liquid Glass").tag("liquid")
-                Text(verbatim: L("公式風Liquid Glass"))
-                    .tag("official")
-                Text(verbatim: L("既存")).tag("classic")
-            }
-            // 透明感は通常Liquid Glassだけ。公式風は公式
-            // タブバー寄りの濃さに固定して質感を揃える
-            if liquidGlass, !officialLiquidGlass {
-                Picker(LK("Liquid Glass透明感"),
-                       selection: $liquidGlassTransparency) {
-                    Text(verbatim: L("標準（黒0.3）")).tag("standard")
-                    Text(verbatim: L("黒0.15")).tag("black015")
-                    Text(verbatim: L("黒0.1")).tag("black01")
-                    Text(verbatim: L("tintなし")).tag("none")
-                    Text("clear").tag("clear")
+        Group {
+            Section(LK("外観")) {
+                Picker(LK("テーマ"), selection: $themeMode) {
+                    Text(verbatim: L("ダーク")).tag("dark")
+                    Text(verbatim: L("ライト")).tag("light")
+                    Text(verbatim: L("システム")).tag("system")
                 }
-            }
-            Picker(LK("フィード密度"), selection: $feedDensity) {
-                Text(verbatim: L("標準")).tag("standard")
-                Text(verbatim: L("コンパクト")).tag("compact")
-            }
-            Picker(LK("起動画面"), selection: $startScreen) {
-                Text("YTLite").tag("ytlite")
-                Text("Music").tag("music")
-            }
-            Picker(LK("Musicアートワーク画質"),
-                   selection: $musicArtworkQuality) {
-                Text("256px").tag(256)
-                Text("544px").tag(544)
-                Text("720px").tag(720)
-                Text("1080px").tag(1080)
-            }
-            .onChange(of: musicArtworkQuality) { _, _ in
-                // オフライン曲の保存済みアートワークも
-                // 新しい設定画質で取り直す
-                MusicCacheStore.shared.refreshArtworkIfNeeded()
-            }
-            Toggle(LK("Musicアートワークアニメーション"),
-                   isOn: $musicArtworkAnimation)
-            Picker(LK("アプリアイコン"), selection: $appIcon) {
-                Text(verbatim: L("デフォルト")).tag("default")
-                Text(verbatim: L("赤丸")).tag("circle")
-            }
-            .disabled(!UIApplication.shared.supportsAlternateIcons)
-            .onChange(of: appIcon) { oldValue, value in
-                let name: String? = value == "circle" ? "AppIconCircle" : nil
-                // 失敗時の巻き戻しで再発火しても実状態と一致していれば何もしない
-                guard name != UIApplication.shared.alternateIconName else { return }
-                UIApplication.shared.setAlternateIconName(name) { error in
-                    DispatchQueue.main.async {
-                        if error != nil {
-                            appIcon = oldValue
-                            appIconError = L("アイコンを変更できませんでした")
-                        } else {
-                            appIconError = nil
+                Picker(LK("デザイン"), selection: designSelection) {
+                    Text("Liquid Glass").tag("liquid")
+                    Text(verbatim: L("公式風Liquid Glass"))
+                        .tag("official")
+                    Text(verbatim: L("既存")).tag("classic")
+                }
+                // 透明感は通常Liquid Glassだけ。公式風は公式
+                // タブバー寄りの濃さに固定して質感を揃える
+                if liquidGlass, !officialLiquidGlass {
+                    Picker(LK("Liquid Glass透明感"),
+                           selection: $liquidGlassTransparency) {
+                        Text(verbatim: L("標準（黒0.3）")).tag("standard")
+                        Text(verbatim: L("黒0.15")).tag("black015")
+                        Text(verbatim: L("黒0.1")).tag("black01")
+                        Text(verbatim: L("tintなし")).tag("none")
+                        Text("clear").tag("clear")
+                    }
+                }
+                Picker(LK("アプリアイコン"), selection: $appIcon) {
+                    Text(verbatim: L("デフォルト")).tag("default")
+                    Text(verbatim: L("赤丸")).tag("circle")
+                }
+                .disabled(!UIApplication.shared.supportsAlternateIcons)
+                .onChange(of: appIcon) { oldValue, value in
+                    let name: String? = value == "circle" ? "AppIconCircle" : nil
+                    // 失敗時の巻き戻しで再発火しても実状態と一致していれば何もしない
+                    guard name != UIApplication.shared.alternateIconName else { return }
+                    UIApplication.shared.setAlternateIconName(name) { error in
+                        DispatchQueue.main.async {
+                            if error != nil {
+                                appIcon = oldValue
+                                appIconError = L("アイコンを変更できませんでした")
+                            } else {
+                                appIconError = nil
+                            }
                         }
                     }
                 }
-            }
-            if !UIApplication.shared.supportsAlternateIcons {
-                Text(verbatim: L("この環境ではアイコンを変更できません"))
-                    .font(.caption).foregroundColor(.gray)
-            } else if let appIconError {
-                Text(appIconError)
-                    .font(.caption).foregroundColor(.gray)
-            }
-            Picker(LK("言語"), selection: $appLanguage) {
-                Text(verbatim: L("日本語")).tag("ja")
-                Text("English").tag("en")
-            }
-            Picker(LK("コメント翻訳言語"),
-                   selection: $commentTranslationLanguage) {
-                Text(verbatim: L("日本語")).tag("ja")
-                Text(verbatim: L("英語")).tag("en")
-                Text(verbatim: L("韓国語")).tag("ko")
-                Text(verbatim: L("中国語（簡体字）")).tag("zh-CN")
-                Text(verbatim: L("中国語（繁体字）")).tag("zh-TW")
-                Text(verbatim: L("スペイン語")).tag("es")
-                Text(verbatim: L("フランス語")).tag("fr")
-                Text(verbatim: L("ドイツ語")).tag("de")
-                Text(verbatim: L("ポルトガル語")).tag("pt")
-                Text(verbatim: L("イタリア語")).tag("it")
-                Text(verbatim: L("ロシア語")).tag("ru")
-                Text(verbatim: L("インドネシア語")).tag("id")
-                Text(verbatim: L("タイ語")).tag("th")
-                Text(verbatim: L("ベトナム語")).tag("vi")
-                Text(verbatim: L("ヒンディー語")).tag("hi")
-                Text(verbatim: L("アラビア語")).tag("ar")
-            }
-            Toggle(LK("通信量節約"), isOn: $dataSaver)
-                .onChange(of: dataSaver) { _, value in
-                    Settings.dataSaverEnabled = value
+                if !UIApplication.shared.supportsAlternateIcons {
+                    Text(verbatim: L("この環境ではアイコンを変更できません"))
+                        .font(.caption).foregroundColor(.gray)
+                } else if let appIconError {
+                    Text(appIconError)
+                        .font(.caption).foregroundColor(.gray)
                 }
+            }
+            Section(LK("フィードと起動")) {
+                Picker(LK("フィード密度"), selection: $feedDensity) {
+                    Text(verbatim: L("標準")).tag("standard")
+                    Text(verbatim: L("コンパクト")).tag("compact")
+                }
+                Picker(LK("起動画面"), selection: $startScreen) {
+                    Text("YTLite").tag("ytlite")
+                    Text("Music").tag("music")
+                }
+            }
+            Section(LK("Musicアートワーク")) {
+                Picker(LK("Musicアートワーク画質"),
+                       selection: $musicArtworkQuality) {
+                    Text("256px").tag(256)
+                    Text("544px").tag(544)
+                    Text("720px").tag(720)
+                    Text("1080px").tag(1080)
+                }
+                .onChange(of: musicArtworkQuality) { _, _ in
+                    // オフライン曲の保存済みアートワークも
+                    // 新しい設定画質で取り直す
+                    MusicCacheStore.shared.refreshArtworkIfNeeded()
+                }
+                // 横長サムネ等は正方形枠へ中央切り抜きせず、
+                // 再生画面の枠自体を画像の縦横比にする
+                // （表示だけの切り替えでキャッシュは増えない）
+                Toggle(LK("画像比率に合わせる"),
+                       isOn: $musicArtworkMatchAspect)
+                Toggle(LK("Musicアートワークアニメーション"),
+                       isOn: $musicArtworkAnimation)
+            }
+            Section(LK("言語")) {
+                Picker(LK("言語"), selection: $appLanguage) {
+                    Text(verbatim: L("日本語")).tag("ja")
+                    Text("English").tag("en")
+                }
+                Picker(LK("コメント翻訳言語"),
+                       selection: $commentTranslationLanguage) {
+                    Text(verbatim: L("日本語")).tag("ja")
+                    Text(verbatim: L("英語")).tag("en")
+                    Text(verbatim: L("韓国語")).tag("ko")
+                    Text(verbatim: L("中国語（簡体字）")).tag("zh-CN")
+                    Text(verbatim: L("中国語（繁体字）")).tag("zh-TW")
+                    Text(verbatim: L("スペイン語")).tag("es")
+                    Text(verbatim: L("フランス語")).tag("fr")
+                    Text(verbatim: L("ドイツ語")).tag("de")
+                    Text(verbatim: L("ポルトガル語")).tag("pt")
+                    Text(verbatim: L("イタリア語")).tag("it")
+                    Text(verbatim: L("ロシア語")).tag("ru")
+                    Text(verbatim: L("インドネシア語")).tag("id")
+                    Text(verbatim: L("タイ語")).tag("th")
+                    Text(verbatim: L("ベトナム語")).tag("vi")
+                    Text(verbatim: L("ヒンディー語")).tag("hi")
+                    Text(verbatim: L("アラビア語")).tag("ar")
+                }
+            }
+            Section(LK("通信")) {
+                Toggle(LK("サムネ解像度を下げる"), isOn: $dataSaver)
+                    .onChange(of: dataSaver) { _, value in
+                        Settings.dataSaverEnabled = value
+                    }
+            }
         }
     }
 
@@ -3163,6 +3183,10 @@ struct SettingsSheetView: View {
             Toggle(LK("自動スクロール"), isOn: $shortsAutoScroll)
                 .onChange(of: shortsAutoScroll) { _, value in
                     Settings.shortsAutoScroll = value
+                }
+            Toggle(LK("ショート先読み抑制"), isOn: $prefetchSuppression)
+                .onChange(of: prefetchSuppression) { _, value in
+                    Settings.prefetchSuppressionEnabled = value
                 }
             Button(L("視聴済みをリセット")) {
                 SeenShorts.clear()
@@ -3357,11 +3381,189 @@ struct SettingsSheetView: View {
                     .foregroundColor(.gray)
             }
             LabeledContent(LK("バージョン"), value: appVersion)
+            Button {
+                checkForUpdate()
+            } label: {
+                HStack {
+                    Text(verbatim: L("更新を確認"))
+                    Spacer()
+                    if updateChecking {
+                        ProgressView()
+                    }
+                }
+            }
+            .disabled(updateChecking)
+            if let updateMessage {
+                Text(verbatim: updateMessage)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+            if updateAvailable {
+                Button(L("リリースページを開く")) {
+                    if let url = URL(string:
+                        "https://github.com/386612/yt-lite/releases/tag/ytlite-latest") {
+                        openURL(url)
+                    }
+                }
+            }
+            Button {
+                if let url = URL(string:
+                    "https://github.com/386612/yt-lite") {
+                    openURL(url)
+                }
+            } label: {
+                HStack {
+                    Text(verbatim: L("リポジトリ"))
+                    Spacer()
+                    Text(verbatim: "github.com/386612/yt-lite")
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                }
+            }
+            NavigationLink(L("ライセンス")) { licensePage }
             Text(verbatim: L("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。"))
                 .font(.caption)
                 .foregroundColor(.gray)
         }
     }
+
+    /// 固定リリースのapps.json（SideStore/AltStoreソースと
+    /// 同じもの）を取り、ビルド番号（CIのrun_number）で
+    /// 現在版と比較する。版形式は0.4.<run_number>なので
+    /// ビルド番号の大小がそのまま新旧になる
+    private func checkForUpdate() {
+        guard !updateChecking else { return }
+        updateChecking = true
+        updateMessage = L("確認中…")
+        updateAvailable = false
+        Task { @MainActor in
+            defer { updateChecking = false }
+            guard let url = URL(string:
+                "https://github.com/386612/yt-lite/releases/download/ytlite-latest/apps.json")
+            else {
+                updateMessage = L("更新を確認できませんでした。")
+                return
+            }
+            var request = AppNetwork.request(url: url)
+            // 固定リリースの上書き公開を古いキャッシュで
+            // 見逃さないよう、毎回取り直す
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 15
+            guard let (data, response) = try? await
+                    AppNetwork.session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = (try? JSONSerialization
+                    .jsonObject(with: data)) as? [String: Any],
+                  let apps = json["apps"] as? [[String: Any]],
+                  let app = apps.first,
+                  let versions = app["versions"]
+                    as? [[String: Any]],
+                  let latest = versions.first,
+                  let latestVersion = latest["version"] as? String
+            else {
+                updateMessage = L("更新を確認できませんでした。")
+                return
+            }
+            let currentBuild = Int(Bundle.main
+                .infoDictionary?["CFBundleVersion"]
+                as? String ?? "")
+            let latestBuild = Int(latest["buildVersion"]
+                as? String ?? "")
+            let isNewer: Bool
+            if let currentBuild, let latestBuild {
+                isNewer = latestBuild > currentBuild
+            } else {
+                // ビルド番号が読めない場合は版の数値比較
+                let current = (Bundle.main
+                    .infoDictionary?["CFBundleShortVersionString"]
+                    as? String ?? "0")
+                    .split(separator: ".").map { Int($0) ?? 0 }
+                let newest = latestVersion
+                    .split(separator: ".").map { Int($0) ?? 0 }
+                let count = max(current.count, newest.count)
+                let paddedCurrent = current
+                    + Array(repeating: 0,
+                            count: count - current.count)
+                let paddedNewest = newest
+                    + Array(repeating: 0,
+                            count: count - newest.count)
+                isNewer = paddedCurrent
+                    .lexicographicallyPrecedes(paddedNewest)
+            }
+            updateAvailable = isNewer
+            updateMessage = isNewer
+                ? Lf("新しいバージョン %@ があります。",
+                     "\(latestVersion)")
+                : L("最新です。")
+        }
+    }
+
+    private var licensePage: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(verbatim: L("本体コード（MIT License）"))
+                    .font(.headline)
+                Text(verbatim: Self.mitLicenseText)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                Text(verbatim: L("第三者データ・出典"))
+                    .font(.headline)
+                Text(verbatim: L("DeArrow / SponsorBlockのデータはCC BY-NC-SA 4.0で、商用利用はできません。歌詞・動画・音楽・サムネイル等の権利は各権利者に帰属します。Music再生画面の「膜」はNCS4JS（androidprod、MIT License）の方式を移植したものです。Flow（GPL-3.0）は方式・定義値の参考のみで、コードは移植していません。YouTube / Googleとは無関係の非公式アプリです。"))
+                    .font(.caption)
+                    .textSelection(.enabled)
+                Button(L("LICENSEをGitHubで開く")) {
+                    if let url = URL(string:
+                        "https://github.com/386612/yt-lite/blob/main/LICENSE") {
+                        openURL(url)
+                    }
+                }
+                Button(L("THIRD_PARTY_NOTICES.mdをGitHubで開く")) {
+                    if let url = URL(string:
+                        "https://github.com/386612/yt-lite/blob/main/THIRD_PARTY_NOTICES.md") {
+                        openURL(url)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+        .background(YTColor.background)
+        .navigationTitle(LK("ライセンス"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+    private static let mitLicenseText = """
+        MIT License
+
+        Copyright (c) 2026 386612
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+
+        Note: This license covers the source code in this repository only. It does
+        not grant any rights to third-party data or content obtained through the
+        app (for example DeArrow / SponsorBlock data, song lyrics, videos, music,
+        thumbnails, or trademarks). See THIRD_PARTY_NOTICES.md.
+        """
 
     // MARK: アカウント（Googleログイン、デバイスコード方式）
 

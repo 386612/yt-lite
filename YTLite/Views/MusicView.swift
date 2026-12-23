@@ -148,6 +148,11 @@ final class MusicNowPlayingState: ObservableObject {
     var nowPlayingTransitionGeneration: Int = 0
     @Published var barArtworkFrame: CGRect = .zero
     @Published var fullArtworkFrame: CGRect = .zero
+    /// 曲ID→アートワークの縦横比（幅÷高さ、黒帯
+    /// 切り抜き後）。「画像比率に合わせる」時の
+    /// 再生画面の枠の形に使う。背景色抽出と同じ
+    /// 256px画像から取るため追加取得は無い
+    @Published var artworkAspects: [String: Double] = [:]
     @Published var artworkHighRes: Bool = false
     @Published var nowPlayingPullLocked: Bool?
 }
@@ -437,6 +442,10 @@ final class MusicState {
     var fullArtworkFrame: CGRect {
         get { nowPlaying.fullArtworkFrame }
         set { nowPlaying.fullArtworkFrame = newValue }
+    }
+    var artworkAspects: [String: Double] {
+        get { nowPlaying.artworkAspects }
+        set { nowPlaying.artworkAspects = newValue }
     }
     var artworkHighRes: Bool {
         get { nowPlaying.artworkHighRes }
@@ -1090,6 +1099,10 @@ private struct MusicViewContent: View {
     /// 再生画面フェードの別処理にする
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
+    /// 再生画面のアートワーク枠を画像比率に合わせるか
+    /// （設定→表示、デフォルトOFF＝正方形枠）
+    @AppStorage(Settings.musicArtworkMatchAspectKey)
+    private var musicArtworkMatchAspect = false
     /// タブ中身とオーバーレイで共有する状態
     /// 購読はホスト側が担当し、こちらは入れ物だけ持つ
     let state: MusicState
@@ -1270,6 +1283,18 @@ private struct MusicViewContent: View {
     private var fullArtworkFrame: CGRect {
         get { state.fullArtworkFrame }
         nonmutating set { state.fullArtworkFrame = newValue }
+    }
+    private var artworkAspects: [String: Double] {
+        get { state.artworkAspects }
+        nonmutating set { state.artworkAspects = newValue }
+    }
+    /// 再生画面の枠に使う縦横比。「画像比率に合わせる」
+    /// OFF・未取得の間は従来通り1（正方形）
+    private func artworkAspect(_ track: VideoItem) -> CGFloat {
+        guard musicArtworkMatchAspect,
+              let aspect = artworkAspects[track.id],
+              aspect > 0 else { return 1 }
+        return CGFloat(aspect)
     }
     private var artworkHighRes: Bool {
         get { state.artworkHighRes }
@@ -1581,8 +1606,14 @@ private struct MusicViewContent: View {
                         // 粒子まで見える
                         showsArtwork: waveformArtworkOn,
                         artworkPosition: artworkPosition,
-                        artworkScale: player.isPlaying
-                            ? 1 : 0.94,
+                        // 膜の円形消し込みは、比率枠では
+                        // 枠に内接する円までに抑える
+                        // （円全体を消すと横長枠の上下に
+                        // 粒の無い円形の穴が残るため）
+                        artworkScale: (player.isPlaying
+                            ? 1 : 0.94)
+                            * min(artworkAspect(track),
+                                  1 / artworkAspect(track)),
                         rainbow: waveformRainbowOn,
                         membraneRainbow: membraneRainbowOn,
                         membraneParticles: membraneParticles,
@@ -1597,9 +1628,14 @@ private struct MusicViewContent: View {
                             : nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
                         // 外側の広がりは従来と同程度に保つ
-                        // （268×1.42≒381）
-                        .frame(width: fullArtworkFrame.width * 1.42,
-                               height: fullArtworkFrame.width * 1.42)
+                        // （268×1.42≒381）。比率枠では長辺を
+                        // 基準にし、中心は枠の中心に合わせる
+                        .frame(width: max(fullArtworkFrame.width,
+                                          fullArtworkFrame.height)
+                                   * 1.42,
+                               height: max(fullArtworkFrame.width,
+                                           fullArtworkFrame.height)
+                                   * 1.42)
                         .position(x: fullArtworkFrame.midX,
                                   y: fullArtworkFrame.midY)
                         .opacity(min(max(
@@ -3733,7 +3769,10 @@ private struct MusicViewContent: View {
             // 下プルでオーバーレイが移動・縮小した時に、背後に
             // 鼠色の枠として残って見えるため透明にする
             Color.clear
-                .aspectRatio(1, contentMode: .fit)
+                // 「画像比率に合わせる」時は枠自体を
+                // 画像の縦横比にする（未取得・OFFは1）
+                .aspectRatio(artworkAspect(track),
+                             contentMode: .fit)
                 .overlay {
                     // アニメーションオフ時は移動レイヤーを
                     // 出さない代わりに、ここに静止した
@@ -3762,7 +3801,12 @@ private struct MusicViewContent: View {
                             .clipped()
                             .background(Color(white: 0.15))
                             .clipShape(RoundedRectangle(
+                                // 波形時は円形。ただし比率枠で
+                                // 正方形でない時は角丸四角
+                                // （円形にすると横長が楕円になる）
                                 cornerRadius: waveformStyle == .off
+                                    || abs(geo.size.width
+                                           - geo.size.height) > 2
                                     ? 16 : geo.size.width / 2,
                                 style: .circular))
                             // デフォルト（波形オフ）は基準
@@ -3785,9 +3829,15 @@ private struct MusicViewContent: View {
                 // 波形表示中は周りの棒／膜が画面からはみ出さない
                 // ようアートワークを少し小さくする。膜の内側の
                 // 波が見えるよう、波形の内側との間に隙間を取る
-                .frame(maxWidth: waveformStyle == .off ? 310 : 268)
+                // 従来の正方形（310／268）の中に比率枠を
+                // 収める。横長は横幅いっぱい・縦は短く、
+                // 縦長は高さいっぱい・横は狭くなる
+                .frame(maxWidth: waveformStyle == .off ? 310 : 268,
+                       maxHeight: waveformStyle == .off ? 310 : 268)
                 .animation(.easeInOut(duration: 0.3),
                            value: waveformStyle)
+                .animation(.easeInOut(duration: 0.3),
+                           value: artworkAspect(track))
                 .cornerRadius(16)
                 .background {
                     GeometryReader { geo in
@@ -4045,6 +4095,8 @@ private struct MusicViewContent: View {
         let full = fullArtworkFrame == .zero ? barArtworkFrame
             : fullArtworkFrame
         let width = bar.width + (full.width - bar.width) * progress
+        let height = bar.height
+            + (full.height - bar.height) * progress
         let centerX = bar.midX + (full.midX - bar.midX) * progress
         let centerY = bar.midY + (full.midY - bar.midY) * progress
         // デフォルト（波形オフ）は基準310pt、再生時は
@@ -4071,12 +4123,24 @@ private struct MusicViewContent: View {
         // 割って見た目の寸法を従来と合わせる
         let fullWidth = max(full.width, 1)
         let fullHeight = max(full.height, 1)
-        let scale = max(width / fullWidth, 0.01)
+        // 比率枠（横長等）でも画像を歪ませない。枠を
+        // 覆う倍率（cover）で等比縮小し、表示範囲は
+        // 切り抜き枠（clipWidth×clipHeight）で絞る。
+        // ミニでは従来通り正方形に中央切り抜きされ、
+        // 展開に合わせて切り抜きが広がって全体が見える。
+        // 正方形枠では従来と全く同じ計算になる
+        let scale = max(width / fullWidth,
+                        height / fullHeight, 0.01)
+        let clipWidth = width / scale
+        let clipHeight = height / scale
         // 波形（棒／膜）の時だけ、展開しきったアートワークを
         // 円形にして波形の内側に合わせる。ミニ表示は従来通り
         // 角丸四角のままで、プル遷移中は角丸を補間して
-        // 円形のまま縮んでいき、ミニで四角に戻る
+        // 円形のまま縮んでいき、ミニで四角に戻る。
+        // 比率枠で正方形でない時は角丸四角のまま
+        // （円形にすると横長が楕円になるため）
         let fullCornerRadius = waveformStyle == .off
+            || abs(fullWidth - fullHeight) > 2
             ? 16 : fullWidth / 2
         let cornerRadius = (5 + (fullCornerRadius - 5)
                             * progress) / scale
@@ -4109,6 +4173,9 @@ private struct MusicViewContent: View {
         .frame(width: fullWidth, height: fullHeight)
         .clipped()
         .background(Color(white: 0.15))
+        // 切り抜き枠。中の画像（全画面寸法）を中央に置き、
+        // この枠の外を下のclipShapeで切り落とす
+        .frame(width: clipWidth, height: clipHeight)
         // 角丸は.circular。continuousは遷移中、角丸値が
         // 変わるたびマスク再生成が走りうるため、通常の
         // 円弧にして合成を軽くする（凌指示）
@@ -4199,10 +4266,29 @@ private struct MusicViewContent: View {
     }
 
     private func loadArtworkPalette(_ track: VideoItem) async {
-        guard artworkPalettes[track.id] == nil,
+        // 背景色と一緒に、同じ256px画像（黒帯切り抜き後）
+        // から縦横比も覚える。「画像比率に合わせる」時の
+        // 枠の形用で、追加の取得は無い
+        let needsPalette = artworkPalettes[track.id] == nil
+        let needsAspect = artworkAspects[track.id] == nil
+        guard needsPalette || needsAspect,
               let url = artwork(track.thumbnailURL, size: 256),
               let image = await ImageCache.shared.image(
-                for: url, maxPixelSize: 256),
+                for: url, maxPixelSize: 256)
+        else { return }
+        if needsAspect, image.size.width > 0,
+           image.size.height > 0 {
+            // 極端な比率で枠が潰れないよう範囲を限る
+            let aspect = min(max(
+                Double(image.size.width / image.size.height),
+                0.4), 2.5)
+            if artworkAspects.count > 60 {
+                artworkAspects = [track.id: aspect]
+            } else {
+                artworkAspects[track.id] = aspect
+            }
+        }
+        guard needsPalette,
               let palette = Self.extractArtworkPalette(image)
         else { return }
         if artworkPalettes.count > 60 {
