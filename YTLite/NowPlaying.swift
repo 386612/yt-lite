@@ -206,7 +206,8 @@ final class NowPlayingCenter {
         let fetchURL = Self.artworkFetchURL(effectiveArtworkURL)
         Task { [weak self] in
             guard let image = await ImageCache.shared.image(
-                for: fetchURL, maxPixelSize: 512) else { return }
+                for: fetchURL, maxPixelSize: 512,
+                cropsBlackBars: isMusic) else { return }
             guard let self, generation == self.artworkGeneration
             else { return }
             let artwork = MPMediaItemArtwork(

@@ -157,14 +157,19 @@ final class ImageCache {
         lock.unlock()
     }
 
-    private func key(_ url: URL, _ maxPixelSize: Int) -> NSString {
-        "\(url.absoluteString)|\(maxPixelSize)" as NSString
+    private func key(_ url: URL, _ maxPixelSize: Int,
+                     cropsBlackBars: Bool) -> NSString {
+        // 黒帯切り抜き済みと未切り抜きは別画像として持つ
+        // （同じURL・寸法をMusic正方形枠と通常表示で
+        // 使い回しても、切り抜きが通常表示へ漏れない）
+        ("\(url.absoluteString)|\(maxPixelSize)"
+            + (cropsBlackBars ? "|crop" : "")) as NSString
     }
 
     /// Musicアートワークの寸法（再生画面256/544/720/1080、
     /// ミニ512）。正方形枠で使うため、4:3黒帯入りの
     /// sddefault/hqdefaultを掴むと上下に黒帯が見える
-    private static let musicArtworkSizes: Set<Int> =
+    static let musicArtworkSizes: Set<Int> =
         [256, 512, 544, 720, 1080]
 
     /// 別寸法のキャッシュ流用可否。Music寸法では、カード用に
@@ -173,23 +178,35 @@ final class ImageCache {
     /// 黒帯が復活するため、その縦横比のものだけ弾いて取り直す。
     /// 正方形アートワーク（1:1）と16:9サムネイルは流用可
     private func reusable(_ image: UIImage,
-                          for maxPixelSize: Int) -> Bool {
-        guard Self.musicArtworkSizes.contains(maxPixelSize),
+                          for maxPixelSize: Int,
+                          cropsBlackBars: Bool) -> Bool {
+        // 切り抜き済みは4:3黒帯入りでも帯が消えているため
+        // 縦横比で弾かない
+        guard !cropsBlackBars,
+              Self.musicArtworkSizes.contains(maxPixelSize),
               image.size.height > 0 else { return true }
         let aspect = image.size.width / image.size.height
         return !(aspect > 1.2 && aspect < 1.45)
     }
 
     func cached(_ url: URL, maxPixelSize: Int = 1280,
-                allowSmaller: Bool = false) -> UIImage? {
-        if let hit = cache.object(forKey: key(url, maxPixelSize)) {
+                allowSmaller: Bool = false,
+                cropsBlackBars: Bool? = nil) -> UIImage? {
+        // 既定はMusicアートワーク寸法だけ黒帯を切り抜く
+        // （正方形枠で使う寸法として既に扱っているため）
+        let crops = cropsBlackBars
+            ?? Self.musicArtworkSizes.contains(maxPixelSize)
+        if let hit = cache.object(
+            forKey: key(url, maxPixelSize, cropsBlackBars: crops)) {
             return hit
         }
         // 小さい表示で大きい画像が既にあればそれを使う
         // （取り直すより速く、メモリも既に払い済み）
         if maxPixelSize < 1280,
-           let hit = cache.object(forKey: key(url, 1280)),
-           reusable(hit, for: maxPixelSize) {
+           let hit = cache.object(
+               forKey: key(url, 1280, cropsBlackBars: crops)),
+           reusable(hit, for: maxPixelSize,
+                    cropsBlackBars: crops) {
             return hit
         }
         // 下敷き表示では、カード用に小さい寸法で取得済みの
@@ -198,8 +215,10 @@ final class ImageCache {
         if allowSmaller {
             for size in [1024, 720, 640, 512, 480, 360, 256, 128]
             where size != maxPixelSize {
-                if let hit = cache.object(forKey: key(url, size)),
-                   reusable(hit, for: maxPixelSize) {
+                if let hit = cache.object(
+                    forKey: key(url, size, cropsBlackBars: crops)),
+                   reusable(hit, for: maxPixelSize,
+                            cropsBlackBars: crops) {
                     return hit
                 }
             }
@@ -207,9 +226,14 @@ final class ImageCache {
         return nil
     }
 
-    func image(for url: URL, maxPixelSize: Int = 1280) async -> UIImage? {
-        if let hit = cached(url, maxPixelSize: maxPixelSize) { return hit }
-        let cacheKey = key(url, maxPixelSize) as String
+    func image(for url: URL, maxPixelSize: Int = 1280,
+               cropsBlackBars: Bool? = nil) async -> UIImage? {
+        let crops = cropsBlackBars
+            ?? Self.musicArtworkSizes.contains(maxPixelSize)
+        if let hit = cached(url, maxPixelSize: maxPixelSize,
+                            cropsBlackBars: crops) { return hit }
+        let cacheKey = key(url, maxPixelSize,
+                           cropsBlackBars: crops) as String
         lock.lock()
         if let task = inFlight[cacheKey] {
             lock.unlock()
@@ -329,7 +353,8 @@ final class ImageCache {
                     }
                 }
                 guard let data,
-                      let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else {
+                      let decoded = Self.decode(data, maxPixelSize: maxPixelSize,
+                                          cropsBlackBars: crops) else {
                     if data != nil { lastFailure = "デコード失敗" }
                     continue
                 }
@@ -358,8 +383,11 @@ final class ImageCache {
             // ほぼ効かず、デコード済み画像が際限なく溜まっていた
             let cost = (image.cgImage?.bytesPerRow ?? 0)
                 * (image.cgImage?.height ?? 0)
-            cache.setObject(image, forKey: key(url, maxPixelSize),
-                            cost: max(cost, 1))
+            cache.setObject(
+                image,
+                forKey: key(url, maxPixelSize,
+                            cropsBlackBars: crops),
+                cost: max(cost, 1))
             lock.lock()
             currentBytes = min(currentBytes + max(cost, 1),
                                Self.byteLimit)
@@ -384,19 +412,91 @@ extension ImageCache {
     /// デコード自体もここ（バックグラウンド）で済ませ、描画時の
     /// メインスレッドデコードによるカクつきを避ける。
     static func decode(_ data: Data,
-                       maxPixelSize: Int = 1280) -> UIImage? {
+                       maxPixelSize: Int = 1280,
+                       cropsBlackBars: Bool = false) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
+        let image: UIImage?
         if let source = CGImageSourceCreateWithData(data as CFData, nil),
            let cgImage = CGImageSourceCreateThumbnailAtIndex(
                source, 0, options as CFDictionary) {
-            return UIImage(cgImage: cgImage)
+            image = UIImage(cgImage: cgImage)
+        } else {
+            image = UIImage(data: data)
         }
-        return UIImage(data: data)
+        // Musicアートワークは画像自体に上下黒帯が焼き込まれて
+        // いる場合がある（正方形指定へのサーバー埋め草、
+        // レターボックスMV、旧保存分）。デコード直後に
+        // 検出して切り抜き、切り抜き後をキャッシュ／保存する
+        guard cropsBlackBars, let image,
+              image.imageOrientation == .up,
+              let cgImage = image.cgImage,
+              let cropped = croppingBlackBars(cgImage)
+        else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale,
+                       orientation: .up)
+    }
+
+    /// 上下対称の黒帯（レターボックス）を検出して切り抜く。
+    /// 誤検出を避けるため、帯は上下両方にあり、ほぼ対称で、
+    /// 各帯が全高の2〜31%、残りが40%以上ある場合だけ切る
+    /// （正方形に16:9を埋めた帯は各約21.9%）。
+    /// 走査は幅320px以下へ縮めたグレースケールで行い、
+    /// デコード済み画像1枚につき1回だけ
+    private static func croppingBlackBars(
+        _ cgImage: CGImage) -> CGImage? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width >= 32, height >= 32 else { return nil }
+        let scanWidth = min(width, 320)
+        let scanHeight = max(
+            32, height * scanWidth / width)
+        let bytesPerRow = (scanWidth + 15) / 16 * 16
+        var pixels = [UInt8](
+            repeating: 0, count: bytesPerRow * scanHeight)
+        guard let context = CGContext(
+            data: &pixels, width: scanWidth, height: scanHeight,
+            bitsPerComponent: 8, bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue)
+        else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(cgImage, in: CGRect(
+            x: 0, y: 0, width: scanWidth, height: scanHeight))
+        // 輝度16未満の画素が98%以上の行を黒帯とみなす
+        func isBlackRow(_ row: Int) -> Bool {
+            let base = row * bytesPerRow
+            var black = 0
+            for x in 0..<scanWidth where pixels[base + x] < 16 {
+                black += 1
+            }
+            return black * 100 >= scanWidth * 98
+        }
+        var top = 0
+        while top < scanHeight, isBlackRow(top) { top += 1 }
+        var bottom = 0
+        while bottom < scanHeight - top,
+              isBlackRow(scanHeight - 1 - bottom) {
+            bottom += 1
+        }
+        let minBar = max(2, scanHeight / 50)
+        let maxBar = scanHeight * 31 / 100
+        guard top >= minBar, bottom >= minBar,
+              top <= maxBar, bottom <= maxBar,
+              abs(top - bottom) <= max(2, scanHeight / 100),
+              scanHeight - top - bottom >= scanHeight * 2 / 5
+        else { return nil }
+        // 上下の平均で対称に切り、中心をずらさない
+        let bar = Int((Double(top + bottom) / 2
+            / Double(scanHeight) * Double(height)).rounded())
+        guard bar > 0, height - bar * 2 >= 16 else { return nil }
+        return cgImage.cropping(to: CGRect(
+            x: 0, y: bar, width: width,
+            height: height - bar * 2))
     }
 }
 
@@ -418,6 +518,10 @@ struct CachedImage: View {
     /// 2枚重ねにしなくても切替中に空白にならない
     var fallbackURL: URL? = nil
     var fallbackMaxPixelSize: Int = 256
+    /// 上下黒帯の切り抜き。nilならMusicアートワーク寸法
+    /// （256/512/544/720/1080）だけ有効。通常表示で
+    /// 同じ寸法を使う場合はfalseを渡して止める
+    var cropsBlackBars: Bool? = nil
     @State private var image: UIImage?
     @State private var loadedURL: URL?
 
@@ -425,23 +529,28 @@ struct CachedImage: View {
          usesCachedImageOnly: Bool = false,
          fadesIn: Bool = true,
          fallbackURL: URL? = nil,
-         fallbackMaxPixelSize: Int = 256) {
+         fallbackMaxPixelSize: Int = 256,
+         cropsBlackBars: Bool? = nil) {
         self.url = url
         self.maxPixelSize = maxPixelSize
         self.usesCachedImageOnly = usesCachedImageOnly
         self.fadesIn = fadesIn
         self.fallbackURL = fallbackURL
         self.fallbackMaxPixelSize = fallbackMaxPixelSize
+        self.cropsBlackBars = cropsBlackBars
         // キャッシュ済みなら初回描画から出す。task開始後に
         // 入れると、再生開始直後の下敷きが一瞬真っ黒になる。
         // カード用に小さい寸法で取得済みの場合もそれを使う
         let cached = url.flatMap {
-            ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
-                                     allowSmaller: true)
+            ImageCache.shared.cached(
+                $0, maxPixelSize: maxPixelSize,
+                allowSmaller: true,
+                cropsBlackBars: cropsBlackBars)
         } ?? fallbackURL.flatMap {
-            ImageCache.shared.cached($0,
-                                     maxPixelSize: fallbackMaxPixelSize,
-                                     allowSmaller: true)
+            ImageCache.shared.cached(
+                $0, maxPixelSize: fallbackMaxPixelSize,
+                allowSmaller: true,
+                cropsBlackBars: cropsBlackBars)
         }
         _image = State(initialValue: cached)
         _loadedURL = State(initialValue: cached == nil ? nil : url)
@@ -453,13 +562,16 @@ struct CachedImage: View {
         // 一瞬見えるのを防ぐ）
         let displayed = (loadedURL == url ? image : nil)
             ?? url.flatMap {
-                ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
-                                         allowSmaller: true)
+                ImageCache.shared.cached(
+                    $0, maxPixelSize: maxPixelSize,
+                    allowSmaller: true,
+                    cropsBlackBars: cropsBlackBars)
             }
             ?? fallbackURL.flatMap {
-                ImageCache.shared.cached($0,
-                                         maxPixelSize: fallbackMaxPixelSize,
-                                         allowSmaller: true)
+                ImageCache.shared.cached(
+                    $0, maxPixelSize: fallbackMaxPixelSize,
+                    allowSmaller: true,
+                    cropsBlackBars: cropsBlackBars)
             }
         Group {
             if let displayed {
@@ -482,7 +594,8 @@ struct CachedImage: View {
                 return
             }
             if let hit = ImageCache.shared.cached(
-                url, maxPixelSize: maxPixelSize) {
+                url, maxPixelSize: maxPixelSize,
+                cropsBlackBars: cropsBlackBars) {
                 image = hit
                 loadedURL = url
                 return
@@ -490,7 +603,9 @@ struct CachedImage: View {
             // 小さい寸法の取得済み画像があれば先に出し、
             // 本来の寸法は後から差し替える
             if let smaller = ImageCache.shared.cached(
-                url, maxPixelSize: maxPixelSize, allowSmaller: true) {
+                url, maxPixelSize: maxPixelSize,
+                allowSmaller: true,
+                cropsBlackBars: cropsBlackBars) {
                 image = smaller
                 loadedURL = url
                 if usesCachedImageOnly { return }
@@ -498,7 +613,8 @@ struct CachedImage: View {
                       let fallback = ImageCache.shared.cached(
                         fallbackURL,
                         maxPixelSize: fallbackMaxPixelSize,
-                        allowSmaller: true) {
+                        allowSmaller: true,
+                        cropsBlackBars: cropsBlackBars) {
                 // 代わり（小さい寸法）を先に出し、本来の寸法は
                 // 後から同じ1枚の中で差し替える
                 image = fallback
@@ -514,7 +630,8 @@ struct CachedImage: View {
                 if let fallbackURL, !usesCachedImageOnly {
                     let fallback = await ImageCache.shared.image(
                         for: fallbackURL,
-                        maxPixelSize: fallbackMaxPixelSize)
+                        maxPixelSize: fallbackMaxPixelSize,
+                        cropsBlackBars: cropsBlackBars)
                     guard !Task.isCancelled else { return }
                     if let fallback {
                         image = fallback
@@ -523,7 +640,8 @@ struct CachedImage: View {
                 }
             }
             let fetched = await ImageCache.shared.image(
-                for: url, maxPixelSize: maxPixelSize)
+                for: url, maxPixelSize: maxPixelSize,
+                cropsBlackBars: cropsBlackBars)
             guard !Task.isCancelled, let fetched else { return }
             image = fetched
             loadedURL = url

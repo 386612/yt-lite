@@ -1281,6 +1281,26 @@ enum ITParse {
         }
     }
 
+    /// 広告／プロモーション枠のコンテナ。この配下の動画タイルは
+    /// 通常動画として拾わない（ホームに名前「.」の広告が混ざる対策）
+    private static let adContainerKeys: Set<String> = [
+        "adSlotRenderer", "inFeedAdLayoutRenderer",
+        "promotedVideoRenderer", "compactPromotedVideoRenderer",
+        "promotedSparklesWebRenderer", "promotedSparklesTextSearchRenderer",
+        "searchPyvRenderer", "bannerPromoRenderer",
+        "statementBannerRenderer", "mealbarPromoRenderer",
+        "brandVideoShelfRenderer", "brandVideoSingletonRenderer",
+        "primetimePromoRenderer", "movieOfferModuleRenderer",
+        "displayAdRenderer", "videoAdRenderer",
+    ]
+
+    /// 区切り文字だけの文字列（チャンネル名として採用しない）
+    private static func isSeparatorOnly(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        return !trimmed.isEmpty
+            && trimmed.allSatisfy { ".•・·-|/".contains($0) }
+    }
+
     private static func collectVideos(node: Any?, into result: inout [VideoItem],
                                       seen: inout Set<String>,
                                       continuation: inout String?,
@@ -1288,6 +1308,14 @@ enum ITParse {
         if let d = dict(node) {
             captureContinuation(d, continuation: &continuation,
                                 fallback: &fallback)
+            // 広告／プロモーション枠はサブツリーごとスキップする
+            if d.keys.contains(where: {
+                adContainerKeys.contains($0)
+                    || $0.hasPrefix("promoted")
+                    || $0.hasSuffix("PromoRenderer")
+            }) {
+                return
+            }
             for key in ["videoRenderer", "compactVideoRenderer",
                         "gridVideoRenderer", "playlistVideoRenderer",
                         "videoWithContextRenderer"] {
@@ -1330,7 +1358,8 @@ enum ITParse {
         // MWEB形式は title ではなく headline
         let title = text(r["title"]) ?? text(r["headline"]) ?? ""
         let ownerNode = r["ownerText"] ?? r["shortBylineText"] ?? r["longBylineText"]
-        let channelTitle = text(ownerNode) ?? ""
+        let rawChannelTitle = text(ownerNode) ?? ""
+        let channelTitle = isSeparatorOnly(rawChannelTitle) ? "" : rawChannelTitle
         // ownerTextに無い場合はレンダラー全体から拾う
         // （MWEBのchannelThumbnail内navigationEndpoint等）
         let channelID = channelID(in: ownerNode) ?? channelID(in: r) ?? ""
@@ -1397,6 +1426,7 @@ enum ITParse {
         let metadata = dict(dict(r["metadata"])?["tileMetadataRenderer"]) ?? [:]
         // メタ行: 1行目=チャンネル名、2行目=再生数・投稿時期など
         var channelTitle = ""
+        var firstLineSeparatorOnly = false
         var metaParts: [String] = []
         let lines = array(metadata["lines"])
         for (index, line) in lines.enumerated() {
@@ -1414,11 +1444,15 @@ enum ITParse {
                 texts = [t]
             }
             if index == 0 {
-                channelTitle = texts.first ?? ""
+                // 先頭が区切り文字（.／•）の枠では次の部品を名前とする
+                channelTitle = texts.first { !isSeparatorOnly($0) } ?? ""
+                firstLineSeparatorOnly = !texts.isEmpty && channelTitle.isEmpty
             } else {
                 metaParts.append(contentsOf: texts)
             }
         }
+        // チャンネル行が区切り文字だけのタイルは広告／プロモ枠として落とす
+        if firstLineSeparatorOnly { return nil }
         // 「146万回視聴 • 3日前」のような結合行も部品に割る
         let splitParts = metaParts.flatMap {
             $0.components(separatedBy: CharacterSet(charactersIn: "•・"))
@@ -1480,7 +1514,7 @@ enum ITParse {
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない
         let channelTitle = uniqueParts.first {
-            $0 != viewText && $0 != publishedText
+            $0 != viewText && $0 != publishedText && !isSeparatorOnly($0)
         } ?? ""
 
         // サムネイルと長さバッジ

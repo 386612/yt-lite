@@ -564,8 +564,10 @@ struct AvatarView: View {
         // 透けて一瞬見えていた（plainボタン＋フェード無効化
         // だけでは直らなかった）。描かなければ透けようがない
         let hasCachedImage = url.map {
-            ImageCache.shared.cached($0, maxPixelSize: maxPixelSize,
-                                     allowSmaller: true) != nil
+            ImageCache.shared.cached(
+                $0, maxPixelSize: maxPixelSize,
+                allowSmaller: true,
+                cropsBlackBars: false) != nil
         } ?? false
         ZStack {
             Circle().fill(Color(white: 0.25))
@@ -575,7 +577,7 @@ struct AvatarView: View {
                     .foregroundColor(.white)
             }
             CachedImage(url: url, maxPixelSize: maxPixelSize,
-                        fadesIn: false)
+                        fadesIn: false, cropsBlackBars: false)
         }
         .frame(width: size, height: size)
         .clipShape(Circle())

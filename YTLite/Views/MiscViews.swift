@@ -1901,6 +1901,7 @@ extension UIImage {
 private struct OfficialTabBarValueRow: View {
     var title: String
     @Binding var value: Double
+    var defaultValue: Double
     var range: ClosedRange<Double>
     var step: Double
     @State private var text = ""
@@ -1918,7 +1919,14 @@ private struct OfficialTabBarValueRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(verbatim: title)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title)
+                    Text(verbatim: String(
+                        format: L("初期値 %@"),
+                        formatted(defaultValue)))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 TextField("0.00", text: $text)
                     .keyboardType(.decimalPad)
@@ -2152,6 +2160,7 @@ struct SettingsSheetView: View {
     @State private var linkedPlaylistInput = ""
     @State private var linkedPlaylistError: String?
     @State private var linkedPlaylistAdding = false
+    @State private var experimentCopied = false
 
     private let qualityOptions = [0, 144, 240, 360, 480, 720, 1080, 1440, 2160]
     private let rateOptions: [Double] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -2438,45 +2447,82 @@ struct SettingsSheetView: View {
     private var experimentPage: some View {
         Form {
             Section {
+                Button {
+                    UIPasteboard.general.string =
+                        experimentChangedText
+                    experimentCopied = true
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 2_000_000_000)
+                        experimentCopied = false
+                    }
+                } label: {
+                    Label {
+                        Text(verbatim: experimentCopied
+                             ? L("コピーしました")
+                             : experimentChangedCount == 0
+                                ? L("変更した項目はありません")
+                                : Lf("変更した項目だけコピー（%@件）",
+                                     "\(experimentChangedCount)"))
+                    } icon: {
+                        Image(systemName: experimentCopied
+                              ? "checkmark" : "doc.on.doc")
+                    }
+                }
+                .disabled(experimentChangedCount == 0)
+            } footer: {
+                Text(verbatim: L("初期値と違う項目だけをコピーします。"))
+            }
+            Section {
                 OfficialTabBarValueRow(
                     title: L("黒tint濃さ"),
                     value: $officialTabDarkTint,
+                    defaultValue: 0.60,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・上（白）"),
                     value: $officialTabDarkGlossTop,
+                    defaultValue: 0.10,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・中（白）"),
                     value: $officialTabDarkGlossMiddle,
+                    defaultValue: 0.03,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・下（黒）"),
                     value: $officialTabDarkGlossBottom,
+                    defaultValue: 0.06,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・上（白）"),
                     value: $officialTabDarkRimTop,
+                    defaultValue: 0.10,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・中（白）"),
                     value: $officialTabDarkRimMiddle,
+                    defaultValue: 0.10,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・下（白）"),
                     value: $officialTabDarkRimBottom,
+                    defaultValue: 0.10,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル（白）"),
                     value: $officialTabDarkPill,
+                    defaultValue: 0.14,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル縁（白）"),
                     value: $officialTabDarkPillRim,
+                    defaultValue: 0.14,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("影（黒）"),
                     value: $officialTabDarkShadow,
+                    defaultValue: 0.22,
                     range: 0...0.6, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（ダーク）"))
@@ -2487,42 +2533,52 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("白tint濃さ"),
                     value: $officialTabLightTint,
+                    defaultValue: 0.30,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・上（白）"),
                     value: $officialTabLightGlossTop,
+                    defaultValue: 0.30,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・中（白）"),
                     value: $officialTabLightGlossMiddle,
+                    defaultValue: 0.10,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・下（黒）"),
                     value: $officialTabLightGlossBottom,
+                    defaultValue: 0.03,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・上（白）"),
                     value: $officialTabLightRimTop,
+                    defaultValue: 0.55,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・中（白）"),
                     value: $officialTabLightRimMiddle,
+                    defaultValue: 0.20,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・下（白）"),
                     value: $officialTabLightRimBottom,
+                    defaultValue: 0.30,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル（黒）"),
                     value: $officialTabLightPill,
+                    defaultValue: 0.10,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル縁（白）"),
                     value: $officialTabLightPillRim,
+                    defaultValue: 0.35,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("影（黒）"),
                     value: $officialTabLightShadow,
+                    defaultValue: 0.12,
                     range: 0...0.6, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（ライト）"))
@@ -2531,18 +2587,22 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $officialTabSaturation,
+                    defaultValue: 1.35,
                     range: 0.5...2, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁の太さ"),
                     value: $officialTabRimWidth,
+                    defaultValue: 0.8,
                     range: 0...3, step: 0.05)
                 OfficialTabBarValueRow(
                     title: L("ピル縁の太さ"),
                     value: $officialTabPillRimWidth,
+                    defaultValue: 0.7,
                     range: 0...3, step: 0.05)
                 OfficialTabBarValueRow(
                     title: L("非選択アイコンの不透明度"),
                     value: $officialTabInactiveIconOpacity,
+                    defaultValue: 0.92,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（共通）"))
@@ -2551,14 +2611,17 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientDarkCenter,
+                    defaultValue: 0.55,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("中間の濃さ"),
                     value: $myPageGradientDarkMiddle,
+                    defaultValue: 0.18,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側の濃さ"),
                     value: $myPageGradientDarkOuter,
+                    defaultValue: 0.05,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（ダーク）"))
@@ -2569,14 +2632,17 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientLightCenter,
+                    defaultValue: 0.32,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("中間の濃さ"),
                     value: $myPageGradientLightMiddle,
+                    defaultValue: 0.10,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側の濃さ"),
                     value: $myPageGradientLightOuter,
+                    defaultValue: 0.03,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（ライト）"))
@@ -2585,34 +2651,42 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中間位置"),
                     value: $myPageGradientMiddleLocation,
+                    defaultValue: 0.35,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側位置"),
                     value: $myPageGradientOuterLocation,
+                    defaultValue: 0.65,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("半径"),
                     value: $myPageGradientRadius,
+                    defaultValue: 400.0,
                     range: 50...1000, step: 10)
                 OfficialTabBarValueRow(
                     title: L("高さ"),
                     value: $myPageGradientHeight,
+                    defaultValue: 560.0,
                     range: 100...1200, step: 10)
                 OfficialTabBarValueRow(
                     title: L("上へのはみ出し"),
                     value: $myPageGradientTopOverflow,
+                    defaultValue: 100.0,
                     range: 0...400, step: 10)
                 OfficialTabBarValueRow(
                     title: L("中心X"),
                     value: $myPageGradientCenterX,
+                    defaultValue: 48.0,
                     range: 0...200, step: 1)
                 OfficialTabBarValueRow(
                     title: L("中心Y"),
                     value: $myPageGradientCenterY,
+                    defaultValue: 49.0,
                     range: -100...300, step: 1)
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $myPageGradientSaturation,
+                    defaultValue: 1.0,
                     range: 0...2, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（共通）"))
@@ -2646,6 +2720,137 @@ struct SettingsSheetView: View {
                 }
             }
         }
+    }
+
+    /// 実験の全項目（セクション・項目名・現在値・初期値）。
+    /// 変更した項目だけのコピー用で、項目名が重なる
+    /// ダーク／ライト等もセクション名で区別できる形にする
+    private var experimentValueGroups:
+        [(section: String,
+          items: [(title: String, value: Double,
+                   defaultValue: Double)])] {
+        [
+            (L("公式風タブバー（ダーク）"), [
+                (L("黒tint濃さ"), officialTabDarkTint, 0.60),
+                (L("光沢・上（白）"),
+                 officialTabDarkGlossTop, 0.10),
+                (L("光沢・中（白）"),
+                 officialTabDarkGlossMiddle, 0.03),
+                (L("光沢・下（黒）"),
+                 officialTabDarkGlossBottom, 0.06),
+                (L("縁・上（白）"),
+                 officialTabDarkRimTop, 0.10),
+                (L("縁・中（白）"),
+                 officialTabDarkRimMiddle, 0.10),
+                (L("縁・下（白）"),
+                 officialTabDarkRimBottom, 0.10),
+                (L("ピル（白）"), officialTabDarkPill, 0.14),
+                (L("ピル縁（白）"),
+                 officialTabDarkPillRim, 0.14),
+                (L("影（黒）"), officialTabDarkShadow, 0.22),
+            ]),
+            (L("公式風タブバー（ライト）"), [
+                (L("白tint濃さ"), officialTabLightTint, 0.30),
+                (L("光沢・上（白）"),
+                 officialTabLightGlossTop, 0.30),
+                (L("光沢・中（白）"),
+                 officialTabLightGlossMiddle, 0.10),
+                (L("光沢・下（黒）"),
+                 officialTabLightGlossBottom, 0.03),
+                (L("縁・上（白）"),
+                 officialTabLightRimTop, 0.55),
+                (L("縁・中（白）"),
+                 officialTabLightRimMiddle, 0.20),
+                (L("縁・下（白）"),
+                 officialTabLightRimBottom, 0.30),
+                (L("ピル（黒）"), officialTabLightPill, 0.10),
+                (L("ピル縁（白）"),
+                 officialTabLightPillRim, 0.35),
+                (L("影（黒）"), officialTabLightShadow, 0.12),
+            ]),
+            (L("公式風タブバー（共通）"), [
+                (L("彩度"), officialTabSaturation, 1.35),
+                (L("縁の太さ"), officialTabRimWidth, 0.8),
+                (L("ピル縁の太さ"),
+                 officialTabPillRimWidth, 0.7),
+                (L("非選択アイコンの不透明度"),
+                 officialTabInactiveIconOpacity, 0.92),
+            ]),
+            (L("マイページグラデーション（ダーク）"), [
+                (L("中心の濃さ"),
+                 myPageGradientDarkCenter, 0.55),
+                (L("中間の濃さ"),
+                 myPageGradientDarkMiddle, 0.18),
+                (L("外側の濃さ"),
+                 myPageGradientDarkOuter, 0.05),
+            ]),
+            (L("マイページグラデーション（ライト）"), [
+                (L("中心の濃さ"),
+                 myPageGradientLightCenter, 0.32),
+                (L("中間の濃さ"),
+                 myPageGradientLightMiddle, 0.10),
+                (L("外側の濃さ"),
+                 myPageGradientLightOuter, 0.03),
+            ]),
+            (L("マイページグラデーション（共通）"), [
+                (L("中間位置"),
+                 myPageGradientMiddleLocation, 0.35),
+                (L("外側位置"),
+                 myPageGradientOuterLocation, 0.65),
+                (L("半径"), myPageGradientRadius, 400.0),
+                (L("高さ"), myPageGradientHeight, 560.0),
+                (L("上へのはみ出し"),
+                 myPageGradientTopOverflow, 100.0),
+                (L("中心X"), myPageGradientCenterX, 48.0),
+                (L("中心Y"), myPageGradientCenterY, 49.0),
+                (L("彩度"), myPageGradientSaturation, 1.0),
+            ]),
+        ]
+    }
+
+    /// 初期値と違う項目だけ。表示（小数2桁）で同じに
+    /// 見える微差は変更に数えない
+    private var experimentChangedGroups:
+        [(section: String,
+          items: [(title: String, value: Double,
+                   defaultValue: Double)])] {
+        experimentValueGroups.compactMap { group in
+            let changed = group.items.filter {
+                experimentFormatted($0.value)
+                    != experimentFormatted($0.defaultValue)
+            }
+            guard !changed.isEmpty else { return nil }
+            return (section: group.section, items: changed)
+        }
+    }
+
+    private var experimentChangedCount: Int {
+        experimentChangedGroups.reduce(0) { $0 + $1.items.count }
+    }
+
+    private var experimentChangedText: String {
+        experimentChangedGroups.map { group in
+            ([group.section] + group.items.map { item in
+                "\(item.title): "
+                    + experimentFormatted(item.value)
+                    + " (" + String(
+                        format: L("初期値 %@"),
+                        experimentFormatted(item.defaultValue))
+                    + ")"
+            }).joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
+
+    /// 小数2桁を基本に、数値入力でそれより細かく
+    /// 入れた値は末尾の0だけ落として残す
+    private func experimentFormatted(_ number: Double) -> String {
+        var text = String(format: "%.4f", number)
+        while text.hasSuffix("0"),
+              let dot = text.lastIndex(of: "."),
+              text.distance(from: dot, to: text.endIndex) > 3 {
+            text.removeLast()
+        }
+        return text
     }
 
     private func resetOfficialTabBarValues() {
@@ -2721,7 +2926,7 @@ struct SettingsSheetView: View {
                 .onChange(of: cooldown) { _, value in
                     Settings.cooldownEnabled = value
                 }
-            Toggle(LK("先読み抑制"), isOn: $prefetchSuppression)
+            Toggle(LK("ショート先読み抑制"), isOn: $prefetchSuppression)
                 .onChange(of: prefetchSuppression) { _, value in
                     Settings.prefetchSuppressionEnabled = value
                 }

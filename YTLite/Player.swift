@@ -131,6 +131,28 @@ final class PlayerController: ObservableObject {
     private var skipNoticeTask: Task<Void, Never>? = nil
     @Published var captionTracks: [InnerTube.CaptionTrackInfo] = []
     @Published var selectedCaptionID: String? = nil // nil=字幕OFF
+    /// HLSマスターの音声レンディション（複数音声の吹き替え等）。
+    /// AVPlayerのaudibleメディア選択グループから取るため、
+    /// マニフェストに複数音声が含まれている場合だけ2件以上になる
+    struct AudioTrackOption: Identifiable, Hashable {
+        var id: String
+        var label: String
+        var languageCode: String?
+    }
+    @Published private(set) var audioTrackOptions:
+        [AudioTrackOption] = []
+    @Published private(set) var selectedAudioTrackID: String? = nil
+    private var audibleGroup: AVMediaSelectionGroup?
+    private var audibleMediaOptions:
+        [String: AVMediaSelectionOption] = [:]
+    /// ユーザーが選んだ音声トラック。画質／HDR切替・候補落下・
+    /// 再読み込みでアイテムを作り直しても同じ言語へ戻す
+    private var preferredAudioTrackID: String? = nil
+    /// 再読み込みで解決からやり直す時に引き継ぐ音声トラック選択
+    private var audioTrackRestoreID: String? = nil
+    /// player応答adaptiveFormatsの音声トラック表示名（言語コード別）
+    private var audioTrackInfoByLanguage:
+        [String: InnerTube.AudioTrackInfo] = [:]
     @Published var currentCaption: String? = nil
     @Published var chapters: [Chapter] = []
     @Published var ended = false
@@ -440,7 +462,7 @@ final class PlayerController: ObservableObject {
               currentAudioOnly == audioOnly,
               Settings.poTokenEnabled else { return }
         // Web製PO Tokenの後付けはWEB＋Cookie候補だけ。
-        // VISIONOS／IOS_PRODUCER候補へ付けても受理されない
+        // VISIONOS候補へ付けても受理されない
         let contexts: [PoTokenGenerator.Context] =
             [.guest, .cookie].filter { context in
                 candidates.contains {
@@ -1040,6 +1062,8 @@ final class PlayerController: ObservableObject {
             (captionRestorePending, captionRestoreID)
         captionRestorePending = false
         captionRestoreID = nil
+        let audioTrackRestore = audioTrackRestoreID
+        audioTrackRestoreID = nil
         guard force || currentVideoID != videoID
                 || currentAudioOnly != audioOnly else {
             if autoplay && player.rate == 0 { play() }
@@ -1101,6 +1125,10 @@ final class PlayerController: ObservableObject {
         selectedCaptionID = nil
         captionCues = []
         currentCaption = nil
+        resetAudioTracks()
+        if let audioTrackRestore {
+            preferredAudioTrackID = audioTrackRestore
+        }
         premiereDate = nil
         isUpcoming = false
         candidates = []
@@ -1158,6 +1186,11 @@ final class PlayerController: ObservableObject {
             if let info = resolution.info {
                 qualities = info.qualities
                 captionTracks = info.captionTracks
+                audioTrackInfoByLanguage = Dictionary(
+                    info.audioTracks
+                        .filter { !$0.languageCode.isEmpty }
+                        .map { ($0.languageCode, $0) },
+                    uniquingKeysWith: { first, _ in first })
                 premiereDate = info.premiereDate
                 isUpcoming = info.isUpcoming
             }
@@ -1451,6 +1484,9 @@ final class PlayerController: ObservableObject {
         readyHandledItem = item
         isLoading = false
         readyAt = Date()
+        // 音声レンディション一覧はアイテム準備後にしか
+        // 取れないため、ready時点で取り直す
+        Task { await refreshAudioTracks() }
         Settings.playbackDebug = String(
             format: L("タップ→準備完了 %.2f秒（%@）/ 解決: %@"),
             Date().timeIntervalSince(loadStartedAt),
@@ -2006,9 +2042,12 @@ final class PlayerController: ObservableObject {
             // ため、位置と一時停止状態を後から戻す）
             let savedChapters = chapters
             let savedDuration = duration
+            let savedAudioTrackID = preferredAudioTrackID
             loadFile(url: fileURL, videoID: videoID,
                      audioOnly: currentAudioOnly,
                      expectedDuration: expectedDuration)
+            preferredAudioTrackID = savedAudioTrackID
+            Task { await refreshAudioTracks() }
             chapters = savedChapters
             if savedDuration > 0 { duration = savedDuration }
             bufferedFraction = 0
@@ -2066,6 +2105,7 @@ final class PlayerController: ObservableObject {
         reloadResumeTime = position > 0 ? position : nil
         captionRestorePending = true
         captionRestoreID = selectedCaptionID
+        audioTrackRestoreID = preferredAudioTrackID
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
         statusObservation?.invalidate()
@@ -2147,6 +2187,122 @@ final class PlayerController: ObservableObject {
             captionCues = cues
             updateCaption(at: currentTime)
         }
+    }
+
+    private func resetAudioTracks() {
+        audioTrackOptions = []
+        selectedAudioTrackID = nil
+        audibleGroup = nil
+        audibleMediaOptions = [:]
+        preferredAudioTrackID = nil
+        audioTrackInfoByLanguage = [:]
+    }
+
+    /// 現在アイテムの音声レンディション一覧を取り直す。
+    /// HLSマスターに複数音声（吹き替え等）が含まれていれば
+    /// audibleグループに言語ごとの選択肢が出る。含まれて
+    /// いなければ0〜1件で、歯車メニューには行自体を出さない。
+    /// アイテム作り直し（画質／HDR切替・候補落下・再読み込み）
+    /// 後はユーザーの選択へ戻す
+    func refreshAudioTracks() async {
+        guard let item = player.currentItem else { return }
+        let generation = loadGeneration
+        let group: AVMediaSelectionGroup? =
+            (try? await item.asset
+                .loadMediaSelectionGroup(for: .audible)) ?? nil
+        guard generation == loadGeneration,
+              item === player.currentItem else { return }
+        guard let group else {
+            if !audioTrackOptions.isEmpty {
+                audioTrackOptions = []
+            }
+            selectedAudioTrackID = nil
+            audibleGroup = nil
+            audibleMediaOptions = [:]
+            return
+        }
+        var options: [AudioTrackOption] = []
+        var mediaOptions: [String: AVMediaSelectionOption] = [:]
+        for option in group.options where option.isPlayable {
+            let language = option.extendedLanguageTag
+            let id = (language ?? "") + "|" + option.displayName
+            guard mediaOptions[id] == nil else { continue }
+            mediaOptions[id] = option
+            options.append(AudioTrackOption(
+                id: id,
+                label: audioTrackLabel(option: option,
+                                       language: language),
+                languageCode: language))
+        }
+        audibleGroup = group
+        audibleMediaOptions = mediaOptions
+        if options != audioTrackOptions {
+            audioTrackOptions = options
+        }
+        if let preferred = preferredAudioTrackID {
+            // マニフェストの表示名が変わっても言語が同じ
+            // 選択肢へ戻せるよう、ID一致が無ければ言語で引く
+            let preferredLanguage = preferred
+                .split(separator: "|").first.map(String.init)
+            let matched = options.first { $0.id == preferred }
+                ?? options.first {
+                    $0.languageCode == preferredLanguage
+                        && !(preferredLanguage ?? "").isEmpty
+                }
+            if let matched, let option = mediaOptions[matched.id] {
+                if item.currentMediaSelection
+                    .selectedMediaOption(in: group) !== option {
+                    item.select(option, in: group)
+                }
+                preferredAudioTrackID = matched.id
+                selectedAudioTrackID = matched.id
+                return
+            }
+        }
+        let selected = item.currentMediaSelection
+            .selectedMediaOption(in: group)
+        selectedAudioTrackID = options.first {
+            mediaOptions[$0.id] === selected
+        }?.id ?? options.first {
+            mediaOptions[$0.id] === group.defaultOption
+        }?.id
+    }
+
+    private func audioTrackLabel(
+        option: AVMediaSelectionOption,
+        language: String?) -> String {
+        let baseLanguage = language?
+            .split(separator: "-").first.map(String.init)
+        if let baseLanguage, !baseLanguage.isEmpty,
+           let info = audioTrackInfoByLanguage[baseLanguage],
+           !info.displayName.isEmpty {
+            return info.displayName
+        }
+        let name = option.displayName
+            .trimmingCharacters(in: .whitespaces)
+        // マニフェストのNAMEがitag番号だけの場合は言語名へ寄せる
+        if !name.isEmpty, !name.allSatisfy(\.isNumber) {
+            return name
+        }
+        if let baseLanguage, !baseLanguage.isEmpty {
+            let locale = Locale(
+                identifier: Settings.isEnglish ? "en" : "ja")
+            if let localized = locale.localizedString(
+                forLanguageCode: baseLanguage) {
+                return localized
+            }
+        }
+        return name.isEmpty ? L("音声トラック") : name
+    }
+
+    func selectAudioTrack(_ option: AudioTrackOption) {
+        guard let item = player.currentItem,
+              let group = audibleGroup,
+              let mediaOption = audibleMediaOptions[option.id]
+        else { return }
+        preferredAudioTrackID = option.id
+        selectedAudioTrackID = option.id
+        item.select(mediaOption, in: group)
     }
 
     private func updateCaption(at time: Double) {
@@ -2252,6 +2408,7 @@ final class PlayerController: ObservableObject {
         selectedCaptionID = nil
         captionCues = []
         currentCaption = nil
+        resetAudioTracks()
         premiereDate = nil
         isUpcoming = false
         loadStartedAt = Date()
@@ -2290,6 +2447,7 @@ final class PlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.readyAt = Date()
+                    Task { await self.refreshAudioTracks() }
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
                     }
@@ -2327,6 +2485,7 @@ final class PlayerController: ObservableObject {
         if item.status == .readyToPlay {
             isLoading = false
             readyAt = Date()
+            Task { await refreshAudioTracks() }
         }
         play()
     }
@@ -2770,6 +2929,19 @@ final class PlayerController: ObservableObject {
         add(L("選択画質"), selectedQualityHeight.map { height in
             qualities.first { $0.height == height }?.label ?? "\(height)p"
         } ?? L("自動"))
+        if audioTrackOptions.count > 1 {
+            add(L("音声トラック"),
+                audioTrackOptions.first {
+                    $0.id == selectedAudioTrackID
+                }?.label ?? "\(audioTrackOptions.count)")
+        } else if audioTrackInfoByLanguage.count > 1 {
+            // adaptiveFormatsには複数音声があるのにHLS側で
+            // 選択肢が出ていない場合の切り分け用
+            add(L("音声トラック"),
+                Lf("応答%@件／HLS選択肢%@件",
+                   "\(audioTrackInfoByLanguage.count)",
+                   "\(audioTrackOptions.count)"))
+        }
         add(L("HDR表示対応"),
             AVPlayer.eligibleForHDRPlayback ? L("対応") : L("非対応"))
         // 起動時に登録した補助デコーダ込みのHWデコード対応。
@@ -3023,6 +3195,7 @@ final class PlayerController: ObservableObject {
         lastLoaderStatusCandidateURL = nil
         allAttemptsFailed = false
         candidatesResolvedAt = nil
+        resetAudioTracks()
         boosting = false
         boostWasPlaying = false
         player.pause()
@@ -5958,7 +6131,8 @@ struct MiniPlayerView: View {
                                 // 揺れないようにする
                                 let underlay = miniUnderlaySize
                                 CachedImage(url: thumb, maxPixelSize: 720,
-                                            usesCachedImageOnly: true)
+                                            usesCachedImageOnly: true,
+                                            cropsBlackBars: false)
                                     .frame(width: underlay.width,
                                            height: underlay.height)
                                     .clipped()
@@ -6202,7 +6376,12 @@ struct MiniPlayerView: View {
                    || local.quality >= 512 {
                 return local.url
             }
-            return video.thumbnailURL
+            // Music画面と同じく寸法指定を512pxへ寄せる
+            // （生URLの小さい正方形指定＋埋め草のままだと
+            // 黒帯＋低解像度になる）
+            return video.thumbnailURL.map {
+                MusicArtworkURL.transform($0, size: 512)
+            }
         }()
         return HStack(spacing: 0) {
             ZStack {
@@ -7668,7 +7847,7 @@ struct PlayerSettingsSheet: View {
     /// 再生エラー文のコピー完了表示
     @State private var errorCopied = false
 
-    private enum Page { case main, quality, speed, captions, chapters, stats }
+    private enum Page { case main, quality, speed, captions, audioTracks, chapters, stats }
     private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     var body: some View {
@@ -7679,6 +7858,7 @@ struct PlayerSettingsSheet: View {
                 case .quality: qualityList
                 case .speed: speedList
                 case .captions: captionList
+                case .audioTracks: audioTrackList
                 case .chapters: chapterList
                 case .stats: statsList
                 }
@@ -7724,6 +7904,7 @@ struct PlayerSettingsSheet: View {
         case .quality: return L("画質")
         case .speed: return L("再生速度")
         case .captions: return L("字幕")
+        case .audioTracks: return L("音声トラック")
         case .chapters: return L("チャプター")
         case .stats: return L("現在の統計情報")
         }
@@ -7778,6 +7959,10 @@ struct PlayerSettingsSheet: View {
                 menuRow(icon: "captions.bubble", label: L("字幕"),
                         value: captionValue) { page = .captions }
             }
+            if controller.audioTrackOptions.count > 1 {
+                menuRow(icon: "speaker.wave.2", label: L("音声トラック"),
+                        value: audioTrackValue) { page = .audioTracks }
+            }
             if !controller.chapters.isEmpty {
                 menuRow(icon: "list.bullet", label: L("チャプター"),
                         value: "") { page = .chapters }
@@ -7811,6 +7996,7 @@ struct PlayerSettingsSheet: View {
         }
         .listStyle(.plain)
         .task {
+            await controller.refreshAudioTracks()
             while !Task.isCancelled {
                 controller.refreshHDRActiveHeightWithActualTrack()
                 statsPreview = controller.currentResolutionLabel
@@ -7834,6 +8020,12 @@ struct PlayerSettingsSheet: View {
     private var captionValue: String {
         controller.captionTracks.first { $0.id == controller.selectedCaptionID }?.label
             ?? L("オフ")
+    }
+
+    private var audioTrackValue: String {
+        controller.audioTrackOptions.first {
+            $0.id == controller.selectedAudioTrackID
+        }?.label ?? ""
     }
 
     private func menuRow(icon: String, label: String, value: String,
@@ -7930,6 +8122,19 @@ struct PlayerSettingsSheet: View {
                 row(label: track.label,
                     selected: controller.selectedCaptionID == track.id) {
                     controller.selectCaption(track)
+                    close()
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var audioTrackList: some View {
+        List {
+            ForEach(controller.audioTrackOptions) { track in
+                row(label: track.label,
+                    selected: controller.selectedAudioTrackID == track.id) {
+                    controller.selectAudioTrack(track)
                     close()
                 }
             }

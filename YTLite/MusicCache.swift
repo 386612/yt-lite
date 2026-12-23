@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import ImageIO
 import Network
 import UIKit
 
@@ -494,6 +495,37 @@ final class MusicCacheStore: ObservableObject {
             ? (url, quality) : nil
     }
 
+    /// 保存済み音声の平均ビットレート（kbps）。
+    /// 候補の申告値ではなく実ファイル容量÷実長で出すため、
+    /// 旧キャッシュでも表示できる。実長が未補完の間はnil
+    func audioBitrateKbps(for item: Item) -> Int? {
+        guard item.bytes > 0,
+              let duration = item.durationSeconds,
+              duration > 0 else { return nil }
+        let kbps = Double(item.bytes) * 8
+            / Double(duration) / 1000
+        guard (8...2000).contains(kbps) else { return nil }
+        return Int(kbps.rounded())
+    }
+
+    /// 保存済みアートワークの実ピクセル寸法。
+    /// artworkQualityは保存時の設定値（長辺の上限）で、
+    /// 元画像が小さい場合は実寸法とずれるため、
+    /// 画像ヘッダーから実寸法を読む（全体はデコードしない）
+    nonisolated static func artworkPixelSize(
+        at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(
+                  url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(
+                  source, 0, nil) as NSDictionary?,
+              let width = properties.object(
+                  forKey: kCGImagePropertyPixelWidth) as? Int,
+              let height = properties.object(
+                  forKey: kCGImagePropertyPixelHeight) as? Int,
+              width > 0, height > 0 else { return nil }
+        return (width, height)
+    }
+
     /// 曲IDから保存済みアートワークを引く
     func artworkFileURL(
         forVideoID videoID: String) -> (url: URL, quality: Int)? {
@@ -960,8 +992,8 @@ final class MusicCacheStore: ObservableObject {
            isCurrent(), Settings.musicCacheEnabled {
             // 再生候補をそのまま使った自動取得や、解決直後でも
             // visitor割当で403になる場合の受け皿。再解決側で
-            // AAC末尾probe・visitor引き直し・IOS_PRODUCER
-            // 落下を行い、候補が変わった場合だけ1回取り直す
+            // AAC末尾probe・visitor引き直しを行い、候補が
+            // 変わった場合だけ1回取り直す
             let resolution = await InnerTube.resolvePlayback(
                 videoID: video.id, audioOnly: true)
             if let retry = resolution.candidates.first,
@@ -1360,7 +1392,8 @@ final class MusicCacheStore: ObservableObject {
             let encoded = await Task.detached(
                 priority: .utility) { () -> Data? in
                 guard let image = ImageCache.decode(
-                    data, maxPixelSize: quality),
+                    data, maxPixelSize: quality,
+                    cropsBlackBars: true),
                     image.size.width >= 16,
                     image.size.height >= 16 else { return nil }
                 // maxresdefaultが無い動画の代替小画像

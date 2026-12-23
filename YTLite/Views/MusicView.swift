@@ -5683,13 +5683,6 @@ private struct MusicViewContent: View {
                 expectedDuration: video.durationSeconds
                     .map(Double.init) ?? 0)
         }
-        // 次曲を先読み（既存の先読み機構を流用。
-        // キャッシュ済みの次曲は解決が要らないので先読みしない）
-        if queue.indices.contains(queueIndex + 1),
-           !musicCache.isCached(queue[queueIndex + 1].id) {
-            player.prefetch(videoID: queue[queueIndex + 1].id,
-                            audioOnly: true)
-        }
     }
 
     private func playNext(auto: Bool) {

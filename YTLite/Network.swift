@@ -139,7 +139,7 @@ enum GoogleVideoFetcher {
         var candidate = candidate
         var potDetail: String
         if !candidate.webPoTokenEligible {
-            // 非WEB候補（VISIONOS／IOS_PRODUCER）へWeb製
+            // 非WEB候補（VISIONOS）へWeb製
             // potは付けない。付けても受理されず403になる
             candidate.gvsPoToken = nil
             potDetail = "pot=対象外（非WEB候補）"

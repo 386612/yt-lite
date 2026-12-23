@@ -59,8 +59,8 @@ enum InnerTube {
         /// 合わせて保持する
         var gvsPoTokenContext: PoTokenGenerator.Context = .guest
         /// Web(BotGuard)製PO Tokenを付けてよい候補か。
-        /// PO Tokenはプラットフォーム束縛で、VISIONOS／
-        /// IOS_PRODUCER等の非WEB候補へ付けても受理されず、
+        /// PO Tokenはプラットフォーム束縛で、VISIONOS等の
+        /// 非WEB候補へ付けても受理されず、
         /// 先頭約1MiBを超えた取得が403になる
         /// （2026-12-23実機。Flow PR #923も非WEB候補への
         /// 付与を止めて解消）。WEB＋Cookie候補だけtrue
@@ -358,10 +358,6 @@ enum InnerTube {
         // 先頭に置くと毎回1リクエスト＋レート制限待ちを浪費して
         // 再生開始が遅れていた。bot判定時のフォールバックとして2番目に置く
         var clients: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
-        // Musicだけ、VISIONOS解決失敗時の受け皿に
-        // IOS_PRODUCER（平文AAC・n無し。2026-11-23実測）を
-        // WEB＋Cookieより前に置く。通常再生は最小構成のまま
-        if audioOnly { clients.append((.iosProducer, .guest)) }
         if Auth.hasCookieAuth { clients.append((.web, .cookie)) }
         var diags: [AttemptDiag] = []
         var triedAny = false
@@ -372,7 +368,7 @@ enum InnerTube {
                 if Task.isCancelled { return }
                 if !resolution.candidates.isEmpty { return }
                 // Web(BotGuard)生成のPO Tokenはプラットフォーム
-                // 束縛で、VISIONOS／IOS_PRODUCER等の非WEB
+                // 束縛で、VISIONOS等の非WEB
                 // クライアントには使えない（yt-dlp PO Token
                 // Guide、Flow PR #923）。以前はVISIONOSへ
                 // コンテンツPOもGVS potも付けていたが受理されず、
@@ -531,8 +527,8 @@ enum InnerTube {
         _ = await ensureVisitorData(account: false)
         if Task.isCancelled { return resolution }
         // PO TokenはWEB＋Cookie候補へ実際に到達した時点で
-        // のみ発行する（fetchPlayerJSON内）。VISIONOS／
-        // IOS_PRODUCER候補ではBotGuardを回さない
+        // のみ発行する（fetchPlayerJSON内）。VISIONOS候補では
+        // BotGuardを回さない
         await runCandidates(clients)
         if Task.isCancelled { return resolution }
         // Music AACの1MiB壁対策。VISIONOSのAAC URLは
@@ -543,94 +539,65 @@ enum InnerTube {
         // 末尾1バイトを実測して403ならvisitorDataを
         // 引き直して再解決する（最大3回、10分で最大4回）。
         // 通った個体だけを保存して使い続ける。それでも
-        // 駄目ならIOS_PRODUCERのAACへ落とす
+        // 駄目ならWEB＋Cookie候補を試し、無ければ元の
+        // AAC→HLS候補を残す
         if audioOnly,
            let first = resolution.candidates.first,
            first.audioOnlyFormat,
            let firstClient = first.routeSource?.clientName,
-           firstClient == "VISIONOS"
-               || firstClient == "IOS_PRODUCER",
+           firstClient == "VISIONOS",
            let total = first.contentLength,
            total > 1024 * 1024 {
             var probeStatus = await Self.probeMediaTail(
                 candidate: first)
             var rotations = 0
             let originalCandidates = resolution.candidates
-            if firstClient == "VISIONOS" {
-                var attemptedFresh: Set<String> = []
-                while probeStatus == 403, rotations < 3,
-                      !Task.isCancelled,
-                      Self.claimVisitorRotation() {
-                    rotations += 1
-                    let fresh =
-                        await Self.fetchFreshGuestVisitorData()
-                    if fresh.isEmpty
-                        || fresh == Settings.guestVisitorData
-                        || attemptedFresh.contains(fresh) {
-                        break
-                    }
-                    attemptedFresh.insert(fresh)
-                    resolution.candidates = []
-                    await runCandidates(
-                        [(.visionOS, .guest)],
-                        visitorDataOverride: fresh)
-                    guard let retry =
-                            resolution.candidates.first,
-                          retry.audioOnlyFormat else {
-                        resolution.candidates =
-                            originalCandidates
-                        break
-                    }
-                    probeStatus = await Self.probeMediaTail(
-                        candidate: retry)
-                    if probeStatus == 200
-                        || probeStatus == 206 {
-                        // 末尾まで取得できた個体だけを保存し、
-                        // 以後の解決・データ取得でも使い続ける
-                        Settings.guestVisitorData = fresh
-                        break
-                    }
-                    if probeStatus != 403 {
-                        // 判定不能な個体は保存しない。候補自体は
-                        // そのまま使い、失敗時はHLSへ落とす
-                        break
-                    }
+            var attemptedFresh: Set<String> = []
+            while probeStatus == 403, rotations < 3,
+                  !Task.isCancelled,
+                  Self.claimVisitorRotation() {
+                rotations += 1
+                let fresh =
+                    await Self.fetchFreshGuestVisitorData()
+                if fresh.isEmpty
+                    || fresh == Settings.guestVisitorData
+                    || attemptedFresh.contains(fresh) {
+                    break
                 }
-                if probeStatus == 403, !Task.isCancelled {
-                    // 引き直しでも駄目ならIOS_PRODUCERのAACを
-                    // 試す。取れなければ元の候補（AAC→HLS）へ戻す
-                    resolution.candidates = []
-                    await runCandidates([(.iosProducer, .guest)])
-                    if let fallback =
-                            resolution.candidates.first,
-                       fallback.audioOnlyFormat {
-                        let fallbackProbe =
-                            await Self.probeMediaTail(
-                                candidate: fallback)
-                        if fallbackProbe == 403 {
-                            resolution.candidates =
-                                originalCandidates
-                            probeStatus = fallbackProbe
-                        } else {
-                            // HLS受け皿はVISIONOS側のものを残す
-                            if let hls = originalCandidates.first(
-                                where: {
-                                    $0.streamKind == .hls
-                                }) {
-                                resolution.candidates.append(hls)
-                            }
-                            probeStatus = fallbackProbe
-                        }
-                    } else {
-                        resolution.candidates =
-                            originalCandidates
-                    }
+                attemptedFresh.insert(fresh)
+                resolution.candidates = []
+                await runCandidates(
+                    [(.visionOS, .guest)],
+                    visitorDataOverride: fresh)
+                guard let retry =
+                        resolution.candidates.first,
+                      retry.audioOnlyFormat else {
+                    resolution.candidates =
+                        originalCandidates
+                    break
                 }
-            } else if probeStatus == 403, !Task.isCancelled,
-                      Auth.hasCookieAuth {
-                // VISIONOSが通常失敗しIOS_PRODUCERで取れたが
-                // 末尾403の場合だけ、最後のWEB＋Cookieを試す。
-                // bot判定が出ていた場合はrunCandidates側で止まる
+                probeStatus = await Self.probeMediaTail(
+                    candidate: retry)
+                if probeStatus == 200
+                    || probeStatus == 206 {
+                    // 末尾まで取得できた個体だけを保存し、
+                    // 以後の解決・データ取得でも使い続ける
+                    Settings.guestVisitorData = fresh
+                    break
+                }
+                if probeStatus != 403 {
+                    // 判定不能な個体は保存しない。候補自体は
+                    // そのまま使い、失敗時はHLSへ落とす
+                    break
+                }
+            }
+            if probeStatus == 403, !Task.isCancelled,
+               Auth.hasCookieAuth {
+                // 引き直しでも駄目ならWEB＋CookieのAACを試す。
+                // 取れない・末尾403なら元の候補（AAC→HLS）へ
+                // 戻す。bot判定が出ていた場合は
+                // runCandidates側で止まる
+                let visionCandidates = resolution.candidates
                 resolution.candidates = []
                 await runCandidates([(.web, .cookie)])
                 if let fallback = resolution.candidates.first,
@@ -645,9 +612,9 @@ enum InnerTube {
                     }
                     if probeStatus == 403 {
                         resolution.candidates =
-                            originalCandidates
+                            visionCandidates
                     } else if let hls =
-                                originalCandidates.first(
+                                visionCandidates.first(
                                     where: {
                                         $0.streamKind == .hls
                                     }),
@@ -655,10 +622,12 @@ enum InnerTube {
                                 where: {
                                     $0.streamKind == .hls
                                 }) {
+                        // HLS受け皿がWEB側に無ければ
+                        // VISIONOS側のものを残す
                         resolution.candidates.append(hls)
                     }
                 } else {
-                    resolution.candidates = originalCandidates
+                    resolution.candidates = visionCandidates
                     probeStatus = 403
                 }
             }
@@ -1270,14 +1239,12 @@ enum InnerTube {
 
     private enum Client {
         case visionOS
-        case iosProducer
         case tv
         case web
 
         var clientName: String {
             switch self {
             case .visionOS: return "VISIONOS"
-            case .iosProducer: return "IOS_PRODUCER"
             case .tv: return "TVHTML5"
             case .web: return "WEB"
             }
@@ -1285,7 +1252,6 @@ enum InnerTube {
         var clientVersion: String {
             switch self {
             case .visionOS: return "1.02"
-            case .iosProducer: return "0.147.945"
             case .tv: return "7.20260213.00.00"
             case .web: return "2.20261123.08.00"
             }
@@ -1293,7 +1259,6 @@ enum InnerTube {
         var clientNameHeader: String {
             switch self {
             case .visionOS: return "101"
-            case .iosProducer: return "92"
             case .tv: return "7"
             case .web: return "1"
             }
@@ -1302,8 +1267,6 @@ enum InnerTube {
             switch self {
             case .visionOS:
                 return PoTokenBrowserEnvironment.userAgent
-            case .iosProducer:
-                return "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             case .tv:
                 return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
             case .web:
@@ -1326,11 +1289,6 @@ enum InnerTube {
                 client["osVersion"] = "26.5.23O471"
                 client["deviceMake"] = "Apple"
                 client["deviceModel"] = "RealityDevice17,1"
-            case .iosProducer:
-                client["osName"] = "iPhone"
-                client["osVersion"] = "18.3.2.22D82"
-                client["deviceMake"] = "Apple"
-                client["deviceModel"] = "iPhone16,2"
             case .tv:
                 client["userAgent"] = userAgent
             case .web:
@@ -2531,9 +2489,23 @@ enum InnerTube {
         var label: String { isAutoGenerated ? Lf("%@（自動生成）", "\(name)") : name }
     }
 
+    /// adaptiveFormatsの音声トラック（複数音声の吹き替え等）。
+    /// 再生自体はHLS側の音声レンディション切替で行い、
+    /// こちらは表示名（「日本語（オリジナル）」等）の
+    /// 言語コード引き当てに使う
+    struct AudioTrackInfo: Identifiable, Hashable {
+        var id: String
+        var displayName: String
+        var isDefault: Bool
+        var languageCode: String {
+            String(id.split(separator: ".").first ?? "")
+        }
+    }
+
     struct PlaybackInfo {
         var qualities: [QualityOption] = []
         var captionTracks: [CaptionTrackInfo] = []
+        var audioTracks: [AudioTrackInfo] = []
         var isLive: Bool = false
         var isUpcoming: Bool = false
         var premiereDate: Date? = nil
@@ -2569,6 +2541,23 @@ enum InnerTube {
         }
         if let streaming = json["streamingData"] as? [String: Any],
            let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] {
+            // 複数音声（吹き替え等）の表示名を言語ごとに拾う。
+            // 同じトラックが音質違いで複数形式に付くためIDで重複除去
+            var seenAudioTrackIDs = Set<String>()
+            for format in adaptive {
+                guard let track = format["audioTrack"]
+                        as? [String: Any],
+                      let id = track["id"] as? String,
+                      !id.isEmpty,
+                      seenAudioTrackIDs.insert(id).inserted
+                else { continue }
+                info.audioTracks.append(AudioTrackInfo(
+                    id: id,
+                    displayName: (track["displayName"] as? String)
+                        ?? "",
+                    isDefault: (track["audioIsDefault"] as? Bool)
+                        ?? false))
+            }
             // 高さごとにSDR最高ビットレートと、再生可能な
             // HDR形式（AV1・PQ/HLG・平文URL。同じ条件）の最高ビットレートを分けて持つ。
             // VP9.2等の再生不可HDR形式はビットレートには

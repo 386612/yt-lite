@@ -1298,6 +1298,23 @@ private struct AppDataDetailView: View {
 struct MusicCacheListView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     @State private var deleteError: String?
+    /// アートワーク実寸法の測定結果（キー→"720×720px"）。
+    /// 描画のたびにファイルを読まないよう一覧表示時に
+    /// まとめて測り、画質変更でファイルが替わったら測り直す
+    @State private var artworkSizes: [String: String] = [:]
+
+    private var artworkSignature: String {
+        musicCache.items.map {
+            "\($0.id)|\($0.artworkFileName ?? "")"
+                + "|\($0.artworkBytes ?? 0)"
+        }.joined(separator: ",")
+    }
+
+    private func artworkKey(
+        _ item: MusicCacheStore.Item) -> String {
+        "\(item.id)|\(item.artworkFileName ?? "")"
+            + "|\(item.artworkBytes ?? 0)"
+    }
 
     var body: some View {
         List {
@@ -1317,6 +1334,13 @@ struct MusicCacheListView: View {
                                 .font(.caption)
                                 .foregroundColor(YTColor.secondaryText)
                                 .lineLimit(1)
+                            if !qualityText(item).isEmpty {
+                                Text(qualityText(item))
+                                    .font(.caption)
+                                    .foregroundColor(
+                                        YTColor.secondaryText)
+                                    .lineLimit(1)
+                            }
                         }
                         Spacer()
                         Text(Format.fileSize(musicCache.fileSize(for: item)))
@@ -1349,6 +1373,36 @@ struct MusicCacheListView: View {
                 Text(verbatim: L("まだキャッシュがありません"))
                     .foregroundColor(YTColor.secondaryText)
             }
+        }
+        .task(id: artworkSignature) {
+            let targets: [(String, URL)] =
+                musicCache.items.compactMap { item in
+                    guard let url = musicCache
+                        .artworkFileURL(for: item)?.url
+                    else { return nil }
+                    return (artworkKey(item), url)
+                }
+            guard !targets.isEmpty else {
+                artworkSizes = [:]
+                return
+            }
+            // ヘッダー読みだけとはいえ曲数分あるため
+            // メインスレッドでは測らない
+            let measured = await Task.detached(
+                priority: .utility) { () -> [String: String] in
+                var result: [String: String] = [:]
+                for (key, url) in targets {
+                    if Task.isCancelled { break }
+                    if let size = MusicCacheStore
+                        .artworkPixelSize(at: url) {
+                        result[key] =
+                            "\(size.width)×\(size.height)px"
+                    }
+                }
+                return result
+            }.value
+            guard !Task.isCancelled else { return }
+            artworkSizes = measured
         }
     }
 
@@ -1384,6 +1438,22 @@ struct MusicCacheListView: View {
         if !item.artist.isEmpty { parts.append(item.artist) }
         if !item.playlistTitles.isEmpty {
             parts.append(item.playlistTitles.joined(separator: "・"))
+        }
+        return parts.joined(separator: " / ")
+    }
+
+    /// 音質（実ファイル容量÷実長の平均ビットレート）と
+    /// アートワーク実寸法。どちらも取れない間は空
+    private func qualityText(
+        _ item: MusicCacheStore.Item) -> String {
+        var parts: [String] = []
+        if let kbps = musicCache.audioBitrateKbps(for: item) {
+            parts.append(Lf("約%@kbps", "\(kbps)"))
+        }
+        if item.artworkFileName == nil {
+            parts.append(L("アートワークなし"))
+        } else if let size = artworkSizes[artworkKey(item)] {
+            parts.append(size)
         }
         return parts.joined(separator: " / ")
     }

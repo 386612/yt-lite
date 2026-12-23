@@ -223,7 +223,7 @@ enum Diag {
                 + "\(InnerTube.cooldownRemainingMinutes)分"
                 + " レート制限="
                 + "\(Settings.rateLimitEnabled ? "有" : "無")"
-                + " 先読み抑制="
+                + " ショート先読み抑制="
                 + "\(Settings.prefetchSuppressionEnabled ? "有" : "無")")
         lines.append(PoTokenGenerator.snapshotText())
         return lines.joined(separator: "\n")

@@ -78,7 +78,7 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.bot.cooldown") }
     }
 
-    /// 先読み抑制（デフォルトON。OFFで先読みを即時・間隔なしに）
+    /// ショート先読み抑制（デフォルトON。OFFで先読みを即時・間隔なしに）
     static var prefetchSuppressionEnabled: Bool {
         get { botFlag("ytlite.bot.prefetchSuppression") }
         set { UserDefaults.standard.set(
@@ -1113,11 +1113,17 @@ struct Chapter: Identifiable, Hashable {
 
 /// フィード先頭ページの永続キャッシュ（起動直後に前回分を即表示し、裏で更新する）
 enum FeedCache {
+    /// 広告混入分（チャンネル名が区切り文字だけ）を既存キャッシュからも落とす
+    private static func isAdLike(_ video: VideoItem) -> Bool {
+        let name = video.channelTitle.trimmingCharacters(in: .whitespaces)
+        return !name.isEmpty && name.allSatisfy { ".•・·-|/".contains($0) }
+    }
+
     static func load(_ key: String) -> [VideoItem] {
         guard let data = UserDefaults.standard.data(forKey: "ytlite.feedCache.\(key)"),
               let videos = try? JSONDecoder().decode([VideoItem].self, from: data)
         else { return [] }
-        return videos
+        return videos.filter { !isAdLike($0) }
     }
 
     static func clear() {
@@ -1127,7 +1133,7 @@ enum FeedCache {
     }
 
     static func save(_ key: String, _ videos: [VideoItem]) {
-        let head = Array(videos.prefix(20))
+        let head = Array(videos.filter { !isAdLike($0) }.prefix(20))
         if let data = try? JSONEncoder().encode(head) {
             UserDefaults.standard.set(data, forKey: "ytlite.feedCache.\(key)")
         }
