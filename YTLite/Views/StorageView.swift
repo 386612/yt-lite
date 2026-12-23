@@ -1534,7 +1534,9 @@ struct MusicCacheListView: View {
 /// 再生した曲は自動キャッシュ保存しない。一覧は自分の
 /// プレイリスト＋リンクから追加した分（myPlaylistsが
 /// 統合済み）で、取得できない時はリンク追加分だけ出す。
-/// 指定済みだが一覧に無い分も、解除できるよう末尾に出す
+/// 指定済みだが一覧に無い分も、解除できるよう末尾に出す。
+/// ただしMusicライブラリで手動非表示にした分は出さない
+/// （指定自体は保持し、再表示すればトグルも戻る）
 private struct CacheExcludedPlaylistsView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     @State private var playlists: [PlaylistItem] =
@@ -1575,7 +1577,21 @@ private struct CacheExcludedPlaylistsView: View {
                     ?? L("プレイリスト"),
                 subtitle: nil, thumbnailURL: nil))
         }
-        return rows
+        // Musicライブラリで手動非表示にした分は出さない。
+        // 非表示IDはVL接頭辞なし（いいねした曲は
+        // FEmusic_liked_videos）で保存されているため、
+        // 行側もcanonical化して比べる。指定済み分を
+        // 末尾へ足した後で除くことで、指定済みでも
+        // 非表示なら出ない
+        let manuallyHidden = Set(
+            UserDefaults.standard.stringArray(
+                forKey: "ytlite.musicManuallyHiddenPlaylistIDs")
+                ?? [])
+        guard !manuallyHidden.isEmpty else { return rows }
+        return rows.filter {
+            !manuallyHidden.contains(
+                MusicCacheStore.canonicalPlaylistID($0.browseID))
+        }
     }
 
     var body: some View {

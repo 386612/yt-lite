@@ -108,11 +108,15 @@ enum InnerTube {
         var httpStatus: Int? = nil
         var playability: String? = nil
         var detail: String = ""
+        /// 履歴用TV取得など、通常候補と違うリクエスト形を
+        /// 実機診断で切り分けるための短い表示（通常は空）
+        var requestShape: String = ""
         var line: String {
             var parts = ["\(label):"]
             if let httpStatus { parts.append("HTTP\(httpStatus)") }
             if let playability { parts.append(playability) }
             if !detail.isEmpty { parts.append(detail) }
+            if !requestShape.isEmpty { parts.append(requestShape) }
             return parts.joined(separator: " ")
         }
     }
@@ -1268,7 +1272,12 @@ enum InnerTube {
             case .visionOS:
                 return PoTokenBrowserEnvironment.userAgent
             case .tv:
-                return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
+                // InnerTube側のTV文脈はサーバー履歴用tracking
+                // 取得・送信だけに使う。Tizen／Cobalt系UAでは
+                // TVHTML5 playerがUNPLAYABLEになりtrackingも
+                // 返らなかったため、外部実測でOKだったPS4 UAへ
+                // 寄せる（データ取得側InnerTubeDataのTV UAは別）
+                return "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
             case .web:
                 // Cookie文脈PO Tokenの生成WebViewとUAを揃える。
                 // 候補userAgentとしてCDN／ダウンロード取得へも
@@ -1633,6 +1642,8 @@ enum InnerTube {
     /// 再生自体はVISIONOSゲストのままで、履歴送信だけ
     /// アカウント束縛のURLを使う（BoomTube方式）。
     /// Cookie（WEB文脈）を優先し、取れなければOAuth（TV文脈）。
+    /// TV取得はPS4 UA＋signatureTimestamp付き
+    /// （fetchPlayerJSON参照）。
     /// 再生開始後（2秒視聴確認後）に裏で1回だけ呼ぶ想定で、
     /// 再生開始は止めない。botクールダウン中は叩かない
     static func authenticatedTracking(
@@ -1881,15 +1892,17 @@ enum InnerTube {
         components?.queryItems = items
     }
 
-    // MARK: - signatureTimestamp（WEB＋Cookie用）
+    // MARK: - signatureTimestamp（WEB＋Cookie／履歴用TV）
 
     /// 公式WEBのplayerリクエストは
     /// playbackContext.contentPlaybackContext.signatureTimestamp
     /// （現在のWebプレーヤーの版を表すsts）を送る。欠けると
     /// UNPLAYABLE「ページを再読み込みする必要があります」に
-    /// なることがある。値はホームページのytcfg（"STS":数値）
-    /// から取る。ホーム取得は重いため12時間キャッシュし、
-    /// WEB＋Cookie候補を試す時だけ取得する（通常のVISIONOS
+    /// なることがある。サーバー履歴用のTVHTML5＋OAuth取得でも
+    /// 同じstsを付ける（Playlet／BoomTube方式）。値は
+    /// ホームページのytcfg（"STS":数値）から取る。ホーム取得は
+    /// 重いため12時間キャッシュし、WEB＋Cookie候補か履歴用TV
+    /// 取得へ実際に到達した時だけ取得する（通常のVISIONOS
     /// ゲスト再生では追加リクエストは発生しない）。
     /// 取得失敗時は10分間再取得を止め、古いキャッシュがあれば
     /// それを使う（無ければsts無しで従来通り送る）
@@ -1898,10 +1911,16 @@ enum InnerTube {
     private static let signatureTimestampAtKey =
         "ytlite.webSignatureTimestampAt"
     private static let signatureTimestampLock = NSLock()
-    private static var signatureTimestampTask: Task<Int?, Never>? = nil
-    private static var signatureTimestampFailedAt = Date.distantPast
+    /// キーはホームページ取得へCookieを付けるかどうか。
+    /// WEB＋Cookie用と履歴用TV用で取得中タスク・失敗抑制を
+    /// 分け、併用ログイン時にCookie付き取得へ合流しない
+    private static var signatureTimestampTasks:
+        [Bool: (id: UUID, task: Task<Int?, Never>)] = [:]
+    private static var signatureTimestampFailedAt:
+        [Bool: Date] = [:]
 
-    private static func signatureTimestamp() async -> Int? {
+    private static func signatureTimestamp(
+        attachCookie: Bool) async -> Int? {
         let defaults = UserDefaults.standard
         let cached = defaults.integer(
             forKey: signatureTimestampKey)
@@ -1913,29 +1932,40 @@ enum InnerTube {
             return stale
         }
         signatureTimestampLock.lock()
-        if Date().timeIntervalSince(
-            signatureTimestampFailedAt) < 600 {
+        if let failedAt =
+                signatureTimestampFailedAt[attachCookie],
+           Date().timeIntervalSince(failedAt) < 600 {
             signatureTimestampLock.unlock()
             return stale
         }
-        if let task = signatureTimestampTask {
+        if let entry =
+                signatureTimestampTasks[attachCookie] {
             signatureTimestampLock.unlock()
-            return await task.value ?? stale
+            return await entry.task.value ?? stale
         }
-        let task = Task { await fetchSignatureTimestamp() }
-        signatureTimestampTask = task
+        let task = Task {
+            await fetchSignatureTimestamp(
+                attachCookie: attachCookie)
+        }
+        let taskID = UUID()
+        signatureTimestampTasks[attachCookie] =
+            (id: taskID, task: task)
         signatureTimestampLock.unlock()
         let fetched = await task.value
         signatureTimestampLock.lock()
-        signatureTimestampTask = nil
+        if signatureTimestampTasks[attachCookie]?.id
+                == taskID {
+            signatureTimestampTasks[attachCookie] = nil
+        }
         if fetched == nil {
-            signatureTimestampFailedAt = Date()
+            signatureTimestampFailedAt[attachCookie] = Date()
         }
         signatureTimestampLock.unlock()
         return fetched ?? stale
     }
 
-    private static func fetchSignatureTimestamp() async -> Int? {
+    private static func fetchSignatureTimestamp(
+        attachCookie: Bool) async -> Int? {
         guard let url = URL(
             string: "https://www.youtube.com/?hl=ja&gl=JP")
         else { return nil }
@@ -1946,9 +1976,11 @@ enum InnerTube {
                          forHTTPHeaderField: "User-Agent")
         request.setValue("ja-JP,ja;q=0.9",
                          forHTTPHeaderField: "Accept-Language")
-        // セッションのCookieを付けて、ログイン中のページの
-        // ytcfgを読む（送信先はyoutube.comのみ）
-        if Auth.hasCookieAuth {
+        // WEB＋Cookie候補の時だけセッションのCookieを付けて、
+        // ログイン中のページのytcfgを読む（送信先は
+        // youtube.comのみ）。履歴用TV取得では、併用ログイン時に
+        // Cookie側アカウントを混ぜないため付けない
+        if attachCookie, Auth.hasCookieAuth {
             request.setValue(Settings.cookies,
                              forHTTPHeaderField: "Cookie")
         }
@@ -2074,8 +2106,9 @@ enum InnerTube {
             request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         }
 
-        // WEB＋Cookieだけ公式WEBの形に揃える残り2点:
-        // signatureTimestamp（sts）とコンテンツ束縛PO Token。
+        // signatureTimestamp（sts）はWEB＋Cookie候補と、
+        // サーバー履歴用TVHTML5＋OAuth取得に付ける。
+        // コンテンツ束縛PO TokenはWEB＋Cookieだけ。
         // PO Tokenは保存済みCookieを入れたログイン状態の
         // WebViewで発行したものだけを使う。呼び出し側から
         // 渡されたトークンは生成文脈をここで保証できないため
@@ -2109,8 +2142,21 @@ enum InnerTube {
                 }
                 try Task.checkCancellation()
             }
-            signatureTimestamp = await Self.signatureTimestamp()
+            signatureTimestamp = await Self.signatureTimestamp(
+                attachCookie: true)
             try Task.checkCancellation()
+        } else if client == .tv, auth == .oauth, authApplied {
+            // デバイスコードのみのサーバー履歴用取得。PS4 UA
+            // （Client.tv）とstsを揃え、認証付き
+            // playbackTrackingが返るか試す。sts取得の
+            // ホームページにはCookieを付けず、併用ログインでも
+            // Cookie側アカウントを混ぜない。visitorDataも
+            // 上の分岐通り付けない
+            signatureTimestamp = await Self.signatureTimestamp(
+                attachCookie: false)
+            try Task.checkCancellation()
+            diag.requestShape = "UA=PS4 sts="
+                + (signatureTimestamp == nil ? "無" : "有")
         }
         if effectivePoToken != nil {
             diag.label = label(client: client, auth: auth,
