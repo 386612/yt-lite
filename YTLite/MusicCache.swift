@@ -975,11 +975,11 @@ final class MusicCacheStore: ObservableObject {
                        > Settings.musicCacheLimitBytes {
                     recoveryDetail =
                         " recovery=over-limit client="
-                        + "\(retry.routeSource?.clientName ?? \"不明\")"
+                        + "\(retry.routeSource?.clientName ?? "不明")"
                 } else {
                     recoveryDetail =
                         " recovery=reresolved client="
-                        + "\(retry.routeSource?.clientName ?? \"不明\")"
+                        + "\(retry.routeSource?.clientName ?? "不明")"
                     fetchCandidate = retry
                     expectedDuration =
                         retry.expectedDuration

@@ -4097,10 +4097,10 @@ extension ITParse {
             let typeText = types.sorted {
                 $0.value != $1.value
                     ? $0.value > $1.value : $0.key < $1.key
-            }.prefix(6).map {
-                "\($0.key.replacingOccurrences(
-                    of: "TILE_CONTENT_TYPE_", with: ""))"
-                    + ":\($0.value)"
+            }.prefix(6).map { entry in
+                entry.key.replacingOccurrences(
+                    of: "TILE_CONTENT_TYPE_", with: "")
+                    + ":\(entry.value)"
             }.joined(separator: ",")
             text += " types=[\(typeText)]"
         }

@@ -665,17 +665,17 @@ enum InnerTube {
             Diag.record(
                 Diag.token,
                 "AAC末尾probe: status="
-                    + "\(probeStatus.map(String.init) ?? \"不明\")"
+                    + "\(probeStatus.map(String.init) ?? "不明")"
                     + " visitor引き直し=\(rotations)回"
                     + " client="
-                    + "\(resolution.candidates.first?.routeSource?.clientName ?? \"不明\")")
+                    + "\(resolution.candidates.first?.routeSource?.clientName ?? "不明")")
             if let candidate = resolution.candidates.first {
                 Settings.musicStreamDebug +=
                     " probe="
-                    + "\(probeStatus.map(String.init) ?? \"不明\")"
+                    + "\(probeStatus.map(String.init) ?? "不明")"
                     + " rotations=\(rotations)"
                     + " finalClient="
-                    + "\(candidate.routeSource?.clientName ?? \"不明\")"
+                    + "\(candidate.routeSource?.clientName ?? "不明")"
                     + " finalPot="
                     + "\(candidate.gvsPoToken != nil)"
                     + " potEligible="
