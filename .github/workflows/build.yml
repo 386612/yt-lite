@@ -117,15 +117,22 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
+      # SideStoreはversion（MARKETING_VERSION）しか更新判定に使わないため、
+      # patchにCI実行番号を入れて 0.4.<run_number> 形式にする。
+      # major.minorはproject.ymlのMARKETING_VERSIONから取る
+      # （apps.json生成側も同じ規則で揃える）
       - name: Build (unsigned)
         run: |
+          VERSION_BASE=$(sed -n 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\)\..*/\1/p' project.yml | head -n 1)
+          VERSION="${VERSION_BASE:-0.4}.${{ github.run_number }}"
+          echo "version: $VERSION"
           xcodebuild \
             -project YTLite.xcodeproj \
             -scheme YTLite \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
-            MARKETING_VERSION=0.4.0 \
+            MARKETING_VERSION="$VERSION" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -174,14 +181,15 @@ jobs:
           download_url = f"https://github.com/{repo}/releases/download/ytlite-latest/YTLite.ipa"
           source_url = f"https://github.com/{repo}/releases/download/ytlite-latest/apps.json"
 
-          # バージョンはproject.ymlのMARKETING_VERSIONに合わせる
-          # （ビルド時のMARKETING_VERSION上書きと同じ値）
-          version = "0.4.0"
+          # バージョンはビルド時のMARKETING_VERSION上書きと同じ
+          # 0.4.<run_number> 形式にする（SideStoreがversionしか
+          # 更新判定に使わないため）。major.minorはproject.ymlから取る
+          version = f"0.4.{os.environ['RUN_NUMBER']}"
           try:
               with open("project.yml", encoding="utf-8") as f:
-                  m = re.search(r'MARKETING_VERSION:\s*"?([0-9][0-9A-Za-z.\-]*)', f.read())
+                  m = re.search(r'MARKETING_VERSION:\s*"?(\d+)\.(\d+)', f.read())
                   if m:
-                      version = m.group(1)
+                      version = f"{m.group(1)}.{m.group(2)}.{os.environ['RUN_NUMBER']}"
           except OSError:
               pass
 
