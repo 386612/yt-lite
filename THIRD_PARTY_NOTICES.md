@@ -63,7 +63,7 @@ YTLite 本体のソースコードは MIT License（[LICENSE](LICENSE)）です�
   各権利者に帰属します。本リポジトリにコンテンツは同梱していません。
 - ログイン用の OAuth client_id / client_secret は、YouTube TV
   クライアントに埋め込まれている周知の公開資格情報です。
-  個人のアカウント情報・トークン・Cookie はリポジトリに含まれません
+  個人のアカウント情報・トークンはリポジトリに含まれません
   （アプリ内では Keychain 等に保存され、外部へ送信されるのは
   YouTube / Google への認証用途のみです）。
 

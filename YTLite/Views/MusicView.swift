@@ -5133,7 +5133,7 @@ private struct MusicViewContent: View {
         UserDefaults.standard.set(Array(likedIDs), forKey: Self.likedKey)
         Task {
             // 付け外しは通常YouTube側と同じTVHTML5＋OAuth
-            // 経路で送る（Cookie経路は削除済み）。棚もTV取得
+            // 経路で送る。棚もTV取得
             // なので、取り消し後は棚を取り直して反映を確認する
             var ok = await dataAPI.rate(
                 videoID: track.id, action: liked ? .remove : .like)
@@ -5458,7 +5458,15 @@ private struct MusicViewContent: View {
             openedTracks = []
             isLoadingList = true
             Task {
-                let tracks = await api.tracks(browseID: browseID)
+                let tracks: [MusicItem]
+                var likedComplete = false
+                if browseID == "FEmusic_liked_videos" {
+                    let result = await api.likedTracks()
+                    tracks = result.items
+                    likedComplete = result.complete
+                } else {
+                    tracks = await api.tracks(browseID: browseID)
+                }
                 registerPlaylistTracks(browseID: browseID,
                                        title: item.title,
                                        tracks: tracks)
@@ -5468,7 +5476,20 @@ private struct MusicViewContent: View {
                     recordOwnPlaylistTracks(
                         playlistID: browseID, tracks: tracks)
                     let ids = Set(tracks.compactMap { $0.videoID })
-                    if !ids.isSubset(of: likedIDs) {
+                    if likedComplete {
+                        // 全件取得できた時だけサーバー一覧で
+                        // 置き換える。公式側で外した曲や過去の
+                        // 混入IDが残って関係ない曲にハートが
+                        // 付くのを防ぐ
+                        if likedIDs != ids {
+                            likedIDs = ids
+                            UserDefaults.standard.set(
+                                Array(likedIDs),
+                                forKey: Self.likedKey)
+                        }
+                    } else if !ids.isSubset(of: likedIDs) {
+                        // 全件でない場合は追加のみ（消す方向に
+                        // 使うと未取得分のハートが消える）
                         likedIDs.formUnion(ids)
                         UserDefaults.standard.set(
                             Array(likedIDs), forKey: Self.likedKey)
@@ -5486,7 +5507,7 @@ private struct MusicViewContent: View {
                     // オフライン等で取得できなかった
                     // プレイリスト／いいねした曲は、
                     // キャッシュ済み曲だけで開く
-                    openedTracks = tracks.isEmpty
+                    openedTracks = tracks.isEmpty && !likedComplete
                         ? cachedTracks(
                             forPlaylistBrowseID: browseID)
                         : tracks
@@ -6085,9 +6106,21 @@ private struct MusicViewContent: View {
             SiriShortcutUpdater.refresh()
         }
         persistOwnPlaylistTrackIDs()
-        if let fetchedShelves = await shelvesTask.value,
-           !fetchedShelves.isEmpty || libraryShelves.isEmpty {
-            libraryShelves = fetchedShelves
+        let shelvesResult = await shelvesTask.value
+        if let shelvesResult,
+           !shelvesResult.shelves.isEmpty
+               || libraryShelves.isEmpty
+               || shelvesResult.likedIDs != nil {
+            libraryShelves = shelvesResult.shelves
+        }
+        if let syncedIDs = shelvesResult?.likedIDs,
+           likedIDs != syncedIDs {
+            // ライブラリ取得は既にいいね全件を取っている
+            // （棚表示は先頭30件）ので、追加通信なしで
+            // ハート記録をサーバー一覧へ合わせる
+            likedIDs = syncedIDs
+            UserDefaults.standard.set(
+                Array(likedIDs), forKey: Self.likedKey)
         }
         // いいねした曲の棚から再生した曲もキャッシュ対象にする
         if let liked = libraryShelves.first(
@@ -6104,7 +6137,8 @@ private struct MusicViewContent: View {
             // いた。棚にある曲はいいね済みとして合わせる
             // （棚は先頭30件までなので消す方向には使わない）
             let shelfIDs = Set(liked.items.compactMap { $0.videoID })
-            if !shelfIDs.isSubset(of: likedIDs) {
+            if shelvesResult?.likedIDs == nil,
+               !shelfIDs.isSubset(of: likedIDs) {
                 likedIDs.formUnion(shelfIDs)
                 UserDefaults.standard.set(Array(likedIDs),
                                           forKey: Self.likedKey)
@@ -6570,11 +6604,9 @@ struct MusicShelf: Identifiable {
 
 /// WEB_REMIX文脈のInnerTube（music.youtube.com）。
 /// 一般読み取り（ホーム／検索／候補／詳細／公式歌詞）は
-/// 常にゲスト取得で、Cookieがあっても付けない。
-/// Cookie認証を付けるのは、いいねした曲棚・詳細と
-/// いいね付け外し等の書き込み・反映確認だけ。
-/// TV用OAuthトークンはWEB_REMIX文脈と組み合わせると400に
-/// なるため付けない。
+/// 常にゲスト取得。TV用OAuthトークンはWEB_REMIX文脈と
+/// 組み合わせると400になるため付けない（いいねした曲は
+/// TV文脈、書き込みもTV固定）。
 struct MusicAPI {
     private static let clientVersion = "1.20241202.01.00"
 
@@ -7188,11 +7220,11 @@ struct MusicAPI {
     func tracks(browseID: String) async -> [MusicItem] {
         let isLiked = browseID == "FEmusic_liked_videos"
         // いいねした曲はTVHTML5＋OAuth取得へ統一
-        // （Cookie経路は削除済み）。Cookie単独・未ログイン
+        // 未ログイン
         // では出ない。一般詳細はWEB_REMIXゲスト固定で、
         // 非公開プレイリストが空に見える可能性がある
         if isLiked {
-            let items = await tvLikedItems()
+            let items = await tvLikedFetch().items
             Settings.musicTracksDebug =
                 "route=TV liked=true items=\(items.count)"
             return items
@@ -7237,15 +7269,28 @@ struct MusicAPI {
     /// （FEmusic_liked_videos）へ落とし、そちらも本体棚
     /// だけを見る。失敗は無言で空にし、結果だけ診断
     /// （設定→診断）に残す
-    private func tvLikedItems() async -> [MusicItem] {
+    /// いいねした曲の詳細取得。completeは全件取得できた
+    /// と確定できる場合だけtrue（continuationを最後まで
+    /// 辿れた、または本体リストが空で本当に0件）。
+    /// ハート記録の置き換え同期はcomplete時だけ行う
+    func likedTracks() async
+        -> (items: [MusicItem], complete: Bool) {
+        let result = await tvLikedFetch()
+        Settings.musicTracksDebug =
+            "route=TV liked=true items=\(result.items.count)"
+            + " complete=\(result.complete)"
+        return result
+    }
+
+    private func tvLikedFetch() async
+        -> (items: [MusicItem], complete: Bool) {
         guard OAuth.isLoggedIn else {
-            // 対象外（Cookie単独／未ログイン）も毎回
+            // 対象外（未ログイン）も毎回
             // 記録し、前回のTV結果が残らないようにする
             Settings.musicLikedDebug =
                 "route=TV skipped reason=no-oauth"
                 + " oauth=false"
-                + " cookieAuth=\(Auth.hasCookieAuth)"
-            return []
+            return ([], false)
         }
         var lines: [String] = []
         for browseID in ["VLLM", "FEmusic_liked_videos"] {
@@ -7284,7 +7329,7 @@ struct MusicAPI {
                         + " exhausted=\(followed.exhausted)")
                     Settings.musicLikedDebug =
                         lines.joined(separator: "\n")
-                    return followed.items
+                    return (followed.items, followed.exhausted)
                 }
                 lines.append(
                     "\(browseID): items=0"
@@ -7297,7 +7342,7 @@ struct MusicAPI {
                     // 別経路のおすすめ等で埋めない
                     Settings.musicLikedDebug =
                         lines.joined(separator: "\n")
-                    return []
+                    return ([], true)
                 }
             } catch {
                 lines.append(
@@ -7306,7 +7351,7 @@ struct MusicAPI {
             }
         }
         Settings.musicLikedDebug = lines.joined(separator: "\n")
-        return []
+        return ([], false)
     }
 
     /// TV文脈「いいねした曲」1ページ分の抽出結果。
@@ -7947,14 +7992,29 @@ struct MusicAPI {
     }
 
     /// ライブラリの「いいねした曲」棚。TVHTML5＋OAuth
-    /// 取得へ統一（Cookie経路は削除済み）。Cookie単独・
+    /// 取得へ統一。
     /// 未ログインでは棚は出ない
-    func libraryShelves() async -> [MusicShelf]? {
-        let liked = await tvLikedItems()
-        guard !liked.isEmpty else { return [] }
-        return [MusicShelf(
-            title: "いいねした曲",
-            items: Array(liked.prefix(30)))]
+    struct LibraryShelvesResult {
+        let shelves: [MusicShelf]
+        /// 全件取得できた場合だけサーバーのいいねID集合。
+        /// ハート記録の置き換え同期に使う
+        let likedIDs: Set<String>?
+    }
+
+    func libraryShelves() async -> LibraryShelvesResult? {
+        let result = await tvLikedFetch()
+        let liked = result.items
+        let syncedIDs = result.complete
+            ? Set(liked.compactMap { $0.videoID }) : nil
+        guard !liked.isEmpty else {
+            return LibraryShelvesResult(
+                shelves: [], likedIDs: syncedIDs)
+        }
+        return LibraryShelvesResult(
+            shelves: [MusicShelf(
+                title: "いいねした曲",
+                items: Array(liked.prefix(30)))],
+            likedIDs: syncedIDs)
     }
 
     /// いいねした曲の棚にある曲ID（先頭30件まで）。
@@ -7963,7 +8023,7 @@ struct MusicAPI {
     /// （確認できないので成功とみなす）
     func likedVideoIDs() async -> Set<String>? {
         guard OAuth.isLoggedIn else { return nil }
-        let items = await tvLikedItems()
+        let items = await tvLikedFetch().items
         // 空でも取得失敗なら「消えた」と誤判定しない
         if items.isEmpty,
            Settings.musicLikedDebug.contains("error=") {
@@ -8048,9 +8108,7 @@ struct MusicAPI {
         // 空の場合のみ保存する（InnerTubeData側と同じ方針）
         if let visitor = (json["responseContext"]
             as? [String: Any])?["visitorData"] as? String {
-            Settings.storeVisitorDataIfEmpty(
-                visitor, account: false,
-                expectedAccountScope: nil)
+            Settings.storeVisitorDataIfEmpty(visitor)
         }
         return json
     }

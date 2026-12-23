@@ -67,6 +67,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct YTLiteApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     init() {
+        // 旧Cookieログインの保存分を、何かが読む前に消す
+        // （Cookie削除移行。完了後はフラグで即戻る）
+        LegacyCookieCleanup.runIfNeeded()
         // VP9／AV1の補助デコーダを、再生が始まる前に登録する
         VideoDecoderSupport.registerSupplementalDecoders()
         // 画像等のHTTPキャッシュ。デコード済み画像はImageCache側で
@@ -76,8 +79,8 @@ struct YTLiteApp: App {
                                    diskCapacity: 128 * 1024 * 1024)
         // Cookie自動処理をしない共有セッションを用意し、
         // 旧共有CookieストレージのYouTube/Google系Cookieを
-        // 最初の取得より前に消す（ゲストとアカウントの
-        // 結び付け防止。手動Cookieは消さない）
+        // 最初の取得より前に消す（ゲスト活動とアカウントの
+        // 結び付け防止）
         AppNetwork.prepare()
         // バックグラウンド再生用。Info.plist の UIBackgroundModes=audio と対。
         // 有効化（setActive）は再生開始時まで遅らせる。起動時に有効化すると
@@ -130,9 +133,6 @@ struct YTLiteApp: App {
                     SiriShortcutUpdater.refresh()
                     // 初回再生のマニフェスト取得を速くするため事前接続
                     StreamProxyLoader.preconnect()
-                    // PO Tokenのウォームアップ（隠しWebView＋BotGuard初期化）は
-                    // 起動時には行わない。初回再生時のmintで初期化される
-                    // （起動直後のメモリ/CPUを減らすため）
                 }
                 .preferredColorScheme(themeMode == "light" ? .light
                                       : themeMode == "system" ? nil : .dark)

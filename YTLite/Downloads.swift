@@ -28,7 +28,7 @@ final class DownloadManager: ObservableObject {
         var freeBytes: Int64?
         var durationText: String?
         /// 候補取得時刻。確認表示を開いたまま放置すると
-        /// 候補URL／PO Tokenが失効するため、実行時に
+        /// 候補URLが失効するため、実行時に
         /// 古ければ候補を取り直す
         var createdAt = Date()
 
@@ -282,8 +282,8 @@ final class DownloadManager: ObservableObject {
         var lastFailureMessage: String? = nil
         var saved = false
 
-        // プログレッシブ候補を順に試す。以前は1本目（WEB Cookie候補）が
-        // 403だと即失敗していた。確認表示で取得済みの候補があれば使う。
+        // プログレッシブ候補を順に試す。確認表示で取得済みの
+        // 候補があれば使う。
         let candidates: [InnerTube.StreamCandidate]
         var botStopped = plan?.botStopped ?? false
         if let plan {

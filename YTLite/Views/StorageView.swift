@@ -4,7 +4,7 @@ import WebKit
 // MARK: - ストレージ実測
 //
 // 以前の設定表示は URLCache.currentDiskUsage＋メモリ分だけを数えており、
-// WebKit（Cookieログイン／公式ページ表示）のデータやキャッシュフォルダの
+// WebKit（公式ページ表示）のデータやキャッシュフォルダの
 // 実ファイル分が漏れて、iOS側の表示（140MB級）と大きくずれていた。
 // ここではアプリコンテナ内の実ファイルを走査して内訳を出す。
 
@@ -1123,7 +1123,7 @@ private struct WebDataDetailView: View {
                 StorageCard(title: L("Webサイトデータ")) {
                     info = StorageInfo(
                         title: L("Webサイトデータ"),
-                        message: L("Cookieログイン・公式ページ表示のWebView分。「Webキャッシュのみ削除」ではログイン状態は残り、「すべて削除」ではCookieも消える。"))
+                        message: L("公式ページ表示のWebView分。「Webキャッシュのみ削除」ではキャッシュだけ、「すべて削除」ではCookieを含む全データが消える。"))
                 } content: {
                     HStack(spacing: 12) {
                         Text(verbatim: L("Webサイトデータ"))
@@ -1168,7 +1168,7 @@ private struct WebDataDetailView: View {
             }
             Button(L("キャンセル"), role: .cancel) {}
         } message: {
-            Text(verbatim: L("Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えませんが、次回のCookie取得時に再ログインが必要になる場合があります。"))
+            Text(verbatim: L("Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えません。"))
         }
     }
 

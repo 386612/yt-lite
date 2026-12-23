@@ -6,7 +6,7 @@ import Foundation
 /// 認証形態が無いため「古い成功が今回の結果に見える」
 /// 「未取得と失敗が区別できない」問題があった。
 /// ここへ一本化し、記録時に時刻・アプリ版・認証形態を
-/// 前置する。タイトル・ID・トークン値・Cookie値は
+/// 前置する。タイトル・ID・トークン値は
 /// 呼び出し側でも含めないこと。
 enum Diag {
     // 既存項目
@@ -40,7 +40,7 @@ enum Diag {
     /// 診断ページの表示順（キー, ラベル）
     static let entries: [(key: String, label: String)] = [
         (auth, "認証状態"),
-        (token, "pot／visitorData／抑制"),
+        (token, "visitorData／抑制"),
         (home, "ホーム取得"),
         (data, "データ取得"),
         (account, "アカウント取得"),
@@ -87,16 +87,7 @@ enum Diag {
 
     /// 認証形態（値は含めない）
     static var authForm: String {
-        let oauth = OAuth.isLoggedIn
-        let cookieAuth = Auth.hasCookieAuth
-        switch (oauth, cookieAuth, Settings.hasCookies) {
-        case (true, true, _): return "oauth+cookie"
-        case (true, false, true): return "oauth+cookie(no-sapisid)"
-        case (true, false, false): return "oauth"
-        case (false, true, _): return "cookie"
-        case (false, false, true): return "cookie(no-sapisid)"
-        case (false, false, false): return "guest"
-        }
+        OAuth.isLoggedIn ? "oauth" : "guest"
     }
 
     /// 診断を記録する。時刻・版・認証形態を前置し、
@@ -195,6 +186,19 @@ enum Diag {
         return "[\(head)] " + stripPrefixes(parts.rest)
     }
 
+    /// 記録系診断を全部消す（設定→診断のクリアボタン）。
+    /// entries外の旧キーも含め ytlite.diag. 接頭辞で一掃する。
+    /// 現在状態スナップショットは表示時生成なので対象外
+    static func clearAll() {
+        recordLock.lock()
+        defer { recordLock.unlock() }
+        let defaults = UserDefaults.standard
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix("ytlite.diag.") {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     /// 現在状態のスナップショット（記録ではなく表示時に生成）。
     /// 抑制・クールダウンの残り時間など、記録時点では
     /// 分からない現在値を出す
@@ -203,25 +207,15 @@ enum Diag {
         lines.append("版: \(appVersion) 認証形態: \(authForm)")
         lines.append("OAuth: \(OAuth.diagnostic)")
         lines.append(
-            "Cookie: 文字列="
-                + "\(Settings.hasCookies ? "有" : "無")"
-                + " SAPISID="
-                + "\(Auth.hasCookieAuth ? "有" : "無")")
-        lines.append(
             "visitorData: guest="
-                + "\(Settings.guestVisitorData.isEmpty ? "無" : "有")"
-                + " account="
-                + "\(Settings.accountVisitorData.isEmpty ? "無" : "有")")
+                + "\(Settings.guestVisitorData.isEmpty ? "無" : "有")")
         lines.append(
-            "PO設定="
-                + "\(Settings.poTokenEnabled ? "有" : "無")"
-                + " クールダウン残り="
+            "クールダウン残り="
                 + "\(InnerTube.cooldownRemainingMinutes)分"
                 + " レート制限="
                 + "\(Settings.rateLimitEnabled ? "有" : "無")"
                 + " ショート先読み抑制="
                 + "\(Settings.prefetchSuppressionEnabled ? "有" : "無")")
-        lines.append(PoTokenGenerator.snapshotText())
         return lines.joined(separator: "\n")
     }
 

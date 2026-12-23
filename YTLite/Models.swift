@@ -10,60 +10,16 @@ extension Notification.Name {
 // MARK: - 設定
 
 enum Settings {
-    private static let legacyVisitorDataKey = "ytlite.visitorData"
     private static let guestVisitorDataKey =
         "ytlite.guestVisitorData"
-    private static let accountVisitorDataKey =
-        "ytlite.accountVisitorData"
-    private static let accountDataSyncIdKey =
-        "ytlite.accountDataSyncId"
-    /// visitorDataの読み書きとCookie切替時の消去を直列化する。
-    /// 取得中にアカウントが変わった場合に、旧アカウントの
-    /// visitorDataが消去後に書き戻される競合を防ぐ
+    /// visitorDataの読み書きを直列化する
     private static let visitorDataLock = NSLock()
-
-    // MARK: Cookieログイン（貼り付け方式、Keychain保存）
-
-    /// youtube.com のCookie文字列（"SAPISID=...; HSID=...; ..."）。
-    /// SAPISIDHASH認証に使う。Keychain保存（使えない環境ではフォールバック）。
-    static var cookies: String {
-        get { SecureStore.string(forKey: "ytlite.cookies") }
-        set {
-            let trimmed = newValue.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            // アカウントが変わったら（削除含む）、前アカウントに
-            // 結び付いたaccountVisitorDataを持ち越さない。
-            // 同じアカウントの再取得（SAPISID同一）では残す。
-            // 消去とCookie保存はvisitorData保存と同じロックで
-            // 直列化し、消去直後に旧値が書き戻されないようにする
-            visitorDataLock.lock()
-            if Auth.cookieSAPISID(in: cookies)
-                != Auth.cookieSAPISID(in: trimmed) {
-                _ = visitorDataMigration
-                UserDefaults.standard.set(
-                    "", forKey: accountVisitorDataKey)
-                UserDefaults.standard.set(
-                    "", forKey: accountDataSyncIdKey)
-            }
-            SecureStore.setString(
-                trimmed, forKey: "ytlite.cookies")
-            visitorDataLock.unlock()
-        }
-    }
-
-    static var hasCookies: Bool { !cookies.isEmpty }
 
     // MARK: bot対策（設定でオンオフ可能）
 
     private static func botFlag(_ key: String) -> Bool {
         UserDefaults.standard.object(forKey: key) == nil
             || UserDefaults.standard.bool(forKey: key)
-    }
-
-    /// PO Token常時付与（デフォルトON）
-    static var poTokenEnabled: Bool {
-        get { botFlag("ytlite.bot.poToken") }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.bot.poToken") }
     }
 
     /// playerリクエストのレート制限（デフォルトON）
@@ -207,43 +163,24 @@ enum Settings {
         oauthTokenExpiry = Date(timeIntervalSince1970: 0)
     }
 
-    /// ログイン済みか（デバイスコード方式 or Cookie貼り付け）
+    /// ログイン済みか（デバイスコード方式のみ）
     static var isLoggedIn: Bool {
-        // SAPISIDの無いCookie文字列だけでは認証が付かない
-        // ため、ログイン済みとは扱わない（OAuth経路を
-        // 遮断しない）
-        OAuth.isLoggedIn || Auth.hasCookieAuth
+        OAuth.isLoggedIn
     }
 
-    // MARK: visitorData（ゲスト／アカウント分離）
-
-    /// 旧visitorDataはゲスト・アカウント両経路で使われて
-    /// アカウントと結び付いているため、移行時はアカウント側へ
-    /// 移し、ゲスト側は空にして新規取得する。旧キーは消す
-    private static let visitorDataMigration: Void = {
-        let defaults = UserDefaults.standard
-        if let legacy = defaults.string(
-            forKey: legacyVisitorDataKey), !legacy.isEmpty,
-           (defaults.string(forKey: accountVisitorDataKey)
-            ?? "").isEmpty {
-            defaults.set(legacy, forKey: accountVisitorDataKey)
-        }
-        defaults.removeObject(forKey: legacyVisitorDataKey)
-    }()
+    // MARK: visitorData（ゲスト専用）
 
     /// ゲスト経路（VISIONOS player、ゲスト
-    /// データ取得・Music、ゲストGVS PO識別子）専用。
+    /// データ取得・Music）専用。
     /// 認証付きリクエストには付けない
     static var guestVisitorData: String {
         get {
-            _ = visitorDataMigration
             visitorDataLock.lock()
             defer { visitorDataLock.unlock() }
             return UserDefaults.standard.string(
                 forKey: guestVisitorDataKey) ?? ""
         }
         set {
-            _ = visitorDataMigration
             visitorDataLock.lock()
             UserDefaults.standard.set(
                 newValue, forKey: guestVisitorDataKey)
@@ -251,83 +188,16 @@ enum Settings {
         }
     }
 
-    /// アカウント経路（WEB+Cookie player、認証付きデータ
-    /// 取得・Music、Cookie GVS PO識別子）専用。
-    /// ゲストリクエストには付けない。
-    /// TV+OAuth経路は従来通りvisitorDataを付けない
-    static var accountVisitorData: String {
-        get {
-            _ = visitorDataMigration
-            visitorDataLock.lock()
-            defer { visitorDataLock.unlock() }
-            return UserDefaults.standard.string(
-                forKey: accountVisitorDataKey) ?? ""
-        }
-        set {
-            _ = visitorDataMigration
-            visitorDataLock.lock()
-            UserDefaults.standard.set(
-                newValue, forKey: accountVisitorDataKey)
-            visitorDataLock.unlock()
-        }
-    }
-
-    /// CookieアカウントのdataSyncId。Cookie文脈GVS PO
-    /// Tokenの束縛先（セッションID部分）に使う。
-    /// 認証付き応答のresponseContextから拾い、アカウント
-    /// 切替で消す。値自体は診断へ出さない
-    static var accountDataSyncId: String {
-        visitorDataLock.lock()
-        defer { visitorDataLock.unlock() }
-        return UserDefaults.standard.string(
-            forKey: accountDataSyncIdKey) ?? ""
-    }
-
-    /// 認証付き応答で得たdataSyncIdを保存する。
-    /// 取得中にアカウントが変わっていたら保存しない
-    static func storeAccountDataSyncId(
-        _ value: String, expectedAccountScope: String) {
+    /// 空の場合のみ保存する。取得のたびに上書きすると
+    /// 同一IPから大量の別visitorに見え、bot判定の原因に
+    /// なるため、最初に取得した1つを使い続ける
+    static func storeVisitorDataIfEmpty(_ value: String) {
         guard !value.isEmpty else { return }
-        // 照合もロック内で行う。ロック外だと、照合通過後に
-        // Cookie切替の消去（ロック内）が割り込み、消去後に
-        // 旧アカウントのdataSyncIdが書き戻される
-        visitorDataLock.lock()
-        defer { visitorDataLock.unlock() }
-        guard Auth.cookieScope == expectedAccountScope else {
-            return
-        }
-        UserDefaults.standard.set(
-            value, forKey: accountDataSyncIdKey)
-    }
-
-    /// 文脈に一致する側だけへ、空の場合のみ保存する。
-    /// ゲスト応答でアカウント側を上書きしない（逆も同じ）。
-    /// 取得のたびに上書きすると同一IPから大量の別visitorに
-    /// 見え、bot判定やPO Tokenの束縛ずれの原因になるため、
-    /// 各文脈で最初に取得した1つを使い続ける
-    /// expectedAccountScopeは取得開始時のAuth.cookieScope。
-    /// 取得中にアカウントが変わっていたら保存しない
-    /// （旧アカウントのvisitorDataを新アカウントへ付けない）。
-    /// 省略した呼び出しでは従来通り現在のアカウント側へ保存する
-    static func storeVisitorDataIfEmpty(
-        _ value: String, account: Bool,
-        expectedAccountScope: String? = nil) {
-        guard !value.isEmpty else { return }
-        _ = visitorDataMigration
         visitorDataLock.lock()
         defer { visitorDataLock.unlock() }
         let defaults = UserDefaults.standard
-        if account {
-            if let expectedAccountScope,
-               Auth.cookieScope != expectedAccountScope {
-                return
-            }
-            if (defaults.string(forKey: accountVisitorDataKey)
-                ?? "").isEmpty {
-                defaults.set(value, forKey: accountVisitorDataKey)
-            }
-        } else if (defaults.string(forKey: guestVisitorDataKey)
-                   ?? "").isEmpty {
+        if (defaults.string(forKey: guestVisitorDataKey)
+            ?? "").isEmpty {
             defaults.set(value, forKey: guestVisitorDataKey)
         }
     }

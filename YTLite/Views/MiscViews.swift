@@ -1905,13 +1905,8 @@ struct SettingsSheetView: View {
     @State private var sbInteraction = Settings.sponsorCategoryEnabled("interaction")
     @State private var sbIntroOutro = Settings.sponsorCategoryEnabled("introOutro")
     // bot対策
-    @State private var poToken = Settings.poTokenEnabled
     @State private var rateLimit = Settings.rateLimitEnabled
     @State private var cooldown = Settings.cooldownEnabled
-    // Cookieログイン
-    @State private var cookieText = Settings.cookies
-    @State private var cookieSaved = Settings.hasCookies
-    @State private var showCookieLogin = false
     // ダウンロード
     @State private var downloadQuality = Settings.downloadQuality
     @AppStorage(Settings.musicCacheEnabledKey)
@@ -2006,6 +2001,8 @@ struct SettingsSheetView: View {
     @State private var doneMessage: String?
     @State private var playlistDebug = Settings.playlistDebug
     @State private var playlistDebugLoading = false
+    // 診断クリア後の再描画用
+    @State private var diagRevision = 0
     // リンクから追加したプレイリスト（設定→その他）
     @State private var linkedPlaylists = LinkedPlaylists.all()
     @State private var linkedPlaylistInput = ""
@@ -2048,19 +2045,6 @@ struct SettingsSheetView: View {
                 }
                 .ytToolbarGlass(liquidGlass)
             }
-        }
-        .sheet(isPresented: $showCookieLogin) {
-            CookieLoginView { cookies in
-                Settings.cookies = cookies
-                cookieText = cookies
-                cookieSaved = Settings.hasCookies
-                doneMessage = L("Cookieを取得して保存しました。")
-                if Settings.poTokenEnabled {
-                    PoTokenGenerator.shared.warmUp()
-                }
-                onChange()
-            }
-            .ytSheetBackground()
         }
         .onDisappear {
             loginTask?.cancel()
@@ -2767,11 +2751,6 @@ struct SettingsSheetView: View {
 
     private var botSection: some View {
         Section {
-            Toggle("PO Token", isOn: $poToken)
-                .onChange(of: poToken) { _, value in
-                    Settings.poTokenEnabled = value
-                    if value { PoTokenGenerator.shared.warmUp() }
-                }
             Toggle(LK("レート制限"), isOn: $rateLimit)
                 .onChange(of: rateLimit) { _, value in
                     Settings.rateLimitEnabled = value
@@ -3191,7 +3170,9 @@ struct SettingsSheetView: View {
     }
 
     private var diagnosticsSection: some View {
-        Section {
+        // クリア後の再描画を促す
+        let _ = diagRevision
+        return Section {
             Toggle(LK("通信量HUD"), isOn: $trafficHUD)
             Toggle("Metal HUD", isOn: $metalHUD)
             // 現在状態（抑制・クールダウン残り等は記録ではなく
@@ -3202,6 +3183,12 @@ struct SettingsSheetView: View {
                 .textSelection(.enabled)
             Button(L("診断を全部コピー")) {
                 UIPasteboard.general.string = Diag.allText()
+            }
+            Button(L("診断をクリア"), role: .destructive) {
+                Diag.clearAll()
+                InnerTubeData.clearDiagLines()
+                playlistDebug = Settings.playlistDebug
+                diagRevision += 1
             }
             // 全項目を常に出す。未記録は「未取得」と表示し、
             // 未実行・対象外・失敗を区別できるようにする。
@@ -3489,49 +3476,6 @@ struct SettingsSheetView: View {
                 Text(loginError)
                     .font(.caption)
                     .foregroundColor(.red)
-            }
-            // Cookieログイン（アプリ内ログイン＋貼り付け方式）
-            if cookieSaved {
-                Label(L("Cookieログイン済み"), systemImage: "checkmark.circle.fill")
-                    .foregroundColor(.green)
-                Button(L("アプリ内でCookieを再取得")) {
-                    showCookieLogin = true
-                }
-                Button(L("Cookieを削除"), role: .destructive) {
-                    Settings.cookies = ""
-                    if !Settings.isLoggedIn {
-                        Settings.accountAvatarURL = ""
-                    }
-                    cookieText = ""
-                    cookieSaved = false
-                    CookieLoginStore.clearWebViewCookies()
-                    onChange()
-                }
-            } else {
-                Button(L("アプリ内でCookieログイン")) {
-                    showCookieLogin = true
-                }
-                Text(verbatim: L("アプリ内の画面でGoogleアカウントにログインすると、Cookieを自動取得してKeychainに保存します。ブロックされる場合は下の貼り付け方式を使ってください。"))
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                TextField(LK("Cookieを貼り付け"), text: $cookieText, axis: .vertical)
-                    .lineLimit(3...6)
-                    .font(.caption)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                Button(L("Cookieを保存")) {
-                    Settings.cookies = cookieText
-                    cookieSaved = Settings.hasCookies
-                    if Settings.poTokenEnabled {
-                        PoTokenGenerator.shared.warmUp()
-                    }
-                    onChange()
-                }
-                .disabled(cookieText.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty)
-                Text(verbatim: L("PCブラウザでYouTubeにログインし、youtube.comのCookie（SAPISIDを含む文字列）を貼り付けてください。Keychainに保存され、再生・データ取得の認証に使われます。"))
-                    .font(.caption)
-                    .foregroundColor(.gray)
             }
         }
     }

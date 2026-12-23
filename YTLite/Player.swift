@@ -252,14 +252,11 @@ final class PlayerController: ObservableObject {
         }
         var text = kind
             + "/" + (effectiveProxied(attempt) ? "中継" : "直接")
-            + "/pot=" + (candidate.gvsPoToken != nil
-                         ? "有" : "無")
         if let source = candidate.routeSource {
             let authName: String
             switch source.auth {
             case .guest: authName = "guest"
             case .oauth: authName = "oauth"
-            case .cookie: authName = "cookie"
             }
             text += "/src=\(source.clientName)/\(authName)"
         }
@@ -374,11 +371,6 @@ final class PlayerController: ObservableObject {
     /// キャンセルし、旧動画のplayerリクエストを次候補まで
     /// 進ませない（世代判定だけでは通信自体は止まらなかった）
     private var loadTask: Task<Void, Never>? = nil
-    /// 通常再生・Music再生で発行が間に合わなかった
-    /// GVS PO Tokenを、再生開始後に候補・試行列・
-    /// 中継ローダーへ後付けするタスク。動画／曲切替・
-    /// 停止・ローカル再生でキャンセルする
-    private var gvsPoTokenBackfillTask: Task<Void, Never>? = nil
     private var lastPrefetchAt = Date.distantPast
     /// 視聴記録（サーバー履歴）用。解決応答のplaybackTrackingと、
     /// 再生ごとに固定するcpn。設定OFF・未ログイン時は送らない
@@ -393,8 +385,8 @@ final class PlayerController: ObservableObject {
     /// 先読みキャッシュのキー。音声のみ（Music）と通常再生で
     /// 候補が違うため、同じ動画でも混ざらないようにする。
     /// Musicは音質設定を変えたら古い音質の先読みを使わない。
-    /// ログイン状態も含め、Cookie候補で解決した結果を
-    /// ログアウト後・アカウント切替後に再利用しない
+    /// ログイン状態も含め、アカウント切替後に
+    /// 解決結果を再利用しない
     private static func prefetchKey(videoID: String,
                                     audioOnly: Bool) -> String {
         let base = audioOnly
@@ -446,105 +438,6 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// 通常再生・Music再生とも、発行が間に合わなかった
-    /// GVS PO Tokenを裏で待って後付けする。再生開始自体は
-    /// 止めない。直接取得中のAVPlayerItem URLは作成時に
-    /// 固定されるため付け替えられないが、中継ローダーの
-    /// 続き取得と、次候補・画質／HDR切替・再読み込み・
-    /// 再オープンではpot付きになる。MusicではAAC候補と
-    /// 同じ応答のHLS候補の両方へ付けるため、AACが
-    /// pot無しのまま止まってもHLSへの落下先はpot付きに
-    /// なる。ショートは対象外
-    /// （sponsorBlockEnabled=falseかつaudioOnly=false）
-    private func schedulePlaybackGvsPoTokenBackfill(
-        videoID: String, generation: Int, audioOnly: Bool) {
-        guard sponsorBlockEnabled || audioOnly,
-              currentAudioOnly == audioOnly,
-              Settings.poTokenEnabled else { return }
-        // Web製PO Tokenの後付けはWEB＋Cookie候補だけ。
-        // VISIONOS候補へ付けても受理されない
-        let contexts: [PoTokenGenerator.Context] =
-            [.guest, .cookie].filter { context in
-                candidates.contains {
-                    $0.webPoTokenEligible
-                        && $0.gvsPoToken == nil
-                        && $0.gvsPoTokenContext == context
-                }
-            }
-        guard !contexts.isEmpty else { return }
-        let loginScope = Auth.loginScope
-        gvsPoTokenBackfillTask?.cancel()
-        gvsPoTokenBackfillTask = Task { [weak self] in
-            for context in contexts {
-                // 解決時に並行開始した発行へ相乗りする。
-                // waiting版にすると発行失敗直後でも抑制を
-                // 無視して再発行し得るため、quick版で
-                // キャッシュへ入るまでだけ待つ
-                guard let token = await InnerTube.gvsPoToken(
-                    context: context, timeoutSeconds: 60)
-                else { continue }
-                guard let self, !Task.isCancelled else { return }
-                self.applyPlaybackGvsPoToken(
-                    token, context: context, videoID: videoID,
-                    generation: generation, audioOnly: audioOnly,
-                    loginScope: loginScope)
-            }
-        }
-    }
-
-    /// 後付けしたGVS PO Tokenを、同じ動画／曲・同じ
-    /// ログイン状態の候補コピー全てへ反映する
-    private func applyPlaybackGvsPoToken(
-        _ token: String, context: PoTokenGenerator.Context,
-        videoID: String, generation: Int, audioOnly: Bool,
-        loginScope: String) {
-        guard generation == loadGeneration,
-              currentVideoID == videoID,
-              sponsorBlockEnabled || audioOnly,
-              currentAudioOnly == audioOnly,
-              Settings.poTokenEnabled,
-              Auth.loginScope == loginScope else { return }
-        func needsToken(
-            _ candidate: InnerTube.StreamCandidate) -> Bool {
-            candidate.webPoTokenEligible
-                && candidate.gvsPoToken == nil
-                && candidate.gvsPoTokenContext == context
-        }
-        for index in candidates.indices
-        where needsToken(candidates[index]) {
-            candidates[index].gvsPoToken = token
-        }
-        for index in attempts.indices
-        where needsToken(attempts[index].candidate) {
-            var attempt = attempts[index]
-            attempt.candidate.gvsPoToken = token
-            attempts[index] = attempt
-        }
-        if var current = currentStreamCandidate,
-           needsToken(current) {
-            current.gvsPoToken = token
-            currentStreamCandidate = current
-        }
-        // 再オープン用の解決結果にも付けておく
-        let cacheKey = Self.prefetchKey(videoID: videoID,
-                                        audioOnly: audioOnly)
-        if var resolution = prefetched[cacheKey] {
-            for index in resolution.candidates.indices
-            where needsToken(resolution.candidates[index]) {
-                resolution.candidates[index].gvsPoToken = token
-            }
-            prefetched[cacheKey] = resolution
-        }
-        // 中継中なら、進行中・待機中・これからの取得にも
-        // 付け直す。直接取得中のアイテムURLは固定のため
-        // ここでは触らない
-        if let current = currentStreamCandidate,
-           current.gvsPoToken == token,
-           current.gvsPoTokenContext == context {
-            streamLoader?.updateGvsPoToken(token)
-        }
-    }
-
     /// attempt指定だけでなく、VP9絞り込み・HDR variant
     /// 除外で強制的にプロキシ経由になる場合も中継として扱う
     private func effectiveProxied(
@@ -586,7 +479,6 @@ final class PlayerController: ObservableObject {
             // プロキシローダーで取得する（APIと同じ経路・UA）
             let proxyLoader = StreamProxyLoader()
             proxyLoader.userAgent = attempt.candidate.userAgent
-            proxyLoader.gvsPoToken = attempt.candidate.gvsPoToken
             // VP9候補はマスターの絞り込みが要るため、
             // 選択条件をローダーへ渡す（通常候補ではnil）
             if let vp9HDR = attempt.candidate.vp9HLSHDR {
@@ -629,9 +521,7 @@ final class PlayerController: ObservableObject {
                 proxyLoader, queue: StreamProxyLoader.queue)
         } else {
             asset = AVURLAsset(
-                url: StreamProxyLoader.appendingPoToken(
-                    url,
-                    token: attempt.candidate.gvsPoToken),
+                url: url,
                 options: [
                     "AVURLAssetHTTPHeaderFieldsKey": [
                         "User-Agent": attempt.candidate.userAgent,
@@ -925,7 +815,6 @@ final class PlayerController: ObservableObject {
         switch tracking?.auth {
         case .guest: authName = "guest"
         case .oauth: authName = "oauth"
-        case .cookie: authName = "cookie"
         case nil: authName = "無し"
         }
         return "送信: \(kind)"
@@ -949,7 +838,7 @@ final class PlayerController: ObservableObject {
                   self.currentTime >= 1 || self.isPlaying else { return }
             var effective = self.tracking
             // サーバー履歴はTV＋OAuth応答のtrackingだけを使う。
-            // 再生解決がWEB＋Cookieでも、そのtrackingは送らず
+            // 再生解決（VISIONOSゲスト）のtrackingは送らず
             // TV応答を取り直す（OAuthが無ければ送信しない）
             if effective?.auth != .oauth {
                 effective = await InnerTube.authenticatedTracking(
@@ -1075,8 +964,6 @@ final class PlayerController: ObservableObject {
         }
         loadTask?.cancel()
         loadTask = nil
-        gvsPoTokenBackfillTask?.cancel()
-        gvsPoTokenBackfillTask = nil
         flushWatchHistory()
         // 画面が先に次の動画／曲へ変わるため、解決が終わるまで
         // 前のアイテムを残すと新画面で旧動画が流れ、位置監視が
@@ -1227,12 +1114,6 @@ final class PlayerController: ObservableObject {
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
             startCandidate(autoplay: autoplay, generation: generation)
-            // 通常再生・Music再生とも、potが間に合わなかった
-            // 分は開始を止めずに後付けする
-            // （ショートはschedule側で対象外）
-            schedulePlaybackGvsPoTokenBackfill(
-                videoID: videoID, generation: generation,
-                audioOnly: audioOnly)
             startSideTasks(resolution: resolution, videoID: videoID,
                            audioOnly: audioOnly,
                            captionRestore: captionRestore)
@@ -2368,8 +2249,6 @@ final class PlayerController: ObservableObject {
         let generation = loadGeneration
         loadTask?.cancel()
         loadTask = nil
-        gvsPoTokenBackfillTask?.cancel()
-        gvsPoTokenBackfillTask = nil
         prefetchTask?.cancel()
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
@@ -2852,22 +2731,8 @@ final class PlayerController: ObservableObject {
         }
         let source: String
         if let routeSource = candidate.routeSource {
-            let poLabel: String?
-            switch routeSource.contentPoTokenContext {
-            case .some(.guest):
-                poLabel = L("ゲストPO")
-            case .some(.cookie):
-                poLabel = "Cookie PO"
-            case nil:
-                poLabel = nil
-            }
-            if let poLabel {
-                source = "\(routeSource.clientName)"
-                    + "（\(routeSource.auth.label)／\(poLabel)）"
-            } else {
-                source = "\(routeSource.clientName)"
-                    + "（\(routeSource.auth.label)）"
-            }
+            source = "\(routeSource.clientName)"
+                + "（\(routeSource.auth.label)）"
         } else {
             source = L("解決元不明")
         }
@@ -2997,18 +2862,6 @@ final class PlayerController: ObservableObject {
                 : [fetchStatus, lastFailureDiagnostic]
                     .filter { !$0.isEmpty }
                     .joined(separator: " / "))
-        // googlevideo取得にGVS PO Tokenが付いていないと
-        // 先頭約60秒分しか取れず403になることがある
-        // （VM実測）。付与有無と設定を統計で見分ける
-        if currentFileURL != nil {
-            add("PO Token", L("対象外（ローカル）"))
-        } else {
-            add("PO Token",
-                (currentStreamCandidate?.gvsPoToken != nil
-                    ? L("付与あり") : L("付与なし"))
-                + (Settings.poTokenEnabled
-                    ? L("（設定オン）") : L("（設定オフ）")))
-        }
         guard let item = player.currentItem else { return rows }
         let size = item.presentationSize
         if size.width > 0, size.height > 0 {
@@ -3182,8 +3035,6 @@ final class PlayerController: ObservableObject {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
-        gvsPoTokenBackfillTask?.cancel()
-        gvsPoTokenBackfillTask = nil
         prefetchTask?.cancel()
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
@@ -6499,8 +6350,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     static let scheme = "ytproxy"
     var onStatus: ((String) -> Void)?
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
-    /// GVS用セッション束縛PO Token。googlevideo取得URLへ &pot= で付ける。
-    var gvsPoToken: String?
     /// 絞り込みHLS候補のvariant選択条件。nilなら通常取得。
     /// 設定時はHLSマスターから条件に合うvariantだけを
     /// 残してAVPlayerへ渡す（合うvariantが無ければ
@@ -6550,63 +6399,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// このローダーの取得区切り（固定上限。403で半減）
     var fetchChunkLimit: Int64 { Self.fetchChunkBytes }
 
-    /// googlevideo URLへ pot= を付与する。既存のpot=が
-    /// ある場合は自前トークンへ置換する（サーバー付与分は
-    /// 束縛・鮮度が保証されず、残すと発行し直しても
-    /// 403が直らない形になるため）
-    static func appendingPoToken(_ url: URL, token: String?) -> URL {
-        guard let token, !token.isEmpty,
-              url.host?.contains("googlevideo.com") == true,
-              var components = URLComponents(url: url,
-                                             resolvingAgainstBaseURL: false)
-        else { return url }
-        var items = (components.queryItems ?? [])
-            .filter { $0.name != "pot" }
-        items.append(URLQueryItem(name: "pot", value: token))
-        components.queryItems = items
-        return components.url ?? url
-    }
-
-    /// 再生開始後に発行できたGVS PO Tokenを後付けする。
-    /// 進行中リクエスト自体のURLは送信済みで変えられないが、
-    /// 区切り取得の続き・先読み失敗時の通常取得・次段先読み・
-    /// これからのセグメントリダイレクトではpot付きになる。
-    /// ローダーの状態は全てSelf.queue上で触る
-    func updateGvsPoToken(_ token: String) {
-        Self.queue.async { [weak self] in
-            guard let self,
-                  self.gvsPoToken == nil
-                    || self.gvsPoToken == token else { return }
-            self.gvsPoToken = token
-            for (id, var entry) in Self.pending
-            where entry.loader === self
-                    && entry.gvsPoToken == nil {
-                entry.gvsPoToken = token
-                entry.url = Self.appendingPoToken(
-                    entry.url, token: token)
-                Self.pending[id] = entry
-            }
-            for (id, var prefetch) in Self.prefetches
-            where prefetch.waiters.contains(
-                where: { $0.loader === self }) {
-                if prefetch.gvsPoToken == nil {
-                    prefetch.gvsPoToken = token
-                }
-                for index in prefetch.waiters.indices
-                where prefetch.waiters[index].loader === self
-                        && prefetch.waiters[index]
-                            .gvsPoToken == nil {
-                    prefetch.waiters[index].gvsPoToken = token
-                    prefetch.waiters[index].url =
-                        Self.appendingPoToken(
-                            prefetch.waiters[index].url,
-                            token: token)
-                }
-                Self.prefetches[id] = prefetch
-            }
-        }
-    }
-
     /// 進行中リクエスト。プレイリストだけ書き換えのため全体を溜め、
     /// セグメント/プログレッシブは受け取りながら渡す（メモリピークと開始遅延を削減）。
     private struct Pending {
@@ -6615,13 +6407,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// 経由だと非同期で、その間も旧位置のセグメント取得が
         /// 接続と帯域を取り合い、シーク先の取得が遅れる
         var task: URLSessionDataTask
-        /// 取得URL。発行が間に合わなかったGVS PO Tokenを
-        /// 再開時に付け足せるよう書き換え可能にする
+        /// 取得URL
         var url: URL
-        /// pot付与前のURL（先読みキャッシュのキー）
+        /// 先読みキャッシュのキー
         let cacheKey: String
         let userAgent: String
-        var gvsPoToken: String?
         weak var loader: StreamProxyLoader?
         var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
         var mimeType: String?
@@ -6669,7 +6459,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         var url: URL
         let cacheKey: String
         let userAgent: String
-        var gvsPoToken: String?
         weak var loader: StreamProxyLoader?
     }
     private struct Prefetch {
@@ -6679,7 +6468,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// variantプレイリストの場合、初回セグメントも先読みするか
         let prefetchSegments: Bool
         let userAgent: String
-        var gvsPoToken: String?
         let task: URLSessionDataTask
         var data = Data()
         var mimeType: String?
@@ -6783,7 +6571,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
         guard let requestURL = loadingRequest.request.url,
               let originalURL = Self.original(requestURL) else { return false }
-        let url = Self.appendingPoToken(originalURL, token: gvsPoToken)
+        let url = originalURL
         let cacheKey = originalURL.absoluteString
         // HLSセグメント（プレイリスト以外）はカスタムスキームの
         // ままデータを渡さず、httpsへリダイレクトして答える。
@@ -6791,8 +6579,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // リダイレクトでないとAVPlayerが-12881
         // 「custom url not redirect」で失敗する（VP9 HLS候補と
         // HDRオフの従来HLSがプロキシ経由になった#229〜#230で
-        // 実機発生）。potはリダイレクト先URLに付け、UAも
-        // リダイレクト要求に載せる
+        // 実機発生）。UAはリダイレクト要求に載せる
         // プレイリスト判定は拡張子だけ。セグメントURLにも
         // /api/manifest/.../sq/... や
         // .../playlist/index.m3u8/sq/.../file/seg.ts の形で
@@ -6825,7 +6612,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                !text.contains("#EXT-X-STREAM-INF") {
                 Self.prefetchFirstSegments(
                     playlistText: text, baseURL: originalURL,
-                    userAgent: userAgent, gvsPoToken: gvsPoToken)
+                    userAgent: userAgent)
             }
             return true
         }
@@ -6836,19 +6623,19 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             prefetch.waiters.append(Waiter(
                 loadingRequest: loadingRequest, url: url,
                 cacheKey: cacheKey, userAgent: userAgent,
-                gvsPoToken: gvsPoToken, loader: self))
+                loader: self))
             Self.prefetches[taskID] = prefetch
             return true
         }
         Self.startFetch(loadingRequest: loadingRequest, url: url,
                         cacheKey: cacheKey, userAgent: userAgent,
-                        gvsPoToken: gvsPoToken, loader: self)
+                        loader: self)
         return true
     }
 
     private static func startFetch(
         loadingRequest: AVAssetResourceLoadingRequest, url: URL,
-        cacheKey: String, userAgent: String, gvsPoToken: String?,
+        cacheKey: String, userAgent: String,
         loader: StreamProxyLoader?) {
         var request = AppNetwork.request(url: url)
         // サムネイル等の通常取得より優先させる
@@ -6913,7 +6700,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         var entry = Pending(
             loadingRequest: loadingRequest, task: task,
             url: url, cacheKey: cacheKey,
-            userAgent: userAgent, gvsPoToken: gvsPoToken, loader: loader,
+            userAgent: userAgent, loader: loader,
             playlistData: nil, mimeType: nil,
             deliveredEndOffset: dataRequest?.requestedOffset ?? 0,
             requestedEndOffset: dataRequest.flatMap {
@@ -6933,15 +6720,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 待機中の要求を渡し済み位置から範囲指定で再開する
     private static func restartFetch(_ entry: Pending) {
         var entry = entry
-        // 要求開始後にGVS PO Tokenが発行されていたら、
-        // 続きの取得から付ける。トークン無しでは先頭
-        // 約60秒分を超えた範囲が403になるため、発行が
-        // 間に合わなかった初回取得の続きで付け直す
-        if entry.gvsPoToken == nil,
-           let token = entry.loader?.gvsPoToken {
-            entry.gvsPoToken = token
-            entry.url = appendingPoToken(entry.url, token: token)
-        }
         var request = AppNetwork.request(url: entry.url)
         request.networkServiceType = .responsiveAV
         request.setValue(entry.userAgent,
@@ -7021,7 +6799,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             }
             // HLS プレイリスト内の URL もプロキシ経由に書き換える。
             // manifest／rr* 以外のgooglevideoホスト
-            // （redirector等）が残ると、UA・pot無しの直接取得に
+            // （redirector等）が残ると、UA無しの直接取得に
             // なって403等で落ち得るため、googlevideo配下は
             // 全て書き換える
             // 書き換えるのはプレイリストURLだけ。セグメント
@@ -7247,21 +7025,20 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     private static func startPrefetch(
         url: URL, isPlaylist: Bool, prefetchSegments: Bool,
-        userAgent: String, gvsPoToken: String?) {
+        userAgent: String) {
         let cacheKey = url.absoluteString
         pruneResponseCache()
         guard responseCache[cacheKey] == nil,
               prefetchByKey[cacheKey] == nil,
               prefetches.count < maxPrefetchTasks else { return }
-        var request = AppNetwork.request(
-            url: appendingPoToken(url, token: gvsPoToken))
+        var request = AppNetwork.request(url: url)
         request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let task = session.dataTask(with: request)
         prefetches[task.taskIdentifier] = Prefetch(
             cacheKey: cacheKey, url: url, isPlaylist: isPlaylist,
             prefetchSegments: prefetchSegments, userAgent: userAgent,
-            gvsPoToken: gvsPoToken, task: task)
+            task: task)
         prefetchByKey[cacheKey] = task.taskIdentifier
         task.resume()
     }
@@ -7272,7 +7049,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// （全variantのセグメントを取ると帯域の無駄が大きいため）。
     private static func prefetchVariants(
         masterText: String, baseURL: URL,
-        userAgent: String, gvsPoToken: String?,
+        userAgent: String,
         hlsSelection: HLSVariantSelection? = nil) {
         var variants: [(url: URL, bandwidth: Int, height: Int?)] = []
         var audioURLs: [URL] = []
@@ -7329,25 +7106,25 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             startPrefetch(
                 url: first.url, isPlaylist: true,
                 prefetchSegments: first.url == chosen?.url,
-                userAgent: userAgent, gvsPoToken: gvsPoToken)
+                userAgent: userAgent)
         }
         if let firstAudio = audioURLs.first {
             startPrefetch(
                 url: firstAudio, isPlaylist: true,
                 prefetchSegments: true,
-                userAgent: userAgent, gvsPoToken: gvsPoToken)
+                userAgent: userAgent)
         }
         for variant in ordered.dropFirst().prefix(7) {
             startPrefetch(
                 url: variant.url, isPlaylist: true,
                 prefetchSegments: variant.url == chosen?.url,
-                userAgent: userAgent, gvsPoToken: gvsPoToken)
+                userAgent: userAgent)
         }
         for audioURL in audioURLs.dropFirst().prefix(1) {
             startPrefetch(
                 url: audioURL, isPlaylist: true,
                 prefetchSegments: false,
-                userAgent: userAgent, gvsPoToken: gvsPoToken)
+                userAgent: userAgent)
         }
     }
 
@@ -7360,9 +7137,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// プレイリスト先読み（マスター→variant）は従来通り効く
     private static func prefetchFirstSegments(
         playlistText: String, baseURL: URL,
-        userAgent: String, gvsPoToken: String?) {
+        userAgent: String) {
         // セグメントはリダイレクト取得のため先読みしない
-        _ = (playlistText, baseURL, userAgent, gvsPoToken)
+        _ = (playlistText, baseURL, userAgent)
     }
 
     private static func attributeURI(_ line: String) -> String? {
@@ -7376,7 +7153,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// プレイリスト取得完了後の次段先読み（通常取得・先読み共通）
     private static func chainPrefetch(
         playlistText: String, baseURL: URL, prefetchSegments: Bool,
-        userAgent: String, gvsPoToken: String?, keepingKey: String?,
+        userAgent: String, keepingKey: String?,
         hlsSelection: HLSVariantSelection? = nil,
         excludeHDRVariants: Bool = false) {
         if playlistText.contains("#EXT-X-STREAM-INF") {
@@ -7411,13 +7188,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 masterText = playlistText
             }
             prefetchVariants(masterText: masterText, baseURL: baseURL,
-                             userAgent: userAgent, gvsPoToken: gvsPoToken,
+                             userAgent: userAgent,
                              hlsSelection: hlsSelection)
         } else if prefetchSegments {
             prefetchFirstSegments(playlistText: playlistText,
                                   baseURL: baseURL,
-                                  userAgent: userAgent,
-                                  gvsPoToken: gvsPoToken)
+                                  userAgent: userAgent)
         }
     }
 
@@ -7625,7 +7401,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         loadingRequest: waiter.loadingRequest,
                         url: waiter.url, cacheKey: waiter.cacheKey,
                         userAgent: waiter.userAgent,
-                        gvsPoToken: waiter.gvsPoToken,
                         loader: waiter.loader)
                 }
                 return
@@ -7670,7 +7445,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                             loadingRequest: waiter.loadingRequest,
                             url: waiter.url, cacheKey: waiter.cacheKey,
                             userAgent: waiter.userAgent,
-                            gvsPoToken: waiter.gvsPoToken,
                             loader: waiter.loader)
                     }
                 }
@@ -7681,7 +7455,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     prefetchSegments: prefetch.prefetchSegments
                         || !prefetch.waiters.isEmpty,
                     userAgent: prefetch.userAgent,
-                    gvsPoToken: prefetch.gvsPoToken,
                     keepingKey: prefetch.cacheKey,
                     hlsSelection: prefetch.waiters
                         .compactMap { $0.loader?.hlsSelection }.first,
@@ -7716,7 +7489,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     baseURL: URL(string: entry.cacheKey) ?? entry.url,
                     prefetchSegments: true,
                     userAgent: entry.userAgent,
-                    gvsPoToken: entry.gvsPoToken,
                     keepingKey: nil,
                     hlsSelection: entry.loader?.hlsSelection,
                     excludeHDRVariants:

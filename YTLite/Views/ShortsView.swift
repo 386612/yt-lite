@@ -702,6 +702,11 @@ private struct ShortPageView: View {
                         .transition(.move(edge: .bottom))
                     }
                 }
+                // キーボードでGeometryReader自体が縮むと、割合で
+                // 計算するパネル高さも縮んで動画が透けるため、
+                // 計測領域はキーボード分を含めた全高に固定する。
+                // 入力欄の持ち上げはパネル側で行う
+                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
         }
         .onChange(of: showComments) { _, open in
@@ -1895,7 +1900,7 @@ private struct CreatorChannelPageView: View {
 /// 報告フォームの送信には応答内のgetReportFormEndpointパラメータと
 /// 認証付きフォーム遷移が必要で、このアプリの取得経路では
 /// 取り出せないため、公式ページの「…」→「報告」から行う。
-/// Cookieログイン済みの場合は同じWebViewデータストアを共有する。
+/// WebViewは非永続ストアで、ログイン状態を残さない。
 private struct ShortReportView: View {
     let videoID: String
     var title = L("報告")

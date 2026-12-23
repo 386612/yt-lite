@@ -232,8 +232,8 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 title: "オフライン",
                 countText: "\(cachedCount)曲"))
         }
-        // 「いいねした曲」はログイン時のみ（Cookie経路／
-        // デバイスコード時はTV経路で取得。ライブラリの
+        // 「いいねした曲」はログイン時のみ（TV経路で取得。
+        // ライブラリの
         // プレイリスト行と同じ並びでオフラインの次）
         if Settings.isLoggedIn {
             entities.append(MusicPlaylistEntity(

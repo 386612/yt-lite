@@ -9,7 +9,7 @@ enum SecureStore {
 
     private static let service = "com.386612.ytlite"
 
-    /// 読み取りキャッシュ。再生解決のたびにCookie/トークンを何度も
+    /// 読み取りキャッシュ。再生解決のたびにトークンを何度も
     /// 読むため、KeychainへのIPCを初回だけにする（書き込みで更新）
     private static var cache: [String: String] = [:]
     private static let cacheLock = NSLock()
@@ -51,6 +51,23 @@ enum SecureStore {
         }
     }
 
+    /// キーの値をKeychainとUserDefaultsの両方から消す。
+    /// 旧Cookie消去移行用に、存在したかと消去成否を返す。
+    /// Keychain側は「項目なし」も消去済みとして成功扱い
+    static func deleteValue(
+        forKey key: String) -> (existed: Bool, succeeded: Bool) {
+        let existedInKeychain = keychainRead(key) != nil
+        let existedInDefaults =
+            UserDefaults.standard.object(forKey: key) != nil
+        let keychainOK = keychainDelete(key)
+        UserDefaults.standard.removeObject(forKey: key)
+        cacheLock.lock()
+        cache[key] = ""
+        cacheLock.unlock()
+        return (existedInKeychain || existedInDefaults,
+                keychainOK)
+    }
+
     // MARK: - Keychain 本体
 
     private static func baseQuery(_ key: String) -> [String: Any] {
@@ -85,7 +102,10 @@ enum SecureStore {
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    private static func keychainDelete(_ key: String) {
-        SecItemDelete(baseQuery(key) as CFDictionary)
+    @discardableResult
+    private static func keychainDelete(_ key: String) -> Bool {
+        let status = SecItemDelete(baseQuery(key) as CFDictionary)
+        return status == errSecSuccess
+            || status == errSecItemNotFound
     }
 }

@@ -1,17 +1,13 @@
 import Foundation
 
 /// アプリ内の全URLSession取得で共有する、Cookie自動処理を
-/// しないセッション。認証は手動ヘッダー（Cookie文字列／
-/// SAPISIDHASH／Bearer）だけで付ける。
+/// しないセッション。認証は手動ヘッダー（Bearer）だけで付ける。
 ///
 /// 以前はURLSession.shared（共有Cookieストレージ付き）を
 /// 使っていたため、認証応答のSet-Cookieが保存され、後の
 /// ゲストリクエストへ自動送信されてゲスト活動とアカウントが
 /// 結び付き得た。ここではephemeral設定を土台にCookie
 /// ストレージ自体を持たせず、保存も送信も自動では行わない。
-/// 手動で付けたCookieヘッダーはそのまま送れる。
-/// 代わりに、応答でCookieが更新されても保存済み手動Cookieは
-/// 自動更新されない（古くなったら再ログインが必要）。
 enum AppNetwork {
 
     /// 通常取得用（player／データ／Music／ダウンロード等）。
@@ -71,8 +67,7 @@ enum AppNetwork {
     }
 
     /// Cookie自動処理をしないリクエストを作る。
-    /// セッション側の設定と二重に対策する（手動Cookie
-    /// ヘッダーはこの設定でも送れる）
+    /// セッション側の設定と二重に対策する
     static func request(url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpShouldHandleCookies = false
@@ -81,9 +76,9 @@ enum AppNetwork {
 
     /// 移行時に1回だけ、旧URLSession.sharedの共有Cookie
     /// ストレージへ溜まったYouTube/Google系Cookieを消す。
-    /// 保存済み手動Cookie（Keychain/UserDefaults）は消さない。
     /// WKWebView側の保存領域は対象外（埋め込み・報告画面は
-    /// 非永続ストアを使う）
+    /// 非永続ストアを使う。旧Cookieログイン分は
+    /// LegacyCookieCleanupが消す）
     private static func clearLegacySharedCookiesIfNeeded() {
         let key = "ytlite.cookieAutoHandlingDisabled.v2"
         let defaults = UserDefaults.standard
@@ -111,7 +106,7 @@ enum AppNetwork {
 }
 
 /// googlevideoファイル取得の共通Fetcher（ダウンロード／
-/// Musicキャッシュ）。Range区切り・403半減・pot発行し直し・
+/// Musicキャッシュ）。Range区切り・403半減・
 /// 厳密検証を1箇所に寄せる。再生用StreamProxyLoaderは
 /// AVPlayerのランダムアクセス／HLS書き換え用で別物。
 enum GoogleVideoFetcher {
@@ -126,7 +121,6 @@ enum GoogleVideoFetcher {
     /// - fallbackChunk: 全体長不明時の区切り初期値
     /// - maxBytes: 超えたら諦める上限（Musicキャッシュ）
     /// - freeBytes: 空き容量（ダウンロード。不足で中断）
-    /// - alwaysRefreshToken: 取得前にpotを取り直す（Music）
     static func fetch(
         _ candidate: InnerTube.StreamCandidate,
         to destination: URL,
@@ -134,42 +128,8 @@ enum GoogleVideoFetcher {
         fallbackChunk: Int64,
         maxBytes: Int64? = nil,
         freeBytes: (() -> Int64?)? = nil,
-        alwaysRefreshToken: Bool = false,
         isCurrent: () -> Bool) async -> Result {
-        var candidate = candidate
-        var potDetail: String
-        if !candidate.webPoTokenEligible {
-            // 非WEB候補（VISIONOS）へWeb製
-            // potは付けない。付けても受理されず403になる
-            candidate.gvsPoToken = nil
-            potDetail = "pot=対象外（非WEB候補）"
-        } else if alwaysRefreshToken {
-            if let token = await InnerTube.gvsPoToken(
-                context: candidate.gvsPoTokenContext,
-                timeoutSeconds: 30, waiting: true) {
-                candidate.gvsPoToken = token
-                potDetail = "pot=取り直し成功"
-            } else {
-                potDetail = "pot=取り直し失敗（既存のまま）"
-            }
-        } else if candidate.gvsPoToken != nil {
-            potDetail = "pot初期=有り"
-        } else if !Settings.poTokenEnabled {
-            potDetail = "pot初期=無し（設定OFF）"
-        } else if !isCurrent() {
-            potDetail = "pot初期=無し（中断のため発行せず）"
-        } else if let token = await InnerTube.gvsPoToken(
-                      context: candidate.gvsPoTokenContext,
-                      timeoutSeconds: 15, waiting: true) {
-            candidate.gvsPoToken = token
-            potDetail = "pot初期=無し→発行待ち成功"
-        } else {
-            potDetail = "pot初期=無し→発行待ち失敗（pot無しで取得）"
-        }
-        var url = StreamProxyLoader.appendingPoToken(
-            candidate.url, token: candidate.gvsPoToken)
-        var freshRetried = false
-        var freshDetail = "発行し直し=なし"
+        let url = candidate.url
         var chunkHalvings = 0
         var chunkBytes = fallbackChunk
         let knownBytes = candidate.contentLength
@@ -198,9 +158,6 @@ enum GoogleVideoFetcher {
                 + " total=\(totalBytes.map(String.init) ?? "unknown")"
                 + " chunk=\(chunkBytes)"
                 + " chunk半減=\(chunkHalvings)回"
-                + " pot=\(candidate.gvsPoToken != nil)"
-                + " potContext=\(candidate.gvsPoTokenContext)"
-                + " \(potDetail) \(freshDetail)"
         }
         func fail(_ reason: String, _ status: Int?) -> Result {
             Result(ok: false, status: status,
@@ -254,35 +211,6 @@ enum GoogleVideoFetcher {
                 chunkBytes = max(256 * 1024, chunkBytes / 2)
                 chunkHalvings += 1
                 continue
-            }
-            if status == 403, !freshRetried, isCurrent(),
-               candidate.webPoTokenEligible {
-                freshRetried = true
-                if let token = await InnerTube.gvsPoToken(
-                    context: candidate.gvsPoTokenContext,
-                    timeoutSeconds: 30, fresh: true) {
-                    if token != candidate.gvsPoToken {
-                        freshDetail =
-                            "発行し直し=成功（別トークンで再取得）"
-                        candidate.gvsPoToken = token
-                        url = StreamProxyLoader.appendingPoToken(
-                            candidate.url, token: token)
-                        offset = 0
-                        totalBytes = nil
-                        do {
-                            try handle.truncate(atOffset: 0)
-                            try handle.seek(toOffset: 0)
-                        } catch {
-                            return fail(
-                                "write-rewind-failed", status)
-                        }
-                        continue
-                    }
-                    freshDetail =
-                        "発行し直し=同じトークンのため再取得せず"
-                } else {
-                    freshDetail = "発行し直し=失敗（トークン無し）"
-                }
             }
             guard let status, status < 400 else {
                 return fail("http", status)

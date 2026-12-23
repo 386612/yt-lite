@@ -372,7 +372,7 @@ struct ChannelView: View {
                     isSubscribed = state
                 }
                 if Settings.isLoggedIn, page.isSubscribed != true {
-                    // ページ応答の登録状態は、取得経路（Cookie/OAuth）や
+                    // ページ応答の登録状態は、取得経路や
                     // 応答形状によって登録済みでも false になることがある。
                     // 登録チャンネル一覧に含まれていれば登録済みとして
                     // 上書きする。逆に一覧で見つからなくても、一覧側が

@@ -976,7 +976,6 @@ final class MusicCacheStore: ObservableObject {
             fallbackChunk: expectedDuration != nil
                 ? 800 * 1024 : 1024 * 1024,
             maxBytes: Settings.musicCacheLimitBytes,
-            alwaysRefreshToken: true,
             isCurrent: { isCurrent()
                 && Settings.musicCacheEnabled })
         fetchCandidate = fetchResult.candidate
@@ -1016,8 +1015,7 @@ final class MusicCacheStore: ObservableObject {
                             ? 800 * 1024 : 1024 * 1024,
                         maxBytes:
                             Settings.musicCacheLimitBytes,
-                        alwaysRefreshToken: true,
-                        isCurrent: { isCurrent()
+                                    isCurrent: { isCurrent()
                             && Settings.musicCacheEnabled })
                     fetchCandidate = fetchResult.candidate
                 }
@@ -1033,12 +1031,6 @@ final class MusicCacheStore: ObservableObject {
             Settings.musicCacheDebug =
                 "stage=fetch reason=\(result.detail)"
                 + " status=\(result.status.map(String.init) ?? "none")"
-                + " pot=\(fetchCandidate.gvsPoToken != nil)"
-                + " potContext=\(fetchCandidate.gvsPoTokenContext)"
-                + " poEnabled=\(Settings.poTokenEnabled)"
-                + " mint="
-                + PoTokenGenerator.shared.lastDiagnostic(
-                    context: fetchCandidate.gvsPoTokenContext)
             recordCacheReserveDiagnostic(
                 "\(reasonPrefix)fetch-failed \(result.detail)"
                     + " status="
@@ -1099,7 +1091,6 @@ final class MusicCacheStore: ObservableObject {
                 + (durationRatio.map {
                     String(format: "%.2f", $0)
                 } ?? "none")
-                + " pot=\(fetchCandidate.gvsPoToken != nil)"
             recordCacheReserveDiagnostic(
                 "\(reasonPrefix)verify-failed"
                     + " reason=\(verifyReason)"
@@ -1204,7 +1195,6 @@ final class MusicCacheStore: ObservableObject {
         Settings.musicCacheDebug =
             "stage=done ok=\(saved)"
             + " bytes=\(bytes)"
-            + " pot=\(fetchCandidate.gvsPoToken != nil)"
         recordCacheReserveDiagnostic(
             saved
                 ? "\(manual ? "manual=saved" : "result=saved")"

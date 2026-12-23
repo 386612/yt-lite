@@ -379,8 +379,13 @@ struct VideoView: View {
                 }
             }
         }
-        // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内
+        // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内。
+        // キーボードも無視する。無視しないとGeometryReader自体が
+        // キーボード分縮み、geoから計算するコメントパネル高さも
+        // 一緒に縮んで、プレーヤーとの間に動画ページが透ける。
+        // 入力欄の持ち上げはパネル側のキーボード高さ加算で行う
         .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
         .task {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
@@ -1101,7 +1106,7 @@ struct VideoView: View {
             session.player.chapters = Chapter.parse(from: description)
         }
         isSubscribed = page.isSubscribed
-        // 動画ページ応答の登録状態は、取得経路（Cookie/OAuth）や
+        // 動画ページ応答の登録状態は、取得経路や
         // 応答形状によって登録済みでも false になることがある。
         // 登録チャンネル一覧に含まれていれば登録済みとして上書きする
         // （一覧で見つからない場合は、一覧が途中で切れている
@@ -1280,6 +1285,7 @@ struct LinkedTextView: View {
 /// コメント1件の行
 struct CommentRowView: View {
     let comment: CommentItem
+    var videoID: String? = nil
     var preview: Bool = false
     /// 返信として表示中（返信件数・返信欄は出さない）
     var isReply: Bool = false
@@ -1511,7 +1517,14 @@ struct CommentRowView: View {
 
     private func sendReply() async {
         let text = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, let params = comment.replyParams else { return }
+        // replyParamsは認証済み応答にしか入らないため、
+        // 無ければvideoID＋親コメントIDから構築する
+        let params = comment.replyParams
+            ?? videoID.map {
+                InnerTubeData.constructedReplyParams(
+                    videoID: $0, parentID: comment.id)
+            }
+        guard !text.isEmpty, let params else { return }
         if await api.postReply(params: params, text: text) {
             replySent = true
             replyDraft = ""
@@ -1768,7 +1781,8 @@ struct CommentsSheetView: View {
                         }
                     }
                     ForEach(allComments) { comment in
-                        CommentRowView(comment: comment, onSeek: onSeek)
+                        CommentRowView(comment: comment, videoID: videoID,
+                                       onSeek: onSeek)
                             .onAppear {
                                 // 末尾付近で次ページを先読みする
                                 // （以前は初回ページだけでコメントが
@@ -2060,7 +2074,7 @@ struct SaveToPlaylistSheet: View {
     }
 }
 
-/// ライブチャット欄（表示のみ。投稿はCookie経路削除に
+/// ライブチャット欄（表示のみ。投稿は削除に
 /// 伴い廃止）。
 /// 縦画面ではコメント欄のスペース（「ライブ」）を押すと
 /// コメントと同じパネルで開き、ヘッダー左の表示モード
