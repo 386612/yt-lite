@@ -2669,27 +2669,26 @@ private struct MusicViewContent: View {
     // MARK: - ライブラリ
 
     /// 曲なしプレイリストの中身確認経路。
-    /// Cookie単独ログインで認証が実際に付く場合は
-    /// WEB_REMIX＋Cookie、デバイスコード（TV OAuth）のみ
-    /// （Cookie認証が付かない場合を含む）の場合は
-    /// TVHTML5＋Bearerで中身を確認する。併用時は
-    /// Cookie側アカウントとTV側アカウントが同一とは
-    /// 限らないため判定しない（表示側に倒す）。
+    /// 判定・詳細ともWEB_REMIXで統一する（TV文脈では
+    /// 曲もTV形式で返り、Music形式で拾えない分まで
+    /// 曲なし扱いになったため。実機報告2026-12-23）。
+    /// Cookie認証が実際に付く場合はWEB_REMIX＋Cookie、
+    /// デバイスコードのみ（Cookie認証が付かない場合を
+    /// 含む）の場合はWEB_REMIXゲストで確認する。
+    /// ゲストでは非公開プレイリストが空に見える可能性が
+    /// ある。併用時はCookie側アカウントとTV側アカウント
+    /// が同一とは限らないため判定しない（表示側に倒す）。
     /// 未ログインも判定しない
     private enum PlaylistContentCheckRoute: String {
-        case cookie
-        case tv
+        case webRemix = "WEB_REMIX"
     }
 
     private var playlistContentCheckRoute:
         PlaylistContentCheckRoute? {
-        if !OAuth.isLoggedIn && Auth.hasCookieAuth {
-            return .cookie
+        if OAuth.isLoggedIn == Auth.hasCookieAuth {
+            return nil
         }
-        if OAuth.isLoggedIn && !Auth.hasCookieAuth {
-            return .tv
-        }
-        return nil
+        return .webRemix
     }
 
     private var canHideByContentCheck: Bool {
@@ -3190,7 +3189,7 @@ private struct MusicViewContent: View {
                                 ? "library|" + shelf.title
                                 : nil)
                     }
-                    if Settings.isLoggedIn, !Settings.hasCookies {
+                    if Settings.isLoggedIn, !Auth.hasCookieAuth {
                         Text(verbatim: L("個人向け表示（いいねした曲・登録アーティスト等）にはCookieログインが必要です"))
                             .font(.caption).foregroundColor(.gray)
                             .padding(.horizontal, 14)
@@ -3499,7 +3498,7 @@ private struct MusicViewContent: View {
         Task {
             defer { removingPlaylistTrackKeys.remove(key) }
             let ok: Bool
-            if Settings.hasCookies {
+            if Auth.hasCookieAuth {
                 ok = await api.removeFromPlaylist(
                     playlistID: playlistID, videoID: videoID,
                     setVideoID: item.playlistSetVideoID)
@@ -4973,8 +4972,14 @@ private struct MusicViewContent: View {
     /// 曲行「…」からの手動キャッシュ追加。プレイリスト外の
     /// 曲も対象。再生中の曲は解決済み候補を再利用する
     private func cacheManually(_ item: MusicItem) {
-        guard let video = item.asVideoItem else { return }
+        guard let video = item.asVideoItem else {
+            musicCache.recordCacheReserveDiagnostic(
+                "manual=no-video-item stage=menu")
+            return
+        }
         guard Settings.musicCacheEnabled else {
+            musicCache.recordCacheReserveDiagnostic(
+                "manual=cache-off stage=menu")
             showToast(L("キャッシュがオフです（設定→ダウンロード）"))
             return
         }
@@ -5008,7 +5013,7 @@ private struct MusicViewContent: View {
             // プル更新でも消えなかった）。Cookieが無い時だけ
             // 従来経路（OAuth）を使う
             var ok: Bool
-            if Settings.hasCookies {
+            if Auth.hasCookieAuth {
                 ok = await api.rate(videoID: track.id, liked: !liked)
                 // 取り消しは応答が成功でもサーバー側に残り、
                 // 再起動で棚に復活することがある（実機報告
@@ -5426,21 +5431,53 @@ private struct MusicViewContent: View {
         }
         // 再生元で判定する（保存しないプレイリストから
         // 再生した曲は保存せず、除外していないプレイリスト
-        // からなら所属記録が無くても保存する）
+        // からなら所属記録が無くても保存する）。
+        // 早期終了は理由コードで予約診断へ残す
+        // （候補なし・音声形式でない・除外・所属記録なしを
+        // 区別する。ID・タイトルは含めない）
         let sourceBrowseID = currentQueueSourceBrowseID
-        guard let candidate = player.currentStreamCandidate,
-              candidate.audioOnlyFormat,
-              musicCache.shouldAutoCache(
-                  videoID: track.id,
-                  sourceBrowseID: sourceBrowseID) else { return }
+        guard let candidate = player.currentStreamCandidate
+        else {
+            musicCache.recordCacheReserveDiagnostic(
+                "reason=no-candidate stage=schedule")
+            return
+        }
+        guard candidate.audioOnlyFormat else {
+            musicCache.recordCacheReserveDiagnostic(
+                "reason=not-audio-format stage=schedule kind="
+                    + "\(String(describing: candidate.streamKind))")
+            return
+        }
+        if let skipReason = musicCache.autoCacheSkipReason(
+            videoID: track.id, sourceBrowseID: sourceBrowseID) {
+            let sourceKind: String
+            if let sourceBrowseID {
+                sourceKind = MusicCacheStore
+                    .isPlaylistBrowseID(sourceBrowseID)
+                    ? "playlist" : "non-playlist"
+            } else {
+                sourceKind = "none"
+            }
+            musicCache.recordCacheReserveDiagnostic(
+                "reason=\(skipReason) stage=schedule"
+                    + " source=\(sourceKind)")
+            return
+        }
         cacheScheduleTask?.cancel()
         cacheScheduleTask = Task {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard !Task.isCancelled,
-                  currentTrack?.id == track.id,
+            // 取り消しは次の曲の予約に置き換わった分なので
+            // 記録せず、曲・再生元が変わった分だけ残す
+            guard !Task.isCancelled else { return }
+            guard currentTrack?.id == track.id,
                   player.currentVideoID == track.id,
                   currentQueueSourceBrowseID == sourceBrowseID
-            else { return }
+            else {
+                musicCache.recordCacheReserveDiagnostic(
+                    "reason=track-or-source-changed"
+                        + " stage=schedule-wait")
+                return
+            }
             musicCache.cacheIfEligible(
                 video: track, candidate: candidate,
                 sourceBrowseID: sourceBrowseID)
@@ -5956,14 +5993,25 @@ private struct MusicViewContent: View {
         // は保持し、プル更新時だけ再確認する。取得失敗・
         // 形式不明・タイムアウトは曲なしと決めつけず
         // 表示側に倒し、確認済みにもしない（次回再試行）。
-        // Cookie単独時はWEB_REMIX＋Cookie、デバイスコード
-        // のみ時はTVHTML5＋Bearerで確認する。併用時・
+        // 判定はWEB_REMIXで統一する（Cookie認証時は認証
+        // 付き、デバイスコードのみ時はゲスト。ゲストでは
+        // 非公開分が空に見える可能性がある）。併用時・
         // 未ログイン時は判定せず表示側に倒す
         let route = playlistContentCheckRoute
+        // 保持キーは経路名だけでなく認証有無とログイン範囲
+        // まで含める。Cookie単独（認証付き判定）から
+        // デバイスコードのみ（ゲスト判定）へ直接切り替えた
+        // 場合に、前経路のhidden/checkedが残って再判定
+        // されない形を防ぐ
+        let routeKey = route.map {
+            $0.rawValue
+                + "|cookieAuth=\(Auth.hasCookieAuth)"
+                + "|scope=" + Auth.loginScope
+        }
         var nextHiddenPlaylistIDs = hiddenPlaylistIDs
         var nextCheckedPlaylistIDs = checkedPlaylistIDs
         if state.library.playlistContentCheckRoute
-            != route?.rawValue {
+            != routeKey {
             // 経路が変わったら前経路の判定結果は使わない
             nextHiddenPlaylistIDs = []
             nextCheckedPlaylistIDs = []
@@ -5994,7 +6042,7 @@ private struct MusicViewContent: View {
             let results = await classifyPlaylists(
                 unchecked, route: route)
             // 判定診断（タイトル・IDは含めず、順番と
-            // 分類理由だけ。設定→その他→診断）
+            // 分類理由だけ。設定→診断）
             var checkDebugLines = [
                 "route=\(route.rawValue)"
                 + " oauth=\(OAuth.isLoggedIn)"
@@ -6038,6 +6086,18 @@ private struct MusicViewContent: View {
                 }
             }
         } else {
+            // 判定しない場合（併用・未ログイン）も毎回記録し、
+            // 前回の判定結果が今回の結果に見えないようにする
+            Settings.musicPlaylistCheckDebug =
+                "route=none"
+                + " reason="
+                + (OAuth.isLoggedIn && Auth.hasCookieAuth
+                    ? "both-auth" : "no-auth")
+                + " oauth=\(OAuth.isLoggedIn)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
+                + " hasCookies=\(Settings.hasCookies)"
+                + " total=\(candidatePlaylists.count)"
+                + " checked=0"
             nextHiddenPlaylistIDs = []
             nextCheckedPlaylistIDs = []
         }
@@ -6047,8 +6107,7 @@ private struct MusicViewContent: View {
         hiddenPlaylistIDs = nextHiddenPlaylistIDs
         checkedPlaylistIDs = nextCheckedPlaylistIDs
         ownPlaylistTrackIDs = nextOwnPlaylistTrackIDs
-        state.library.playlistContentCheckRoute =
-            route?.rawValue
+        state.library.playlistContentCheckRoute = routeKey
         if fetchedNewPlaylists {
             knownLinkedPlaylistIDs = currentLinkedIDs
             // Siriが新しいプレイリスト名を認識できるよう
@@ -6154,15 +6213,9 @@ private struct MusicViewContent: View {
             let checkTask = Task {
                 let result: (tracks: [MusicItem]?,
                              reason: String)
-                switch route {
-                case .cookie:
-                    result = await api.tracksOptional(
-                        browseID: "VL\(playlist.id)")
-                case .tv:
-                    result = await api.tvTracksOptional(
-                        browseID: "VL\(playlist.id)",
-                        followContinuation: false)
-                }
+                _ = route
+                result = await api.tracksOptional(
+                    browseID: "VL\(playlist.id)")
                 gate.resume(result)
             }
             Task {
@@ -6665,6 +6718,30 @@ struct MusicShelf: Identifiable {
 struct MusicAPI {
     private static let clientVersion = "1.20241202.01.00"
 
+    /// 診断用のエラー表記。localizedDescriptionは
+    /// サーバー側文言を含み得るため、種別とコードだけ出す
+    static func diagError(_ error: Error) -> String {
+        if let apiError = error as? InnerTubeData.APIError {
+            switch apiError {
+            case .network:
+                return "network"
+            case .http(let code, _):
+                return "http-\(code)"
+            case .badResponse:
+                return "bad-response"
+            case .loginRequired:
+                return "login-required"
+            case .notificationsUnavailable:
+                return "notifications-unavailable"
+            }
+        }
+        if let urlError = error as? URLError {
+            return "urlError-\(urlError.code.rawValue)"
+        }
+        let nsError = error as NSError
+        return "\(nsError.domain):\(nsError.code)"
+    }
+
     func homeShelves() async throws -> [MusicShelf] {
         let json = try await post("browse", body: ["browseId": "FEmusic_home"])
         var shelves: [MusicShelf] = []
@@ -6973,14 +7050,36 @@ struct MusicAPI {
         request.timeoutInterval = 12
         request.setValue("YTLite/0.4.0 (https://github.com/386612/yt-lite)",
                          forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await AppNetwork.session
-                .data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200,
-              let json = (try? JSONSerialization.jsonObject(with: data))
-                as? [[String: Any]]
-        else { return nil }
-        return json
+        do {
+            let (data, response) = try await AppNetwork.session
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                Diag.record(Diag.lyrics,
+                    "LRCLIB 応答不正")
+                return nil
+            }
+            guard http.statusCode == 200 else {
+                Diag.record(Diag.lyrics,
+                    "LRCLIB HTTP \(http.statusCode)")
+                return nil
+            }
+            guard let json = (try? JSONSerialization
+                    .jsonObject(with: data))
+                    as? [[String: Any]] else {
+                Diag.record(Diag.lyrics,
+                    "LRCLIB 解析失敗 bytes=\(data.count)")
+                return nil
+            }
+            return json
+        } catch {
+            let nsError = error as NSError
+            if nsError.code != NSURLErrorCancelled {
+                Diag.record(Diag.lyrics,
+                    "LRCLIB 通信失敗 \(nsError.domain)"
+                        + " \(nsError.code)")
+            }
+            return nil
+        }
     }
 
     /// 候補の採点。同期歌詞あり・曲名/アーティスト一致・
@@ -7229,31 +7328,42 @@ struct MusicAPI {
     }
 
     func tracks(browseID: String) async -> [MusicItem] {
+        let isLiked = browseID == "FEmusic_liked_videos"
         // いいねした曲はCookieが無いとWEB_REMIXゲストでは
         // 空になるため、デバイスコード時はTV文脈で試す
         // （詳細一覧・ショートカット再生も同じ経路）
-        if browseID == "FEmusic_liked_videos",
-           !Settings.hasCookies, OAuth.isLoggedIn {
-            return await tvLikedItems()
+        if isLiked, !Auth.hasCookieAuth, OAuth.isLoggedIn {
+            let items = await tvLikedItems()
+            Settings.musicTracksDebug =
+                "route=TV liked=true items=\(items.count)"
+            return items
         }
-        // プレイリスト詳細も曲なし判定と同じ経路に揃える。
-        // デバイスコードのみ時にWEB_REMIXゲストで開くと、
-        // TV判定では曲入りでも詳細だけ空になるずれがあった
-        if browseID.hasPrefix("VL"), OAuth.isLoggedIn,
-           !Auth.hasCookieAuth,
-           !LinkedPlaylists.contains(
-               String(browseID.dropFirst(2))) {
-            // 判定（TV経路・Music形式だけ）で不明／空でも
-            // WEB_REMIXゲストへ落とすと、通常動画だけの
-            // プレイリストが詳細では曲一覧として出て、
-            // 判定と詳細が食い違う（実機診断2026-12-23:
-            // route=WEB_REMIX items=22）。リンク追加分だけは
-            // 限定公開をゲストで開ける形を残す
-            return await tvTracksOptional(
-                browseID: browseID).tracks ?? []
+        // プレイリスト詳細も曲なし判定と同じWEB_REMIX
+        // 経路で統一する。Music形式だけを拾うため通常動画
+        // は出ない。Cookie認証が付かない場合（デバイス
+        // コードのみ等）はゲスト取得になり、非公開
+        // プレイリストは空に見える可能性がある
+        let json: [String: Any]
+        do {
+            json = try await post(
+                "browse", body: ["browseId": browseID])
+        } catch {
+            // 初回取得失敗も毎回記録し、古い成功が今回の
+            // 結果に見えないようにする（IDは含めない）
+            Settings.musicTracksDebug =
+                "route=WEB_REMIX stage=first-fetch"
+                + " liked=\(isLiked)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
+                + " error=\(Self.diagError(error))"
+            if isLiked {
+                Settings.musicLikedDebug =
+                    "route=WEB_REMIX stage=tracks"
+                    + " cookieAuth=\(Auth.hasCookieAuth)"
+                    + " items=0"
+                    + " error=\(Self.diagError(error))"
+            }
+            return []
         }
-        guard let json = try? await post(
-            "browse", body: ["browseId": browseID]) else { return [] }
         // 初回ページ分だけだと長いプレイリストが途中で
         // 切れるため、continuationを辿って全件取る
         let followed = await followTrackContinuation(
@@ -7267,6 +7377,18 @@ struct MusicAPI {
             "route=WEB_REMIX pages=\(followed.pages)"
             + " items=\(followed.items.count)"
             + " exhausted=\(followed.exhausted)"
+            + " liked=\(isLiked)"
+            + " cookieAuth=\(Auth.hasCookieAuth)"
+        if isLiked {
+            // Cookie経路（ゲスト含む）のいいねした曲も
+            // 毎回記録する。TV経路の古い値が残らないように
+            Settings.musicLikedDebug =
+                "route=WEB_REMIX stage=tracks"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
+                + " items=\(followed.items.count)"
+                + " pages=\(followed.pages)"
+                + " exhausted=\(followed.exhausted)"
+        }
         return followed.items
     }
 
@@ -7275,9 +7397,17 @@ struct MusicAPI {
     /// とプレイリスト形式（VLLM）を順に叩き、曲が拾えた
     /// 方を返す。TV文脈がMusic用IDを受け付けるかは実機で
     /// しか分からないため、失敗は無言で空にし、結果だけ
-    /// 診断（設定→その他→診断）に残す
+    /// 診断（設定→診断）に残す
     private func tvLikedItems() async -> [MusicItem] {
-        guard OAuth.isLoggedIn, !Settings.hasCookies else {
+        guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
+            // 対象外（Cookie経路が担当／未ログイン）も毎回
+            // 記録し、前回のTV結果が残らないようにする
+            Settings.musicLikedDebug =
+                "route=TV skipped reason="
+                + (Auth.hasCookieAuth
+                    ? "cookie-route" : "no-oauth")
+                + " oauth=\(OAuth.isLoggedIn)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
             return []
         }
         var lines: [String] = []
@@ -7316,7 +7446,7 @@ struct MusicAPI {
             } catch {
                 lines.append(
                     "\(browseID): error="
-                    + "\(error.localizedDescription)")
+                    + "\(Self.diagError(error))")
             }
         }
         Settings.musicLikedDebug = lines.joined(separator: "\n")
@@ -7354,7 +7484,13 @@ struct MusicAPI {
     /// だけを拾う、の順で試す。失敗は無言で空にし、
     /// 結果だけ診断に残す（タイトル・IDは含めない）
     private func tvArtistItems() async -> [MusicItem] {
-        guard OAuth.isLoggedIn, !Settings.hasCookies else {
+        guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
+            Settings.musicArtistsDebug =
+                "route=TV skipped reason="
+                + (Auth.hasCookieAuth
+                    ? "cookie-route" : "no-oauth")
+                + " oauth=\(OAuth.isLoggedIn)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
             return []
         }
         var lines: [String] = []
@@ -7397,13 +7533,13 @@ struct MusicAPI {
                     lines.append(
                         "tab[\(index)] \(tab.browseID)"
                         + " error="
-                        + "\(error.localizedDescription)")
+                        + "\(Self.diagError(error))")
                 }
             }
         } catch {
             lines.append(
                 "FEmusic_library_corpus_artists: error="
-                + "\(error.localizedDescription)")
+                + "\(Self.diagError(error))")
         }
         // ② 登録チャンネルから公式アーティストだけ
         do {
@@ -7445,7 +7581,7 @@ struct MusicAPI {
         } catch {
             lines.append(
                 "FEchannels: error="
-                + "\(error.localizedDescription)")
+                + "\(Self.diagError(error))")
         }
         return finish([])
     }
@@ -7528,26 +7664,23 @@ struct MusicAPI {
         }
     }
 
-    /// プレイリストの曲一覧。取得失敗時は nil（曲が1件も
-    /// 取れない空と区別する）。ライブラリの非表示判定用に
-    /// ゲスト再試行はせず、Cookie認証の結果だけを使う
-    /// （無効Cookieでゲスト取得になると非公開プレイリスト
-    /// が空に見えて誤って非表示になるため）。
+    /// プレイリストの曲一覧（WEB_REMIX）。取得失敗時は
+    /// nil（曲が1件も取れない空と区別する）。Music形式
+    /// だけを拾うため通常動画だけのプレイリストは空に
+    /// なる。Cookie認証が付く場合は認証付き、付かない
+    /// 場合（デバイスコードのみ・SAPISID無し等）は
+    /// ゲスト取得になり、非公開プレイリストが空に見えて
+    /// 非表示になる可能性がある。認証付きで失敗しても
+    /// ゲスト再試行はしない（performPost直呼びのため）。
     /// 初回ページで曲が取れずcontinuationだけある形では、
     /// 続きを辿ってから空判定する（初回分だけで「曲なし」
     /// と決めて表示すべきプレイリストを隠さないため）。
     /// 続きの取得に失敗した場合や上限まで辿っても続きが
-    /// 残る場合は、空と断定せず nil を返す。
-    /// Cookie認証が実際に付かない場合（SAPISID無し等）は
-    /// ゲスト取得になって非公開分が空に見えるため、
-    /// 取得自体をせず nil（不明）を返す。本体の棚自体が
-    /// 見つからない応答（ログイン誘導・形式不一致等）も
-    /// 空と断定せず nil を返す
+    /// 残る場合は、空と断定せず nil を返す。本体の棚
+    /// 自体が見つからない応答（ログイン誘導・形式不一致
+    /// 等）も空と断定せず nil を返す
     func tracksOptional(browseID: String)
         async -> (tracks: [MusicItem]?, reason: String) {
-        guard Auth.hasCookieAuth else {
-            return (nil, "unknown-no-cookie-auth")
-        }
         var body: [String: Any] = ["browseId": browseID]
         var seenTokens = Set<String>()
         for _ in 0..<5 {
@@ -7585,102 +7718,6 @@ struct MusicAPI {
             body = ["continuation": token]
         }
         return (nil, "unknown-continuation-limit")
-    }
-
-    /// デバイスコード（TV OAuth）のみログイン時の
-    /// プレイリスト中身確認。TVHTML5＋Bearerで
-    /// browseし、曲として拾える項目を返す。取得失敗・
-    /// 形式不明は nil（不明）で、曲なしとは断定しない。
-    /// 空と断定するのは、Music形式の本体棚が確認できる
-    /// 場合か、プレイリストのヘッダーとセクション一覧が
-    /// 確認できて件数表示も0／無しの場合だけにする
-    /// （認証失敗時のログイン誘導や形式不一致で、
-    /// 曲入りプレイリストまで消さないため）。続き
-    /// （continuation）があるのに初回分が空の形も、
-    /// 空と断定せず nil を返す。
-    /// 詳細表示（followContinuation=true）は続きを辿って
-    /// 全件取る（TV文脈の1ページは15件程度しか返らない
-    /// 実機報告2026-12-23）。曲なし判定は初回ページで
-    /// 確定させるため辿らない（判定の時間上限に掛かる）
-    func tvTracksOptional(
-        browseID: String,
-        followContinuation: Bool = true)
-        async -> (tracks: [MusicItem]?, reason: String) {
-        guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
-            return (nil, "unknown-no-tv-auth")
-        }
-        guard let json = try? await InnerTubeData()
-            .tvBrowse(browseID: browseID)
-        else { return (nil, "unknown-fetch") }
-        // プレイリスト詳細・曲なし判定ともMusic形式だけを
-        // 曲として扱い、通常動画だけのプレイリストは
-        // 空／非表示で一致させる
-        let tracks = Self.tvTrackItems(
-            in: json, allowVideoFallback: false)
-        if !followContinuation, !tracks.isEmpty {
-            return (tracks, "ok")
-        }
-        // 詳細は最大20ページ、曲なし判定も初回が空なら
-        // 最大5ページまで続きを辿る。初回空＋continuation
-        // ありを即「不明＝表示」にすると、通常動画だけの
-        // プレイリスト（Music形式0件・続きあり）が
-        // 消えない（実機報告2026-12-23）
-        let followed = await followTrackContinuation(
-            firstJSON: json,
-            maxPages: followContinuation ? 20 : 5,
-            extract: {
-                Self.tvTrackItems(
-                    in: $0, allowVideoFallback: false)
-            }
-        ) { token in
-            try? await InnerTubeData().tvBrowse(
-                browseID: browseID, continuation: token)
-        }
-        if followContinuation {
-            Settings.musicTracksDebug =
-                "route=TV pages=\(followed.pages)"
-                + " items=\(followed.items.count)"
-                + " exhausted=\(followed.exhausted)"
-        }
-        if !followed.items.isEmpty {
-            return (followed.items,
-                    "ok pages=\(followed.pages)")
-        }
-        if !followed.exhausted {
-            return (nil, "unknown-continuation"
-                + " pages=\(followed.pages)")
-        }
-        // 続きまで辿って空なら下の空判定へ進む
-        if Self.mainShelfContents(in: json) != nil {
-            return ([], "empty-shelf")
-        }
-        let bareID = browseID.hasPrefix("VL")
-            ? String(browseID.dropFirst(2)) : browseID
-        let renderers = ITParse.rendererCounts(in: json)
-        let rendererText = renderers.prefix(4)
-            .map { "\($0.key):\($0.value)" }
-            .joined(separator: ",")
-        // セクション一覧がありログイン誘導でなければ、
-        // ヘッダーが拾えなくても詳細（同じTV経路）では
-        // 空になる形として曲なし扱い（Cookie判定と同条件）
-        if Self.sectionListContents(in: json) != nil,
-           !renderers.contains(
-               where: { $0.key == "genericPromoRenderer" }),
-           ITParse.playlistHeader(in: json, id: bareID) == nil {
-            return ([], "empty-section[\(rendererText)]")
-        }
-        guard Self.sectionListContents(in: json) != nil,
-              let header = ITParse.playlistHeader(
-                in: json, id: bareID)
-        else {
-            return (nil, "unknown-no-header[\(rendererText)]")
-        }
-        // ヘッダーでプレイリスト自体が確認でき、続きも
-        // 無いのに曲が拾えない場合は、件数表示が0でなく
-        // ても詳細（同じTV経路・同じ解析）では空になる。
-        // 削除・非公開動画だけのプレイリストもここに入る
-        let count = header.videoCountText ?? "none"
-        return ([], "empty-header[count=\(count)]")
     }
 
     /// continuationを辿って曲一覧を統合する。初回応答を
@@ -7884,7 +7921,7 @@ struct MusicAPI {
     /// 全部の取得に失敗した場合は nil（空と区別し、既存の
     /// 棚を空で上書きしないため）
     func libraryShelves() async -> [MusicShelf]? {
-        guard Settings.hasCookies else {
+        guard Auth.hasCookieAuth else {
             // デバイスコード（TV OAuth）のみの場合、TV文脈で
             // Music用IDを叩いて「いいねした曲」と
             // 「登録アーティスト」を試す。取れなければ
@@ -7914,14 +7951,34 @@ struct MusicAPI {
         var shelves: [MusicShelf] = []
         var anySuccess = false
         for (title, browseID) in targets {
-            guard let json = try? await post(
-                "browse", body: ["browseId": browseID])
-            else { continue }
+            // いいねした曲／登録アーティストはCookie経路でも
+            // 失敗・空含め毎回記録する（TV経路の古い値や
+            // 前回の成功が今回の結果に見えないように）
+            let isLiked = browseID == "FEmusic_liked_videos"
+            let isArtists = browseID
+                == "FEmusic_library_corpus_track_artists"
+            let json: [String: Any]
+            do {
+                json = try await post(
+                    "browse", body: ["browseId": browseID])
+            } catch {
+                let line = "route=WEB_REMIX stage=shelf"
+                    + " cookieAuth=true items=0"
+                    + " error=\(Self.diagError(error))"
+                if isLiked {
+                    Settings.musicLikedDebug = line
+                } else if isArtists {
+                    Settings.musicArtistsDebug = line
+                }
+                continue
+            }
             anySuccess = true
             // 本体の棚だけを見る（おすすめ棚等の混入防止）。
             // 棚が見つからない形式（グリッド等）だけ全体から拾う
             var items: [MusicItem] = []
+            var shelfFound = false
             if let contents = Self.mainShelfContents(in: json) {
+                shelfFound = true
                 items = Self.shelfItems(contents)
             } else {
                 var seen = Set<String>()
@@ -7932,6 +7989,17 @@ struct MusicAPI {
                         seen.insert(item.id)
                         items.append(item)
                     }
+                }
+            }
+            if isLiked || isArtists {
+                let line = "route=WEB_REMIX stage=shelf"
+                    + " cookieAuth=true"
+                    + " items=\(items.count)"
+                    + " shelfFound=\(shelfFound)"
+                if isLiked {
+                    Settings.musicLikedDebug = line
+                } else {
+                    Settings.musicArtistsDebug = line
                 }
             }
             if !items.isEmpty {
@@ -7956,7 +8024,7 @@ struct MusicAPI {
         // post()は認証失敗時にゲストで再試行するため、
         // 空の一覧が返って「消えた」と誤判定しかねない。
         // 確認用は認証付きで直接取り、失敗はnilにする
-        guard Settings.hasCookies,
+        guard Auth.hasCookieAuth,
               let json = try? await performPost(
                 "browse",
                 body: ["browseId": "FEmusic_liked_videos"],
@@ -7980,7 +8048,7 @@ struct MusicAPI {
     }
 
     func rate(videoID: String, liked: Bool) async -> Bool {
-        guard Settings.hasCookies else { return false }
+        guard Auth.hasCookieAuth else { return false }
         let endpoint = liked ? "like/like" : "like/removelike"
         guard let json = try? await performPost(
             endpoint, body: ["target": ["videoId": videoID]],
@@ -8002,7 +8070,7 @@ struct MusicAPI {
     func removeFromPlaylist(playlistID: String,
                             videoID: String,
                             setVideoID: String?) async -> Bool {
-        guard Settings.hasCookies else { return false }
+        guard Auth.hasCookieAuth else { return false }
         let action: [String: Any]
         if let setVideoID, !setVideoID.isEmpty {
             action = ["action": "ACTION_REMOVE_VIDEO",
@@ -8036,7 +8104,7 @@ struct MusicAPI {
         } catch let error as InnerTubeData.APIError {
             // 無効Cookie等で認証付きが弾かれたらゲストで再試行。
             // 個人向けにはならないがMusic自体は使える
-            guard Settings.hasCookies,
+            guard Auth.hasCookieAuth,
                   case .http = error else { throw error }
             return try await performPost(endpoint, body: body,
                                          authenticated: false)

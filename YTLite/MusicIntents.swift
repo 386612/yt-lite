@@ -85,9 +85,25 @@ final class MusicShortcutCenter: ObservableObject {
     /// 再生中の曲がある時だけ再生／一時停止を切り替える。
     /// 曲が無ければfalse（呼び出し側で案内を出す）
     func togglePlayback() -> Bool {
-        guard let session, session.isMusicTrack,
-              session.currentVideo != nil else { return false }
+        guard let session else {
+            Diag.record(Diag.shortcut,
+                        "再生／一時停止: 失敗"
+                            + "（セッション未登録）")
+            return false
+        }
+        guard session.isMusicTrack,
+              session.currentVideo != nil else {
+            Diag.record(
+                Diag.shortcut,
+                "再生／一時停止: 失敗（Music再生中でない"
+                    + " isMusicTrack=\(session.isMusicTrack)"
+                    + " currentVideo="
+                    + (session.currentVideo == nil
+                       ? "無" : "有") + "）")
+            return false
+        }
         session.player.togglePlayPause()
+        Diag.record(Diag.shortcut, "再生／一時停止: 成功")
         return true
     }
 
@@ -178,6 +194,14 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 id: MusicPlaylistEntity.likedID,
                 title: "いいねした曲", countText: nil))
         }
+        if entities.count < identifiers.count {
+            Diag.record(
+                Diag.shortcut,
+                "プレイリスト解決不足: 要求\(identifiers.count)件"
+                    + " 解決\(entities.count)件"
+                    + "（保存済みショートカットの対象が"
+                    + "一覧に無い可能性）")
+        }
         return entities
     }
 
@@ -216,7 +240,16 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 id: MusicPlaylistEntity.likedID,
                 title: "いいねした曲", countText: nil))
         }
-        let playlists = (await InnerTubeData().myPlaylists()) ?? []
+        let fetched = await InnerTubeData().myPlaylists()
+        if fetched == nil {
+            Diag.record(
+                Diag.shortcut,
+                "プレイリスト一覧取得失敗"
+                    + "（オフライン／いいねした曲のみ候補"
+                    + " cached=\(cachedCount)"
+                    + " loggedIn=\(Settings.isLoggedIn)）")
+        }
+        let playlists = fetched ?? []
         entities += playlists.map {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)
@@ -265,16 +298,47 @@ struct PlayPlaylistIntent: AudioPlaybackIntent {
         let id = playlist.id
         let shuffleValue = shuffle
         let openAppValue = openApp
-        await MainActor.run {
+        // プレイリストID・名前は含めず種別だけ残す
+        let kind = id == MusicPlaylistEntity.offlineID
+            ? "オフライン"
+            : id == MusicPlaylistEntity.likedID
+                ? "いいねした曲" : "通常プレイリスト"
+        let hadPending = await MainActor.run {
+            let had = MusicShortcutCenter.shared.pending != nil
             MusicShortcutCenter.shared.enqueue(
                 .playPlaylist(id: id, shuffle: shuffleValue,
                               opensMusic: openAppValue))
+            return had
         }
         if openAppValue {
-            await bringAppToForeground()
+            let foreground = await bringAppToForeground()
+            Diag.record(
+                Diag.shortcut,
+                "プレイリスト再生[\(kind)]: enqueue済み"
+                    + " shuffle=\(shuffleValue)"
+                    + " 未消費コマンド上書き=\(hadPending)"
+                    + " 前面化=\(foreground)"
+                    + "（再生開始は画面側）")
         } else {
             await MusicShortcutCenter.shared
                 .waitForMusicPlaybackStart()
+            let playing = await MainActor.run {
+                guard let session =
+                    MusicShortcutCenter.shared.session
+                else { return false }
+                return session.isMusicTrack
+                    && session.player.isPlaying
+            }
+            Diag.record(
+                Diag.shortcut,
+                "プレイリスト再生[\(kind)]: "
+                    + (playing
+                       ? "再生開始を確認"
+                       : "約10秒待っても再生開始せず"
+                           + "（曲取得失敗／未消費／"
+                           + "プロセス停止の可能性）")
+                    + " shuffle=\(shuffleValue)"
+                    + " 未消費コマンド上書き=\(hadPending)")
         }
         return .result()
     }
@@ -284,12 +348,25 @@ struct PlayPlaylistIntent: AudioPlaybackIntent {
     /// （再生自体は裏で始まり、次にアプリを開いた時に
     /// RootViewがMusic画面へ切り替える）。前面化が
     /// 拒否されても再生は続けるため、失敗は握り潰す
-    private func bringAppToForeground() async {
+    /// 前面化の結果（診断用文字列）。失敗しても再生は続ける
+    private func bringAppToForeground() async -> String {
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *),
-           systemContext.currentMode.canContinueInForeground {
-            try? await continueInForeground(alwaysConfirm: false)
+        if #available(iOS 26.0, *) {
+            guard systemContext.currentMode
+                .canContinueInForeground
+            else { return "不可（モード）" }
+            do {
+                try await continueInForeground(
+                    alwaysConfirm: false)
+                return "成功"
+            } catch {
+                let nsError = error as NSError
+                return "失敗 \(nsError.domain) \(nsError.code)"
+            }
         }
+        return "iOS 26未満のため手段なし"
+        #else
+        return "旧コンパイラのため手段なし"
         #endif
     }
 }
@@ -335,9 +412,16 @@ struct NextMusicTrackIntent: AudioPlaybackIntent {
         "再生中のキューで次の曲へ進みます。オフライン時はキャッシュ済みの曲だけに進みます。")
 
     func perform() async throws -> some IntentResult {
-        await MainActor.run {
+        let hadPending = await MainActor.run {
+            let had = MusicShortcutCenter.shared.pending != nil
             MusicShortcutCenter.shared.enqueue(.nextTrack)
+            return had
         }
+        Diag.record(
+            Diag.shortcut,
+            "次の曲: enqueue済み"
+                + " 未消費コマンド上書き=\(hadPending)"
+                + "（実際の切替は画面側の消費待ち）")
         return .result()
     }
 }
@@ -357,9 +441,16 @@ struct PreviousMusicTrackIntent: AudioPlaybackIntent {
         "再生中のキューで前の曲へ戻ります。オフライン時はキャッシュ済みの曲だけに戻ります。")
 
     func perform() async throws -> some IntentResult {
-        await MainActor.run {
+        let hadPending = await MainActor.run {
+            let had = MusicShortcutCenter.shared.pending != nil
             MusicShortcutCenter.shared.enqueue(.previousTrack)
+            return had
         }
+        Diag.record(
+            Diag.shortcut,
+            "前の曲: enqueue済み"
+                + " 未消費コマンド上書き=\(hadPending)"
+                + "（実際の切替は画面側の消費待ち）")
         return .result()
     }
 }

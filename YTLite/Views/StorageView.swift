@@ -137,37 +137,59 @@ enum StorageScanner {
         return total
     }
 
-    /// ディレクトリの中身だけ消す（フォルダ自体は残す）
-    static func clearContents(of url: URL?) {
-        guard let url,
-              let names = try? FileManager.default
-                  .contentsOfDirectory(atPath: url.path) else { return }
-        for name in names {
-            try? FileManager.default.removeItem(
-                at: url.appendingPathComponent(name))
+    /// ディレクトリの中身だけ消す（フォルダ自体は残す）。
+    /// 失敗は「domain code」の列で返す（ファイル名は
+    /// 含めない。呼び出し側で診断・画面表示に使う）
+    static func clearContents(of url: URL?) -> [String] {
+        guard let url else { return ["対象フォルダ不明"] }
+        let names: [String]
+        do {
+            names = try FileManager.default
+                .contentsOfDirectory(atPath: url.path)
+        } catch {
+            let nsError = error as NSError
+            return ["一覧取得失敗 \(nsError.domain) \(nsError.code)"]
         }
+        var failures: [String] = []
+        for name in names {
+            do {
+                try FileManager.default.removeItem(
+                    at: url.appendingPathComponent(name))
+            } catch {
+                let nsError = error as NSError
+                failures.append(
+                    "\(nsError.domain) \(nsError.code)")
+            }
+        }
+        return failures
     }
 
     // MARK: 削除操作（画面側は完了後に再計測する）
 
-    static func clearCacheFolder() async {
+    static func clearCacheFolder() async -> [String] {
         URLCache.shared.removeAllCachedResponses()
-        await Task.detached(priority: .utility) {
+        return await Task.detached(priority: .utility) {
             StorageScanner.clearContents(of: StorageScanner.cachesURL)
         }.value
     }
 
-    static func clearCacheEntry(_ name: String) async {
+    static func clearCacheEntry(_ name: String) async -> [String] {
         URLCache.shared.removeAllCachedResponses()
-        await Task.detached(priority: .utility) {
-            if let url = StorageScanner.cachesURL?
-                .appendingPathComponent(name) {
-                try? FileManager.default.removeItem(at: url)
+        return await Task.detached(priority: .utility) {
+            guard let url = StorageScanner.cachesURL?
+                .appendingPathComponent(name)
+            else { return ["対象フォルダ不明"] }
+            do {
+                try FileManager.default.removeItem(at: url)
+                return []
+            } catch {
+                let nsError = error as NSError
+                return ["\(nsError.domain) \(nsError.code)"]
             }
         }.value
     }
 
-    static func clearTemporary() async {
+    static func clearTemporary() async -> [String] {
         await Task.detached(priority: .utility) {
             StorageScanner.clearContents(
                 of: FileManager.default.temporaryDirectory)
@@ -292,6 +314,35 @@ private func storageDivider() -> some View {
     Divider().overlay(YTColor.divider)
 }
 
+/// 削除・永続化の失敗を画面にも出す（従来はlastErrorが
+/// どこにも表示されず無言だった）
+private func storageErrorBanner(_ message: String) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+        Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundColor(.red)
+        Text(message)
+            .font(.caption)
+            .foregroundColor(YTColor.primaryText)
+            .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+    }
+    .padding(12)
+    .background(Color.red.opacity(0.12),
+                in: RoundedRectangle(cornerRadius: 12,
+                                     style: .continuous))
+}
+
+/// UserDefaultsへ永続化された記録の件数（JSON配列）。
+/// ストア側persistのエンコード失敗は古い記録が残る形に
+/// なるため、メモリ上の件数と照合して検出する
+private func persistedRecordCount(key: String) -> Int? {
+    guard let data = UserDefaults.standard.data(forKey: key),
+          let array = try? JSONSerialization
+              .jsonObject(with: data) as? [Any]
+    else { return nil }
+    return array.count
+}
+
 private func deleteButton(disabled: Bool,
                           action: @escaping () -> Void) -> some View {
     Button(role: .destructive, action: action) {
@@ -317,6 +368,7 @@ struct StorageManagementView: View {
     @State private var busy = false
     @State private var confirm: ConfirmAction?
     @State private var info: StorageInfo?
+    @State private var deleteError: String?
 
     private enum ConfirmAction: Identifiable {
         case allCaches, allMusicCache
@@ -343,6 +395,9 @@ struct StorageManagementView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
+                if let deleteError {
+                    storageErrorBanner(deleteError)
+                }
                 totalSection
                 breakdownSection
                 appDataSection
@@ -715,9 +770,31 @@ struct StorageManagementView: View {
     }
 
     private func perform(_ action: ConfirmAction) {
+        deleteError = nil
         switch action {
         case .allMusicCache:
             musicCache.deleteAll()
+            var problems: [String] = []
+            if !musicCache.items.isEmpty {
+                problems.append(
+                    "Musicキャッシュ全削除後も"
+                        + "\(musicCache.items.count)曲残存"
+                        + " lastError="
+                        + (musicCache.lastError ?? "なし"))
+            }
+            let persisted = persistedRecordCount(
+                key: "ytlite.musicCache.items")
+            if persisted != musicCache.items.count {
+                problems.append(
+                    "Musicキャッシュ記録の永続化不整合"
+                        + "（メモリ\(musicCache.items.count)件"
+                        + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+            }
+            if !problems.isEmpty {
+                let message = problems.joined(separator: "／")
+                deleteError = message
+                Diag.record(Diag.storage, message)
+            }
             Task { await measure() }
         case .allCaches:
             busy = true
@@ -729,18 +806,46 @@ struct StorageManagementView: View {
             AvatarStore.shared.clearAll()
             DeArrowStore.shared.clearAll()
             URLCache.shared.removeAllCachedResponses()
+            // 永続記録が消えたか直後に照合する
+            // （遅延永続化が後から書き戻す分と区別するため）
+            let remainingKeys = [
+                "ytlite.dearrow", "ytlite.avatarURLs",
+                "ytlite.videoChannelIDs",
+                "ytlite.videoChannelTitles",
+            ].filter {
+                UserDefaults.standard.object(forKey: $0) != nil
+            }
             Task {
                 await StorageScanner.clearWebCache()
-                await Task.detached(priority: .utility) {
+                let failures = await Task.detached(
+                    priority: .utility) {
                     StorageScanner.clearContents(
                         of: StorageScanner.cachesURL)
-                    StorageScanner.clearContents(
-                        of: FileManager.default.temporaryDirectory)
+                        + StorageScanner.clearContents(
+                            of: FileManager.default
+                                .temporaryDirectory)
                 }.value
                 // WebKit等は反映が遅れるため少し待って再計測
                 try? await Task.sleep(nanoseconds: 600_000_000)
                 await measure()
                 busy = false
+                var problems: [String] = []
+                if !failures.isEmpty {
+                    problems.append(
+                        "キャッシュ削除失敗\(failures.count)件"
+                            + "（\(failures.prefix(3).joined(separator: ", "))）")
+                }
+                if !remainingKeys.isEmpty {
+                    problems.append(
+                        "アプリ内データ記録が削除後も残存: "
+                            + remainingKeys.joined(separator: ", "))
+                }
+                if !problems.isEmpty {
+                    let message = problems
+                        .joined(separator: "／")
+                    deleteError = message
+                    Diag.record(Diag.storage, message)
+                }
             }
         }
     }
@@ -751,10 +856,14 @@ struct StorageManagementView: View {
 private struct DownloadsListView: View {
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var confirmDeleteAll = false
+    @State private var deleteError: String?
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
+                if let deleteError {
+                    storageErrorBanner(deleteError)
+                }
                 if downloads.items.isEmpty {
                     Text(verbatim: L("ダウンロードした動画はありません"))
                         .foregroundColor(YTColor.secondaryText)
@@ -783,6 +892,11 @@ private struct DownloadsListView: View {
                                     .foregroundColor(YTColor.secondaryText)
                                 deleteButton(disabled: false) {
                                     downloads.delete(item)
+                                    checkDeleteResult(
+                                        stillPresent: downloads
+                                            .items.contains {
+                                                $0.id == item.id
+                                            })
                                 }
                             }
                             .padding(.vertical, 10)
@@ -811,11 +925,41 @@ private struct DownloadsListView: View {
                             titleVisibility: .visible) {
             Button(L("削除"), role: .destructive) {
                 downloads.deleteAll()
+                checkDeleteResult(
+                    stillPresent: !downloads.items.isEmpty)
             }
             Button(L("キャンセル"), role: .cancel) {}
         } message: {
             Text(verbatim: L("保存済みの動画ファイルがすべて消えます。"))
         }
+    }
+
+    /// 削除失敗（lastError）と記録の永続化不整合を
+    /// 画面と診断へ出す。タイトル・IDは含めない
+    private func checkDeleteResult(stillPresent: Bool) {
+        var problems: [String] = []
+        if stillPresent {
+            problems.append(
+                "ダウンロード削除後も"
+                    + "\(downloads.items.count)件残存"
+                    + " lastError="
+                    + (downloads.lastError ?? "なし"))
+        }
+        let persisted = persistedRecordCount(
+            key: "ytlite.downloads")
+        if persisted != downloads.items.count {
+            problems.append(
+                "ダウンロード記録の永続化不整合"
+                    + "（メモリ\(downloads.items.count)件"
+                    + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+        }
+        guard !problems.isEmpty else {
+            deleteError = nil
+            return
+        }
+        let message = problems.joined(separator: "／")
+        deleteError = message
+        Diag.record(Diag.storage, message)
     }
 }
 
@@ -825,10 +969,14 @@ private struct CacheDetailView: View {
     @State private var snapshot: StorageSnapshot?
     @State private var busy = false
     @State private var info: StorageInfo?
+    @State private var deleteError: String?
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
+                if let deleteError {
+                    storageErrorBanner(deleteError)
+                }
                 StorageCard(title: L("キャッシュ")) {
                     info = StorageInfo(
                         title: L("キャッシュ"),
@@ -897,13 +1045,23 @@ private struct CacheDetailView: View {
         snapshot = await StorageScanner.scan()
     }
 
-    private func run(_ operation: @escaping () async -> Void) {
+    private func run(
+        _ operation: @escaping () async -> [String]) {
         busy = true
+        deleteError = nil
         Task {
-            await operation()
+            let failures = await operation()
             try? await Task.sleep(nanoseconds: 600_000_000)
             await measure()
             busy = false
+            if !failures.isEmpty {
+                let message = "キャッシュ削除失敗"
+                    + "\(failures.count)件（"
+                    + failures.prefix(3)
+                        .joined(separator: ", ") + "）"
+                deleteError = message
+                Diag.record(Diag.storage, message)
+            }
         }
     }
 }
@@ -1049,12 +1207,16 @@ private enum AppDataKind: CaseIterable {
 private struct AppDataDetailView: View {
     @State private var confirmHistory = false
     @State private var info: StorageInfo?
+    @State private var deleteError: String?
     /// 削除後に容量表示を計算し直すためのトリガー
     @State private var refresh = 0
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 20) {
+                if let deleteError {
+                    storageErrorBanner(deleteError)
+                }
                 StorageCard(title: L("アプリ内データ")) {
                     info = StorageInfo(
                         title: L("アプリ内データ"),
@@ -1076,6 +1238,7 @@ private struct AppDataDetailView: View {
                                     confirmHistory = true
                                 } else {
                                     kind.clear()
+                                    checkCleared(kind)
                                     refresh += 1
                                 }
                             }
@@ -1098,6 +1261,7 @@ private struct AppDataDetailView: View {
                             titleVisibility: .visible) {
             Button(L("削除"), role: .destructive) {
                 AppDataKind.history.clear()
+                checkCleared(.history)
                 refresh += 1
             }
             Button(L("キャンセル"), role: .cancel) {}
@@ -1105,15 +1269,44 @@ private struct AppDataDetailView: View {
             Text(verbatim: L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"))
         }
     }
+
+    /// 削除後に記録キーが残っていないか照合する。
+    /// 空配列を書き戻す種類（履歴・検索・視聴済み）は
+    /// キーが残るのが正常なため対象外
+    private func checkCleared(_ kind: AppDataKind) {
+        guard kind == .avatar || kind == .dearrow
+                || kind == .feed else {
+            deleteError = nil
+            return
+        }
+        let remaining = kind.keys.filter {
+            UserDefaults.standard.object(forKey: $0) != nil
+        }
+        guard !remaining.isEmpty else {
+            deleteError = nil
+            return
+        }
+        let message = "アプリ内データ削除後も記録が残存: "
+            + remaining.joined(separator: ", ")
+        deleteError = message
+        Diag.record(Diag.storage, message)
+    }
 }
 
 // MARK: - Musicキャッシュ曲一覧（別ページ）
 
 struct MusicCacheListView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
+    @State private var deleteError: String?
 
     var body: some View {
         List {
+            if let deleteError {
+                Section {
+                    storageErrorBanner(deleteError)
+                        .listRowBackground(Color.clear)
+                }
+            }
             Section {
                 ForEach(musicCache.items) { item in
                     HStack(spacing: 12) {
@@ -1134,6 +1327,9 @@ struct MusicCacheListView: View {
                     .swipeActions(edge: .trailing) {
                         Button(L("削除"), role: .destructive) {
                             musicCache.delete(item)
+                            checkDeleteResult(
+                                stillPresent: musicCache.items
+                                    .contains { $0.id == item.id })
                         }
                         .tint(.red)
                     }
@@ -1154,6 +1350,33 @@ struct MusicCacheListView: View {
                     .foregroundColor(YTColor.secondaryText)
             }
         }
+    }
+
+    /// 削除失敗（lastError）と記録の永続化不整合を
+    /// 画面と診断へ出す。曲名・IDは含めない
+    private func checkDeleteResult(stillPresent: Bool) {
+        var problems: [String] = []
+        if stillPresent {
+            problems.append(
+                "Musicキャッシュ削除後も残存"
+                    + "（再生中の曲の可能性） lastError="
+                    + (musicCache.lastError ?? "なし"))
+        }
+        let persisted = persistedRecordCount(
+            key: "ytlite.musicCache.items")
+        if persisted != musicCache.items.count {
+            problems.append(
+                "Musicキャッシュ記録の永続化不整合"
+                    + "（メモリ\(musicCache.items.count)件"
+                    + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+        }
+        guard !problems.isEmpty else {
+            deleteError = nil
+            return
+        }
+        let message = problems.joined(separator: "／")
+        deleteError = message
+        Diag.record(Diag.storage, message)
     }
 
     private func subtitle(_ item: MusicCacheStore.Item) -> String {
@@ -1178,6 +1401,7 @@ private struct CacheExcludedPlaylistsView: View {
     @State private var playlists: [PlaylistItem] =
         LinkedPlaylists.all()
     @State private var isLoading = true
+    @State private var saveError: String?
 
     private struct Row: Identifiable {
         var browseID: String
@@ -1217,6 +1441,12 @@ private struct CacheExcludedPlaylistsView: View {
 
     var body: some View {
         List {
+            if let saveError {
+                Section {
+                    storageErrorBanner(saveError)
+                        .listRowBackground(Color.clear)
+                }
+            }
             Section {
                 ForEach(rows) { row in
                     Toggle(isOn: Binding(
@@ -1227,6 +1457,25 @@ private struct CacheExcludedPlaylistsView: View {
                         set: {
                             musicCache.setCacheExcluded(
                                 $0, browseID: row.browseID)
+                            // 永続化照合（プレイリストIDは
+                            // 含めず件数だけ）
+                            let saved = UserDefaults.standard
+                                .stringArray(
+                                    forKey: "ytlite.musicCache"
+                                        + ".excludedPlaylists")?
+                                .count
+                            if saved != musicCache
+                                .cacheExcludedPlaylistIDs.count {
+                                let message =
+                                    "保存しないプレイリスト指定の"
+                                    + "永続化不整合（メモリ"
+                                    + "\(musicCache.cacheExcludedPlaylistIDs.count)件"
+                                    + " 保存\(saved.map(String.init) ?? "読取不可")件）"
+                                saveError = message
+                                Diag.record(Diag.storage, message)
+                            } else {
+                                saveError = nil
+                            }
                         })) {
                         HStack(spacing: 12) {
                             if row.isLiked {

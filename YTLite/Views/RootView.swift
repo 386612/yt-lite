@@ -94,7 +94,7 @@ struct RootView: View {
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
     private var accountAvatarURLString = ""
-    /// 通信量HUD（設定→その他→診断）。最前面に重ねる
+    /// 通信量HUD（設定→診断）。最前面に重ねる
     @AppStorage(Settings.trafficHUDEnabledKey)
     private var trafficHUDEnabled = false
     /// システムタブバー用に円形へ切り抜いたアカウント画像。

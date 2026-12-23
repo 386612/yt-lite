@@ -199,6 +199,10 @@ final class DownloadManager: ObservableObject {
         guard cooldown == 0 else {
             lastError = Lf("bot判定のため、あと%@分間", "\(cooldown)")
                 + L("ダウンロードできません。")
+            Diag.record(
+                Diag.download,
+                "結果=候補取得不可 理由=クールダウン"
+                    + " 残り約\(cooldown)分")
             return nil
         }
         let preferHigh = Settings.downloadQuality == "high"
@@ -217,8 +221,18 @@ final class DownloadManager: ObservableObject {
             lastError = fetched.botStopped
                 ? L("bot判定のため、他の候補は試していません。")
                 : L("ダウンロード可能な形式が見つかりませんでした。")
+            Diag.record(
+                Diag.download,
+                "結果=候補なし botStopped=\(fetched.botStopped)"
+                    + " 候補取得=[\(InnerTube.lastDownloadAttemptDiag)]")
             return nil
         }
+        Diag.record(
+            Diag.download,
+            "確認表示用候補取得: 候補数=\(candidates.count)"
+                + " adaptive=\(adaptive != nil)"
+                + " botStopped=\(fetched.botStopped)"
+                + " 候補取得=[\(InnerTube.lastDownloadAttemptDiag)]")
         return Plan(
             videoID: video.id,
             candidates: candidates,
@@ -251,16 +265,34 @@ final class DownloadManager: ObservableObject {
         if let currentPlan = plan, currentPlan.isStale {
             plan = nil
         }
+        // 取得・検証・合成の段階（診断用。タイトル・
+        // 動画ID・URL・トークン値は含めない）
+        var diagLines: [String] = []
+        func recordDownloadDiag(result: String) {
+            Diag.record(
+                Diag.download,
+                "結果=\(result)"
+                    + (diagLines.isEmpty
+                        ? ""
+                        : " 詳細=[\(diagLines.joined(separator: " / "))]")
+                    + " 候補取得=[\(InnerTube.lastDownloadAttemptDiag)]")
+        }
         if let plan {
             // 空き容量は確認時点の値でなく今の値で見る
             let free = freeBytes()
             if let required = plan.requiredBytes, let free,
                required > free {
                 lastError = L("空き容量が不足しているため保存できません。")
+                diagLines.append(
+                    "空き容量不足 required=\(required)"
+                        + " free=\(free)")
+                recordDownloadDiag(result: "失敗")
                 return
             }
             if !plan.hasEnoughSpace {
                 lastError = L("空き容量が不足しているため保存できません。")
+                diagLines.append("空き容量不足（確認時点判定）")
+                recordDownloadDiag(result: "失敗")
                 return
             }
         }
@@ -268,6 +300,11 @@ final class DownloadManager: ObservableObject {
         let fileName = "\(video.id).mp4"
         let destination = directory.appendingPathComponent(fileName)
         var lastStatus: Int? = nil
+        // 実因を表す最終エラー文。取得自体はHTTP 206で
+        // 成功しても検証／合成で落ちた場合に、表示が
+        // 「HTTP 206」になって実因が隠れる問題への対策で、
+        // 検証・合成等の実因をHTTP表示より優先する
+        var lastFailureMessage: String? = nil
         var saved = false
 
         // プログレッシブ候補を順に試す。以前は1本目（WEB Cookie候補）が
@@ -283,8 +320,15 @@ final class DownloadManager: ObservableObject {
             candidates = fetched.candidates
             botStopped = fetched.botStopped
         }
-        for candidate in candidates {
-            guard isCurrent() else { return }
+        for (candidateIndex, candidate) in
+            candidates.enumerated() {
+            guard isCurrent() else {
+                diagLines.append("中断（削除等）")
+                recordDownloadDiag(result: "中断")
+                return
+            }
+            let summary =
+                InnerTube.downloadCandidateSummary(candidate)
             let result = await fetchFile(
                 candidate, to: destination,
                 expectedDuration: video.durationSeconds.map {
@@ -292,16 +336,39 @@ final class DownloadManager: ObservableObject {
                 },
                 isCurrent: isCurrent)
             if let status = result.status { lastStatus = status }
+            if !result.ok {
+                diagLines.append(
+                    "候補\(candidateIndex + 1)取得失敗 [\(summary)]"
+                        + " \(result.detail)")
+                if result.status == nil
+                    || (result.status ?? 0) < 400 {
+                    // HTTPエラーでない取得失敗は実因として
+                    // 表示を優先する（206等の成功ステータスで
+                    // 上書きしない）
+                    lastFailureMessage =
+                        L("ダウンロードに失敗しました。")
+                }
+                continue
+            }
             // 部分取得・エラーページを掴んでいないか、
             // 映像として読めるか確かめてから成功とする
-            if result.ok,
-               await Self.isPlayableVideoFile(destination) {
+            let verification =
+                await Self.isPlayableVideoFile(destination)
+            if verification.ok {
+                diagLines.append(
+                    "候補\(candidateIndex + 1)取得成功 [\(summary)]"
+                        + " \(result.detail)"
+                        + " 検証=成功 \(verification.detail)")
                 saved = true
                 break
             }
-            if result.ok {
-                try? FileManager.default.removeItem(at: destination)
-            }
+            diagLines.append(
+                "候補\(candidateIndex + 1)検証失敗 [\(summary)]"
+                    + " \(result.detail)"
+                    + " 検証=失敗 \(verification.detail)")
+            lastFailureMessage =
+                L("ダウンロードしたファイルを再生できませんでした（検証失敗）。")
+            try? FileManager.default.removeItem(at: destination)
         }
 
         // 全滅したらVISIONOSの映像+音声を別々に取って合成する。
@@ -316,6 +383,10 @@ final class DownloadManager: ObservableObject {
            let estimated = adaptive.estimatedBytes,
            let free = freeBytes(), estimated * 2 > free {
             lastError = L("空き容量が不足しているため保存できません。")
+            diagLines.append(
+                "合成用空き容量不足 estimated=\(estimated)"
+                    + " free=\(free)")
+            recordDownloadDiag(result: "失敗")
             return
         }
         if !saved, let adaptive, isCurrent() {
@@ -332,29 +403,72 @@ final class DownloadManager: ObservableObject {
                 adaptive.video, to: videoTemp,
                 expectedDuration: duration, isCurrent: isCurrent)
             if let status = videoResult.status { lastStatus = status }
+            diagLines.append(
+                "合成映像取得=\(videoResult.ok ? "成功" : "失敗")"
+                    + " [\(InnerTube.downloadCandidateSummary(adaptive.video))]"
+                    + " \(videoResult.detail)")
+            if !videoResult.ok,
+               videoResult.status == nil
+                   || (videoResult.status ?? 0) < 400 {
+                lastFailureMessage =
+                    L("ダウンロードに失敗しました。")
+            }
             if videoResult.ok, isCurrent() {
                 let audioResult = await fetchFile(
                     adaptive.audio, to: audioTemp,
                     expectedDuration: duration,
                     isCurrent: isCurrent)
                 if let status = audioResult.status { lastStatus = status }
+                diagLines.append(
+                    "合成音声取得=\(audioResult.ok ? "成功" : "失敗")"
+                        + " [\(InnerTube.downloadCandidateSummary(adaptive.audio))]"
+                        + " \(audioResult.detail)")
+                if !audioResult.ok,
+                   audioResult.status == nil
+                       || (audioResult.status ?? 0) < 400 {
+                    lastFailureMessage =
+                        L("ダウンロードに失敗しました。")
+                }
                 if audioResult.ok, isCurrent() {
-                    saved = await mux(videoURL: videoTemp,
-                                      audioURL: audioTemp,
-                                      destination: destination)
-                    if saved,
-                       !(await Self.isPlayableVideoFile(
-                           destination)) {
-                        try? FileManager.default
-                            .removeItem(at: destination)
-                        saved = false
+                    let muxResult = await mux(
+                        videoURL: videoTemp,
+                        audioURL: audioTemp,
+                        destination: destination)
+                    saved = muxResult.ok
+                    diagLines.append(
+                        "合成=\(muxResult.ok ? "成功" : "失敗")"
+                            + " \(muxResult.detail)")
+                    if !muxResult.ok {
+                        lastFailureMessage =
+                            L("映像と音声の合成に失敗しました。")
+                    }
+                    if saved {
+                        let verification = await Self
+                            .isPlayableVideoFile(destination)
+                        diagLines.append(
+                            "合成後検証="
+                                + "\(verification.ok ? "成功" : "失敗")"
+                                + " \(verification.detail)")
+                        if !verification.ok {
+                            try? FileManager.default
+                                .removeItem(at: destination)
+                            saved = false
+                            lastFailureMessage = L(
+                                "ダウンロードしたファイルを再生できませんでした（検証失敗）。")
+                        }
                     }
                 }
             }
         }
 
         guard saved else {
-            if let lastStatus {
+            // 実因（検証・合成・非HTTP取得失敗）を優先し、
+            // HTTP表示はエラー応答（400以上）の時だけ使う。
+            // 以前は検証失敗でも直近の成功ステータス
+            // 「HTTP 206」が表示されていた
+            if let lastFailureMessage {
+                lastError = lastFailureMessage
+            } else if let lastStatus, lastStatus >= 400 {
                 lastError = Lf("ダウンロードに失敗しました (HTTP %@)。", "\(lastStatus)")
             } else if botStopped {
                 lastError = L("bot判定のため、他の候補は試していません。")
@@ -363,13 +477,21 @@ final class DownloadManager: ObservableObject {
             } else {
                 lastError = L("ダウンロードに失敗しました。")
             }
+            diagLines.append(
+                "botStopped=\(botStopped)"
+                    + " 候補数=\(candidates.count)"
+                    + " adaptive=\(adaptive != nil)")
+            recordDownloadDiag(result: "失敗")
             return
         }
         // 取得中に削除・全削除されていたら復活させない
         guard isCurrent() else {
             try? FileManager.default.removeItem(at: destination)
+            diagLines.append("取得後に削除されていたため破棄")
+            recordDownloadDiag(result: "中断")
             return
         }
+        recordDownloadDiag(result: "成功")
         items.removeAll { $0.id == video.id }
         items.insert(Item(id: video.id, title: video.title,
                           channelTitle: video.channelTitle,
@@ -389,9 +511,34 @@ final class DownloadManager: ObservableObject {
         _ candidate: InnerTube.StreamCandidate,
         to destination: URL,
         expectedDuration: Double?,
-        isCurrent: () -> Bool) async -> (ok: Bool, status: Int?) {
-        let url = StreamProxyLoader.appendingPoToken(
+        isCurrent: () -> Bool)
+        async -> (ok: Bool, status: Int?, detail: String) {
+        var candidate = candidate
+        // 候補にpotが付いていない場合は取得前に発行完了を
+        // 待つ（Musicキャッシュと同じ共通経路）。pot無しでは
+        // 先頭約60秒分を超える範囲取得が403になる。
+        // pot初期状態と発行待ち結果は診断へ残す
+        var potWaitDetail: String
+        if candidate.gvsPoToken != nil {
+            potWaitDetail = "pot初期=有り"
+        } else if !Settings.poTokenEnabled {
+            potWaitDetail = "pot初期=無し（設定OFF）"
+        } else if !isCurrent() {
+            potWaitDetail = "pot初期=無し（中断のため発行せず）"
+        } else if let token = await InnerTube.gvsPoToken(
+                      context: candidate.gvsPoTokenContext,
+                      timeoutSeconds: 15, waiting: true) {
+            candidate.gvsPoToken = token
+            potWaitDetail = "pot初期=無し→発行待ち成功"
+        } else {
+            potWaitDetail = "pot初期=無し→発行待ち失敗"
+                + "（pot無しで取得）"
+        }
+        var url = StreamProxyLoader.appendingPoToken(
             candidate.url, token: candidate.gvsPoToken)
+        var freshRetried = false
+        var freshDetail = "発行し直し=なし"
+        var chunkHalvings = 0
         // 区切り幅。全体長と長さが分かれば約25秒分、
         // 分からなければ4MBから始めて403で半減する
         var chunkBytes: Int64 = 4 * 1024 * 1024
@@ -411,18 +558,46 @@ final class DownloadManager: ObservableObject {
             try? FileManager.default.removeItem(at: partialURL)
         }
         guard let handle = try? FileHandle(
-            forWritingTo: partialURL) else { return (false, nil) }
+            forWritingTo: partialURL) else {
+            return (false, nil,
+                    "理由=一時ファイルを開けない offset=0"
+                        + " total=不明"
+                        + " pot=\(candidate.gvsPoToken != nil)"
+                        + " potContext=\(candidate.gvsPoTokenContext)"
+                        + " \(potWaitDetail) \(freshDetail)")
+        }
         defer { try? handle.close() }
 
         var offset: Int64 = 0
         var totalBytes: Int64? = nil
         var lastStatus: Int? = nil
+        // 失敗・成功とも offset/total・pot有無と文脈・
+        // 発行し直し成否を診断へ残す（URL・トークン値は
+        // 含めない）
+        func detailText(reason: String) -> String {
+            "理由=\(reason) offset=\(offset)"
+                + " total=\(totalBytes.map { "\($0)" } ?? "不明")"
+                + " pot=\(candidate.gvsPoToken != nil)"
+                + " potContext=\(candidate.gvsPoTokenContext)"
+                + " \(potWaitDetail) \(freshDetail)"
+                + " chunk=\(chunkBytes)"
+                + " chunk半減=\(chunkHalvings)回"
+        }
+        func fail(reason: String, status: Int?)
+            -> (ok: Bool, status: Int?, detail: String) {
+            (false, status, detailText(reason: reason))
+        }
         while totalBytes == nil || offset < (totalBytes ?? 0) {
-            guard isCurrent() else { return (false, lastStatus) }
+            guard isCurrent() else {
+                return fail(reason: "中断（削除等）",
+                            status: lastStatus)
+            }
             // 推定容量不明でも空きが尽きる前に止める
             if let free = freeBytes(),
                free < chunkBytes + 10 * 1024 * 1024 {
-                return (false, lastStatus)
+                return fail(
+                    reason: "空き容量不足 free=\(free)",
+                    status: lastStatus)
             }
             let end = totalBytes.map {
                 min(offset + chunkBytes, $0) - 1
@@ -438,7 +613,10 @@ final class DownloadManager: ObservableObject {
                 (data, response) = try await AppNetwork.session
                     .data(for: request)
             } catch {
-                return (false, lastStatus)
+                return fail(
+                    reason: "通信エラー "
+                        + error.localizedDescription,
+                    status: lastStatus)
             }
             let http = response as? HTTPURLResponse
             let status = http?.statusCode
@@ -447,38 +625,104 @@ final class DownloadManager: ObservableObject {
                 // 区切りが大きすぎて403の場合は半減して
                 // 同じ位置から取り直す
                 chunkBytes = max(256 * 1024, chunkBytes / 2)
+                chunkHalvings += 1
                 continue
             }
+            if status == 403, !freshRetried, isCurrent() {
+                // 区切り下限でも403なら、古いpotが弾かれて
+                // いる可能性がある。キャッシュを捨てて発行
+                // し直し、違うトークンが取れた場合だけ
+                // 最初から1回取り直す（Musicキャッシュと
+                // 同じ受け皿）
+                freshRetried = true
+                if let token = await InnerTube.gvsPoToken(
+                    context: candidate.gvsPoTokenContext,
+                    timeoutSeconds: 30, fresh: true) {
+                    if token != candidate.gvsPoToken {
+                        freshDetail =
+                            "発行し直し=成功（別トークンで再取得）"
+                        candidate.gvsPoToken = token
+                        url = StreamProxyLoader.appendingPoToken(
+                            candidate.url, token: token)
+                        offset = 0
+                        totalBytes = nil
+                        do {
+                            try handle.truncate(atOffset: 0)
+                            try handle.seek(toOffset: 0)
+                        } catch {
+                            return fail(
+                                reason: "一時ファイル巻き戻し失敗 "
+                                    + error.localizedDescription,
+                                status: status)
+                        }
+                        continue
+                    }
+                    freshDetail =
+                        "発行し直し=同じトークンのため再取得せず"
+                } else {
+                    freshDetail = "発行し直し=失敗（トークン無し）"
+                }
+            }
             guard let status, status < 400 else {
-                return (false, status)
+                return fail(
+                    reason: status.map { "HTTPエラー \($0)" }
+                        ?? "HTTPステータス不明",
+                    status: status)
             }
             if status == 200 {
                 // Rangeが無視された。全体を1回で受け取れた
                 // 場合だけ成功とし、途中からの200は失敗
-                guard offset == 0 else { return (false, status) }
+                guard offset == 0 else {
+                    return fail(
+                        reason: "Range無視の200（途中から）",
+                        status: status)
+                }
                 let declared = http?.expectedContentLength ?? -1
                 guard declared > 0,
                       Int64(data.count) == declared else {
-                    return (false, status)
+                    return fail(
+                        reason: "200全体取得の長さ不一致"
+                            + " declared=\(declared)"
+                            + " data=\(data.count)",
+                        status: status)
                 }
                 totalBytes = declared
                 do { try handle.write(contentsOf: data) }
-                catch { return (false, status) }
+                catch {
+                    return fail(
+                        reason: "書き込み失敗 "
+                            + error.localizedDescription,
+                        status: status)
+                }
                 offset = declared
                 break
             }
+            let range = Self.parseContentRange(
+                http?.value(forHTTPHeaderField: "Content-Range"))
             guard status == 206,
-                  let range = Self.parseContentRange(
-                      http?.value(forHTTPHeaderField:
-                                      "Content-Range")),
+                  let range,
                   range.start == offset,
                   range.end >= range.start,
                   Int64(data.count) == range.end - range.start + 1
-            else { return (false, status) }
+            else {
+                let rangeText = range.map {
+                    "\($0.start)-\($0.end)/"
+                        + ($0.total.map { "\($0)" } ?? "*")
+                } ?? "無し/不正"
+                return fail(
+                    reason: "206検証失敗 status=\(status)"
+                        + " contentRange=\(rangeText)"
+                        + " data=\(data.count)",
+                    status: status)
+            }
             if let knownTotal = totalBytes,
                let rangeTotal = range.total,
                knownTotal != rangeTotal {
-                return (false, status)
+                return fail(
+                    reason: "Content-Range全体長が途中で変化"
+                        + " known=\(knownTotal)"
+                        + " rangeTotal=\(rangeTotal)",
+                    status: status)
             }
             if totalBytes == nil {
                 totalBytes = range.total
@@ -486,14 +730,25 @@ final class DownloadManager: ObservableObject {
             // 全体長が分からない応答では完全性を
             // 確認できないため成功にしない
             guard totalBytes != nil else {
-                return (false, status)
+                return fail(
+                    reason: "全体長不明"
+                        + "（Content-Rangeにtotal無し）",
+                    status: status)
             }
             do { try handle.write(contentsOf: data) }
-            catch { return (false, status) }
+            catch {
+                return fail(
+                    reason: "書き込み失敗 "
+                        + error.localizedDescription,
+                    status: status)
+            }
             offset = range.end + 1
         }
         guard let totalBytes, offset == totalBytes, totalBytes > 0
-        else { return (false, lastStatus) }
+        else {
+            return fail(reason: "取得完了検証失敗",
+                        status: lastStatus)
+        }
         // 期待サイズが分かっている場合は大きく外れた
         // 取得を成功にしない（contentLength由来は正確、
         // ビットレート概算でも通常は数%以内）
@@ -501,24 +756,44 @@ final class DownloadManager: ObservableObject {
            estimated > 0,
            abs(totalBytes - estimated) > max(1024 * 1024,
                                              estimated / 10) {
-            return (false, lastStatus)
+            return fail(
+                reason: "推定サイズと大きく不一致"
+                    + " estimated=\(estimated)",
+                status: lastStatus)
         }
         do {
             try handle.synchronize()
             try handle.close()
-        } catch { return (false, lastStatus) }
+        } catch {
+            return fail(
+                reason: "ファイル確定失敗 "
+                    + error.localizedDescription,
+                status: lastStatus)
+        }
         let size = (try? FileManager.default
             .attributesOfItem(atPath: partialURL.path)[.size]
             as? Int) ?? 0
-        guard Int64(size) == totalBytes, isCurrent() else {
-            return (false, lastStatus)
+        guard Int64(size) == totalBytes else {
+            return fail(
+                reason: "ファイルサイズ不一致 size=\(size)",
+                status: lastStatus)
+        }
+        guard isCurrent() else {
+            return fail(reason: "中断（削除等）",
+                        status: lastStatus)
         }
         do {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: partialURL,
                                              to: destination)
-        } catch { return (false, lastStatus) }
-        return (true, lastStatus)
+        } catch {
+            return fail(
+                reason: "ファイル移動失敗 "
+                    + error.localizedDescription,
+                status: lastStatus)
+        }
+        return (true, lastStatus,
+                detailText(reason: "取得成功"))
     }
 
     /// "bytes 0-1023/4096" 形式のContent-Rangeを読む
@@ -540,26 +815,82 @@ final class DownloadManager: ObservableObject {
         return (start, end, total)
     }
 
-    /// 保存したファイルが映像として読めるか
-    private static func isPlayableVideoFile(_ url: URL) async -> Bool {
+    /// 保存したファイルが映像として読めるか。
+    /// 失敗理由（映像トラック無し／長さ不正／読み込み
+    /// エラー）も診断用に返す
+    private static func isPlayableVideoFile(_ url: URL) async
+        -> (ok: Bool, detail: String) {
         let asset = AVURLAsset(url: url)
-        let tracks = (try? await asset
-            .loadTracks(withMediaType: .video)) ?? []
-        let duration = (try? await asset.load(.duration))?.seconds ?? 0
-        return !tracks.isEmpty && duration > 0
+        let tracks: [AVAssetTrack]
+        do {
+            tracks = try await asset
+                .loadTracks(withMediaType: .video)
+        } catch {
+            return (false,
+                    "映像トラック読み込みエラー: "
+                        + error.localizedDescription)
+        }
+        let duration: Double
+        do {
+            duration = try await asset.load(.duration).seconds
+        } catch {
+            return (false,
+                    "長さ読み込みエラー: "
+                        + error.localizedDescription
+                        + " 映像トラック数=\(tracks.count)")
+        }
+        let ok = !tracks.isEmpty && duration > 0
+        return (ok,
+                "映像トラック数=\(tracks.count)"
+                    + " 長さ=\(String(format: "%.1f", duration))秒")
     }
 
-    /// 映像のみ+音声のみのファイルを1本のmp4へ合成する（再エンコード無し）
+    /// 映像のみ+音声のみのファイルを1本のmp4へ合成する
+    /// （再エンコード無し）。失敗理由も診断用に返す
     private func mux(videoURL: URL, audioURL: URL,
-                     destination: URL) async -> Bool {
+                     destination: URL) async
+        -> (ok: Bool, detail: String) {
         let videoAsset = AVURLAsset(url: videoURL)
         let audioAsset = AVURLAsset(url: audioURL)
-        guard let videoTrack = (try? await videoAsset
-                .loadTracks(withMediaType: .video))?.first,
-              let audioTrack = (try? await audioAsset
-                .loadTracks(withMediaType: .audio))?.first,
-              let videoDuration = try? await videoAsset.load(.duration),
-              videoDuration.seconds > 0 else { return false }
+        let videoTrack: AVAssetTrack
+        do {
+            guard let track = (try await videoAsset
+                    .loadTracks(withMediaType: .video)).first
+            else {
+                return (false, "映像トラック無し")
+            }
+            videoTrack = track
+        } catch {
+            return (false,
+                    "映像トラック読み込みエラー: "
+                        + error.localizedDescription)
+        }
+        let audioTrack: AVAssetTrack
+        do {
+            guard let track = (try await audioAsset
+                    .loadTracks(withMediaType: .audio)).first
+            else {
+                return (false, "音声トラック無し")
+            }
+            audioTrack = track
+        } catch {
+            return (false,
+                    "音声トラック読み込みエラー: "
+                        + error.localizedDescription)
+        }
+        let videoDuration: CMTime
+        do {
+            videoDuration = try await videoAsset.load(.duration)
+        } catch {
+            return (false,
+                    "映像の長さ読み込みエラー: "
+                        + error.localizedDescription)
+        }
+        guard videoDuration.seconds > 0 else {
+            return (false,
+                    "映像の長さ不正 "
+                        + "\(videoDuration.seconds)秒")
+        }
         let composition = AVMutableComposition()
         guard let compVideo = composition.addMutableTrack(
                 withMediaType: .video,
@@ -567,7 +898,7 @@ final class DownloadManager: ObservableObject {
               let compAudio = composition.addMutableTrack(
                 withMediaType: .audio,
                 preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { return false }
+        else { return (false, "合成トラック追加失敗") }
         compVideo.preferredTransform =
             (try? await videoTrack.load(.preferredTransform)) ?? .identity
         do {
@@ -582,11 +913,14 @@ final class DownloadManager: ObservableObject {
                                                     videoDuration)),
                 of: audioTrack, at: .zero)
         } catch {
-            return false
+            return (false,
+                    "トラック挿入失敗: "
+                        + error.localizedDescription)
         }
         guard let export = AVAssetExportSession(
             asset: composition,
-            presetName: AVAssetExportPresetPassthrough) else { return false }
+            presetName: AVAssetExportPresetPassthrough)
+        else { return (false, "エクスポート作成失敗") }
         try? FileManager.default.removeItem(at: destination)
         export.outputURL = destination
         export.outputFileType = .mp4
@@ -595,9 +929,14 @@ final class DownloadManager: ObservableObject {
         }
         if export.status != .completed {
             try? FileManager.default.removeItem(at: destination)
-            return false
+            return (false,
+                    "エクスポート失敗 status="
+                        + "\(export.status.rawValue)"
+                        + (export.error.map {
+                            " " + $0.localizedDescription
+                          } ?? ""))
         }
-        return true
+        return (true, "エクスポート完了")
     }
 
     func delete(_ item: Item) {

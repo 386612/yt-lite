@@ -2170,6 +2170,7 @@ struct SettingsSheetView: View {
                 }
                 Section {
                     storageLink
+                    NavigationLink(L("診断")) { diagnosticsPage }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -2263,7 +2264,6 @@ struct SettingsSheetView: View {
             }
             downloadSection
             historySection
-            diagnosticsSection
             otherSection
         }
         .animation(.easeInOut(duration: 0.2), value: recordHistory)
@@ -2286,6 +2286,21 @@ struct SettingsSheetView: View {
         } message: {
             Text(verbatim: L("このアプリで記録した履歴が消えます。サーバー側の履歴は消えません。"))
         }
+    }
+
+    /// 診断。設定トップのストレージ管理の下に置く
+    /// （その他の中だと階層が深く、実機確認のたびに
+    /// 掘ることになるため）
+    private var diagnosticsPage: some View {
+        Form {
+            diagnosticsSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("診断"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
     /// リンクから追加したプレイリストの管理。
@@ -3122,56 +3137,21 @@ struct SettingsSheetView: View {
         Section {
             Toggle(LK("通信量HUD"), isOn: $trafficHUD)
             Toggle("Metal HUD", isOn: $metalHUD)
-            if !Settings.homeDebug.isEmpty {
-                Text(verbatim: Lf("ホーム取得診断: %@", "\(Settings.homeDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
+            // 現在状態（抑制・クールダウン残り等は記録ではなく
+            // 表示時点の値を出す）
+            Text(verbatim: Diag.liveSnapshot())
+                .font(.caption2.monospaced())
+                .foregroundColor(.gray)
+                .textSelection(.enabled)
+            Button(L("診断を全部コピー")) {
+                UIPasteboard.general.string = Diag.allText()
             }
-            if !Settings.playbackDebug.isEmpty {
-                Text(verbatim: Lf("再生開始診断: %@", "\(Settings.playbackDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.accountDebug.isEmpty {
-                Text(verbatim: Lf("アカウント取得診断: %@", "\(Settings.accountDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicLikedDebug.isEmpty {
-                Text(verbatim: Lf("いいねした曲取得診断: %@", "\(Settings.musicLikedDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicArtistsDebug.isEmpty {
-                Text(verbatim: Lf("登録アーティスト取得診断: %@", "\(Settings.musicArtistsDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicPlaylistCheckDebug.isEmpty {
-                Text(verbatim: Lf("曲なし判定診断: %@", "\(Settings.musicPlaylistCheckDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicTracksDebug.isEmpty {
-                Text(verbatim: Lf("曲一覧取得診断: %@", "\(Settings.musicTracksDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicStreamDebug.isEmpty {
-                Text(verbatim: Lf("Music再生候補診断: %@", "\(Settings.musicStreamDebug)"))
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-            }
-            if !Settings.musicCacheDebug.isEmpty {
-                Text(verbatim: Lf("Musicキャッシュ取得診断: %@", "\(Settings.musicCacheDebug)"))
+            // 全項目を常に出す。未記録は「未取得」と表示し、
+            // 未実行・対象外・失敗を区別できるようにする。
+            // 各値には記録時刻・版・認証形態が前置されている
+            ForEach(Diag.entries, id: \.key) { entry in
+                Text(verbatim: "\(entry.label): "
+                    + Diag.value(entry.key))
                     .font(.caption2)
                     .foregroundColor(.gray)
                     .textSelection(.enabled)
@@ -3197,15 +3177,6 @@ struct SettingsSheetView: View {
                 }
             }
             .disabled(playlistDebugLoading)
-            if !playlistDebug.isEmpty {
-                Text(verbatim: playlistDebug)
-                    .font(.caption2.monospaced())
-                    .foregroundColor(.gray)
-                    .textSelection(.enabled)
-                Button(L("診断をコピー")) {
-                    UIPasteboard.general.string = playlistDebug
-                }
-            }
         } header: {
             Text(verbatim: L("診断"))
         } footer: {

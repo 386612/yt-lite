@@ -137,6 +137,128 @@ extension Settings {
         UserDefaults.standard.removeObject(forKey: lyricsDisabledKey)
     }
 }
+/// 歌詞取得診断の集約。提供元ごとのHTTP結果・照合棄却・
+/// クエリ不良・取得成功を直近イベント列として残す。
+/// 曲名・アーティスト名・動画ID・URLは含めない
+/// （ホストから提供元名だけを引く）。
+/// 全提供元が全滅した曲は呼び出し側（MusicView）で
+/// セッション内固定になり、提供元設定を変えるまで
+/// 再試行されない。その旨も要約に含める
+enum LyricsDiagLog {
+    private static let lock = NSLock()
+    private static var events: [String] = []
+    private static var nameRejects = 0
+    private static var durationRejects = 0
+    private static var parseRejects = 0
+    private static var lastFlushAt = Date.distantPast
+
+    private static func summaryLocked() -> String {
+        "直近=["
+            + events.suffix(16).joined(separator: " ")
+            + "] 累計照合棄却 name=\(nameRejects)"
+            + " duration=\(durationRejects)"
+            + " parse=\(parseRejects)"
+            + " ※全提供元全滅時は曲ごとセッション内固定"
+            + "（提供元設定変更まで再試行なし）"
+    }
+
+    static func note(_ event: String, flush: Bool = true) {
+        lock.lock()
+        events.append(event)
+        if events.count > 32 {
+            events.removeFirst(events.count - 32)
+        }
+        let text = flush ? summaryLocked() : nil
+        if flush { lastFlushAt = Date() }
+        lock.unlock()
+        if let text { Diag.record(Diag.lyrics, text) }
+    }
+
+    /// 照合棄却は候補ループで連続するため記録は間引く
+    /// （要約の累計には常に入る）
+    static func noteReject(_ kind: String) {
+        lock.lock()
+        switch kind {
+        case "name": nameRejects += 1
+        case "duration": durationRejects += 1
+        default: parseRejects += 1
+        }
+        let shouldFlush =
+            Date().timeIntervalSince(lastFlushAt) > 3
+        let text = shouldFlush ? summaryLocked() : nil
+        if shouldFlush { lastFlushAt = Date() }
+        lock.unlock()
+        if let text { Diag.record(Diag.lyrics, text) }
+    }
+
+    private static func providerLabel(host: String?) -> String {
+        switch host {
+        case "unison.betterlyrics.org": return "unison"
+        case "api-lyrics.simpmusic.org": return "simpMusic"
+        case "lrc.red": return "lrcRed"
+        case "lyrics-api.binimum.org": return "biniLyrics"
+        case "api.betterlyrics.org",
+             "lyrics-api.boidu.dev": return "betterLyrics"
+        case "lyricsplus.binimum.org",
+             "lyricsplus.prjktla.my.id": return "lyricsPlus"
+        case "itunes.apple.com": return "paxSenix検索"
+        case "lyrics.paxsenix.org": return "paxSenix"
+        case "apic.musixmatch.com": return "musixmatch"
+        case "mobileservice.kugou.com",
+             "krcs.kugou.com",
+             "lyrics.kugou.com": return "kuGou"
+        case "api.megalobiz.com": return "megalobiz"
+        case "genius.com": return "genius"
+        case "lrclib.net": return "lrclib"
+        default: return "other"
+        }
+    }
+
+    static func noteHTTP(url: URL, status: Int?,
+                         error: String?, bytes: Int) {
+        let label = providerLabel(host: url.host)
+        if let error {
+            note("\(label):通信エラー\(error)")
+        } else if let status, status != 200 {
+            note("\(label):HTTP\(status)")
+        } else if bytes == 0 {
+            note("\(label):200空")
+        } else {
+            // 200は成功確定ではない（照合・解析で落ち得る）
+            // ため、要約への反映は次の記録時に回す
+            note("\(label):200", flush: false)
+        }
+    }
+
+    /// クエリ不良（値そのものは含めない）
+    static func noteQuery(provider: String,
+                          query: MusicAPI.LyricsQuery) {
+        var flags: [String] = []
+        if query.title.isEmpty { flags.append("曲名空") }
+        if query.artist.isEmpty { flags.append("アーティスト空") }
+        if query.duration <= 0 { flags.append("長さ不明") }
+        if query.videoID.isEmpty { flags.append("動画ID空") }
+        guard !flags.isEmpty else { return }
+        note("query不良[\(provider):"
+             + flags.joined(separator: ",") + "]")
+    }
+
+    /// 取得成功（footer内の既知提供元名だけを拾う。
+    /// 投稿者名等は含めない）
+    static func noteResult(footer: String, synced: Bool,
+                           lines: Int) {
+        let known = ["LRCLIB", "BetterLyrics", "LyricsPlus",
+                     "SimpMusic", "BiniLyrics", "KuGou",
+                     "Musixmatch", "PaxSenix", "lrc.red",
+                     "Unison", "Megalobiz", "Genius",
+                     "YouTube字幕", "公式"]
+        let provider = known.first { footer.contains($0) }
+            ?? "不明"
+        note("取得成功[\(provider) "
+             + (synced ? "同期\(lines)行" : "プレーン") + "]")
+    }
+}
+
 extension MusicAPI {
 
     struct LyricsQuery {
@@ -164,12 +286,32 @@ extension MusicAPI {
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        guard let (data, response) = try? await AppNetwork.session
-                .data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200, !data.isEmpty
-        else { return nil }
-        return data
+        do {
+            let (data, response) = try await AppNetwork.session
+                .data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                LyricsDiagLog.noteHTTP(
+                    url: url, status: nil,
+                    error: "HTTP応答でない", bytes: 0)
+                return nil
+            }
+            LyricsDiagLog.noteHTTP(url: url,
+                                   status: http.statusCode,
+                                   error: nil, bytes: data.count)
+            guard http.statusCode == 200, !data.isEmpty
+            else { return nil }
+            return data
+        } catch {
+            let nsError = error as NSError
+            // race確定後の下位取り消しは失敗ではない
+            if nsError.code != NSURLErrorCancelled {
+                LyricsDiagLog.noteHTTP(
+                    url: url, status: nil,
+                    error: "\(nsError.domain) \(nsError.code)",
+                    bytes: 0)
+            }
+            return nil
+        }
     }
 
     static func lyricsJSON(_ url: URL,
@@ -208,7 +350,12 @@ extension MusicAPI {
                                          time: line.time,
                                          text: text))
         }
-        guard lines.count >= 3 else { return nil }
+        guard lines.count >= 3 else {
+            LyricsDiagLog.noteReject("parse")
+            return nil
+        }
+        LyricsDiagLog.noteResult(footer: footer, synced: true,
+                                 lines: lines.count)
         return MusicLyrics(
             text: lines.map(\.text).joined(separator: "\n"),
             footer: footer, lines: lines)
@@ -218,7 +365,12 @@ extension MusicAPI {
                                   footer: String) -> MusicLyrics? {
         let trimmed = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 20 else { return nil }
+        guard trimmed.count >= 20 else {
+            LyricsDiagLog.noteReject("parse")
+            return nil
+        }
+        LyricsDiagLog.noteResult(footer: footer, synced: false,
+                                 lines: 0)
         return MusicLyrics(text: trimmed, footer: footer)
     }
 
@@ -236,6 +388,7 @@ extension MusicAPI {
             return shorter >= 3 && (x.contains(y) || y.contains(x))
         }
         guard matches(candidateTitle, query.title) else {
+            LyricsDiagLog.noteReject("name")
             return false
         }
         if query.artist.isEmpty || candidateArtist.isEmpty {
@@ -244,10 +397,14 @@ extension MusicAPI {
         if matches(candidateArtist, query.artist) { return true }
         let parts = query.artist.components(
             separatedBy: CharacterSet(charactersIn: "、,&／/"))
-        return parts.contains {
+        if parts.contains(where: {
             matches(candidateArtist,
                     $0.trimmingCharacters(in: .whitespaces))
+        }) {
+            return true
         }
+        LyricsDiagLog.noteReject("name")
+        return false
     }
 
     /// 長さ照合。どちらか不明なら通し、数秒以上違うものは
@@ -256,7 +413,9 @@ extension MusicAPI {
                                       query: LyricsQuery) -> Bool {
         guard query.duration > 0, let candidate, candidate > 0
         else { return true }
-        return abs(candidate - query.duration) <= 4
+        if abs(candidate - query.duration) <= 4 { return true }
+        LyricsDiagLog.noteReject("duration")
+        return false
     }
 
     /// JSONを再帰的に歩いて、指定キーの文字列値を集める
@@ -397,6 +556,8 @@ extension MusicAPI {
     /// コミュニティ同期歌詞。キー不要。出典と投稿者名の
     /// 表示が利用条件のため footer に入れる
     func unisonLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "unison",
+                                query: query)
         var attempts: [[(String, String)]] = [
             [("v", query.videoID)],
         ]
@@ -444,6 +605,8 @@ extension MusicAPI {
     /// SimpMusicLyricsで始まらないと403（「SimpMusicクライアント
     /// 専用」）になるため、その形式で名乗る（2026-12-18実測）
     func simpMusicLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "simpMusic",
+                                query: query)
         let headers = [
             "User-Agent": "SimpMusicLyrics/1.0 YTLite/0.4.0 "
                 + "(https://github.com/386612/yt-lite)",
@@ -489,6 +652,8 @@ extension MusicAPI {
     /// lrc.red。検索してISRCでTTMLを取る。User-Agent識別と
     /// 出典表示が利用条件
     func lrcRedLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "lrcRed",
+                                query: query)
         guard let url = Self.lyricsURL(
             "https://lrc.red/search.json",
             [("q", "\(query.title) \(query.artist)")]),
@@ -531,6 +696,8 @@ extension MusicAPI {
     /// 備えて、TTML本文／歌詞URL／lrc.red形式のhitsを
     /// どれでも拾う
     func biniLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "biniLyrics",
+                                query: query)
         guard let url = Self.lyricsURL(
             "https://lyrics-api.binimum.org/getLyrics",
             [("q", "\(query.title) \(query.artist)")]),
@@ -586,6 +753,8 @@ extension MusicAPI {
     /// BetterLyrics（api.betterlyrics.org）。キャッシュミス時は
     /// キーを要求される場合があり、その時は単に次へ落ちる
     func betterLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "betterLyrics",
+                                query: query)
         for base in ["https://api.betterlyrics.org/getLyrics",
                      "https://lyrics-api.boidu.dev/getLyrics"] {
             guard let url = Self.lyricsURL(base, [
@@ -613,6 +782,8 @@ extension MusicAPI {
 
     /// LyricsPlus（ミラー2件）。v2の行＋音節JSONを拾う
     func lyricsPlusLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "lyricsPlus",
+                                query: query)
         for base in ["https://lyricsplus.binimum.org",
                      "https://lyricsplus.prjktla.my.id"] {
             guard let url = Self.lyricsURL(
@@ -685,6 +856,8 @@ extension MusicAPI {
     /// PaxSenix。キー必須の他経路は使わず、キー不要の
     /// Apple Music経路だけ（iTunes検索で曲IDを引いてTTML）
     func paxSenixLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "paxSenix",
+                                query: query)
         guard let searchURL = Self.lyricsURL(
             "https://itunes.apple.com/search", [
                 ("term", "\(query.title) \(query.artist)"),
@@ -754,6 +927,8 @@ extension MusicAPI {
     /// では無関係な曲が返る。Android版（apic /
     /// android-player-v1.0）は実トークンが返る（2026-12-18実測）
     func musixmatchLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "musixmatch",
+                                query: query)
         let headers = [
             "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; "
                 + "Pixel 8 Build/AP1A.240405.002)",
@@ -824,6 +999,8 @@ extension MusicAPI {
 
     /// KuGou。曲検索→歌詞候補→LRCダウンロード（base64）
     func kuGouLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "kuGou",
+                                query: query)
         guard let searchURL = Self.lyricsURL(
             "https://mobileservice.kugou.com/api/v3/search/song", [
                 ("version", "9108"), ("plat", "0"),
@@ -907,6 +1084,8 @@ extension MusicAPI {
     /// リンク表示が条件）で検索してLRCを取る。
     /// https://megalobiz.com/developers
     func megalobizLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "megalobiz",
+                                query: query)
         guard let searchURL = Self.lyricsURL(
             "https://api.megalobiz.com/api/public/v1/search", [
                 ("title", query.title),
@@ -989,6 +1168,9 @@ extension MusicAPI {
     /// もの）を同期歌詞として使う。追加のplayer取得はしない
     func captionLyrics(
         tracks: [InnerTube.CaptionTrackInfo]) async -> MusicLyrics? {
+        if tracks.isEmpty {
+            LyricsDiagLog.note("query不良[captions:字幕トラック無し]")
+        }
         let ranked = tracks.sorted { a, b in
             func rank(_ track: InnerTube.CaptionTrackInfo) -> Int {
                 let ja = track.languageCode.hasPrefix("ja")
@@ -1003,6 +1185,9 @@ extension MusicAPI {
         }
         guard let track = ranked.first else { return nil }
         let cues = await InnerTube.captionCues(track: track)
+        if cues.isEmpty {
+            LyricsDiagLog.note("captions:cue0件")
+        }
         let lines = cues.map { cue in
             SyncedLyricLine(
                 id: 0, time: cue.start,
@@ -1024,6 +1209,8 @@ extension MusicAPI {
     /// （BitChordの実測でも同じ）。ただしデータセンターIP等
     /// IP側で弾かれる場合はどちらでも403になる
     func geniusLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "genius",
+                                query: query)
         let headers = [
             "User-Agent": "YTLite",
             "Accept": "text/html,application/xhtml+xml,"
@@ -1135,6 +1322,10 @@ extension MusicAPI {
                     let plain = (0..<winner)
                         .compactMap { results[$0] }
                         .first { $0.lines.isEmpty }
+                    LyricsDiagLog.note(
+                        "race確定[失敗添字=\(failed.sorted())"
+                            + " 同期=有 プレーン="
+                            + (plain == nil ? "無" : "有") + "]")
                     return (results[winner], plain,
                             failed.sorted())
                 }
@@ -1142,6 +1333,10 @@ extension MusicAPI {
             let plain = results.keys.sorted()
                 .compactMap { results[$0] }
                 .first { $0.lines.isEmpty }
+            LyricsDiagLog.note(
+                "race終了[失敗添字=\(failed.sorted())"
+                    + " 同期=無 プレーン="
+                    + (plain == nil ? "無" : "有") + "]")
             return (nil, plain, failed.sorted())
         }
     }

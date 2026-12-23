@@ -2350,7 +2350,7 @@ struct LiveChatView: View {
     /// Cookieログイン＋投稿用パラメータが取れた場合のみ送信できる
     private var inputBar: some View {
         HStack(spacing: 8) {
-            if Settings.hasCookies, sendParams != nil {
+            if Auth.hasCookieAuth, sendParams != nil {
                 TextField(LK("チャット…"), text: $draft)
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
@@ -2373,7 +2373,7 @@ struct LiveChatView: View {
                           || draft.trimmingCharacters(
                               in: .whitespaces).isEmpty)
             } else {
-                Text(Settings.hasCookies
+                Text(Auth.hasCookieAuth
                      ? L("この配信ではチャットに投稿できません")
                      : L("ログインするとチャットに参加できます"))
                     .font(.footnote)

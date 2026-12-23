@@ -26,6 +26,67 @@ enum PoTokenBrowserEnvironment {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 }
 
+/// 診断スナップショット用のミラー。PoTokenGenerator／Sessionは
+/// @MainActor隔離だが、Diagnostics.liveSnapshotは非isolated
+/// 文脈から同期で読むため、発行結果・抑制期限・キャッシュ
+/// 期限（値・識別子は含めない）だけをロック付きで写す。
+/// 抑制残り・キャッシュ件数・最古経過は表示時点で計算する
+private final class PoTokenSnapshotBox: @unchecked Sendable {
+    private struct State {
+        var lastDiagnostic = "未発行"
+        var suppressedUntil = Date.distantPast
+        var cacheExpiries: [Date] = []
+    }
+
+    private let lock = NSLock()
+    private var guest = State()
+    private var cookie = State()
+
+    func update(isCookie: Bool, lastDiagnostic: String,
+                suppressedUntil: Date, cacheExpiries: [Date]) {
+        lock.lock()
+        let state = State(lastDiagnostic: lastDiagnostic,
+                          suppressedUntil: suppressedUntil,
+                          cacheExpiries: cacheExpiries)
+        if isCookie {
+            cookie = state
+        } else {
+            guest = state
+        }
+        lock.unlock()
+    }
+
+    func text() -> String {
+        lock.lock()
+        let states = [("guest", guest), ("cookie", cookie)]
+        lock.unlock()
+        let now = Date()
+        return states.map { label, state in
+            let remaining = state.suppressedUntil > now
+                ? Int(ceil(state.suppressedUntil
+                    .timeIntervalSince(now))) : 0
+            let valid = state.cacheExpiries.filter { $0 > now }
+            // キャッシュ期限は発行+20分。最古の経過は
+            // 期限までの残りから逆算する
+            let oldest: String
+            if let earliest = valid.min() {
+                let ageMinutes = max(
+                    0, Int((20 * 60
+                        - earliest.timeIntervalSince(now)) / 60))
+                oldest = "\(ageMinutes)分"
+            } else {
+                oldest = "なし"
+            }
+            return "PO発行 \(label): 直近=\(state.lastDiagnostic)"
+                + " 抑制残り=\(remaining)秒"
+                + " キャッシュ=\(valid.count)件"
+                + " 最古経過=\(oldest)"
+        }.joined(separator: "\n")
+    }
+}
+
+private let poTokenSnapshotBox = PoTokenSnapshotBox()
+
 @MainActor
 final class PoTokenGenerator {
     static let shared = PoTokenGenerator()
@@ -41,6 +102,16 @@ final class PoTokenGenerator {
     struct MintResult {
         var token: String? = nil
         var diagnostic: String = ""
+    }
+
+    /// 発行結果＋potが無い場合の理由の区別（診断用）。
+    /// 理由は設定OFF等の呼び出し側判定ではなく、発行側で
+    /// 分かる範囲（抑制中／発行失敗／タイムアウト／
+    /// 列待ち期限切れ／Cookie無し／キャンセル）だけを持つ。
+    /// トークン値・識別子は含めない
+    struct MintOutcome {
+        var token: String? = nil
+        var reason: String = ""
     }
 
     private let guestSession = Session(context: .guest)
@@ -70,6 +141,25 @@ final class PoTokenGenerator {
         session(for: context).cachedToken(identifier: identifier)
     }
 
+    /// cachedTokenの理由付き版（診断用）
+    func cachedTokenDetailed(identifier: String,
+                             context: Context = .guest)
+        -> MintOutcome {
+        session(for: context).cachedTokenDetailed(
+            identifier: identifier)
+    }
+
+    /// 現在状態のスナップショット（診断ページ表示用）。
+    /// Diagnostics.liveSnapshotが非isolated文脈から同期で
+    /// 呼ぶため、@MainActor隔離のSession状態を直接読まず、
+    /// ロック付きミラー（poTokenSnapshotBox）だけを読む。
+    /// ゲスト／Cookie文脈ごとに直近発行結果・5分抑制の
+    /// 残り秒・トークンキャッシュ件数と最古の経過分を出す
+    /// （トークン値・識別子は含めない）
+    nonisolated static func snapshotText() -> String {
+        poTokenSnapshotBox.text()
+    }
+
     /// 通常再生用: timeoutSecondsまで待って発行する。
     /// 間に合わなければnilで進むが、発行自体は裏で続けて
     /// 完了したらキャッシュへ入れる（短い待ちで諦めた
@@ -78,7 +168,18 @@ final class PoTokenGenerator {
     func mintQuick(identifier: String,
                    timeoutSeconds: TimeInterval = 1,
                    context: Context = .guest) async -> String? {
-        await session(for: context).mintQuick(
+        await mintQuickDetailed(
+            identifier: identifier,
+            timeoutSeconds: timeoutSeconds,
+            context: context).token
+    }
+
+    /// mintQuickの理由付き版（診断用。挙動はmintQuickと同じ）
+    func mintQuickDetailed(identifier: String,
+                           timeoutSeconds: TimeInterval = 1,
+                           context: Context = .guest)
+        async -> MintOutcome {
+        await session(for: context).mintQuickDetailed(
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
@@ -93,7 +194,18 @@ final class PoTokenGenerator {
     func mintWaiting(identifier: String,
                      timeoutSeconds: TimeInterval = 30,
                      context: Context = .guest) async -> String? {
-        await session(for: context).mintWaiting(
+        await mintWaitingDetailed(
+            identifier: identifier,
+            timeoutSeconds: timeoutSeconds,
+            context: context).token
+    }
+
+    /// mintWaitingの理由付き版（診断用。挙動は同じ）
+    func mintWaitingDetailed(identifier: String,
+                             timeoutSeconds: TimeInterval = 30,
+                             context: Context = .guest)
+        async -> MintOutcome {
+        await session(for: context).mintWaitingDetailed(
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
@@ -104,7 +216,18 @@ final class PoTokenGenerator {
     func mintFresh(identifier: String,
                    timeoutSeconds: TimeInterval = 30,
                    context: Context = .guest) async -> String? {
-        await session(for: context).mintFresh(
+        await mintFreshDetailed(
+            identifier: identifier,
+            timeoutSeconds: timeoutSeconds,
+            context: context).token
+    }
+
+    /// mintFreshの理由付き版（診断用。挙動は同じ）
+    func mintFreshDetailed(identifier: String,
+                           timeoutSeconds: TimeInterval = 30,
+                           context: Context = .guest)
+        async -> MintOutcome {
+        await session(for: context).mintFreshDetailed(
             identifier: identifier, timeoutSeconds: timeoutSeconds)
     }
 
@@ -195,31 +318,89 @@ final class PoTokenGenerator {
             mintSuppressedUntil = .distantPast
             minting = false
             mintTask = nil
+            // 旧Cookie文脈の発行結果を新しい文脈の
+            // 直近結果として残さない（診断用）
+            lastMintDiagnostic = "未発行"
+            publishSnapshot()
+        }
+
+        /// 診断スナップショット用ミラーへ現在状態を写す。
+        /// トークン値・識別子は写さず、期限だけを渡す
+        private func publishSnapshot() {
+            poTokenSnapshotBox.update(
+                isCookie: context == .cookie,
+                lastDiagnostic: lastMintDiagnostic,
+                suppressedUntil: mintSuppressedUntil,
+                cacheExpiries: tokenCache.values.map(\.expires))
+        }
+
+        /// 5分抑制の残り秒（抑制中でなければ0）
+        private var suppressionRemainingSeconds: Int {
+            mintSuppressedUntil > Date()
+                ? Int(ceil(mintSuppressedUntil
+                    .timeIntervalSinceNow)) : 0
         }
 
         func cachedToken(identifier: String) -> String? {
-            guard prepareForUse(),
-                  let cached = tokenCache[identifier],
-                  cached.expires > Date() else { return nil }
-            return cached.token
+            cachedTokenDetailed(identifier: identifier).token
         }
 
-        func mintQuick(identifier: String,
-                       timeoutSeconds: TimeInterval) async -> String? {
-            guard prepareForUse() else { return nil }
+        func cachedTokenDetailed(identifier: String)
+            -> MintOutcome {
+            guard prepareForUse() else {
+                return MintOutcome(
+                    reason: "Cookie無し（SAPISID無し）")
+            }
+            guard let cached = tokenCache[identifier],
+                  cached.expires > Date() else {
+                let remaining = suppressionRemainingSeconds
+                return MintOutcome(
+                    reason: remaining > 0
+                        ? "キャッシュ無し・抑制中（残り\(remaining)秒）"
+                        : "キャッシュ無し")
+            }
+            return MintOutcome(token: cached.token,
+                               reason: "キャッシュ")
+        }
+
+        func mintQuickDetailed(identifier: String,
+                               timeoutSeconds: TimeInterval)
+            async -> MintOutcome {
+            guard prepareForUse() else {
+                return MintOutcome(
+                    reason: "Cookie無し（SAPISID無し）")
+            }
             let deadline = Date().addingTimeInterval(timeoutSeconds)
+            // 自分で発行を開始したか。期限切れ・抑制入りの
+            // 理由を「自分の発行が間に合わない／失敗した」と
+            // 「他の発行の列待ち・抑制」で分けるため（診断用）
+            var startedOwn = false
             while !Task.isCancelled {
                 if let token = cachedToken(identifier: identifier) {
-                    return token
+                    return MintOutcome(
+                        token: token,
+                        reason: startedOwn ? "発行成功" : "キャッシュ")
                 }
                 // 生成失敗が続いている間は即座に諦める
                 // （再生開始を止めない）
-                guard Date() >= mintSuppressedUntil else { return nil }
+                guard Date() >= mintSuppressedUntil else {
+                    return MintOutcome(
+                        reason: startedOwn
+                            ? "発行失敗: \(lastMintDiagnostic)"
+                            : "抑制中（残り"
+                                + "\(suppressionRemainingSeconds)秒）")
+                }
                 if mintTask == nil, !minting {
+                    startedOwn = true
                     startMintTask(identifier: identifier)
                 }
                 let remaining = deadline.timeIntervalSinceNow
-                if remaining <= 0 { return nil }
+                if remaining <= 0 {
+                    return MintOutcome(
+                        reason: startedOwn
+                            ? "タイムアウト（発行は裏で継続）"
+                            : "列待ち期限切れ（他の発行待ち）")
+                }
                 // 他のidentifierの発行が終わったら、自分の分を
                 // 改めて発行する（minter初期化済みなら高速）
                 do {
@@ -230,10 +411,10 @@ final class PoTokenGenerator {
                     // 呼び出し側の取消しでは待ちだけ止める。
                     // 発行本体（mintTask）は裏で続け、完了したら
                     // キャッシュへ入る
-                    return nil
+                    return MintOutcome(reason: "キャンセル")
                 }
             }
-            return nil
+            return MintOutcome(reason: "キャンセル")
         }
 
         /// 発行タスクを開始する。完了したらキャッシュへ入れ、
@@ -262,6 +443,7 @@ final class PoTokenGenerator {
                 }
                 self.minting = false
                 self.mintTask = nil
+                self.publishSnapshot()
                 return result.token
             }
         }
@@ -271,39 +453,59 @@ final class PoTokenGenerator {
         /// 発行する。自分の発行が失敗したら繰り返さずnilを
         /// 返す（失敗し続ける環境で取得のたびに長時間
         /// 待たないため。次回の取得で改めて試みる）
-        func mintWaiting(identifier: String,
-                         timeoutSeconds: TimeInterval) async -> String? {
-            guard prepareForUse() else { return nil }
+        func mintWaitingDetailed(identifier: String,
+                                 timeoutSeconds: TimeInterval)
+            async -> MintOutcome {
+            guard prepareForUse() else {
+                return MintOutcome(
+                    reason: "Cookie無し（SAPISID無し）")
+            }
             let deadline = Date().addingTimeInterval(timeoutSeconds)
             var attempted = false
             while !Task.isCancelled {
                 if let token = cachedToken(identifier: identifier) {
-                    return token
+                    return MintOutcome(
+                        token: token,
+                        reason: attempted ? "発行成功" : "キャッシュ")
                 }
                 if mintTask == nil, !minting {
                     // 自分の発行が終わってトークンが無い＝失敗
-                    if attempted { return nil }
+                    if attempted {
+                        return MintOutcome(
+                            reason: "発行失敗: "
+                                + lastMintDiagnostic)
+                    }
                     attempted = true
                     startMintTask(identifier: identifier)
                 }
                 let remaining = deadline.timeIntervalSinceNow
-                if remaining <= 0 { return nil }
+                if remaining <= 0 {
+                    return MintOutcome(
+                        reason: attempted
+                            ? "タイムアウト（発行は裏で継続）"
+                            : "列待ち期限切れ（他の発行待ち）")
+                }
                 do {
                     try await Task.sleep(
                         nanoseconds: UInt64(min(remaining, 0.05)
                                             * 1_000_000_000))
                 } catch {
-                    return nil
+                    return MintOutcome(reason: "キャンセル")
                 }
             }
-            return nil
+            return MintOutcome(reason: "キャンセル")
         }
 
-        func mintFresh(identifier: String,
-                       timeoutSeconds: TimeInterval) async -> String? {
-            guard prepareForUse() else { return nil }
+        func mintFreshDetailed(identifier: String,
+                               timeoutSeconds: TimeInterval)
+            async -> MintOutcome {
+            guard prepareForUse() else {
+                return MintOutcome(
+                    reason: "Cookie無し（SAPISID無し）")
+            }
             tokenCache[identifier] = nil
-            return await mintWaiting(
+            publishSnapshot()
+            return await mintWaitingDetailed(
                 identifier: identifier,
                 timeoutSeconds: timeoutSeconds)
         }
@@ -357,16 +559,24 @@ final class PoTokenGenerator {
                     tokenCache[identifier] = (
                         token, Date().addingTimeInterval(20 * 60))
                     let retry = attempt > 1 ? "（再試行で成功）" : ""
-                    return MintResult(
-                        token: token,
-                        diagnostic: "\(kind)生成成功 len=\(token.count)\(retry)")
+                    let diagnostic =
+                        "\(kind)生成成功 len=\(token.count)\(retry)"
+                    // 直近発行結果（診断用）にも反映する。
+                    // 以前はmintTask経由の発行だけが残り、
+                    // 詳細診断経由の成否が見えなかった
+                    lastMintDiagnostic = diagnostic
+                    publishSnapshot()
+                    return MintResult(token: token,
+                                      diagnostic: diagnostic)
                 }
                 failures.append("\(attempt)回目: \(result.diagnostic)")
                 resetWebView()
             }
-            return MintResult(
-                diagnostic: "\(kind)生成失敗（"
-                    + failures.joined(separator: " / ") + "）")
+            let diagnostic = "\(kind)生成失敗（"
+                + failures.joined(separator: " / ") + "）"
+            lastMintDiagnostic = diagnostic
+            publishSnapshot()
+            return MintResult(diagnostic: diagnostic)
         }
 
         private func mintOnce(identifier: String, kind: String,

@@ -80,6 +80,12 @@ final class MusicCacheStore: ObservableObject {
     /// 403で失敗した曲の再取得抑制期限。再生のたびに
     /// 取得を繰り返さない（手動追加は抑制を無視する）
     private var failureSuppression: [String: Date] = [:]
+    /// 自動キャッシュ予約診断の直近履歴。Diagは直近1件
+    /// 上書きのため、早期終了の理由が次の記録（予約成功
+    /// 等）で潰れないよう、ここで直近分を束ねてから
+    /// 記録する。タイトル・曲ID・プレイリストIDは含めない
+    private var cacheReserveDiagLines: [String] = []
+    private var cacheReserveDiagSeq = 0
     /// 直列キューの上限。これを超えた自動キャッシュは
     /// 候補が古くなるため予約しない
     private static let maxQueuedDownloads = 32
@@ -251,6 +257,24 @@ final class MusicCacheStore: ObservableObject {
         return expire < Date().timeIntervalSince1970 + 60
     }
 
+    /// 候補失効診断用（予約からの経過とURL期限までの残り。
+    /// URL自体・トークン値は含めない）
+    private static func staleCandidateDetail(
+        _ candidate: InnerTube.StreamCandidate,
+        enqueuedAt: Date) -> String {
+        let elapsed = Int(Date().timeIntervalSince(enqueuedAt))
+        var expireIn = "none"
+        if let components = URLComponents(
+               url: candidate.url,
+               resolvingAgainstBaseURL: false),
+           let expireText = components.queryItems?
+               .first(where: { $0.name == "expire" })?.value,
+           let expire = TimeInterval(expireText) {
+            expireIn = "\(Int(expire - Date().timeIntervalSince1970))s"
+        }
+        return "elapsed=\(elapsed)s expireIn=\(expireIn)"
+    }
+
     /// 実長が無い旧キャッシュ分をファイルから補う。
     /// 断片化MP4（moof/mvex入り）はAVPlayerの長さが
     /// 約2倍になるため半分を実長とし、それ以外は
@@ -382,11 +406,47 @@ final class MusicCacheStore: ObservableObject {
     /// アルバム等）は従来通り所属記録で判定する
     func shouldAutoCache(videoID: String,
                          sourceBrowseID: String?) -> Bool {
+        autoCacheSkipReason(videoID: videoID,
+                            sourceBrowseID: sourceBrowseID) == nil
+    }
+
+    /// 自動保存しない理由コード（対象ならnil）。予約診断で
+    /// 「除外プレイリスト」と「所属記録なし」を区別する
+    /// ため、判定本体をここへ一本化する
+    func autoCacheSkipReason(videoID: String,
+                             sourceBrowseID: String?) -> String? {
         if let sourceBrowseID,
            Self.isPlaylistBrowseID(sourceBrowseID) {
-            return !isCacheExcluded(browseID: sourceBrowseID)
+            return isCacheExcluded(browseID: sourceBrowseID)
+                ? "excluded-playlist" : nil
         }
-        return isPlaylistTrack(videoID)
+        // 再生元不明（検索・クイックピック・キュー追加等）
+        // でも、所属記録があるプレイリストが全部
+        // 「保存しない」指定なら保存しない。除外していない
+        // プレイリストにも属していれば従来通り保存する
+        let owners = memberships.filter {
+            $0.value.contains(videoID)
+        }.map { $0.key }
+        guard !owners.isEmpty else { return "no-membership" }
+        return owners.contains {
+            !isCacheExcluded(browseID: $0)
+        } ? nil : "all-owners-excluded"
+    }
+
+    /// 自動キャッシュ予約診断へ1行追加する（直近16件を
+    /// 束ねてDiag.cacheReserveへ記録し、理由を潰さない）。
+    /// 手動追加分は呼び出し側でmanual=を付ける
+    func recordCacheReserveDiagnostic(_ text: String) {
+        cacheReserveDiagSeq += 1
+        cacheReserveDiagLines.append(
+            "#\(cacheReserveDiagSeq) \(text)")
+        if cacheReserveDiagLines.count > 16 {
+            cacheReserveDiagLines.removeFirst(
+                cacheReserveDiagLines.count - 16)
+        }
+        Diag.record(Diag.cacheReserve,
+                    cacheReserveDiagLines
+                        .joined(separator: "\n"))
     }
 
     /// プレイリスト（いいねした曲を含む）に属する
@@ -540,25 +600,68 @@ final class MusicCacheStore: ObservableObject {
         // 保存済みでもアートワーク未保存・画質変更分は補う
         if isCached(video.id) {
             refreshArtworkIfNeeded()
+            recordCacheReserveDiagnostic(
+                "reason=already-cached")
             return
         }
-        guard Settings.musicCacheEnabled,
-              candidate.audioOnlyFormat,
-              shouldAutoCache(videoID: video.id,
-                              sourceBrowseID: sourceBrowseID),
-              !downloadingIDs.contains(video.id),
-              downloadingIDs.count < Self.maxQueuedDownloads
-        else { return }
+        // 早期終了は全部、理由コードで予約診断へ残す
+        // （無言で終わると「なぜ保存されないか」が
+        // 切り分けられないため。ID・タイトルは含めない）
+        guard Settings.musicCacheEnabled else {
+            recordCacheReserveDiagnostic("reason=cache-off")
+            return
+        }
+        guard candidate.audioOnlyFormat else {
+            recordCacheReserveDiagnostic(
+                "reason=not-audio-format kind="
+                    + "\(String(describing: candidate.streamKind))")
+            return
+        }
+        if let skipReason = autoCacheSkipReason(
+            videoID: video.id, sourceBrowseID: sourceBrowseID) {
+            // 再生元プレイリストID自体は含めず、種別だけ出す
+            let sourceKind: String
+            if let sourceBrowseID {
+                sourceKind = Self.isPlaylistBrowseID(sourceBrowseID)
+                    ? "playlist" : "non-playlist"
+            } else {
+                sourceKind = "none"
+            }
+            recordCacheReserveDiagnostic(
+                "reason=\(skipReason) source=\(sourceKind)")
+            return
+        }
+        guard !downloadingIDs.contains(video.id) else {
+            recordCacheReserveDiagnostic(
+                "reason=already-queued"
+                    + " queued=\(downloadingIDs.count)")
+            return
+        }
+        guard downloadingIDs.count < Self.maxQueuedDownloads
+        else {
+            recordCacheReserveDiagnostic(
+                "reason=queue-full"
+                    + " queued=\(downloadingIDs.count)"
+                    + " limit=\(Self.maxQueuedDownloads)")
+            return
+        }
         // 403で失敗した曲は抑制期間中、再生のたびに
         // 取得を繰り返さない
         if let until = failureSuppression[video.id],
            until > Date() {
+            recordCacheReserveDiagnostic(
+                "reason=403-suppressed remaining="
+                    + "\(Int(until.timeIntervalSinceNow))s")
             return
         }
         // 上限より大きい曲は保存しない（他曲を消して
         // 場所を作らない）
         if let estimated = candidate.estimatedBytes,
            estimated > Settings.musicCacheLimitBytes {
+            recordCacheReserveDiagnostic(
+                "reason=estimated-over-limit"
+                    + " estimated=\(estimated)"
+                    + " limit=\(Settings.musicCacheLimitBytes)")
             return
         }
         let token = UUID()
@@ -567,6 +670,11 @@ final class MusicCacheStore: ObservableObject {
         let startItemGeneration = itemGenerations[video.id] ?? 0
         activeTokens[video.id] = token
         downloadingIDs.insert(video.id)
+        // 位置は取得中＋待ち行列の中の順番（1始まり）
+        recordCacheReserveDiagnostic(
+            "result=reserved"
+                + " position=\(downloadingIDs.count)"
+                + " queued=\(downloadingIDs.count)")
         let previous = downloadChain
         downloadChain = Task { [weak self] in
             await previous?.value
@@ -581,18 +689,32 @@ final class MusicCacheStore: ObservableObject {
                 videoID: video.id, token: token,
                 generation: startGeneration,
                 itemGeneration: startItemGeneration)
-            else { return }
+            else {
+                self.recordCacheReserveDiagnostic(
+                    "reason=superseded stage=queue-start"
+                        + " elapsed="
+                        + "\(Int(Date().timeIntervalSince(enqueuedAt)))s")
+                return
+            }
             // 長待ちで候補が古くなったら捨てる。自動
             // キャッシュで再解決すると追加のplayer
             // リクエストが出るため、次回再生時に再予約する
             guard !Self.isStaleCandidate(candidate,
                                          enqueuedAt: enqueuedAt)
-            else { return }
+            else {
+                self.recordCacheReserveDiagnostic(
+                    "reason=stale-candidate "
+                        + Self.staleCandidateDetail(
+                            candidate, enqueuedAt: enqueuedAt))
+                return
+            }
             _ = await self.download(
                 video: video, candidate: candidate, token: token,
                 generation: startGeneration,
                 itemGeneration: startItemGeneration,
-                autoSourceBrowseID: sourceBrowseID)
+                // 再生元不明の自動取得も空文字で渡し、
+                // 手動追加（nil）と区別して除外再判定する
+                autoSourceBrowseID: sourceBrowseID ?? "")
         }
     }
 
@@ -606,18 +728,32 @@ final class MusicCacheStore: ObservableObject {
         candidate: InnerTube.StreamCandidate? = nil) async -> Bool {
         guard Settings.musicCacheEnabled else {
             Settings.musicCacheDebug = "stage=manual reason=cache-off"
+            recordCacheReserveDiagnostic("manual=cache-off")
             return false
         }
         if isCached(video.id) {
             refreshArtworkIfNeeded()
+            recordCacheReserveDiagnostic("manual=already-cached")
             return true
         }
-        guard !downloadingIDs.contains(video.id),
-              downloadingIDs.count < Self.maxQueuedDownloads
+        guard !downloadingIDs.contains(video.id) else {
+            Settings.musicCacheDebug =
+                "stage=manual reason=already-queued"
+                + " queued=\(downloadingIDs.count)"
+            recordCacheReserveDiagnostic(
+                "manual=already-queued"
+                    + " queued=\(downloadingIDs.count)")
+            return false
+        }
+        guard downloadingIDs.count < Self.maxQueuedDownloads
         else {
             Settings.musicCacheDebug =
-                "stage=manual reason=queue"
+                "stage=manual reason=queue-full"
                 + " queued=\(downloadingIDs.count)"
+            recordCacheReserveDiagnostic(
+                "manual=queue-full"
+                    + " queued=\(downloadingIDs.count)"
+                    + " limit=\(Self.maxQueuedDownloads)")
             return false
         }
         // 手動追加は403抑制を無視して試す
@@ -628,6 +764,11 @@ final class MusicCacheStore: ObservableObject {
         let startItemGeneration = itemGenerations[video.id] ?? 0
         activeTokens[video.id] = token
         downloadingIDs.insert(video.id)
+        recordCacheReserveDiagnostic(
+            "manual=reserved"
+                + " position=\(downloadingIDs.count)"
+                + " queued=\(downloadingIDs.count)"
+                + " candidate=\(candidate != nil)")
         let previous = downloadChain
         let task = Task { [weak self] () -> Bool in
             await previous?.value
@@ -642,12 +783,22 @@ final class MusicCacheStore: ObservableObject {
                 videoID: video.id, token: token,
                 generation: startGeneration,
                 itemGeneration: startItemGeneration)
-            else { return false }
+            else {
+                self.recordCacheReserveDiagnostic(
+                    "manual=superseded stage=queue-start"
+                        + " elapsed="
+                        + "\(Int(Date().timeIntervalSince(enqueuedAt)))s")
+                return false
+            }
             var resolved = candidate
             // 渡された候補が長待ちで古くなったら再解決する
             if let current = resolved,
                Self.isStaleCandidate(current,
                                      enqueuedAt: enqueuedAt) {
+                self.recordCacheReserveDiagnostic(
+                    "manual=stale-reresolve "
+                        + Self.staleCandidateDetail(
+                            current, enqueuedAt: enqueuedAt))
                 resolved = nil
             }
             if resolved == nil {
@@ -667,6 +818,18 @@ final class MusicCacheStore: ObservableObject {
                         ? "resolve-nil"
                         : "format kind="
                             + "\(String(describing: resolved?.streamKind))")
+                // 解決できても取得開始直前に無効化されていた
+                // 場合は形式理由と区別する
+                if let resolved, resolved.audioOnlyFormat {
+                    self.recordCacheReserveDiagnostic(
+                        "manual=superseded stage=resolve-end")
+                } else {
+                    self.recordCacheReserveDiagnostic(
+                        resolved == nil
+                            ? "manual=resolve-nil"
+                            : "manual=not-audio-format kind="
+                                + "\(String(describing: resolved?.streamKind))")
+                }
                 return false
             }
             if let estimated = resolved.estimatedBytes,
@@ -675,6 +838,10 @@ final class MusicCacheStore: ObservableObject {
                     "stage=manual reason=estimated-over-limit"
                     + " estimated=\(estimated)"
                     + " limit=\(Settings.musicCacheLimitBytes)"
+                self.recordCacheReserveDiagnostic(
+                    "manual=estimated-over-limit"
+                        + " estimated=\(estimated)"
+                        + " limit=\(Settings.musicCacheLimitBytes)")
                 return false
             }
             return await self.download(
@@ -695,22 +862,57 @@ final class MusicCacheStore: ObservableObject {
                           itemGeneration: Int,
                           autoSourceBrowseID: String? = nil)
         async -> Bool {
-        func isExcludedAutoSource() -> Bool {
-            guard let autoSourceBrowseID,
-                  Self.isPlaylistBrowseID(autoSourceBrowseID)
-            else { return false }
-            return isCacheExcluded(browseID: autoSourceBrowseID)
+        func autoSkipReason() -> String? {
+            // 手動追加（autoSourceBrowseID=nilで呼ばれる
+            // 経路）は除外指定より優先する。自動取得は
+            // cacheIfEligibleが再生元（不明含む）を渡すため、
+            // ここでもshouldAutoCacheで再判定する
+            guard let autoSourceBrowseID else { return nil }
+            return autoCacheSkipReason(
+                videoID: video.id,
+                sourceBrowseID: autoSourceBrowseID.isEmpty
+                    ? nil : autoSourceBrowseID)
         }
+        func isExcludedAutoSource() -> Bool {
+            autoSkipReason() != nil
+        }
+        // 取得開始直前・登録直前の再判定で外れた理由
+        // （世代切替等の無効化と、除外指定への変更を区別）
+        func rejudgeReason() -> String {
+            if !self.isCurrent(videoID: video.id, token: token,
+                               generation: generation,
+                               itemGeneration: itemGeneration) {
+                return "superseded"
+            }
+            return autoSkipReason() ?? "superseded"
+        }
+        let manual = autoSourceBrowseID == nil
+        let reasonPrefix = manual ? "manual=" : "reason="
         func isCurrent() -> Bool {
             self.isCurrent(videoID: video.id, token: token,
                       generation: generation,
                       itemGeneration: itemGeneration)
                 && !isExcludedAutoSource()
         }
-        // 順番待ちの間にOFF／削除されていたらやめる
-        guard Settings.musicCacheEnabled, !isCached(video.id),
-              isCurrent()
-        else { return isCached(video.id) }
+        // 順番待ちの間にOFF／削除されていたらやめる。
+        // 再判定で外れた理由は予約診断へ残す
+        guard Settings.musicCacheEnabled else {
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)cache-off stage=download-start")
+            return isCached(video.id)
+        }
+        guard !isCached(video.id) else {
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)already-cached"
+                    + " stage=download-start")
+            return true
+        }
+        guard isCurrent() else {
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)\(rejudgeReason())"
+                    + " stage=download-start-rejudge")
+            return isCached(video.id)
+        }
         let fileName = "\(video.id).m4a"
         let destination = directory.appendingPathComponent(fileName)
         let expectedDuration = candidate.expectedDuration
@@ -718,6 +920,15 @@ final class MusicCacheStore: ObservableObject {
         // 全体長が上限を超える曲は取得を始めない
         if let contentLength = candidate.contentLength,
            contentLength > Settings.musicCacheLimitBytes {
+            Settings.musicCacheDebug =
+                "stage=limit reason=content-length-over-limit"
+                + " contentLength=\(contentLength)"
+                + " limit=\(Settings.musicCacheLimitBytes)"
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)content-length-over-limit"
+                    + " stage=download-start"
+                    + " contentLength=\(contentLength)"
+                    + " limit=\(Settings.musicCacheLimitBytes)")
             return false
         }
         var fetchCandidate = candidate
@@ -734,7 +945,13 @@ final class MusicCacheStore: ObservableObject {
             for: fetchCandidate) {
             fetchCandidate.gvsPoToken = token
         }
-        guard isCurrent() else { return false }
+        guard isCurrent() else {
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)\(rejudgeReason())"
+                    + " stage=download-start-rejudge"
+                    + " after=token")
+            return false
+        }
         var result = await fetchAudio(
             fetchCandidate, to: destination,
             expectedDuration: expectedDuration,
@@ -765,6 +982,10 @@ final class MusicCacheStore: ObservableObject {
                 + " mint="
                 + PoTokenGenerator.shared.lastDiagnostic(
                     context: fetchCandidate.gvsPoTokenContext)
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)fetch-failed \(result.detail)"
+                    + " status="
+                    + "\(result.status.map(String.init) ?? "none")")
             if result.status == 403 {
                 // 再生のたびに取得を繰り返さないよう抑制する
                 failureSuppression[video.id] =
@@ -790,14 +1011,45 @@ final class MusicCacheStore: ObservableObject {
             durationOK = (0.8...1.25).contains(ratio)
                 || (1.6...2.5).contains(ratio)
         }
+        // 検証失敗の理由を区別する（音声トラック無し／
+        // 長さ比が範囲外／再判定で外れた等）
+        let durationRatio: Double? = {
+            guard let expectedDuration, expectedDuration > 0,
+                  duration > 0 else { return nil }
+            return duration / expectedDuration
+        }()
+        let verifyReason: String
+        if audioTracks.isEmpty {
+            verifyReason = "no-audio-track"
+        } else if duration <= 0 {
+            verifyReason = "duration-zero"
+        } else if !durationOK {
+            verifyReason = "duration-ratio"
+        } else if !Settings.musicCacheEnabled {
+            verifyReason = "cache-off"
+        } else {
+            verifyReason = rejudgeReason()
+        }
         guard !audioTracks.isEmpty, durationOK,
               Settings.musicCacheEnabled, isCurrent() else {
             Settings.musicCacheDebug =
-                "stage=verify tracks=\(audioTracks.count)"
+                "stage=verify reason=\(verifyReason)"
+                + " tracks=\(audioTracks.count)"
                 + " duration=\(Int(duration))"
                 + " expected="
                 + "\(expectedDuration.map { String(Int($0)) } ?? "none")"
+                + " ratio="
+                + (durationRatio.map {
+                    String(format: "%.2f", $0)
+                } ?? "none")
                 + " pot=\(fetchCandidate.gvsPoToken != nil)"
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)verify-failed"
+                    + " reason=\(verifyReason)"
+                    + " ratio="
+                    + (durationRatio.map {
+                        String(format: "%.2f", $0)
+                    } ?? "none"))
             try? FileManager.default.removeItem(at: destination)
             return false
         }
@@ -805,8 +1057,13 @@ final class MusicCacheStore: ObservableObject {
         let bytes = fileSize(at: destination)
         guard bytes <= Settings.musicCacheLimitBytes else {
             Settings.musicCacheDebug =
-                "stage=limit bytes=\(bytes)"
+                "stage=limit reason=bytes-over-limit"
+                + " bytes=\(bytes)"
                 + " limit=\(Settings.musicCacheLimitBytes)"
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)bytes-over-limit"
+                    + " bytes=\(bytes)"
+                    + " limit=\(Settings.musicCacheLimitBytes)")
             try? FileManager.default.removeItem(at: destination)
             return false
         }
@@ -838,6 +1095,13 @@ final class MusicCacheStore: ObservableObject {
             }
         }
         guard Settings.musicCacheEnabled, isCurrent() else {
+            let registerReason = Settings.musicCacheEnabled
+                ? rejudgeReason() : "cache-off"
+            Settings.musicCacheDebug =
+                "stage=register reason=\(registerReason)"
+            recordCacheReserveDiagnostic(
+                "\(reasonPrefix)\(registerReason)"
+                    + " stage=register")
             try? FileManager.default.removeItem(at: destination)
             if let artworkFileName {
                 try? FileManager.default.removeItem(
@@ -879,12 +1143,21 @@ final class MusicCacheStore: ObservableObject {
         if Settings.musicArtworkQuality != artworkQuality {
             refreshArtworkIfNeeded()
         }
+        let saved = isCached(video.id)
         Settings.musicCacheDebug =
-            "stage=done ok=\(isCached(video.id))"
+            "stage=done ok=\(saved)"
             + " bytes=\(bytes)"
             + " pot=\(fetchCandidate.gvsPoToken != nil)"
+        recordCacheReserveDiagnostic(
+            saved
+                ? "\(manual ? "manual=saved" : "result=saved")"
+                    + " bytes=\(bytes)"
+                    + " queued=\(downloadingIDs.count)"
+                : "\(reasonPrefix)evicted-by-limit"
+                    + " bytes=\(bytes)"
+                    + " limit=\(Settings.musicCacheLimitBytes)")
         // 上限超過で今入れた曲自体が消えた場合は失敗扱い
-        return isCached(video.id)
+        return saved
     }
 
     /// 通常再生と同じ共通経路でGVS PO Tokenを取る。
@@ -946,19 +1219,44 @@ final class MusicCacheStore: ObservableObject {
             try? FileManager.default.removeItem(at: partialURL)
         }
         guard let handle = try? FileHandle(
-            forWritingTo: partialURL) else { return (false, nil, "file-handle") }
+            forWritingTo: partialURL) else {
+            return (false, nil, "reason=write-file-handle")
+        }
         defer { try? handle.close() }
 
         var offset: Int64 = 0
         var totalBytes: Int64? = nil
         var lastStatus: Int? = nil
+        // 失敗理由を種別ごとに区別して診断へ残す
+        // （通信／Range無視200／Content-Range不一致／
+        // 全体長不明／書き込み失敗等。URL・IDは含めない）
+        func detail(_ reason: String,
+                    _ extra: String = "") -> String {
+            "reason=\(reason) offset=\(offset)"
+                + " total="
+                + "\(totalBytes.map(String.init) ?? "unknown")"
+                + " chunk=\(chunkBytes)"
+                + (extra.isEmpty ? "" : " \(extra)")
+        }
+        func writeErrorDetail(_ error: Error) -> String {
+            let nsError = error as NSError
+            return "writeError=\(nsError.domain):\(nsError.code)"
+        }
         while totalBytes == nil || offset < (totalBytes ?? 0) {
             guard isCurrent(), Settings.musicCacheEnabled
-            else { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+            else {
+                return (false, lastStatus,
+                        detail(Settings.musicCacheEnabled
+                            ? "superseded-or-excluded"
+                            : "cache-off"))
+            }
             // 上限を大きく超える取得は途中で止める
             // （アートワーク分を残すため上限そのもので切る）
             if offset > Settings.musicCacheLimitBytes {
-                return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+                return (false, lastStatus,
+                        detail("over-limit",
+                               "limit="
+                                   + "\(Settings.musicCacheLimitBytes)"))
             }
             let end = totalBytes.map {
                 min(offset + chunkBytes, $0) - 1
@@ -974,7 +1272,15 @@ final class MusicCacheStore: ObservableObject {
                 (data, response) = try await AppNetwork.session
                     .data(for: request)
             } catch {
-                return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+                let code: String
+                if let urlError = error as? URLError {
+                    code = "urlError=\(urlError.code.rawValue)"
+                } else {
+                    let nsError = error as NSError
+                    code = "error=\(nsError.domain):\(nsError.code)"
+                }
+                return (false, lastStatus,
+                        detail("network", code))
             }
             let http = response as? HTTPURLResponse
             let status = http?.statusCode
@@ -984,35 +1290,86 @@ final class MusicCacheStore: ObservableObject {
                 continue
             }
             guard let status, status < 400 else {
-                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+                return (false, status, detail("http"))
             }
             if status == 200 {
                 // Rangeが無視された。全体を1回で受け取れた
                 // 場合だけ成功とし、途中からの200は失敗
-                guard offset == 0 else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
                 let declared = http?.expectedContentLength ?? -1
-                guard declared > 0,
-                      Int64(data.count) == declared,
-                      declared <= Settings.musicCacheLimitBytes
-                else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+                guard offset == 0 else {
+                    return (false, status,
+                            detail("range-ignored-200",
+                                   "declared=\(declared)"
+                                       + " data=\(data.count)"))
+                }
+                guard declared > 0 else {
+                    return (false, status,
+                            detail("range-ignored-200-unknown-length",
+                                   "declared=\(declared)"
+                                       + " data=\(data.count)"))
+                }
+                guard Int64(data.count) == declared else {
+                    return (false, status,
+                            detail("range-ignored-200-length-mismatch",
+                                   "declared=\(declared)"
+                                       + " data=\(data.count)"))
+                }
+                guard declared <= Settings.musicCacheLimitBytes
+                else {
+                    return (false, status,
+                            detail("over-limit",
+                                   "declared=\(declared)"
+                                       + " limit="
+                                       + "\(Settings.musicCacheLimitBytes)"))
+                }
                 totalBytes = declared
                 do { try handle.write(contentsOf: data) }
-                catch { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+                catch {
+                    return (false, status,
+                            detail("write-failed",
+                                   writeErrorDetail(error)))
+                }
                 offset = declared
                 break
             }
-            guard status == 206,
-                  let range = Self.parseContentRange(
-                      http?.value(forHTTPHeaderField:
-                                      "Content-Range")),
-                  range.start == offset,
-                  range.end >= range.start,
-                  Int64(data.count) == range.end - range.start + 1
-            else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+            guard status == 206 else {
+                return (false, status,
+                        detail("unexpected-status"))
+            }
+            let rangeHeader = http?.value(
+                forHTTPHeaderField: "Content-Range")
+            guard let range = Self.parseContentRange(rangeHeader)
+            else {
+                return (false, status,
+                        detail("content-range-invalid",
+                               "header=\(rangeHeader != nil)"))
+            }
+            guard range.start == offset else {
+                return (false, status,
+                        detail("content-range-start-mismatch",
+                               "rangeStart=\(range.start)"
+                                   + " rangeEnd=\(range.end)"))
+            }
+            guard range.end >= range.start else {
+                return (false, status,
+                        detail("content-range-invalid-bounds",
+                               "rangeStart=\(range.start)"
+                                   + " rangeEnd=\(range.end)"))
+            }
+            guard Int64(data.count)
+                    == range.end - range.start + 1 else {
+                return (false, status,
+                        detail("content-range-length-mismatch",
+                               "rangeStart=\(range.start)"
+                                   + " rangeEnd=\(range.end)"
+                                   + " data=\(data.count)"))
+            }
             if let knownTotal = totalBytes,
                let rangeTotal = range.total,
                knownTotal != rangeTotal {
-                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+                return (false, status,
+                        detail("content-range-total-mismatch",
+                               "rangeTotal=\(rangeTotal)"))
             }
             if totalBytes == nil {
                 totalBytes = range.total
@@ -1020,39 +1377,69 @@ final class MusicCacheStore: ObservableObject {
             // 全体長が分からない応答では完全性を
             // 確認できないため成功にしない
             guard let knownTotal = totalBytes else {
-                return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)")
+                return (false, status, detail("total-unknown"))
             }
             // 上限より大きい曲は他曲を消さずに諦める
             guard knownTotal <= Settings.musicCacheLimitBytes
-            else { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+            else {
+                return (false, status,
+                        detail("over-limit",
+                               "limit="
+                                   + "\(Settings.musicCacheLimitBytes)"))
+            }
             do { try handle.write(contentsOf: data) }
-            catch { return (false, status, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+            catch {
+                return (false, status,
+                        detail("write-failed",
+                               writeErrorDetail(error)))
+            }
             offset = range.end + 1
         }
         guard let totalBytes, offset == totalBytes, totalBytes > 0
-        else { return (false, lastStatus, "offset=\(offset) total=\(totalBytes.map(String.init) ?? "unknown") chunk=\(chunkBytes)") }
+        else {
+            return (false, lastStatus, detail("incomplete"))
+        }
         if let estimated = candidate.estimatedBytes,
            estimated > 0,
            abs(totalBytes - estimated) > max(1024 * 1024,
                                              estimated / 10) {
-            return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)")
+            return (false, lastStatus,
+                    detail("estimated-mismatch",
+                           "estimated=\(estimated)"
+                               + " diff="
+                               + "\(abs(totalBytes - estimated))"))
         }
         do {
             try handle.synchronize()
             try handle.close()
-        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)") }
+        } catch {
+            return (false, lastStatus,
+                    detail("write-sync-failed",
+                           writeErrorDetail(error)))
+        }
         let size = (try? FileManager.default
             .attributesOfItem(atPath: partialURL.path)[.size]
             as? Int) ?? 0
-        guard Int64(size) == totalBytes, isCurrent() else {
-            return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)")
+        guard Int64(size) == totalBytes else {
+            return (false, lastStatus,
+                    detail("write-size-mismatch",
+                           "fileSize=\(size)"))
+        }
+        guard isCurrent() else {
+            return (false, lastStatus,
+                    detail("superseded-or-excluded"))
         }
         do {
             try? FileManager.default.removeItem(at: destination)
             try FileManager.default.moveItem(at: partialURL,
                                              to: destination)
-        } catch { return (false, lastStatus, "offset=\(offset) total=\(totalBytes) chunk=\(chunkBytes)") }
-        return (true, lastStatus, "offset=\(offset) total=\(totalBytes)")
+        } catch {
+            return (false, lastStatus,
+                    detail("write-move-failed",
+                           writeErrorDetail(error)))
+        }
+        return (true, lastStatus,
+                "reason=ok offset=\(offset) total=\(totalBytes)")
     }
 
     /// "bytes 0-1023/4096" 形式のContent-Rangeを読む
@@ -1133,6 +1520,13 @@ final class MusicCacheStore: ObservableObject {
                     qualityChanged = true
                     break
                 }
+                if data == nil {
+                    // 試行済みとしてセッション内固定されるため、
+                    // 失敗した事実を診断に残す
+                    Diag.record(Diag.dearrow,
+                        "アートワーク補完失敗 quality=\(quality)"
+                            + "（試行済み固定）")
+                }
                 guard let data,
                       self.items.contains(where: {
                           $0.id == target.id
@@ -1146,7 +1540,12 @@ final class MusicCacheStore: ObservableObject {
                     .appendingPathComponent(name)
                 guard (try? data.write(to: artworkURL,
                                        options: .atomic)) != nil
-                else { continue }
+                else {
+                    Diag.record(Diag.dearrow,
+                        "アートワーク保存失敗 quality=\(quality)"
+                            + "（試行済み固定）")
+                    continue
+                }
                 // 取得中に削除・差し替えされていたら残さない
                 guard let currentIndex = self.items.firstIndex(
                           where: { $0.id == target.id }),

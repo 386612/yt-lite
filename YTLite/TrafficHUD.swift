@@ -1,7 +1,7 @@
 import SwiftUI
 import Darwin
 
-/// 通信量HUD（設定→その他→診断、デフォルトOFF）。
+/// 通信量HUD（設定→診断、デフォルトOFF）。
 ///
 /// 計測はネットワークインターフェース（en*＝Wi-Fi／
 /// pdp_ip*＝モバイル回線）の送受信カウンタ差分。

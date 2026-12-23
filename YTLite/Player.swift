@@ -113,6 +113,10 @@ final class BotFallbackConfirmationCenter: ObservableObject {
     }
 }
 
+/// Diagnostics.liveSnapshot が Player.directBlockedRemainingSeconds
+/// として参照するための別名
+typealias Player = PlayerController
+
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
 final class PlayerController: ObservableObject {
@@ -293,9 +297,18 @@ final class PlayerController: ObservableObject {
     /// 直接取得が403等で弾かれたら、しばらく中継優先に戻す。
     /// 毎動画で直接取得の失敗待ちを繰り返さないため。
     /// メイン／ショートで共有するのでstatic（全てMainActor上）
-    private static var directBlockedUntil = Date.distantPast
+    /// Diagnostics.liveSnapshot（nonisolated）から読むため
+    /// nonisolated(unsafe)。書き込みは従来通りMainActor上
+    /// だけ（候補失敗時・直接成功時）で行う
+    nonisolated(unsafe) private static var directBlockedUntil =
+        Date.distantPast
     private static var directBlocked: Bool {
         Date() < directBlockedUntil
+    }
+    /// 直接取得ブロックの残り秒（無ければ0）。診断表示用
+    nonisolated static var directBlockedRemainingSeconds: Int {
+        max(0, Int(directBlockedUntil.timeIntervalSinceNow
+            .rounded(.up)))
     }
     /// 現在試している取得経路（再生開始診断の表示用）
     private var currentAttemptProxied = true
@@ -346,6 +359,115 @@ final class PlayerController: ObservableObject {
     private var lastFailureDiagnostic: String = ""
     private var candidateIndex = 0
     private var loadGeneration = 0
+    /// stall／候補落下の診断用カウンタ（loadごとに数え直す）。
+    /// 再生開始診断はready時だけ更新されていたため、止まった
+    /// 場合に「開始は成功した」古い記録しか残らなかった
+    private var stallCount = 0
+    private var candidateFallCount = 0
+    private var lastStallDiagAt = Date.distantPast
+
+    /// 候補の診断表記（URL・ID・トークン値は含めない）
+    private func attemptDiagText(
+        _ attempt: (candidate: InnerTube.StreamCandidate,
+                    proxied: Bool)) -> String {
+        let candidate = attempt.candidate
+        let kind: String
+        if candidate.audioOnlyFormat {
+            kind = "audioOnly"
+        } else if let height = candidate.hdrHeight {
+            kind = "composition\(height)p"
+        } else if candidate.isVP9HLS {
+            kind = "vp9HLS"
+        } else if candidate.isAVC1HLS {
+            kind = "avc1HLS"
+        } else if candidate.isFilteredHLS {
+            kind = "filteredHLS"
+        } else {
+            kind = "hls/progressive"
+        }
+        var text = kind
+            + "/" + (effectiveProxied(attempt) ? "中継" : "直接")
+            + "/pot=" + (candidate.gvsPoToken != nil
+                         ? "有" : "無")
+        if let source = candidate.routeSource {
+            let authName: String
+            switch source.auth {
+            case .guest: authName = "guest"
+            case .oauth: authName = "oauth"
+            case .cookie: authName = "cookie"
+            }
+            text += "/src=\(source.clientName)/\(authName)"
+        }
+        return text
+    }
+
+    /// 位置とバッファ量の診断表記
+    private func bufferDiagText(item: AVPlayerItem?) -> String {
+        let position = player.currentTime().seconds
+        let positionText = position.isFinite
+            ? String(format: "%.1f", position) : "不明"
+        guard let item else {
+            return "pos=\(positionText)s buffer=アイテム無し"
+        }
+        let ahead = position.isFinite
+            ? bufferedEnd(of: item, at: position)
+                .map { max($0 - position, 0) }
+            : nil
+        return "pos=\(positionText)s"
+            + " bufferAhead="
+            + (ahead.map { String(format: "%.1f", $0) }
+               ?? "不明") + "s"
+            + " empty=\(item.isPlaybackBufferEmpty)"
+            + " likelyKeepUp="
+            + "\(item.isPlaybackLikelyToKeepUp)"
+    }
+
+    /// errorLogの要約（errorCommentは短縮・伏字済みの形だけ）
+    private func errorLogDiagText(item: AVPlayerItem?) -> String {
+        guard let item, let log = item.errorLog(),
+              let last = log.events.last else {
+            return "errorLog=無し"
+        }
+        var text = "errorLog events=\(log.events.count)"
+            + " last=\(last.errorDomain)"
+            + "/\(last.errorStatusCode)"
+        if let comment = Self.sanitizedErrorComment(
+            last.errorComment) {
+            text += " " + comment
+        }
+        return text
+    }
+
+    /// stall・候補落下・最終失敗をDiag.stallへ記録し、
+    /// 再生開始診断（Diag.playback）も同じ内容で更新する
+    /// （ready時の「準備完了」だけが残らないように）
+    private func recordStallDiag(
+        event: String,
+        attempt: (candidate: InnerTube.StreamCandidate,
+                  proxied: Bool),
+        item: AVPlayerItem?, extra: String = "") {
+        let loader = loaderStatus(for: attempt)
+        let line = "\(event): stall回数=\(stallCount)"
+            + " 落下回数=\(candidateFallCount)"
+            + " 候補=\(attemptDiagText(attempt))"
+            + " " + bufferDiagText(item: item)
+            + " " + errorLogDiagText(item: item)
+            + " loader=" + (loader.isEmpty ? "無し" : loader)
+            + (extra.isEmpty ? "" : " " + extra)
+        Diag.record(Diag.stall, line)
+        Settings.playbackDebug = line
+            + " / 解決: " + resolveTiming
+    }
+
+    /// 試した候補列の要約（Music直接→中継でも止まった
+    /// 最終状態の切り分け用）
+    private func attemptsDiagText() -> String {
+        attempts.map { attemptDiagText($0) }
+            .joined(separator: " → ")
+    }
+    /// Music音声の候補失敗時にGVS発行し直しを試した
+    /// loadGeneration（同じ再生で繰り返さない）
+    private var gvsFreshRetriedGeneration = -1
     /// 再生開始の段階別計測（設定の再生開始診断用）
     private var loadStartedAt = Date()
     private var resolveFinishedAt: Date?
@@ -500,6 +622,61 @@ final class PlayerController: ObservableObject {
                 }
                 self.prefetched[key] = resolution
                 self.prefetchedAt[key] = Date()
+                // 先読み候補にpotが付いていない場合は裏で
+                // 発行完了を待ち、先読み保持と待機側へ
+                // 付け直す（再生開始時に付け直す待ちを
+                // 減らす。待機アイテムのURL自体は固定）
+                if Settings.poTokenEnabled,
+                   let candidate = resolution.candidates.first,
+                   candidate.gvsPoToken == nil {
+                    let context = candidate.gvsPoTokenContext
+                    Task { [weak self] in
+                        guard let token = await InnerTube
+                            .gvsPoToken(
+                                context: context,
+                                timeoutSeconds: 15),
+                              let self,
+                              var stored = self.prefetched[key],
+                              stored.candidates.first?.url
+                                == candidate.url
+                        else { return }
+                        for index in stored.candidates.indices
+                        where stored.candidates[index]
+                            .gvsPoToken == nil {
+                            stored.candidates[index]
+                                .gvsPoToken = token
+                        }
+                        for index in stored.hdrCandidates.indices
+                        where stored.hdrCandidates[index]
+                            .gvsPoToken == nil {
+                            stored.hdrCandidates[index]
+                                .gvsPoToken = token
+                        }
+                        for index in stored
+                            .sdrHighCandidates.indices
+                        where stored.sdrHighCandidates[index]
+                            .gvsPoToken == nil {
+                            stored.sdrHighCandidates[index]
+                                .gvsPoToken = token
+                        }
+                        self.prefetched[key] = stored
+                        if self.standbyVideoID == videoID {
+                            self.standbyResolution = stored
+                            for index in self.standbyAttempts
+                                .indices
+                            where self.standbyAttempts[index]
+                                .candidate.gvsPoToken == nil {
+                                self.standbyAttempts[index]
+                                    .candidate.gvsPoToken = token
+                            }
+                            if self.standbyLoader?.gvsPoToken
+                                == nil {
+                                self.standbyLoader?.gvsPoToken =
+                                    token
+                            }
+                        }
+                    }
+                }
                 if standby, !audioOnly, !Task.isCancelled,
                    self.currentVideoID != videoID,
                    self.standbyVideoID == nil {
@@ -522,6 +699,84 @@ final class PlayerController: ObservableObject {
             }
         }
     }
+    /// 候補にGVS PO Tokenが付いていない場合、再生開始を
+    /// 止めずに裏で発行完了を待ち、取れたら候補・試行列・
+    /// ローダー・先読み保持へ付け直す。直接取得中の
+    /// アイテムURL自体は固定のため付け替えられないが、
+    /// 中継ローダーの続き取得と、失敗時の次試行・画質
+    /// 切替・再読み込みでは新しいトークンが使われる。
+    /// 従来は並行発行の結果を受け取らず、発行が終わっても
+    /// 候補へ付かないままだった
+    private func scheduleGvsTokenBackfill(
+        videoID: String, generation: Int) {
+        guard Settings.poTokenEnabled,
+              let candidate = candidates.first
+                ?? currentStreamCandidate,
+              candidate.gvsPoToken == nil else { return }
+        let context = candidate.gvsPoTokenContext
+        let candidateURL = candidate.url
+        Task { [weak self] in
+            guard let token = await InnerTube.gvsPoToken(
+                context: context, timeoutSeconds: 15)
+            else { return }
+            guard let self,
+                  self.currentVideoID == videoID,
+                  generation == self.loadGeneration else { return }
+            for index in self.candidates.indices
+            where self.candidates[index].gvsPoToken == nil {
+                self.candidates[index].gvsPoToken = token
+            }
+            for index in self.hdrCandidates.indices
+            where self.hdrCandidates[index].gvsPoToken == nil {
+                self.hdrCandidates[index].gvsPoToken = token
+            }
+            for index in self.sdrHighCandidates.indices
+            where self.sdrHighCandidates[index].gvsPoToken == nil {
+                self.sdrHighCandidates[index].gvsPoToken = token
+            }
+            for index in self.attempts.indices
+            where self.attempts[index].candidate.gvsPoToken == nil {
+                self.attempts[index].candidate.gvsPoToken = token
+            }
+            if self.currentStreamCandidate?.gvsPoToken == nil {
+                self.currentStreamCandidate?.gvsPoToken = token
+            }
+            if self.streamLoader?.gvsPoToken == nil {
+                self.streamLoader?.gvsPoToken = token
+            }
+            for loader in self.extraStreamLoaders
+            where loader.gvsPoToken == nil {
+                loader.gvsPoToken = token
+            }
+            // 先読み保持側も揃え、再オープンで古い候補を
+            // 使わないようにする
+            for key in Array(self.prefetched.keys) {
+                guard var resolution = self.prefetched[key],
+                      resolution.candidates.contains(where: {
+                          $0.url == candidateURL
+                      }) else { continue }
+                for index in resolution.candidates.indices
+                where resolution.candidates[index]
+                    .gvsPoToken == nil {
+                    resolution.candidates[index].gvsPoToken = token
+                }
+                for index in resolution.hdrCandidates.indices
+                where resolution.hdrCandidates[index]
+                    .gvsPoToken == nil {
+                    resolution.hdrCandidates[index]
+                        .gvsPoToken = token
+                }
+                for index in resolution.sdrHighCandidates.indices
+                where resolution.sdrHighCandidates[index]
+                    .gvsPoToken == nil {
+                    resolution.sdrHighCandidates[index]
+                        .gvsPoToken = token
+                }
+                self.prefetched[key] = resolution
+            }
+        }
+    }
+
     /// 解決済み候補から待機アイテムを作り、0秒で停止したまま
     /// 読み込ませる。失敗したら待機を捨てるだけで、スクロール時に
     /// 通常のloadが次の取得経路（中継等）で再生し直す
@@ -1069,6 +1324,35 @@ final class PlayerController: ObservableObject {
                 if self.playbackStarted {
                     self.isBuffering = true
                 }
+                self.stallCount += 1
+                // stall通知が連続する場合は記録を間引く
+                // （回数は次回記録に累計で出る）
+                if self.stallCount == 1
+                    || Date().timeIntervalSince(
+                        self.lastStallDiagAt) >= 10 {
+                    self.lastStallDiagAt = Date()
+                    if self.attempts.indices
+                        .contains(self.candidateIndex) {
+                        self.recordStallDiag(
+                            event: "stall",
+                            attempt: self.attempts[
+                                self.candidateIndex],
+                            item: item,
+                            extra: "audioOnly="
+                                + "\(self.currentAudioOnly)"
+                                + " started="
+                                + "\(self.playbackStarted)")
+                    } else {
+                        Diag.record(
+                            Diag.stall,
+                            "stall: stall回数="
+                                + "\(self.stallCount)"
+                                + " 候補無し（ローカル再生等） "
+                                + self.bufferDiagText(item: item)
+                                + " "
+                                + self.errorLogDiagText(item: item))
+                    }
+                }
                 self.player.playImmediately(atRate: self.effectiveRate)
             }
         }
@@ -1129,6 +1413,50 @@ final class PlayerController: ObservableObject {
     /// ため、2秒確認後に認証付きplayer応答のtrackingを取り直して
     /// 差し替える（取れなければゲスト分で従来通り送る）。
     /// 取り直しは裏で行い、再生開始は止めない
+    /// サーバー履歴の送信結果をDiag.historyへ記録する。
+    /// tracking取得段階の記録（InnerTube側担当）を消さない
+    /// よう、既存値へ「送信:」行を足す形で残す（古い送信行
+    /// だけ差し替える）。HTTP状態はreportWatchHistory内で
+    /// 完結しPlayer側では取得できないため、ここでは
+    /// 認証付き／ゲストの別と送信条件を記録する
+    private func recordHistorySendDiag(_ line: String) {
+        let existing = Diag.value(Diag.history)
+        guard existing != "未取得" else {
+            Diag.record(Diag.history, line)
+            return
+        }
+        var lines = existing
+            .components(separatedBy: "\n")
+            .filter { !$0.hasPrefix("送信:") }
+        lines.append(line)
+        if lines.count > 6 {
+            lines = Array(lines.suffix(6))
+        }
+        Diag.record(Diag.history,
+                    lines.joined(separator: "\n"))
+    }
+
+    private func historySendLine(
+        kind: String,
+        tracking: InnerTube.PlaybackTracking?,
+        position: Double) -> String {
+        let authName: String
+        switch tracking?.auth {
+        case .guest: authName = "guest"
+        case .oauth: authName = "oauth"
+        case .cookie: authName = "cookie"
+        case nil: authName = "無し"
+        }
+        return "送信: \(kind)"
+            + " trackingAuth=" + authName
+            + " 認証付き="
+            + "\(tracking?.isAuthenticated ?? false)"
+            + " serverHistory=\(Settings.serverHistoryEnabled)"
+            + " paused=\(Settings.historyPaused)"
+            + " login=\(Settings.isLoggedIn)"
+            + " pos=" + String(format: "%.1f", position) + "s"
+    }
+
     private func scheduleWatchHistoryReport(videoID: String) {
         // ローカルファイル再生は従来通りサーバー履歴に送らない
         guard !trackingReported, currentFileURL == nil else { return }
@@ -1147,8 +1475,15 @@ final class PlayerController: ObservableObject {
             }
             guard !Task.isCancelled,
                   self.currentVideoID == videoID,
-                  !self.trackingReported,
-                  let tracking = effective else { return }
+                  !self.trackingReported else { return }
+            guard let tracking = effective else {
+                self.recordHistorySendDiag(
+                    self.historySendLine(
+                        kind: "開始記録・tracking無しで中止",
+                        tracking: nil,
+                        position: self.currentTime))
+                return
+            }
             self.tracking = tracking
             self.trackingReported = true
             self.lastWatchtimeReportAt = Date()
@@ -1158,6 +1493,17 @@ final class PlayerController: ObservableObject {
             await InnerTube.reportWatchHistory(
                 tracking: tracking, cpn: cpn, currentTime: position,
                 segmentStart: 0, isWatchtime: false, isFinal: false)
+            // 送信後に記録する（InnerTube側がHTTP状態を
+            // 記録していれば、それを残したまま足す）
+            let gated = !Settings.serverHistoryEnabled
+                || Settings.historyPaused
+                || !Settings.isLoggedIn
+            self.recordHistorySendDiag(
+                self.historySendLine(
+                    kind: gated
+                        ? "開始記録・条件不足で未送信"
+                        : "開始記録・送信済み",
+                    tracking: tracking, position: position))
         }
     }
 
@@ -1172,11 +1518,19 @@ final class PlayerController: ObservableObject {
         lastWatchtimeReportAt = Date()
         lastWatchtimePosition = position
         let cpn = trackingCPN
-        Task {
+        Task { [weak self] in
             await InnerTube.reportWatchHistory(
                 tracking: tracking, cpn: cpn, currentTime: position,
                 segmentStart: segmentStart, isWatchtime: true,
                 isFinal: isFinal)
+            // 30秒ごとのwatchtimeは記録しない（最終だけ）
+            if isFinal {
+                self?.recordHistorySendDiag(
+                    self?.historySendLine(
+                        kind: "watchtime最終・送信済み",
+                        tracking: tracking,
+                        position: position) ?? "")
+            }
         }
     }
 
@@ -1311,6 +1665,9 @@ final class PlayerController: ObservableObject {
         resolveTiming = ""
         firstFrameRecorded = false
         playbackStarted = false
+        stallCount = 0
+        candidateFallCount = 0
+        lastStallDiagAt = .distantPast
         uncapTask?.cancel()
         // 解決（playerリクエスト）の待ち時間と重ねてマニフェスト
         // ホストへ事前接続し、解決後のマニフェスト取得で
@@ -1381,6 +1738,8 @@ final class PlayerController: ObservableObject {
             startSideTasks(resolution: resolution, videoID: videoID,
                            audioOnly: audioOnly,
                            captionRestore: captionRestore)
+            scheduleGvsTokenBackfill(videoID: videoID,
+                                     generation: generation)
             return
         }
         // 別の動画を開いたら待機はもう次ではないので捨てる
@@ -1487,6 +1846,8 @@ final class PlayerController: ObservableObject {
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
             startCandidate(autoplay: autoplay, generation: generation)
+            scheduleGvsTokenBackfill(videoID: videoID,
+                                     generation: generation)
             startSideTasks(resolution: resolution, videoID: videoID,
                            audioOnly: audioOnly,
                            captionRestore: captionRestore)
@@ -1548,6 +1909,14 @@ final class PlayerController: ObservableObject {
             allAttemptsFailed = true
             compositionStallTask?.cancel()
             compositionStallTask = nil
+            if let lastAttempt = attempts.last {
+                recordStallDiag(
+                    event: "最終失敗（候補尽き）",
+                    attempt: lastAttempt,
+                    item: player.currentItem,
+                    extra: "audioOnly=\(currentAudioOnly)"
+                        + " 試行列=[\(attemptsDiagText())]")
+            }
             if errorMessage == nil {
                 errorMessage = L("再生できませんでした（ストリーム取得は成功、再生開始に失敗）")
             }
@@ -1673,6 +2042,23 @@ final class PlayerController: ObservableObject {
         let failureReason = [reason, diagnostic]
             .filter { !$0.isEmpty }
             .joined(separator: " / ")
+        candidateFallCount += 1
+        let nextAttempt = candidateIndex + 1 < attempts.count
+            ? attempts[candidateIndex + 1] : nil
+        recordStallDiag(
+            event: nextAttempt == nil
+                ? "候補落下（落下先なし・最終）" : "候補落下",
+            attempt: attempt, item: player.currentItem,
+            extra: "理由="
+                + (failureReason.isEmpty
+                   ? "不明" : failureReason)
+                + " 次候補="
+                + (nextAttempt.map { attemptDiagText($0) }
+                   ?? "なし")
+                + " audioOnly=\(currentAudioOnly)"
+                + (nextAttempt == nil
+                   ? " 試行列=[\(attemptsDiagText())]"
+                   : ""))
         if !diagnostic.isEmpty {
             lastFailureDiagnostic = failureReason
         }
@@ -1739,6 +2125,47 @@ final class PlayerController: ObservableObject {
         }
         candidateIndex += 1
         if candidateIndex < attempts.count {
+            // Music音声が同じ候補の直接→中継へ落ちる場合、
+            // 同じpotのままでは約50秒で止まる失敗を繰り返す
+            // 可能性がある。1回だけ発行し直して（pot無しなら
+            // 発行完了を待って）から次試行へ進む
+            let next = attempts[candidateIndex]
+            if currentAudioOnly,
+               next.candidate.audioOnlyFormat,
+               next.candidate.url == attempt.candidate.url,
+               Settings.poTokenEnabled,
+               gvsFreshRetriedGeneration != generation {
+                gvsFreshRetriedGeneration = generation
+                let nextIndex = candidateIndex
+                let context = next.candidate.gvsPoTokenContext
+                let hadToken = next.candidate.gvsPoToken != nil
+                Task { [weak self] in
+                    let token = await InnerTube.gvsPoToken(
+                        context: context, timeoutSeconds: 15,
+                        waiting: !hadToken, fresh: hadToken)
+                    guard let self,
+                          generation == self.loadGeneration,
+                          nextIndex == self.candidateIndex
+                    else { return }
+                    if let token {
+                        for index in self.attempts.indices
+                        where self.attempts[index].candidate.url
+                            == next.candidate.url {
+                            self.attempts[index].candidate
+                                .gvsPoToken = token
+                        }
+                        for index in self.candidates.indices
+                        where self.candidates[index].url
+                            == next.candidate.url {
+                            self.candidates[index]
+                                .gvsPoToken = token
+                        }
+                    }
+                    self.startCandidate(autoplay: autoplay,
+                                        generation: generation)
+                }
+                return
+            }
             startCandidate(autoplay: autoplay, generation: generation)
         } else {
             isLoading = false
@@ -2136,6 +2563,16 @@ final class PlayerController: ObservableObject {
             compositionStallTask?.cancel()
             compositionStallTask = nil
             let nsError = item.error as NSError?
+            recordStallDiag(
+                event: "最終失敗（アイテム失敗）",
+                attempt: attempt, item: item,
+                extra: "理由="
+                    + (nsError.map {
+                        "再生エラー \($0.domain) \($0.code)"
+                    } ?? "再生エラー")
+                    + (diagnostic.map { " / " + $0 } ?? "")
+                    + " audioOnly=\(currentAudioOnly)"
+                    + " 試行列=[\(attemptsDiagText())]")
             let status = loaderStatus(for: attempt)
             errorMessage = L("再生エラー: ")
                 + (item.error?.localizedDescription ?? L("不明"))
@@ -2272,7 +2709,17 @@ final class PlayerController: ObservableObject {
                             generation: generation, reason: "無進捗")
                         return
                     }
-                    // 落ち先が無い場合は数え直して再開を試み続ける
+                    // 落ち先が無い場合は数え直して再開を試み続ける。
+                    // Music直接→中継でも止まった最終状態は
+                    // ここで記録する（10秒ごとの再記録になるが
+                    // 止まっている間だけ）
+                    self.recordStallDiag(
+                        event: "無進捗（落下先なし・停止継続）",
+                        attempt: attempt, item: item,
+                        extra: "audioOnly="
+                            + "\(self.currentAudioOnly)"
+                            + " 試行列="
+                            + "[\(self.attemptsDiagText())]")
                     lastAdvanceAt = now
                 }
                 if frozen >= 4,
@@ -2803,6 +3250,20 @@ final class PlayerController: ObservableObject {
         let videoID = currentVideoID
         Task {
             let cues = await InnerTube.captionCues(track: track)
+            // 字幕取得本体（timedtext取得・解析）は
+            // InnerTube.captionCues側で、HTTP失敗・空応答・
+            // 形状違いはここでは区別できない。結果件数と
+            // トラック種別だけ記録する
+            Diag.record(
+                Diag.subtitle,
+                cues.isEmpty
+                    ? "字幕取得: 0件（HTTP失敗/空/形状違いの"
+                        + "区別は取得側担当）"
+                        + " lang=\(track.languageCode)"
+                        + " auto=\(track.isAutoGenerated)"
+                    : "字幕取得: \(cues.count)件"
+                        + " lang=\(track.languageCode)"
+                        + " auto=\(track.isAutoGenerated)")
             guard currentVideoID == videoID, selectedCaptionID == track.id else { return }
             captionCues = cues
             updateCaption(at: currentTime)
@@ -2930,6 +3391,9 @@ final class PlayerController: ObservableObject {
         resolveTiming = audioOnly ? L("Musicキャッシュ") : L("ダウンロード済み")
         firstFrameRecorded = false
         playbackStarted = false
+        stallCount = 0
+        candidateFallCount = 0
+        lastStallDiagAt = .distantPast
         uncapTask?.cancel()
         isLoading = true
         isBuffering = false

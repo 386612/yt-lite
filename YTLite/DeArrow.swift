@@ -29,6 +29,9 @@ final class DeArrowStore: ObservableObject {
     private var queue: [String] = []
     private var activeCount = 0
     private var persistTask: Task<Void, Never>?
+    /// キュー溢れ破棄の診断記録の間引き用
+    private var lastDropDiagAt = Date.distantPast
+    private var suppressedDropCount = 0
     private let maxConcurrent = 4
     private static let defaultsKey = "ytlite.dearrow"
     /// キャッシュ有効期間（候補は後から増えるので1週間で再取得）
@@ -78,6 +81,20 @@ final class DeArrowStore: ObservableObject {
         // 取得を無駄にしない）。待っているカードはnilで起こす
         while queue.count > 24 {
             let dropped = queue.removeFirst()
+            // 破棄分はrequestedに残るためセッション内では
+            // 再試行されない。高速スクロールで連続するため
+            // 記録は30秒に1回へ間引く
+            if Date().timeIntervalSince(lastDropDiagAt) > 30 {
+                Diag.record(
+                    Diag.dearrow,
+                    "DeArrow取得をキュー溢れで破棄"
+                        + "（待ち24件超、セッション内再試行なし"
+                        + "、間引き中\(suppressedDropCount)件）")
+                lastDropDiagAt = Date()
+                suppressedDropCount = 0
+            } else {
+                suppressedDropCount += 1
+            }
             pending.remove(dropped)
             let droppedWaiters = waiters.removeValue(forKey: dropped) ?? []
             for waiter in droppedWaiters {
@@ -146,6 +163,11 @@ final class DeArrowStore: ObservableObject {
         }
         if let data = try? JSONEncoder().encode(entries) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
+        } else {
+            Diag.record(
+                Diag.dearrow,
+                "DeArrowキャッシュの永続化失敗"
+                    + "（JSONエンコード失敗、\(entries.count)件）")
         }
     }
 
@@ -176,21 +198,62 @@ final class DeArrowStore: ObservableObject {
         var thumbnails: [Thumbnail]
     }
 
-    /// 404は「候補なし」として空エントリを返す。通信失敗はnil（次回再試行）。
+    /// 404は「候補なし」として空エントリを返す。通信失敗はnil。
+    /// nilでもrequestedに残るため、セッション内では再試行
+    /// されない（試行済み固定）。失敗理由を診断へ残す
+    /// （404は正常なので記録しない）
     private static func fetch(_ videoID: String) async -> Entry? {
         guard let url = URL(string:
             "https://sponsor.ajay.app/api/branding?videoID=\(videoID)")
-        else { return nil }
+        else {
+            Diag.record(Diag.dearrow,
+                        "DeArrow取得失敗: URL生成失敗"
+                            + "（試行済み固定）")
+            return nil
+        }
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
-        guard let (data, response) = try? await AppNetwork.session.data(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            let (loaded, response) =
+                try await AppNetwork.session.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse
+            else {
+                Diag.record(Diag.dearrow,
+                            "DeArrow取得失敗: HTTP応答でない"
+                                + "（試行済み固定）")
+                return nil
+            }
+            data = loaded
+            http = httpResponse
+        } catch {
+            let nsError = error as NSError
+            Diag.record(
+                Diag.dearrow,
+                "DeArrow取得失敗: 通信エラー "
+                    + "\(nsError.domain) \(nsError.code)"
+                    + "（試行済み固定）")
+            return nil
+        }
         if http.statusCode == 404 {
             return Entry(title: nil, thumbnailTime: nil, fetchedAt: Date())
         }
-        guard http.statusCode == 200,
-              let branding = try? JSONDecoder().decode(Branding.self, from: data)
-        else { return nil }
+        guard http.statusCode == 200 else {
+            Diag.record(
+                Diag.dearrow,
+                "DeArrow取得失敗: HTTP \(http.statusCode)"
+                    + "（試行済み固定）")
+            return nil
+        }
+        guard let branding = try? JSONDecoder()
+            .decode(Branding.self, from: data)
+        else {
+            Diag.record(Diag.dearrow,
+                        "DeArrow取得失敗: HTTP 200だが"
+                            + "JSON解析失敗（試行済み固定）")
+            return nil
+        }
         return Entry(title: pickTitle(branding.titles),
                      thumbnailTime: pickThumbnail(branding.thumbnails),
                      fetchedAt: Date())

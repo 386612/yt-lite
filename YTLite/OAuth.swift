@@ -53,6 +53,7 @@ enum OAuth {
 
     static func logout() {
         Settings.clearOAuthTokens()
+        Diag.record(Diag.auth, "OAuthログアウト")
     }
 
     // MARK: - デバイスコード取得
@@ -89,15 +90,28 @@ enum OAuth {
             try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
             try Task.checkCancellation()
 
-            let (json, status) = try await postFormRaw(
-                url: "https://oauth2.googleapis.com/token",
-                fields: [
-                    "client_id": clientID,
-                    "client_secret": clientSecret,
-                    "device_code": code.deviceCode,
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                ])
+            let json: [String: Any]
+            let status: Int
+            do {
+                (json, status) = try await postFormRaw(
+                    url: "https://oauth2.googleapis.com/token",
+                    fields: [
+                        "client_id": clientID,
+                        "client_secret": clientSecret,
+                        "device_code": code.deviceCode,
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    ])
+            } catch {
+                if !(error is CancellationError) {
+                    Diag.record(
+                        Diag.auth,
+                        "OAuthログイン失敗: "
+                            + error.localizedDescription)
+                }
+                throw error
+            }
             if status == 200, storeTokens(from: json) {
+                Diag.record(Diag.auth, "OAuthログイン成功")
                 return
             }
             switch json["error"] as? String {
@@ -107,16 +121,32 @@ enum OAuth {
                 interval += 5
                 continue
             case "expired_token":
+                Diag.record(
+                    Diag.auth,
+                    "OAuthログイン失敗: コード期限切れ"
+                        + " (HTTP \(status))")
                 throw OAuthError.expired
             case "access_denied":
+                Diag.record(
+                    Diag.auth,
+                    "OAuthログイン失敗: 拒否 (HTTP \(status))")
                 throw OAuthError.denied
             default:
+                // 診断にはエラーコードとHTTPだけを残す
+                // （error_description等の本文は含めない）
+                Diag.record(
+                    Diag.auth,
+                    "OAuthログイン失敗: "
+                        + ((json["error"] as? String)
+                            ?? "不明なエラー")
+                        + " (HTTP \(status))")
                 let message = (json["error_description"] as? String)
                     ?? (json["error"] as? String)
                     ?? Lf("不明なエラー (HTTP %@)", "\(status)")
                 throw OAuthError.server(message)
             }
         }
+        Diag.record(Diag.auth, "OAuthログイン失敗: コード期限切れ")
         throw OAuthError.expired
     }
 
@@ -151,7 +181,13 @@ enum OAuth {
            Settings.oauthTokenExpiry > Date().addingTimeInterval(60) {
             return access
         }
-        guard !Settings.oauthRefreshToken.isEmpty else { return nil }
+        guard !Settings.oauthRefreshToken.isEmpty else {
+            Diag.record(
+                Diag.auth,
+                "OAuth更新不可: 未ログイン"
+                    + "（refresh token無し）")
+            return nil
+        }
         let (task, generation): (Task<String?, Never>, Int) =
             refreshLock.withLock {
                 if let refreshTask { return (refreshTask, refreshGeneration) }
@@ -181,17 +217,39 @@ enum OAuth {
                 ])
             if status == 200, storeTokens(from: json) {
                 lastRefreshError = nil
+                let remainMinutes = Int(
+                    Settings.oauthTokenExpiry
+                        .timeIntervalSinceNow / 60)
+                Diag.record(
+                    Diag.auth,
+                    "OAuth更新成功（トークン残り約"
+                        + "\(remainMinutes)分）")
                 return Settings.oauthAccessToken
             }
-            let code = (json["error"] as? String) ?? "HTTP \(status)"
+            // HTTP 200でもトークンが入っていなければ
+            // 形式違いとして区別する
+            let code = status == 200
+                ? "HTTP200だがトークン無し"
+                : ((json["error"] as? String) ?? "HTTP \(status)")
             lastRefreshError = code
             // refresh token が無効化されていたらログイン状態を破棄する
             if code == "invalid_grant" {
                 Settings.clearOAuthTokens()
+                Diag.record(
+                    Diag.auth,
+                    "OAuth更新失敗: invalid_grant"
+                        + " (HTTP \(status)) ログイン状態を破棄")
+            } else {
+                Diag.record(
+                    Diag.auth,
+                    "OAuth更新失敗: \(code) (HTTP \(status))")
             }
             return nil
         } catch {
             lastRefreshError = error.localizedDescription
+            Diag.record(
+                Diag.auth,
+                "OAuth更新失敗: \(error.localizedDescription)")
             return nil
         }
     }

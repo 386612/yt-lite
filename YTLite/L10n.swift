@@ -370,6 +370,7 @@ enum L10n {
         "ブラウザで開く": "Open in browser",
         "プレイリスト": "Playlist",
         "診断をコピー": "Copy diagnostics",
+        "診断を全部コピー": "Copy all diagnostics",
         "プレイリスト取得診断": "Playlist fetch diagnostics",
         "追加": "Add",
         "リンクから追加したプレイリスト": "Playlists added from links",

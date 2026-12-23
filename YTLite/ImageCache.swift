@@ -122,6 +122,34 @@ final class ImageCache {
     /// デコード済み画像の概算メモリ量（設定画面の容量表示用）
     private(set) var currentBytes = 0
 
+    /// 画像取得失敗の診断記録用（30秒に1回へ間引く。
+    /// 失敗はカード表示のたびに起き得るため）
+    private static let diagLock = NSLock()
+    private static var lastFailureDiagAt = Date.distantPast
+    private static var suppressedFailureCount = 0
+
+    static func recordImageFailure(host: String, size: Int,
+                                   candidates: Int,
+                                   reason: String) {
+        diagLock.lock()
+        let shouldRecord =
+            Date().timeIntervalSince(lastFailureDiagAt) > 30
+        let suppressed = suppressedFailureCount
+        if shouldRecord {
+            lastFailureDiagAt = Date()
+            suppressedFailureCount = 0
+        } else {
+            suppressedFailureCount += 1
+        }
+        diagLock.unlock()
+        guard shouldRecord else { return }
+        Diag.record(
+            Diag.dearrow,
+            "画像取得失敗: host=\(host) size=\(size)"
+                + " 候補\(candidates)件 理由=\(reason)"
+                + "（間引き中\(suppressed)件）")
+    }
+
     func clear() {
         cache.removeAllObjects()
         lock.lock()
@@ -268,6 +296,7 @@ final class ImageCache {
                 }
             }
             var image: UIImage? = nil
+            var lastFailure = "候補なし"
             for candidate in urls {
                 // オフライン曲の保存済みアートワーク等の
                 // ローカルファイルは直接読む（URLSessionの
@@ -275,29 +304,55 @@ final class ImageCache {
                 let data: Data?
                 if candidate.isFileURL {
                     data = try? Data(contentsOf: candidate)
+                    if data == nil {
+                        lastFailure = "ローカルファイル読込失敗"
+                    }
                 } else {
                     var request = AppNetwork.request(url: candidate)
                     request.cachePolicy = .returnCacheDataElseLoad
-                    if let (loaded, response) = try? await AppNetwork
-                        .session.data(for: request),
-                       (response as? HTTPURLResponse)?.statusCode
-                           == 200 {
-                        data = loaded
-                    } else {
+                    do {
+                        let (loaded, response) = try await AppNetwork
+                            .session.data(for: request)
+                        let status = (response as? HTTPURLResponse)?
+                            .statusCode
+                        if status == 200 {
+                            data = loaded
+                        } else {
+                            data = nil
+                            lastFailure = "HTTP \(status ?? -1)"
+                        }
+                    } catch {
                         data = nil
+                        let nsError = error as NSError
+                        lastFailure = "通信エラー "
+                            + "\(nsError.domain) \(nsError.code)"
                     }
                 }
                 guard let data,
-                      let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else { continue }
+                      let decoded = Self.decode(data, maxPixelSize: maxPixelSize) else {
+                    if data != nil { lastFailure = "デコード失敗" }
+                    continue
+                }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
                 if (candidate.absoluteString.contains("maxresdefault")
                         || candidate.absoluteString.contains("/oar1.jpg")
                         || candidate.absoluteString.contains("oardefault")),
-                   decoded.size.width < 320 { continue }
+                   decoded.size.width < 320 {
+                    lastFailure = "代替小画像を棄却"
+                        + "（幅\(Int(decoded.size.width))px）"
+                    continue
+                }
                 image = decoded
                 break
             }
-            guard let image else { return nil }
+            guard let image else {
+                // 全候補失敗。表示側はプレースホルダのまま
+                // 無言で終わるため理由を残す（URLは含めない）
+                Self.recordImageFailure(
+                    host: url.host ?? "?", size: maxPixelSize,
+                    candidates: urls.count, reason: lastFailure)
+                return nil
+            }
             // cost は圧縮後ではなくデコード後の実メモリ量で数える。
             // 以前は data.count（約20KB）で数えていたため上限が
             // ほぼ効かず、デコード済み画像が際限なく溜まっていた
@@ -497,6 +552,9 @@ final class AvatarStore: ObservableObject {
     private var activeCount = 0
     private let maxConcurrent = 4
     private var persistTask: Task<Void, Never>?
+    /// 解決失敗の診断記録の間引き用
+    private var lastDiagAt = Date.distantPast
+    private var suppressedDiagCount = 0
     private let api = InnerTubeData()
     private static let defaultsKey = "ytlite.avatarURLs"
 
@@ -516,6 +574,22 @@ final class AvatarStore: ObservableObject {
             forKey: Self.videoChannelTitleKey) as? [String: String] {
             channelTitleByVideo = saved
         }
+    }
+
+    /// 解決失敗はrequestedに残りセッション内では再試行
+    /// されない（試行済み固定）。理由を診断へ残すが、
+    /// フィード表示で連続し得るため30秒に1回へ間引く
+    private func recordAvatarFailure(_ reason: String) {
+        guard Date().timeIntervalSince(lastDiagAt) > 30 else {
+            suppressedDiagCount += 1
+            return
+        }
+        Diag.record(
+            Diag.dearrow,
+            "\(reason)（試行済み固定、間引き中"
+                + "\(suppressedDiagCount)件）")
+        lastDiagAt = Date()
+        suppressedDiagCount = 0
     }
 
     /// カード用: channelIDが空なら動画IDから解決してアバターまで取る
@@ -566,6 +640,8 @@ final class AvatarStore: ObservableObject {
                     channelTitleByVideo[videoID] = info.channelTitle
                 }
                 schedulePersist()
+            } else {
+                recordAvatarFailure("動画→チャンネル解決失敗")
             }
             let waiters = videoWaiters.removeValue(forKey: videoID) ?? []
             for waiter in waiters { waiter.resume(returning: info?.channelID) }
@@ -647,6 +723,8 @@ final class AvatarStore: ObservableObject {
                 if let url {
                     urls[channelID] = url
                     schedulePersist()
+                } else {
+                    recordAvatarFailure("アバターURL解決失敗")
                 }
                 let waiters = avatarWaiters.removeValue(forKey: channelID) ?? []
                 for waiter in waiters { waiter.resume(returning: url) }

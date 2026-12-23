@@ -339,6 +339,53 @@ enum InnerTube {
         return Date().timeIntervalSince(lastPlayerRequestAt)
     }
 
+    /// 再生解決の結果を診断へ記録する。成功時だけでなく
+    /// 失敗・クールダウン時も毎回書き、古い成功が今回の
+    /// 結果に見えないようにする。候補ごとの要約とbot判定
+    /// 有無を含める（タイトル・動画IDは含めない）。
+    /// キャンセル（曲切替等）では記録しない
+    private static func recordResolveDiag(
+        result: String, audioOnly: Bool, isPrefetch: Bool,
+        interactive: Bool, diags: [AttemptDiag],
+        extra: String = "") {
+        let bot = diags.contains {
+            $0.playability == "LOGIN_REQUIRED"
+        }
+        let lines = diags.map(\.line).joined(separator: " / ")
+        Diag.record(
+            Diag.resolve,
+            "結果=\(result) audioOnly=\(audioOnly)"
+                + " prefetch=\(isPrefetch)"
+                + " interactive=\(interactive)"
+                + " bot判定=\(bot ? "有" : "無")"
+                + " 候補=[\(lines.isEmpty ? "なし" : lines)]"
+                + (extra.isEmpty ? "" : " " + extra))
+    }
+
+    /// Music再生候補診断の失敗記録。以前は解決成功時だけ
+    /// 書かれて古い成功が残っていたため、Music解決失敗時も
+    /// 失敗として上書きする（タイトル・動画IDは含めない）
+    private static func recordMusicStreamFailure(
+        reason: String, isPrefetch: Bool,
+        diags: [AttemptDiag]) async {
+        let bot = diags.contains {
+            $0.playability == "LOGIN_REQUIRED"
+        }
+        let lines = diags.map(\.line).joined(separator: " / ")
+        let guestMint = await PoTokenGenerator.shared
+            .lastDiagnostic(context: .guest)
+        let cookieMint = await PoTokenGenerator.shared
+            .lastDiagnostic(context: .cookie)
+        Settings.musicStreamDebug =
+            "結果=失敗 理由=\(reason)"
+            + " prefetch=\(isPrefetch)"
+            + " bot判定=\(bot ? "有" : "無")"
+            + " poEnabled=\(Settings.poTokenEnabled)"
+            + " mintGuest=\(guestMint)"
+            + " mintCookie=\(cookieMint)"
+            + " 候補=[\(lines.isEmpty ? "なし" : lines)]"
+    }
+
     /// audioOnly=true はMusic再生用。adaptiveFormatsの
     /// 音声のみ形式（audio/mp4）を選び、映像を取得しない。
     /// 音声形式が無い応答（ライブ等）では通常候補へ落とす。
@@ -359,6 +406,15 @@ enum InnerTube {
                 L("再生できません\n診断: bot判定のためクールダウン中")
                 + Lf("（あと約%@分playerリクエストを停止）\n", "\(cooldown)")
                 + L("フラグが解けるまで待つか、回線を変えてください。"))
+            recordResolveDiag(
+                result: "クールダウン", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, interactive: interactive,
+                diags: [], extra: "残り約\(cooldown)分")
+            if audioOnly {
+                await recordMusicStreamFailure(
+                    reason: "クールダウン残り約\(cooldown)分",
+                    isPrefetch: isPrefetch, diags: [])
+            }
             return resolution
         }
         // 候補は逐次に試し、1本目で成功したら他を叩かない。
@@ -375,7 +431,7 @@ enum InnerTube {
         // 先頭に置くと毎回1リクエスト＋レート制限待ちを浪費して
         // 再生開始が遅れていた。bot判定時のフォールバックとして2番目に置く
         var wave1: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
-        if Settings.hasCookies { wave1.append((.web, .cookie)) }
+        if Auth.hasCookieAuth { wave1.append((.web, .cookie)) }
         var diags: [AttemptDiag] = []
         var tried = Set<String>()
         /// ゲスト文脈GVS用セッション束縛PO Tokenの並行発行
@@ -600,7 +656,7 @@ enum InnerTube {
                         let mintDiagnostic = await PoTokenGenerator
                             .shared.lastDiagnostic(context: gvsContext)
                         Settings.musicStreamDebug =
-                            "client=\(routeSource.clientName)"
+                            "結果=成功 client=\(routeSource.clientName)"
                             + " auth=\(routeSource.auth)"
                             + " kind=\(stream.kind)"
                             + " audioOnlyFormat="
@@ -611,6 +667,8 @@ enum InnerTube {
                             + "\(Settings.poTokenEnabled)"
                             + " mint="
                             + mintDiagnostic
+                            + " prefetch=\(isPrefetch)"
+                            + " interactive=\(interactive)"
                     }
                     return
                 } catch is CancellationError {
@@ -670,6 +728,10 @@ enum InnerTube {
         if !resolution.candidates.isEmpty {
             clearCooldown()
             resolution.timing = diags.map(\.line).joined(separator: " / ")
+            recordResolveDiag(
+                result: "成功", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, interactive: interactive,
+                diags: diags)
             return resolution
         }
 
@@ -680,6 +742,10 @@ enum InnerTube {
         if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
             clearCooldown()
+            recordResolveDiag(
+                result: "成功", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, interactive: interactive,
+                diags: diags)
             return resolution
         }
 
@@ -695,7 +761,7 @@ enum InnerTube {
         // Cookie候補がトークン無しで試行されていた場合は、ログイン
         // 状態の文脈で発行し直してCookie候補だけ再試行する
         if Settings.poTokenEnabled,
-           resolution.candidates.isEmpty, Settings.hasCookies,
+           resolution.candidates.isEmpty, Auth.hasCookieAuth,
            diags.contains(where: {
                $0.playability == "LOGIN_REQUIRED"
            }),
@@ -737,10 +803,12 @@ enum InnerTube {
             if botFallbackDeclined {
                 lines.append(L("bot判定のため、他の候補は試していません。"))
             }
+            var startedCooldownMinutes: Int? = nil
             // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
             if Settings.cooldownEnabled,
                diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
                 let minutes = startCooldown()
+                startedCooldownMinutes = minutes
                 lines.append(Lf("bot判定のため、%@分間", "\(minutes)")
                              + L("playerリクエストを停止します。"))
             }
@@ -756,8 +824,28 @@ enum InnerTube {
             }
             resolution.error = ResolveError.diagnostic(
                 lines.joined(separator: "\n"))
+            var extra = "bot他候補試行="
+                + (botFallbackDeclined ? "試さない"
+                   : (botFallbackApproved ? "試す" : "確認なし"))
+            if let startedCooldownMinutes {
+                extra += " クールダウン開始="
+                    + "\(startedCooldownMinutes)分"
+            }
+            recordResolveDiag(
+                result: "失敗", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, interactive: interactive,
+                diags: diags, extra: extra)
+            if audioOnly {
+                await recordMusicStreamFailure(
+                    reason: "全候補失敗",
+                    isPrefetch: isPrefetch, diags: diags)
+            }
         } else {
             clearCooldown()
+            recordResolveDiag(
+                result: "成功", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, interactive: interactive,
+                diags: diags)
         }
         resolution.timing = diags.map(\.line).joined(separator: " / ")
         return resolution
@@ -800,28 +888,77 @@ enum InnerTube {
         timeoutSeconds: TimeInterval? = nil,
         waiting: Bool = false,
         fresh: Bool = false) async -> String? {
-        guard Settings.poTokenEnabled else { return nil }
+        // potが付かない理由を区別して診断へ残す。
+        // 以前は設定OFF・visitorData空・抑制中・発行失敗・
+        // タイムアウト・列待ち期限切れが全部「pot無し」に
+        // 潰れていて切り分けられなかった
+        // （トークン値・識別子は含めない）
+        let contextLabel = context == .cookie ? "cookie" : "guest"
+        guard Settings.poTokenEnabled else {
+            Diag.record(
+                Diag.token,
+                "GVS pot無し: 理由=設定OFF"
+                    + " context=\(contextLabel)")
+            return nil
+        }
         let identifier = await ensureVisitorData(
             account: context == .cookie)
-        guard !identifier.isEmpty else { return nil }
+        guard !identifier.isEmpty else {
+            var detail = ""
+            if context == .cookie, !Auth.hasCookieAuth {
+                detail = " Cookie認証無し"
+            } else if let remaining = visitorSuppressionRemaining(
+                          account: context == .cookie) {
+                detail = " visitorData取得抑制残り"
+                    + "=\(remaining)秒"
+            }
+            Diag.record(
+                Diag.token,
+                "GVS pot無し: 理由=visitorData空"
+                    + " context=\(contextLabel)\(detail)")
+            return nil
+        }
+        let outcome: PoTokenGenerator.MintOutcome
+        let route: String
         if fresh {
-            return await PoTokenGenerator.shared.mintFresh(
-                identifier: identifier,
-                timeoutSeconds: timeoutSeconds ?? 30,
-                context: context)
+            route = "fresh(\(Int(timeoutSeconds ?? 30))秒)"
+            outcome = await PoTokenGenerator.shared
+                .mintFreshDetailed(
+                    identifier: identifier,
+                    timeoutSeconds: timeoutSeconds ?? 30,
+                    context: context)
+        } else if let timeoutSeconds {
+            if waiting {
+                route = "waiting(\(Int(timeoutSeconds))秒)"
+                outcome = await PoTokenGenerator.shared
+                    .mintWaitingDetailed(
+                        identifier: identifier,
+                        timeoutSeconds: timeoutSeconds,
+                        context: context)
+            } else {
+                route = "quick(\(Int(timeoutSeconds))秒)"
+                outcome = await PoTokenGenerator.shared
+                    .mintQuickDetailed(
+                        identifier: identifier,
+                        timeoutSeconds: timeoutSeconds,
+                        context: context)
+            }
+        } else {
+            route = "cache確認"
+            outcome = await PoTokenGenerator.shared
+                .cachedTokenDetailed(
+                    identifier: identifier, context: context)
         }
-        guard let timeoutSeconds else {
-            return await PoTokenGenerator.shared.cachedToken(
-                identifier: identifier, context: context)
+        // キャンセル（曲切替等）はpot無しの理由ではないため
+        // 記録せず、直前の実結果を残す
+        if outcome.reason != "キャンセル" {
+            Diag.record(
+                Diag.token,
+                "GVS pot\(outcome.token != nil ? "有り" : "無し"):"
+                    + " context=\(contextLabel) 経路=\(route)"
+                    + " 理由=\(outcome.reason)")
         }
-        if waiting {
-            return await PoTokenGenerator.shared.mintWaiting(
-                identifier: identifier,
-                timeoutSeconds: timeoutSeconds, context: context)
-        }
-        return await PoTokenGenerator.shared.mintQuick(
-            identifier: identifier,
-            timeoutSeconds: timeoutSeconds, context: context)
+        return outcome.token
     }
 
 
@@ -835,11 +972,18 @@ enum InnerTube {
     private static func downloadGuestPoTokens(videoID: String) async
         -> (content: String?, gvs: String?) {
         guard Settings.poTokenEnabled else { return (nil, nil) }
+        // GVS発行をコンテンツ発行と並行に開始し、完了まで
+        // 待つ。従来はコンテンツ発行の後ろで1秒だけ待ち、
+        // 発行列に間に合わずpot無し候補になっていた。
+        // ダウンロードは開始を急がないため最大15秒待つ
+        // （抑制中でも試みる）
+        let gvsTask = Task {
+            await gvsPoToken(context: .guest,
+                             timeoutSeconds: 15, waiting: true)
+        }
         let content = await PoTokenGenerator.shared.mintQuick(
             identifier: videoID, context: .guest)
-        // GVSは通常再生と同じ共通経路（ゲストvisitorData識別子）
-        let gvs = await gvsPoToken(context: .guest,
-                                   timeoutSeconds: 1)
+        let gvs = await gvsTask.value
         return (content, gvs)
     }
 
@@ -910,9 +1054,54 @@ enum InnerTube {
         for index in result.indices
         where result[index].gvsPoToken == nil {
             result[index].gvsPoToken = await gvsPoToken(
-                context: result[index].gvsPoTokenContext)
+                context: result[index].gvsPoTokenContext,
+                timeoutSeconds: 15, waiting: true)
         }
         return result
+    }
+
+    /// 直近のダウンロード候補取得診断（候補ごとの
+    /// client／HTTP／playability／形式なし理由）。
+    /// Downloads側の最終結果記録へ埋め込むため保持する
+    /// （Diag.downloadは1枠のため、取得失敗・検証・合成の
+    /// 記録で候補取得分が消えないようにする）。
+    /// タイトル・動画ID・トークン値は含めない
+    private static let downloadDiagLock = NSLock()
+    private static var downloadAttemptDiagStorage = ""
+
+    static var lastDownloadAttemptDiag: String {
+        downloadDiagLock.lock()
+        defer { downloadDiagLock.unlock() }
+        return downloadAttemptDiagStorage
+    }
+
+    /// 候補取得診断を保持し、Diag.downloadへも記録する。
+    /// append=true（adaptive取得）は前段のprogressive分へ
+    /// 連結し、false（progressive取得）は置き換える
+    private static func recordDownloadAttemptDiag(
+        _ text: String, append: Bool) {
+        downloadDiagLock.lock()
+        if append, !downloadAttemptDiagStorage.isEmpty {
+            downloadAttemptDiagStorage += " | " + text
+        } else {
+            downloadAttemptDiagStorage = text
+        }
+        let combined = downloadAttemptDiagStorage
+        downloadDiagLock.unlock()
+        Diag.record(Diag.download, combined)
+    }
+
+    /// ダウンロード候補1件の要約（診断用。URLは含めない。
+    /// Downloads側の最終結果記録でも使う）
+    static func downloadCandidateSummary(
+        _ candidate: StreamCandidate) -> String {
+        let source = candidate.routeSource
+        return "client=\(source?.clientName ?? "不明")"
+            + " auth=\(source.map { "\($0.auth)" } ?? "不明")"
+            + " kind=\(candidate.streamKind.map { "\($0)" } ?? "不明")"
+            + " pot=\(candidate.gvsPoToken != nil)"
+            + " potContext=\(candidate.gvsPoTokenContext)"
+            + " quality=\(candidate.qualityLabel ?? "不明")"
     }
 
     /// ダウンロード用プログレッシブ形式（音声+映像一体、平文URL）の候補一覧。
@@ -930,12 +1119,19 @@ enum InnerTube {
                                       preferHigh: Bool = true,
                                       interactive: Bool = false)
         async -> (candidates: [StreamCandidate], botStopped: Bool) {
-        if cooldownRemainingMinutes > 0 { return ([], false) }
+        let cooldown = cooldownRemainingMinutes
+        if cooldown > 0 {
+            recordDownloadAttemptDiag(
+                "候補取得(progressive): 結果=クールダウン"
+                    + " 残り約\(cooldown)分",
+                append: false)
+            return ([], false)
+        }
         let guestTokens = await downloadGuestPoTokens(videoID: videoID)
         var attempts: [(Client, PlayerAuth)] = [
             (.visionOS, .guest), (.ios, .guest), (.androidVR, .guest),
         ]
-        if Settings.hasCookies { attempts.append((.web, .cookie)) }
+        if Auth.hasCookieAuth { attempts.append((.web, .cookie)) }
         let preferredItag = preferHigh ? 22 : 18
         let fallbackItag = preferHigh ? 18 : 22
         // 優先itagがまだ取れていない間に得た非優先itag候補。
@@ -943,9 +1139,28 @@ enum InnerTube {
         var fallbackCandidates: [StreamCandidate] = []
         var botDetected = false
         var botFallbackApproved = false
+        // 候補ごとの結果（診断用。client／HTTP／
+        // playability／形式なし理由）
+        var attemptLines: [String] = []
+        func recordAttempts(result: String,
+                            candidates: [StreamCandidate]) {
+            let summaries = candidates.map {
+                downloadCandidateSummary($0)
+            }.joined(separator: " / ")
+            recordDownloadAttemptDiag(
+                "候補取得(progressive): 結果=\(result)"
+                    + " 候補数=\(candidates.count)"
+                    + " bot判定=\(botDetected ? "有" : "無")"
+                    + " 試行=[\(attemptLines.joined(separator: " / "))]"
+                    + (summaries.isEmpty
+                        ? "" : " 候補=[\(summaries)]"),
+                append: false)
+        }
         for (index, pair) in attempts.enumerated() {
             let (client, auth) = pair
             if Task.isCancelled {
+                recordAttempts(result: "中断",
+                               candidates: fallbackCandidates)
                 return (fallbackCandidates, botDetected)
             }
             if index > 0, botDetected, !botFallbackApproved {
@@ -970,11 +1185,20 @@ enum InnerTube {
                     } else {
                         clearCooldown()
                     }
-                    return (await refreshedDownloadCandidates(
-                        fallbackCandidates), true)
+                    let refreshed = await refreshedDownloadCandidates(
+                        fallbackCandidates)
+                    attemptLines.append(
+                        "bot判定後の他候補試行=試さない")
+                    recordAttempts(
+                        result: refreshed.isEmpty
+                            ? "候補なし" : "非優先itagのみ",
+                        candidates: refreshed)
+                    return (refreshed, true)
                 }
                 botFallbackApproved = true
                 if Task.isCancelled {
+                    recordAttempts(result: "中断",
+                                   candidates: fallbackCandidates)
                     return (fallbackCandidates, botDetected)
                 }
             }
@@ -992,6 +1216,7 @@ enum InnerTube {
             // （SAPISIDが無くゲスト扱いならゲスト側）
             var gvsContext: PoTokenGenerator.Context = .guest
             var gvsPoToken: String? = guestTokens.gvs
+            var fetchedDiagLine = ""
             do {
                 let fetched = try await fetchPlayerJSON(
                     videoID: videoID, client: client, auth: auth,
@@ -1011,18 +1236,43 @@ enum InnerTube {
                 if fetched.diag.playability == "LOGIN_REQUIRED" {
                     botDetected = true
                 }
+                fetchedDiagLine = fetched.diag.line
+                    + " authApplied=\(fetched.authApplied)"
             } catch let failure as AttemptFailure {
                 if failure.diag.playability == "LOGIN_REQUIRED" {
                     botDetected = true
                 }
+                attemptLines.append(failure.diag.line)
                 continue
             } catch {
+                attemptLines.append(
+                    label(client: client, auth: auth)
+                        + ": " + error.localizedDescription)
                 continue
             }
-            guard isPlayable(json),
-                  let streaming = json["streamingData"] as? [String: Any],
-                  let formats = streaming["formats"] as? [[String: Any]]
-            else { continue }
+            guard isPlayable(json) else {
+                let state = (json["playabilityStatus"]
+                    as? [String: Any])?["status"] as? String
+                attemptLines.append(
+                    fetchedDiagLine
+                        + " 不採用=playability"
+                        + "\(state ?? "不明")")
+                continue
+            }
+            guard let streaming = json["streamingData"]
+                    as? [String: Any] else {
+                attemptLines.append(
+                    fetchedDiagLine + " 形式なし=streamingData無し")
+                continue
+            }
+            guard let formats = streaming["formats"]
+                    as? [[String: Any]] else {
+                attemptLines.append(
+                    fetchedDiagLine
+                        + " 形式なし=formats無し"
+                        + "（adaptiveのみ等）")
+                continue
+            }
             // Cookie文脈GVSは、対象itagの平文URLが実際に
             // 取れた場合だけ発行する（候補確定後の実使用分）
             if gvsContext == .cookie, Settings.poTokenEnabled,
@@ -1033,8 +1283,12 @@ enum InnerTube {
                        && $0["url"] is String
                }) {
                 gvsPoToken = await Self.gvsPoToken(
-                    context: .cookie, timeoutSeconds: 1)
+                    context: .cookie, timeoutSeconds: 15,
+                    waiting: true)
                 if Task.isCancelled {
+                    attemptLines.append(fetchedDiagLine + " 中断")
+                    recordAttempts(result: "中断",
+                                   candidates: fallbackCandidates)
                     return (fallbackCandidates, botDetected)
                 }
             }
@@ -1074,15 +1328,39 @@ enum InnerTube {
                     }
                 }
                 if botDetected { clearCooldown() }
+                attemptLines.append(
+                    fetchedDiagLine
+                        + " 優先itag\(preferredItag)有"
+                        + " pot=\(gvsPoToken != nil)"
+                        + " potContext=\(gvsContext)")
                 // bot判定が出ていた場合は、候補が取れていても
                 // botStopped=trueで返す。候補ファイル取得に
                 // 失敗した呼び出し側がadaptive取得でplayerを
                 // 叩き直さないため
-                return (await refreshedDownloadCandidates(
-                            preferredCandidates
-                            + responseFallbackCandidates
-                            + retainedFallbacks),
-                        botDetected)
+                let refreshed = await refreshedDownloadCandidates(
+                    preferredCandidates
+                    + responseFallbackCandidates
+                    + retainedFallbacks)
+                recordAttempts(result: "優先itag取得",
+                               candidates: refreshed)
+                return (refreshed, botDetected)
+            }
+            if responseFallbackCandidates.isEmpty {
+                let itags = formats.compactMap {
+                    $0["itag"] as? Int
+                }
+                attemptLines.append(
+                    fetchedDiagLine
+                        + " 形式なし=対象itag"
+                        + "(\(preferredItag)/\(fallbackItag))"
+                        + "平文URL無し formats=\(formats.count)"
+                        + " itags=\(itags)")
+            } else {
+                attemptLines.append(
+                    fetchedDiagLine
+                        + " 非優先itag\(fallbackItag)のみ"
+                        + " pot=\(gvsPoToken != nil)"
+                        + " potContext=\(gvsContext)")
             }
             for candidate in responseFallbackCandidates
             where !fallbackCandidates.contains(where: {
@@ -1102,9 +1380,13 @@ enum InnerTube {
                 clearCooldown()
             }
         }
-        return (await refreshedDownloadCandidates(
-                    fallbackCandidates),
-                botDetected)
+        let refreshed = await refreshedDownloadCandidates(
+            fallbackCandidates)
+        recordAttempts(
+            result: refreshed.isEmpty
+                ? "候補なし" : "非優先itagのみ",
+            candidates: refreshed)
+        return (refreshed, botDetected)
     }
 
     /// プログレッシブが全滅した時の最終手段: VISIONOSの
@@ -1125,10 +1407,23 @@ enum InnerTube {
     static func adaptiveDownloadCandidate(videoID: String,
                                           preferHigh: Bool = true)
         async -> AdaptiveDownload? {
-        if cooldownRemainingMinutes > 0 { return nil }
+        // 候補取得診断は前段のprogressive分へ連結する
+        func recordAdaptive(_ text: String) {
+            recordDownloadAttemptDiag(
+                "候補取得(adaptive): " + text, append: true)
+        }
+        let cooldown = cooldownRemainingMinutes
+        if cooldown > 0 {
+            recordAdaptive(
+                "結果=クールダウン 残り約\(cooldown)分")
+            return nil
+        }
         // 再生本体・ダウンロード候補取得で「試さない」と
         // 選ばれた動画では、合成用にplayerを叩き直さない
         if recentBotDecision(videoID: videoID) == false {
+            recordAdaptive(
+                "結果=候補なし 理由=bot判定後の他候補試行を"
+                    + "断ったため取得せず")
             return nil
         }
         let guestTokens = await downloadGuestPoTokens(videoID: videoID)
@@ -1145,24 +1440,52 @@ enum InnerTube {
                Settings.cooldownEnabled {
                 startCooldown()
             }
+            recordAdaptive(
+                "結果=候補なし 試行=[\(failure.diag.line)]")
             return nil
         } catch {
+            recordAdaptive(
+                "結果=候補なし 試行=[VISIONOS(ゲスト): "
+                    + error.localizedDescription + "]")
             return nil
         }
         let json = fetched.json
         let contentPoTokenContext = fetched.contentPoTokenContext
         if fetched.diag.playability == "LOGIN_REQUIRED" {
             if Settings.cooldownEnabled { startCooldown() }
+            recordAdaptive(
+                "結果=候補なし bot判定=有"
+                    + " 試行=[\(fetched.diag.line)]")
             return nil
         }
-        guard isPlayable(json),
-              let streaming = json["streamingData"] as? [String: Any],
-              let formats = streaming["adaptiveFormats"] as? [[String: Any]]
-        else { return nil }
+        guard isPlayable(json) else {
+            let state = (json["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            recordAdaptive(
+                "結果=候補なし 試行=[\(fetched.diag.line)"
+                    + " 不採用=playability\(state ?? "不明")]")
+            return nil
+        }
+        guard let streaming = json["streamingData"]
+                as? [String: Any] else {
+            recordAdaptive(
+                "結果=候補なし 試行=[\(fetched.diag.line)"
+                    + " 形式なし=streamingData無し]")
+            return nil
+        }
+        guard let formats = streaming["adaptiveFormats"]
+                as? [[String: Any]] else {
+            recordAdaptive(
+                "結果=候補なし 試行=[\(fetched.diag.line)"
+                    + " 形式なし=adaptiveFormats無し]")
+            return nil
+        }
         // player取得中にGVS発行が完了していたら付け直す
         var gvsPoToken = guestTokens.gvs
         if gvsPoToken == nil {
-            gvsPoToken = await Self.gvsPoToken(context: .guest)
+            gvsPoToken = await Self.gvsPoToken(
+                context: .guest, timeoutSeconds: 15,
+                waiting: true)
         }
         let routeSource = StreamCandidate.RouteSource(
             clientName: Client.visionOS.clientName,
@@ -1207,8 +1530,21 @@ enum InnerTube {
         }
         guard let videoFormat, let audioFormat,
               let video = candidate(videoFormat),
-              let audio = candidate(audioFormat) else { return nil }
+              let audio = candidate(audioFormat) else {
+            recordAdaptive(
+                "結果=候補なし 試行=[\(fetched.diag.line)"
+                    + " 形式なし=映像mp4平文URL"
+                    + "\(videoFormat == nil ? "無し" : "有")"
+                    + " 音声mp4平文URL"
+                    + "\(audioFormat == nil ? "無し" : "有")"
+                    + " adaptiveFormats=\(formats.count)]")
+            return nil
+        }
         clearCooldown()
+        recordAdaptive(
+            "結果=取得 試行=[\(fetched.diag.line)]"
+                + " 映像=[\(downloadCandidateSummary(video))]"
+                + " 音声=[\(downloadCandidateSummary(audio))]")
         return AdaptiveDownload(video: video, audio: audio)
     }
 
@@ -1332,17 +1668,45 @@ enum InnerTube {
     /// 叩かない）。bot判定後も回さない
     /// VM実測（2026-12-14）: WEB文脈で200、
     /// responseContextにvisitorData
+    /// visitorData取得失敗後の10分抑制の残り秒
+    /// （抑制中でなければnil。診断用）
+    private static func visitorSuppressionRemaining(
+        account: Bool) -> Int? {
+        let fetchKey = account
+            ? "account:\(Auth.cookieScope)" : "guest"
+        visitorFetchLock.lock()
+        defer { visitorFetchLock.unlock() }
+        guard let failedAt = visitorFetchFailedAt[fetchKey]
+        else { return nil }
+        let remaining = 600 - Date().timeIntervalSince(failedAt)
+        return remaining > 0 ? Int(ceil(remaining)) : nil
+    }
+
     static func ensureVisitorData(account: Bool) async -> String {
         let existing = account ? Settings.accountVisitorData
             : Settings.guestVisitorData
         if !existing.isEmpty { return existing }
-        if account, !Auth.hasCookieAuth { return "" }
+        let contextLabel = account ? "account" : "guest"
+        if account, !Auth.hasCookieAuth {
+            Diag.record(
+                Diag.token,
+                "visitorData取得不可: context=account"
+                    + " 理由=Cookie認証無し")
+            return ""
+        }
         let accountScope = account ? Auth.cookieScope : ""
         let fetchKey = account ? "account:\(accountScope)" : "guest"
         visitorFetchLock.lock()
         if let failedAt = visitorFetchFailedAt[fetchKey],
            Date().timeIntervalSince(failedAt) < 600 {
+            let remaining = Int(ceil(
+                600 - Date().timeIntervalSince(failedAt)))
             visitorFetchLock.unlock()
+            Diag.record(
+                Diag.token,
+                "visitorData取得抑制中: context=\(contextLabel)"
+                    + " 残り約\(remaining)秒"
+                    + "（取得失敗後10分）")
             return ""
         }
         if let inFlight = visitorFetchTasks[fetchKey] {
@@ -1350,7 +1714,17 @@ enum InnerTube {
             let fetched = await inFlight.task.value
             // 合流中にアカウントが変わっていたら旧値を返さない
             if account, Auth.cookieScope != accountScope {
+                Diag.record(
+                    Diag.token,
+                    "visitorData取得中止: context=account"
+                        + " 理由=アカウント切替")
                 return ""
+            }
+            if fetched.isEmpty {
+                Diag.record(
+                    Diag.token,
+                    "visitorData取得失敗: context=\(contextLabel)"
+                        + "（10分抑制）")
             }
             return fetched
         }
@@ -1371,7 +1745,17 @@ enum InnerTube {
         }
         visitorFetchLock.unlock()
         if account, Auth.cookieScope != accountScope {
+            Diag.record(
+                Diag.token,
+                "visitorData取得中止: context=account"
+                    + " 理由=アカウント切替")
             return ""
+        }
+        if fetched.isEmpty {
+            Diag.record(
+                Diag.token,
+                "visitorData取得失敗: context=\(contextLabel)"
+                    + "（10分抑制開始）")
         }
         return fetched
     }
@@ -1471,17 +1855,58 @@ enum InnerTube {
     /// 再生開始は止めない。botクールダウン中は叩かない
     static func authenticatedTracking(
         videoID: String) async -> PlaybackTracking? {
-        guard Settings.serverHistoryEnabled, !Settings.historyPaused,
-              Settings.isLoggedIn,
-              cooldownRemainingMinutes == 0 else { return nil }
+        // tracking取得の段階を診断へ残す（送信HTTPは
+        // Player側担当が記録するため、ここは取得段階まで。
+        // 失敗時は呼び出し側がゲストtrackingで送る形になる）
+        guard Settings.serverHistoryEnabled else {
+            Diag.record(
+                Diag.history,
+                "tracking取得: 設定OFF（サーバー履歴OFF）")
+            return nil
+        }
+        guard !Settings.historyPaused else {
+            Diag.record(
+                Diag.history,
+                "tracking取得: 履歴一時停止中")
+            return nil
+        }
+        guard Settings.isLoggedIn else {
+            Diag.record(
+                Diag.history,
+                "tracking取得: 未ログイン")
+            return nil
+        }
+        let cooldown = cooldownRemainingMinutes
+        guard cooldown == 0 else {
+            Diag.record(
+                Diag.history,
+                "tracking取得: クールダウン中"
+                    + " 残り約\(cooldown)分"
+                    + "（ゲストtrackingへフォールバック）")
+            return nil
+        }
         // 再生本体でbot判定後の他候補を「試さない」と選んだ
         // 動画では、履歴用にも追加playerを叩かない
         if recentBotDecision(videoID: videoID) == false {
+            Diag.record(
+                Diag.history,
+                "tracking取得: bot判定後の他候補試行を"
+                    + "断ったため取得せず"
+                    + "（ゲストtrackingへフォールバック）")
             return nil
         }
         var attempts: [(Client, PlayerAuth)] = []
-        if Settings.hasCookies { attempts.append((.web, .cookie)) }
+        if Auth.hasCookieAuth { attempts.append((.web, .cookie)) }
         if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
+        guard !attempts.isEmpty else {
+            Diag.record(
+                Diag.history,
+                "tracking取得: 認証経路なし"
+                    + "（Cookie認証／OAuthとも無し）"
+                    + "（ゲストtrackingへフォールバック）")
+            return nil
+        }
+        var attemptLines: [String] = []
         var botDetected = false
         var botFallbackApproved =
             recentBotDecision(videoID: videoID) == true
@@ -1498,7 +1923,15 @@ enum InnerTube {
                     recordBotDecision(videoID: videoID,
                                       approved: approved)
                 }
-                guard approved else { return nil }
+                guard approved else {
+                    Diag.record(
+                        Diag.history,
+                        "tracking取得失敗: bot判定後の"
+                            + "他候補試行を断ったため中止"
+                            + " 試行=[\(attemptLines.joined(separator: " / "))]"
+                            + "（ゲストtrackingへフォールバック）")
+                    return nil
+                }
                 botFallbackApproved = true
                 if Task.isCancelled { return nil }
             }
@@ -1514,32 +1947,70 @@ enum InnerTube {
                 if failure.diag.playability == "LOGIN_REQUIRED" {
                     botDetected = true
                 }
+                attemptLines.append(failure.diag.line)
                 continue
             } catch {
                 if Task.isCancelled { return nil }
+                attemptLines.append(
+                    label(client: client, auth: auth)
+                        + ": " + error.localizedDescription)
                 continue
             }
             if fetched.diag.playability == "LOGIN_REQUIRED" {
                 botDetected = true
             }
-            guard fetched.authApplied else { continue }
+            guard fetched.authApplied else {
+                attemptLines.append(
+                    fetched.diag.line
+                        + " authApplied=false"
+                        + "（ゲスト扱いのため不使用）")
+                continue
+            }
             // LOGIN_REQUIRED等の応答はゲスト同等なので使わない
             let state = (fetched.json["playabilityStatus"]
                 as? [String: Any])?["status"] as? String
-            guard state == nil || state == "OK" else { continue }
+            guard state == nil || state == "OK" else {
+                attemptLines.append(
+                    fetched.diag.line
+                        + " authApplied=true"
+                        + " 不採用=playability"
+                        + "\(state ?? "不明")")
+                continue
+            }
             if let tracking = parsePlaybackTracking(
                     fetched.json, auth: auth),
                tracking.playbackURL != nil {
                 clearCooldown()
+                Diag.record(
+                    Diag.history,
+                    "tracking取得成功: \(fetched.diag.line)"
+                        + " authApplied=true"
+                        + " watchtimeURL="
+                        + "\(tracking.watchtimeURL != nil)"
+                        + "（ゲストtrackingは使わない）")
                 return tracking
             }
+            attemptLines.append(
+                fetched.diag.line
+                    + " authApplied=true"
+                    + " tracking無し／playbackURL無し")
         }
         // 全候補が失敗しbot判定が出ていたらクールダウンに入る
         // （WEB・TV両方bot判定の場合を含む）。確認を断って
         // 途中で止めた場合はここへ来ない
+        var startedCooldownMinutes: Int? = nil
         if botDetected, Settings.cooldownEnabled {
-            startCooldown()
+            startedCooldownMinutes = startCooldown()
         }
+        Diag.record(
+            Diag.history,
+            "tracking取得失敗: bot判定="
+                + "\(botDetected ? "有" : "無")"
+                + " 試行=[\(attemptLines.joined(separator: " / "))]"
+                + (startedCooldownMinutes.map {
+                    " クールダウン開始=\($0)分"
+                  } ?? "")
+                + "（ゲストtrackingへフォールバック）")
         return nil
     }
 
@@ -1719,7 +2190,7 @@ enum InnerTube {
                          forHTTPHeaderField: "Accept-Language")
         // セッションのCookieを付けて、ログイン中のページの
         // ytcfgを読む（送信先はyoutube.comのみ）
-        if Settings.hasCookies {
+        if Auth.hasCookieAuth {
             request.setValue(Settings.cookies,
                              forHTTPHeaderField: "Cookie")
         }
@@ -2504,18 +2975,63 @@ enum InnerTube {
         var text: String
     }
 
-    /// timedtext（json3形式）を取得して字幕キューにする
+    /// timedtext（json3形式）を取得して字幕キューにする。
+    /// 成否を診断へ記録する（HTTP／空／形状違い／成功件数。
+    /// baseURLは動画IDを含むため記録せず、言語と
+    /// 自動生成かどうかだけを残す）
     static func captionCues(track: CaptionTrackInfo) async -> [CaptionCue] {
+        let trackLabel = "lang=\(track.languageCode)"
+            + " auto=\(track.isAutoGenerated)"
         var components = URLComponents(url: track.baseURL, resolvingAgainstBaseURL: false)
         var items = components?.queryItems ?? []
         items.removeAll { $0.name == "fmt" }
         items.append(URLQueryItem(name: "fmt", value: "json3"))
         components?.queryItems = items
-        guard let url = components?.url,
-              let (data, _) = try? await AppNetwork.session.data(
-                  for: AppNetwork.request(url: url)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let events = json["events"] as? [[String: Any]] else { return [] }
+        guard let url = components?.url else {
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得失敗: \(trackLabel) 理由=URL作成失敗")
+            return []
+        }
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await AppNetwork.session.data(
+                for: AppNetwork.request(url: url))
+        } catch {
+            // キャンセル（動画切替等）は取得失敗として
+            // 記録せず、直前の実結果を残す
+            if error is CancellationError
+                || (error as? URLError)?.code == .cancelled {
+                return []
+            }
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得失敗: \(trackLabel) 理由=通信エラー"
+                    + " \(error.localizedDescription)")
+            return []
+        }
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        let httpLabel = httpStatus.map { "HTTP\($0)" } ?? "HTTP不明"
+        guard let json = (try? JSONSerialization.jsonObject(
+                with: data)) as? [String: Any] else {
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得失敗: \(trackLabel) \(httpLabel)"
+                    + " 理由=JSON形状違い"
+                    + "（オブジェクトでない） bytes=\(data.count)")
+            return []
+        }
+        guard let events = json["events"] as? [[String: Any]] else {
+            let keys = json.keys.sorted().prefix(8)
+                .joined(separator: ",")
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得失敗: \(trackLabel) \(httpLabel)"
+                    + " 理由=events無し／形状違い"
+                    + " keys=[\(keys)] bytes=\(data.count)")
+            return []
+        }
         var cues: [CaptionCue] = []
         for event in events {
             guard let startMs = event["tStartMs"] as? Int,
@@ -2527,6 +3043,25 @@ enum InnerTube {
             cues.append(CaptionCue(start: Double(startMs) / 1000,
                                    end: Double(startMs + durationMs) / 1000,
                                    text: text))
+        }
+        if cues.isEmpty {
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得失敗: \(trackLabel) \(httpLabel)"
+                    + " 理由="
+                    + (events.isEmpty
+                        ? "events空"
+                        : "有効キュー無し"
+                            + "（segs／本文なし）")
+                    + " events=\(events.count) cues=0"
+                    + " bytes=\(data.count)")
+        } else {
+            Diag.record(
+                Diag.subtitle,
+                "字幕取得成功: \(trackLabel) \(httpLabel)"
+                    + " cues=\(cues.count)"
+                    + " events=\(events.count)"
+                    + " bytes=\(data.count)")
         }
         return cues.sorted { $0.start < $1.start }
     }

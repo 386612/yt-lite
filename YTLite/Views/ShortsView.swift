@@ -235,6 +235,10 @@ struct ShortsView: View {
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
+            let nsError = error as NSError
+            Diag.record(
+                Diag.shorts,
+                "フィード取得失敗: \(nsError.domain) \(nsError.code)")
         }
         isLoading = false
     }
@@ -245,16 +249,69 @@ struct ShortsView: View {
     /// 原因になった可能性があるため1件に絞り、解決の
     /// bot対策ガード（遅延・間隔）はprefetch側のまま使う。
     private func prefetchNext(after id: String) {
-        guard let index = shorts.firstIndex(where: { $0.id == id }) else { return }
-        for next in shorts.dropFirst(index + 1).prefix(1) {
-            player.prefetch(videoID: next.id, standby: true)
-            // ショート項目はチャンネル情報を持たないので先に解決しておく
-            AvatarStore.shared.request(videoID: next.id,
-                                       channelID: next.channelID)
-            // 静止画はカバーではなく開始フレームを先に取っておく
-            if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
-                Task { _ = await ImageCache.shared.image(for: url) }
+        guard let index = shorts.firstIndex(where: { $0.id == id })
+        else {
+            Diag.record(Diag.shorts,
+                        "先読み見送り: 現在位置が一覧に無い")
+            return
+        }
+        guard index + 1 < shorts.count else {
+            Diag.record(
+                Diag.shorts,
+                "先読み見送り: 次が無い（末尾、continuation="
+                    + (continuation == nil ? "無" : "有") + "）")
+            return
+        }
+        let next = shorts[index + 1]
+        let cooldown = InnerTube.cooldownRemainingMinutes
+        if cooldown > 0 {
+            Diag.record(
+                Diag.shorts,
+                "先読み: クールダウン残り\(cooldown)分"
+                    + "（解決済みキャッシュが無ければ見送り）")
+        }
+        player.prefetch(videoID: next.id, standby: true)
+        // ショート項目はチャンネル情報を持たないので先に解決しておく
+        AvatarStore.shared.request(videoID: next.id,
+                                   channelID: next.channelID)
+        // 静止画はカバーではなく開始フレームを先に取っておく
+        if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
+            Task { _ = await ImageCache.shared.image(for: url) }
+        }
+        // 抑制ガード（3秒遅延・先読み間隔10秒・同時実行・
+        // クールダウン・直近playerリクエスト5秒）と解決失敗は
+        // Player内部で無言のため、8秒後に待機アイテムが
+        // 出来ているかで結果だけ確認する。成功時は記録しない
+        let nextID = next.id
+        Task { [player] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled,
+                  player.currentVideoID == id else { return }
+            if player.standbyVideoID == nextID,
+               player.standbyReady {
+                return
             }
+            let standbyState: String
+            if player.standbyVideoID == nextID {
+                standbyState = "作成済み未ready"
+            } else if player.standbyVideoID == nil {
+                standbyState = "無し"
+            } else {
+                standbyState = "別動画"
+            }
+            let sinceRequest = min(
+                InnerTube.secondsSinceLastPlayerRequest, 9999)
+            Diag.record(
+                Diag.shorts,
+                "先読み未完了（8秒時点）: standby=\(standbyState)"
+                    + " 抑制="
+                    + (Settings.prefetchSuppressionEnabled
+                       ? "ON" : "OFF")
+                    + " クールダウン残り="
+                    + "\(InnerTube.cooldownRemainingMinutes)分"
+                    + " 直近playerリクエスト=\(Int(sinceRequest))秒前"
+                    + " ※見送り／解決失敗／遅延の区別は"
+                    + "Player内部のため不可")
         }
     }
 
@@ -306,13 +363,22 @@ struct ShortsView: View {
     private func loadMore() async {
         guard let token = continuation else { return }
         continuation = nil
-        if let page = try? await api.shorts(continuation: token) {
+        do {
+            let page = try await api.shorts(continuation: token)
             let known = Set(shorts.map(\.id))
             shorts += page.videos.filter {
                 !known.contains($0.id) && !SeenShorts.contains($0.id)
                     && !NotInterestedShorts.contains($0.id)
             }
             continuation = page.continuation
+        } catch {
+            // continuationは破棄済みのため、このフィードでは
+            // 末尾固定になる（再取得はタブ再表示等から）
+            let nsError = error as NSError
+            Diag.record(
+                Diag.shorts,
+                "continuation取得失敗: \(nsError.domain)"
+                    + " \(nsError.code) → 末尾固定")
         }
     }
 }

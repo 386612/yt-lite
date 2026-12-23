@@ -95,65 +95,65 @@ enum Settings {
 
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
     static var accountDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.accountDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.accountDebug") }
+        get { Diag.value(Diag.account) }
+        set { Diag.record(Diag.account, newValue) }
     }
 
     /// ホーム取得元の診断（TVおすすめか検索代替か。設定画面に表示）
     static var playbackDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.playbackDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.playbackDebug") }
+        get { Diag.value(Diag.playback) }
+        set { Diag.record(Diag.playback, newValue) }
     }
     static var homeDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.homeDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.homeDebug") }
+        get { Diag.value(Diag.home) }
+        set { Diag.record(Diag.home, newValue) }
     }
 
     /// プレイリスト取得診断（ソースごとのHTTP状態・応答サイズ・
     /// 拾えた件数・renderer集計。タイトルやIDは含めない）
     static var playlistDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.playlistDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.playlistDebug") }
+        get { Diag.value(Diag.playlist) }
+        set { Diag.record(Diag.playlist, newValue) }
     }
 
     /// Musicいいねした曲のTV文脈取得診断（デバイスコード
     /// ログイン時の試行結果。タイトル・IDは含めない）
     static var musicLikedDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicLikedDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicLikedDebug") }
+        get { Diag.value(Diag.musicLiked) }
+        set { Diag.record(Diag.musicLiked, newValue) }
     }
 
     /// Music登録アーティストのTV文脈取得診断（デバイスコード
     /// ログイン時の試行結果。タイトル・IDは含めない）
     static var musicArtistsDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicArtistsDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicArtistsDebug") }
+        get { Diag.value(Diag.musicArtists) }
+        set { Diag.record(Diag.musicArtists, newValue) }
     }
 
     /// Music曲なしプレイリスト判定診断（プレイリストごとの
     /// 分類理由。タイトル・IDは含めない）
     static var musicPlaylistCheckDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicPlaylistCheckDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicPlaylistCheckDebug") }
+        get { Diag.value(Diag.musicCheck) }
+        set { Diag.record(Diag.musicCheck, newValue) }
     }
 
     /// Music曲一覧取得診断（経路・ページ数・件数。
     /// タイトル・IDは含めない）
     static var musicTracksDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicTracksDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicTracksDebug") }
+        get { Diag.value(Diag.musicTracks) }
+        set { Diag.record(Diag.musicTracks, newValue) }
     }
 
     /// Music再生候補・キャッシュ取得の失敗理由診断
     /// （候補形式・pot有無・HTTP状態・取得位置。
     /// タイトル・ID・トークン値は含めない）
     static var musicStreamDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicStreamDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicStreamDebug") }
+        get { Diag.value(Diag.musicStream) }
+        set { Diag.record(Diag.musicStream, newValue) }
     }
     static var musicCacheDebug: String {
-        get { UserDefaults.standard.string(forKey: "ytlite.musicCacheDebug") ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.musicCacheDebug") }
+        get { Diag.value(Diag.musicCache) }
+        set { Diag.record(Diag.musicCache, newValue) }
     }
 
     /// Music膜（Metal）レイヤーのMetal HUD表示
@@ -169,7 +169,7 @@ enum Settings {
         }
     }
 
-    /// 通信量HUD表示（設定→その他→診断、デフォルトOFF）。
+    /// 通信量HUD表示（設定→診断、デフォルトOFF）。
     /// 指で移動でき、位置は別キーで保存する
     static let trafficHUDEnabledKey = "ytlite.trafficHUD"
     static var trafficHUDEnabled: Bool {
@@ -219,7 +219,10 @@ enum Settings {
 
     /// ログイン済みか（デバイスコード方式 or Cookie貼り付け）
     static var isLoggedIn: Bool {
-        OAuth.isLoggedIn || hasCookies
+        // SAPISIDの無いCookie文字列だけでは認証が付かない
+        // ため、ログイン済みとは扱わない（OAuth経路を
+        // 遮断しない）
+        OAuth.isLoggedIn || Auth.hasCookieAuth
     }
 
     // MARK: visitorData（ゲスト／アカウント分離）

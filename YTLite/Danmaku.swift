@@ -92,6 +92,11 @@ final class DanmakuController: ObservableObject {
 
         switch source {
         case .none:
+            // トークンがどれも無いと弾幕は無言で出ない
+            Diag.record(
+                Diag.liveChat,
+                "弾幕取得元なし（liveChat/timed/fallback"
+                    + "トークン全て無し）→ 表示なし")
             isLoaded = true
         case .liveChat:
             if let liveChatContinuation {
@@ -112,10 +117,26 @@ final class DanmakuController: ObservableObject {
             var seen = Set<String>()
             // 最大4ページまで（負荷抑制）
             var nextToken: String? = token
+            var pagesFetched = 0
             for _ in 0..<4 {
-                guard let current = nextToken,
-                      let page = try? await api.commentsPage(continuation: current)
-                else { break }
+                guard let current = nextToken else { break }
+                let page: (comments: [CommentItem],
+                           continuation: String?,
+                           commentCount: Int64?)
+                do {
+                    page = try await api.commentsPage(
+                        continuation: current)
+                } catch {
+                    let nsError = error as NSError
+                    Diag.record(
+                        Diag.liveChat,
+                        "時刻付きコメント取得失敗: "
+                            + "\(nsError.domain) \(nsError.code)"
+                            + "（\(pagesFetched + 1)ページ目、"
+                            + "取得済み\(collected.count)件で打ち切り）")
+                    break
+                }
+                pagesFetched += 1
                 for comment in page.comments where !seen.contains(comment.id) {
                     seen.insert(comment.id)
                     if let parsed = Self.parseTimed(comment.text) {
@@ -124,6 +145,13 @@ final class DanmakuController: ObservableObject {
                 }
                 nextToken = page.continuation
                 if nextToken == nil { break }
+            }
+            if collected.isEmpty, pagesFetched > 0 {
+                Diag.record(
+                    Diag.liveChat,
+                    "時刻付きコメント0件"
+                        + "（\(pagesFetched)ページ取得、"
+                        + "時刻付きが無い動画の可能性）")
             }
             guard generation == gen else { return }
             comments = collected.sorted { $0.time < $1.time }
@@ -180,6 +208,17 @@ final class DanmakuController: ObservableObject {
                 let result = await self.api.liveChat(continuation: current)
                 guard !Task.isCancelled, self.generation == gen else { return }
                 self.enqueueLive(result.messages, firstBatch: firstBatch)
+                if result.continuation == nil {
+                    // 取得失敗も配信終了も同じ形（継続トークン
+                    // 無し）で返るため区別できない。ここで
+                    // ポーリングが無言停止する
+                    Diag.record(
+                        Diag.liveChat,
+                        "ライブチャット継続トークン無しで"
+                            + "ポーリング終了（初回=\(firstBatch)"
+                            + " messages=\(result.messages.count)件"
+                            + "、取得失敗か配信終了か区別不可）")
+                }
                 firstBatch = false
                 token = result.continuation
                 // サーバー指定の間隔を尊重しつつ上下限を付ける
@@ -281,6 +320,7 @@ final class DanmakuController: ObservableObject {
             var token: String? = nil
             var started = false
             var lastPosition: Double = -1
+            var endDiagRecorded = false
             while !Task.isCancelled {
                 guard let self, self.generation == gen else { return }
                 if let player = self.player,
@@ -300,6 +340,7 @@ final class DanmakuController: ObservableObject {
                     if seeked {
                         self.comments = []
                         self.seenMessageIDs = []
+                        endDiagRecorded = false
                     }
                     let result = await self.api.liveChatReplay(
                         continuation: continuation, offsetMs: positionMs)
@@ -307,6 +348,15 @@ final class DanmakuController: ObservableObject {
                     else { return }
                     self.appendReplay(result.messages)
                     token = result.continuation
+                    if token == nil, !endDiagRecorded {
+                        endDiagRecorded = true
+                        Diag.record(
+                            Diag.liveChat,
+                            "チャットリプレイ継続トークン無し"
+                                + "（開始/シーク時 messages="
+                                + "\(result.messages.count)件"
+                                + "、取得失敗か末尾か区別不可）")
+                    }
                 } else if let current = token,
                           bufferedEnd - position < 15 {
                     // 先読みが残り15秒分を切ったら次の塊を取る
@@ -316,6 +366,15 @@ final class DanmakuController: ObservableObject {
                     else { return }
                     self.appendReplay(result.messages)
                     token = result.continuation
+                    if token == nil, !endDiagRecorded {
+                        endDiagRecorded = true
+                        Diag.record(
+                            Diag.liveChat,
+                            "チャットリプレイ継続トークン無し"
+                                + "（先読み時 messages="
+                                + "\(result.messages.count)件"
+                                + "、取得失敗か末尾か区別不可）")
+                    }
                 }
                 if self.comments.count > 800 {
                     self.comments.removeAll { $0.time < position - 30 }

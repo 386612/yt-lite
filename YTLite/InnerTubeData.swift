@@ -121,10 +121,11 @@ struct InnerTubeData {
         if continuation == nil {
             let last = UserDefaults.standard.string(forKey: lastSourceKey)
             if Settings.isLoggedIn && last != "search" {
-                if let tvPage = try? await feed(browseID: "FEwhat_to_watch",
+                do {
+                    let tvPage = try await feed(browseID: "FEwhat_to_watch",
                                                 continuation: nil,
                                                 authenticated: true,
-                                                forceRefresh: forceRefresh) {
+                                                forceRefresh: forceRefresh)
                     let usable = tvPage.videos.filter { !$0.title.isEmpty }
                     Settings.homeDebug = "TVホーム: 取得\(tvPage.videos.count)件 有効\(usable.count)件"
                     if !usable.isEmpty {
@@ -133,6 +134,16 @@ struct InnerTubeData {
                                         continuation: tvPage.continuation,
                                         continuationSource: "tv")
                     }
+                    Self.recordDiagLine(
+                        key: Diag.data, label: "home:fallback",
+                        line: "home: TV取得\(tvPage.videos.count)件"
+                            + " 有効0件→検索代替")
+                } catch {
+                    Self.recordDiagLine(
+                        key: Diag.data, label: "home:fallback",
+                        line: "home: TV取得失敗"
+                            + " \(Self.diagErrorText(error))"
+                            + "→検索代替")
                 }
                 UserDefaults.standard.set("search", forKey: lastSourceKey)
                 if Settings.homeDebug.isEmpty || !Settings.homeDebug.hasPrefix("TVホーム: 取得") {
@@ -163,13 +174,23 @@ struct InnerTubeData {
 
     func subscriptions(continuation: String? = nil,
                        forceRefresh: Bool = false) async throws -> FeedPage {
-        guard Settings.isLoggedIn else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else {
+            Self.recordDiagLine(
+                key: Diag.data, label: "browse:FEsubscriptions",
+                line: "browse:FEsubscriptions: 未ログインで中止")
+            throw APIError.loginRequired
+        }
         return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
     }
 
     func history(continuation: String? = nil,
                  forceRefresh: Bool = false) async throws -> FeedPage {
-        guard Settings.isLoggedIn else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else {
+            Self.recordDiagLine(
+                key: Diag.data, label: "browse:FEhistory",
+                line: "browse:FEhistory: 未ログインで中止")
+            throw APIError.loginRequired
+        }
         return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
     }
 
@@ -183,6 +204,14 @@ struct InnerTubeData {
         let json = try await post("browse", body: body, authenticated: authenticated,
                                   forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
+        if parsed.videos.isEmpty {
+            Self.recordDataZero(
+                label: "browse:\(browseID)"
+                    + (continuation != nil ? ":cont" : ""),
+                json: json,
+                detail: "continuation有無="
+                    + "\(parsed.continuation != nil)")
+        }
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
     }
@@ -203,6 +232,14 @@ struct InnerTubeData {
         let json = try await post("search", body: body, lightweight: true,
                                   forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
+        if parsed.videos.isEmpty {
+            Self.recordDataZero(
+                label: "search"
+                    + (continuation != nil ? ":cont" : ""),
+                json: json,
+                detail: "continuation有無="
+                    + "\(parsed.continuation != nil)")
+        }
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation,
                         continuationSource: "search:\(query)")
@@ -219,9 +256,11 @@ struct InnerTubeData {
     /// createCommentParams(videoID:) で遅延取得する
     func watch(videoID: String) async throws -> WatchPage {
         var mwebPage: WatchPage?
-        if let json = try? await post("next", body: ["videoId": videoID],
+        do {
+            let json = try await post("next", body: ["videoId": videoID],
                                       lightweight: true,
-                                      mwebCookieAuth: true) {
+                                      mwebCookieAuth: true,
+                                      diagName: "watch:mweb")
             let page = ITParse.watchPage(in: json, videoID: videoID)
             mwebPage = page
             let title = page.video?.title ?? ""
@@ -251,13 +290,43 @@ struct InnerTubeData {
                     && page.commentsContinuation != nil) {
                 return page
             }
+            Self.recordDiagLine(
+                key: Diag.data, label: "watch:fallback",
+                line: "watch: MWEB形状不足→WEB"
+                    + " title有無=\(!title.isEmpty)"
+                    + " upNext=\(page.upNext.count)"
+                    + " chat有無=\(page.liveChatContinuation != nil)"
+                    + " comments有無=\(page.commentsContinuation != nil)"
+                    + " live=\(looksLive) endedLive=\(looksEndedLive)")
+        } catch {
+            Self.recordDiagLine(
+                key: Diag.data, label: "watch:fallback",
+                line: "watch: MWEB取得失敗"
+                    + " \(Self.diagErrorText(error))→WEB")
         }
-        let json = try await post("next", body: ["videoId": videoID])
+        let json = try await post("next", body: ["videoId": videoID],
+                                  diagName: "watch:web")
         let page = ITParse.watchPage(in: json, videoID: videoID)
         // WEB側が空振りしたらMWEBで取れていた分を返す
         if (page.video?.title ?? "").isEmpty, let mwebPage,
            !(mwebPage.video?.title ?? "").isEmpty {
+            Self.recordDiagLine(
+                key: Diag.data, label: "watch:fallback",
+                line: "watch: WEB空振り→MWEB分を返却"
+                    + " upNext=\(mwebPage.upNext.count)")
             return mwebPage
+        }
+        if (page.video?.title ?? "").isEmpty
+            || page.upNext.isEmpty {
+            Self.recordDataZero(
+                label: "watch:web", json: json,
+                detail: "title有無="
+                    + "\(!(page.video?.title ?? "").isEmpty)"
+                    + " upNext=\(page.upNext.count)"
+                    + " chat有無="
+                    + "\(page.liveChatContinuation != nil)"
+                    + " comments有無="
+                    + "\(page.commentsContinuation != nil)")
         }
         return page
     }
@@ -265,10 +334,28 @@ struct InnerTubeData {
     /// コメント投稿用パラメータの遅延取得（WEB文脈）。
     /// MWEBのnext応答には含まれないため、実際に投稿する時だけ取る
     func createCommentParams(videoID: String) async -> String? {
-        guard let json = try? await post("next",
-                                         body: ["videoId": videoID])
-        else { return nil }
-        return ITParse.findText(in: json, key: "createCommentParams")
+        do {
+            let json = try await post(
+                "next", body: ["videoId": videoID],
+                diagName: "watch:commentParams")
+            let params = ITParse.findText(
+                in: json, key: "createCommentParams")
+            if params == nil {
+                Self.recordDiagLine(
+                    key: Diag.write, label: "commentParams",
+                    line: "commentParams: 応答に無し"
+                        + "（コメント投稿不可・形状不一致か"
+                        + "コメント無効）")
+            }
+            return params
+        } catch {
+            Self.recordDiagLine(
+                key: Diag.write, label: "commentParams",
+                line: "commentParams: 取得失敗"
+                    + " \(Self.diagErrorText(error))"
+                    + "（コメント投稿不可）")
+            return nil
+        }
     }
 
     /// コメント＋次ページトークン（弾幕の複数ページ取得用）。
@@ -276,18 +363,36 @@ struct InnerTubeData {
     func commentsPage(continuation: String) async throws
         -> (comments: [CommentItem], continuation: String?,
             commentCount: Int64?) {
-        if let json = try? await post("next",
-                                      body: ["continuation": continuation],
-                                      lightweight: true,
-                                      mwebCookieAuth: true) {
+        do {
+            let json = try await post(
+                "next", body: ["continuation": continuation],
+                lightweight: true, mwebCookieAuth: true,
+                diagName: "comments:mweb")
             let parsed = ITParse.comments(in: json)
             if !parsed.isEmpty {
                 return (parsed, ITParse.feedContinuation(in: json),
                         ITParse.commentCount(in: json))
             }
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:fallback",
+                line: "comments: MWEB解析0件→WEB")
+        } catch {
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:fallback",
+                line: "comments: MWEB取得失敗"
+                    + " \(Self.diagErrorText(error))→WEB")
         }
-        let json = try await post("next", body: ["continuation": continuation])
-        return (ITParse.comments(in: json), ITParse.feedContinuation(in: json),
+        let json = try await post(
+            "next", body: ["continuation": continuation],
+            diagName: "comments:web")
+        let comments = ITParse.comments(in: json)
+        if comments.isEmpty {
+            Self.recordDataZero(
+                label: "comments:web", json: json,
+                detail: "continuation有無="
+                    + "\(ITParse.feedContinuation(in: json) != nil)")
+        }
+        return (comments, ITParse.feedContinuation(in: json),
                 ITParse.commentCount(in: json))
     }
 
@@ -299,7 +404,7 @@ struct InnerTubeData {
         // performPostと同じ判定。アクセストークンの有無で
         // 決めると、refreshだけ残っている状態でCookie認証の
         // 付かない取得を認証済みと誤認する
-        Settings.hasCookies && !OAuth.isLoggedIn
+        Auth.hasCookieAuth && !OAuth.isLoggedIn
     }
 
     /// チャンネル取得。Cookie認証付きが弾かれたらゲストで取り直す
@@ -307,18 +412,26 @@ struct InnerTubeData {
     /// 認証エラーでチャンネルページが開けなくなる事故の再発防止）。
     /// 戻り値のBoolは登録状態を信用してよいか
     private func channelBrowse(body: [String: Any],
-                               forceRefresh: Bool = false)
+                               forceRefresh: Bool = false,
+                               diagName: String = "channel")
         async throws -> (json: [String: Any], cookieAuth: Bool) {
         do {
             let json = try await post("browse", body: body,
                                       lightweight: true,
                                       mwebCookieAuth: true,
-                                      forceRefresh: forceRefresh)
+                                      forceRefresh: forceRefresh,
+                                      diagName: diagName)
             return (json, mwebCookieAuthApplied)
         } catch {
+            Self.recordDiagLine(
+                key: Diag.data, label: diagName + ":fallback",
+                line: "\(diagName): Cookie認証付き取得失敗"
+                    + " \(Self.diagErrorText(error))"
+                    + "→ゲストで再取得")
             let json = try await post("browse", body: body,
                                       lightweight: true,
-                                      forceRefresh: forceRefresh)
+                                      forceRefresh: forceRefresh,
+                                      diagName: diagName + ":guest")
             return (json, false)
         }
     }
@@ -346,6 +459,13 @@ struct InnerTubeData {
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
             }
+        }
+        if page.videos.isEmpty {
+            Self.recordDataZero(
+                label: "channel", json: json,
+                detail: "channel有無=\(page.channel != nil)"
+                    + " cookieAuth=\(cookieAuth)"
+                    + " cont=\(continuation != nil)")
         }
         if !cookieAuth { page.isSubscribed = nil }
         return page
@@ -431,6 +551,133 @@ struct InnerTubeData {
         postMetaLock.unlock()
     }
 
+    // MARK: 診断記録（Diag.data / write / liveChat）
+
+    /// 診断はラベル別の直近行を数行だけ保持する。単一行だと
+    /// 後続の取得（検索候補・コメント等）で本命の失敗が
+    /// 上書きされて消えるため。タイトル・ID・クエリ・
+    /// トークン値は行に含めない（呼び出し側も同じ）
+    private static let diagLock = NSLock()
+    private static var diagLines:
+        [String: [(label: String, line: String)]] = [:]
+    private static var diagLastAt: [String: Date] = [:]
+    /// ライブチャット取得失敗が続いているか（復旧を
+    /// 状態変化として1回だけ記録するため）
+    private static var liveChatFailureActive = false
+    private static var liveChatReplayFailureActive = false
+
+    /// 診断行を記録する。minInterval>0 の場合は同じ
+    /// ラベルの再記録をその間隔まで間引く（成功行など
+    /// 頻度の高いもの用。失敗・0件は間引かない）
+    static func recordDiagLine(key: String, label: String,
+                               line: String,
+                               minInterval: TimeInterval = 0) {
+        diagLock.lock()
+        defer { diagLock.unlock() }
+        let throttleKey = key + "|" + label
+        if minInterval > 0,
+           let last = diagLastAt[throttleKey],
+           Date().timeIntervalSince(last) < minInterval {
+            return
+        }
+        diagLastAt[throttleKey] = Date()
+        var lines = diagLines[key] ?? []
+        lines.removeAll { $0.label == label }
+        lines.append((label, line))
+        let cap = key == Diag.data ? 10 : 6
+        if lines.count > cap {
+            lines = Array(lines.suffix(cap))
+        }
+        diagLines[key] = lines
+        Diag.record(key, lines.map { $0.line }
+            .joined(separator: "\n"))
+    }
+
+    /// 書き込み系エンドポイントか（Diag.write へ分ける）
+    private static func isWriteEndpoint(_ endpoint: String)
+        -> Bool {
+        endpoint.hasPrefix("like/")
+            || endpoint.hasPrefix("subscription/")
+            || endpoint.hasPrefix("comment/")
+            || endpoint == "browse/edit_playlist"
+            || endpoint == "playlist/create"
+            || endpoint == "live_chat/send_message"
+    }
+
+    /// 診断用ラベル。browseIdはFE系（画面名）だけ出し、
+    /// チャンネルID・プレイリストIDは種別だけにする。
+    /// 検索クエリ・動画ID・continuation値は出さない
+    private static func diagSurface(endpoint: String,
+                                    body: [String: Any])
+        -> String {
+        if let browseID = body["browseId"] as? String {
+            if browseID.hasPrefix("FE") {
+                return "\(endpoint):\(browseID)"
+            }
+            if browseID == "VLWL" { return "browse:watchLater" }
+            if browseID == "VLLL" { return "browse:liked" }
+            if browseID.hasPrefix("VL") {
+                return "browse:playlist"
+            }
+            return "browse:channel"
+        }
+        if body["continuation"] != nil {
+            return "\(endpoint):cont"
+        }
+        if endpoint == "next", body["videoId"] != nil {
+            return "next:watch"
+        }
+        return endpoint
+    }
+
+    /// エラーを診断用の短い分類にする（メッセージ本文は
+    /// IDやURLを含み得るため出さない）
+    static func diagErrorText(_ error: Error) -> String {
+        guard let apiError = error as? APIError else {
+            return "other"
+        }
+        switch apiError {
+        case .network: return "network"
+        case .http(let code, _): return "http\(code)"
+        case .badResponse: return "badResponse"
+        case .loginRequired: return "loginRequired"
+        case .notificationsUnavailable:
+            return "notificationsUnavailable"
+        }
+    }
+
+    /// 解析件数0の記録。本当に空なのか形式不一致なのかを
+    /// renderer集計とトップレベルキーで切り分けられる形にする
+    /// （集計の走査は0件時だけ行い、通常取得には掛けない）
+    static func recordDataZero(label: String,
+                               json: [String: Any],
+                               detail: String = "") {
+        let counts = ITParse.rendererCounts(in: json)
+        let renderers = counts.prefix(8)
+            .map { "\($0.key):\($0.value)" }
+            .joined(separator: ",")
+        let keys = json.keys.sorted().prefix(8)
+            .joined(separator: ",")
+        recordDiagLine(
+            key: Diag.data, label: label + ":zero",
+            line: "\(label): 解析0件/不足"
+                + (detail.isEmpty ? "" : " \(detail)")
+                + " keys=[\(keys)]"
+                + " renderers=[\(renderers)]")
+    }
+
+    /// 書き込みを送る前に中止した理由（未ログイン等）。
+    /// Boolのfalseに潰れてサーバー拒否と区別できなかった分
+    static func recordWriteGuard(action: String,
+                                 reason: String) {
+        recordDiagLine(
+            key: Diag.write, label: action,
+            line: "\(action): 中止 \(reason)"
+                + " login=\(Settings.isLoggedIn)"
+                + " cookieAuth=\(Auth.hasCookieAuth)"
+                + " oauth=\(OAuth.isLoggedIn)")
+    }
+
     private func post(_ endpoint: String, body: [String: Any],
                       authenticated: Bool = false,
                       lightweight: Bool = false,
@@ -439,6 +686,7 @@ struct InnerTubeData {
                       cacheTTL: TimeInterval? = nil,
                       forceRefresh: Bool = false,
                       diagnosticLabel: String? = nil,
+                      diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil) async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -454,8 +702,12 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          forceWebAuth: forceWebAuth,
                                          mwebCookieAuth: mwebCookieAuth,
-                                         diagnosticLabel: diagnosticLabel)
+                                         diagnosticLabel: diagnosticLabel,
+                                         diagName: diagName)
         }
+        let diagStartedAt = Date()
+        let diagLabel = diagName
+            ?? Self.diagSurface(endpoint: endpoint, body: body)
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys])) ?? Data()
         // アカウント状態をキーに含める。含めないとログイン／
@@ -478,13 +730,29 @@ struct InnerTubeData {
                         lightweight: lightweight,
                         forceWebAuth: forceWebAuth,
                         mwebCookieAuth: mwebCookieAuth,
-                        diagnosticLabel: diagnosticLabel)
+                        diagnosticLabel: diagnosticLabel,
+                        diagName: diagName)
                 }
             }) {
         case .hit(let json):
             Self.recordCacheHit(diagnosticLabel, json: json)
+            // 応答キャッシュ命中も記録する（古い応答を
+            // 見ているのか新規取得なのかの切り分け用）。
+            // 頻度が高いため成功行と同じく間引く
+            Self.recordDiagLine(
+                key: Diag.data, label: diagLabel,
+                line: "\(diagLabel): cache=hit"
+                    + " ttl=\(Int(ttl))s"
+                    + " 経過\(Int(Date().timeIntervalSince(diagStartedAt) * 1000))ms",
+                minInterval: 5)
             return json
         case .join(let task):
+            // 取得中タスクへの合流。結果の成否はowner側の
+            // performPostが記録する
+            Self.recordDiagLine(
+                key: Diag.data, label: diagLabel,
+                line: "\(diagLabel): cache=join（取得中へ合流）",
+                minInterval: 5)
             return try await task.value
         case .owner(let id, let task):
             do {
@@ -507,7 +775,11 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              forceWebAuth: Bool = false,
                              mwebCookieAuth: Bool = false,
-                             diagnosticLabel: String? = nil) async throws -> [String: Any] {
+                             diagnosticLabel: String? = nil,
+                             diagName: String? = nil) async throws -> [String: Any] {
+        let diagStartedAt = Date()
+        let diagLabel = diagName
+            ?? Self.diagSurface(endpoint: endpoint, body: body)
         // 応答visitorData保存用に、取得開始時のCookieアカウントを
         // 控える。取得中に切替わっていたら保存側で弾く
         let accountScope = Auth.cookieScope
@@ -526,7 +798,7 @@ struct InnerTubeData {
         // XD3" で弾かれる（チャンネルページで実機発生、2026-12-17）。
         // ゲストMWEBは従来通りwww宛て（認証が無ければ弾かれない）
         let mwebCookie = useMWEB && mwebCookieAuth && !hasOAuth
-            && Settings.hasCookies
+            && Auth.hasCookieAuth
         let host = mwebCookie ? "m.youtube.com" : "www.youtube.com"
         guard let url = URL(string: "https://\(host)/youtubei/v1/\(endpoint)") else {
             throw APIError.badResponse
@@ -638,6 +910,66 @@ struct InnerTubeData {
 
         let contextName = useTV ? "TVHTML5"
             : (useMWEB ? "MWEB" : "WEB")
+        // 共通診断記録。読み取りはDiag.data、書き込みは
+        // Diag.write、ライブチャット取得はDiag.liveChatへ。
+        // 認証が実際に付いたか（authApplied）を含めることで、
+        // 未ログイン・認証未適用・HTTP失敗・サーバー拒否を
+        // Boolや空一覧に潰れずに区別できる
+        func recordDiag(ok: Bool, http: Int, bytes: Int,
+                        extra: String = "") {
+            let elapsed = Int(
+                Date().timeIntervalSince(diagStartedAt) * 1000)
+            let line = "\(diagLabel): \(ok ? "ok" : "失敗")"
+                + " http=\(http) \(bytes)B ctx=\(contextName)"
+                + " auth=\(authApplied ? "yes" : "no")"
+                + (authenticated && !authApplied
+                   ? "（認証要求だが未適用）" : "")
+                + " 経過\(elapsed)ms"
+                + (extra.isEmpty ? "" : " " + extra)
+            if endpoint == "live_chat/get_live_chat"
+                || endpoint == "live_chat/get_live_chat_replay" {
+                // ポーリング経路は失敗時と復旧時だけ記録する
+                let replay = endpoint.hasSuffix("_replay")
+                Self.diagLock.lock()
+                let wasFailing = replay
+                    ? Self.liveChatReplayFailureActive
+                    : Self.liveChatFailureActive
+                if replay {
+                    Self.liveChatReplayFailureActive = !ok
+                } else {
+                    Self.liveChatFailureActive = !ok
+                }
+                Self.diagLock.unlock()
+                if !ok {
+                    Self.recordDiagLine(
+                        key: Diag.liveChat,
+                        label: replay ? "replay" : "liveChat",
+                        line: line)
+                } else if wasFailing {
+                    Self.recordDiagLine(
+                        key: Diag.liveChat,
+                        label: replay ? "replay" : "liveChat",
+                        line: "\(diagLabel): 復旧"
+                            + " http=\(http) ctx=\(contextName)"
+                            + " auth=\(authApplied ? "yes" : "no")")
+                }
+            } else if Self.isWriteEndpoint(endpoint) {
+                Self.recordDiagLine(key: Diag.write,
+                                    label: diagLabel,
+                                    line: line)
+            } else if ok,
+                      endpoint == "reel/reel_item_watch"
+                        || endpoint == "guide"
+                        || endpoint == "account/account_menu" {
+                // ショート表示ごとの取得と、専用診断がある
+                // guide/accountは成功時記録しない（失敗は記録）
+            } else {
+                Self.recordDiagLine(
+                    key: Diag.data, label: diagLabel,
+                    line: line,
+                    minInterval: ok ? 5 : 0)
+            }
+        }
         let data: Data
         let response: URLResponse
         do {
@@ -646,10 +978,14 @@ struct InnerTubeData {
             Self.recordPostMeta(diagnosticLabel, PostMeta(
                 status: 0, bytes: 0, context: contextName,
                 authApplied: authApplied))
+            recordDiag(ok: false, http: 0, bytes: 0,
+                       extra: "network")
             throw APIError.network(error.localizedDescription)
         }
+        let httpStatus =
+            (response as? HTTPURLResponse)?.statusCode ?? 0
         Self.recordPostMeta(diagnosticLabel, PostMeta(
-            status: (response as? HTTPURLResponse)?.statusCode ?? 0,
+            status: httpStatus,
             bytes: data.count, context: contextName,
             authApplied: authApplied))
 
@@ -657,9 +993,49 @@ struct InnerTubeData {
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
+            // error.statusは列挙値（FAILED_PRECONDITION等）
+            // だけを出す。message本文は出さない
+            let errorStatus = ((json?["error"]
+                as? [String: Any])?["status"] as? String)
+                .map {
+                    String($0.filter {
+                        $0.isLetter || $0.isNumber || $0 == "_"
+                    }.prefix(40))
+                } ?? ""
+            recordDiag(ok: false, http: http.statusCode,
+                       bytes: data.count,
+                       extra: errorStatus.isEmpty
+                           ? "" : "errorStatus=\(errorStatus)")
             throw APIError.http(http.statusCode, message.map { "\(endpoint): \($0)" })
         }
-        guard let json else { throw APIError.badResponse }
+        guard let json else {
+            recordDiag(ok: false, http: httpStatus,
+                       bytes: data.count,
+                       extra: "badResponse（JSONでない）")
+            throw APIError.badResponse
+        }
+        if Self.isWriteEndpoint(endpoint) {
+            // HTTP 200でもSTATUS_FAILEDで拒否される形がある。
+            // トップレベルキーも添えて形状不一致と区別する
+            var rejected = false
+            ITParse.walk(json) { dict in
+                if (dict["status"] as? String)
+                    == "STATUS_FAILED" {
+                    rejected = true
+                }
+            }
+            let keys = json.keys.sorted().prefix(8)
+                .joined(separator: ",")
+            recordDiag(ok: !rejected, http: httpStatus,
+                       bytes: data.count,
+                       extra: (rejected
+                           ? "STATUS_FAILED（サーバー拒否） "
+                           : "")
+                           + "keys=[\(keys)]")
+        } else {
+            recordDiag(ok: true, http: httpStatus,
+                       bytes: data.count)
+        }
 
         // 応答のvisitorDataは取得文脈に一致する側だけへ、
         // 空の場合のみ保存する（各文脈で最初に取得した1つを
@@ -1698,7 +2074,8 @@ extension InnerTubeData {
         let json: [String: Any]
         if let continuation {
             json = try await post("browse", body: ["continuation": continuation],
-                                  lightweight: true, cacheTTL: 0)
+                                  lightweight: true, cacheTTL: 0,
+                                  diagName: "shorts:cont")
         } else {
             let queries = ["ショート", "人気ショート", "おすすめショート",
                            "面白いショート", "話題のショート", "バズりショート",
@@ -1706,9 +2083,14 @@ extension InnerTubeData {
             let query = queries.randomElement() ?? "ショート"
             json = try await post("search",
                                   body: ["query": query, "params": "EgIYAQ=="],
-                                  lightweight: true, cacheTTL: 0)
+                                  lightweight: true, cacheTTL: 0,
+                                  diagName: "shorts")
         }
-        return FeedPage(videos: ITParse.shorts(in: json),
+        let videos = ITParse.shorts(in: json)
+        if videos.isEmpty {
+            Self.recordDataZero(label: "shorts", json: json)
+        }
+        return FeedPage(videos: videos,
                         continuation: ITParse.feedContinuation(in: json))
     }
 
@@ -1752,15 +2134,26 @@ extension InnerTubeData {
     /// 1ページ15件程度、shortsLockupViewModel形式）
     func shortsAudioPage(continuation: String) async throws -> FeedPage {
         let json = try await post("browse",
-                                  body: ["continuation": continuation])
-        return FeedPage(videos: ITParse.shorts(in: json),
+                                  body: ["continuation": continuation],
+                                  diagName: "shortsAudio:cont")
+        let videos = ITParse.shorts(in: json)
+        if videos.isEmpty {
+            Self.recordDataZero(label: "shortsAudio:cont",
+                                json: json)
+        }
+        return FeedPage(videos: videos,
                         continuation: ITParse.feedContinuation(in: json))
     }
 
     // MARK: 通知
 
     func notifications(continuation: String? = nil) async throws -> [NotificationItem] {
-        guard Settings.isLoggedIn else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else {
+            Self.recordDiagLine(
+                key: Diag.data, label: "notifications",
+                line: "notifications: 未ログインで中止")
+            throw APIError.loginRequired
+        }
         // 実測(2026-12-14 VM): browse FEnotifications は TV/WEB とも
         // 400 "Request contains an invalid argument"（無効なbrowseId）。
         // notification/get_notification_menu は WEB/WEB_CREATOR 文脈専用で、
@@ -1781,12 +2174,17 @@ extension InnerTubeData {
             let json = try await post("notification/get_notification_menu",
                                       body: body,
                                       authenticated: true,
-                                      forceWebAuth: true)
+                                      forceWebAuth: true,
+                                      diagName: "notifications")
             let items = ITParse.notifications(in: json)
             if !items.isEmpty { return items }
             let tiles = ITParse.notificationsFromTiles(in: json)
             if !tiles.isEmpty { return tiles }
-            // 空でも成功応答なら「通知なし」として返す
+            // 空でも成功応答なら「通知なし」として返す。
+            // 本当に通知なしなのか形式不一致なのかは
+            // renderer集計で切り分ける
+            Self.recordDataZero(label: "notifications",
+                                json: json)
             return []
         } catch {
             throw APIError.notificationsUnavailable
@@ -1818,11 +2216,23 @@ extension InnerTubeData {
             || (isLinked && Auth.hasCookieAuth)
             || (!isLinked && Settings.isLoggedIn
                 && bareID.hasPrefix("PL"))
+        let kind = ["WL", "LL"].contains(bareID)
+            ? bareID : (isLinked ? "linked" : "playlist")
         let json = try await post(
             "browse", body: body, authenticated: needsAuth,
             forceWebAuth: isLinked && Auth.hasCookieAuth,
-            forceRefresh: forceRefresh)
+            forceRefresh: forceRefresh,
+            diagName: "playlist:\(kind)"
+                + (continuation != nil ? ":cont" : ""))
         let parsed = ITParse.feedVideos(in: json)
+        if parsed.videos.isEmpty {
+            Self.recordDataZero(
+                label: "playlist:\(kind)", json: json,
+                detail: "needsAuth=\(needsAuth)"
+                    + " linked=\(isLinked)"
+                    + " continuation有無="
+                    + "\(parsed.continuation != nil)")
+        }
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
     }
@@ -1877,7 +2287,8 @@ extension InnerTubeData {
             if let params = tab.params { body["params"] = params }
         }
         let (json, cookieAuth) = try await channelBrowse(
-            body: body, forceRefresh: forceRefresh)
+            body: body, forceRefresh: forceRefresh,
+            diagName: "channelTab:\(tab.rawValue)")
         var page = ITParse.channelPage(in: json, channelID: id)
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
@@ -1892,6 +2303,14 @@ extension InnerTubeData {
                 ITParse.playlistContinuations(in: json)
             page.continuation = nil
         }
+        if page.videos.isEmpty, page.playlists.isEmpty {
+            Self.recordDataZero(
+                label: "channelTab:\(tab.rawValue)",
+                json: json,
+                detail: "channel有無=\(page.channel != nil)"
+                    + " cookieAuth=\(cookieAuth)"
+                    + " cont=\(continuation != nil)")
+        }
         if !cookieAuth { page.isSubscribed = nil }
         return page
     }
@@ -1901,7 +2320,17 @@ extension InnerTubeData {
     /// いいね/低評価/取り消し。成功したら true。
     func rate(videoID: String, action: RateAction,
               forceWebAuth: Bool = false) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        let actionName: String
+        switch action {
+        case .like: actionName = "like"
+        case .dislike: actionName = "dislike"
+        case .remove: actionName = "removeLike"
+        }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: actionName,
+                                  reason: "未ログイン")
+            return false
+        }
         let endpoint: String
         switch action {
         case .like: endpoint = "like/like"
@@ -1911,7 +2340,8 @@ extension InnerTubeData {
         guard let json = try? await post(
             endpoint, body: ["target": ["videoId": videoID]],
             authenticated: true,
-            forceWebAuth: forceWebAuth) else { return false }
+            forceWebAuth: forceWebAuth,
+            diagName: actionName) else { return false }
         // 拒否でもHTTP 200で返る場合がある（edit_playlistで
         // 確認済み）ため、応答内の STATUS_FAILED も失敗扱い
         var failed = false
@@ -1930,9 +2360,19 @@ extension InnerTubeData {
 
     /// チャンネル登録/解除。成功したら true。
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
-        guard Settings.isLoggedIn, !channelID.isEmpty else { return false }
+        let actionName = subscribed ? "subscribe" : "unsubscribe"
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: actionName,
+                                  reason: "未ログイン")
+            return false
+        }
+        guard !channelID.isEmpty else {
+            Self.recordWriteGuard(action: actionName,
+                                  reason: "チャンネルID空")
+            return false
+        }
         let endpoint = subscribed ? "subscription/subscribe" : "subscription/unsubscribe"
-        let ok = (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true)) != nil
+        let ok = (try? await post(endpoint, body: ["channelIds": [channelID]], authenticated: true, diagName: actionName)) != nil
         // 応答キャッシュ（チャンネル/動画ページ最大180秒）に
         // 変更前の登録状態が残らないようにする
         if ok { ResponseCache.shared.clearAll() }
@@ -1956,11 +2396,14 @@ extension InnerTubeData {
     /// TV OAuthで送る。共同制作者プレイリストの編集が
     /// TV OAuthで通るかは未確認のため、拒否（HTTP 200＋
     /// STATUS_FAILED）も失敗として返す
-    private func editPlaylist(body: [String: Any]) async -> Bool {
+    private func editPlaylist(body: [String: Any],
+                              action: String = "editPlaylist")
+        async -> Bool {
         guard let json = try? await post(
             "browse/edit_playlist", body: body,
             authenticated: true,
-            forceWebAuth: Auth.hasCookieAuth) else {
+            forceWebAuth: Auth.hasCookieAuth,
+            diagName: action) else {
             return false
         }
         var failed = false
@@ -1977,12 +2420,17 @@ extension InnerTubeData {
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
     func saveToWatchLater(videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "saveToWatchLater",
+                                  reason: "未ログイン")
+            return false
+        }
         let body: [String: Any] = [
             "playlistId": "WL",
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
         ]
-        return await editPlaylist(body: body)
+        return await editPlaylist(body: body,
+                                  action: "saveToWatchLater")
     }
 
     // MARK: アカウント
@@ -2014,7 +2462,7 @@ extension InnerTubeData {
         // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
         guard let result = try? await channelBrowse(body: [
             "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
-        ]) else { return nil }
+        ], diagName: "channelAvatar") else { return nil }
         let json = result.json
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
@@ -2080,7 +2528,7 @@ extension InnerTubeData {
     /// 取得分へID重複なしで統合する。未ログインでも
     /// その分だけ返す（限定公開はIDだけで開けるため）。
     /// 取得の内訳は Settings.playlistDebug へ残す（設定→
-    /// その他→診断。タイトル・IDは含めない）。
+    /// 設定→診断。タイトル・IDは含めない）。
     func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
         guard Settings.isLoggedIn else {
             return LinkedPlaylists.all()
@@ -2380,17 +2828,33 @@ extension InnerTubeData {
                 continue
             }
             pages += 1
-            guard let json = try? await post(
-                "browse", body: ["continuation": token],
-                authenticated: true,
-                forceWebAuth: forceWebAuth,
-                forceRefresh: forceRefresh,
-                diagnosticLabel: label,
-                resultTTL: { json in
-                    ITParse.playlists(
-                        in: json, genericScan: true)
-                        .isEmpty ? 15 : 120
-                }) else {
+            let json: [String: Any]
+            do {
+                json = try await post(
+                    "browse", body: ["continuation": token],
+                    authenticated: true,
+                    forceWebAuth: forceWebAuth,
+                    forceRefresh: forceRefresh,
+                    diagnosticLabel: label,
+                    diagName: "browse:\(browseID):cont",
+                    resultTTL: { json in
+                        ITParse.playlists(
+                            in: json, genericScan: true)
+                            .isEmpty ? 15 : 120
+                    })
+            } catch {
+                // continuation途中失敗は部分取得として返す
+                // （従来は無言で打ち切られ、全件取れた形と
+                // 区別できなかった）
+                Self.recordDiagLine(
+                    key: Diag.data,
+                    label: "browse:\(browseID):partial",
+                    line: "browse:\(browseID):"
+                        + " continuation途中失敗"
+                        + " \(Self.diagErrorText(error))"
+                        + " pages=\(pages)"
+                        + " 取得済み=\(result.count)件"
+                        + "（部分取得で返却）")
                 break
             }
             let added = merge(ITParse.playlists(
@@ -2413,21 +2877,38 @@ extension InnerTubeData {
 
     /// 再生リスト新規作成（動画を1件入れて作る）
     func createPlaylist(title: String, videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "createPlaylist",
+                                  reason: "未ログイン")
+            return false
+        }
         let body: [String: Any] = [
             "title": title,
             "privacyStatus": "PRIVATE",
             "videoIds": [videoID],
         ]
-        return (try? await post("playlist/create", body: body,
-                                authenticated: true)) != nil
+        guard let json = try? await post(
+            "playlist/create", body: body,
+            authenticated: true,
+            diagName: "createPlaylist") else { return false }
+        if ITParse.findText(in: json, key: "playlistId") == nil {
+            Self.recordDiagLine(
+                key: Diag.write, label: "createPlaylist:shape",
+                line: "createPlaylist: HTTP成功だが応答に"
+                    + "playlistId無し（形状不一致か拒否）")
+        }
+        return true
     }
 
     /// 既存再生リストへ追加。リンクから追加した
     /// 共同制作者プレイリストも保存先候補に入り、
     /// 同じ経路で編集を試す
     func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "addToPlaylist",
+                                  reason: "未ログイン")
+            return false
+        }
         if playlistID == "WL" { return await saveToWatchLater(videoID: videoID) }
         let bareID = playlistID.hasPrefix("VL")
             ? String(playlistID.dropFirst(2)) : playlistID
@@ -2435,7 +2916,8 @@ extension InnerTubeData {
             "playlistId": bareID,
             "actions": [["action": "ACTION_ADD_VIDEO", "addedVideoId": videoID]],
         ]
-        return await editPlaylist(body: body)
+        return await editPlaylist(body: body,
+                                  action: "addToPlaylist")
     }
 
     /// 再生リストから動画を削除。成功したら true。
@@ -2444,7 +2926,11 @@ extension InnerTubeData {
     /// 高く評価（LL）はいいね取り消しが削除に当たる
     func removeFromPlaylist(playlistID: String,
                             video: VideoItem) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "removeFromPlaylist",
+                                  reason: "未ログイン")
+            return false
+        }
         let bareID = playlistID.hasPrefix("VL")
             ? String(playlistID.dropFirst(2)) : playlistID
         if bareID == "LL" {
@@ -2467,7 +2953,8 @@ extension InnerTubeData {
             "playlistId": bareID,
             "actions": [action],
         ]
-        return await editPlaylist(body: body)
+        return await editPlaylist(
+            body: body, action: "removeFromPlaylist")
     }
 
     /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、
@@ -2475,42 +2962,68 @@ extension InnerTubeData {
     func subscribedChannels(includeTitleless: Bool = false,
                             forceRefresh: Bool = false)
         async throws -> [ChannelItem] {
-        guard Settings.isLoggedIn else { throw APIError.loginRequired }
+        guard Settings.isLoggedIn else {
+            Self.recordDiagLine(
+                key: Diag.data, label: "browse:FEchannels",
+                line: "browse:FEchannels: 未ログインで中止")
+            throw APIError.loginRequired
+        }
         let json = try await post("browse", body: ["browseId": "FEchannels"],
                                   authenticated: true,
                                   forceRefresh: forceRefresh)
-        return ITParse.channels(in: json,
-                                requireTitle: !includeTitleless)
+        let channels = ITParse.channels(
+            in: json, requireTitle: !includeTitleless)
+        if channels.isEmpty {
+            Self.recordDataZero(
+                label: "browse:FEchannels", json: json,
+                detail: "includeTitleless=\(includeTitleless)")
+        }
+        return channels
     }
 
     /// コメント投稿
     func postComment(params: String, text: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "postComment",
+                                  reason: "未ログイン")
+            return false
+        }
         let body: [String: Any] = [
             "createCommentParams": params,
             "commentText": text,
         ]
         return (try? await post("comment/create_comment", body: body,
-                                authenticated: true)) != nil
+                                authenticated: true,
+                                diagName: "postComment")) != nil
     }
 
     /// コメント返信
     func postReply(params: String, text: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "postReply",
+                                  reason: "未ログイン")
+            return false
+        }
         let body: [String: Any] = [
             "createReplyParams": params,
             "commentText": text,
         ]
         return (try? await post("comment/create_comment_reply", body: body,
-                                authenticated: true)) != nil
+                                authenticated: true,
+                                diagName: "postReply")) != nil
     }
 
     /// コメントいいね
     func likeComment(commentID: String) async -> Bool {
-        guard Settings.isLoggedIn else { return false }
+        guard Settings.isLoggedIn else {
+            Self.recordWriteGuard(action: "likeComment",
+                                  reason: "未ログイン")
+            return false
+        }
         let body: [String: Any] = ["target": ["commentId": commentID]]
         return (try? await post("like/like", body: body,
-                                authenticated: true)) != nil
+                                authenticated: true,
+                                diagName: "likeComment")) != nil
     }
 
     struct LiveChatMessage: Identifiable, Hashable {
@@ -2526,8 +3039,13 @@ extension InnerTubeData {
     /// ライブチャット取得（継続トークンでポーリング）
     func liveChat(continuation: String) async
         -> (messages: [LiveChatMessage], continuation: String?, timeoutMs: Int) {
-        guard let json = try? await post("live_chat/get_live_chat",
-                                         body: ["continuation": continuation])
+        // 取得失敗（HTTP・通信・形状）はperformPostが
+        // Diag.liveChatへ記録する。ここでは成功応答なのに
+        // 継続トークンが無くポーリングが止まる形を記録する
+        guard let json = try? await post(
+            "live_chat/get_live_chat",
+            body: ["continuation": continuation],
+            diagName: "liveChat")
         else { return ([], nil, 5000) }
         var messages: [LiveChatMessage] = []
         ITParse.walk(json) { d in
@@ -2554,6 +3072,21 @@ extension InnerTubeData {
                 }
             }
         }
+        if next == nil {
+            let hasContents =
+                ITParse.dict(json["continuationContents"]) != nil
+            let hasChat = ITParse.dict(
+                ITParse.dict(json["continuationContents"])?[
+                    "liveChatContinuation"]) != nil
+            Self.recordDiagLine(
+                key: Diag.liveChat, label: "liveChat:stop",
+                line: "liveChat: 継続トークン無しで"
+                    + "ポーリング停止 msgs=\(messages.count)"
+                    + " continuationContents有無=\(hasContents)"
+                    + " liveChatContinuation有無=\(hasChat)"
+                    + "（配信終了か形状不一致）",
+                minInterval: 30)
+        }
         return (messages, next, timeout)
     }
 
@@ -2569,8 +3102,9 @@ extension InnerTubeData {
             "continuation": continuation,
             "currentPlayerState": ["playerOffsetMs": String(offsetMs)],
         ]
-        guard let json = try? await post("live_chat/get_live_chat_replay",
-                                         body: body)
+        guard let json = try? await post(
+            "live_chat/get_live_chat_replay", body: body,
+            diagName: "liveChatReplay")
         else { return ([], nil) }
         var messages: [LiveChatMessage] = []
         ITParse.walk(json) { d in
@@ -2600,6 +3134,17 @@ extension InnerTubeData {
                 }
             }
         }
+        if messages.isEmpty, next == nil,
+           ITParse.dict(json["continuationContents"]) == nil {
+            Self.recordDiagLine(
+                key: Diag.liveChat, label: "replay:shape",
+                line: "liveChatReplay: 成功応答だが"
+                    + "continuationContents無し・msgs=0"
+                    + "（形状不一致） keys=["
+                    + json.keys.sorted().prefix(8)
+                        .joined(separator: ",") + "]",
+                minInterval: 30)
+        }
         return (messages, next)
     }
 
@@ -2607,7 +3152,13 @@ extension InnerTubeData {
     /// liveChatRenderer から取れた場合のみ使える。認証はWEB文脈＋
     /// Cookie（TV文脈のOAuthトークンでは送れない）
     func sendLiveChat(params: String, text: String) async -> Bool {
-        guard Settings.hasCookies else { return false }
+        guard Auth.hasCookieAuth else {
+            Self.recordWriteGuard(
+                action: "sendLiveChat",
+                reason: "Cookie認証無し"
+                    + "（デバイスコードのみでは投稿不可）")
+            return false
+        }
         let body: [String: Any] = [
             "params": params,
             "clientMessageId": UUID().uuidString,
@@ -2615,7 +3166,8 @@ extension InnerTubeData {
         ]
         return (try? await post("live_chat/send_message", body: body,
                                 authenticated: true,
-                                forceWebAuth: true)) != nil
+                                forceWebAuth: true,
+                                diagName: "sendLiveChat")) != nil
     }
 
     func account(forceRefresh: Bool = false) async -> AccountInfo? {
