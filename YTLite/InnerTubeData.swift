@@ -671,7 +671,6 @@ struct InnerTubeData {
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName)
         }
-        let diagStartedAt = Date()
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
         let bodyData = (try? JSONSerialization.data(
@@ -2472,10 +2471,9 @@ extension InnerTubeData {
         guard ITParse.isValidChannelID(id) else { return nil }
         // トップ取得は実測5.5MB/2.3sと重い。動画タブ指定で1.4MB/1.3sに抑える
         // MWEB文脈だと実測25KB/0.43s（WEBは132KB/0.71s、wire・VM実測2026-12-14）
-        guard let result = try? await channelBrowse(body: [
+        guard let json = try? await channelBrowse(body: [
             "browseId": id, "params": "EgZ2aWRlb3PyBgQKAjoA",
         ], diagName: "channelAvatar") else { return nil }
-        let json = result.json
         let metadata = ITParse.dict(ITParse.findValue(in: json, key: "channelMetadataRenderer"))
         return smallAvatarURL(ITParse.imageURL(metadata?["avatar"]))
     }
