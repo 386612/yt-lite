@@ -1,10 +1,7 @@
 import Foundation
 
-/// 再生用ストリームURLの取得（InnerTube player エンドポイント）。
-/// データ取得（InnerTubeData）と同じく全部非公式。
-/// IOSクライアント文脈だと HLS マニフェストが返ることが多く、
-/// AVPlayer でそのまま再生できる。取れない場合は ANDROID 文脈の
-/// プログレッシブ形式（itag 18/22、URLが平文のもの）にフォールバックする。
+/// 再生用ストリームURLの取得（InnerTube player）。
+/// 最小構成: VISIONOSゲスト→失敗時WEB＋Cookieのみ。
 enum InnerTube {
 
     enum ResolveError: LocalizedError {
@@ -29,10 +26,6 @@ enum InnerTube {
     }
 
 
-    /// 再生候補を優先順に全部返す（プレーヤー側で失敗したら次を試す）。
-    /// IOS（HLS）→ ANDROID_VR（bot判定に強い）→ ANDROID の順。
-    /// クライアント版が古くなると 400 FAILED_PRECONDITION で全滅するので、
-    /// 版数は定期的に上げること（2026-12-14 実測で IOS 20.10.4 / ANDROID 20.10.38 が通った）。
     struct StreamCandidate {
         /// 候補URLがどの形式として選ばれたか。統計の再生経路表示で
         /// URL文字列から推測せず、候補生成時点で確定させる
@@ -40,8 +33,6 @@ enum InnerTube {
             case hls
             case progressive
             case audioOnly
-            case av1Composition
-            case adaptive
         }
 
         /// この候補を返したplayer応答の解決元。統計表示用で、
@@ -65,7 +56,7 @@ enum InnerTube {
         var gvsPoToken: String? = nil
         /// GVS PO Tokenを発行する文脈。Cookie候補のURLへ
         /// ゲスト文脈のトークンを付けないよう、候補の認証方式に
-        /// 合わせて保持する（合成経路で後から発行する場合も同じ）
+        /// 合わせて保持する
         var gvsPoTokenContext: PoTokenGenerator.Context = .guest
         /// ダウンロード確認表示用（画質ラベルと推定容量）。
         /// 再生候補では未設定のまま。
@@ -81,27 +72,9 @@ enum InnerTube {
         var expectedDuration: Double? = nil
         /// 音声のみ／プログレッシブ形式の全体長
         /// （contentLength）。Musicキャッシュ取得の区切りを
-        /// 合成経路のローダーと同じ時間換算（約25秒分）で
+        /// 共通Fetcherと同じ時間換算（約25秒分）で
         /// 決めるため、最初の要求の前から持つ
         var contentLength: Int64? = nil
-        /// HDR再生候補（adaptiveFormatsのAV1 10bit映像のみ形式）。
-        /// urlは映像、hdrAudioURLは合成するAAC音声のみ形式。
-        /// HDRはまずこの映像+音声をアプリ側で合成して再生し、
-        /// 失敗したらHLS内のVP9.2 HDR variant経路へ落とす
-        var hdrAudioURL: URL? = nil
-        var hdrHeight: Int? = nil
-        var hdrLabel: String? = nil
-        /// 合成候補の映像／音声形式の全体長（contentLength）。
-        /// googlevideoの範囲要求には時間換算で約60秒分の
-        /// 上限があり（VM実測2026-12-20、動画2Zhv7SjAKeg:
-        /// 音声130kbpsは1MB=約62秒分まで206・1.1MBから403、
-        /// 映像1080p60 HDRは44MB=約60秒分まで206・
-        /// 45MBから403）、固定8MB区切りだと音声側が
-        /// 約490秒分になって403で失敗し、HDRが再生されず
-        /// SDRへ落ちていた。取得を時間換算で区切るため、
-        /// 最初の要求の前から全体長が要る
-        var hdrVideoContentLength: Int64? = nil
-        var hdrAudioContentLength: Int64? = nil
         /// HLSマスターからVP9 variantだけを残して再生する候補か。
         /// nil=通常候補、true=VP9 HDR（VP9.2／PQ・HLG）だけ、
         /// false=VP9 SDRだけ。url自体は通常のHLSマスターで、
@@ -115,17 +88,7 @@ enum InnerTube {
         /// 高いvariantはマスターから外す
         var vp9MaxHeight: Int? = nil
         var isVP9HLS: Bool { vp9HLSHDR != nil }
-        /// HLSマスターからavc1 SDR variantだけを残して
-        /// 再生する候補の高さ上限（コーデック優先=
-        /// avc1優先、1080p以下SDRのみ）。nil=通常候補。
-        /// 絞り込みはVP9候補と同じくプロキシローダーが
-        /// マスター取得時に行い、avc1 variantが無ければ
-        /// 取得失敗にして従来HLS候補へ落とす
-        var avc1HLSMaxHeight: Int? = nil
-        var isAVC1HLS: Bool { avc1HLSMaxHeight != nil }
-        /// マスター絞り込みが要るため必ずプロキシ経由に
-        /// なるHLS候補か
-        var isFilteredHLS: Bool { isVP9HLS || isAVC1HLS }
+        var isFilteredHLS: Bool { isVP9HLS }
     }
 
     /// ストリーム候補と再生メタ情報（画質・字幕・プレミア）をまとめて返す。
@@ -177,17 +140,6 @@ enum InnerTube {
         var error: Error? = nil
         /// 候補解決の所要時間診断（再生開始が遅い時の切り分け用）
         var timing: String = ""
-        /// HDR再生候補（AV1映像+AAC音声、高さ降順）。
-        /// 成功したplayer応答から追加通信なしで抜く
-        var hdrCandidates: [StreamCandidate] = []
-        /// SDR再生候補（AV1映像+AAC音声、高さ降順）。
-        /// 1080p超はHLS内の1440p/2160p variantがVP9のみで
-        /// AVPlayerが無視し、H.264は1080pまでしか無いため、
-        /// 2160p等を選んでもHLS経路では1080p止まりになる。
-        /// 1080p以下はコーデック優先=VP9／AV1優先の時に
-        /// VP9 HLSの受け皿として使う。HDRと同じ
-        /// adaptiveFormatsのAV1+AAC合成で再生するための候補
-        var sdrHighCandidates: [StreamCandidate] = []
     }
 
     // MARK: - botフラグ悪化防止（クールダウン）
@@ -229,34 +181,6 @@ enum InnerTube {
     private static func clearCooldown() {
         UserDefaults.standard.removeObject(forKey: cooldownKey)
         UserDefaults.standard.removeObject(forKey: cooldownStreakKey)
-    }
-
-    /// bot判定後に他候補を試すかのユーザー判断を動画ごとに
-    /// 短時間共有する。再生本体で「試さない」と選んだ直後に
-    /// サーバー履歴tracking取得が確認なしで追加playerを
-    /// 叩かないため。「試す」の場合も、同じ動画のtrackingで
-    /// 確認を出し直さない。非対話解決で自動的に止めた場合は
-    /// ユーザー判断ではないため記録しない
-    private static let botDecisionLock = NSLock()
-    private static var botDecisions:
-        [String: (approved: Bool, at: Date)] = [:]
-
-    private static func recordBotDecision(videoID: String,
-                                          approved: Bool) {
-        botDecisionLock.lock()
-        let cutoff = Date().addingTimeInterval(-600)
-        botDecisions = botDecisions.filter { $0.value.at > cutoff }
-        botDecisions[videoID] = (approved, Date())
-        botDecisionLock.unlock()
-    }
-
-    private static func recentBotDecision(videoID: String) -> Bool? {
-        botDecisionLock.lock()
-        defer { botDecisionLock.unlock() }
-        guard let decision = botDecisions[videoID],
-              Date().timeIntervalSince(decision.at) < 600
-        else { return nil }
-        return decision.approved
     }
 
     // MARK: - playerリクエストのレート制限
@@ -346,7 +270,7 @@ enum InnerTube {
     /// キャンセル（曲切替等）では記録しない
     private static func recordResolveDiag(
         result: String, audioOnly: Bool, isPrefetch: Bool,
-        interactive: Bool, diags: [AttemptDiag],
+        diags: [AttemptDiag],
         extra: String = "") {
         let bot = diags.contains {
             $0.playability == "LOGIN_REQUIRED"
@@ -356,7 +280,6 @@ enum InnerTube {
             Diag.resolve,
             "結果=\(result) audioOnly=\(audioOnly)"
                 + " prefetch=\(isPrefetch)"
-                + " interactive=\(interactive)"
                 + " bot判定=\(bot ? "有" : "無")"
                 + " 候補=[\(lines.isEmpty ? "なし" : lines)]"
                 + (extra.isEmpty ? "" : " " + extra))
@@ -389,14 +312,11 @@ enum InnerTube {
     /// audioOnly=true はMusic再生用。adaptiveFormatsの
     /// 音声のみ形式（audio/mp4）を選び、映像を取得しない。
     /// 音声形式が無い応答（ライブ等）では通常候補へ落とす。
-    /// interactive=true（ユーザーが再生を始めた解決）では、
-    /// bot判定（LOGIN_REQUIRED）後に他の候補へ進む前に確認を出す。
-    /// 先読み・キャッシュ保存等の非対話解決では確認を出さず、
-    /// bot判定の時点で他候補を試さずに止める（判定悪化防止）
+    /// bot判定（LOGIN_REQUIRED）後は他候補を試さず止める
+    /// （判定悪化防止・Cookieアカウント保護）。
     static func resolvePlayback(videoID: String,
                                 isPrefetch: Bool = false,
-                                audioOnly: Bool = false,
-                                interactive: Bool = false)
+                                audioOnly: Bool = false)
         async -> PlaybackResolution {
         var resolution = PlaybackResolution()
         // クールダウン中はplayerリクエストを一切送らない
@@ -408,7 +328,7 @@ enum InnerTube {
                 + L("フラグが解けるまで待つか、回線を変えてください。"))
             recordResolveDiag(
                 result: "クールダウン", audioOnly: audioOnly,
-                isPrefetch: isPrefetch, interactive: interactive,
+                isPrefetch: isPrefetch,
                 diags: [], extra: "残り約\(cooldown)分")
             if audioOnly {
                 await recordMusicStreamFailure(
@@ -430,10 +350,10 @@ enum InnerTube {
         // DASH/暗号化形式しか返らず平文ストリームが取れないことが多く、
         // 先頭に置くと毎回1リクエスト＋レート制限待ちを浪費して
         // 再生開始が遅れていた。bot判定時のフォールバックとして2番目に置く
-        var wave1: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
-        if Auth.hasCookieAuth { wave1.append((.web, .cookie)) }
+        var clients: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
+        if Auth.hasCookieAuth { clients.append((.web, .cookie)) }
         var diags: [AttemptDiag] = []
-        var tried = Set<String>()
+        var triedAny = false
         /// ゲスト文脈GVS用セッション束縛PO Tokenの並行発行
         /// （player取得と重ねる）。Cookie文脈はアカウント汚染を
         /// 減らすため事前発行せず、WEB＋Cookie候補へ実際に
@@ -442,39 +362,12 @@ enum InnerTube {
         // 解決を離れたら並行発行の待ちも止める。発行本体は
         // PoTokenGenerator側で裏継続し、完了分はキャッシュされる
         defer { gvsMintTask?.cancel() }
-        // bot判定後の他候補試行の確認状態。この解決の中で
-        // 一度「試す」と答えたら残り候補は確認なしで進み、
-        // 「試さない」（非対話解決含む）なら以降は試さない
-        var botFallbackApproved = false
-        var botFallbackDeclined = false
-        func mayProceedAfterBot() async -> Bool {
-            if botFallbackApproved { return true }
-            if botFallbackDeclined { return false }
-            guard interactive else {
-                botFallbackDeclined = true
-                return false
-            }
-            let approved = await BotFallbackConfirmationCenter
-                .shared.request()
-            if !Task.isCancelled {
-                recordBotDecision(videoID: videoID,
-                                  approved: approved)
-            }
-            if approved {
-                botFallbackApproved = true
-            } else {
-                botFallbackDeclined = true
-            }
-            return approved
-        }
-
         /// 候補を1つずつ試し、成功したら即終了する
-        func runWave(_ wave: [(Client, PlayerAuth)],
-                     collectInfo: Bool,
+        func runCandidates(_ clients: [(Client, PlayerAuth)],
                      guestPoToken: String? = nil,
                      cookiePoToken: String? = nil,
                      gvsPoToken: String? = nil) async {
-            for pair in wave {
+            for pair in clients {
                 if Task.isCancelled { return }
                 if !resolution.candidates.isEmpty { return }
                 // Web(BotGuard)生成のPO Tokenはプラットフォーム束縛で、
@@ -498,18 +391,15 @@ enum InnerTube {
                 }
                 let key = label(client: pair.0, auth: pair.1,
                                 poToken: effectivePoToken != nil)
-                if tried.contains(key) { continue }
-                // bot判定が出た後の他候補は、確認なしでは試さない。
-                // 最後の候補でbot判定なら次が無いので確認も出ない
-                if !tried.isEmpty,
+                // bot判定が出た後の他候補は試さない（固定停止）
+                if triedAny,
                    diags.contains(where: {
                        $0.playability == "LOGIN_REQUIRED"
-                   }),
-                   !(await mayProceedAfterBot()) {
+                   }) {
                     return
                 }
                 if Task.isCancelled { return }
-                tried.insert(key)
+                triedAny = true
                 do {
                     let (json, diag, authApplied,
                          contentPoTokenContext) =
@@ -534,7 +424,7 @@ enum InnerTube {
                     var okDiag = diag
                     okDiag.detail = L("ストリーム取得OK")
                     diags.append(okDiag)
-                    if collectInfo, resolution.info == nil {
+                    if resolution.info == nil {
                         resolution.info = parsePlaybackInfo(json)
                     }
                     if resolution.tracking == nil {
@@ -561,23 +451,6 @@ enum InnerTube {
                         ? .cookie : .guest
                     let initialGvsPoToken =
                         gvsContext == .cookie ? nil : gvsPoToken
-                    if !audioOnly, resolution.hdrCandidates.isEmpty {
-                        resolution.hdrCandidates = hdrCandidates(
-                            from: json,
-                            userAgent: pair.0.userAgent,
-                            gvsPoToken: initialGvsPoToken,
-                            gvsPoTokenContext: gvsContext,
-                            routeSource: routeSource)
-                    }
-                    if !audioOnly, resolution.sdrHighCandidates.isEmpty {
-                        resolution.sdrHighCandidates = hdrCandidates(
-                            from: json,
-                            userAgent: pair.0.userAgent,
-                            gvsPoToken: initialGvsPoToken,
-                            gvsPoTokenContext: gvsContext,
-                            hdr: false,
-                            routeSource: routeSource)
-                    }
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
                         routeSource: routeSource,
@@ -587,46 +460,22 @@ enum InnerTube {
                         audioOnlyFormat: stream.audioOnlyFormat,
                         expectedDuration: stream.expectedDuration,
                         contentLength: stream.contentLength))
-                    // GVS用セッション束縛PO Tokenはplayerリクエストと
-                    // 並行して発行中（gvsMintTask）。HDR／2160p等の
-                    // 合成経路はトークン無しだと先頭約60秒分しか
-                    // 取得できず403でSDRへ落ちるため、その候補が
-                    // 使われ得る場合だけ発行完了まで待つ。
-                    // HLSだけの再生は待たず、発行済みキャッシュが
-                    // あればそれだけ受け取る（開始を止めない）
-                    // ゲスト文脈は解決時点でGVS発行完了を待たず、
-                    // 発行済みキャッシュだけ受け取る。HDR候補が
-                    // あるだけで最大10秒待つ形だとHDR開始が
-                    // 10秒超になる（実機報告）。VP9 HLS／従来HLSは
-                    // トークン無しで開始でき、AV1合成へ落ちた
-                    // 場合はmakeHDRItem側で発行を待つ。Cookie文脈
-                    // だけは事前発行が無いため、下で採用後に
-                    // 最大1秒だけ発行を待つ
-                    // 例外はMusic音声（audioOnlyの非HLS候補）。
-                    // 直接取得のURLはアイテム作成時に固定され、
-                    // 後から発行が終わっても付け直せないため、
-                    // トークン無しだと先頭約60秒分で取得が止まって
-                    // 無音になる。候補確定後・アイテム作成前に
-                    // 発行完了を最大6秒待つ（抑制中でも試みる）。
-                    // 通常動画・ショートは従来通り待たない
+                    // GVS用セッション束縛PO Tokenの付け方:
+                    // 通常再生・Music再生とも開始を止めない。
+                    // Cookie文脈は事前発行が無いため候補採用後に
+                    // 最大1秒だけ待つ。ゲスト候補は発行済み
+                    // キャッシュだけ受け取る。間に合わなかった
+                    // 分はPlayer側が発行完了後に候補・試行列・
+                    // 再オープン用解決結果へ後付けする
+                    // （Musicキャッシュ取得は取得側で別途待つ）
                     var mintedToken: String? = nil
                     if initialGvsPoToken == nil {
-                        if audioOnly, stream.kind != .hls {
-                            // コンテンツPO発行と同じセッションで
-                            // 直列のため、6秒だと発行待ちの列で
-                            // 期限切れになりpot無しで始まって
-                            // 約50秒で無音になる（実機報告）。
-                            // Music音声だけ最大15秒待つ
-                            mintedToken = await Self.gvsPoToken(
-                                context: gvsContext,
-                                timeoutSeconds: 15, waiting: true)
-                        } else if gvsContext == .cookie {
+                        if gvsContext == .cookie {
                             // Cookie文脈は事前発行しないため、
                             // 候補採用後に実際に使う分だけここで
                             // 発行する。コンテンツPO発行でminterは
                             // 初期化済みのため通常はすぐ返る。
                             // 最大1秒で諦め、発行自体は裏で続く
-                            // （AV1合成時はmakeHDRItem側でも待つ）
                             mintedToken = await Self.gvsPoToken(
                                 context: .cookie, timeoutSeconds: 1)
                         } else {
@@ -637,18 +486,25 @@ enum InnerTube {
                     if let token = mintedToken {
                         resolution.candidates[resolution.candidates.count - 1]
                             .gvsPoToken = token
-                        for index in resolution.hdrCandidates.indices
-                        where resolution.hdrCandidates[index]
-                            .gvsPoToken == nil {
-                            resolution.hdrCandidates[index]
-                                .gvsPoToken = token
-                        }
-                        for index in resolution.sdrHighCandidates.indices
-                        where resolution.sdrHighCandidates[index]
-                            .gvsPoToken == nil {
-                            resolution.sdrHighCandidates[index]
-                                .gvsPoToken = token
-                        }
+                    }
+                    // MusicはAAC→HLSの順。AAC候補が再生で
+                    // 失敗したら、同じ応答のHLSへ落とす
+                    // （追加のplayerリクエストは出さない）
+                    if audioOnly, stream.audioOnlyFormat,
+                       let streaming = json["streamingData"]
+                           as? [String: Any],
+                       let hls = streaming["hlsManifestUrl"]
+                           as? String,
+                       let hlsURL = URL(string: hls) {
+                        resolution.candidates.append(
+                            StreamCandidate(
+                                url: hlsURL,
+                                userAgent: pair.0.userAgent,
+                                routeSource: routeSource,
+                                streamKind: .hls,
+                                gvsPoToken: initialGvsPoToken
+                                    ?? mintedToken,
+                                gvsPoTokenContext: gvsContext))
                     }
                     if audioOnly {
                         let candidate = resolution.candidates[
@@ -668,8 +524,7 @@ enum InnerTube {
                             + " mint="
                             + mintDiagnostic
                             + " prefetch=\(isPrefetch)"
-                            + " interactive=\(interactive)"
-                    }
+                                }
                     return
                 } catch is CancellationError {
                     return
@@ -714,15 +569,13 @@ enum InnerTube {
         if Settings.poTokenEnabled {
             gvsMintTask = Task {
                 // BotGuard初期化は数秒かかることがある。
-                // 1秒で諦めるとHDR／2160p取得に必要な
-                // GVS PO Tokenが付かないため長めに待つ
-                // （playerリクエストと並行。待つかどうかは
-                // 候補が揃った時点で決める）
+                // playerリクエストと並行して発行し、
+                // 候補確定時に発行済み分を受け取る
                 await Self.gvsPoToken(context: .guest,
                                       timeoutSeconds: 10)
             }
         }
-        await runWave(wave1, collectInfo: true,
+        await runCandidates(clients,
                       guestPoToken: contentPoToken)
         if Task.isCancelled { return resolution }
         if !resolution.candidates.isEmpty {
@@ -730,122 +583,47 @@ enum InnerTube {
             resolution.timing = diags.map(\.line).joined(separator: " / ")
             recordResolveDiag(
                 result: "成功", audioOnly: audioOnly,
-                isPrefetch: isPrefetch, interactive: interactive,
+                isPrefetch: isPrefetch,
                 diags: diags)
             return resolution
         }
 
-        // 第2波: まだ試していないゲスト文脈を逐次に（最大2本）
-        await runWave([(.ios, .guest), (.androidVR, .guest)],
-                      collectInfo: resolution.info == nil,
-                      guestPoToken: contentPoToken)
-        if Task.isCancelled { return resolution }
-        if !resolution.candidates.isEmpty {
-            clearCooldown()
-            recordResolveDiag(
-                result: "成功", audioOnly: audioOnly,
-                isPrefetch: isPrefetch, interactive: interactive,
-                diags: diags)
-            return resolution
+        var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
+        lines.append(contentsOf: diags.map(\.line))
+        if diags.contains(where: {
+            $0.playability == "LOGIN_REQUIRED"
+        }) {
+            lines.append(L("bot判定のため、他の候補は試していません。"))
         }
-
-        // bot判定時のvisitorDataローテーションはしない。
-        // 調査結果（yt-dlp/他クライアント知見）: visitorDataは
-        // 文脈ごとに安定した1つを使い続けるのが正しく、判定後に
-        // 新規visitorへ変えると
-        // 同一IPから別visitorが現れた形になって悪化しやすい。
-        // 追加のplayerリクエストも増えるため、ここで打ち切って
-        // クールダウンに入る。
-        // 最終手段: 最初のPO生成に失敗していた場合だけ、詳細診断付きで
-        // 生成し直して再試行する（最初から付けている場合はここに来ない）。
-        // Cookie候補がトークン無しで試行されていた場合は、ログイン
-        // 状態の文脈で発行し直してCookie候補だけ再試行する
-        if Settings.poTokenEnabled,
-           resolution.candidates.isEmpty, Auth.hasCookieAuth,
-           diags.contains(where: {
-               $0.playability == "LOGIN_REQUIRED"
-           }),
-           !diags.contains(where: { $0.label == "WEB(Cookie+PO)" }),
-           await mayProceedAfterBot() {
-            let cookieMint = await PoTokenGenerator.shared
-                .mintDetailed(identifier: videoID,
-                              kind: "Cookieコンテンツ束縛",
-                              context: .cookie)
-            if Task.isCancelled { return resolution }
-            diags.append(AttemptDiag(label: "PO Token",
-                                     detail: cookieMint.diagnostic))
-            if let token = cookieMint.token {
-                await runWave([(.web, .cookie)],
-                              collectInfo: resolution.info == nil,
-                              cookiePoToken: token)
-            }
+        var startedCooldownMinutes: Int? = nil
+        // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
+        if Settings.cooldownEnabled,
+           diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
+            let minutes = startCooldown()
+            startedCooldownMinutes = minutes
+            lines.append(Lf("bot判定のため、%@分間", "\(minutes)")
+                         + L("playerリクエストを停止します。"))
         }
-        if Task.isCancelled { return resolution }
-        if Settings.poTokenEnabled,
-           resolution.candidates.isEmpty, contentPoToken == nil,
-           diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }),
-           await mayProceedAfterBot() {
-            let contentMint = await PoTokenGenerator.shared.mintDetailed(
-                identifier: videoID, kind: "コンテンツ束縛")
-            if Task.isCancelled { return resolution }
-            diags.append(AttemptDiag(label: "PO Token",
-                                     detail: contentMint.diagnostic))
-            if let token = contentMint.token {
-                await runWave([(.visionOS, .guest), (.ios, .guest)],
-                              collectInfo: resolution.info == nil,
-                              guestPoToken: token)
-            }
+        if OAuth.lastRefreshError != nil {
+            lines.append(L("ログインが無効な可能性があります。設定から再ログインしてください。"))
+        } else if !loggedIn {
+            lines.append(L("未ログインです。ログインすると再生できる場合があります。"))
         }
-        if Task.isCancelled { return resolution }
-        if resolution.candidates.isEmpty {
-            var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
-            lines.append(contentsOf: diags.map(\.line))
-            if botFallbackDeclined {
-                lines.append(L("bot判定のため、他の候補は試していません。"))
-            }
-            var startedCooldownMinutes: Int? = nil
-            // bot判定で全滅したらクールダウン開始（再試行で悪化させない）
-            if Settings.cooldownEnabled,
-               diags.contains(where: { $0.playability == "LOGIN_REQUIRED" }) {
-                let minutes = startCooldown()
-                startedCooldownMinutes = minutes
-                lines.append(Lf("bot判定のため、%@分間", "\(minutes)")
-                             + L("playerリクエストを停止します。"))
-            }
-            let authFailed = diags.contains {
-                $0.label.contains("(認証)")
-                    && ($0.httpStatus == 401 || $0.httpStatus == 403
-                        || $0.detail.contains("トークン取得失敗"))
-            }
-            if authFailed || OAuth.lastRefreshError != nil {
-                lines.append(L("ログインが無効な可能性があります。設定から再ログインしてください。"))
-            } else if !loggedIn {
-                lines.append(L("未ログインです。ログインすると再生できる場合があります。"))
-            }
-            resolution.error = ResolveError.diagnostic(
-                lines.joined(separator: "\n"))
-            var extra = "bot他候補試行="
-                + (botFallbackDeclined ? "試さない"
-                   : (botFallbackApproved ? "試す" : "確認なし"))
-            if let startedCooldownMinutes {
-                extra += " クールダウン開始="
-                    + "\(startedCooldownMinutes)分"
-            }
-            recordResolveDiag(
-                result: "失敗", audioOnly: audioOnly,
-                isPrefetch: isPrefetch, interactive: interactive,
-                diags: diags, extra: extra)
-            if audioOnly {
-                await recordMusicStreamFailure(
-                    reason: "全候補失敗",
-                    isPrefetch: isPrefetch, diags: diags)
-            }
-        } else {
-            clearCooldown()
-            recordResolveDiag(
-                result: "成功", audioOnly: audioOnly,
-                isPrefetch: isPrefetch, interactive: interactive,
-                diags: diags)
+        resolution.error = ResolveError.diagnostic(
+            lines.joined(separator: "\n"))
+        var extra = "bot他候補試行=試さない（固定）"
+        if let startedCooldownMinutes {
+            extra += " クールダウン開始="
+                + "\(startedCooldownMinutes)分"
+        }
+        recordResolveDiag(
+            result: "失敗", audioOnly: audioOnly,
+            isPrefetch: isPrefetch,
+            diags: diags, extra: extra)
+        if audioOnly {
+            await recordMusicStreamFailure(
+                reason: "全候補失敗",
+                isPrefetch: isPrefetch, diags: diags)
         }
         resolution.timing = diags.map(\.line).joined(separator: " / ")
         return resolution
@@ -871,16 +649,46 @@ enum InnerTube {
         "\(client.clientName)(\(auth.label)\(poToken ? "+PO" : ""))"
     }
 
+    /// visitorData（protobufのbase64）から11文字の
+    /// visitor IDを取り出す。GVS PO Tokenの束縛先は
+    /// visitorData全体ではなくこのID（yt-dlp
+    /// pot/utils.pyのbind_to_visitor_id、既定true）。
+    /// 全体で発行したトークンは束縛が合わず、pot=を
+    /// 付けても先頭約60秒を超えた取得が403になる
+    /// （2026-12-23実機: pot=trueでも59.8秒stall・
+    /// キャッシュ403）。形式が合わなければnil
+    static func visitorID(fromVisitorData visitorData: String)
+        -> String? {
+        let decoded = visitorData.removingPercentEncoding
+            ?? visitorData
+        var base64 = decoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while base64.count % 4 != 0 { base64 += "=" }
+        guard let data = Data(base64Encoded: base64),
+              data.count >= 13,
+              data[0] == 0x0A, data[1] == 11,
+              let id = String(bytes: data[2..<13],
+                              encoding: .utf8),
+              id.count == 11,
+              id.allSatisfy({ $0.isLetter || $0.isNumber
+                  || $0 == "-" || $0 == "_" }) else {
+            return nil
+        }
+        return id
+    }
+
     /// GVS PO Token取得の共通経路。通常再生・Music再生・
     /// Musicキャッシュ・ダウンロードで識別子・文脈・発行方法を
-    /// 揃えるための唯一の入口。識別子は候補の認証文脈に
-    /// 合わせたvisitorData（ゲスト候補はゲスト用、Cookie候補は
-    /// アカウント用）で、無ければ通常再生と同じ
-    /// ensureVisitorDataで取得してから発行する。
+    /// 揃えるための唯一の入口。束縛識別子は、ゲスト候補は
+    /// ゲストvisitorData内のvisitor ID、Cookie候補は
+    /// アカウントのdataSyncId先頭（セッションID。未取得なら
+    /// アカウントvisitor IDで代替）。visitorData全体で
+    /// 発行すると束縛が合わず403になる（上記）。
     /// timeoutSeconds=nilは発行済みキャッシュだけ返す
-    /// （HLS再生開始を止めない確認用）。waiting=trueは
+    /// （再生開始を止めない確認用）。waiting=trueは
     /// 抑制中でも発行完了まで待つ版で、待てる経路
-    /// （Music音声の開始前・キャッシュ取得）だけで使う。
+    /// （Musicキャッシュ・ダウンロード取得）だけで使う。
     /// fresh=trueはキャッシュを捨てて発行し直す
     /// （403で古いトークンが弾かれた場合の取り直し用）
     static func gvsPoToken(
@@ -901,8 +709,28 @@ enum InnerTube {
                     + " context=\(contextLabel)")
             return nil
         }
-        let identifier = await ensureVisitorData(
+        let visitorData = await ensureVisitorData(
             account: context == .cookie)
+        // 束縛識別子を決める。Cookie文脈はdataSyncIdの
+        // セッションID部分、ゲストはvisitor ID。
+        // どちらも取れなければ従来通りvisitorData全体
+        // （束縛が合わない可能性は診断の束縛=で分かる）
+        let identifier: String
+        let binding: String
+        if context == .cookie,
+           !Settings.accountDataSyncId.isEmpty {
+            identifier = Settings.accountDataSyncId
+                .components(separatedBy: "||").first
+                ?? Settings.accountDataSyncId
+            binding = "dataSyncId"
+        } else if let visitorID = visitorID(
+                      fromVisitorData: visitorData) {
+            identifier = visitorID
+            binding = "visitorID"
+        } else {
+            identifier = visitorData
+            binding = "visitorData全体"
+        }
         guard !identifier.isEmpty else {
             var detail = ""
             if context == .cookie, !Auth.hasCookieAuth {
@@ -956,6 +784,7 @@ enum InnerTube {
                 Diag.token,
                 "GVS pot\(outcome.token != nil ? "有り" : "無し"):"
                     + " context=\(contextLabel) 経路=\(route)"
+                    + " 束縛=\(binding)"
                     + " 理由=\(outcome.reason)")
         }
         return outcome.token
@@ -1063,7 +892,7 @@ enum InnerTube {
     /// 直近のダウンロード候補取得診断（候補ごとの
     /// client／HTTP／playability／形式なし理由）。
     /// Downloads側の最終結果記録へ埋め込むため保持する
-    /// （Diag.downloadは1枠のため、取得失敗・検証・合成の
+    /// （Diag.downloadは1枠のため、取得失敗・検証の
     /// 記録で候補取得分が消えないようにする）。
     /// タイトル・動画ID・トークン値は含めない
     private static let downloadDiagLock = NSLock()
@@ -1075,17 +904,11 @@ enum InnerTube {
         return downloadAttemptDiagStorage
     }
 
-    /// 候補取得診断を保持し、Diag.downloadへも記録する。
-    /// append=true（adaptive取得）は前段のprogressive分へ
-    /// 連結し、false（progressive取得）は置き換える
+    /// 候補取得診断を保持し、Diag.downloadへも記録する
     private static func recordDownloadAttemptDiag(
-        _ text: String, append: Bool) {
+        _ text: String) {
         downloadDiagLock.lock()
-        if append, !downloadAttemptDiagStorage.isEmpty {
-            downloadAttemptDiagStorage += " | " + text
-        } else {
-            downloadAttemptDiagStorage = text
-        }
+        downloadAttemptDiagStorage = text
         let combined = downloadAttemptDiagStorage
         downloadDiagLock.unlock()
         Diag.record(Diag.download, combined)
@@ -1111,26 +934,20 @@ enum InnerTube {
     /// 保持する。非優先itagしか取れていない間は、優先itagを探して
     /// 次候補へ進む。WEB(Cookie)はGVS PO Token必須で403になりやすい
     /// ため最後に置く。
-    /// bot判定が出たら、再生解決と同じく他候補へ進む前に確認する
-    /// （interactive=falseでは確認を出さず止める）。止めた場合は
-    /// botStopped=trueで返し、呼び出し側は合成用取得
-    /// （adaptiveDownloadCandidate）へも進まない
+    /// bot判定が出たら他候補を試さず止める（固定）。
+    /// 止めた場合はbotStopped=trueで返す
     static func progressiveCandidates(videoID: String,
-                                      preferHigh: Bool = true,
-                                      interactive: Bool = false)
+                                      preferHigh: Bool = true)
         async -> (candidates: [StreamCandidate], botStopped: Bool) {
         let cooldown = cooldownRemainingMinutes
         if cooldown > 0 {
             recordDownloadAttemptDiag(
                 "候補取得(progressive): 結果=クールダウン"
-                    + " 残り約\(cooldown)分",
-                append: false)
+                    + " 残り約\(cooldown)分")
             return ([], false)
         }
         let guestTokens = await downloadGuestPoTokens(videoID: videoID)
-        var attempts: [(Client, PlayerAuth)] = [
-            (.visionOS, .guest), (.ios, .guest), (.androidVR, .guest),
-        ]
+        var attempts: [(Client, PlayerAuth)] = [(.visionOS, .guest)]
         if Auth.hasCookieAuth { attempts.append((.web, .cookie)) }
         let preferredItag = preferHigh ? 22 : 18
         let fallbackItag = preferHigh ? 18 : 22
@@ -1138,7 +955,6 @@ enum InnerTube {
         // 後段で優先itagが取れたら、その後ろへ回す
         var fallbackCandidates: [StreamCandidate] = []
         var botDetected = false
-        var botFallbackApproved = false
         // 候補ごとの結果（診断用。client／HTTP／
         // playability／形式なし理由）
         var attemptLines: [String] = []
@@ -1153,8 +969,7 @@ enum InnerTube {
                     + " bot判定=\(botDetected ? "有" : "無")"
                     + " 試行=[\(attemptLines.joined(separator: " / "))]"
                     + (summaries.isEmpty
-                        ? "" : " 候補=[\(summaries)]"),
-                append: false)
+                        ? "" : " 候補=[\(summaries)]"))
         }
         for (index, pair) in attempts.enumerated() {
             let (client, auth) = pair
@@ -1163,47 +978,27 @@ enum InnerTube {
                                candidates: fallbackCandidates)
                 return (fallbackCandidates, botDetected)
             }
-            if index > 0, botDetected, !botFallbackApproved {
-                var approved = false
-                if interactive {
-                    approved = await BotFallbackConfirmationCenter
-                        .shared.request()
-                    if !Task.isCancelled {
-                        recordBotDecision(videoID: videoID,
-                                          approved: approved)
+            if index > 0, botDetected {
+                if fallbackCandidates.isEmpty {
+                    if Settings.cooldownEnabled {
+                        startCooldown()
                     }
+                } else {
+                    clearCooldown()
                 }
-                guard approved else {
-                    // 候補が1つも無い時だけクールダウンに入る。
-                    // 非優先itagのフォールバックが取れている場合は
-                    // ダウンロード自体は成立するため、成功後まで
-                    // player停止を残さない
-                    if fallbackCandidates.isEmpty {
-                        if Settings.cooldownEnabled {
-                            startCooldown()
-                        }
-                    } else {
-                        clearCooldown()
-                    }
-                    let refreshed = await refreshedDownloadCandidates(
-                        fallbackCandidates)
-                    attemptLines.append(
-                        "bot判定後の他候補試行=試さない")
-                    recordAttempts(
-                        result: refreshed.isEmpty
-                            ? "候補なし" : "非優先itagのみ",
-                        candidates: refreshed)
-                    return (refreshed, true)
-                }
-                botFallbackApproved = true
-                if Task.isCancelled {
-                    recordAttempts(result: "中断",
-                                   candidates: fallbackCandidates)
-                    return (fallbackCandidates, botDetected)
-                }
+                let refreshed = await refreshedDownloadCandidates(
+                    fallbackCandidates)
+                attemptLines.append(
+                    "bot判定後の他候補試行=試さない（固定）")
+                recordAttempts(
+                    result: refreshed.isEmpty
+                        ? "候補なし" : "非優先itagのみ",
+                    candidates: refreshed)
+                return (refreshed, true)
             }
+
             // PO TokenはVISIONOSゲストとWEB＋Cookieだけ
-            // （runWaveと同じ付け方。生成文脈も候補に合わせる）
+            // （解決と同じ付け方。生成文脈も候補に合わせる）
             // Cookie候補のコンテンツPOはfetchPlayerJSON内で
             // 実際に到達した時点に発行されるため、ここでは
             // 渡さない（事前発行しない）
@@ -1389,219 +1184,38 @@ enum InnerTube {
         return (refreshed, botDetected)
     }
 
-    /// プログレッシブが全滅した時の最終手段: VISIONOSの
-    /// adaptiveFormats（映像のみ+音声のみ、PO Token無しでも
-    /// 配信される）を取得してアプリ側で合成する。
-    struct AdaptiveDownload {
-        var video: StreamCandidate
-        var audio: StreamCandidate
-
-        var qualityLabel: String? { video.qualityLabel }
-        var estimatedBytes: Int64? {
-            guard let videoBytes = video.estimatedBytes,
-                  let audioBytes = audio.estimatedBytes else { return nil }
-            return videoBytes + audioBytes
-        }
-    }
-
-    static func adaptiveDownloadCandidate(videoID: String,
-                                          preferHigh: Bool = true)
-        async -> AdaptiveDownload? {
-        // 候補取得診断は前段のprogressive分へ連結する
-        func recordAdaptive(_ text: String) {
-            recordDownloadAttemptDiag(
-                "候補取得(adaptive): " + text, append: true)
-        }
-        let cooldown = cooldownRemainingMinutes
-        if cooldown > 0 {
-            recordAdaptive(
-                "結果=クールダウン 残り約\(cooldown)分")
-            return nil
-        }
-        // 再生本体・ダウンロード候補取得で「試さない」と
-        // 選ばれた動画では、合成用にplayerを叩き直さない
-        if recentBotDecision(videoID: videoID) == false {
-            recordAdaptive(
-                "結果=候補なし 理由=bot判定後の他候補試行を"
-                    + "断ったため取得せず")
-            return nil
-        }
-        let guestTokens = await downloadGuestPoTokens(videoID: videoID)
-        let fetched: (json: [String: Any], diag: AttemptDiag,
-                      authApplied: Bool,
-                      contentPoTokenContext:
-                          PoTokenGenerator.Context?)
-        do {
-            fetched = try await fetchPlayerJSON(
-                videoID: videoID, client: .visionOS, auth: .guest,
-                poToken: guestTokens.content)
-        } catch let failure as AttemptFailure {
-            if failure.diag.playability == "LOGIN_REQUIRED",
-               Settings.cooldownEnabled {
-                startCooldown()
-            }
-            recordAdaptive(
-                "結果=候補なし 試行=[\(failure.diag.line)]")
-            return nil
-        } catch {
-            recordAdaptive(
-                "結果=候補なし 試行=[VISIONOS(ゲスト): "
-                    + error.localizedDescription + "]")
-            return nil
-        }
-        let json = fetched.json
-        let contentPoTokenContext = fetched.contentPoTokenContext
-        if fetched.diag.playability == "LOGIN_REQUIRED" {
-            if Settings.cooldownEnabled { startCooldown() }
-            recordAdaptive(
-                "結果=候補なし bot判定=有"
-                    + " 試行=[\(fetched.diag.line)]")
-            return nil
-        }
-        guard isPlayable(json) else {
-            let state = (json["playabilityStatus"]
-                as? [String: Any])?["status"] as? String
-            recordAdaptive(
-                "結果=候補なし 試行=[\(fetched.diag.line)"
-                    + " 不採用=playability\(state ?? "不明")]")
-            return nil
-        }
-        guard let streaming = json["streamingData"]
-                as? [String: Any] else {
-            recordAdaptive(
-                "結果=候補なし 試行=[\(fetched.diag.line)"
-                    + " 形式なし=streamingData無し]")
-            return nil
-        }
-        guard let formats = streaming["adaptiveFormats"]
-                as? [[String: Any]] else {
-            recordAdaptive(
-                "結果=候補なし 試行=[\(fetched.diag.line)"
-                    + " 形式なし=adaptiveFormats無し]")
-            return nil
-        }
-        // player取得中にGVS発行が完了していたら付け直す
-        var gvsPoToken = guestTokens.gvs
-        if gvsPoToken == nil {
-            gvsPoToken = await Self.gvsPoToken(
-                context: .guest, timeoutSeconds: 15,
-                waiting: true)
-        }
-        let routeSource = StreamCandidate.RouteSource(
-            clientName: Client.visionOS.clientName,
-            auth: .guest,
-            contentPoTokenContext: contentPoTokenContext)
-        func candidate(_ format: [String: Any]) -> StreamCandidate? {
-            guard let urlText = format["url"] as? String,
-                  let url = URL(string: urlText) else { return nil }
-            return StreamCandidate(url: url,
-                                   userAgent: Client.visionOS.userAgent,
-                                   routeSource: routeSource,
-                                   streamKind: .adaptive,
-                                   gvsPoToken: gvsPoToken,
-                                   qualityLabel: qualityLabel(format),
-                                   estimatedBytes: estimatedBytes(format))
-        }
-        // 映像はmp4(avc1)優先。合成（passthrough）が通る組み合わせにする
-        let maxHeight = preferHigh ? 720 : 360
-        let videos = formats.filter {
-            let mime = ($0["mimeType"] as? String) ?? ""
-            return mime.hasPrefix("video/mp4") && $0["url"] is String
-        }
-        let avc = videos.filter {
-            (($0["mimeType"] as? String) ?? "").contains("avc1")
-        }
-        let pool = avc.isEmpty ? videos : avc
-        let within = pool.filter {
-            (($0["height"] as? Int) ?? 0) <= maxHeight
-        }
-        let videoFormat = (within.isEmpty ? pool : within).max {
-            let lh = ($0["height"] as? Int) ?? 0
-            let rh = ($1["height"] as? Int) ?? 0
-            if lh != rh { return lh < rh }
-            return (($0["bitrate"] as? Int) ?? 0)
-                < (($1["bitrate"] as? Int) ?? 0)
-        }
-        let audioFormat = formats.filter {
-            let mime = ($0["mimeType"] as? String) ?? ""
-            return mime.hasPrefix("audio/mp4") && $0["url"] is String
-        }.max {
-            (($0["bitrate"] as? Int) ?? 0) < (($1["bitrate"] as? Int) ?? 0)
-        }
-        guard let videoFormat, let audioFormat,
-              let video = candidate(videoFormat),
-              let audio = candidate(audioFormat) else {
-            recordAdaptive(
-                "結果=候補なし 試行=[\(fetched.diag.line)"
-                    + " 形式なし=映像mp4平文URL"
-                    + "\(videoFormat == nil ? "無し" : "有")"
-                    + " 音声mp4平文URL"
-                    + "\(audioFormat == nil ? "無し" : "有")"
-                    + " adaptiveFormats=\(formats.count)]")
-            return nil
-        }
-        clearCooldown()
-        recordAdaptive(
-            "結果=取得 試行=[\(fetched.diag.line)]"
-                + " 映像=[\(downloadCandidateSummary(video))]"
-                + " 音声=[\(downloadCandidateSummary(audio))]")
-        return AdaptiveDownload(video: video, audio: audio)
-    }
-
     // MARK: - クライアント定義
 
     private enum Client {
         case visionOS
-        case ios
-        case android
-        case androidVR
         case tv
         case web
-        case webCreator
 
         var clientName: String {
             switch self {
             case .visionOS: return "VISIONOS"
-            case .ios: return "IOS"
-            case .android: return "ANDROID"
-            case .androidVR: return "ANDROID_VR"
             case .tv: return "TVHTML5"
             case .web: return "WEB"
-            case .webCreator: return "WEB_CREATOR"
             }
         }
         var clientVersion: String {
             switch self {
             case .visionOS: return "1.02"
-            case .ios: return "21.03.1"
-            case .android: return "20.10.38"
-            case .androidVR: return "1.65.10"
             case .tv: return "7.20260213.00.00"
             case .web: return "2.20261123.08.00"
-            case .webCreator: return "1.20240101.00.00"
             }
         }
         var clientNameHeader: String {
             switch self {
             case .visionOS: return "101"
-            case .ios: return "5"
-            case .android: return "3"
-            case .androidVR: return "28"
             case .tv: return "7"
             case .web: return "1"
-            case .webCreator: return "62"
             }
         }
         var userAgent: String {
             switch self {
             case .visionOS:
                 return PoTokenBrowserEnvironment.userAgent
-            case .ios:
-                return "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
-            case .android:
-                return "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
-            case .androidVR:
-                return "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             case .tv:
                 return "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15"
             case .web:
@@ -1609,8 +1223,6 @@ enum InnerTube {
                 // 候補userAgentとしてCDN／ダウンロード取得へも
                 // この値が伝播する
                 return PoTokenBrowserEnvironment.userAgent
-            case .webCreator:
-                return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
             }
         }
         var contextClient: [String: Any] {
@@ -1626,23 +1238,9 @@ enum InnerTube {
                 client["osVersion"] = "26.5.23O471"
                 client["deviceMake"] = "Apple"
                 client["deviceModel"] = "RealityDevice17,1"
-            case .ios:
-                client["deviceModel"] = "iPhone16,2"
-                client["osName"] = "iOS"
-                client["osVersion"] = "18.2.22C152"
-            case .android:
-                client["osName"] = "Android"
-                client["osVersion"] = "14"
-                client["androidSdkVersion"] = 34
-            case .androidVR:
-                client["osName"] = "Android"
-                client["osVersion"] = "12L"
-                client["androidSdkVersion"] = 32
-                client["deviceMake"] = "Oculus"
-                client["deviceModel"] = "Quest 3"
             case .tv:
                 client["userAgent"] = userAgent
-            case .web, .webCreator:
+            case .web:
                 break
             }
             return client
@@ -1885,16 +1483,6 @@ enum InnerTube {
                     + "（ゲストtrackingへフォールバック）")
             return nil
         }
-        // 再生本体でbot判定後の他候補を「試さない」と選んだ
-        // 動画では、履歴用にも追加playerを叩かない
-        if recentBotDecision(videoID: videoID) == false {
-            Diag.record(
-                Diag.history,
-                "tracking取得: bot判定後の他候補試行を"
-                    + "断ったため取得せず"
-                    + "（ゲストtrackingへフォールバック）")
-            return nil
-        }
         var attempts: [(Client, PlayerAuth)] = []
         if Auth.hasCookieAuth { attempts.append((.web, .cookie)) }
         if OAuth.isLoggedIn { attempts.append((.tv, .oauth)) }
@@ -1908,32 +1496,17 @@ enum InnerTube {
         }
         var attemptLines: [String] = []
         var botDetected = false
-        var botFallbackApproved =
-            recentBotDecision(videoID: videoID) == true
         for (index, pair) in attempts.enumerated() {
             let (client, auth) = pair
             if Task.isCancelled { return nil }
-            // WEB Cookieがbot判定なら、確認なしにTVへ進まない。
-            // バックグラウンド等で確認できない場合は
-            // BotFallbackConfirmationCenterがfalseを返し止まる
-            if index > 0, botDetected, !botFallbackApproved {
-                let approved = await BotFallbackConfirmationCenter
-                    .shared.request()
-                if !Task.isCancelled {
-                    recordBotDecision(videoID: videoID,
-                                      approved: approved)
-                }
-                guard approved else {
-                    Diag.record(
-                        Diag.history,
-                        "tracking取得失敗: bot判定後の"
-                            + "他候補試行を断ったため中止"
-                            + " 試行=[\(attemptLines.joined(separator: " / "))]"
-                            + "（ゲストtrackingへフォールバック）")
-                    return nil
-                }
-                botFallbackApproved = true
-                if Task.isCancelled { return nil }
+            if index > 0, botDetected {
+                Diag.record(
+                    Diag.history,
+                    "tracking取得失敗: bot判定のため"
+                        + "他候補を試さず中止"
+                        + " 試行=[\(attemptLines.joined(separator: " / "))]"
+                        + "（ゲストtrackingへフォールバック）")
+                return nil
             }
             let fetched: (json: [String: Any], diag: AttemptDiag,
                           authApplied: Bool,
@@ -2490,6 +2063,16 @@ enum InnerTube {
                 expectedAccountScope: authApplied && auth == .cookie
                     ? accountScope : nil)
         }
+        // Cookie文脈GVSの束縛先dataSyncIdを拾う。
+        // 候補採用後のGVS発行より前にここで
+        // 保存しておく
+        if authApplied, auth == .cookie,
+           let dataSyncId = ((json["responseContext"]
+               as? [String: Any])?["mainAppWebResponseContext"]
+               as? [String: Any])?["dataSyncId"] as? String {
+            Settings.storeAccountDataSyncId(
+                dataSyncId, expectedAccountScope: accountScope)
+        }
         diag.detail = (diag.detail.isEmpty ? "" : diag.detail + " ")
             + String(format: L("%.2f秒"), Date().timeIntervalSince(fetchStart))
         return (json, diag, authApplied, effectivePoTokenContext)
@@ -2600,7 +2183,7 @@ enum InnerTube {
             }
         }
 
-        // HLS（ライブ・通常動画とも IOS 文脈で返ることが多い）
+        // HLS（ライブ・通常動画ともマニフェストで返る）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
             return (hlsURL, false, nil, .hls, nil)
@@ -2723,135 +2306,6 @@ enum InnerTube {
         var premiereDate: Date? = nil
     }
 
-    /// 映像+音声合成の再生候補を抜く。映像はadaptiveFormatsの
-    /// video/mp4・av01・平文URLのみ（VP9/VP9.2はAVPlayer
-    /// 再生不可、webmも不可）。
-    /// hdr=true: PQ/HLG（colorInfoの伝達関数）のHDR形式。
-    /// hdr=false: HDRでないSDR形式（1080p超はHLSでは
-    /// VP9 variantしか無く1080p止まりになる高さ用、
-    /// 1080p以下はコーデック優先=VP9／AV1優先用）。
-    /// 音声は最高ビットレートのaudio/mp4（AAC）を全候補で共用。
-    /// ライブは対象外。高さごとに最高ビットレート1件へ絞る
-    private static func hdrCandidates(
-        from json: [String: Any], userAgent: String,
-        gvsPoToken: String?,
-        gvsPoTokenContext: PoTokenGenerator.Context = .guest,
-        hdr: Bool = true,
-        routeSource: StreamCandidate.RouteSource? = nil)
-        -> [StreamCandidate] {
-        if let details = json["videoDetails"] as? [String: Any],
-           (details["isLive"] as? Bool) == true {
-            return []
-        }
-        guard let streaming = json["streamingData"] as? [String: Any],
-              let adaptive = streaming["adaptiveFormats"]
-                  as? [[String: Any]] else { return [] }
-        func bitrate(_ format: [String: Any]) -> Int {
-            (format["bitrate"] as? Int)
-                ?? (format["averageBitrate"] as? Int) ?? 0
-        }
-        guard let audio = adaptive.filter({
-            (($0["mimeType"] as? String) ?? "").hasPrefix("audio/mp4")
-                && $0["url"] is String
-        }).max(by: { bitrate($0) < bitrate($1) }),
-              let audioURLText = audio["url"] as? String,
-              let audioURL = URL(string: audioURLText)
-        else { return [] }
-        func contentLength(_ format: [String: Any]) -> Int64? {
-            if let text = format["contentLength"] as? String,
-               let value = Int64(text), value > 0 {
-                return value
-            }
-            if let value = format["contentLength"] as? Int,
-               value > 0 {
-                return Int64(value)
-            }
-            return nil
-        }
-        let audioContentLength = contentLength(audio)
-        // mimeTypeにcodecsが載らない応答でもAV1形式を
-        // 取りこぼさないよう、既知のAV1 itagでも判定する
-        // （SDR: 394〜401・571、HDR: 694〜702）
-        let av1Itags: Set<Int> = [394, 395, 396, 397, 398, 399,
-                                  400, 401, 571,
-                                  694, 695, 696, 697, 698, 699,
-                                  700, 701, 702]
-        func formatHeight(_ format: [String: Any]) -> Int? {
-            if let height = format["height"] as? Int, height > 0 {
-                return height
-            }
-            if let height = format["height"] as? Double, height > 0 {
-                return Int(height.rounded())
-            }
-            if let text = format["height"] as? String,
-               let height = Int(text), height > 0 {
-                return height
-            }
-            // heightが無い形式はqualityLabel（例: "2160p60"）から
-            if let label = format["qualityLabel"] as? String {
-                let digits = label.prefix { $0.isNumber }
-                if let height = Int(digits), height > 0,
-                   label.dropFirst(digits.count).hasPrefix("p") {
-                    return height
-                }
-            }
-            return nil
-        }
-        var bestByHeight: [Int: StreamCandidate] = [:]
-        var bestBitrate: [Int: Int] = [:]
-        for format in adaptive {
-            let mime = (format["mimeType"] as? String) ?? ""
-            let isAV1 = mime.contains("av01")
-                || ((format["itag"] as? Int)
-                    .map { av1Itags.contains($0) } ?? false)
-            guard mime.hasPrefix("video/mp4"), isAV1,
-                  let height = formatHeight(format),
-                  let urlText = format["url"] as? String,
-                  let url = URL(string: urlText) else { continue }
-            let transfer = (((format["colorInfo"]
-                as? [String: Any])?["transferCharacteristics"]
-                as? String) ?? "").uppercased()
-            let isHDR = transfer.contains("2084")
-                || transfer.contains("B67")
-                || transfer.contains("HLG")
-                || ((format["qualityLabel"] as? String) ?? "")
-                    .contains("HDR")
-            let label: String?
-            if hdr {
-                guard isHDR else { continue }
-                label = transfer.contains("2084") ? "PQ" : "HLG"
-            } else {
-                // SDRは全高さ分を候補に持つ。1080p以下を
-                // 実際に使うのはコーデック優先=
-                // VP9／AV1優先の時だけで、自動・avc1優先
-                // では従来通りHLSで再生する
-                guard !isHDR else { continue }
-                label = nil
-            }
-            // bitrate表記が無い形式（0）でも候補から
-            // 落とさない（同高さで表記のある形式があれば
-            // そちらが勝つ）
-            let rate = max(bitrate(format), 1)
-            guard rate > (bestBitrate[height] ?? 0) else { continue }
-            bestBitrate[height] = rate
-            bestByHeight[height] = StreamCandidate(
-                url: url, userAgent: userAgent,
-                routeSource: routeSource,
-                streamKind: .av1Composition,
-                gvsPoToken: gvsPoToken,
-                gvsPoTokenContext: gvsPoTokenContext,
-                expectedDuration: expectedDuration(
-                    from: json, format: format, url: url),
-                hdrAudioURL: audioURL, hdrHeight: height,
-                hdrLabel: label,
-                hdrVideoContentLength: contentLength(format),
-                hdrAudioContentLength: audioContentLength)
-        }
-        return bestByHeight.values.sorted {
-            ($0.hdrHeight ?? 0) > ($1.hdrHeight ?? 0)
-        }
-    }
-
     private static func parsePlaybackInfo(_ json: [String: Any]) -> PlaybackInfo {
         var info = PlaybackInfo()
         if let details = json["videoDetails"] as? [String: Any] {
@@ -2883,8 +2337,7 @@ enum InnerTube {
         if let streaming = json["streamingData"] as? [String: Any],
            let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] {
             // 高さごとにSDR最高ビットレートと、再生可能な
-            // HDR形式（AV1・PQ/HLG・平文URL。hdrCandidatesと
-            // 同じ条件）の最高ビットレートを分けて持つ。
+            // HDR形式（AV1・PQ/HLG・平文URL。同じ条件）の最高ビットレートを分けて持つ。
             // VP9.2等の再生不可HDR形式はビットレートには
             // 入れないが、動画のHDR対応有無としては記録する
             // （HLS variantのVIDEO-RANGE相当を、既に取得済みの

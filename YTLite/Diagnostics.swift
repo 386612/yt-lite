@@ -148,10 +148,6 @@ enum Diag {
                 + " 先読み抑制="
                 + "\(Settings.prefetchSuppressionEnabled)")
         lines.append(PoTokenGenerator.snapshotText())
-        let direct = Player.directBlockedRemainingSeconds
-        if direct > 0 {
-            lines.append("直接取得ブロック残り=\(direct)秒")
-        }
         return lines.joined(separator: "\n")
     }
 

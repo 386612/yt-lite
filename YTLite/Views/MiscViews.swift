@@ -1975,8 +1975,6 @@ struct SettingsSheetView: View {
 
     // 再生
     @State private var defaultQuality = Settings.defaultQualityHeight
-    @State private var startQualityCap = Settings.startQualityCapEnabled
-    @State private var codecPreference = Settings.codecPreference
     @State private var musicAudioQuality = Settings.musicAudioQualityKbps
     @State private var defaultRate = Settings.defaultRate
     @State private var autoplayNext = Settings.autoplayNext
@@ -2745,21 +2743,6 @@ struct SettingsSheetView: View {
             }
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
-            }
-            Toggle(LK("開始画質を480pに制限"), isOn: $startQualityCap)
-                .onChange(of: startQualityCap) { _, value in
-                    Settings.startQualityCapEnabled = value
-                }
-            Picker(LK("コーデック優先"), selection: $codecPreference) {
-                Text(verbatim: L("自動"))
-                    .tag(Settings.CodecPreference.auto)
-                Text(verbatim: L("avc1優先"))
-                    .tag(Settings.CodecPreference.avc1)
-                Text(verbatim: L("VP9／AV1優先"))
-                    .tag(Settings.CodecPreference.vp9AV1)
-            }
-            .onChange(of: codecPreference) { _, value in
-                Settings.codecPreference = value
             }
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)

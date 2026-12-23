@@ -270,48 +270,13 @@ struct ShortsView: View {
                 "先読み: クールダウン残り\(cooldown)分"
                     + "（解決済みキャッシュが無ければ見送り）")
         }
-        player.prefetch(videoID: next.id, standby: true)
+        player.prefetch(videoID: next.id)
         // ショート項目はチャンネル情報を持たないので先に解決しておく
         AvatarStore.shared.request(videoID: next.id,
                                    channelID: next.channelID)
         // 静止画はカバーではなく開始フレームを先に取っておく
         if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
             Task { _ = await ImageCache.shared.image(for: url) }
-        }
-        // 抑制ガード（3秒遅延・先読み間隔10秒・同時実行・
-        // クールダウン・直近playerリクエスト5秒）と解決失敗は
-        // Player内部で無言のため、8秒後に待機アイテムが
-        // 出来ているかで結果だけ確認する。成功時は記録しない
-        let nextID = next.id
-        Task { [player] in
-            try? await Task.sleep(nanoseconds: 8_000_000_000)
-            guard !Task.isCancelled,
-                  player.currentVideoID == id else { return }
-            if player.standbyVideoID == nextID,
-               player.standbyReady {
-                return
-            }
-            let standbyState: String
-            if player.standbyVideoID == nextID {
-                standbyState = "作成済み未ready"
-            } else if player.standbyVideoID == nil {
-                standbyState = "無し"
-            } else {
-                standbyState = "別動画"
-            }
-            let sinceRequest = min(
-                InnerTube.secondsSinceLastPlayerRequest, 9999)
-            Diag.record(
-                Diag.shorts,
-                "先読み未完了（8秒時点）: standby=\(standbyState)"
-                    + " 抑制="
-                    + (Settings.prefetchSuppressionEnabled
-                       ? "ON" : "OFF")
-                    + " クールダウン残り="
-                    + "\(InnerTube.cooldownRemainingMinutes)分"
-                    + " 直近playerリクエスト=\(Int(sinceRequest))秒前"
-                    + " ※見送り／解決失敗／遅延の区別は"
-                    + "Player内部のため不可")
         }
     }
 
@@ -460,15 +425,6 @@ private struct ShortPageView: View {
                             // （overlay任せだと映像側の寸法がずれ、
                             // 再生開始の瞬間に位置が跳んで見える）
                             PlayerLayerView(player: player.player,
-                                            zoomed: true)
-                                .frame(width: geo.size.width,
-                                       height: geo.size.height)
-                        } else if player.standbyVideoID == short.id,
-                                  player.standbyReady {
-                            // 次の動画は読み込み済みで0秒停止中。
-                            // スクロールで覗いた時も静止画ではなく
-                            // 実際の0秒目フレームを見せる
-                            PlayerLayerView(player: player.standbyPlayer,
                                             zoomed: true)
                                 .frame(width: geo.size.width,
                                        height: geo.size.height)

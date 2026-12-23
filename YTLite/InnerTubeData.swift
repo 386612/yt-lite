@@ -1050,6 +1050,15 @@ struct InnerTubeData {
                 expectedAccountScope: authApplied
                     ? accountScope : nil)
         }
+        // Cookie文脈GVSの束縛先dataSyncId。認証が実際に
+        // 付いたWEB応答からだけ拾う
+        if !useTV, authApplied,
+           let dataSyncId = ((json["responseContext"]
+               as? [String: Any])?["mainAppWebResponseContext"]
+               as? [String: Any])?["dataSyncId"] as? String {
+            Settings.storeAccountDataSyncId(
+                dataSyncId, expectedAccountScope: accountScope)
+        }
         return json
     }
 }

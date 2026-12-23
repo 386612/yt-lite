@@ -8,6 +8,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1"
+    # CIビルド時はpatchが実行番号に置き換わり 0.4.<run_number> になる
+    # （SideStoreの更新判定用。.github/workflows/build.yml参照）
     MARKETING_VERSION: "0.4.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:

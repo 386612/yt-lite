@@ -15,6 +15,8 @@ enum Settings {
         "ytlite.guestVisitorData"
     private static let accountVisitorDataKey =
         "ytlite.accountVisitorData"
+    private static let accountDataSyncIdKey =
+        "ytlite.accountDataSyncId"
     /// visitorDataの読み書きとCookie切替時の消去を直列化する。
     /// 取得中にアカウントが変わった場合に、旧アカウントの
     /// visitorDataが消去後に書き戻される競合を防ぐ
@@ -40,6 +42,8 @@ enum Settings {
                 _ = visitorDataMigration
                 UserDefaults.standard.set(
                     "", forKey: accountVisitorDataKey)
+                UserDefaults.standard.set(
+                    "", forKey: accountDataSyncIdKey)
             }
             SecureStore.setString(
                 trimmed, forKey: "ytlite.cookies")
@@ -241,7 +245,7 @@ enum Settings {
         defaults.removeObject(forKey: legacyVisitorDataKey)
     }()
 
-    /// ゲスト経路（VISIONOS/IOS/ANDROID_VR player、ゲスト
+    /// ゲスト経路（VISIONOS player、ゲスト
     /// データ取得・Music、ゲストGVS PO識別子）専用。
     /// 認証付きリクエストには付けない
     static var guestVisitorData: String {
@@ -280,6 +284,34 @@ enum Settings {
                 newValue, forKey: accountVisitorDataKey)
             visitorDataLock.unlock()
         }
+    }
+
+    /// CookieアカウントのdataSyncId。Cookie文脈GVS PO
+    /// Tokenの束縛先（セッションID部分）に使う。
+    /// 認証付き応答のresponseContextから拾い、アカウント
+    /// 切替で消す。値自体は診断へ出さない
+    static var accountDataSyncId: String {
+        visitorDataLock.lock()
+        defer { visitorDataLock.unlock() }
+        return UserDefaults.standard.string(
+            forKey: accountDataSyncIdKey) ?? ""
+    }
+
+    /// 認証付き応答で得たdataSyncIdを保存する。
+    /// 取得中にアカウントが変わっていたら保存しない
+    static func storeAccountDataSyncId(
+        _ value: String, expectedAccountScope: String) {
+        guard !value.isEmpty else { return }
+        // 照合もロック内で行う。ロック外だと、照合通過後に
+        // Cookie切替の消去（ロック内）が割り込み、消去後に
+        // 旧アカウントのdataSyncIdが書き戻される
+        visitorDataLock.lock()
+        defer { visitorDataLock.unlock() }
+        guard Auth.cookieScope == expectedAccountScope else {
+            return
+        }
+        UserDefaults.standard.set(
+            value, forKey: accountDataSyncIdKey)
     }
 
     /// 文脈に一致する側だけへ、空の場合のみ保存する。
@@ -576,44 +608,7 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultQuality") }
     }
 
-    /// 開始直後だけ画質を480p・1.5Mbpsまでに制限して
-    /// 初回フレームを早くする（デフォルトOFF。OFFでは
-    /// 最初から上限なしで、自動画質はABR任せ・VP9自動HDRは
-    /// 1080p上限のまま）
-    static var startQualityCapEnabled: Bool {
-        get { UserDefaults.standard.bool(
-            forKey: "ytlite.startQualityCap") }
-        set { UserDefaults.standard.set(
-            newValue, forKey: "ytlite.startQualityCap") }
-    }
-
-    /// コーデック優先。自動は従来通り（1080p以下SDRは
-    /// 従来HLS任せ、1080p超／HDRはVP9／AV1）。
-    /// avc1優先は1080p以下SDRでHLSマスターをavc1
-    /// variantだけに絞り、VP9／AV1優先は1080p以下SDR
-    /// でもVP9 HLS→AV1合成の順に試す。1080p超／HDRは
-    /// どの設定でもVP9／AV1を許可する
-    enum CodecPreference: String {
-        case auto
-        case avc1
-        case vp9AV1 = "vp9av1"
-    }
-
-    static var codecPreference: CodecPreference {
-        get {
-            CodecPreference(
-                rawValue: UserDefaults.standard.string(
-                    forKey: "ytlite.codecPreference") ?? "")
-                ?? .auto
-        }
-        set {
-            UserDefaults.standard.set(
-                newValue.rawValue,
-                forKey: "ytlite.codecPreference")
-        }
-    }
-
-    /// HDR再生（AV1 adaptive形式、対応動画のみ。デフォルトON、
+    /// HDR再生（VP9 HLS、対応動画のみ。デフォルトON、
     /// 公式同様。失敗時は通常のSDR再生へ自動で落とす）
     static var hdrPlayback: Bool {
         get {

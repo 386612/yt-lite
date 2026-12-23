@@ -30,91 +30,6 @@ final class ScrubState: ObservableObject {
     @Published var value: Double = 0
 }
 
-/// bot判定（LOGIN_REQUIRED）後に他の候補を試してよいかの確認。
-/// 解決側（InnerTube）はここで待ち、RootViewのアラートで
-/// 「試す／試さない」を選んでもらう。bot判定後は他候補も
-/// ほぼ失敗し、試すほど判定が悪化し得るため、自動では進まない。
-/// 複数の解決が重なったら1件ずつ順に出す。バックグラウンド
-/// （PiP・バックグラウンド再生・ショートカット）では確認できない
-/// ため試さない側に倒す。動画切替等で解決がキャンセルされたら
-/// 待ちも解いて試さない
-@MainActor
-final class BotFallbackConfirmationCenter: ObservableObject {
-    static let shared = BotFallbackConfirmationCenter()
-
-    @Published private(set) var isPresented = false
-    private struct Pending {
-        let id: UUID
-        let continuation: CheckedContinuation<Bool, Never>
-    }
-    private var current: Pending?
-    private var queue: [Pending] = []
-
-    private init() {}
-
-    func request() async -> Bool {
-        guard UIApplication.shared.applicationState != .background
-        else { return false }
-        let id = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                if Task.isCancelled {
-                    continuation.resume(returning: false)
-                    return
-                }
-                queue.append(Pending(id: id,
-                                     continuation: continuation))
-                presentNextIfNeeded()
-            }
-        } onCancel: {
-            Task { @MainActor in
-                BotFallbackConfirmationCenter.shared.cancel(id: id)
-            }
-        }
-    }
-
-    /// アラートのボタンから呼ぶ。表示中でなければ何もしない
-    /// （ボタン操作後の自動dismissで二重に呼ばれても安全）
-    func resolve(approved: Bool) {
-        guard let pending = current else { return }
-        current = nil
-        isPresented = false
-        pending.continuation.resume(returning: approved)
-        scheduleNext()
-    }
-
-    private func cancel(id: UUID) {
-        if let index = queue.firstIndex(where: { $0.id == id }) {
-            queue.remove(at: index).continuation
-                .resume(returning: false)
-            return
-        }
-        guard current?.id == id, let pending = current else { return }
-        current = nil
-        isPresented = false
-        pending.continuation.resume(returning: false)
-        scheduleNext()
-    }
-
-    private func presentNextIfNeeded() {
-        guard current == nil, !queue.isEmpty else { return }
-        current = queue.removeFirst()
-        isPresented = true
-    }
-
-    /// 次の確認はアラートのdismissが終わってから出す
-    /// （同時に出し替えると表示されないことがあるため）
-    private func scheduleNext() {
-        guard !queue.isEmpty else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            self?.presentNextIfNeeded()
-        }
-    }
-}
-
-/// Diagnostics.liveSnapshot が Player.directBlockedRemainingSeconds
-/// として参照するための別名
 typealias Player = PlayerController
 
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
@@ -192,34 +107,10 @@ final class PlayerController: ObservableObject {
     @Published private(set) var hdrEnabled = Settings.hdrPlayback
     /// 現在HDR経路で再生中ならその高さ（SDR経路ではnil）
     @Published private(set) var hdrActiveHeight: Int? = nil
-    private var hdrCandidates: [InnerTube.StreamCandidate] = []
-    /// 1080p超のSDR候補（AV1+AAC合成）。従来HLSはH.264が
-    /// 1080pまでしか無いため、2160p等を選んだ時はこの経路を
-    /// 先に試し、失敗したらVP9 HLS、従来HLSの順に落とす
-    private var sdrHighCandidates: [InnerTube.StreamCandidate] = []
-    /// SDR高画質合成が失敗してHLSへ落ちた動画では、画質変更の
-    /// たびに再試行しない（画質・HDRトグル操作で解除）
-    private var sdrHighFailed = false
-    /// 現在映像+音声合成（HDR/SDR高画質）で再生中ならその高さ
-    private var compositionActiveHeight: Int? = nil
-    /// HDR経路が失敗してSDRへ落ちた動画では、画質変更の
-    /// たびにHDRを再試行しない（トグル操作で解除）
-    private var hdrFailed = false
     /// VP9 HLS経路が失敗して従来HLSへ落ちた動画では、
     /// 同じ再生で再試行しない（画質・HDRトグル・
     /// 再読み込みで解除）
     private var vp9Failed = false
-    /// avc1絞り込みHLS経路（コーデック優先=avc1優先）が
-    /// 失敗して従来HLSへ落ちた動画では、同じ再生で
-    /// 再試行しない（画質・HDRトグル・再読み込みで解除）
-    private var avc1Failed = false
-    /// HDR合成アイテム構築の世代（古い構築結果を捨てるため）
-    private var hdrBuildGeneration = 0
-    private var hdrBuildTask: Task<Void, Never>? = nil
-    private var hdrBuildTimeoutTask: Task<Void, Never>? = nil
-    /// 合成アイテム構築中か（統計で旧アイテムの実トラックと
-    /// 新候補の経路を混ぜないため）
-    private var isBuildingComposition = false
     /// 候補試行の世代。画質／HDR切替で同じloadGenerationのまま
     /// 候補列を作り直すため、旧候補のKVO・タイムアウト・readyが
     /// 新候補を進めないようattempt単位で照合する
@@ -230,14 +121,6 @@ final class PlayerController: ObservableObject {
     private var candidatesResolvedAt: Date? = nil
     private var boosting = false
     private var boostWasPlaying = false
-    /// HDR先読み制限用に再生位置をローダー側へ渡す箱。
-    /// HDR経路は映像+音声のプログレッシブ取得で、
-    /// preferredForwardBufferDurationを指定しても
-    /// 140秒先まで一気に読む実機報告があったため、
-    /// 取得側（StreamProxyLoader）で再生位置+30秒を
-    /// 超えたらダウンロードを一時停止して制限する
-    private var hdrPlayheadBox: StreamPlayheadBox? = nil
-    static let hdrForwardBufferLimitSeconds: Double = 30
     @Published var selectedQualityHeight: Int? =
         Settings.defaultQualityHeight > 0 ? Settings.defaultQualityHeight : nil
     /// SponsorBlockのスキップ通知（表示用、数秒で消える）
@@ -281,49 +164,22 @@ final class PlayerController: ObservableObject {
     /// 安全網も効かず止まり続ける。実際に再生状態になる
     /// まで短時間だけ見張って再開を掛け直す
     private var seekResumeTask: Task<Void, Never>? = nil
-    /// 合成経路（HDR／SDR高画質）の無進捗監視。アイテムが
-    /// readyToPlayになっても再生位置が進まない形で止まる
-    /// ことがあり（AV1 PQ HDRで統計にはトラックが出るのに
-    /// 何も再生されない実機報告）、準備タイムアウトは
-    /// ready前しか見ていないため、そのままだと次の候補へ
-    /// 落ちずに止まり続ける。位置が進まない状態が続いたら
-    /// 失敗として次の候補（もう一方の合成／HLS）へ落とす
-    private var compositionStallTask: Task<Void, Never>? = nil
+    /// 無進捗監視。アイテムがreadyToPlayになっても
+    /// 再生位置が進まない形で止まることがあり、準備
+    /// タイムアウトはready前しか見ていないため、そのまま
+    /// だと次の候補へ落ちずに止まり続ける。位置が進まない
+    /// 状態が続いたら失敗として次の候補へ落とす
+    private var stallWatchdogTask: Task<Void, Never>? = nil
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var candidates: [InnerTube.StreamCandidate] = []
     private var attempts: [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
-    /// 直接取得が403等で弾かれたら、しばらく中継優先に戻す。
-    /// 毎動画で直接取得の失敗待ちを繰り返さないため。
-    /// メイン／ショートで共有するのでstatic（全てMainActor上）
-    /// Diagnostics.liveSnapshot（nonisolated）から読むため
-    /// nonisolated(unsafe)。書き込みは従来通りMainActor上
-    /// だけ（候補失敗時・直接成功時）で行う
-    nonisolated(unsafe) private static var directBlockedUntil =
-        Date.distantPast
-    private static var directBlocked: Bool {
-        Date() < directBlockedUntil
-    }
-    /// 直接取得ブロックの残り秒（無ければ0）。診断表示用
-    nonisolated static var directBlockedRemainingSeconds: Int {
-        max(0, Int(directBlockedUntil.timeIntervalSinceNow
-            .rounded(.up)))
-    }
     /// 現在試している取得経路（再生開始診断の表示用）
     private var currentAttemptProxied = true
     /// 取得経路の切替で再生位置を失わないための復帰位置
     private var pendingResumeTime: Double = 0
     private var streamLoader: StreamProxyLoader?
-    /// HDR合成時の音声側プロキシローダー保持用
-    private var extraStreamLoaders: [StreamProxyLoader] = []
-    /// 合成元（映像・音声）のAVURLAsset保持用。合成トラックは
-    /// 元トラックへの参照しか持たず、元アセット側の参照が
-    /// 切れるとカスタムスキームの取得（resourceLoader）が
-    /// 再生時に呼ばれなくなり、統計上はAV1 PQ 2160p・
-    /// バッファ100%なのに画面真っ暗・無音で時間だけ進む
-    /// 形になる（実機報告）。アイテム生存中は保持する
-    private var compositionSourceAssets: [AVURLAsset] = []
     private var lastLoaderStatus: String = ""
     /// lastLoaderStatusがどの候補の取得状態か。動画・候補を
     /// またいで前候補のHTTP状態を現在候補のものとして出さない
@@ -339,20 +195,11 @@ final class PlayerController: ObservableObject {
         return lastLoaderStatusCandidateURL == candidate.url
             ? lastLoaderStatus : ""
     }
-    /// 合成候補（HDR／SDR高画質）が失敗した時の理由と
-    /// 取得状態。HLSへ落ちた後はlastLoaderStatusが
-    /// HLS側のHTTP 200等で上書きされ、統計を見ても
-    /// なぜ落ちたか分からなくなるため別に保持する
-    private var compositionFailureStatus: String = ""
     /// VP9 HLS候補が失敗した時の理由と取得状態。
-    /// 合成候補の失敗理由と分けて保持する（同じ変数に
-    /// 入れると、AV1合成→VP9 HLSの順に落ちた時に
-    /// AV1側の失敗理由がVP9側で上書きされ、統計を
-    /// 見ても合成がなぜ落ちたか分からなくなるため）
     private var vp9FailureStatus: String = ""
     /// 次候補へ落ちた時の再生エラー診断（errorCommentを
     /// 短縮したもの。sanitizedErrorComment参照）。
-    /// 合成・VP9以外の候補（通常HLS等）が失敗して
+    /// VP9以外の候補（通常HLS等）が失敗して
     /// 次候補で再生できた場合、統計の「取得状態」が
     /// 次候補側のHTTP状態で上書きされ、なぜ落ちたか
     /// 分からなくなるため別に保持する
@@ -374,12 +221,8 @@ final class PlayerController: ObservableObject {
         let kind: String
         if candidate.audioOnlyFormat {
             kind = "audioOnly"
-        } else if let height = candidate.hdrHeight {
-            kind = "composition\(height)p"
         } else if candidate.isVP9HLS {
             kind = "vp9HLS"
-        } else if candidate.isAVC1HLS {
-            kind = "avc1HLS"
         } else if candidate.isFilteredHLS {
             kind = "filteredHLS"
         } else {
@@ -459,15 +302,11 @@ final class PlayerController: ObservableObject {
             + " / 解決: " + resolveTiming
     }
 
-    /// 試した候補列の要約（Music直接→中継でも止まった
-    /// 最終状態の切り分け用）
+    /// 試した候補列の要約（最終状態の切り分け用）
     private func attemptsDiagText() -> String {
         attempts.map { attemptDiagText($0) }
             .joined(separator: " → ")
     }
-    /// Music音声の候補失敗時にGVS発行し直しを試した
-    /// loadGeneration（同じ再生で繰り返さない）
-    private var gvsFreshRetriedGeneration = -1
     /// 再生開始の段階別計測（設定の再生開始診断用）
     private var loadStartedAt = Date()
     private var resolveFinishedAt: Date?
@@ -501,34 +340,6 @@ final class PlayerController: ObservableObject {
     private var captionRestoreID: String?
     /// 終端で頭に戻して再生し直す（ショート用）
     var loopEnabled = false
-    /// 次の動画を読み込んで0秒で停止しておく待機用プレーヤー
-    /// （ショート用）。スクロールでその動画になったら、
-    /// 読み込み済みアセットから作り直してすぐ再生する。
-    /// 待機中は再生しないので音は出ないが、念のためミュートする
-    let standbyPlayer = AVPlayer()
-    @Published private(set) var standbyVideoID: String?
-    /// 待機アイテムがreadyToPlayで0秒目のフレームを表示できるか
-    @Published private(set) var standbyReady = false
-    private var standbyItem: AVPlayerItem?
-    private var standbyLoader: StreamProxyLoader?
-    private var standbyResolution: InnerTube.PlaybackResolution?
-    private var standbyAttempts:
-        [(candidate: InnerTube.StreamCandidate, proxied: Bool)] = []
-    private var standbyStatusObservation: NSKeyValueObservation?
-    private var standbyCreatedAt: Date? = nil
-    private var standbyLoginScope: String? = nil
-    /// 待機アイテム作成時のコーデック優先。設定を変えたら
-    /// 古い絞り込みの待機アイテムを引き継がない
-    private var standbyCodecPreference:
-        Settings.CodecPreference? = nil
-    private var standbyIsFresh: Bool {
-        guard let standbyCreatedAt else { return false }
-        return Date().timeIntervalSince(standbyCreatedAt) < 600
-            && standbyLoginScope == Auth.loginScope
-            && standbyCodecPreference == Settings.codecPreference
-    }
-    /// 準備完了／失敗の処理を済ませたアイテム（待機から引き継いだ
-    /// アイテムは既にreadyで、KVOと手動処理が二重に走り得るため）
     private weak var readyHandledItem: AVPlayerItem?
     private weak var failedHandledItem: AVPlayerItem?
     /// 先読み済み再生解決結果（候補＋画質・字幕等のメタ情報）
@@ -541,6 +352,11 @@ final class PlayerController: ObservableObject {
     /// キャンセルし、旧動画のplayerリクエストを次候補まで
     /// 進ませない（世代判定だけでは通信自体は止まらなかった）
     private var loadTask: Task<Void, Never>? = nil
+    /// 通常再生・Music再生で発行が間に合わなかった
+    /// GVS PO Tokenを、再生開始後に候補・試行列・
+    /// 中継ローダーへ後付けするタスク。動画／曲切替・
+    /// 停止・ローカル再生でキャンセルする
+    private var gvsPoTokenBackfillTask: Task<Void, Never>? = nil
     private var lastPrefetchAt = Date.distantPast
     /// 視聴記録（サーバー履歴）用。解決応答のplaybackTrackingと、
     /// 再生ごとに固定するcpn。設定OFF・未ログイン時は送らない
@@ -565,39 +381,21 @@ final class PlayerController: ObservableObject {
         return base + "#" + Auth.loginScope
     }
 
-    /// 次に再生する動画のストリーム候補を事前解決しておく。
-    /// botフラグ対策で控えめに: 3秒待ってから（高速スワイプ時は
-    /// 次の先読み/再生でキャンセル）、先読み同士は10秒以上空け、
-    /// 直近にplayerリクエストを送っていたら見送る。
-    /// standby=true（ショートの次の動画）なら、解決後に
-    /// アイテムまで読み込んで0秒で停止しておく
-    func prefetch(videoID: String, audioOnly: Bool = false,
-                  standby: Bool = false) {
+    /// 次に再生する動画の解決結果だけを事前解決しておく。
+    /// アイテム・ローダーまでは作らない（最小構成）。
+    /// botフラグ対策で控えめに: 3秒待ってから、先読み同士は
+    /// 10秒以上空け、直近にplayerリクエストを送っていたら見送る
+    func prefetch(videoID: String, audioOnly: Bool = false) {
         let key = Self.prefetchKey(videoID: videoID,
                                    audioOnly: audioOnly)
-        if standby, !audioOnly {
-            if standbyVideoID == videoID, standbyIsFresh { return }
-            // 前の待機はもう次ではないので捨てる
-            clearStandby()
-            // 解決済みならplayerリクエスト無しで待機アイテムを作れる
-            if let cached = prefetched[key],
-               let at = prefetchedAt[key],
-               Date().timeIntervalSince(at) < 600 {
-                createStandby(videoID: videoID, resolution: cached)
-                return
-            }
-            // 期限切れの解決結果は捨てて取り直す
-            prefetched[key] = nil
-            prefetchedAt[key] = nil
-        }
-        // 先読み抑制OFF時は遅延・間隔ガードを外して即時先読みする
         let suppress = Settings.prefetchSuppressionEnabled
         guard prefetched[key] == nil,
               prefetching.isEmpty,
               InnerTube.cooldownRemainingMinutes == 0,
               currentVideoID != videoID,
               !suppress
-                || Date().timeIntervalSince(lastPrefetchAt) > 10 else { return }
+                || Date().timeIntervalSince(lastPrefetchAt) > 10
+        else { return }
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
             if suppress {
@@ -607,289 +405,131 @@ final class PlayerController: ObservableObject {
                   self.currentVideoID != videoID,
                   InnerTube.cooldownRemainingMinutes == 0,
                   !suppress
-                    || InnerTube.secondsSinceLastPlayerRequest > 5 else { return }
+                    || InnerTube.secondsSinceLastPlayerRequest > 5
+            else { return }
             self.lastPrefetchAt = Date()
             self.prefetching.insert(key)
             let resolution = await InnerTube.resolvePlayback(
                 videoID: videoID, isPrefetch: true,
                 audioOnly: audioOnly)
             self.prefetching.remove(key)
-            guard !Task.isCancelled else { return }
-            if !resolution.candidates.isEmpty {
-                if self.prefetched.count > 4 {
-                    self.prefetched.removeAll()
-                    self.prefetchedAt.removeAll()
-                }
-                self.prefetched[key] = resolution
-                self.prefetchedAt[key] = Date()
-                // 先読み候補にpotが付いていない場合は裏で
-                // 発行完了を待ち、先読み保持と待機側へ
-                // 付け直す（再生開始時に付け直す待ちを
-                // 減らす。待機アイテムのURL自体は固定）
-                if Settings.poTokenEnabled,
-                   let candidate = resolution.candidates.first,
-                   candidate.gvsPoToken == nil {
-                    let context = candidate.gvsPoTokenContext
-                    Task { [weak self] in
-                        guard let token = await InnerTube
-                            .gvsPoToken(
-                                context: context,
-                                timeoutSeconds: 15),
-                              let self,
-                              var stored = self.prefetched[key],
-                              stored.candidates.first?.url
-                                == candidate.url
-                        else { return }
-                        for index in stored.candidates.indices
-                        where stored.candidates[index]
-                            .gvsPoToken == nil {
-                            stored.candidates[index]
-                                .gvsPoToken = token
-                        }
-                        for index in stored.hdrCandidates.indices
-                        where stored.hdrCandidates[index]
-                            .gvsPoToken == nil {
-                            stored.hdrCandidates[index]
-                                .gvsPoToken = token
-                        }
-                        for index in stored
-                            .sdrHighCandidates.indices
-                        where stored.sdrHighCandidates[index]
-                            .gvsPoToken == nil {
-                            stored.sdrHighCandidates[index]
-                                .gvsPoToken = token
-                        }
-                        self.prefetched[key] = stored
-                        if self.standbyVideoID == videoID {
-                            self.standbyResolution = stored
-                            for index in self.standbyAttempts
-                                .indices
-                            where self.standbyAttempts[index]
-                                .candidate.gvsPoToken == nil {
-                                self.standbyAttempts[index]
-                                    .candidate.gvsPoToken = token
-                            }
-                            if self.standbyLoader?.gvsPoToken
-                                == nil {
-                                self.standbyLoader?.gvsPoToken =
-                                    token
-                            }
-                        }
-                    }
-                }
-                if standby, !audioOnly, !Task.isCancelled,
-                   self.currentVideoID != videoID,
-                   self.standbyVideoID == nil {
-                    // ショートの次の動画はアイテムまで読み込んで
-                    // 0秒で停止しておく（スクロール時にすぐ再生）
-                    self.createStandby(videoID: videoID,
-                                       resolution: resolution)
-                } else if Self.directBlocked,
-                   let candidate = resolution.candidates.first {
-                    // 解決だけでなくマニフェスト→variant→初回セグメント
-                    // まで温めておく（タップ時の往復を減らす）。
-                    // ただし直接取得が使える間は中継キャッシュを使わない
-                    // ので、温める通信が無駄になる。直接取得が弾かれて
-                    // 中継優先の時だけ温める
-                    StreamProxyLoader.warmUp(
-                        url: candidate.url,
-                        userAgent: candidate.userAgent,
-                        gvsPoToken: candidate.gvsPoToken)
-                }
+            guard !Task.isCancelled,
+                  !resolution.candidates.isEmpty else { return }
+            if self.prefetched.count > 4 {
+                self.prefetched.removeAll()
+                self.prefetchedAt.removeAll()
             }
+            self.prefetched[key] = resolution
+            self.prefetchedAt[key] = Date()
         }
     }
-    /// 候補にGVS PO Tokenが付いていない場合、再生開始を
-    /// 止めずに裏で発行完了を待ち、取れたら候補・試行列・
-    /// ローダー・先読み保持へ付け直す。直接取得中の
-    /// アイテムURL自体は固定のため付け替えられないが、
-    /// 中継ローダーの続き取得と、失敗時の次試行・画質
-    /// 切替・再読み込みでは新しいトークンが使われる。
-    /// 従来は並行発行の結果を受け取らず、発行が終わっても
-    /// 候補へ付かないままだった
-    private func scheduleGvsTokenBackfill(
-        videoID: String, generation: Int) {
-        guard Settings.poTokenEnabled,
-              let candidate = candidates.first
-                ?? currentStreamCandidate,
-              candidate.gvsPoToken == nil else { return }
-        let context = candidate.gvsPoTokenContext
-        let candidateURL = candidate.url
-        Task { [weak self] in
-            guard let token = await InnerTube.gvsPoToken(
-                context: context, timeoutSeconds: 15)
-            else { return }
-            guard let self,
-                  self.currentVideoID == videoID,
-                  generation == self.loadGeneration else { return }
-            for index in self.candidates.indices
-            where self.candidates[index].gvsPoToken == nil {
-                self.candidates[index].gvsPoToken = token
-            }
-            for index in self.hdrCandidates.indices
-            where self.hdrCandidates[index].gvsPoToken == nil {
-                self.hdrCandidates[index].gvsPoToken = token
-            }
-            for index in self.sdrHighCandidates.indices
-            where self.sdrHighCandidates[index].gvsPoToken == nil {
-                self.sdrHighCandidates[index].gvsPoToken = token
-            }
-            for index in self.attempts.indices
-            where self.attempts[index].candidate.gvsPoToken == nil {
-                self.attempts[index].candidate.gvsPoToken = token
-            }
-            if self.currentStreamCandidate?.gvsPoToken == nil {
-                self.currentStreamCandidate?.gvsPoToken = token
-            }
-            if self.streamLoader?.gvsPoToken == nil {
-                self.streamLoader?.gvsPoToken = token
-            }
-            for loader in self.extraStreamLoaders
-            where loader.gvsPoToken == nil {
-                loader.gvsPoToken = token
-            }
-            // 先読み保持側も揃え、再オープンで古い候補を
-            // 使わないようにする
-            for key in Array(self.prefetched.keys) {
-                guard var resolution = self.prefetched[key],
-                      resolution.candidates.contains(where: {
-                          $0.url == candidateURL
-                      }) else { continue }
-                for index in resolution.candidates.indices
-                where resolution.candidates[index]
-                    .gvsPoToken == nil {
-                    resolution.candidates[index].gvsPoToken = token
+
+    /// 通常再生・Music再生とも、発行が間に合わなかった
+    /// GVS PO Tokenを裏で待って後付けする。再生開始自体は
+    /// 止めない。直接取得中のAVPlayerItem URLは作成時に
+    /// 固定されるため付け替えられないが、中継ローダーの
+    /// 続き取得と、次候補・画質／HDR切替・再読み込み・
+    /// 再オープンではpot付きになる。MusicではAAC候補と
+    /// 同じ応答のHLS候補の両方へ付けるため、AACが
+    /// pot無しのまま止まってもHLSへの落下先はpot付きに
+    /// なる。ショートは対象外
+    /// （sponsorBlockEnabled=falseかつaudioOnly=false）
+    private func schedulePlaybackGvsPoTokenBackfill(
+        videoID: String, generation: Int, audioOnly: Bool) {
+        guard sponsorBlockEnabled || audioOnly,
+              currentAudioOnly == audioOnly,
+              Settings.poTokenEnabled else { return }
+        let contexts: [PoTokenGenerator.Context] =
+            [.guest, .cookie].filter { context in
+                candidates.contains {
+                    $0.gvsPoToken == nil
+                        && $0.gvsPoTokenContext == context
                 }
-                for index in resolution.hdrCandidates.indices
-                where resolution.hdrCandidates[index]
-                    .gvsPoToken == nil {
-                    resolution.hdrCandidates[index]
-                        .gvsPoToken = token
-                }
-                for index in resolution.sdrHighCandidates.indices
-                where resolution.sdrHighCandidates[index]
-                    .gvsPoToken == nil {
-                    resolution.sdrHighCandidates[index]
-                        .gvsPoToken = token
-                }
-                self.prefetched[key] = resolution
+            }
+        guard !contexts.isEmpty else { return }
+        let loginScope = Auth.loginScope
+        gvsPoTokenBackfillTask?.cancel()
+        gvsPoTokenBackfillTask = Task { [weak self] in
+            for context in contexts {
+                // 解決時に並行開始した発行へ相乗りする。
+                // waiting版にすると発行失敗直後でも抑制を
+                // 無視して再発行し得るため、quick版で
+                // キャッシュへ入るまでだけ待つ
+                guard let token = await InnerTube.gvsPoToken(
+                    context: context, timeoutSeconds: 60)
+                else { continue }
+                guard let self, !Task.isCancelled else { return }
+                self.applyPlaybackGvsPoToken(
+                    token, context: context, videoID: videoID,
+                    generation: generation, audioOnly: audioOnly,
+                    loginScope: loginScope)
             }
         }
     }
 
-    /// 解決済み候補から待機アイテムを作り、0秒で停止したまま
-    /// 読み込ませる。失敗したら待機を捨てるだけで、スクロール時に
-    /// 通常のloadが次の取得経路（中継等）で再生し直す
-    private func createStandby(
-        videoID: String,
-        resolution: InnerTube.PlaybackResolution) {
-        guard !resolution.candidates.isEmpty,
-              currentVideoID != videoID else { return }
-        clearStandby()
-        // 試行順はloadと同じ（コーデック優先の絞り込みHLS・
-        // 合成候補・直接／中継の受け皿まで含む）。画質は
-        // 次動画のloadでデフォルトへ戻るため、待機も
-        // デフォルト画質で組む。待機では先頭だけ試し、
-        // 失敗時の切替は引き継ぎ後に行う
-        let attempts = buildAttempts(context: AttemptContext(
-            candidates: resolution.candidates,
-            qualities: resolution.info?.qualities ?? [],
-            hdrCandidates: resolution.hdrCandidates,
-            sdrCandidates: resolution.sdrHighCandidates,
-            selectedQualityHeight:
-                Settings.defaultQualityHeight > 0
-                ? Settings.defaultQualityHeight : nil,
-            hdrEnabled: Settings.hdrPlayback,
-            hdrAvailable: false,
-            isNormalVideo: false, audioOnly: false,
-            hdrFailed: false, vp9Failed: false,
-            sdrFailed: false, avc1Failed: false))
-        // 先頭がAV1合成（VP9 HW非対応端末でVP9／AV1優先等）
-        // の場合は待機アイテムを作らない。合成は非同期構築が
-        // 要り、映像のみURLをそのまま待機再生すると音声が
-        // 無いため。スクロール時の通常loadで構築から始める
-        guard let attempt = attempts.first,
-              attempt.candidate.hdrHeight == nil else { return }
-        let (item, loader) = makeItem(attempt: attempt, initial: true)
-        standbyVideoID = videoID
-        standbyReady = false
-        standbyItem = item
-        standbyLoader = loader
-        standbyResolution = resolution
-        standbyAttempts = attempts
-        standbyCreatedAt = Date()
-        standbyLoginScope = Auth.loginScope
-        standbyCodecPreference = Settings.codecPreference
-        standbyStatusObservation = item.observe(
-            \.status, options: [.new]
-        ) { [weak self] item, _ in
-            Task { @MainActor [weak self] in
-                guard let self, item === self.standbyItem else { return }
-                switch item.status {
-                case .readyToPlay:
-                    // 停止したまま初回セグメントまで読み込ませる。
-                    // prerollはHLSで例外になり得るため使わない
-                    self.standbyReady = true
-                case .failed:
-                    if !attempt.proxied {
-                        // 直接取得が弾かれた。次からは中継優先にする
-                        Self.directBlockedUntil =
-                            Date().addingTimeInterval(30 * 60)
-                    }
-                    self.clearStandby()
-                default:
-                    break
-                }
+    /// 後付けしたGVS PO Tokenを、同じ動画／曲・同じ
+    /// ログイン状態の候補コピー全てへ反映する
+    private func applyPlaybackGvsPoToken(
+        _ token: String, context: PoTokenGenerator.Context,
+        videoID: String, generation: Int, audioOnly: Bool,
+        loginScope: String) {
+        guard generation == loadGeneration,
+              currentVideoID == videoID,
+              sponsorBlockEnabled || audioOnly,
+              currentAudioOnly == audioOnly,
+              Settings.poTokenEnabled,
+              Auth.loginScope == loginScope else { return }
+        func needsToken(
+            _ candidate: InnerTube.StreamCandidate) -> Bool {
+            candidate.gvsPoToken == nil
+                && candidate.gvsPoTokenContext == context
+        }
+        for index in candidates.indices
+        where needsToken(candidates[index]) {
+            candidates[index].gvsPoToken = token
+        }
+        for index in attempts.indices
+        where needsToken(attempts[index].candidate) {
+            var attempt = attempts[index]
+            attempt.candidate.gvsPoToken = token
+            attempts[index] = attempt
+        }
+        if var current = currentStreamCandidate,
+           needsToken(current) {
+            current.gvsPoToken = token
+            currentStreamCandidate = current
+        }
+        // 再オープン用の解決結果にも付けておく
+        let cacheKey = Self.prefetchKey(videoID: videoID,
+                                        audioOnly: audioOnly)
+        if var resolution = prefetched[cacheKey] {
+            for index in resolution.candidates.indices
+            where needsToken(resolution.candidates[index]) {
+                resolution.candidates[index].gvsPoToken = token
             }
+            prefetched[cacheKey] = resolution
         }
-        standbyPlayer.replaceCurrentItem(with: item)
-        standbyPlayer.pause()
-        // 既にreadyならKVOが来ない場合があるため手動でも拾う
-        if item.status == .readyToPlay {
-            standbyReady = true
+        // 中継中なら、進行中・待機中・これからの取得にも
+        // 付け直す。直接取得中のアイテムURLは固定のため
+        // ここでは触らない
+        if let current = currentStreamCandidate,
+           current.gvsPoToken == token,
+           current.gvsPoTokenContext == context {
+            streamLoader?.updateGvsPoToken(token)
         }
     }
 
-    private func clearStandby() {
-        standbyStatusObservation?.invalidate()
-        standbyStatusObservation = nil
-        standbyPlayer.pause()
-        standbyPlayer.replaceCurrentItem(with: nil)
-        standbyItem = nil
-        standbyLoader = nil
-        standbyResolution = nil
-        standbyAttempts = []
-        standbyVideoID = nil
-        standbyReady = false
-        standbyCreatedAt = nil
-        standbyLoginScope = nil
-        standbyCodecPreference = nil
-    }
-
-    /// 合成構築とそのタイムアウトを止める。構築側の取得が
-    /// フォールバック再生と帯域を取り合わないようにする
-    private func cancelCompositionBuild() {
-        hdrBuildTask?.cancel()
-        hdrBuildTask = nil
-        hdrBuildTimeoutTask?.cancel()
-        hdrBuildTimeoutTask = nil
-        isBuildingComposition = false
-        hdrBuildGeneration += 1
-    }
-
-    /// attempt指定だけでなく、VP9絞り込み・合成・HDR variant
+    /// attempt指定だけでなく、VP9絞り込み・HDR variant
     /// 除外で強制的にプロキシ経由になる場合も中継として扱う
     private func effectiveProxied(
         _ attempt: (candidate: InnerTube.StreamCandidate,
                     proxied: Bool)) -> Bool {
         attempt.proxied || attempt.candidate.isFilteredHLS
-            || attempt.candidate.hdrHeight != nil
             || excludesHDRVariants(attempt.candidate)
     }
 
     /// HDRオフ時に従来HLSマスターからHDR variantを外す
-    /// 必要があるか。補助デコーダ登録後は、AV1合成・
-    /// VP9 HLS候補が失敗して従来HLSへ落ちてもAVPlayerが
+    /// 必要があるか。補助デコーダ登録後はVP9 HLS候補が失敗して従来HLSへ落ちてもAVPlayerが
     /// VP9.2 HDR variantを自分で選んで再生するため、
     /// 外さないとHDRオフでもHDR再生になる（2160p選択・
     /// HDRオフで映像コーデックVP9・PQ HDRの実機統計）。
@@ -900,17 +540,14 @@ final class PlayerController: ObservableObject {
         _ candidate: InnerTube.StreamCandidate) -> Bool {
         !hdrEnabled && sponsorBlockEnabled
             && !candidate.audioOnlyFormat
-            && candidate.hdrHeight == nil
             && !candidate.isFilteredHLS
             && (candidate.url.path.contains("manifest")
                 || candidate.url.pathExtension == "m3u8")
-            && (!hdrCandidates.isEmpty
-                || qualities.contains { $0.isHDRSupported })
+            && qualities.contains { $0.isHDRSupported }
     }
 
-    /// 候補URLから再生アイテムを作る（直接取得／中継の切替込み）。
-    /// initial=true は開始直後の画質上限を掛ける（待機アイテム用。
-    /// 本プレーヤーのplaybackStartedに引きずられないため）
+    /// 候補URLから再生アイテムを作る。VP9絞り込み・
+    /// HDR variant除外の時だけ中継ローダー経由にする
     private func makeAsset(
         url: URL,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
@@ -919,30 +556,25 @@ final class PlayerController: ObservableObject {
         let asset: AVURLAsset
         var loader: StreamProxyLoader?
         if attempt.proxied || forceProxy {
-            // 直接取得が403等で弾かれた場合の受け皿。
-            // URLSession 経由のプロキシローダーで取得する（APIと同じ経路・UA）。
+            // マスター書き換えが要る候補だけURLSession経由の
+            // プロキシローダーで取得する（APIと同じ経路・UA）
             let proxyLoader = StreamProxyLoader()
             proxyLoader.userAgent = attempt.candidate.userAgent
             proxyLoader.gvsPoToken = attempt.candidate.gvsPoToken
-            // VP9／avc1候補はマスターの絞り込みが要るため、
+            // VP9候補はマスターの絞り込みが要るため、
             // 選択条件をローダーへ渡す（通常候補ではnil）
             if let vp9HDR = attempt.candidate.vp9HLSHDR {
                 proxyLoader.hlsSelection = .vp9(
                     hdr: vp9HDR,
                     maxHeight: attempt.candidate.vp9MaxHeight)
-            } else if let avc1MaxHeight =
-                        attempt.candidate.avc1HLSMaxHeight {
-                proxyLoader.hlsSelection = .avc1(
-                    maxHeight: avc1MaxHeight)
             }
             // HDRオフの従来HLSは、マスターからHDR variantを
             // 外してSDRだけをAVPlayerへ渡す
             proxyLoader.excludeHDRVariants =
                 excludesHDRVariants(attempt.candidate)
             proxyLoader.isHLSProxy =
-                attempt.candidate.hdrHeight == nil
-                && (attempt.candidate.url.path.contains("manifest")
-                    || attempt.candidate.url.pathExtension == "m3u8")
+                attempt.candidate.url.path.contains("manifest")
+                || attempt.candidate.url.pathExtension == "m3u8"
             let candidateURL = attempt.candidate.url
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
@@ -988,10 +620,9 @@ final class PlayerController: ObservableObject {
     }
 
     private func makeItem(
-        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
-        initial: Bool = false
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool)
     ) -> (AVPlayerItem, StreamProxyLoader?) {
-        // VP9／avc1候補は直接取得だとマスターを絞り込めず
+        // VP9候補は直接取得だとマスターを絞り込めず
         // AVPlayerが希望コーデックのvariantを選ばないため、
         // 必ずプロキシローダー経由にする。HDRオフで
         // HDR variantを外す場合も同じ理由でプロキシ経由に
@@ -1014,173 +645,8 @@ final class PlayerController: ObservableObject {
         // 長くして安定させる。1秒まで縮めた回は開始が悪化した
         // （2.7秒→3.38秒）ため3秒へ戻す
         item.preferredForwardBufferDuration = 3
-        applyQuality(to: item, initial: initial,
-                     candidate: attempt.candidate)
+        applyQuality(to: item, candidate: attempt.candidate)
         return (item, loader)
-    }
-
-    /// HDR再生アイテム。AV1 HDR映像のみ形式とAAC音声のみ形式を
-    /// AVMutableCompositionで合成する（再エンコード無し）。
-    /// 固定画質でABRは無い。失敗したらnilを返し、呼び出し側が
-    /// 次の候補（中継→SDRのHLS）へ落とす
-    private func makeHDRItem(
-        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool)
-    ) async -> (AVPlayerItem, [StreamProxyLoader],
-                StreamPlayheadBox, [AVURLAsset])? {
-        guard let audioURL = attempt.candidate.hdrAudioURL
-        else { return nil }
-        // 先読み制限は取得側で掛けるため、直接取得の試行でも
-        // 映像・音声ともプロキシローダー経由にする
-        // （取得先は同じgooglevideoで、URLSessionで取る形）
-        let playheadBox = StreamPlayheadBox(
-            initial: pendingResumeTime > 1 ? pendingResumeTime : 0,
-            wantsToPlay: wantsToPlay)
-        let (videoAsset, videoLoader) = makeAsset(
-            url: attempt.candidate.url, attempt: attempt,
-            forceProxy: true)
-        let (audioAsset, audioLoader) = makeAsset(
-            url: audioURL, attempt: attempt, forceProxy: true)
-        // 全体長を最初の要求の前から渡す。取得の区切りを
-        // 時間換算（約25秒分）で決めるためで、応答で
-        // 覚えるのを待つと初回の音声取得が8MB区切り
-        // （約490秒分）になって403で失敗する
-        videoLoader?.knownTotalLength =
-            attempt.candidate.hdrVideoContentLength
-        audioLoader?.knownTotalLength =
-            attempt.candidate.hdrAudioContentLength
-        let loaders = [videoLoader, audioLoader].compactMap { $0 }
-        for loader in loaders {
-            loader.forwardBufferLimitSeconds =
-                Self.hdrForwardBufferLimitSeconds
-            loader.playheadBox = playheadBox
-            if let expected = attempt.candidate.expectedDuration,
-               expected > 0 {
-                loader.mediaDurationSeconds = expected
-            }
-        }
-        // 合成経路のgooglevideo取得はGVS PO Tokenが無いと
-        // 先頭約60秒分しか取れず403になる（VM実測）。
-        // 解決時点で付いていない場合はここで発行を待ち、
-        // 間に合わなければ裏で発行を続けて、取得の続き
-        // （restartFetch）から付けられるようにする。
-        // 途中位置からの再生や索引取得は60秒より先を
-        // 最初から読むため、待たずに始めると構築自体が
-        // 403で失敗して1080pへ落ちる
-        // GVSトークンは通常再生・Musicキャッシュと同じ
-        // 共通経路で取る（識別子・文脈の揃え方は
-        // InnerTube.gvsPoTokenに一本化）
-        if attempt.candidate.gvsPoToken == nil,
-           Settings.poTokenEnabled {
-            if let token = await InnerTube.gvsPoToken(
-                context: attempt.candidate.gvsPoTokenContext,
-                timeoutSeconds: 6) {
-                for loader in loaders {
-                    loader.gvsPoToken = token
-                }
-                if currentStreamCandidate?.url
-                    == attempt.candidate.url {
-                    currentStreamCandidate?.gvsPoToken = token
-                }
-            } else {
-                Task { [weak self] in
-                    guard let token = await InnerTube.gvsPoToken(
-                        context: attempt.candidate
-                            .gvsPoTokenContext,
-                        timeoutSeconds: 15)
-                    else { return }
-                    for loader in loaders {
-                        loader.gvsPoToken = token
-                    }
-                    if self?.currentStreamCandidate?.url
-                        == attempt.candidate.url {
-                        self?.currentStreamCandidate?.gvsPoToken =
-                            token
-                    }
-                }
-            }
-        }
-        // 映像・音声のトラック取得は並行に走らせる。
-        // 直列だと2160p等の合成構築だけで数秒かかり、
-        // 準備タイムアウトでHLS（1080p止まり）へ落ち得る
-        guard !Task.isCancelled else { return nil }
-        async let videoTracks: [AVAssetTrack] = videoAsset
-            .loadTracks(withMediaType: .video)
-        async let audioTracks: [AVAssetTrack] = audioAsset
-            .loadTracks(withMediaType: .audio)
-        guard let videoTrack = (try? await videoTracks)?.first,
-              let audioTrack = (try? await audioTracks)?.first,
-              !Task.isCancelled
-        else { return nil }
-        // 断片化MP4は長さを約2倍に誤認することがあるため、
-        // 形式側の実長（approxDurationMs）があればそれを優先する
-        let expected = attempt.candidate.expectedDuration ?? 0
-        async let videoDurationValue: CMTime = videoAsset
-            .load(.duration)
-        async let audioDurationValue: CMTime = audioAsset
-            .load(.duration)
-        let videoDuration = (try? await videoDurationValue) ?? .zero
-        let audioDuration = (try? await audioDurationValue) ?? .zero
-        guard !Task.isCancelled else { return nil }
-        var seconds = expected
-        if seconds > 0 {
-            // 実長表記がトラック長を僅かに超えると合成が
-            // 失敗するため、近い値のトラック長で頭打ちにする
-            // （2倍誤認の値は対象外）
-            for value in [videoDuration.seconds,
-                          audioDuration.seconds]
-            where value.isFinite && value > seconds * 0.9
-                && value < seconds * 1.5 {
-                seconds = min(seconds, value)
-            }
-        }
-        if seconds <= 0 {
-            let candidates = [videoDuration.seconds,
-                              audioDuration.seconds]
-                .filter { $0.isFinite && $0 > 0 }
-            seconds = candidates.min() ?? 0
-        }
-        guard seconds > 0 else { return nil }
-        let composition = AVMutableComposition()
-        guard let compVideo = composition.addMutableTrack(
-                withMediaType: .video,
-                preferredTrackID: kCMPersistentTrackID_Invalid),
-              let compAudio = composition.addMutableTrack(
-                withMediaType: .audio,
-                preferredTrackID: kCMPersistentTrackID_Invalid)
-        else { return nil }
-        compVideo.preferredTransform =
-            (try? await videoTrack.load(.preferredTransform)) ?? .identity
-        let range = CMTimeRange(
-            start: .zero,
-            duration: CMTime(seconds: seconds,
-                             preferredTimescale: 600))
-        do {
-            try compVideo.insertTimeRange(range, of: videoTrack,
-                                          at: .zero)
-            try compAudio.insertTimeRange(range, of: audioTrack,
-                                          at: .zero)
-        } catch {
-            return nil
-        }
-        // 実長が候補側で取れなかった場合も、合成に使った
-        // 長さで先読み制限のバイト→秒換算ができるようにする
-        for loader in loaders where loader.mediaDurationSeconds == nil {
-            loader.mediaDurationSeconds = seconds
-        }
-        let item = AVPlayerItem(asset: composition)
-        if expected > 0 {
-            item.forwardPlaybackEndTime = CMTime(
-                seconds: expected + 0.5, preferredTimescale: 600)
-        }
-        // 固定ビットレートのためABR用の上限は付けない。
-        // 先読みは公式並みの30秒までに制限する。この指定だけでは
-        // プログレッシブ取得が止まらなかった（140秒先まで読んだ
-        // 実機報告）ため、実制限はローダー側で取得を止めて掛け、
-        // ここは同じ値に揃える。一時停止中も読み進めない
-        item.preferredForwardBufferDuration =
-            Self.hdrForwardBufferLimitSeconds
-        item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
-        return (item, loaders, playheadBox, [videoAsset, audioAsset])
     }
 
     private var endObserver: NSObjectProtocol?
@@ -1190,8 +656,6 @@ final class PlayerController: ObservableObject {
         // バッファが十分になるまで待たず、最初のフレームで再生開始する
         // （trueだと開始が数秒遅れる。止まったらstall通知で再開する）
         player.automaticallyWaitsToMinimizeStalling = false
-        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
-        standbyPlayer.isMuted = true
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
@@ -1217,14 +681,6 @@ final class PlayerController: ObservableObject {
                    abs(now - self.currentTime) > 0.01 {
                     self.currentTime = now
                 }
-                // HDR先読み制限へ現在位置を渡す（シーク中は
-                // 目標位置。旧位置で判定するとシーク先の取得が
-                // 制限に掛かって止まるため。切替直後の復帰待ち
-                // 中も、新アイテムの0秒位置で上書きしない）
-                self.hdrPlayheadBox?.value =
-                    self.pendingSeekTarget
-                    ?? (self.pendingResumeTime > 0
-                        ? self.pendingResumeTime : now)
                 if let item = self.player.currentItem {
                     let d = item.duration.seconds
                     // 音声のみ形式の長さ2倍誤認を実長へ補正する。
@@ -1372,7 +828,6 @@ final class PlayerController: ObservableObject {
                     self.reportWatchtime(isFinal: true)
                     self.ended = true
                     self.wantsToPlay = false
-                    self.hdrPlayheadBox?.wantsToPlay = false
                     self.isPlaying = false
                     self.isBuffering = false
                 }
@@ -1559,9 +1014,6 @@ final class PlayerController: ObservableObject {
             && errorMessage == nil && player.currentItem != nil
             && player.timeControlStatus
                 == .waitingToPlayAtSpecifiedRate
-        // 先読み制限の詰まり回避用に再生意図も渡す
-        // （一時停止中は制限を緩めないため）
-        hdrPlayheadBox?.wantsToPlay = wantsToPlay && !ended
         if buffering != isBuffering {
             isBuffering = buffering
         }
@@ -1591,15 +1043,15 @@ final class PlayerController: ObservableObject {
         }
         loadTask?.cancel()
         loadTask = nil
+        gvsPoTokenBackfillTask?.cancel()
+        gvsPoTokenBackfillTask = nil
         flushWatchHistory()
         // 画面が先に次の動画／曲へ変わるため、解決が終わるまで
         // 前のアイテムを残すと新画面で旧動画が流れ、位置監視が
         // 新動画の視聴として履歴まで送り得る。通常・Shorts・
-        // Musicとも読み込み開始時点で止めて外す。待機アイテムは
-        // 別プレーヤー側にあるため引継ぎ経路は壊れない
-        cancelCompositionBuild()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
+        // Musicとも読み込み開始時点で止めて外す
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         statusObservation?.invalidate()
@@ -1631,26 +1083,16 @@ final class PlayerController: ObservableObject {
         selectedQualityHeight = Settings.defaultQualityHeight > 0
             ? Settings.defaultQualityHeight : nil
         qualities = []
-        hdrCandidates = []
-        sdrHighCandidates = []
-        sdrHighFailed = false
-        compositionActiveHeight = nil
         hdrAvailable = false
         hdrEnabled = Settings.hdrPlayback
         hdrActiveHeight = nil
-        hdrFailed = false
         vp9Failed = false
-        avc1Failed = false
-        compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
         lastLoaderStatus = ""
         lastLoaderStatusCandidateURL = nil
         allAttemptsFailed = false
         candidatesResolvedAt = nil
-        extraStreamLoaders = []
-        compositionSourceAssets = []
-        hdrPlayheadBox = nil
         captionTracks = []
         selectedCaptionID = nil
         captionCues = []
@@ -1675,80 +1117,10 @@ final class PlayerController: ObservableObject {
         StreamProxyLoader.preconnect(manifestOnly: true)
         loadGeneration += 1
         let generation = loadGeneration
-        // 次の動画として読み込み済みなら、解決も読み込みも
-        // やり直さず待機アイテムを引き継いでそのまま再生する
-        if !audioOnly, standbyVideoID == videoID, standbyIsFresh,
-           let item = standbyItem, let resolution = standbyResolution,
-           let attempt = standbyAttempts.first {
-            candidates = resolution.candidates
-            hdrCandidates = resolution.hdrCandidates
-            sdrHighCandidates = resolution.sdrHighCandidates
-            attempts = standbyAttempts
-            candidateIndex = 0
-            pendingResumeTime = resumeOverride ?? 0
-            resolveTiming = resolution.timing
-            resolveFinishedAt = Date()
-            if let info = resolution.info {
-                qualities = info.qualities
-                captionTracks = info.captionTracks
-                premiereDate = info.premiereDate
-                isUpcoming = info.isUpcoming
-            }
-            // VP9 HDR可否はqualitiesのHDR対応で判定するため、
-            // qualitiesを入れた後に判定する
-            hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
-            tracking = resolution.tracking
-            trackingCPN = InnerTube.makeCPN()
-            candidatesResolvedAt = standbyCreatedAt
-            currentAttemptProxied = effectiveProxied(attempt)
-            currentStreamCandidate = attempt.candidate
-            self.expectedDuration = attempt.candidate.audioOnlyFormat
-                ? (attempt.candidate.expectedDuration
-                   ?? pendingExpectedDuration) : 0
-            streamLoader = standbyLoader
-            // アイテムは1つのプレーヤーにしか付けられず、待機側
-            // から外して本プレーヤーへ移すと例外で落ちる実機報告が
-            // あったため、アイテム自体は移さない。読み込み済みの
-            // アセットから新しいアイテムを作り直す（アセット側の
-            // 取得済みデータは引き継がれる）
-            let freshItem = AVPlayerItem(asset: item.asset)
-            freshItem.preferredForwardBufferDuration = 3
-            // 候補も渡す（VP9自動HDRの1080p上限を、開始画質
-            // 制限OFFでも外さないため）
-            applyQuality(to: freshItem, initial: true,
-                         candidate: currentStreamCandidate)
-            standbyStatusObservation?.invalidate()
-            standbyStatusObservation = nil
-            standbyPlayer.pause()
-            standbyPlayer.replaceCurrentItem(with: nil)
-            standbyItem = nil
-            standbyLoader = nil
-            standbyResolution = nil
-            standbyAttempts = []
-            standbyVideoID = nil
-            standbyReady = false
-            standbyCreatedAt = nil
-            standbyLoginScope = nil
-            standbyCodecPreference = nil
-            duration = correctedDuration(item.duration.seconds)
-            isLoading = freshItem.status != .readyToPlay
-            attemptGeneration += 1
-            attach(item: freshItem, attempt: attempt,
-                   autoplay: autoplay, generation: generation)
-            startSideTasks(resolution: resolution, videoID: videoID,
-                           audioOnly: audioOnly,
-                           captionRestore: captionRestore)
-            scheduleGvsTokenBackfill(videoID: videoID,
-                                     generation: generation)
-            return
-        }
-        // 別の動画を開いたら待機はもう次ではないので捨てる
-        if standbyVideoID != nil { clearStandby() }
         loadTask = Task { [weak self] in
             guard let self else { return }
             // 候補とメタ情報は同じ player 応答から取る（以前は2回取得していた）
             var resolution: InnerTube.PlaybackResolution
-            var usedCachedResolution = false
             // 解決済み候補は10分間再利用する（同じ動画の再オープンで
             // playerリクエストからやり直さない。URL期限切れ回避のため
             // 長くは保持しない）
@@ -1758,45 +1130,18 @@ final class PlayerController: ObservableObject {
                let at = prefetchedAt[cacheKey],
                Date().timeIntervalSince(at) < 600 {
                 resolution = cached
-                usedCachedResolution = true
             } else {
                 // detachedにすると動画切替時のキャンセルが
                 // 解決へ伝わらないため、loadTaskの子として
                 // そのまま待つ（resolvePlaybackはnonisolatedで
                 // 通信・解析はメインスレッドを塞がない）
-                // ユーザーが再生を始めた解決。bot判定後に
-                // 他候補へ進む前は確認を出す（先読みは出さず止める）
                 resolution = await InnerTube.resolvePlayback(
-                    videoID: videoID, audioOnly: audioOnly,
-                    interactive: true)
+                    videoID: videoID, audioOnly: audioOnly)
             }
             guard !Task.isCancelled else { return }
             resolveTiming = resolution.timing
             resolveFinishedAt = Date()
             guard generation == loadGeneration, currentVideoID == videoID else { return }
-            // Music音声の先読み済み候補にGVSトークンが付いて
-            // いない場合は、アイテム作成前に発行完了を最大6秒
-            // 待って付け直す。直接取得のURLは作成時に固定され、
-            // トークン無しだと先頭約60秒分で無音になるため。
-            // 新規解決分はresolvePlayback側で待ち済みなので、
-            // ここでは再利用分だけ待つ（二重に待たない）
-            if audioOnly, usedCachedResolution,
-               Settings.poTokenEnabled,
-               let candidate = resolution.candidates.first,
-               candidate.gvsPoToken == nil,
-               candidate.streamKind != .hls {
-                if let token = await InnerTube.gvsPoToken(
-                    context: candidate.gvsPoTokenContext,
-                    timeoutSeconds: 15, waiting: true) {
-                    guard !Task.isCancelled,
-                          generation == loadGeneration,
-                          currentVideoID == videoID else { return }
-                    resolution.candidates[0].gvsPoToken = token
-                }
-                guard !Task.isCancelled,
-                      generation == loadGeneration,
-                      currentVideoID == videoID else { return }
-            }
             // 次回の再オープン用に解決結果を保持する
             if !resolution.candidates.isEmpty {
                 if prefetched.count > 4 {
@@ -1823,8 +1168,8 @@ final class PlayerController: ObservableObject {
                 isPlaying = false
                 wantsToPlay = false
                 allAttemptsFailed = true
-                compositionStallTask?.cancel()
-                compositionStallTask = nil
+                stallWatchdogTask?.cancel()
+                stallWatchdogTask = nil
                 let error = resolution.error ?? InnerTube.ResolveError.noStream
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
@@ -1832,22 +1177,21 @@ final class PlayerController: ObservableObject {
             }
             candidates = urls
             candidatesResolvedAt = Date()
-            hdrCandidates = resolution.hdrCandidates
-            sdrHighCandidates = resolution.sdrHighCandidates
             hdrAvailable = hdrIsAvailable(audioOnly: audioOnly)
             pendingResumeTime = resumeOverride ?? 0
-            // 候補ごとに直接取得を先に試し、403等で失敗したら
-            // 同じ候補をプロキシ中継で取り直す。直接取得は
-            // 中継の往復・書き換えが無い分だけ開始が早い想定で、
-            // 弾かれる環境では失敗を覚えて30分中継優先に戻す
-            // （下のstartCandidate参照）
+            // 再生プランはbuildAttemptsで確定する
+            // （VP9 HLS→通常候補、MusicはAAC→HLS）
             attempts = buildAttempts()
             // まず再生開始を走らせる。字幕取得・SponsorBlockの
             // タスク生成を先にやると、その分だけマニフェスト取得の
             // 開始が遅れる（字幕は通信も始まる）
             startCandidate(autoplay: autoplay, generation: generation)
-            scheduleGvsTokenBackfill(videoID: videoID,
-                                     generation: generation)
+            // 通常再生・Music再生とも、potが間に合わなかった
+            // 分は開始を止めずに後付けする
+            // （ショートはschedule側で対象外）
+            schedulePlaybackGvsPoTokenBackfill(
+                videoID: videoID, generation: generation,
+                audioOnly: audioOnly)
             startSideTasks(resolution: resolution, videoID: videoID,
                            audioOnly: audioOnly,
                            captionRestore: captionRestore)
@@ -1907,8 +1251,8 @@ final class PlayerController: ObservableObject {
             isPlaying = false
             wantsToPlay = false
             allAttemptsFailed = true
-            compositionStallTask?.cancel()
-            compositionStallTask = nil
+            stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
             if let lastAttempt = attempts.last {
                 recordStallDiag(
                     event: "最終失敗（候補尽き）",
@@ -1928,99 +1272,22 @@ final class PlayerController: ObservableObject {
         currentStreamCandidate = attempt.candidate
         // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
         // 候補側で実長が取れなければ曲情報側の値を使う
-        // 合成候補のうちHDR（hdrLabelあり）だけHDR再生として
-        // 表示する。SDR高画質合成はHDR表示にしない。
-        // VP9 HLSのHDR variant経路もHDR再生として表示する
+        // VP9 HLSのHDR variant経路をHDR再生として表示する
         // （高さは上限値で、実際のvariant高さは統計の
         // 解像度側に出る）
-        hdrActiveHeight = attempt.candidate.hdrLabel != nil
-            ? attempt.candidate.hdrHeight
-            : (attempt.candidate.vp9HLSHDR == true
-                ? attempt.candidate.vp9MaxHeight : nil)
-        compositionActiveHeight = attempt.candidate.hdrHeight
+        hdrActiveHeight = attempt.candidate.vp9HLSHDR == true
+            ? attempt.candidate.vp9MaxHeight : nil
         expectedDuration = attempt.candidate.audioOnlyFormat
             ? (attempt.candidate.expectedDuration
-               ?? pendingExpectedDuration)
-            : (attempt.candidate.hdrHeight != nil
-               ? (attempt.candidate.expectedDuration ?? 0) : 0)
+               ?? pendingExpectedDuration) : 0
         if expectedDuration > 0 {
             // アイテム準備前から実長を表示する
             // （2倍の長さが一瞬でも出ないように）
             duration = expectedDuration
         }
-        if attempt.candidate.hdrHeight != nil {
-            compositionFailureStatus = ""
-            // HDRは映像+音声の合成が非同期。構築中は前の
-            // アイテムを止めておく（切替前の画が流れ続けない）
-            player.pause()
-            isLoading = true
-            isBuildingComposition = true
-            hdrBuildGeneration += 1
-            let buildGeneration = hdrBuildGeneration
-            let attemptIndex = candidateIndex
-            let currentAttemptGeneration = attemptGeneration
-            hdrBuildTask?.cancel()
-            hdrBuildTask = Task { [weak self] in
-                let built = await self?.makeHDRItem(attempt: attempt)
-                guard let self, !Task.isCancelled,
-                      buildGeneration == self.hdrBuildGeneration,
-                      generation == self.loadGeneration,
-                      currentAttemptGeneration == self.attemptGeneration,
-                      attemptIndex == self.candidateIndex else { return }
-                // 構築が終わったら下の構築タイムアウトを無効化する。
-                // 以前はcurrentItemのstatusで判定していたが、
-                // 切替中は旧アイテム（readyToPlay）が残っているため
-                // タイムアウトが永遠に発火しなかった
-                self.hdrBuildTimeoutTask?.cancel()
-                self.hdrBuildTimeoutTask = nil
-                self.hdrBuildTask = nil
-                self.isBuildingComposition = false
-                self.hdrBuildGeneration += 1
-                if let (item, loaders, playheadBox, sourceAssets) = built {
-                    self.streamLoader = loaders.first
-                    self.extraStreamLoaders = Array(loaders.dropFirst())
-                    self.compositionSourceAssets = sourceAssets
-                    self.hdrPlayheadBox = playheadBox
-                    self.attach(item: item, attempt: attempt,
-                                autoplay: autoplay,
-                                generation: generation)
-                } else {
-                    self.advanceAfterFailure(
-                        attempt: attempt, autoplay: autoplay,
-                        generation: generation, reason: "構築失敗")
-                }
-            }
-            // 構築が詰まったら次の候補へ（中継→SDR）。
-            // 2160p合成はトラック取得だけでも時間がかかるため
-            // 12秒まで待つ（短いとHLSの1080pへ落ちてしまう）
-            hdrBuildTimeoutTask?.cancel()
-            hdrBuildTimeoutTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
-                guard let self, !Task.isCancelled,
-                      buildGeneration == self.hdrBuildGeneration,
-                      generation == self.loadGeneration,
-                      currentAttemptGeneration == self.attemptGeneration,
-                      attemptIndex == self.candidateIndex
-                else { return }
-                // 構築取得自体も止めてからフォールバックする
-                self.hdrBuildTask?.cancel()
-                self.hdrBuildTask = nil
-                self.hdrBuildTimeoutTask = nil
-                self.isBuildingComposition = false
-                self.hdrBuildGeneration += 1
-                self.advanceAfterFailure(
-                    attempt: attempt, autoplay: autoplay,
-                    generation: generation,
-                    reason: "構築タイムアウト")
-            }
-            return
-        }
         if attempt.candidate.isVP9HLS {
             vp9FailureStatus = ""
         }
-        extraStreamLoaders = []
-        compositionSourceAssets = []
-        hdrPlayheadBox = nil
         let (item, loader) = makeItem(attempt: attempt)
         streamLoader = loader
         attach(item: item, attempt: attempt,
@@ -2033,9 +1300,8 @@ final class PlayerController: ObservableObject {
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int, reason: String = "",
         diagnostic: String = "") {
-        cancelCompositionBuild()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         // 診断（短縮済みerrorComment）は失敗理由の一部として
         // 統計「取得状態」に残す。どのURL種別で失敗したかを
         // 次候補で再生できた後でも切り分けられるようにする
@@ -2062,12 +1328,7 @@ final class PlayerController: ObservableObject {
         if !diagnostic.isEmpty {
             lastFailureDiagnostic = failureReason
         }
-        if attempt.candidate.hdrHeight != nil {
-            compositionFailureStatus =
-                [failureReason, loaderStatus(for: attempt)]
-                .filter { !$0.isEmpty }
-                .joined(separator: " / ")
-        } else if attempt.candidate.isVP9HLS {
+        if attempt.candidate.isVP9HLS {
             vp9FailureStatus =
                 [failureReason, loaderStatus(for: attempt)]
                 .filter { !$0.isEmpty }
@@ -2080,92 +1341,11 @@ final class PlayerController: ObservableObject {
                where: { $0.candidate.isVP9HLS }) {
             vp9Failed = true
         }
-        // avc1絞り込みが失敗したら覚えて、従来HLSへ落とす
-        // （avc1 variantが無い動画で同じ再生中に繰り返さない）
-        if attempt.candidate.isAVC1HLS,
-           !attempts.dropFirst(candidateIndex + 1).contains(
-               where: { $0.candidate.isAVC1HLS }) {
-            avc1Failed = true
-        }
-        // 合成候補は直接／中継とも常にプロキシローダー経由
-        // （先読み制限のため）なので、その失敗を「直接取得が
-        // 弾かれた」と覚えてHLSまで中継優先にしない。
-        // VP9 HLSとHDRオフの従来HLSも、attempt上は直接でも
-        // マスター絞り込みのため実際はプロキシ経由で再生する。
-        // その失敗まで直接取得不可として覚えると、以後の全動画が
-        // プロキシ経由だけになり、プロキシ側の失敗
-        // （-12881 custom url not redirect等）が全動画に
-        // 広がってしまう（#230実機報告）
-        if !attempt.proxied, attempt.candidate.hdrHeight == nil,
-           !attempt.candidate.isFilteredHLS,
-           !excludesHDRVariants(attempt.candidate) {
-            Self.directBlockedUntil =
-                Date().addingTimeInterval(30 * 60)
-        }
-        // 合成候補が全滅したら落ちたものとして覚える
-        // （HDRとSDR高画質で別々に覚える。もう一方の合成候補が
-        // 残っていても、失敗した側は失敗として記録する。
-        // 統計の「（失敗）」と画質行のビットレート表示が
-        // 実際に再生中の経路と食い違わないようにするため）
-        if attempt.candidate.hdrHeight != nil,
-           !attempts.dropFirst(candidateIndex + 1).contains(
-               where: {
-                   $0.candidate.hdrHeight != nil
-                       && ($0.candidate.hdrLabel != nil)
-                           == (attempt.candidate.hdrLabel != nil)
-               }) {
-            if attempt.candidate.hdrLabel != nil {
-                hdrFailed = true
-            } else {
-                sdrHighFailed = true
-            }
-        }
         if currentTime > 1 {
             pendingResumeTime = currentTime
         }
         candidateIndex += 1
         if candidateIndex < attempts.count {
-            // Music音声が同じ候補の直接→中継へ落ちる場合、
-            // 同じpotのままでは約50秒で止まる失敗を繰り返す
-            // 可能性がある。1回だけ発行し直して（pot無しなら
-            // 発行完了を待って）から次試行へ進む
-            let next = attempts[candidateIndex]
-            if currentAudioOnly,
-               next.candidate.audioOnlyFormat,
-               next.candidate.url == attempt.candidate.url,
-               Settings.poTokenEnabled,
-               gvsFreshRetriedGeneration != generation {
-                gvsFreshRetriedGeneration = generation
-                let nextIndex = candidateIndex
-                let context = next.candidate.gvsPoTokenContext
-                let hadToken = next.candidate.gvsPoToken != nil
-                Task { [weak self] in
-                    let token = await InnerTube.gvsPoToken(
-                        context: context, timeoutSeconds: 15,
-                        waiting: !hadToken, fresh: hadToken)
-                    guard let self,
-                          generation == self.loadGeneration,
-                          nextIndex == self.candidateIndex
-                    else { return }
-                    if let token {
-                        for index in self.attempts.indices
-                        where self.attempts[index].candidate.url
-                            == next.candidate.url {
-                            self.attempts[index].candidate
-                                .gvsPoToken = token
-                        }
-                        for index in self.candidates.indices
-                        where self.candidates[index].url
-                            == next.candidate.url {
-                            self.candidates[index]
-                                .gvsPoToken = token
-                        }
-                    }
-                    self.startCandidate(autoplay: autoplay,
-                                        generation: generation)
-                }
-                return
-            }
             startCandidate(autoplay: autoplay, generation: generation)
         } else {
             isLoading = false
@@ -2180,9 +1360,7 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// アイテムを本プレーヤーに付けて再生開始する。
-    /// 待機アイテムの引き継ぎでも同じ経路を通す（既にreadyなら
-    /// KVOが来ないため、その場で準備完了として扱う）
+    /// アイテムを本プレーヤーに付けて再生開始する
     private func attach(
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
@@ -2231,31 +1409,19 @@ final class PlayerController: ObservableObject {
         refreshBuffering()
         // 通常HLS・プログレッシブ・Music音声も、ready後に
         // 位置が進まないまま止まる形があるため全候補に
-        // 無進捗監視を付ける（取得量での真っ暗判定は合成だけ。
-        // 一時停止・シーク中は監視側で数えない。最後の候補は
+        // 無進捗監視を付ける（一時停止・シーク中は
+        // 監視側で数えない。最後の候補は
         // 落とさず再開試行だけ続ける）
-        startCompositionStallWatchdog(
+        startStallWatchdog(
             item: item, attempt: attempt,
             autoplay: autoplay, generation: generation)
         // 一定時間 readyToPlay にならなければ次の候補を試す。
-        // 直接取得は失敗（403等）なら即failedになる想定だが、
-        // 応答が返らない形で詰まると切替が遅れるため、
-        // 中継より短めに切って中継へ回す。
-        // ただし合成候補（HDR／2160p等のSDR高画質）は映像・
-        // 音声両トラックの初回取得が揃うまでreadyにならず、
-        // 先読み制限の詰まり回避（3秒）も挟むため、2.5〜4秒で
-        // 切ると準備が間に合わずHLS（1080p止まり）へ落ちる
-        // （2160pを選んでも1080pになる実機報告）。合成と
         // VP9 HLS（高variantの初回セグメントが大きい）は
-        // 12秒まで待つ
+        // 6秒、それ以外は4秒まで待つ
         Task {
             try? await Task.sleep(
-                nanoseconds: attempt.candidate.hdrHeight != nil
-                    ? 12_000_000_000
-                    : (attempt.candidate.isFilteredHLS
-                        ? 6_000_000_000
-                        : (attempt.proxied
-                            ? 4_000_000_000 : 2_500_000_000)))
+                nanoseconds: attempt.candidate.isFilteredHLS
+                    ? 6_000_000_000 : 4_000_000_000)
             guard generation == loadGeneration,
                   currentAttemptGeneration == attemptGeneration,
                   attemptIndex == candidateIndex,
@@ -2281,12 +1447,6 @@ final class PlayerController: ObservableObject {
         readyHandledItem = item
         isLoading = false
         readyAt = Date()
-        if !effectiveProxied(attempt) {
-            // 直接取得が通ったので中継優先の記憶を消す。
-            // VP9絞り込み・合成・HDR variant除外の強制プロキシ
-            // 成功は直接取得成功として覚えない
-            Self.directBlockedUntil = .distantPast
-        }
         Settings.playbackDebug = String(
             format: L("タップ→準備完了 %.2f秒（%@）/ 解決: %@"),
             Date().timeIntervalSince(loadStartedAt),
@@ -2321,10 +1481,8 @@ final class PlayerController: ObservableObject {
                 item.preferredPeakBitRate = 0
                 // 絞り込みHLSの自動画質上限は外さない
                 // （VP9自動HDRは上限無しだと4320pを掴み得る。
-                // avc1／VP9 SDRも1080p以下に絞った意味が
-                // 無くなる）
-                if let cap = attempt.candidate.vp9MaxHeight
-                    ?? attempt.candidate.avc1HLSMaxHeight,
+                // VP9上限を外さない）
+                if let cap = attempt.candidate.vp9MaxHeight,
                    attempt.candidate.isFilteredHLS {
                     item.preferredMaximumResolution = CGSize(
                         width: CGFloat(cap) * 16.0 / 9.0,
@@ -2333,11 +1491,7 @@ final class PlayerController: ObservableObject {
                     item.preferredMaximumResolution = .zero
                 }
             }
-            // 合成経路（HDR/SDR高画質）は先読み制限（30秒）と
-            // 揃え、ここで戻さない
-            item.preferredForwardBufferDuration =
-                self.compositionActiveHeight != nil
-                ? Self.hdrForwardBufferLimitSeconds : 10
+            item.preferredForwardBufferDuration = 10
         }
     }
 
@@ -2542,26 +1696,16 @@ final class PlayerController: ObservableObject {
                 } ?? "再生エラー",
                 diagnostic: diagnostic ?? "")
         } else {
-            if attempt.candidate.hdrHeight != nil {
-                if attempt.candidate.hdrLabel != nil {
-                    hdrFailed = true
-                } else {
-                    sdrHighFailed = true
-                }
-            }
             if attempt.candidate.isVP9HLS {
                 vp9Failed = true
-            }
-            if attempt.candidate.isAVC1HLS {
-                avc1Failed = true
             }
             isLoading = false
             isBuffering = false
             isPlaying = false
             wantsToPlay = false
             allAttemptsFailed = true
-            compositionStallTask?.cancel()
-            compositionStallTask = nil
+            stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
             let nsError = item.error as NSError?
             recordStallDiag(
                 event: "最終失敗（アイテム失敗）",
@@ -2585,45 +1729,22 @@ final class PlayerController: ObservableObject {
         }
     }
 
-    /// 合成アイテムの無進捗監視。readyToPlay後も再生位置が
+    /// 無進捗監視。readyToPlay後も再生位置が
     /// 進まないまま10秒経ったら、この候補は再生できない
-    /// ものとして次の候補へ落とす（先読み制限の詰まり・
-    /// AV1デコード側の詰まり等、原因によらず止まり続けない
-    /// ための受け皿）。一時停止中・シーク中・終端付近では
+    /// ものとして次の候補へ落とす。一時停止中・シーク中・終端付近では
     /// 数えず、途中で再開を数回試みる。次の候補が無い
     /// 場合は落とさず、再開試行だけ続ける
-    private func startCompositionStallWatchdog(
+    private func startStallWatchdog(
         item: AVPlayerItem,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
         autoplay: Bool, generation: Int) {
-        compositionStallTask?.cancel()
+        stallWatchdogTask?.cancel()
         let attemptIndex = candidateIndex
         let currentAttemptGeneration = attemptGeneration
-        // 真っ暗・無音検知の起点はアイテムを付けた時点。
-        // 位置が進み始めてから起点を取ると、その時点で
-        // 先読み分（30秒）を取り終えており、その後の
-        // 10秒では先読み制限で取得がほぼ増えない正常な
-        // 再生まで落としてしまう
-        let loaderBytesBaseline =
-            ([streamLoader].compactMap { $0 }
-             + extraStreamLoaders)
-            .reduce(Int64(0)) { $0 + $1.deliveredBytes }
-        compositionStallTask = Task { [weak self] in
+        stallWatchdogTask = Task { [weak self] in
             var lastPosition: Double? = nil
             var lastAdvanceAt = Date()
             var lastRetryAt = Date.distantPast
-            // 真っ暗・無音で時間だけ進む形の検知。位置が
-            // 進み始めてから10秒経っても映像+音声の取得
-            // 合計がほぼ増えていなければ、合成元データが
-            // 流れていないものとして次の候補へ落とす。
-            // 音声は約25秒分をまとめて取るため、映像・音声
-            // どちらか一方で判定すると、音声取得が止まって
-            // いるだけの正常な再生を落としてしまう
-            // （HDRが数秒でavc1へ落ちる形）。判定は
-            // 開始直後の1回だけ
-            var advancingSince: Date? = nil
-            var advancingStartPosition = 0.0
-            var loaderBytesChecked = false
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard let self, !Task.isCancelled,
@@ -2652,48 +1773,12 @@ final class PlayerController: ObservableObject {
                 if let last = lastPosition, position < last - 1 {
                     lastPosition = position
                     lastAdvanceAt = now
-                    advancingSince = nil
                     continue
                 }
                 if let last = lastPosition,
                    position > last + 0.25 {
                     lastPosition = position
                     lastAdvanceAt = now
-                    if !loaderBytesChecked {
-                        if let since = advancingSince {
-                            if now.timeIntervalSince(since) >= 10,
-                               position - advancingStartPosition >= 5 {
-                                loaderBytesChecked = true
-                                let loaderBytes =
-                                    ([self.streamLoader]
-                                        .compactMap { $0 }
-                                     + self.extraStreamLoaders)
-                                    .reduce(Int64(0)) {
-                                        $0 + $1.deliveredBytes
-                                    }
-                                // 取得量判定は合成経路だけ
-                                // （VP9 HLSはキャッシュ渡し分が
-                                // 数えられず誤判定し得る）
-                                let starved =
-                                    attempt.candidate.hdrHeight != nil
-                                    && loaderBytes
-                                        - loaderBytesBaseline < 131_072
-                                if starved,
-                                   attemptIndex + 1
-                                       < self.attempts.count {
-                                    self.advanceAfterFailure(
-                                        attempt: attempt,
-                                        autoplay: autoplay,
-                                        generation: generation,
-                                        reason: "取得停止")
-                                    return
-                                }
-                            }
-                        } else {
-                            advancingSince = now
-                            advancingStartPosition = position
-                        }
-                    }
                     continue
                 }
                 if lastPosition == nil {
@@ -2709,10 +1794,7 @@ final class PlayerController: ObservableObject {
                             generation: generation, reason: "無進捗")
                         return
                     }
-                    // 落ち先が無い場合は数え直して再開を試み続ける。
-                    // Music直接→中継でも止まった最終状態は
-                    // ここで記録する（10秒ごとの再記録になるが
-                    // 止まっている間だけ）
+                    // 落ち先が無い場合は数え直して再開を試み続ける
                     self.recordStallDiag(
                         event: "無進捗（落下先なし・停止継続）",
                         attempt: attempt, item: item,
@@ -2736,19 +1818,13 @@ final class PlayerController: ObservableObject {
     /// HDRトグルを押せるか。ショート（sponsorBlockEnabled
     /// =false）とMusic（音声のみ）は対象外。端末がHDR表示
     /// 非対応なら押せない（トグル自体は常時表示）。
-    /// AV1合成経路はAV1のHWデコードが使える端末だけ
-    /// （非対応端末では合成候補自体を外すため、
-    /// pickedCompositionCandidates参照）。AV1 HDR候補が
-    /// 無くても、動画がHDR対応でVP9のHWデコードが
-    /// 使える端末では、HLSのVP9.2 HDR variant経路が
-    /// あるため押せるようにする
+    /// HDR経路はVP9 HLSだけなので、VP9のHWデコードが
+    /// 使える端末で動画がHDR対応の時だけ押せる
     private func hdrIsAvailable(audioOnly: Bool) -> Bool {
         !audioOnly && sponsorBlockEnabled
             && AVPlayer.eligibleForHDRPlayback
-            && ((VideoDecoderSupport.av1HardwareSupported
-                    && !hdrCandidates.isEmpty)
-                || (VideoDecoderSupport.vp9HardwareSupported
-                    && qualities.contains { $0.isHDRSupported }))
+            && VideoDecoderSupport.vp9HardwareSupported
+            && qualities.contains { $0.isHDRSupported }
     }
 
     /// 画質選択のビットレート／通信量をHDR形式の値で
@@ -2756,45 +1832,33 @@ final class PlayerController: ObservableObject {
     /// 行の「・HDR」自体は動画のHDR対応有無で決まるため、
     /// トグルOFFでも消えない
     var hdrQualityLabelEnabled: Bool {
-        hdrAvailable && hdrEnabled && !hdrFailed
+        hdrAvailable && hdrEnabled && !vp9Failed
     }
 
-    /// 再生候補の試行順を決める材料。待機アイテム
-    /// （ショートの次の動画）は現在の再生状態を
-    /// 書き換えずに候補列だけ作るため、材料を束ねて渡す
+    /// 再生候補の試行順を決める材料
     private struct AttemptContext {
         var candidates: [InnerTube.StreamCandidate]
         var qualities: [InnerTube.QualityOption]
-        var hdrCandidates: [InnerTube.StreamCandidate]
-        var sdrCandidates: [InnerTube.StreamCandidate]
         var selectedQualityHeight: Int?
         var hdrEnabled: Bool
-        var hdrAvailable: Bool
         /// 通常動画か（ショート・Musicはfalse）
         var isNormalVideo: Bool
         var audioOnly: Bool
-        var hdrFailed: Bool
         var vp9Failed: Bool
-        var sdrFailed: Bool
-        var avc1Failed: Bool
     }
 
     private var currentAttemptContext: AttemptContext {
         AttemptContext(
             candidates: candidates, qualities: qualities,
-            hdrCandidates: hdrCandidates,
-            sdrCandidates: sdrHighCandidates,
             selectedQualityHeight: selectedQualityHeight,
-            hdrEnabled: hdrEnabled, hdrAvailable: hdrAvailable,
+            hdrEnabled: hdrEnabled,
             isNormalVideo: sponsorBlockEnabled,
             audioOnly: currentAudioOnly,
-            hdrFailed: hdrFailed, vp9Failed: vp9Failed,
-            sdrFailed: sdrHighFailed, avc1Failed: avc1Failed)
+            vp9Failed: vp9Failed)
     }
 
-    /// HDR経路（VP9.2 HLS／AV1 HDR合成）を使いたい状態か。
-    /// ショート・MusicはHDR対象外のまま（コーデック優先を
-    /// 変えてもショートをHDR再生にはしない）
+    /// HDR経路（VP9.2 HLS）を使いたい状態か。
+    /// ショート・MusicはHDR対象外
     private func hdrPlaybackWanted(
         _ context: AttemptContext) -> Bool {
         context.isNormalVideo && !context.audioOnly
@@ -2803,117 +1867,35 @@ final class PlayerController: ObservableObject {
             && context.qualities.contains { $0.isHDRSupported }
     }
 
-    /// 選択画質に合うHDR候補。指定画質以下で最も高いもの、
-    /// 自動は1080p以下で最も高いもの（固定ビットレートで
-    /// ABRが無いため、自動で4Kを掴むと枯渇・発熱しやすい）
-    private func pickedHDRCandidate(
-        _ context: AttemptContext)
-        -> InnerTube.StreamCandidate? {
-        guard context.hdrEnabled, context.hdrAvailable,
-              !context.hdrFailed else { return nil }
-        let cap = context.selectedQualityHeight ?? 1080
-        // 上限以下が無ければ合成を使わない（選択画質・自動上限を
-        // 超える固定画質で再生しない）
-        return context.hdrCandidates.first {
-            ($0.hdrHeight ?? 0) <= cap
-        }
-    }
-
-    /// 選択画質に合うSDR AV1合成候補。1080p超は従来通り
-    /// （HLSではVP9 variantしか無く1080p止まりになるため。
-    /// ショートはコーデック優先が自動以外の場合だけ）。
-    /// 1080p以下はコーデック優先=VP9／AV1優先の時だけ、
-    /// VP9 HLSの受け皿として使う。HDR再生時は使わない
-    /// （SDR合成がHDR候補より前に来ないようにするため）
-    private func pickedSDRCandidate(
-        _ context: AttemptContext)
-        -> InnerTube.StreamCandidate? {
-        guard !context.sdrFailed,
-              !hdrPlaybackWanted(context) else { return nil }
-        let preference = Settings.codecPreference
-        if let height = context.selectedQualityHeight,
-           height > 1080 {
-            guard context.isNormalVideo
-                    || preference != .auto else { return nil }
-            return context.sdrCandidates.first {
-                ($0.hdrHeight ?? 0) <= height
-            }
-        }
-        guard preference == .vp9AV1 else { return nil }
-        let cap = context.selectedQualityHeight ?? 1080
-        return context.sdrCandidates.first {
-            ($0.hdrHeight ?? 0) <= cap
-        }
-    }
-
-    /// 合成経路で使う候補を試行順に並べたもの。HDRとSDRの
-    /// うち高い方を先にし（同高さならHDR優先）、もう一方も
-    /// 受け皿として後ろに残す。2160p選択時にHDR候補が
-    /// 1080pまでしか無くSDR AV1に2160pがあれば、選択画質を
-    /// 優先してSDRで再生し、それが失敗したら1080pの
-    /// HDR合成を試してからHLSへ落ちる。逆にHDR 2160pが
-    /// 重くて失敗した場合も、HLSの1080pへ直行せず
-    /// SDR AV1 2160pを試す。
-    /// AV1のHWデコードが無い端末では合成候補自体を外し、
-    /// VP9 HLS→従来HLSへ直行させる（ソフトウェアAV1で
-    /// 再生できるかは旧端末で未確認で、失敗する場合は
-    /// 構築・準備の待ちと重さだけが増えるため）。
-    /// 候補一覧（hdrCandidates／sdrHighCandidates）は
-    /// 統計表示とHDR対応判定に使うため消さない。
-    /// Music（音声のみ）では使わない
-    private func pickedCompositionCandidates(
-        context: AttemptContext? = nil)
-        -> [InnerTube.StreamCandidate] {
-        let context = context ?? currentAttemptContext
-        guard !context.audioOnly,
-              VideoDecoderSupport.av1HardwareSupported
-        else { return [] }
-        return [pickedHDRCandidate(context),
-                pickedSDRCandidate(context)]
-            .compactMap { $0 }
-            .sorted {
-                let lhs = $0.hdrHeight ?? 0
-                let rhs = $1.hdrHeight ?? 0
-                if lhs != rhs { return lhs > rhs }
-                return $0.hdrLabel != nil && $1.hdrLabel == nil
-            }
-    }
-
     /// 絞り込み候補の元になるHLS候補
     private func baseHLSCandidate(
         _ context: AttemptContext)
         -> InnerTube.StreamCandidate? {
         context.candidates.first(where: {
-            $0.hdrHeight == nil && !$0.audioOnlyFormat
+            !$0.audioOnlyFormat
                 && ($0.url.path.contains("manifest")
                     || $0.url.pathExtension == "m3u8")
         })
     }
 
     /// HLSマスターからVP9 variantだけを残して再生する候補。
-    /// 使うのは、HDRオンで動画がHDR対応の時（VP9.2 HDR）、
+    /// 使うのは、HDRオンで動画がHDR対応の時（VP9.2 HDR）と
     /// 1080p超を選んだ時（VP9 SDR。従来HLSはH.264が
     /// 1080pまでしか無く、VP9 variantはAVPlayerが
-    /// 選ばなかった）、コーデック優先=VP9／AV1優先で
-    /// 1080p以下SDRの時（VP9 SDR）。自動・avc1優先の
-    /// 1080p以下SDRでは使わない。VP9のHWデコードが
-    /// 無い端末とMusicでは使わない。ショートは
-    /// コーデック優先が自動以外の場合だけ対象
+    /// 選ばなかった）だけ。VP9のHWデコードが無い端末と
+    /// Music・ショートでは使わない
     private func vp9Candidate(
         context: AttemptContext? = nil)
         -> InnerTube.StreamCandidate? {
         let context = context ?? currentAttemptContext
-        guard !context.audioOnly, !context.vp9Failed,
+        guard context.isNormalVideo, !context.audioOnly,
+              !context.vp9Failed,
               VideoDecoderSupport.vp9HardwareSupported
         else { return nil }
-        let preference = Settings.codecPreference
         let hdrWanted = hdrPlaybackWanted(context)
         let highWanted = (context.selectedQualityHeight ?? 0) > 1080
             && context.qualities.contains { $0.height > 1080 }
-            && (context.isNormalVideo || preference != .auto)
-        let sdrWanted = preference == .vp9AV1 && !hdrWanted
-            && (context.selectedQualityHeight ?? 1080) <= 1080
-        guard hdrWanted || highWanted || sdrWanted,
+        guard hdrWanted || highWanted,
               var candidate = baseHLSCandidate(context)
         else { return nil }
         candidate.vp9HLSHDR = hdrWanted
@@ -2922,67 +1904,21 @@ final class PlayerController: ObservableObject {
         return candidate
     }
 
-    /// HLSマスターからavc1 SDR variantだけを残して
-    /// 再生する候補（コーデック優先=avc1優先）。
-    /// 1080p以下SDRだけが対象で、1080p超／HDR再生時は
-    /// VP9／AV1を許可するため使わない。avc1 variantが
-    /// 無いマスターではローダー側で取得失敗になり、
-    /// 従来HLS候補へ落ちる。Musicでは使わない
-    private func avc1Candidate(
-        context: AttemptContext? = nil)
-        -> InnerTube.StreamCandidate? {
-        let context = context ?? currentAttemptContext
-        guard Settings.codecPreference == .avc1,
-              !context.audioOnly, !context.avc1Failed,
-              !hdrPlaybackWanted(context),
-              (context.selectedQualityHeight ?? 1080) <= 1080,
-              var candidate = baseHLSCandidate(context)
-        else { return nil }
-        candidate.avc1HLSMaxHeight =
-            context.selectedQualityHeight ?? 1080
-        return candidate
-    }
-
-    /// 再生候補の試行順。絞り込みHLS（VP9／avc1）を先頭に
-    /// 置き、失敗したら合成候補（HDR／SDR AV1）、
-    /// それも失敗したら従来のHLS候補へ落ちる
+    /// 再生プラン（最小構成）: HDR／1080p超は
+    /// VP9 HLS→通常候補、通常は通常候補だけ、
+    /// MusicはAAC→HLS（解決側で候補順を確定済み）。
+    /// 直接／中継の二重試行はしない（VP9絞り込みと
+    /// HDRオフのvariant除外だけ中継が要る）
     private func buildAttempts(
         context: AttemptContext? = nil)
         -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
         let context = context ?? currentAttemptContext
-        func expand(_ candidate: InnerTube.StreamCandidate)
-            -> [(candidate: InnerTube.StreamCandidate, proxied: Bool)] {
-            // 直接取得が弾かれている間は中継を先にするが、
-            // 直接取得自体は受け皿として残す。中継だけにすると、
-            // プロキシ経路側の失敗（-12881等）で全候補が
-            // 全滅して再生エラーになるため
-            Self.directBlocked
-                ? [(candidate, true), (candidate, false)]
-                : [(candidate, false), (candidate, true)]
-        }
         var result: [(candidate: InnerTube.StreamCandidate,
                       proxied: Bool)] = []
-        // 合成候補は各1回だけ試す。合成は直接／中継とも
-        // 常にプロキシローダー経由で経路が同じため、2回試すと
-        // 403やデコード不可のような確定的な失敗で
-        // 同じ再生・同じ失敗を繰り返し、HLSへ落ちるまでの
-        // 待ちが倍になるだけになる
-        // 絞り込みHLSを合成より先に試す。実機ではAV1合成が
-        // 失敗してVP9 HLS／従来HLSのVP9 HDRで再生される
-        // 形が多く、合成の構築・準備タイムアウト（各12秒）
-        // を先に待つとHDR開始が10秒超になるため。
-        // HLSなので開始が速く、失敗したら合成・従来HLSへ
-        // 落ちる。マスター絞り込みが要るため必ずプロキシ経由
         if let vp9 = vp9Candidate(context: context) {
             result.append((vp9, true))
-        } else if let avc1 = avc1Candidate(context: context) {
-            result.append((avc1, true))
         }
-        for candidate in pickedCompositionCandidates(
-            context: context) {
-            result.append((candidate, Self.directBlocked))
-        }
-        result += context.candidates.flatMap(expand)
+        result += context.candidates.map { ($0, false) }
         return result
     }
 
@@ -2990,15 +1926,11 @@ final class PlayerController: ObservableObject {
     func setHDR(enabled: Bool) {
         Settings.hdrPlayback = enabled
         hdrEnabled = enabled
-        hdrFailed = false
         vp9Failed = false
-        avc1Failed = false
-        sdrHighFailed = false
         guard hdrAvailable, !candidates.isEmpty else { return }
         if currentTime > 1 { pendingResumeTime = currentTime }
-        cancelCompositionBuild()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         allAttemptsFailed = false
@@ -3012,31 +1944,19 @@ final class PlayerController: ObservableObject {
     }
 
     func setQuality(height: Int?) {
-        // 画質を変えたら合成経路の失敗記憶を解除する。
-        // 自動（1080p HDR）で失敗した後に2160pを選んでも
-        // hdrFailedが残っていると候補自体が選ばれず、
-        // HLSの1080p avc1のままになるため
+        // 画質を変えたらVP9経路の失敗記憶を解除する
         if height != selectedQualityHeight {
-            hdrFailed = false
-            vp9Failed = false
-            avc1Failed = false
-        }
+                vp9Failed = false
+            }
         selectedQualityHeight = height
-        sdrHighFailed = false
-        // 先頭候補が変わる場合だけ作り直す。従来HLS再生中に
-        // 2160pを選んだ場合（VP9／合成が先頭になる）、
-        // 絞り込みHLSの上限が変わった場合、合成の固定画質が
-        // 変わった場合、2160p→1080p以下で合成が不要に
-        // なった場合等。先頭が同じ従来HLSのままなら
-        // アイテムの上限変更だけで済ませる
+        // 先頭候補が変わる場合だけ作り直す（2160p選択で
+        // VP9が先頭になる、VP9上限が変わる等）。先頭が
+        // 同じ従来HLSのままならアイテムの上限変更だけ
         func identity(
             _ candidate: InnerTube.StreamCandidate) -> String {
             "\(candidate.url.absoluteString)"
                 + "|\(candidate.vp9HLSHDR.map { "\($0)" } ?? "-")"
                 + "|\(candidate.vp9MaxHeight ?? -1)"
-                + "|\(candidate.avc1HLSMaxHeight ?? -1)"
-                + "|\(candidate.hdrHeight ?? -1)"
-                + "|\(candidate.hdrLabel ?? "-")"
         }
         let newAttempts = buildAttempts()
         let firstChanged = newAttempts.first.map {
@@ -3044,9 +1964,8 @@ final class PlayerController: ObservableObject {
         } != currentStreamCandidate.map(identity)
         if firstChanged, !candidates.isEmpty {
             if currentTime > 1 { pendingResumeTime = currentTime }
-            cancelCompositionBuild()
-            compositionStallTask?.cancel()
-            compositionStallTask = nil
+                stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
             statusObservation?.invalidate()
             statusObservation = nil
             allAttemptsFailed = false
@@ -3102,16 +2021,13 @@ final class PlayerController: ObservableObject {
         if !candidates.isEmpty, !needsResolveAgain {
             // 解決済み候補でアイテムだけ作り直す。旧アイテムを
             // 外した時点でそのバッファは捨てられ、マニフェスト・
-            // セグメントを取り直す。HDR／SDR高画質の失敗記憶も
-            // 消して、合成経路から試し直す
+            // セグメントを取り直す。VP9の失敗記憶も
+            // 消して、VP9経路から試し直す
             pendingResumeTime = position
             pendingSeekTarget = position > 0 ? position : nil
             pendingSeekStartedAt = Date()
-            hdrFailed = false
-            vp9Failed = false
-            avc1Failed = false
-            sdrHighFailed = false
-            attempts = buildAttempts()
+                vp9Failed = false
+                    attempts = buildAttempts()
             candidateIndex = 0
             ended = false
             errorMessage = nil
@@ -3121,24 +2037,20 @@ final class PlayerController: ObservableObject {
             wantsToPlay = shouldPlay
             seekResumeTask?.cancel()
             seekResumeTask = nil
-            cancelCompositionBuild()
-            compositionStallTask?.cancel()
-            compositionStallTask = nil
+                stallWatchdogTask?.cancel()
+            stallWatchdogTask = nil
             statusObservation?.invalidate()
             statusObservation = nil
             player.pause()
             player.replaceCurrentItem(with: nil)
             streamLoader = nil
-            extraStreamLoaders = []
-            compositionSourceAssets = []
-            hdrPlayheadBox = nil
-            currentTime = position
+                        currentTime = position
             startCandidate(autoplay: shouldPlay,
                            generation: loadGeneration)
             return
         }
         // 候補が無い（解決失敗・解決中）場合は解決からやり直す。
-        // 先読み済み解決結果と待機アイテムは使わず、画質・
+        // 先読み済み解決結果は使わず、画質・
         // チャプター・字幕・位置は引き継ぐ
         let savedQuality = selectedQualityHeight
         let savedChapters = chapters
@@ -3147,21 +2059,16 @@ final class PlayerController: ObservableObject {
                                         audioOnly: currentAudioOnly)
         prefetched[cacheKey] = nil
         prefetchedAt[cacheKey] = nil
-        if standbyVideoID == videoID { clearStandby() }
         reloadResumeTime = position > 0 ? position : nil
         captionRestorePending = true
         captionRestoreID = selectedCaptionID
-        cancelCompositionBuild()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         streamLoader = nil
-        extraStreamLoaders = []
-        compositionSourceAssets = []
-        hdrPlayheadBox = nil
         load(videoID: videoID, autoplay: shouldPlay,
              audioOnly: currentAudioOnly,
              expectedDuration: expectedDuration, force: true)
@@ -3177,68 +2084,36 @@ final class PlayerController: ObservableObject {
     }
 
     private func applyQuality(
-        to item: AVPlayerItem, initial: Bool = false,
+        to item: AVPlayerItem,
         candidate: InnerTube.StreamCandidate? = nil) {
-        // 絞り込みHLS（VP9／avc1）は上限高さまでABRに任せ、
+        // VP9絞り込みHLSは上限高さまでABRに任せ、
         // ビットレート上限は付けない（画質行のビットレートは
         // AV1形式の値で、variantのBANDWIDTHとずれて低い
-        // variantに張り付くことがあるため）。開始画質制限が
-        // ONの時だけ、自動画質の開始直後を低めから始めて、
-        // 準備完了後の上限解除で候補の上限まで上げる。
-        // ショートは開始画質制限の対象外
+        // variantに張り付くことがあるため）
         if let candidate, candidate.isFilteredHLS {
-            if Settings.startQualityCapEnabled,
-               sponsorBlockEnabled,
-               selectedQualityHeight == nil,
-               initial || !playbackStarted {
-                item.preferredMaximumResolution =
-                    CGSize(width: 854, height: 480)
-                item.preferredPeakBitRate = 1_500_000
-            } else {
-                let cap = candidate.vp9MaxHeight
-                    ?? candidate.avc1HLSMaxHeight
-                    ?? selectedQualityHeight ?? 1080
-                item.preferredMaximumResolution = CGSize(
-                    width: CGFloat(cap) * 16.0 / 9.0,
-                    height: CGFloat(cap))
-                item.preferredPeakBitRate = 0
-            }
+            let cap = candidate.vp9MaxHeight
+                ?? selectedQualityHeight ?? 1080
+            item.preferredMaximumResolution = CGSize(
+                width: CGFloat(cap) * 16.0 / 9.0,
+                height: CGFloat(cap))
+            item.preferredPeakBitRate = 0
             return
         }
         if let height = selectedQualityHeight {
             item.preferredMaximumResolution = CGSize(
-                width: CGFloat(height) * 16.0 / 9.0, height: CGFloat(height))
-            if let quality = qualities.first(where: { $0.height == height }),
+                width: CGFloat(height) * 16.0 / 9.0,
+                height: CGFloat(height))
+            if let quality = qualities.first(
+                where: { $0.height == height }),
                quality.bitrate > 0 {
-                item.preferredPeakBitRate = Double(quality.bitrate) * 1.3
+                item.preferredPeakBitRate =
+                    Double(quality.bitrate) * 1.3
             } else {
                 item.preferredPeakBitRate = 0
             }
         } else {
-            // 開始画質制限（デフォルトOFF）がONの時だけ、
-            // 自動画質の開始直後は低めのvariantから始めて初回フレームを
-            // 早くする（再生開始3秒後に上限を外す）。上限無しだと
-            // 高ビットレートvariantの初回セグメント待ちが長くなる。
-            // 800kbpsまで下げた回は開始が悪化した（2.7秒→3.38秒）
-            // ため1.5Mbpsへ戻す。低すぎると開始直後のvariant切替が
-            // 増える分だけ逆効果になり得る。
-            // 直接取得では中継側の先読みキャッシュが使えず
-            // マスター→variant→初回セグメントが直列になるため、
-            // 解像度も開始直後だけ480pまでに絞って初回セグメント
-            // 自体を小さくする（実測: 解決0.63秒/準備完了1.55秒・直接）。
-            // ショート／Music（sponsorBlockEnabled=false）は短く、
-            // 画質が上がる前に終わるため解像度もビットレートも
-            // 絞らない。制限OFFでは最初から上限なし
-            if !Settings.startQualityCapEnabled
-                || !self.sponsorBlockEnabled
-                || (self.playbackStarted && !initial) {
-                item.preferredMaximumResolution = .zero
-                item.preferredPeakBitRate = 0
-            } else {
-                item.preferredMaximumResolution =
-                    CGSize(width: 854, height: 480)
-                item.preferredPeakBitRate = 1_500_000
-            }
+            item.preferredMaximumResolution = .zero
+            item.preferredPeakBitRate = 0
         }
     }
 
@@ -3329,10 +2204,11 @@ final class PlayerController: ObservableObject {
         let generation = loadGeneration
         loadTask?.cancel()
         loadTask = nil
+        gvsPoTokenBackfillTask?.cancel()
+        gvsPoTokenBackfillTask = nil
         prefetchTask?.cancel()
-        cancelCompositionBuild()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         seekResumeTask?.cancel()
         seekResumeTask = nil
         seekGeneration += 1
@@ -3340,7 +2216,6 @@ final class PlayerController: ObservableObject {
         pendingResumeTime = 0
         boosting = false
         boostWasPlaying = false
-        clearStandby()
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -3356,7 +2231,7 @@ final class PlayerController: ObservableObject {
         candidatesResolvedAt = nil
         lastLoaderStatus = ""
         lastLoaderStatusCandidateURL = nil
-        // ローカルファイルに開始画質制限・前動画の固定画質は
+        // ローカルファイルに前動画の固定画質は
         // 掛けない（ファイル自体の画質で再生する）
         selectedQualityHeight = nil
         chapters = []
@@ -3364,21 +2239,11 @@ final class PlayerController: ObservableObject {
         qualities = []
         // ローカルファイルにHDR候補は無い。前の動画のHDR状態が
         // 残るとトグルだけ出て切り替えても効かないため消す
-        hdrCandidates = []
-        sdrHighCandidates = []
-        sdrHighFailed = false
-        compositionActiveHeight = nil
         hdrAvailable = false
         hdrActiveHeight = nil
-        hdrFailed = false
         vp9Failed = false
-        avc1Failed = false
-        compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
-        extraStreamLoaders = []
-        compositionSourceAssets = []
-        hdrPlayheadBox = nil
         captionTracks = []
         selectedCaptionID = nil
         captionCues = []
@@ -3484,7 +2349,6 @@ final class PlayerController: ObservableObject {
         boostWasPlaying = false
         effectiveRate = rate
         wantsToPlay = false
-        hdrPlayheadBox?.wantsToPlay = false
         seekResumeTask?.cancel()
         seekResumeTask = nil
         player.pause()
@@ -3573,8 +2437,6 @@ final class PlayerController: ObservableObject {
         let generation = seekGeneration
         pendingSeekTarget = seconds
         pendingSeekStartedAt = Date()
-        // HDR先読み制限の基準をシーク先へ先に移す
-        hdrPlayheadBox?.value = seconds
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         let buffered = player.currentItem?.loadedTimeRanges.contains {
             let range = $0.timeRangeValue
@@ -3697,7 +2559,7 @@ final class PlayerController: ObservableObject {
     /// 高さ）。トラック情報が取れなければnil。候補種別だけでは
     /// 実際の再生経路と食い違うことがある: 補助デコーダ登録後は
     /// 従来HLS（絞り込み無しマスター）でもAVPlayerがVP9.2 HDR
-    /// variantを選び得るため、AV1合成・VP9 HLS候補が失敗して
+    /// variantを選び得るため、VP9 HLS候補が失敗して
     /// 従来HLSへ落ちても実際はVP9 PQ HDRで再生されている形が
     /// ある（統計で映像コーデックVP9・PQ HDRなのにHDR再生
     /// オフ（SDR経路）・VP9 HLS失敗と出た実機報告）
@@ -3730,15 +2592,13 @@ final class PlayerController: ObservableObject {
         return nil
     }
 
-    /// HDR再生状態を実際の映像トラックへ合わせる（HLS経路のみ。
-    /// 合成経路は候補側で確定しているため触らない）。
+    /// HDR再生状態を実際の映像トラックへ合わせる。
     /// 表示用だけなので、歯車メニュー／統計の表示中だけ
     /// 呼ぶ（再生中の定期確認はしない）。ABRでvariantが
     /// 切り替わっても、表示中は1秒ごとの呼び出しで追従する。
     /// トラック情報が取れない間は候補側の判定のままにする
     func refreshHDRActiveHeightWithActualTrack() {
-        guard currentStreamCandidate?.hdrHeight == nil,
-              !currentAudioOnly,
+        guard !currentAudioOnly,
               let info = actualVideoTrackInfo else { return }
         let height = info.isHDR
             ? (info.height
@@ -3807,7 +2667,7 @@ final class PlayerController: ObservableObject {
 
     /// 統計表示用の再生経路。解決元は候補生成時に保持した
     /// メタ情報を使い、直接／中継はattemptの指定だけでなく
-    /// VP9 HLS・AV1合成・HDR variant除外で強制的に
+    /// VP9 HLS・HDR variant除外で強制的に
     /// プロキシローダー経由になる場合も中継として出す。
     /// HLS中継でもセグメント自体はAVPlayerが直接取得する
     /// 現仕様のため、ここでの「中継」は既存の再生開始診断と
@@ -3849,13 +2709,6 @@ final class PlayerController: ObservableObject {
             format = Lf("VP9 HLS（%@）",
                         candidate.vp9HLSHDR == true
                             ? "HDR" : "SDR")
-        } else if candidate.isAVC1HLS {
-            format = "avc1 HLS（SDR）"
-        } else if let height = candidate.hdrHeight {
-            format = Lf("AV1合成（%@ %@p）",
-                        candidate.hdrLabel != nil
-                            ? "HDR" : "SDR",
-                        "\(height)")
         } else {
             switch candidate.streamKind {
             case .some(.hls):
@@ -3864,10 +2717,6 @@ final class PlayerController: ObservableObject {
                 format = L("プログレッシブ")
             case .some(.audioOnly):
                 format = L("音声のみ")
-            case .some(.av1Composition):
-                format = L("AV1合成")
-            case .some(.adaptive):
-                format = "adaptive"
             case nil:
                 format = candidate.audioOnlyFormat
                     ? L("音声のみ") : L("形式不明")
@@ -3875,22 +2724,15 @@ final class PlayerController: ObservableObject {
         }
         let proxied = currentAttemptProxied
             || candidate.isFilteredHLS
-            || candidate.hdrHeight != nil
             || excludesHDRVariants(candidate)
         return "\(source) → \(format)・"
             + (proxied ? L("中継") : L("直接"))
-            + (isBuildingComposition
-                ? "（" + L("構築中") + "）" : "")
     }
 
     /// 取得できる範囲の再生統計。表示中だけ1秒ごとに呼ばれる想定で、
     /// 常時監視はしない（負荷を増やさない）
     func playbackStats() -> [PlaybackStat] {
-        // 合成構築中は旧アイテムが残るため、その実トラックで
-        // 新候補のHDR状態を上書きしない
-        if !isBuildingComposition {
-            refreshHDRActiveHeightWithActualTrack()
-        }
+        refreshHDRActiveHeightWithActualTrack()
         var rows: [PlaybackStat] = []
         func add(_ label: String, _ value: String?) {
             if let value, !value.isEmpty {
@@ -3927,20 +2769,16 @@ final class PlayerController: ObservableObject {
         add(L("HDR表示対応"),
             AVPlayer.eligibleForHDRPlayback ? L("対応") : L("非対応"))
         // 起動時に登録した補助デコーダ込みのHWデコード対応。
-        // VP9 HDR候補が使えるか・AV1合成がHWで回っているかの
-        // 切り分け用。対応と出ても解像度・プロファイル次第で
-        // 実際にHWで再生されるとは限らない
+        // VP9 HDR候補が使えるかの切り分け用。対応と出ても
+        // 解像度・プロファイル次第で実際にHWで再生される
+        // とは限らない
         add(L("VP9 HWデコード"),
             VideoDecoderSupport.vp9HardwareSupported
-                ? L("対応") : L("非対応"))
-        add(L("AV1 HWデコード"),
-            VideoDecoderSupport.av1HardwareSupported
                 ? L("対応") : L("非対応"))
         // 候補種別ではなく実際の映像トラックでも判定する
         // （従来HLSがVP9 HDR variantを掴んでいる場合に
         // 「オフ（SDR経路）」と食い違わないように）
-        let actualTrack = isBuildingComposition
-            ? nil : actualVideoTrackInfo
+        let actualTrack = actualVideoTrackInfo
         let actualHDRHeight = actualTrack?.isHDR == true
             ? (actualTrack?.height ?? hdrActiveHeight) : nil
         add(L("HDR再生"),
@@ -3949,28 +2787,6 @@ final class PlayerController: ObservableObject {
             } ?? (hdrAvailable
                 ? (hdrEnabled ? L("オフ（SDR経路）") : L("オフ"))
                 : L("非対応動画")))
-        // 2160p等が1080p止まりになる時の切り分け用。
-        // 候補自体が無いのか、候補はあるが失敗して
-        // HLSへ落ちたのかを統計で見分けられるようにする
-        func candidateHeights(
-            _ candidates: [InnerTube.StreamCandidate],
-            failed: Bool) -> String {
-            let heights = candidates.compactMap { $0.hdrHeight }
-            guard !heights.isEmpty else { return L("なし") }
-            let text = heights.map { "\($0)p" }
-                .joined(separator: "/")
-            return failed ? text + L("（失敗）") : text
-        }
-        add(L("合成候補"),
-            // SDR候補一覧は1080p以下分も保持するように
-            // なったため、表示は従来通り1080p超だけ出す
-            "SDR " + candidateHeights(
-                sdrHighCandidates.filter {
-                    ($0.hdrHeight ?? 0) > 1080
-                },
-                failed: sdrHighFailed)
-            + " / HDR " + candidateHeights(hdrCandidates,
-                                           failed: hdrFailed))
         // VP9 HLS経路が実際に使われているか、失敗して
         // 従来HLSへ落ちたかを見分けるため
         add("VP9 HLS",
@@ -3984,19 +2800,10 @@ final class PlayerController: ObservableObject {
                     : (vp9Failed ? L("失敗")
                         : (vp9Candidate() != nil
                             ? L("候補あり") : nil))))
-        // 合成が失敗してSDRへ落ちた時、取得側で何が
-        // 起きたか（HTTP 403等）を統計で見分けられるように。
-        // HLSへ落ちた後はlastLoaderStatusが上書きされるため、
-        // 合成失敗時の理由・取得状態を優先して出す。
-        // 通常候補の失敗で次候補へ落ちた場合も、短縮済みの
-        // エラー診断があれば後ろに残す（次候補側のHTTP状態
-        // だけでは、なぜ落ちたか分からなくなるため）
-        // 合成とVP9 HLSの失敗理由は分けて並べる
-        // （片方で上書きされると、もう片方がなぜ
-        // 落ちたか統計で切り分けられなくなるため）
+        // VP9 HLSが失敗して通常HLSへ落ちた時、取得側で
+        // 何が起きたか（HTTP 403等）を統計で見分けられる
+        // ように、失敗理由・取得状態を優先して出す
         let failureStatuses = [
-            compositionFailureStatus.isEmpty
-                ? nil : L("合成") + ": " + compositionFailureStatus,
             vp9FailureStatus.isEmpty
                 ? nil : "VP9 HLS: " + vp9FailureStatus,
         ].compactMap { $0 }
@@ -4010,10 +2817,9 @@ final class PlayerController: ObservableObject {
                 : [fetchStatus, lastFailureDiagnostic]
                     .filter { !$0.isEmpty }
                     .joined(separator: " / "))
-        // 合成経路はgooglevideo取得にGVS PO Tokenが
-        // 付いていないと先頭約60秒分しか取れず403に
-        // なることがある（VM実測）。付与有無と設定を
-        // 統計で見分けられるようにする
+        // googlevideo取得にGVS PO Tokenが付いていないと
+        // 先頭約60秒分しか取れず403になることがある
+        // （VM実測）。付与有無と設定を統計で見分ける
         if currentFileURL != nil {
             add("PO Token", L("対象外（ローカル）"))
         } else {
@@ -4023,10 +2829,7 @@ final class PlayerController: ObservableObject {
                 + (Settings.poTokenEnabled
                     ? L("（設定オン）") : L("（設定オフ）")))
         }
-        // 合成構築中は旧アイテムの解像度・トラック・エラー情報を
-        // 新候補の統計として並べない
-        guard !isBuildingComposition,
-              let item = player.currentItem else { return rows }
+        guard let item = player.currentItem else { return rows }
         let size = item.presentationSize
         if size.width > 0, size.height > 0 {
             add(L("解像度"), "\(Int(size.width.rounded()))×"
@@ -4199,24 +3002,17 @@ final class PlayerController: ObservableObject {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
+        gvsPoTokenBackfillTask?.cancel()
+        gvsPoTokenBackfillTask = nil
         prefetchTask?.cancel()
-        compositionStallTask?.cancel()
-        compositionStallTask = nil
-        cancelCompositionBuild()
-        clearStandby()
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         candidates = []
-        hdrCandidates = []
-        sdrHighCandidates = []
-        sdrHighFailed = false
-        compositionActiveHeight = nil
         hdrAvailable = false
         hdrActiveHeight = nil
-        hdrFailed = false
         vp9Failed = false
-        avc1Failed = false
-        compositionFailureStatus = ""
         vp9FailureStatus = ""
         lastFailureDiagnostic = ""
         lastLoaderStatus = ""
@@ -4225,9 +3021,6 @@ final class PlayerController: ObservableObject {
         candidatesResolvedAt = nil
         boosting = false
         boostWasPlaying = false
-        extraStreamLoaders = []
-        compositionSourceAssets = []
-        hdrPlayheadBox = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
@@ -7510,42 +6303,6 @@ struct MiniPlayerView: View {
 
 /// 再生位置（秒）をメインスレッドからローダーのキューへ
 /// 渡すための箱。HDR先読み制限の判定に使う
-final class StreamPlayheadBox {
-    private let lock = NSLock()
-    private var stored: Double
-    private var storedWantsToPlay: Bool
-    init(initial: Double, wantsToPlay: Bool = false) {
-        stored = initial
-        storedWantsToPlay = wantsToPlay
-    }
-    var value: Double {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return stored
-        }
-        set {
-            lock.lock()
-            stored = newValue
-            lock.unlock()
-        }
-    }
-    /// 再生意図があるか。先読み制限で止めた取得が
-    /// 詰まった時に、一時停止中と区別して緩めるために使う
-    var wantsToPlay: Bool {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedWantsToPlay
-        }
-        set {
-            lock.lock()
-            storedWantsToPlay = newValue
-            lock.unlock()
-        }
-    }
-}
-
 /// googlevideo のメディア取得を URLSession 経由に差し替えるローダー。
 /// AVPlayer の直fetchは IP/UA の不一致で 403 になることがあるため、
 /// API と同じ経路・同じ UA で取得して AVPlayer に渡す。
@@ -7554,20 +6311,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     static let queue = DispatchQueue(label: "ytlite.stream-proxy")
     static let scheme = "ytproxy"
     var onStatus: ((String) -> Void)?
-    /// AVPlayerへ渡した累計バイト数。合成再生で位置だけ
-    /// 進んで取得が走っていない形（真っ暗・無音）の検知用
-    private let deliveredBytesLock = NSLock()
-    private var deliveredBytesValue: Int64 = 0
-    var deliveredBytes: Int64 {
-        deliveredBytesLock.lock()
-        defer { deliveredBytesLock.unlock() }
-        return deliveredBytesValue
-    }
-    fileprivate func addDeliveredBytes(_ count: Int) {
-        deliveredBytesLock.lock()
-        deliveredBytesValue += Int64(count)
-        deliveredBytesLock.unlock()
-    }
     var userAgent = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
     /// GVS用セッション束縛PO Token。googlevideo取得URLへ &pot= で付ける。
     var gvsPoToken: String?
@@ -7577,11 +6320,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 取得失敗にして、呼び出し側が従来候補へ落とす）
     enum HLSVariantSelection {
         case vp9(hdr: Bool, maxHeight: Int?)
-        case avc1(maxHeight: Int?)
 
         var maxHeight: Int? {
             switch self {
-            case .vp9(_, let maxHeight), .avc1(let maxHeight):
+            case .vp9(_, let maxHeight):
                 return maxHeight
             }
         }
@@ -7597,20 +6339,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// HLSのセグメントはカスタムスキームのままデータで
     /// 渡すとAVPlayerが「custom url not redirect」
     /// （CoreMediaErrorDomain -12881）で失敗するため、
-    /// セグメント要求はhttpsへリダイレクトして答える。
-    /// 合成・プログレッシブ・音声のみのメディア本体は
-    /// 従来通りローダーがデータを渡す（区切り取得・
-    /// 先読み制限のため）
+    /// セグメント要求はhttpsへリダイレクトして答える
     var isHLSProxy = false
-    /// 先読み制限（HDR用）。再生位置+この秒数を超える分は
-    /// 取得を止め、位置が進んだら範囲指定で再開する。
-    /// nilなら制限なし（通常のHLS・音声のみ等は従来通り）
-    var forwardBufferLimitSeconds: Double? = nil
-    /// 制限のバイト→秒換算に使うメディア実長（秒）
-    var mediaDurationSeconds: Double? = nil
-    var playheadBox: StreamPlayheadBox? = nil
-    /// 応答で判明したリソース全体長。次の範囲要求を
-    /// 開始前に先読み制限へ掛ける判定に使う（queue上のみ）
+    /// 応答で判明したリソース全体長（queue上のみ）
     var knownTotalLength: Int64? = nil
     /// 1回の取得で要求する最大バイト数。googlevideoの
     /// 範囲要求には時間換算で約60秒分の上限がある
@@ -7619,9 +6350,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 映像1080p60 HDRは44MB=約60秒分まで206・
     /// 45MBから403。末尾までの開いた要求も403）。
     /// 固定8MB区切りだと映像は約11秒分で通るのに
-    /// 音声は約490秒分になって403で失敗し、合成
-    /// アイテムが再生されずSDRへ落ちていた（HDRオン
-    /// でもSDR 720pになる実機報告）。全体長と実長が
+    /// 音声は約490秒分になって403で失敗していた。
+    /// 全体長と実長が
     /// 分かる取得は約25秒分に区切り、分からない取得は
     /// この上限以下に区切って、足りない分は完了後に
     /// 続きを取る。403が返ったら区切りを半分にして
@@ -7630,30 +6360,64 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 403時に区切りを下げていく下限
     static let minFetchChunkBytes: Int64 = 262_144
 
-    /// このローダーの取得区切り。全体長と実長が分かれば
-    /// 約25秒分（上限の約60秒に対して余裕を持たせる）、
-    /// 分からなければ固定上限
-    var fetchChunkLimit: Int64 {
-        guard let total = knownTotalLength, total > 0,
-              let duration = mediaDurationSeconds, duration > 0
-        else { return Self.fetchChunkBytes }
-        let bytes = Double(total) / duration * 25
-        return min(max(Int64(bytes), Self.minFetchChunkBytes),
-                   Self.fetchChunkBytes)
-    }
+    /// このローダーの取得区切り（固定上限。403で半減）
+    var fetchChunkLimit: Int64 { Self.fetchChunkBytes }
 
-    /// googlevideo URLへ pot= を付与する（既にある場合はそのまま）。
+    /// googlevideo URLへ pot= を付与する。既存のpot=が
+    /// ある場合は自前トークンへ置換する（サーバー付与分は
+    /// 束縛・鮮度が保証されず、残すと発行し直しても
+    /// 403が直らない形になるため）
     static func appendingPoToken(_ url: URL, token: String?) -> URL {
         guard let token, !token.isEmpty,
               url.host?.contains("googlevideo.com") == true,
               var components = URLComponents(url: url,
                                              resolvingAgainstBaseURL: false)
         else { return url }
-        var items = components.queryItems ?? []
-        guard !items.contains(where: { $0.name == "pot" }) else { return url }
+        var items = (components.queryItems ?? [])
+            .filter { $0.name != "pot" }
         items.append(URLQueryItem(name: "pot", value: token))
         components.queryItems = items
         return components.url ?? url
+    }
+
+    /// 再生開始後に発行できたGVS PO Tokenを後付けする。
+    /// 進行中リクエスト自体のURLは送信済みで変えられないが、
+    /// 区切り取得の続き・先読み失敗時の通常取得・次段先読み・
+    /// これからのセグメントリダイレクトではpot付きになる。
+    /// ローダーの状態は全てSelf.queue上で触る
+    func updateGvsPoToken(_ token: String) {
+        Self.queue.async { [weak self] in
+            guard let self,
+                  self.gvsPoToken == nil
+                    || self.gvsPoToken == token else { return }
+            self.gvsPoToken = token
+            for (id, var entry) in Self.pending
+            where entry.loader === self
+                    && entry.gvsPoToken == nil {
+                entry.gvsPoToken = token
+                entry.url = Self.appendingPoToken(
+                    entry.url, token: token)
+                Self.pending[id] = entry
+            }
+            for (id, var prefetch) in Self.prefetches
+            where prefetch.waiters.contains(
+                where: { $0.loader === self }) {
+                if prefetch.gvsPoToken == nil {
+                    prefetch.gvsPoToken = token
+                }
+                for index in prefetch.waiters.indices
+                where prefetch.waiters[index].loader === self
+                        && prefetch.waiters[index]
+                            .gvsPoToken == nil {
+                    prefetch.waiters[index].gvsPoToken = token
+                    prefetch.waiters[index].url =
+                        Self.appendingPoToken(
+                            prefetch.waiters[index].url,
+                            token: token)
+                }
+                Self.prefetches[id] = prefetch
+            }
+        }
     }
 
     /// 進行中リクエスト。プレイリストだけ書き換えのため全体を溜め、
@@ -7674,32 +6438,14 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         weak var loader: StreamProxyLoader?
         var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
         var mimeType: String?
-        /// 先読み制限用。要求開始時点のローダー設定を写す
-        let bufferLimitSeconds: Double?
-        let mediaDurationSeconds: Double?
-        let playheadBox: StreamPlayheadBox?
-        /// メディア本体の要求か。小さい要求（索引・
-        /// メタデータ）は制限に掛けると開始自体が詰まるため除く。
-        /// ただし閾値を大きくすると、AVPlayerが小さい範囲要求を
-        /// 繰り返す形で全体を読み切ってしまう（3000秒先まで
-        /// 読んだ実機報告）ため、メタデータ級の小ささに絞る
-        let isMediaDataRequest: Bool
         /// AVPlayerへ渡し終えた末尾のバイト位置
         var deliveredEndOffset: Int64
-        /// 要求範囲の末尾（排他）。末尾まで要求ならnil。
-        /// 先読み制限で止めた取得を範囲指定で再開する時に使う
+        /// 要求範囲の末尾（排他）。末尾まで要求ならnil
         let requestedEndOffset: Int64?
         /// リソース全体の長さ（応答で判明したら入る）
         var totalLength: Int64? = nil
         /// contentInformationを渡し済みか（再開時に二重に渡さない）
         var infoSent = false
-        /// 先読み制限で待機に入った時刻と、その時の再生位置。
-        /// 位置が進まないまま待機が続いたら詰まりとして緩める
-        var waitingSince: Date? = nil
-        var waitingPlayhead: Double = 0
-        /// 詰まり回避で再開した時に、ここまでの取得は
-        /// 上限を超えていても止めない（バイト位置）
-        var graceUntilOffset: Int64 = 0
         /// 今回取得する範囲の末尾（排他）。区切って取る場合の
         /// 続き判定に使う
         var fetchEndOffset: Int64? = nil
@@ -7714,10 +6460,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 進行中リクエストはタスクIDで引く。アクセスは全てSelf.queue上
     /// （resourceLoaderデリゲートもURLSessionデリゲートも同じキュー）
     private static var pending: [Int: Pending] = [:]
-    /// 先読み制限で止めている要求。再生位置が進んだら
-    /// 範囲指定で取得を再開する（queue上のみ）
-    private static var bufferWaiting: [Pending] = []
-
     // MARK: 再生開始の先読みキャッシュ
     //
     // HLS開始は「マスター→variantプレイリスト→初回セグメント」と
@@ -7737,10 +6479,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
     private struct Waiter {
         let loadingRequest: AVAssetResourceLoadingRequest
-        let url: URL
+        var url: URL
         let cacheKey: String
         let userAgent: String
-        let gvsPoToken: String?
+        var gvsPoToken: String?
         weak var loader: StreamProxyLoader?
     }
     private struct Prefetch {
@@ -7750,7 +6492,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         /// variantプレイリストの場合、初回セグメントも先読みするか
         let prefetchSegments: Bool
         let userAgent: String
-        let gvsPoToken: String?
+        var gvsPoToken: String?
         let task: URLSessionDataTask
         var data = Data()
         var mimeType: String?
@@ -7848,19 +6590,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         components?.scheme = "https"
         return components?.url
-    }
-
-    /// 先読み済み解決結果のマニフェストを温めておく（次動画の
-    /// 先読み解決後に呼ぶ）。マスター→variant→初回セグメントまで
-    /// 先読みキャッシュに入るので、タップ時の開始が往復分早くなる。
-    static func warmUp(url: URL, userAgent: String, gvsPoToken: String?) {
-        guard url.path.contains("manifest")
-                || url.pathExtension == "m3u8" else { return }
-        queue.async {
-            startPrefetch(url: url, isPlaylist: true,
-                          prefetchSegments: false,
-                          userAgent: userAgent, gvsPoToken: gvsPoToken)
-        }
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -7999,13 +6728,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             url: url, cacheKey: cacheKey,
             userAgent: userAgent, gvsPoToken: gvsPoToken, loader: loader,
             playlistData: nil, mimeType: nil,
-            bufferLimitSeconds: loader?.forwardBufferLimitSeconds,
-            mediaDurationSeconds: loader?.mediaDurationSeconds,
-            playheadBox: loader?.playheadBox,
-            isMediaDataRequest: dataRequest.map {
-                $0.requestsAllDataToEndOfResource
-                    || $0.requestedLength > 65_536
-            } ?? false,
             deliveredEndOffset: dataRequest?.requestedOffset ?? 0,
             requestedEndOffset: dataRequest.flatMap {
                 $0.requestsAllDataToEndOfResource
@@ -8016,111 +6738,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         entry.fetchEndOffset = fetchEndOffset
         entry.isChunkTruncated = isChunkTruncated
         entry.fetchChunkLimit = chunkLimit
-        // 開始位置自体が再生位置+上限より先の要求は、
-        // 取得を始めずに止めておく（小さい範囲要求の繰り返しで
-        // 全体を読み切る経路を塞ぐ）。全体長がまだ分からない
-        // 最初の要求は通し、応答で全体長を覚えて次から掛ける
-        if shouldWaitForBuffer(entry) {
-            entry.waitingSince = Date()
-            entry.waitingPlayhead = entry.playheadBox?.value ?? 0
-            bufferWaiting.append(entry)
-            task.cancel()
-            scheduleBufferResumeCheck()
-            return
-        }
         pending[task.taskIdentifier] = entry
         task.resume()
     }
 
-    // MARK: 先読み制限（HDR用、Self.queue上でのみ呼ぶ）
-    //
-    // HDRは映像+音声のプログレッシブ取得で、
-    // preferredForwardBufferDurationを指定しても
-    // 140秒先まで一気に読む実機報告があった。渡した
-    // バイト位置を全体長と実長から秒へ換算し（VBRのため
-    // 近似）、再生位置+上限を超えたら取得を止め、位置が
-    // 進んで余裕が戻ったら範囲指定で再開する。
-    // 以前はURLSessionTask.suspend()任せ＋1MB以上の要求だけ
-    // 対象だったが、それでは止まらず3000秒先まで読んだ
-    // 実機報告があったため、(1)対象をメタデータ級より大きい
-    // 要求全てに広げ、(2)開始位置が上限より先の要求は取得を
-    // 始めずに止め、(3)進行中の取得はsuspendではなく
-    // キャンセルして渡し済み位置から範囲再開する形にした。
-    // 換算材料が揃わない場合は制限せず従来通り流す
-    // （開始を止めない）。
-    // ただしバイト→秒換算は平均ビットレートによる近似で、
-    // 序盤のビットレートが高い動画では、実際に渡した映像の
-    // 末尾が換算値より手前になり得る。その場合、再生が
-    // バッファ末尾で止まっても換算上は上限超過のままで
-    // 再開条件（位置が進む）を満たせず、取得待ちと再生待ちが
-    // 向かい合って止まり続ける（HDRオン後しばらくして
-    // 動かなくなる実機報告）。再生意図があるのに位置が
-    // 進まない待機が続いたら詰まりとみなし、一定量だけ
-    // 上限を超えて取得を再開して回避する
-
-    private static var bufferResumeCheckScheduled = false
-
-    /// バイト位置を秒へ換算。判定できない場合はnil
-    private static func seconds(
-        ofOffset offset: Int64, in entry: Pending) -> Double? {
-        guard entry.isMediaDataRequest,
-              entry.bufferLimitSeconds != nil,
-              let duration = entry.mediaDurationSeconds,
-              duration > 0,
-              let total = entry.totalLength, total > 0
-        else { return nil }
-        return Double(offset) / (Double(total) / duration)
-    }
-
-    /// 渡し終えた末尾の秒位置。判定できない場合はnil
-    private static func deliveredSeconds(
-        _ entry: Pending) -> Double? {
-        seconds(ofOffset: entry.deliveredEndOffset, in: entry)
-    }
-
-    /// 終端近くの要求か。止めても得が無く、末尾の
-    /// メタデータ取得を止めると開始が詰まるため除く
-    private static func isNearEnd(_ entry: Pending) -> Bool {
-        guard let total = entry.totalLength, total > 0
-        else { return false }
-        let bytesPerSecond = Double(total)
-            / (entry.mediaDurationSeconds ?? 1)
-        let margin = max(Int64(bytesPerSecond * 2), 2_000_000)
-        return entry.deliveredEndOffset >= total - margin
-    }
-
-    /// この要求を取得開始前に止めておくべきか
-    private static func shouldWaitForBuffer(
-        _ entry: Pending) -> Bool {
-        guard entry.deliveredEndOffset >= entry.graceUntilOffset,
-              let limit = entry.bufferLimitSeconds,
-              let start = deliveredSeconds(entry),
-              !isNearEnd(entry)
-        else { return false }
-        let playhead = entry.playheadBox?.value ?? 0
-        return start > playhead + limit
-    }
-
-    /// 進行中の取得が上限を超えたらキャンセルして待機へ移す。
-    /// 渡し済み位置は覚えているので、再開時はそこから
-    /// 範囲指定で取り直す（未渡しの受信分だけ取り直しになる）
-    private static func pauseIfBeyondBufferLimit(taskID: Int) {
-        guard var entry = pending[taskID],
-              entry.deliveredEndOffset >= entry.graceUntilOffset,
-              let limit = entry.bufferLimitSeconds,
-              let delivered = deliveredSeconds(entry),
-              !isNearEnd(entry)
-        else { return }
-        let playhead = entry.playheadBox?.value ?? 0
-        guard delivered > playhead + limit else { return }
-        entry.waitingSince = Date()
-        entry.waitingPlayhead = playhead
-        pending[taskID] = nil
-        bufferWaiting.append(entry)
-        entry.task.cancel()
-        scheduleBufferResumeCheck()
-    }
-
+    /// 区切り取得の続きを渡し済み位置から範囲指定で取る
     /// 待機中の要求を渡し済み位置から範囲指定で再開する
     private static func restartFetch(_ entry: Pending) {
         var entry = entry
@@ -8162,83 +6784,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         entry.task = task
         pending[task.taskIdentifier] = entry
         task.resume()
-    }
-
-    private static func scheduleBufferResumeCheck() {
-        guard !bufferResumeCheckScheduled else { return }
-        bufferResumeCheckScheduled = true
-        queue.asyncAfter(deadline: .now() + 1) {
-            Self.bufferResumeCheckScheduled = false
-            var remaining: [Pending] = []
-            for var entry in Self.bufferWaiting {
-                if entry.loadingRequest.isCancelled {
-                    continue
-                }
-                // ローダーが解放された要求は再生側が既に
-                // 捨てている。止めたまま残さない
-                guard entry.loader != nil else {
-                    entry.loadingRequest.finishLoading(
-                        with: NSError(
-                            domain: "YTLiteStream",
-                            code: URLError.cancelled.rawValue,
-                            userInfo: nil))
-                    continue
-                }
-                let playhead = entry.playheadBox?.value ?? 0
-                // 上限より5秒手前まで戻ったら再開し、
-                // 止める・再開するの小刻みな繰り返しを避ける
-                let limit = entry.bufferLimitSeconds ?? 0
-                if let delivered = Self.deliveredSeconds(entry),
-                   delivered > playhead + limit - 5,
-                   !Self.isNearEnd(entry) {
-                    // 位置が進んでいる間は詰まりではない。
-                    // 詰まり判定の起点を今の位置へ移す
-                    if playhead > entry.waitingPlayhead + 0.5 {
-                        entry.waitingPlayhead = playhead
-                        entry.waitingSince = Date()
-                        remaining.append(entry)
-                        continue
-                    }
-                    // 再生意図があるのに位置が3秒進まない
-                    // 待機は、換算のずれによる詰まりとみなす。
-                    // 平均10秒分（1〜8MB）だけ上限を超えて
-                    // 取得し、再生が再開できるようにする。
-                    // 一時停止中は緩めない。回数に上限を置くと
-                    // 上限到達後に取得待ちのまま永久に止まる
-                    // ため上限は置かず、3秒進まない待機の
-                    // たびに一定量だけ緩める形で取得速度を抑える
-                    guard entry.playheadBox?.wantsToPlay == true,
-                          let since = entry.waitingSince,
-                          Date().timeIntervalSince(since) >= 3
-                    else {
-                        remaining.append(entry)
-                        continue
-                    }
-                    let bytesPerSecond: Double
-                    if let total = entry.totalLength, total > 0,
-                       let duration = entry.mediaDurationSeconds,
-                       duration > 0 {
-                        bytesPerSecond = Double(total) / duration
-                    } else {
-                        bytesPerSecond = 200_000
-                    }
-                    let grace = min(
-                        max(Int64(bytesPerSecond * 10), 1_000_000),
-                        8_000_000)
-                    entry.graceUntilOffset =
-                        entry.deliveredEndOffset + grace
-                    entry.waitingSince = nil
-                    Self.restartFetch(entry)
-                    continue
-                }
-                entry.waitingSince = nil
-                Self.restartFetch(entry)
-            }
-            Self.bufferWaiting = remaining
-            if !remaining.isEmpty {
-                Self.scheduleBufferResumeCheck()
-            }
-        }
     }
 
     /// キャッシュ済み全体データで要求範囲を満たせるか
@@ -8383,7 +6928,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     }
 
     /// HLSマスターから条件に合うvariantだけを残す。
-    /// VP9はHDR/SDR指定も合わせ、avc1はSDRだけを残す
+    /// VP9はHDR/SDR指定も合わせて残す
     /// （HDRオフ時のHDR variant除外とも競合しない）。
     /// 上限高さ以下のvariantがあれば上限超は外す
     /// （自動HDRで4320pを掴まないため）。上限以下が
@@ -8396,8 +6941,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             switch selection {
             case .vp9(let hdr, _):
                 return codecs.contains("vp09") && isHDR == hdr
-            case .avc1:
-                return codecs.contains("avc1") && !isHDR
             }
         }
     }
@@ -8700,10 +7243,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             // シーク先セグメントと帯域を取り合う）
             entry.task.cancel()
         }
-        // 先読み制限で止めている要求も捨てる
-        Self.bufferWaiting.removeAll {
-            $0.loadingRequest === loadingRequest
-        }
         for (id, var prefetch) in Self.prefetches
         where prefetch.waiters.contains(
             where: { $0.loadingRequest === loadingRequest }) {
@@ -8876,13 +7415,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             }
             if !payload.isEmpty {
                 dataRequest.respond(with: payload)
-                entry.loader?.addDeliveredBytes(payload.count)
             }
             // 再開位置は実際に受け取られた位置に合わせる
             entry.deliveredEndOffset = dataRequest.currentOffset
             Self.pending[dataTask.taskIdentifier] = entry
-            Self.pauseIfBeyondBufferLimit(
-                taskID: dataTask.taskIdentifier)
         } else {
             entry.deliveredEndOffset += Int64(data.count)
             Self.pending[dataTask.taskIdentifier] = entry
@@ -9002,7 +7538,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
         // 区切って取った分が終わっても要求範囲が残っていれば
-        // 続きを取る（先読み制限に掛かる場合は待機へ回す）。
+        // 続きを取る。
         // ここで完了させると、末尾まで要求されたメディアが
         // 最初の区切り分だけで終わり、再生が止まる
         let target = entry.requestedEndOffset ?? entry.totalLength
@@ -9013,16 +7549,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                   entry.deliveredEndOffset >= $0
               } ?? false))
         if needsMore, !entry.loadingRequest.isCancelled {
-            if Self.shouldWaitForBuffer(entry) {
-                var waiting = entry
-                waiting.waitingSince = Date()
-                waiting.waitingPlayhead =
-                    waiting.playheadBox?.value ?? 0
-                Self.bufferWaiting.append(waiting)
-                Self.scheduleBufferResumeCheck()
-            } else {
-                Self.restartFetch(entry)
-            }
+            Self.restartFetch(entry)
             return
         }
         entry.loadingRequest.finishLoading()

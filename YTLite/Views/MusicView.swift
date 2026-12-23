@@ -7392,12 +7392,16 @@ struct MusicAPI {
         return followed.items
     }
 
-    /// デバイスコードログイン時の「いいねした曲」試行。
-    /// TVHTML5＋BearerでMusic用browseId（FEmusic_liked_videos）
-    /// とプレイリスト形式（VLLM）を順に叩き、曲が拾えた
-    /// 方を返す。TV文脈がMusic用IDを受け付けるかは実機で
-    /// しか分からないため、失敗は無言で空にし、結果だけ
-    /// 診断（設定→診断）に残す
+    /// デバイスコードログイン時の「いいねした曲」取得。
+    /// TVHTML5＋Bearerでプレイリスト形式（VLLM）を先に叩き、
+    /// 本体リスト（playlistVideoListRenderer）の中だけを
+    /// 拾う。応答全体を走査すると、おすすめ等の別棚や
+    /// 別棚のcontinuation先まで混ざるため、抽出も続き
+    /// トークンも本体コンテナ内に限定する。VLLMで本体が
+    /// 特定できない場合だけMusic用browseId
+    /// （FEmusic_liked_videos）へ落とし、そちらも本体棚
+    /// だけを見る。失敗は無言で空にし、結果だけ診断
+    /// （設定→診断）に残す
     private func tvLikedItems() async -> [MusicItem] {
         guard OAuth.isLoggedIn, !Auth.hasCookieAuth else {
             // 対象外（Cookie経路が担当／未ログイン）も毎回
@@ -7411,21 +7415,28 @@ struct MusicAPI {
             return []
         }
         var lines: [String] = []
-        for browseID in ["FEmusic_liked_videos", "VLLM"] {
+        for browseID in ["VLLM", "FEmusic_liked_videos"] {
             do {
                 let json = try await InnerTubeData()
                     .tvBrowse(browseID: browseID)
-                let firstItems = Self.tvTrackItems(in: json)
+                let firstPage = Self.tvLikedPage(in: json)
                 let renderers = ITParse.rendererCounts(in: json)
                     .prefix(6)
                     .map { "\($0.key):\($0.value)" }
                     .joined(separator: ",")
-                if !firstItems.isEmpty {
+                if !firstPage.items.isEmpty {
                     // 詳細・シャッフル・ショートカット再生が
-                    // 初回ページ分だけにならないよう続きも取る
+                    // 初回ページ分だけにならないよう続きも取る。
+                    // 続きトークンも本体コンテナ内のものだけ
+                    // 使い、別棚の続きを辿らない
                     let followed = await followTrackContinuation(
                         firstJSON: json,
-                        extract: { Self.tvTrackItems(in: $0) }
+                        extract: {
+                            Self.tvLikedPage(in: $0).items
+                        },
+                        continuation: {
+                            Self.tvLikedPage(in: $0).continuation
+                        }
                     ) { token in
                         try? await InnerTubeData().tvBrowse(
                             browseID: browseID,
@@ -7433,6 +7444,8 @@ struct MusicAPI {
                     }
                     lines.append(
                         "\(browseID): items=\(followed.items.count)"
+                        + " first=\(firstPage.items.count)"
+                        + " scope=\(firstPage.scope)"
                         + " pages=\(followed.pages)"
                         + " exhausted=\(followed.exhausted)"
                         + " renderers=[\(renderers)]")
@@ -7442,7 +7455,17 @@ struct MusicAPI {
                 }
                 lines.append(
                     "\(browseID): items=0"
+                    + " scope=\(firstPage.scope)"
+                    + " contents=\(firstPage.contentsCount)"
                     + " renderers=[\(renderers)]")
+                if firstPage.found,
+                   firstPage.contentsCount == 0 {
+                    // 本体リスト自体が空なら本当に0件。
+                    // 別経路のおすすめ等で埋めない
+                    Settings.musicLikedDebug =
+                        lines.joined(separator: "\n")
+                    return []
+                }
             } catch {
                 lines.append(
                     "\(browseID): error="
@@ -7453,25 +7476,437 @@ struct MusicAPI {
         return []
     }
 
-    /// TV文脈応答から曲を拾う。Music形式（listItem）が
-    /// 返ればそれを、TV形式（tileRenderer等）なら
-    /// ITParseの動画収集をMusicItemへ変換する。
-    /// プレイリストでは通常動画を混ぜないため、
-    /// allowVideoFallback=falseでMusic形式だけを拾う
-    private static func tvTrackItems(
-        in json: [String: Any],
-        allowVideoFallback: Bool = true) -> [MusicItem] {
-        let musicItems = trackItems(in: json)
-        if !musicItems.isEmpty || !allowVideoFallback {
-            return musicItems
+    /// TV文脈「いいねした曲」1ページ分の抽出結果。
+    /// foundは本体コンテナを特定できたか、contentsCountは
+    /// その直下要素数（0件と抽出失敗の区別に使う）
+    private struct TVLikedPage {
+        var items: [MusicItem] = []
+        var continuation: String?
+        var scope = "none"
+        var contentsCount = 0
+        var found = false
+    }
+
+    /// TV文脈応答から「いいねした曲」本体だけを拾う。
+    /// 応答全体の動画走査はしない（おすすめ等の別棚が
+    /// 混ざるため）。本体は次の順で特定する:
+    /// ①playlistVideoListRenderer／同Continuation
+    /// ②continuation応答のappend先／continuationContents
+    /// ③musicPlaylistShelfRenderer
+    /// ④TV棚（shelfRenderer）のうち、いいね棚らしいもの
+    /// ⑤Music形式の本体棚
+    /// TV形式の曲はtileRendererで返るため、Music形式
+    /// だけに絞ると全部消える。本体コンテナ直下のtileは
+    /// 動画として拾う
+    private static func tvLikedPage(
+        in json: [String: Any]) -> TVLikedPage {
+        for key in ["playlistVideoListRenderer",
+                    "playlistVideoListContinuation"] {
+            if let container = findRenderer(key, in: json) {
+                let contents =
+                    container["contents"] as? [Any] ?? []
+                return TVLikedPage(
+                    items: tvScopedTrackItems(contents),
+                    continuation: tvScopedContinuation(
+                        container: container,
+                        contents: contents),
+                    scope: key,
+                    contentsCount: contents.count,
+                    found: true)
+            }
         }
-        return ITParse.videos(in: json).map { video in
-            MusicItem(id: video.id, title: video.title,
-                      subtitle: video.channelTitle,
-                      thumbnailURL: video.thumbnailURL,
-                      videoID: video.id, browseID: nil,
-                      durationText: video.durationText)
+        if let action = findRenderer(
+            "appendContinuationItemsAction", in: json),
+           let contents =
+               action["continuationItems"] as? [Any] {
+            return TVLikedPage(
+                items: tvScopedTrackItems(contents),
+                continuation: tvScopedContinuation(
+                    container: action, contents: contents),
+                scope: "appendContinuationItemsAction",
+                contentsCount: contents.count,
+                found: true)
         }
+        if let continuationContents = findRenderer(
+            "continuationContents", in: json) {
+            let preferred = [
+                "playlistVideoListContinuation",
+                "sectionListContinuation",
+                "musicPlaylistShelfContinuation",
+                "shelfContinuation",
+            ]
+            let keys = preferred.filter {
+                continuationContents[$0] != nil
+            } + continuationContents.keys.sorted().filter {
+                !preferred.contains($0)
+            }
+            for key in keys {
+                guard let container =
+                        continuationContents[key]
+                            as? [String: Any],
+                      let contents =
+                        (container["contents"] as? [Any])
+                            ?? (container["items"] as? [Any])
+                else { continue }
+                return TVLikedPage(
+                    items: tvScopedTrackItems(contents),
+                    continuation: tvScopedContinuation(
+                        container: container,
+                        contents: contents),
+                    scope: key,
+                    contentsCount: contents.count,
+                    found: true)
+            }
+        }
+        if let shelf = findRenderer(
+            "musicPlaylistShelfRenderer", in: json),
+           let contents = shelf["contents"] as? [Any] {
+            return TVLikedPage(
+                items: tvScopedTrackItems(contents),
+                continuation: tvScopedContinuation(
+                    container: shelf, contents: contents),
+                scope: "musicPlaylistShelfRenderer",
+                contentsCount: contents.count,
+                found: true)
+        }
+        if let shelfPage = tvShelfLikedPage(in: json) {
+            return shelfPage
+        }
+        if let contents = mainShelfContents(in: json) {
+            return TVLikedPage(
+                items: tvScopedTrackItems(contents),
+                continuation: tvScopedContinuation(
+                    container: [:], contents: contents),
+                scope: "musicShelf",
+                contentsCount: contents.count,
+                found: true)
+        }
+        return TVLikedPage()
+    }
+
+    /// 本体コンテナ直下の要素だけから曲を拾う。要素が
+    /// ラッパー形式でも、その要素内の先頭1件だけを取る
+    /// （棚ごと入った要素から別棚分まで広げない）
+    private static func tvScopedTrackItems(
+        _ contents: [Any]) -> [MusicItem] {
+        var items: [MusicItem] = []
+        var seen = Set<String>()
+        for element in contents {
+            guard let dict = element as? [String: Any]
+            else { continue }
+            var item = listItem(dict) ?? twoRowItem(dict)
+            if item?.videoID == nil {
+                item = nil
+            }
+            if item == nil,
+               let video = ITParse.videos(in: dict).first {
+                item = MusicItem(
+                    id: video.id, title: video.title,
+                    subtitle: video.channelTitle,
+                    thumbnailURL: video.thumbnailURL,
+                    videoID: video.id, browseID: nil,
+                    durationText: video.durationText,
+                    playlistSetVideoID:
+                        video.playlistSetVideoID)
+            }
+            if item == nil {
+                item = tvTileItem(in: dict)
+            }
+            guard let item, item.videoID != nil,
+                  seen.insert(item.id).inserted
+            else { continue }
+            items.append(item)
+        }
+        return items
+    }
+
+    /// tileRendererから曲を拾う受け皿。contentIdが動画ID
+    /// 形式でない応答でも、タイトル等のwatchEndpointから
+    /// 動画IDを取る（本体直下のtileだけが対象）
+    private static func tvTileItem(
+        in dict: [String: Any]) -> MusicItem? {
+        guard let tile = findRenderer(
+            "tileRenderer", in: dict) else { return nil }
+        let contentType =
+            tile["contentType"] as? String ?? ""
+        guard contentType.isEmpty
+                || contentType.contains("VIDEO")
+        else { return nil }
+        var videoID = tile["contentId"] as? String
+        if videoID?.count != 11 {
+            videoID = nil
+            walk(tile) { inner in
+                guard videoID == nil,
+                      let watch = inner["watchEndpoint"]
+                          as? [String: Any],
+                      let id = watch["videoId"] as? String,
+                      id.count == 11 else { return }
+                videoID = id
+            }
+        }
+        guard let videoID else { return nil }
+        var metadata: [String: Any]?
+        if let outer = tile["metadata"] as? [String: Any] {
+            metadata = outer["tileMetadataRenderer"]
+                as? [String: Any]
+        }
+        let title = text(metadata?["title"])
+            ?? text(tile["title"]) ?? ""
+        guard !title.isEmpty else { return nil }
+        var subtitle = ""
+        if let lines = metadata?["lines"] as? [Any],
+           let first = lines.first as? [String: Any],
+           let line = first["lineRenderer"]
+               as? [String: Any],
+           let lineItems = line["items"] as? [Any] {
+            for lineItem in lineItems {
+                guard let itemDict =
+                        lineItem as? [String: Any],
+                      let renderer =
+                        itemDict["lineItemRenderer"]
+                            as? [String: Any],
+                      let value = text(renderer["text"])
+                else { continue }
+                subtitle = value
+                break
+            }
+        }
+        var header: [String: Any] = [:]
+        if let outer = tile["header"] as? [String: Any] {
+            header = outer["tileHeaderRenderer"]
+                as? [String: Any] ?? outer
+        }
+        var duration: String?
+        walk(header) { inner in
+            guard duration == nil,
+                  let overlay =
+                    inner["thumbnailOverlayTimeStatusRenderer"]
+                        as? [String: Any]
+            else { return }
+            duration = text(overlay["text"])
+        }
+        return MusicItem(
+            id: videoID, title: title, subtitle: subtitle,
+            thumbnailURL: thumbnailURL(in: header),
+            videoID: videoID, browseID: nil,
+            durationText: duration,
+            playlistSetVideoID: setVideoID(in: tile))
+    }
+
+    /// 本体コンテナ／その直下要素にあるcontinuation
+    /// トークンだけを拾う。応答全体から最後／最初の
+    /// トークンを拾うと別棚の続きを辿ってしまう
+    private static func tvScopedContinuation(
+        container: [String: Any],
+        contents: [Any]) -> String? {
+        func token(in dict: [String: Any]) -> String? {
+            if let item = dict["continuationItemRenderer"]
+                    as? [String: Any],
+               let endpoint = item["continuationEndpoint"]
+                    as? [String: Any],
+               let command = endpoint["continuationCommand"]
+                    as? [String: Any],
+               let token = command["token"] as? String,
+               !token.isEmpty {
+                return token
+            }
+            for key in ["nextContinuationData",
+                        "reloadContinuationData"] {
+                if let data = dict[key] as? [String: Any],
+                   let token = data["continuation"]
+                       as? String,
+                   !token.isEmpty {
+                    return token
+                }
+            }
+            if let command = dict["continuationCommand"]
+                    as? [String: Any],
+               let token = command["token"] as? String,
+               !token.isEmpty {
+                return token
+            }
+            return nil
+        }
+        if let continuations =
+                container["continuations"] as? [Any] {
+            for entry in continuations {
+                if let dict = entry as? [String: Any],
+                   let token = token(in: dict) {
+                    return token
+                }
+            }
+        }
+        if let token = token(in: container) {
+            return token
+        }
+        for element in contents {
+            if let dict = element as? [String: Any],
+               let token = token(in: dict) {
+                return token
+            }
+        }
+        return nil
+    }
+
+    /// TV棚（sectionList内のshelfRenderer）から、いいね
+    /// した曲の本体棚だけを選ぶ。見出し・遷移先が
+    /// いいね棚らしい棚を優先し、無ければ曲が取れる
+    /// 最初の棚を使う。おすすめ等の後続棚は拾わない
+    private static func tvShelfLikedPage(
+        in json: [String: Any]) -> TVLikedPage? {
+        guard let sections = sectionListContents(in: json)
+        else { return nil }
+        var best: (score: Int, page: TVLikedPage)?
+        var candidateCount = 0
+        for section in sections {
+            guard let sectionDict =
+                    section as? [String: Any],
+                  let shelf = sectionDict["shelfRenderer"]
+                      as? [String: Any]
+            else { continue }
+            let content =
+                shelf["content"] as? [String: Any] ?? [:]
+            var list: [String: Any]?
+            var contents: [Any]?
+            for key in ["verticalListRenderer",
+                        "gridRenderer",
+                        "horizontalListRenderer",
+                        "listRenderer"] {
+                guard let candidate =
+                        content[key] as? [String: Any],
+                      let items =
+                        (candidate["items"] as? [Any])
+                            ?? (candidate["contents"]
+                                as? [Any])
+                else { continue }
+                list = candidate
+                contents = items
+                break
+            }
+            if contents == nil,
+               let direct = shelf["contents"] as? [Any] {
+                contents = direct
+                list = shelf
+            }
+            guard let contents else { continue }
+            candidateCount += 1
+            let items = tvScopedTrackItems(contents)
+            var score = items.isEmpty ? 0 : 10
+            let headerText = tvShelfHeaderText(shelf)
+                .lowercased()
+            if ["いいね", "高評価", "liked"]
+                .contains(where: {
+                    headerText.contains($0)
+                }) {
+                score += 100
+            }
+            if tvShelfEndpointIsLiked(shelf) {
+                score += 100
+            }
+            let page = TVLikedPage(
+                items: items,
+                continuation: tvScopedContinuation(
+                    container: list ?? shelf,
+                    contents: contents)
+                    ?? tvScopedContinuation(
+                        container: shelf, contents: []),
+                scope: "shelfRenderer",
+                contentsCount: contents.count,
+                found: true)
+            if let current = best {
+                if score > current.score {
+                    best = (score, page)
+                }
+            } else {
+                best = (score, page)
+            }
+        }
+        guard let best else { return nil }
+        // 曲が取れず、いいね棚とも特定できない棚が
+        // 複数ある場合は本体と断定しない（別棚を
+        // 本体として空／混入させない）
+        if best.page.items.isEmpty, best.score < 100,
+           candidateCount > 1 {
+            return nil
+        }
+        return best.page
+    }
+
+    private static func tvShelfHeaderText(
+        _ shelf: [String: Any]) -> String {
+        var parts: [String] = []
+        for key in ["headerRenderer", "header", "title"] {
+            walk(shelf[key]) { dict in
+                if let value = text(dict["title"])
+                    ?? text(dict["text"])
+                    ?? text(dict["simpleText"]) {
+                    parts.append(value)
+                }
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func tvShelfEndpointIsLiked(
+        _ shelf: [String: Any]) -> Bool {
+        for key in ["endpoint", "navigationEndpoint",
+                    "headerRenderer", "header"] {
+            var found = false
+            walk(shelf[key]) { dict in
+                guard let browse = dict["browseEndpoint"]
+                        as? [String: Any],
+                      let id = browse["browseId"]
+                          as? String,
+                      id == "VLLM"
+                        || id == "FEmusic_liked_videos"
+                else { return }
+                found = true
+            }
+            if found { return true }
+        }
+        return false
+    }
+
+    /// 指定キーのrenderer辞書を、既知の本体経路を優先
+    /// して決定的に探す（辞書の走査順に依存しない）
+    private static func findRenderer(
+        _ key: String, in node: Any?) -> [String: Any]? {
+        if let dict = node as? [String: Any] {
+            if let found = dict[key] as? [String: Any] {
+                return found
+            }
+            let preferred = [
+                "contents", "content", "tvBrowseRenderer",
+                "tvSurfaceContentRenderer",
+                "twoColumnRenderer", "rightColumn",
+                "continuationContents",
+                "onResponseReceivedActions",
+                "appendContinuationItemsAction",
+                "sectionListRenderer", "tabs",
+                "tabRenderer", "leftColumn",
+            ]
+            for childKey in preferred {
+                if let found = findRenderer(
+                    key, in: dict[childKey]) {
+                    return found
+                }
+            }
+            for childKey in dict.keys.sorted()
+            where !preferred.contains(childKey) {
+                if let found = findRenderer(
+                    key, in: dict[childKey]) {
+                    return found
+                }
+            }
+        } else if let array = node as? [Any] {
+            for element in array {
+                if let found = findRenderer(
+                    key, in: element) {
+                    return found
+                }
+            }
+        }
+        return nil
     }
 
     /// デバイスコードログイン時の「登録アーティスト」取得。
@@ -7724,11 +8159,16 @@ struct MusicAPI {
     /// 渡し、続きはfetchで取る。上限20ページ、ID重複は
     /// 除去。トークン繰り返し・新規0件・取得失敗で
     /// 打ち切り、取得済み分を返す。exhaustedは続きが
-    /// 残っていない場合だけtrue（空判定に使う）
+    /// 残っていない場合だけtrue（空判定に使う）。
+    /// continuationを渡した場合はその抽出だけを使い、
+    /// nilでも全体走査へ落とさない（TVいいねした曲で
+    /// 別棚の続きを辿らないため）
     private func followTrackContinuation(
         firstJSON: [String: Any],
         maxPages: Int = 20,
         extract: ([String: Any]) -> [MusicItem],
+        continuation:
+            (([String: Any]) -> String?)? = nil,
         fetch: (String) async -> [String: Any]?
     ) async -> (items: [MusicItem], pages: Int,
                 exhausted: Bool) {
@@ -7743,12 +8183,18 @@ struct MusicAPI {
             }
             return added
         }
+        func nextToken(_ json: [String: Any]) -> String? {
+            if let continuation {
+                return continuation(json)
+            }
+            return Self.trackContinuation(in: json)
+        }
         _ = merge(extract(firstJSON))
         var pages = 1
         var json = firstJSON
         var seenTokens = Set<String>()
         while pages < maxPages {
-            guard let token = Self.trackContinuation(in: json)
+            guard let token = nextToken(json)
             else { return (items, pages, true) }
             guard seenTokens.insert(token).inserted else {
                 return (items, pages, false)
@@ -7765,8 +8211,7 @@ struct MusicAPI {
                 return (items, pages, false)
             }
         }
-        return (items, pages,
-                Self.trackContinuation(in: json) == nil)
+        return (items, pages, nextToken(json) == nil)
     }
 
     /// 曲一覧のcontinuationトークン。本体の棚がある応答

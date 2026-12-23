@@ -8,9 +8,6 @@ struct RootView: View {
     /// ショートカット（App Intents）からの操作の受け口
     @ObservedObject private var shortcutCenter =
         MusicShortcutCenter.shared
-    /// bot判定後に他候補を試すかの確認（通常・ショート・Music共通）
-    @ObservedObject private var botConfirmation =
-        BotFallbackConfirmationCenter.shared
     @State private var selectedTab = 0
     @State private var previousTab = 0
     @State private var showCreateSheet = false
@@ -1176,22 +1173,6 @@ struct RootView: View {
                 .ytSheetBackground()
                 .presentationDetents([.height(280)])
                 .presentationDragIndicator(.visible)
-        }
-        // bot判定後の他候補試行の確認。解決側は回答まで待つ。
-        // setterは無視する（ボタン操作で中心側が閉じるため。
-        // 自動dismissで「試さない」として二重に解決しない）
-        .alert(LK("bot判定されました"), isPresented: Binding(
-            get: { botConfirmation.isPresented },
-            set: { _ in }
-        )) {
-            Button(L("試す")) {
-                botConfirmation.resolve(approved: true)
-            }
-            Button(L("試さない"), role: .cancel) {
-                botConfirmation.resolve(approved: false)
-            }
-        } message: {
-            Text(verbatim: L("他の候補もほぼ失敗する可能性が高く、試すと判定が悪化する場合があります。他の候補を試しますか？"))
         }
     }
 }

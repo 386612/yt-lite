@@ -43,15 +43,10 @@ enum VideoDecoderSupport {
 
     // 登録後に確認した結果を保持する（統計表示や候補選択の
     // たびに問い合わせ直さない。対応可否は起動中に
-    // 変わらない）。AV1側は統計表示だけでなく、非対応
-    // 端末でAV1合成候補を外す判定にも使う
+    // 変わらない）
     static let vp9HardwareSupported: Bool = {
         registerSupplementalDecoders()
         return VTIsHardwareDecodeSupported(vp9Codec)
-    }()
-    static let av1HardwareSupported: Bool = {
-        registerSupplementalDecoders()
-        return VTIsHardwareDecodeSupported(av1Codec)
     }()
 }
 
