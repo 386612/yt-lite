@@ -930,6 +930,42 @@ final class AvatarStore: ObservableObject {
         if changed { schedulePersist() }
     }
 
+    /// 既に分かっている動画→チャンネル対応を種付けする。
+    /// チャンネルホームの棚など、取得済み応答に含まれる
+    /// 対応を流用し、後からカード表示で解決し直す
+    /// （oEmbed＋resolve_url）のを止める
+    func seedVideoChannels(
+        _ items: [(videoID: String, channelID: String,
+                   channelTitle: String)]
+    ) {
+        var changed = false
+        for item in items
+        where ITParse.isValidChannelID(item.channelID)
+            && !item.videoID.isEmpty {
+            if channelIDByVideo[item.videoID] != item.channelID {
+                trimVideoMapsForInsert(item.videoID)
+                channelIDByVideo[item.videoID] = item.channelID
+                changed = true
+            }
+            if !item.channelTitle.isEmpty,
+               channelTitleByVideo[item.videoID]
+                   != item.channelTitle {
+                trimVideoMapsForInsert(item.videoID)
+                channelTitleByVideo[item.videoID] =
+                    item.channelTitle
+                changed = true
+            }
+            touchVideo(item.videoID)
+            failedVideosAt.removeValue(forKey: item.videoID)
+            let waiters = videoWaiters
+                .removeValue(forKey: item.videoID) ?? []
+            for waiter in waiters {
+                waiter.resume(returning: item.channelID)
+            }
+        }
+        if changed { schedulePersist() }
+    }
+
     /// カード用: channelIDが空なら動画IDから解決してアバターまで取る
     func request(videoID: String, channelID: String) {
         Task { _ = await resolveChannel(videoID: videoID, channelID: channelID) }
@@ -997,7 +1033,8 @@ final class AvatarStore: ObservableObject {
             activeVideoCount += 1
             let startGeneration = generation
             Task {
-                let info = await api.channelInfo(forVideo: videoID)
+                let (info, failure) =
+                    await api.channelInfoDetailed(forVideo: videoID)
                 activeVideoCount -= 1
                 // clearAllを挟んだら結果を書き戻さない。
                 // 待ち手はclearAll側で起こし済みで、消去後に
@@ -1021,7 +1058,10 @@ final class AvatarStore: ObservableObject {
                         }
                         failedVideosAt[videoID] = Date()
                         recordAvatarFailure(
-                            "動画→チャンネル解決失敗")
+                            "動画→チャンネル解決失敗"
+                            + "（\(videoID)"
+                            + (failure.map { "、\($0)" } ?? "")
+                            + "）")
                     }
                     let waiters = videoWaiters
                         .removeValue(forKey: videoID) ?? []

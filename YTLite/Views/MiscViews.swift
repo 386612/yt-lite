@@ -422,9 +422,13 @@ struct SubscriptionsView: View {
                 }
             ScrollViewReader { proxy in
             ScrollView {
+                // アンカーはLazyVStackの外に置く。内側だと
+                // 画面外判定で位置更新が止まり、ヘッダーが
+                // 畳まなくなることがある
+                VStack(spacing: 0) {
+                CollapsingHeaderAnchor(state: headerState)
+                    .id("subs-top")
                 LazyVStack(spacing: 6) {
-                    CollapsingHeaderAnchor(state: headerState)
-                        .id("subs-top")
                     if selectedFilter == "ライブ" && isLiveSweeping {
                         HStack(spacing: 8) {
                             ProgressView()
@@ -496,7 +500,9 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 12)
                     }
                 }
+                .padding(.top, 6)
                 .padding(.bottom, 16 + tabBarBottomInset)
+                }
             }
             .collapsingHeaderScroll(headerState)
             .refreshable { await load(forceRefresh: true) }

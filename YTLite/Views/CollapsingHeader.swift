@@ -77,13 +77,18 @@ final class CollapsingHeaderState: ObservableObject {
     }
 
     func updateOffset(_ raw: CGFloat) {
+        // アンカー位置はヘッダーが畳んだ分だけ下へずれて
+        // 見える（スクロール領域の上端が上がるため）。
+        // その分を引かないと畳み量がスクロール量の半分に
+        // なり、一覧と繋がって見えない
+        let effective = raw - collapse
         // 畳みに効く範囲へ丸め、実質変わらない時は
         // 状態を更新しない。畳み切った後のスクロールと
         // プル中はここで止まり、画面全体の再計算が
         // 毎フレーム走らなくなる
         let clamped = height > 0
-            ? min(max(raw, -height), 0)
-            : raw
+            ? min(max(effective, -height), 0)
+            : effective
         // 両端（完全表示・完全畳み）は誤差なく合わせる
         if abs(clamped - offset) > 0.5
             || clamped == 0

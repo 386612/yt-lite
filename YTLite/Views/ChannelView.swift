@@ -13,6 +13,8 @@ struct ChannelView: View {
     @State private var selectedTab: ChannelTab = .videos
     @State private var videos: [VideoItem] = []
     @State private var playlists: [PlaylistItem] = []
+    /// ホームタブのセクション棚（取れない場合は動画一覧表示）
+    @State private var sections: [ChannelHomeSection] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var isSubscribed = false
@@ -37,6 +39,7 @@ struct ChannelView: View {
     private struct TabCache {
         var videos: [VideoItem] = []
         var playlists: [PlaylistItem] = []
+        var sections: [ChannelHomeSection] = []
         var continuation: String?
         var playlistContinuations: [String] = []
         var seenContinuationTokens: Set<String> = []
@@ -184,7 +187,8 @@ struct ChannelView: View {
                 .overlay {
                     CachedImage(url: channel.bannerURL)
                 }
-                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 12)
 
             HStack(alignment: .top, spacing: 14) {
                 AvatarView(url: channel.avatarURL, size: 72)
@@ -278,6 +282,8 @@ struct ChannelView: View {
             ProgressView().tint(YTColor.primaryText)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 40)
+        } else if selectedTab == .home && !sections.isEmpty {
+            homeSections
         } else if selectedTab == .playlists {
             if playlists.isEmpty {
                 if playlistContinuations.isEmpty {
@@ -403,6 +409,162 @@ struct ChannelView: View {
         }
     }
 
+    /// ホームタブのセクション棚。公式と同じく、棚ごとに
+    /// 横スクロールで並べる
+    private var homeSections: some View {
+        LazyVStack(alignment: .leading, spacing: 24) {
+            ForEach(sections) { section in
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(section.title)
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                        .padding(.horizontal, 12)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(section.videos) { video in
+                                homeVideoCard(video)
+                            }
+                            ForEach(section.shorts) { short in
+                                homeShortCard(short)
+                            }
+                            ForEach(section.channels) { item in
+                                homeChannelCard(item)
+                            }
+                            ForEach(section.playlists) { playlist in
+                                homePlaylistCard(playlist)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                }
+                .onAppear {
+                    if section.id == sections.last?.id {
+                        Task { await loadMore() }
+                    }
+                }
+            }
+            if isLoadingMore {
+                ProgressView().tint(YTColor.primaryText)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 16 + tabBarBottomInset)
+    }
+
+    private func homeVideoCard(_ video: VideoItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack {
+                Rectangle().fill(YTColor.placeholder)
+                CachedImage(url: video.thumbnailURL, maxPixelSize: 640)
+            }
+            .frame(width: 240, height: 135)
+            .clipped()
+            .cornerRadius(10)
+            Text(video.title)
+                .font(.footnote.bold())
+                .foregroundColor(YTColor.primaryText)
+                .lineLimit(2)
+                .frame(width: 240, alignment: .leading)
+            if let views = Format.normalizeViewCountText(
+                video.viewCountText) {
+                Text(views)
+                    .font(.caption2)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { session.open(video) }
+    }
+
+    private func homeShortCard(_ short: VideoItem) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .overlay {
+                    CachedImage(url: short.thumbnailURL,
+                                maxPixelSize: 640)
+                }
+            if let views = Format.normalizeViewCountText(
+                short.viewCountText) {
+                Text(views)
+                    .font(.caption2.bold())
+                    .foregroundColor(YTColor.primaryText)
+                    .shadow(color: .black, radius: 2)
+                    .padding(6)
+            }
+        }
+        .frame(width: 110, height: 196)
+        .clipped()
+        .cornerRadius(10)
+        .contentShape(Rectangle())
+        .onTapGesture { session.open(short) }
+    }
+
+    private func homeChannelCard(_ item: ChannelItem) -> some View {
+        VStack(spacing: 6) {
+            AvatarView(url: item.avatarURL, size: 72)
+            Text(item.title)
+                .font(.caption.bold())
+                .foregroundColor(YTColor.primaryText)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .frame(width: 96)
+            if let subs = Format.normalizeCountText(
+                item.subscriberText) {
+                Text(subs)
+                    .font(.caption2)
+                    .foregroundColor(YTColor.secondaryText)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: 96)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if item.id != channelID {
+                path.append(.channel(item.id))
+            }
+        }
+    }
+
+    private func homePlaylistCard(_ playlist: PlaylistItem) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottomTrailing) {
+                ZStack {
+                    Rectangle().fill(YTColor.placeholder)
+                    CachedImage(url: playlist.thumbnailURL,
+                                maxPixelSize: 480)
+                }
+                .frame(width: 200, height: 113)
+                .clipped()
+                .cornerRadius(10)
+                Image(systemName: "list.bullet.rectangle.fill")
+                    .foregroundColor(YTColor.primaryText)
+                    .font(.footnote)
+                    .padding(5)
+                    .background(Color.black.opacity(0.7))
+                    .cornerRadius(4)
+                    .padding(4)
+            }
+            Text(playlist.title)
+                .font(.footnote.bold())
+                .foregroundColor(YTColor.primaryText)
+                .lineLimit(2)
+                .frame(width: 200, alignment: .leading)
+            if let count = playlist.videoCountText {
+                Text(count)
+                    .font(.caption2)
+                    .foregroundColor(YTColor.secondaryText)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            path.append(.playlist(id: playlist.id,
+                                  title: playlist.title,
+                                  removable: false))
+        }
+    }
+
     private func emptyText(_ text: String) -> some View {
         Text(text)
             .font(.footnote)
@@ -434,6 +596,7 @@ struct ChannelView: View {
         tabCaches[selectedTab] = TabCache(
             videos: videos,
             playlists: playlists,
+            sections: sections,
             continuation: continuation,
             playlistContinuations: playlistContinuations,
             seenContinuationTokens: seenContinuationTokens)
@@ -450,6 +613,7 @@ struct ChannelView: View {
             loadGeneration += 1
             videos = cache.videos
             playlists = cache.playlists
+            sections = cache.sections
             continuation = cache.continuation
             playlistContinuations = cache.playlistContinuations
             seenContinuationTokens = cache.seenContinuationTokens
@@ -461,6 +625,7 @@ struct ChannelView: View {
             // 見せたままにせず、読み込み表示にする
             videos = []
             playlists = []
+            sections = []
             continuation = nil
             playlistContinuations = []
             seenContinuationTokens = []
@@ -529,6 +694,8 @@ struct ChannelView: View {
             }
             videos = page.videos
             playlists = page.playlists
+            sections = page.sections
+            seedAvatarStore(from: page)
             continuation = page.continuation
             playlistContinuations = page.playlistContinuations
             if tab == selectedTab {
@@ -544,6 +711,43 @@ struct ChannelView: View {
         }
         if generation == loadGeneration {
             isLoading = false
+        }
+    }
+
+    /// 取得済み応答のアバター・動画→チャンネル対応を
+    /// 共通キャッシュへ流用する。他画面のカードが
+    /// 解決待ちなしで表示できるようにするため
+    private func seedAvatarStore(from page: ChannelPage) {
+        var avatarPairs: [(channelID: String, avatarURL: URL)] = []
+        if let fetched = page.channel,
+           let avatarURL = fetched.avatarURL {
+            avatarPairs.append((fetched.id, avatarURL))
+        }
+        for section in page.sections {
+            for item in section.channels {
+                if let avatarURL = item.avatarURL {
+                    avatarPairs.append((item.id, avatarURL))
+                }
+            }
+        }
+        if !avatarPairs.isEmpty {
+            AvatarStore.shared.seed(avatarPairs)
+        }
+        var videoPairs: [(videoID: String, channelID: String,
+                          channelTitle: String)] = []
+        for video in page.videos where !video.channelID.isEmpty {
+            videoPairs.append((video.id, video.channelID,
+                               video.channelTitle))
+        }
+        for section in page.sections {
+            for video in section.videos + section.shorts
+            where !video.channelID.isEmpty {
+                videoPairs.append((video.id, video.channelID,
+                                   video.channelTitle))
+            }
+        }
+        if !videoPairs.isEmpty {
+            AvatarStore.shared.seedVideoChannels(videoPairs)
         }
     }
 
@@ -637,6 +841,13 @@ struct ChannelView: View {
                     !known.contains($0.id)
                 }
                 videos += fresh
+                if tab == .home {
+                    let knownSections = Set(sections.map(\.id))
+                    sections += page.sections.filter {
+                        !knownSections.contains($0.id)
+                    }
+                    seedAvatarStore(from: page)
+                }
                 continuation = page.continuation
                 if !fresh.isEmpty { return }
             }

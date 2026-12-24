@@ -67,11 +67,30 @@ struct ShortsAudioInfo {
     var continuation: String?
 }
 
+/// チャンネルホームの棚（人気の動画／ショート／
+/// チャンネル一覧など）。公式のホームタブと同じく
+/// 横スクロールのセクションとして表示する
+struct ChannelHomeSection: Identifiable {
+    var id: String
+    var title: String
+    var videos: [VideoItem] = []
+    var shorts: [VideoItem] = []
+    var channels: [ChannelItem] = []
+    var playlists: [PlaylistItem] = []
+
+    var isEmpty: Bool {
+        videos.isEmpty && shorts.isEmpty
+            && channels.isEmpty && playlists.isEmpty
+    }
+}
+
 struct ChannelPage {
     var channel: ChannelItem?
     var videos: [VideoItem]
     var continuation: String?
     var playlists: [PlaylistItem] = []
+    /// ホームタブのセクション棚（取れた場合のみ）
+    var sections: [ChannelHomeSection] = []
     /// 再生リスト一覧専用のcontinuation。動画一覧の
     /// continuation（feedVideos由来）とは混ぜない。
     /// 棚が複数ある応答では複数本返ることがある
@@ -2400,6 +2419,95 @@ enum ITParse {
                            continuation: parsed.continuation,
                            isSubscribed: subscribedState(in: json))
     }
+
+    /// チャンネルホームの棚をセクション単位で拾う。
+    /// shelfRenderer／itemSectionRenderer／richShelfRenderer
+    /// のうち、タイトルと中身（動画・ショート・チャンネル・
+    /// 再生リスト）が取れたものだけを、外側の棚優先で集める。
+    /// 形状が合わなければ空配列で、呼び出し側は従来の
+    /// 動画一覧表示へ落とす
+    static func channelHomeSections(in json: JDict,
+                                    channel: ChannelItem?)
+        -> [ChannelHomeSection] {
+        var sections: [ChannelHomeSection] = []
+        var seenKeys = Set<String>()
+
+        func shelfTitle(_ shelf: JDict) -> String? {
+            if let title = text(shelf["title"]) {
+                return title
+            }
+            if let header = dict(shelf["header"]) {
+                if let title = text(header["title"]) {
+                    return title
+                }
+                if let renderer = dict(
+                    header["shelfHeaderRenderer"]
+                        ?? header["itemSectionHeaderRenderer"]) {
+                    return text(renderer["title"])
+                }
+            }
+            return nil
+        }
+
+        func collect(node: Any?) {
+            if let d = dict(node) {
+                for key in ["shelfRenderer",
+                            "richShelfRenderer",
+                            "itemSectionRenderer"] {
+                    guard let shelf = dict(d[key]),
+                          let title = shelfTitle(shelf),
+                          !title.isEmpty else { continue }
+                    let contents: JDict = ["contents": shelf]
+                    let shelfShorts = shorts(in: contents)
+                    let shortIDs = Set(shelfShorts.map(\.id))
+                    var shelfVideos = feedVideos(in: contents).videos
+                        .filter { !shortIDs.contains($0.id) }
+                    for index in shelfVideos.indices {
+                        if shelfVideos[index].channelID.isEmpty {
+                            shelfVideos[index].channelID =
+                                channel?.id ?? ""
+                        }
+                        if shelfVideos[index].channelTitle.isEmpty {
+                            shelfVideos[index].channelTitle =
+                                channel?.title ?? ""
+                        }
+                    }
+                    let shelfChannels = channels(
+                        in: contents, includeUnsubscribed: true)
+                        .filter { $0.id != channel?.id }
+                    let shelfPlaylists = playlists(in: contents)
+                    var section = ChannelHomeSection(
+                        id: title, title: title)
+                    section.videos = shelfVideos
+                    section.shorts = shelfShorts
+                    section.channels = shelfChannels
+                    section.playlists = shelfPlaylists
+                    guard !section.isEmpty else { continue }
+                    let firstID = section.videos.first?.id
+                        ?? section.shorts.first?.id
+                        ?? section.channels.first?.id
+                        ?? section.playlists.first?.id
+                        ?? ""
+                    let dedupeKey = title + "|" + firstID
+                    guard seenKeys.insert(dedupeKey).inserted
+                    else { continue }
+                    section.id = dedupeKey
+                    sections.append(section)
+                    // 外側の棚を採用したら内側は辿らない
+                    return
+                }
+                for value in d.values {
+                    collect(node: value)
+                }
+            } else if let a = node as? [Any] {
+                for value in a {
+                    collect(node: value)
+                }
+            }
+        }
+        collect(node: json)
+        return sections
+    }
 }
 
 // MARK: - 追加エンドポイント（候補・ショート・操作・アカウント）
@@ -2687,6 +2795,10 @@ extension InnerTubeData {
             body: body, forceRefresh: forceRefresh,
             diagName: "channelTab:\(tab.rawValue)")
         var page = ITParse.channelPage(in: json, channelID: id)
+        if tab == .home {
+            page.sections = ITParse.channelHomeSections(
+                in: json, channel: page.channel)
+        }
         if tab == .shorts {
             page.videos = ITParse.shorts(in: json)
         }
@@ -2949,25 +3061,47 @@ extension InnerTubeData {
     /// チャンネル情報が無い形式用）。oEmbedのauthor_name/author_urlを使う。
     func channelInfo(forVideo videoID: String)
         async -> (channelID: String, channelTitle: String)? {
+        await channelInfoDetailed(forVideo: videoID).info
+    }
+
+    /// 失敗段階も返す版（診断ログ用）。oEmbedは埋め込み
+    /// 無効・非公開・削除済み動画で返らないため、段階が
+    /// 分からないと単発失敗の切り分けができない
+    func channelInfoDetailed(forVideo videoID: String)
+        async -> (info: (channelID: String, channelTitle: String)?,
+                  failure: String?) {
         let oembed = "https://www.youtube.com/oembed?url="
             + "https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(videoID)&format=json"
-        guard let url = URL(string: oembed) else { return nil }
+        guard let url = URL(string: oembed) else {
+            return (nil, "oEmbed URL不正")
+        }
         var oembedRequest = AppNetwork.request(url: url)
         oembedRequest.timeoutInterval =
             InnerTubeTransport.defaultTimeout
         oembedRequest.setValue(
             "gzip, deflate, br",
             forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, _) = try? await AppNetwork.session.data(
-                  for: oembedRequest),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let authorURL = json["author_url"] as? String,
-              let resolved = try? await post("navigation/resolve_url",
+        guard let (data, response) = try? await AppNetwork.session.data(
+                  for: oembedRequest) else {
+            return (nil, "oEmbed通信失敗")
+        }
+        if let http = response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            return (nil, "oEmbed HTTP \(http.statusCode)")
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let authorURL = json["author_url"] as? String else {
+            return (nil, "oEmbed応答不正")
+        }
+        guard let resolved = try? await post("navigation/resolve_url",
                                              body: ["url": authorURL],
-                                             lightweight: true),
-              let channelID = ITParse.channelID(in: resolved)
-        else { return nil }
-        return (channelID, json["author_name"] as? String ?? "")
+                                             lightweight: true) else {
+            return (nil, "resolve_url失敗")
+        }
+        guard let channelID = ITParse.channelID(in: resolved) else {
+            return (nil, "チャンネルID抽出失敗")
+        }
+        return ((channelID, json["author_name"] as? String ?? ""), nil)
     }
 
     func channelAvatar(id: String) async -> URL? {
@@ -3932,7 +4066,9 @@ extension ITParse {
     /// 登録チャンネル一覧（channelRenderer / gridChannelRenderer / tile）。
     /// requireTitle=false は登録状態のID照合用
     static func channels(in json: JDict,
-                         requireTitle: Bool = true) -> [ChannelItem] {
+                         requireTitle: Bool = true,
+                         includeUnsubscribed: Bool = false)
+        -> [ChannelItem] {
         var result: [ChannelItem] = []
         var seen = Set<String>()
         walk(json) { d in
@@ -3941,7 +4077,8 @@ extension ITParse {
                 // 未登録チャンネルも拾ってしまう。登録ボタンの状態が
                 // 明示的に未登録のものは除く（不明なものは残す）
                 guard let r = dict(d[key]),
-                      subscribedState(in: r) != false,
+                      includeUnsubscribed
+                          || subscribedState(in: r) != false,
                       let id = string(r["channelId"]) ?? channelID(in: r),
                       !seen.contains(id) else { continue }
                 seen.insert(id)
@@ -3954,7 +4091,8 @@ extension ITParse {
                         ?? text(r["videoCountText"])))
             }
             if let tile = dict(d["tileRenderer"]),
-               subscribedState(in: tile) != false,
+               includeUnsubscribed
+                   || subscribedState(in: tile) != false,
                let contentType = string(tile["contentType"]),
                contentType.contains("CHANNEL"),
                let id = string(tile["contentId"]),

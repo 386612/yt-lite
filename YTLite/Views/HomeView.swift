@@ -13,6 +13,9 @@ struct HomeView: View {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var selectedChip = "すべて"
+    /// 選択中チップのガラスカプセルを切替時に
+    /// スライドさせるための名前空間
+    @Namespace private var chipGlassNamespace
     @State private var showSearch = false
     @State private var path: [Route] = []
 
@@ -129,23 +132,30 @@ struct HomeView: View {
     /// カテゴリチップ。選択中だけリキッドグラスのカプセル背景を
     /// 敷き、未選択は背景なしで文字のみ。既存デザイン・旧iOSでは
     /// 選択中が従来の実色（primaryText）カプセルになる
-    @ViewBuilder
     private func chipLabel(_ name: String) -> some View {
         let selected = selectedChip == name
-        let label = Text(verbatim: L(name))
+        return Text(verbatim: L(name))
             .font(.footnote.bold())
             .foregroundColor(selected && !liquidGlass
                              ? YTColor.background
                              : YTColor.primaryText)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 9)
             .contentShape(Capsule())
-        if selected {
-            label.ytGlassCapsule(fallback: YTColor.primaryText,
-                                 interactive: true)
-        } else {
-            label
-        }
+            .background {
+                if selected {
+                    // 背景側にmatchedGeometryEffectを付け、
+                    // 切替時にカプセルが次のチップへ
+                    // スライドして移動する
+                    Capsule()
+                        .fill(.clear)
+                        .ytGlassCapsule(fallback: YTColor.primaryText,
+                                        interactive: true)
+                        .matchedGeometryEffect(
+                            id: "homeChipGlass",
+                            in: chipGlassNamespace)
+                }
+            }
     }
 
     // MARK: - 本文
