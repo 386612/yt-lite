@@ -86,8 +86,8 @@ struct CollapsingHeader<Content: View>: View {
             .overlay(alignment: .bottom) {
                 if state.pullDistance > 12 {
                     ProgressView()
-                        .opacity(min(
-                            (state.pullDistance - 12) / 40, 1))
+                        .opacity(Double(min(
+                            (state.pullDistance - 12) / 40, 1)))
                         .offset(y: 28)
                         .allowsHitTesting(false)
                 }
