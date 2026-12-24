@@ -2,6 +2,13 @@ import Foundation
 
 /// SponsorBlock（sponsor.ajay.app）の区間取得。
 /// DeArrowと同じ基盤。候補が無い動画は404で空を返す。
+///
+/// キャッシュ（監査52）: セッション内メモリのみ
+/// （動画IDをディスクへ残さない）。成功（404の
+/// 「区間なし」含む）は6時間、取得失敗の空は60秒だけ
+/// 保持して再試行可能にする。同一動画の同時取得は
+/// 1リクエストにまとめる。上限200件を超えたら
+/// 期限切れ→古い順に捨てる（全消ししない）。
 enum SponsorBlock {
 
     struct Segment: Hashable {
@@ -21,8 +28,19 @@ enum SponsorBlock {
         }
     }
 
-    private static var cache: [String: [Segment]] = [:]
+    private struct Entry {
+        var segments: [Segment]
+        var expiresAt: Date
+        var storedAt: Date
+    }
+
+    private static var cache: [String: Entry] = [:]
+    private static var inFlight:
+        [String: Task<[Segment], Never>] = [:]
     private static let lock = NSLock()
+    private static let maxEntries = 200
+    private static let successTTL: TimeInterval = 6 * 60 * 60
+    private static let failureTTL: TimeInterval = 60
 
     /// ストレージ管理用
     static var cachedCount: Int {
@@ -33,6 +51,9 @@ enum SponsorBlock {
     static func clearCache() {
         lock.lock(); defer { lock.unlock() }
         cache.removeAll()
+        // 取得中のものは完了時にキャッシュへ入る場合が
+        // あるが、次回取得で上書きされるだけのため
+        // キャンセルはしない
     }
 
     static func segments(videoID: String) async -> [Segment] {
@@ -40,10 +61,35 @@ enum SponsorBlock {
         guard Settings.sponsorBlockEnabled, !categories.isEmpty else { return [] }
         let cacheKey = videoID + "|" + categories.joined(separator: ",")
         lock.lock()
-        let hit = cache[cacheKey]
+        if let entry = cache[cacheKey],
+           entry.expiresAt > Date() {
+            let hit = entry.segments
+            lock.unlock()
+            return hit
+        }
+        if let task = inFlight[cacheKey] {
+            lock.unlock()
+            return await task.value
+        }
+        let task = Task<[Segment], Never> {
+            await fetchAndStore(cacheKey: cacheKey,
+                                videoID: videoID,
+                                categories: categories)
+        }
+        inFlight[cacheKey] = task
         lock.unlock()
-        if let hit { return hit }
+        let result = await task.value
+        lock.lock()
+        // 同一キーで別のタスクが登録されることはない
+        // （登録済みなら上の分岐で相乗りするため）
+        inFlight[cacheKey] = nil
+        lock.unlock()
+        return result
+    }
 
+    private static func fetchAndStore(
+        cacheKey: String, videoID: String,
+        categories: [String]) async -> [Segment] {
         var components = URLComponents(
             string: "https://sponsor.ajay.app/api/skipSegments")
         let categoriesJSON = "[" + categories.map { "\"\($0)\"" }
@@ -60,9 +106,10 @@ enum SponsorBlock {
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
         var result: [Segment] = []
-        // 失敗も空としてセッション内キャッシュされるため、
-        // 「区間なし（404）」と「取得失敗」が画面上区別
-        // できない。失敗時だけ理由を診断へ残す（404は正常）
+        // 「区間なし（404）」と「取得失敗」は画面上
+        // 区別できない。失敗時だけ理由を診断へ残す
+        // （404は正常）。失敗の空は60秒だけ保持し、
+        // 以前のようにセッション中ずっと固定しない
         var failure: String?
         do {
             let (data, response) =
@@ -103,13 +150,27 @@ enum SponsorBlock {
             Diag.record(
                 Diag.sponsor,
                 "取得失敗: \(failure)"
-                    + " → 空としてセッション内キャッシュ"
+                    + " → 空として60秒キャッシュ"
                     + "（カテゴリ\(categories.count)件、"
-                    + "再試行はカテゴリ変更／キャッシュクリアまで無し）")
+                    + "60秒後に再試行可能）")
         }
+        let now = Date()
         lock.lock()
-        if cache.count > 200 { cache.removeAll() }
-        cache[cacheKey] = result
+        cache[cacheKey] = Entry(
+            segments: result,
+            expiresAt: now.addingTimeInterval(
+                failure == nil ? successTTL : failureTTL),
+            storedAt: now)
+        if cache.count > maxEntries {
+            // 期限切れを先に捨て、残れば古い順に捨てる
+            cache = cache.filter { $0.value.expiresAt > now }
+            while cache.count > maxEntries,
+                  let oldest = cache.min(by: {
+                      $0.value.storedAt < $1.value.storedAt
+                  })?.key {
+                cache[oldest] = nil
+            }
+        }
         lock.unlock()
         return result
     }

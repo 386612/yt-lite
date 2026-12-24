@@ -107,27 +107,10 @@ enum Settings {
     /// ONで膜レイヤーのdeveloperHUDPropertiesを
     /// mode "default"、OFFで"disabled"にする
     static let metalHUDEnabledKey = "ytlite.metalHUD"
-    static var metalHUDEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: metalHUDEnabledKey) }
-        set {
-            UserDefaults.standard.set(
-                newValue, forKey: metalHUDEnabledKey)
-        }
-    }
 
     /// 通信量HUD表示（設定→診断、デフォルトOFF）。
     /// 指で移動でき、位置は別キーで保存する
     static let trafficHUDEnabledKey = "ytlite.trafficHUD"
-    static var trafficHUDEnabled: Bool {
-        get {
-            UserDefaults.standard.bool(
-                forKey: trafficHUDEnabledKey)
-        }
-        set {
-            UserDefaults.standard.set(
-                newValue, forKey: trafficHUDEnabledKey)
-        }
-    }
 
     // MARK: OAuth トークン（デバイスコード方式ログイン）
 
@@ -142,18 +125,41 @@ enum Settings {
 
     static var oauthRefreshToken: String {
         get { SecureStore.string(forKey: oauthRefreshTokenKey) }
-        set { SecureStore.setString(newValue, forKey: oauthRefreshTokenKey) }
+        set {
+            SecureStore.setString(newValue, forKey: oauthRefreshTokenKey)
+            oauthStateLock.lock()
+            cachedIsLoggedIn = !newValue.isEmpty
+            oauthStateLock.unlock()
+        }
     }
+
+    /// ログイン状態・トークン期限の読み取りキャッシュ。
+    /// リクエストや診断記録のたびにKeychain／UserDefaultsを
+    /// 読まないためのもの。書き込みはこのenum経由のみ
+    /// （oauthRefreshToken／oauthTokenExpiryのsetter）で、
+    /// setterでキャッシュも更新する
+    private static let oauthStateLock = NSLock()
+    private static var cachedIsLoggedIn: Bool?
+    private static var cachedTokenExpiry: Date?
 
     /// アクセストークンの有効期限
     static var oauthTokenExpiry: Date {
         get {
-            Date(timeIntervalSince1970:
-                    UserDefaults.standard.double(forKey: oauthTokenExpiryKey))
+            oauthStateLock.lock()
+            defer { oauthStateLock.unlock() }
+            if let cachedTokenExpiry { return cachedTokenExpiry }
+            let expiry = Date(timeIntervalSince1970:
+                UserDefaults.standard.double(
+                    forKey: oauthTokenExpiryKey))
+            cachedTokenExpiry = expiry
+            return expiry
         }
         set {
             UserDefaults.standard.set(newValue.timeIntervalSince1970,
                                       forKey: oauthTokenExpiryKey)
+            oauthStateLock.lock()
+            cachedTokenExpiry = newValue
+            oauthStateLock.unlock()
         }
     }
 
@@ -163,9 +169,17 @@ enum Settings {
         oauthTokenExpiry = Date(timeIntervalSince1970: 0)
     }
 
-    /// ログイン済みか（デバイスコード方式のみ）
+    /// ログイン済みか（デバイスコード方式のみ）。
+    /// refresh tokenの有無をキャッシュし、判定のたびに
+    /// Keychain（SecureStore）を読まない。初回だけ読み、
+    /// 以後はoauthRefreshTokenのsetterで更新する
     static var isLoggedIn: Bool {
-        OAuth.isLoggedIn
+        oauthStateLock.lock()
+        defer { oauthStateLock.unlock() }
+        if let cachedIsLoggedIn { return cachedIsLoggedIn }
+        let loggedIn = !oauthRefreshToken.isEmpty
+        cachedIsLoggedIn = loggedIn
+        return loggedIn
     }
 
     // MARK: visitorData（ゲスト専用）
@@ -173,17 +187,27 @@ enum Settings {
     /// ゲスト経路（VISIONOS player、ゲスト
     /// データ取得・Music）専用。
     /// 認証付きリクエストには付けない
+    /// 読み取りキャッシュ（nil=未読）。リクエストのたびに
+    /// UserDefaultsを読まない。書き込みはこのenum経由のみ
+    private static var cachedGuestVisitorData: String?
+
     static var guestVisitorData: String {
         get {
             visitorDataLock.lock()
             defer { visitorDataLock.unlock() }
-            return UserDefaults.standard.string(
+            if let cachedGuestVisitorData {
+                return cachedGuestVisitorData
+            }
+            let value = UserDefaults.standard.string(
                 forKey: guestVisitorDataKey) ?? ""
+            cachedGuestVisitorData = value
+            return value
         }
         set {
             visitorDataLock.lock()
             UserDefaults.standard.set(
                 newValue, forKey: guestVisitorDataKey)
+            cachedGuestVisitorData = newValue
             visitorDataLock.unlock()
         }
     }
@@ -195,10 +219,14 @@ enum Settings {
         guard !value.isEmpty else { return }
         visitorDataLock.lock()
         defer { visitorDataLock.unlock() }
-        let defaults = UserDefaults.standard
-        if (defaults.string(forKey: guestVisitorDataKey)
-            ?? "").isEmpty {
-            defaults.set(value, forKey: guestVisitorDataKey)
+        if cachedGuestVisitorData == nil {
+            cachedGuestVisitorData = UserDefaults.standard
+                .string(forKey: guestVisitorDataKey) ?? ""
+        }
+        if cachedGuestVisitorData?.isEmpty == true {
+            UserDefaults.standard.set(
+                value, forKey: guestVisitorDataKey)
+            cachedGuestVisitorData = value
         }
     }
 
@@ -615,12 +643,39 @@ enum Settings {
     /// 切り替える（サーバー取得テキストは対象外）
     static let appLanguageKey = "ytlite.appLanguage"
 
-    static var appLanguage: String {
-        UserDefaults.standard.string(forKey: appLanguageKey) == "en"
-            ? "en" : "ja"
-    }
+    /// 言語の読み取りキャッシュ。L()はUI文字列ごとに
+    /// 呼ばれるため、毎回UserDefaultsを読まない。
+    /// 言語の書き込みは@AppStorage（設定画面）経由で
+    /// このenumを通らないため、UserDefaultsの変更通知で
+    /// 読み直す（通知は書き込み時だけ来るので、読み取り
+    /// 回数に対して十分少ない）。通知は書き込みと同期して
+    /// 届くため、設定変更直後の再描画にも間に合う
+    private static let languageLock = NSLock()
+    private static var cachedIsEnglish: Bool?
+    private static let languageObserver: NSObjectProtocol = {
+        NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil, queue: nil) { _ in
+            let english = UserDefaults.standard
+                .string(forKey: Settings.appLanguageKey) == "en"
+            Settings.languageLock.lock()
+            Settings.cachedIsEnglish = english
+            Settings.languageLock.unlock()
+        }
+    }()
 
-    static var isEnglish: Bool { appLanguage == "en" }
+    static var isEnglish: Bool {
+        // 変更通知の登録を先に済ませてから初回読み取りを
+        // する（読み取りと登録の間で変更を取りこぼさない）
+        _ = languageObserver
+        languageLock.lock()
+        defer { languageLock.unlock() }
+        if let cachedIsEnglish { return cachedIsEnglish }
+        let english = UserDefaults.standard
+            .string(forKey: appLanguageKey) == "en"
+        cachedIsEnglish = english
+        return english
+    }
 
     /// コメント翻訳先の言語コード（Google翻訳のtl値、
     /// デフォルト日本語）。設定→表示で変更できる
@@ -632,12 +687,6 @@ enum Settings {
         "ja", "en", "ko", "zh-CN", "zh-TW", "es", "fr", "de",
         "pt", "it", "ru", "id", "th", "vi", "hi", "ar",
     ]
-
-    static var commentTranslationLanguage: String {
-        let value = UserDefaults.standard
-            .string(forKey: commentTranslationLanguageKey) ?? "ja"
-        return commentTranslationLanguages.contains(value) ? value : "ja"
-    }
 
     /// 通信量節約（デフォルトOFF）。ONでサムネイルをmaxresdefault
     /// (1280x720)ではなくhqdefault(480x360)で取得し、DeArrow取得と
@@ -722,29 +771,17 @@ enum Settings {
     /// プレイリスト内の曲を再生時にキャッシュする（デフォルトON）。
     /// OFFにすると保存もキャッシュ再生もしない（保存済みは残る）
     static var musicCacheEnabled: Bool {
-        get {
-            UserDefaults.standard.object(forKey: musicCacheEnabledKey)
-                == nil
-                || UserDefaults.standard.bool(forKey: musicCacheEnabledKey)
-        }
-        set {
-            UserDefaults.standard.set(newValue,
-                                      forKey: musicCacheEnabledKey)
-        }
+        UserDefaults.standard.object(forKey: musicCacheEnabledKey)
+            == nil
+            || UserDefaults.standard.bool(forKey: musicCacheEnabledKey)
     }
 
     /// Musicキャッシュの上限（MB、デフォルト512）。
     /// 超えたら最後に再生したのが古い順に消す
     static var musicCacheLimitMB: Int {
-        get {
-            let value = UserDefaults.standard
-                .integer(forKey: musicCacheLimitMBKey)
-            return value > 0 ? value : 512
-        }
-        set {
-            UserDefaults.standard.set(max(newValue, 1),
-                                      forKey: musicCacheLimitMBKey)
-        }
+        let value = UserDefaults.standard
+            .integer(forKey: musicCacheLimitMBKey)
+        return value > 0 ? value : 512
     }
 
     static var musicCacheLimitBytes: Int64 {
@@ -868,12 +905,7 @@ enum LinkedPlaylists {
     static func all() -> [PlaylistItem] {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let items = try? JSONDecoder().decode(
-                [PlaylistItem].self, from: data) else {
-            return []
-        }
-        return items
+        return allLocked()
     }
 
     static var ids: Set<String> { Set(all().map { $0.id }) }
@@ -983,24 +1015,48 @@ struct Chapter: Identifiable, Hashable {
     var title: String
     var id: Double { start }
 
-    /// 概要欄テキストから「0:00 タイトル」形式を抽出（公式と同じく2件以上で有効）
+    /// 概要欄テキストから「0:00 タイトル」形式を抽出（公式と同じく2件以上で有効）。
+    /// 区切りは空白・タブのどちらでもよく、「0:00 - タイトル」の
+    /// ハイフン区切りも受ける。秒（3区分では分も）が60以上の
+    /// 表記と、開始時刻が重複する行（先勝ち）は除く
     static func parse(from description: String) -> [Chapter] {
         var chapters: [Chapter] = []
+        var seenStarts = Set<Int>()
         for line in description.split(separator: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            let parts = trimmed.split(separator: " ", maxSplits: 1,
-                                      omittingEmptySubsequences: true)
+            let parts = trimmed.split(
+                maxSplits: 1, omittingEmptySubsequences: true,
+                whereSeparator: { $0 == " " || $0 == "\t" })
             guard parts.count == 2 else { continue }
             let stamp = String(parts[0]).trimmingCharacters(
                 in: CharacterSet(charactersIn: "()[]"))
-            let segments = stamp.split(separator: ":")
+            let segments = stamp.split(
+                separator: ":", omittingEmptySubsequences: false)
             guard segments.count == 2 || segments.count == 3,
-                  segments.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { continue }
+                  segments.allSatisfy({
+                      !$0.isEmpty && $0.allSatisfy(\.isNumber)
+                  }) else { continue }
             let values = segments.compactMap { Int($0) }
-            guard values.count == segments.count else { continue }
+            guard values.count == segments.count,
+                  // 秒は60未満。時:分:秒では分も60未満
+                  // （90:00のような分だけの表記は先頭なので可）
+                  values[values.count - 1] < 60,
+                  values.count == 2 || values[1] < 60
+            else { continue }
             let seconds = values.reduce(0) { $0 * 60 + $1 }
-            let title = String(parts[1]).trimmingCharacters(in: .whitespaces)
-            guard !title.isEmpty else { continue }
+            var title = String(parts[1])
+                .trimmingCharacters(in: .whitespaces)
+            // 「0:00 - タイトル」の区切りハイフンを外す
+            // （「-5℃」のような題名先頭の符号は残す）
+            if let first = title.first,
+               "-–—".contains(first),
+               title.dropFirst().first?.isWhitespace == true {
+                title = String(title.dropFirst())
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            guard !title.isEmpty,
+                  seenStarts.insert(seconds).inserted
+            else { continue }
             chapters.append(Chapter(start: Double(seconds), title: title))
         }
         chapters.sort { $0.start < $1.start }

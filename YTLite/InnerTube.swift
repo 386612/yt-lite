@@ -1,5 +1,172 @@
 import Foundation
 
+/// InnerTube共通transport。クライアント定義とPOST生成・
+/// JSON送信を1箇所に寄せる（以前は再生・データ・Musicで
+/// 三重定義され、タイムアウト・圧縮・visitorDataの付け方が
+/// 経路ごとに食い違っていた）。意図的に残す経路差:
+/// WEBの版・UAは再生側（web）とデータ側（webData）で従来通り
+/// 別値、Origin／Refererはデータ／Music系だけ、認証は付ける
+/// 時点・条件が経路ごとに違うため呼び出し側が付ける。
+enum InnerTubeTransport {
+
+    enum Profile {
+        case visionOS
+        case tv
+        /// visitor_id・sts取得用WEB（再生側の従来値）
+        case web
+        /// データ取得用WEB（データ側の従来値。webと版・UAが違う）
+        case webData
+        case mweb
+        case webRemix
+
+        private static let macSafari26 =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+        private static let macSafari174 =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+
+        /// (clientName, clientVersion, X-Youtube-Client-Name,
+        ///  User-Agent, Origin, Referer)
+        private var definition: (String, String, String,
+                                 String, String?, String?) {
+            switch self {
+            case .visionOS:
+                // Macintosh UAを名乗るのがvisionOS実機の形
+                return ("VISIONOS", "1.02", "101",
+                        Self.macSafari26, nil, nil)
+            case .tv:
+                // PS4名乗り（Tizen系ではUNPLAYABLE。PS4 UA＋STSで
+                // 履歴反映まで実機確認済み、2026-12-23）
+                return ("TVHTML5", "7.20260213.00.00", "7",
+                        "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                        nil, nil)
+            case .web:
+                return ("WEB", "2.20261123.08.00", "1",
+                        Self.macSafari26, nil, nil)
+            case .webData:
+                return ("WEB", "2.20251101.00.00", "1",
+                        Self.macSafari174,
+                        "https://www.youtube.com",
+                        "https://www.youtube.com/")
+            case .mweb:
+                return ("MWEB", "2.20251101.00.00", "2",
+                        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+                        nil, "https://m.youtube.com/")
+            case .webRemix:
+                return ("WEB_REMIX", "1.20241202.01.00", "67",
+                        Self.macSafari174,
+                        "https://music.youtube.com",
+                        "https://music.youtube.com/")
+            }
+        }
+
+        var clientName: String { definition.0 }
+        var clientVersion: String { definition.1 }
+        var clientNameHeader: String { definition.2 }
+        var userAgent: String { definition.3 }
+        var origin: String? { definition.4 }
+        var referer: String? { definition.5 }
+
+        /// TV＋OAuthへゲストvisitorDataを混ぜない不変条件。
+        /// 呼び出し側が渡してもTVでは落とす
+        var acceptsVisitorData: Bool { self != .tv }
+
+        func contextClient(visitorData: String?) -> [String: Any] {
+            var client: [String: Any] = [
+                "clientName": clientName,
+                "clientVersion": clientVersion,
+                "hl": "ja",
+                "gl": "JP",
+            ]
+            switch self {
+            case .visionOS:
+                client["osName"] = "visionOS"
+                client["osVersion"] = "26.5.23O471"
+                client["deviceMake"] = "Apple"
+                client["deviceModel"] = "RealityDevice17,1"
+                client["userAgent"] = userAgent
+            case .tv:
+                client["userAgent"] = userAgent
+            case .web, .webData, .mweb, .webRemix:
+                break
+            }
+            if acceptsVisitorData, let visitorData,
+               !visitorData.isEmpty {
+                client["visitorData"] = visitorData
+            }
+            return client
+        }
+    }
+
+    /// 既定タイムアウト。以前データ／Musicは未設定（60秒）。
+    /// player／visitorは呼び出し側で10秒を明示する
+    static let defaultTimeout: TimeInterval = 15
+
+    /// POST生成。visitorDataはcontextとヘッダーへ同値を対で
+    /// 付け、圧縮は全経路で明示する（以前は再生／visitorが
+    /// 自動付与任せ）。includeUser=falseはvisitor_id取得用
+    static func makePost(url: URL, profile: Profile,
+                         body: [String: Any],
+                         visitorData: String? = nil,
+                         timeout: TimeInterval = InnerTubeTransport.defaultTimeout,
+                         includeUser: Bool = true) -> URLRequest {
+        var request = AppNetwork.request(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeout
+        request.setValue("application/json",
+                         forHTTPHeaderField: "Content-Type")
+        request.setValue("gzip, deflate, br",
+                         forHTTPHeaderField: "Accept-Encoding")
+        applyClientHeaders(to: &request, profile: profile)
+        if let origin = profile.origin {
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+        }
+        if let referer = profile.referer {
+            request.setValue(referer,
+                             forHTTPHeaderField: "Referer")
+        }
+        if profile.acceptsVisitorData, let visitorData,
+           !visitorData.isEmpty {
+            request.setValue(visitorData,
+                             forHTTPHeaderField: "X-Goog-Visitor-Id")
+        }
+        var context: [String: Any] = [
+            "client": profile.contextClient(
+                visitorData: visitorData),
+        ]
+        if includeUser {
+            context["user"] = ["lockedSafetyMode": false]
+        }
+        var payload = body
+        payload["context"] = context
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: payload)
+        return request
+    }
+
+    /// UAとクライアント名／版だけ付ける（tracking送信GET用）
+    static func applyClientHeaders(to request: inout URLRequest,
+                                   profile: Profile) {
+        request.setValue(profile.userAgent,
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue(profile.clientNameHeader,
+                         forHTTPHeaderField: "X-Youtube-Client-Name")
+        request.setValue(profile.clientVersion,
+                         forHTTPHeaderField: "X-Youtube-Client-Version")
+    }
+
+    /// 送信＋JSON化。HTTP状態・診断は経路ごとに違うため
+    /// 呼び出し側に残し、通信エラーはそのまま投げる
+    static func sendJSON(_ request: URLRequest)
+        async throws -> (data: Data, response: URLResponse,
+                         json: [String: Any]?) {
+        let (data, response) = try await AppNetwork.session
+            .data(for: request)
+        let json = (try? JSONSerialization.jsonObject(
+            with: data)) as? [String: Any]
+        return (data, response, json)
+    }
+}
+
 /// 再生用ストリームURLの取得（InnerTube player）。
 /// 最小構成: VISIONOSゲストのみ。
 enum InnerTube {
@@ -888,81 +1055,12 @@ enum InnerTube {
 
     // MARK: - クライアント定義
 
-    /// TVHTML5文脈のUA。サーバー履歴用tracking取得・送信と
-    /// データ取得で同じPS4名乗りに揃える。Tizen／Cobalt系
-    /// UAではTVHTML5 playerがUNPLAYABLEになりtrackingも
-    /// 返らなかったが、PS4 UA＋STSでは取得・送信でき、
-    /// YouTube側履歴へ載ることも実機確認済み
-    /// （2026-12-23、params=2AMB無し）
-    static let tvUserAgent =
-        "Mozilla/5.0 (PlayStation; PlayStation 4/12.00) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    /// 定義はInnerTubeTransport.Profileへ集約済み。
+    /// TVHTML5文脈のUA（PS4名乗り）もそちらが正で、
+    /// ここは既存参照用の転送だけ残す
+    private typealias Client = InnerTubeTransport.Profile
 
-    private enum Client {
-        case visionOS
-        case tv
-        case web
-
-        var clientName: String {
-            switch self {
-            case .visionOS: return "VISIONOS"
-            case .tv: return "TVHTML5"
-            case .web: return "WEB"
-            }
-        }
-        var clientVersion: String {
-            switch self {
-            case .visionOS: return "1.02"
-            case .tv: return "7.20260213.00.00"
-            case .web: return "2.20261123.08.00"
-            }
-        }
-        var clientNameHeader: String {
-            switch self {
-            case .visionOS: return "101"
-            case .tv: return "7"
-            case .web: return "1"
-            }
-        }
-        var userAgent: String {
-            switch self {
-            case .visionOS:
-                // visionOSのSafari／YouTubeアプリはMacintosh UAを
-                // 名乗るのが実機の形（yt-dlpのvisionosクライアント
-                // 定義もこの文字列）で、contextのvisionOS表記と
-                // 食い違っているわけではない
-                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-            case .tv:
-                return InnerTube.tvUserAgent
-            case .web:
-                // visitor_id取得用。Mac Safari UA
-                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
-            }
-        }
-        var contextClient: [String: Any] {
-            var client: [String: Any] = [
-                "clientName": clientName,
-                "clientVersion": clientVersion,
-                "hl": "ja",
-                "gl": "JP",
-            ]
-            switch self {
-            case .visionOS:
-                client["osName"] = "visionOS"
-                client["osVersion"] = "26.5.23O471"
-                client["deviceMake"] = "Apple"
-                client["deviceModel"] = "RealityDevice17,1"
-                // 公式／yt-dlp定義ではcontext内にもuserAgentが
-                // 入る。ヘッダーだけにあってcontextに無い形は
-                // 不完全なので、ヘッダーと同値を入れる
-                client["userAgent"] = userAgent
-            case .tv:
-                client["userAgent"] = userAgent
-            case .web:
-                break
-            }
-            return client
-        }
-    }
+    static var tvUserAgent: String { Client.tv.userAgent }
 
     // MARK: - visitorData（ゲスト専用）
 
@@ -1032,30 +1130,14 @@ enum InnerTube {
         guard let url = URL(string:
             "https://www.youtube.com/youtubei/v1/visitor_id")
         else { return "" }
-        var request = AppNetwork.request(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 10
-        request.setValue("application/json",
-                         forHTTPHeaderField: "Content-Type")
-        request.setValue(Client.web.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        request.setValue("1",
-                         forHTTPHeaderField: "X-Youtube-Client-Name")
-        request.setValue(Client.web.clientVersion,
-                         forHTTPHeaderField: "X-Youtube-Client-Version")
-        let body: [String: Any] = ["context": ["client": [
-            "clientName": "WEB",
-            "clientVersion": Client.web.clientVersion,
-            "hl": "ja", "gl": "JP",
-        ]]]
-        request.httpBody = try? JSONSerialization.data(
-            withJSONObject: body)
-        guard let (data, response) = try? await AppNetwork.session
-                .data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = (try? JSONSerialization.jsonObject(
-                with: data)) as? [String: Any],
-              let visitor = (json["responseContext"]
+        let request = InnerTubeTransport.makePost(
+            url: url, profile: .web, body: [:],
+            timeout: 10, includeUser: false)
+        guard let fetched = try? await InnerTubeTransport
+                .sendJSON(request),
+              (fetched.response as? HTTPURLResponse)?
+                .statusCode == 200,
+              let visitor = (fetched.json?["responseContext"]
                 as? [String: Any])?["visitorData"] as? String,
               !visitor.isEmpty else { return "" }
         if forceFresh {
@@ -1098,82 +1180,6 @@ enum InnerTube {
     /// 分かる。判定不能（通信エラー等）はnilで返し、
     /// 呼び出し側は候補をそのまま使う。応答ヘッダーで
     /// 即キャンセルし、Range無視の200でも全体を落とさない
-    private final class MediaTailProbeDelegate:
-        NSObject, URLSessionDataDelegate {
-        private let lock = NSLock()
-        private var continuation:
-            CheckedContinuation<Int?, Never>?
-        private var task: URLSessionDataTask?
-        private var cancelled = false
-
-        func run(request: URLRequest) async -> Int? {
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    self.lock.lock()
-                    self.continuation = continuation
-                    let cancelled = self.cancelled
-                    self.lock.unlock()
-                    if cancelled {
-                        self.finish(nil)
-                        return
-                    }
-                    let session = AppNetwork.makeSession(
-                        delegate: self,
-                        delegateQueue: nil)
-                    let task = session.dataTask(with: request)
-                    self.lock.lock()
-                    self.task = task
-                    let cancelledAfterCreate = self.cancelled
-                    self.lock.unlock()
-                    if cancelledAfterCreate {
-                        task.cancel()
-                        session.invalidateAndCancel()
-                        self.finish(nil)
-                    } else {
-                        task.resume()
-                    }
-                }
-            } onCancel: {
-                self.lock.lock()
-                self.cancelled = true
-                let task = self.task
-                self.lock.unlock()
-                task?.cancel()
-            }
-        }
-
-        private func finish(_ status: Int?) {
-            lock.lock()
-            let continuation = self.continuation
-            self.continuation = nil
-            self.task = nil
-            lock.unlock()
-            continuation?.resume(returning: status)
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            dataTask: URLSessionDataTask,
-            didReceive response: URLResponse,
-            completionHandler:
-                @escaping (URLSession.ResponseDisposition)
-                -> Void) {
-            let status = (response as? HTTPURLResponse)?
-                .statusCode
-            completionHandler(.cancel)
-            finish(status)
-            session.invalidateAndCancel()
-        }
-
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            didCompleteWithError error: Error?) {
-            finish(nil)
-            session.invalidateAndCancel()
-        }
-    }
-
     private static func probeMediaTail(
         candidate: StreamCandidate) async -> Int? {
         guard let total = candidate.contentLength,
@@ -1185,8 +1191,9 @@ enum InnerTube {
                          forHTTPHeaderField: "User-Agent")
         request.setValue("bytes=\(total - 1)-\(total - 1)",
                          forHTTPHeaderField: "Range")
-        return await MediaTailProbeDelegate().run(
-            request: request)
+        // 共有probeセッション（接続再利用）。ヘッダーで
+        // 即キャンセルする性質は旧自前delegateと同じ
+        return await AppNetwork.probeStatus(request: request)
     }
 
     // MARK: - player 取得
@@ -1432,12 +1439,8 @@ enum InnerTube {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         guard await Auth.applyOAuth(to: &request) else { return }
         let client = Client.tv
-        request.setValue(client.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        request.setValue(client.clientNameHeader,
-                         forHTTPHeaderField: "X-Youtube-Client-Name")
-        request.setValue(client.clientVersion,
-                         forHTTPHeaderField: "X-Youtube-Client-Version")
+        InnerTubeTransport.applyClientHeaders(
+            to: &request, profile: client)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         // クライアント文脈はTVに合わせる。元のURLの
         // c=VISIONOS のままだと認証と文脈が食い違う
@@ -1574,17 +1577,8 @@ enum InnerTube {
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player") else {
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
-        var request = AppNetwork.request(url: url)
-        request.httpMethod = "POST"
-        // 既定60秒だと詰まった時に候補切替まで長く待つ
-        request.timeoutInterval = 10
-        // サムネイル等の通常取得より優先させる（再生開始の要）
-        request.networkServiceType = .responsiveData
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(client.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(client.clientNameHeader, forHTTPHeaderField: "X-Youtube-Client-Name")
-        request.setValue(client.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-        // 認証ヘッダー自体は送信直前に付ける。ここでは
+        // リクエスト生成はvisitorData・sts確定後にtransportで
+        // 行う。認証ヘッダー自体は送信直前に付ける。ここでは
         // アカウント切替検知用にログイン状態だけ控える
         let loginScope = auth == .oauth ? Auth.loginScope : ""
         func accountChanged() -> Bool {
@@ -1608,10 +1602,6 @@ enum InnerTube {
             visitorData = await ensureVisitorData()
             try Task.checkCancellation()
         }
-        if !visitorData.isEmpty {
-            request.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
-        }
-
         // signatureTimestamp（sts）はサーバー履歴用
         // TVHTML5＋OAuth取得だけに付ける。sts取得の
         // ホームページには認証を付けない。visitorDataも
@@ -1639,10 +1629,6 @@ enum InnerTube {
             throw AttemptFailure(diag: diag, resolveError: .noStream)
         }
 
-        var contextClient = client.contextClient
-        if !visitorData.isEmpty {
-            contextClient["visitorData"] = visitorData
-        }
         var contentPlaybackContext: [String: Any] = [
             "html5Preference": "HTML5_PREF_WANTS",
         ]
@@ -1650,9 +1636,7 @@ enum InnerTube {
             contentPlaybackContext["signatureTimestamp"] =
                 signatureTimestamp
         }
-        var body: [String: Any] = [
-            "context": ["client": contextClient,
-                        "user": ["lockedSafetyMode": false]],
+        let body: [String: Any] = [
             "videoId": videoID,
             // 公式クライアントは再生ごとにcpn（client playback nonce）を
             // 送る。欠けていると非公式リクエストとして目立ちやすい。
@@ -1663,7 +1647,15 @@ enum InnerTube {
             "racyCheckOk": true,
             "contentCheckOk": true,
         ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        // 既定60秒だと詰まった時に候補切替まで長く待つため
+        // playerは10秒。context・visitorData対・圧縮ヘッダーは
+        // transportが付ける
+        var request = InnerTubeTransport.makePost(
+            url: url, profile: client, body: body,
+            visitorData: visitorData.isEmpty ? nil : visitorData,
+            timeout: 10)
+        // サムネイル等の通常取得より優先させる（再生開始の要）
+        request.networkServiceType = .responsiveData
 
         // レート制限: 直前のplayerリクエストから間隔を空ける
         let fetchStart = Date()
@@ -1693,10 +1685,11 @@ enum InnerTube {
             }
         }
         try Task.checkCancellation()
-        let data: Data
         let response: URLResponse
+        let json: [String: Any]?
         do {
-            (data, response) = try await AppNetwork.session.data(for: request)
+            (_, response, json) = try await InnerTubeTransport
+                .sendJSON(request)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -1707,7 +1700,6 @@ enum InnerTube {
                 diag: diag, resolveError: .network(error.localizedDescription))
         }
 
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         let httpStatus = (response as? HTTPURLResponse)?.statusCode
         diag.httpStatus = httpStatus
         if let status = json?["playabilityStatus"] as? [String: Any] {
@@ -2131,11 +2123,88 @@ enum InnerTube {
         var text: String
     }
 
+    /// 成功した字幕キューのセッション内キャッシュと
+    /// 取得中タスクの集約。字幕の付け外し・歌詞取得の
+    /// 重なりで同じtimedtextを取り直さないため。
+    /// 失敗（空）はキャッシュせず、次回取り直す。
+    /// キーは動画ID＋言語＋自動生成有無。CaptionTrackInfoに
+    /// videoIDが無いためbaseURLのvパラメータから取り、
+    /// 取れなければ署名等の揮発パラメータを除いたURL形で代用する
+    private static let captionCacheLock = NSLock()
+    private static var captionCache: [String: [CaptionCue]] = [:]
+    private static var captionCacheOrder: [String] = []
+    private static var captionInFlight:
+        [String: Task<[CaptionCue], Never>] = [:]
+
+    private static func captionCacheKey(
+        track: CaptionTrackInfo) -> String {
+        let suffix = "|lang=\(track.languageCode)"
+            + "|auto=\(track.isAutoGenerated)"
+        let components = URLComponents(
+            url: track.baseURL, resolvingAgainstBaseURL: false)
+        if let videoID = components?.queryItems?
+            .first(where: { $0.name == "v" })?.value,
+           !videoID.isEmpty {
+            return "v=\(videoID)" + suffix
+        }
+        // 署名・期限・IP等は取得のたびに変わり得るため除く。
+        // 残り（lang／kind等）で別トラックと区別する
+        let volatile: Set<String> = [
+            "signature", "sig", "expire", "ip", "ipbits",
+            "sparams", "fmt", "ei", "opi",
+        ]
+        let kept = (components?.queryItems ?? [])
+            .filter { !volatile.contains($0.name) }
+            .map { "\($0.name)=\($0.value ?? "")" }
+            .sorted()
+            .joined(separator: "&")
+        let base = (components?.scheme ?? "") + "://"
+            + (components?.host ?? "")
+            + (components?.path ?? "")
+        return base + "?" + kept + suffix
+    }
+
+    static func captionCues(track: CaptionTrackInfo)
+        async -> [CaptionCue] {
+        let key = captionCacheKey(track: track)
+        captionCacheLock.lock()
+        if let cached = captionCache[key] {
+            captionCacheLock.unlock()
+            return cached
+        }
+        if let inFlight = captionInFlight[key] {
+            captionCacheLock.unlock()
+            return await inFlight.value
+        }
+        // 集約用タスクは呼び出し側のキャンセルで止めない
+        // （合流した側まで空にならないため）
+        let task = Task { await fetchCaptionCues(track: track) }
+        captionInFlight[key] = task
+        captionCacheLock.unlock()
+        let cues = await task.value
+        captionCacheLock.lock()
+        captionInFlight[key] = nil
+        if !cues.isEmpty {
+            if captionCache[key] == nil {
+                captionCacheOrder.append(key)
+            }
+            captionCache[key] = cues
+            // セッション内でも際限なく溜めない（古い順に落とす）
+            while captionCacheOrder.count > 32 {
+                let oldest = captionCacheOrder.removeFirst()
+                captionCache[oldest] = nil
+            }
+        }
+        captionCacheLock.unlock()
+        return cues
+    }
+
     /// timedtext（json3形式）を取得して字幕キューにする。
     /// 成否を診断へ記録する（HTTP／空／形状違い／成功件数。
     /// baseURLは動画IDを含むため記録せず、言語と
     /// 自動生成かどうかだけを残す）
-    static func captionCues(track: CaptionTrackInfo) async -> [CaptionCue] {
+    private static func fetchCaptionCues(
+        track: CaptionTrackInfo) async -> [CaptionCue] {
         let trackLabel = "lang=\(track.languageCode)"
             + " auto=\(track.isAutoGenerated)"
         var components = URLComponents(url: track.baseURL, resolvingAgainstBaseURL: false)

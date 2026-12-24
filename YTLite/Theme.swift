@@ -37,6 +37,59 @@ enum YTColor {
     static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
 }
 
+/// 実験設定（公式風タブバー24項目＋マイページ
+/// グラデーション14項目）の初期値の定義。
+/// MiscViews内の@AppStorage初期値・設定画面の「初期値」表示・
+/// 変更項目コピーの比較・初期値リセットは全てここを参照する
+/// （以前は各所に同じ数値が重複し、片方だけ変えると
+/// 表示とリセットがずれる形だった）。RootViewの公式風
+/// タブバー用@AppStorage初期値もここを参照する。
+/// 保存キーはModels.swiftのSettings.*Keyのまま変えていない
+enum YTExperimentDefaults {
+    // 公式風タブバー（ダーク）
+    static let officialTabDarkTint = 0.70
+    static let officialTabDarkGlossTop = 0.00
+    static let officialTabDarkGlossMiddle = 0.00
+    static let officialTabDarkGlossBottom = 0.00
+    static let officialTabDarkRimTop = 0.05
+    static let officialTabDarkRimMiddle = 0.05
+    static let officialTabDarkRimBottom = 0.05
+    static let officialTabDarkPill = 0.12
+    static let officialTabDarkPillRim = 0.12
+    static let officialTabDarkShadow = 0.00
+    // 公式風タブバー（ライト）
+    static let officialTabLightTint = 0.30
+    static let officialTabLightGlossTop = 0.30
+    static let officialTabLightGlossMiddle = 0.10
+    static let officialTabLightGlossBottom = 0.03
+    static let officialTabLightRimTop = 0.55
+    static let officialTabLightRimMiddle = 0.20
+    static let officialTabLightRimBottom = 0.30
+    static let officialTabLightPill = 0.10
+    static let officialTabLightPillRim = 0.35
+    static let officialTabLightShadow = 0.12
+    // 公式風タブバー（共通）
+    static let officialTabSaturation = 1.35
+    static let officialTabRimWidth = 0.8
+    static let officialTabPillRimWidth = 0.7
+    static let officialTabInactiveIconOpacity = 0.92
+    // マイページグラデーション（ダーク／ライト／共通）
+    static let myPageGradientDarkCenter = 0.55
+    static let myPageGradientDarkMiddle = 0.18
+    static let myPageGradientDarkOuter = 0.05
+    static let myPageGradientLightCenter = 0.32
+    static let myPageGradientLightMiddle = 0.10
+    static let myPageGradientLightOuter = 0.03
+    static let myPageGradientMiddleLocation = 0.45
+    static let myPageGradientOuterLocation = 0.65
+    static let myPageGradientRadius = 450.0
+    static let myPageGradientHeight = 600.0
+    static let myPageGradientTopOverflow = 100.0
+    static let myPageGradientCenterX = 45.0
+    static let myPageGradientCenterY = 49.0
+    static let myPageGradientSaturation = 2.0
+}
+
 /// Liquid Glass（iOS 26）対応。軽量のため適用先は小さいボタン・
 /// ピル・タブバーとホーム上部バーだけに絞る。映像全体や広い
 /// パネルに掛けると動く映像の屈折計算が常時走って重くなるため
@@ -112,7 +165,8 @@ private func ytGlass(transparency: String,
                      dark: Bool = true,
                      interactive: Bool = false,
                      officialTabBar: Bool = false,
-                     officialTabBarTintOpacity: Double = 0.70)
+                     officialTabBarTintOpacity: Double =
+                         YTExperimentDefaults.officialTabDarkTint)
     -> Glass {
     // 公式風タブバーだけは提示画像に寄せてclearガラス＋
     // tintにし、後ろのサムネイルの色と粒を透かしつつ
@@ -199,7 +253,8 @@ extension View {
     func ytGlassCapsule(fallback: Color = Color.black.opacity(0.65),
                         interactive: Bool = false,
                         officialTabBar: Bool = false,
-                        officialTabBarTintOpacity: Double = 0.70)
+                        officialTabBarTintOpacity: Double =
+                            YTExperimentDefaults.officialTabDarkTint)
         -> some View {
         modifier(YTGlassCapsuleModifier(
             fallback: fallback, interactive: interactive,
@@ -304,6 +359,19 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
         private weak var originalDelegate: AnyObject?
         // pop完了後はnavigationControllerがnilになるため保持しておく
         private weak var capturedNav: UINavigationController?
+
+        deinit {
+            // viewDidDisappearを通らずに破棄された場合も、
+            // 差し替えたdelegateを元へ戻す（delegateはweak
+            // なので放置するとnilになり、元のdelegateが
+            // 復活しないままになる）
+            if let gesture = capturedNav?
+                .interactivePopGestureRecognizer,
+               (gesture.delegate as AnyObject?) === self {
+                gesture.delegate =
+                    originalDelegate as? UIGestureRecognizerDelegate
+            }
+        }
 
         override func viewWillAppear(_ animated: Bool) {
             super.viewWillAppear(animated)
@@ -437,7 +505,8 @@ private struct YTGlassCapsuleModifier: ViewModifier {
     var fallback: Color
     var interactive: Bool = false
     var officialTabBar: Bool = false
-    var officialTabBarTintOpacity: Double = 0.70
+    var officialTabBarTintOpacity: Double =
+        YTExperimentDefaults.officialTabDarkTint
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency

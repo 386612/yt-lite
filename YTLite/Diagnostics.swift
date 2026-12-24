@@ -28,6 +28,7 @@ enum Diag {
     static let data = "data"
     static let write = "write"
     static let stall = "stall"
+    static let background = "background"
     static let liveChat = "liveChat"
     static let lyrics = "lyrics"
     static let subtitle = "subtitle"
@@ -48,6 +49,7 @@ enum Diag {
         (musicLiked, "いいねした曲"),
         (musicTracks, "曲一覧"),
         (playback, "再生開始"),
+        (background, "バックグラウンド再生"),
         (resolve, "再生解決"),
         (musicStream, "Music再生候補"),
         (stall, "stall／停止"),
@@ -77,17 +79,20 @@ enum Diag {
         return formatter
     }()
 
-    static var appVersion: String {
+    /// アプリ版（起動中に変わらないため初回だけ読む）
+    static let appVersion: String = {
         let info = Bundle.main.infoDictionary
         let version = info?["CFBundleShortVersionString"]
             as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(version) (\(build))"
-    }
+    }()
 
-    /// 認証形態（値は含めない）
+    /// 認証形態（値は含めない）。Settings.isLoggedInは
+    /// キャッシュ済み判定のため、記録のたびにKeychainを
+    /// 読まない（OAuth.isLoggedInと同義）
     static var authForm: String {
-        OAuth.isLoggedIn ? "oauth" : "guest"
+        Settings.isLoggedIn ? "oauth" : "guest"
     }
 
     /// 診断を記録する。時刻・版・認証形態を前置し、
@@ -96,15 +101,60 @@ enum Diag {
     /// ロックで直列化する（バックグラウンド経路からも呼ばれる）
     private static let recordLock = NSLock()
 
+    /// 未書き込みの記録（キー→前置付き本文）。recordの
+    /// たびにUserDefaultsへ書かず、短時間の連続記録を
+    /// まとめて書く。読み取り（value／body）では先に
+    /// 書き出してから読むため、表示・コピー内容は
+    /// 従来通り最新になる。書き出し前にアプリが終了した
+    /// 場合だけ、直近の記録が残らない
+    private static var pending: [String: String] = [:]
+    private static var flushWork: DispatchWorkItem?
+
+    /// 時刻文字列のキャッシュ（同じ秒の連続記録で
+    /// DateFormatterを回し直さない。recordLock保持下で使う）
+    private static var stampCache: (second: Int64, text: String)?
+
+    private static func currentStamp() -> String {
+        let now = Date()
+        let second = Int64(now.timeIntervalSince1970)
+        if let stampCache, stampCache.second == second {
+            return stampCache.text
+        }
+        let text = timeFormatter.string(from: now)
+        stampCache = (second, text)
+        return text
+    }
+
+    /// pendingをUserDefaultsへ書き出す（recordLock保持下）
+    private static func flushPendingLocked() {
+        guard !pending.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        for (key, text) in pending {
+            defaults.set(text, forKey: storageKey(key))
+        }
+        pending.removeAll()
+    }
+
     static func record(_ key: String, _ value: String) {
         recordLock.lock()
         defer { recordLock.unlock() }
-        let stamp = timeFormatter.string(from: Date())
+        let stamp = currentStamp()
         // 既存値を読み戻して再記録する経路（サーバー履歴等）で
         // 前置が積み上がらないよう、旧前置は剥がしてから付ける
         let text = "[\(stamp) v\(appVersion) auth=\(authForm)] "
             + stripPrefixes(value)
-        UserDefaults.standard.set(text, forKey: storageKey(key))
+        pending[key] = text
+        if flushWork == nil {
+            let work = DispatchWorkItem {
+                recordLock.lock()
+                flushPendingLocked()
+                flushWork = nil
+                recordLock.unlock()
+            }
+            flushWork = work
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 2, execute: work)
+        }
     }
 
     /// 前置 "[MM-dd HH:mm:ss v版 (build) auth=形態] " を分解する
@@ -143,10 +193,12 @@ enum Diag {
     /// 前置なしの本文（読み戻して再記録する経路用）。
     /// 未記録はnil
     static func body(_ key: String) -> String? {
-        guard let stored = UserDefaults.standard
-            .string(forKey: storageKey(key)) else {
-            return nil
-        }
+        recordLock.lock()
+        flushPendingLocked()
+        let stored = UserDefaults.standard
+            .string(forKey: storageKey(key))
+        recordLock.unlock()
+        guard let stored else { return nil }
         return stripPrefixes(stored)
     }
 
@@ -156,19 +208,21 @@ enum Diag {
     /// 時刻だけ、違う分だけ版・認証形態を添える
     /// （現在状態スナップショットと重複するため）
     static func value(_ key: String) -> String {
-        guard let stored = UserDefaults.standard
-            .string(forKey: storageKey(key)) else {
+        // 未書き込み分を先に書き出してから読む。
+        // DateFormatterもスレッド安全でないため、
+        // 記録と同じロックで直列化する
+        recordLock.lock()
+        flushPendingLocked()
+        let stored = UserDefaults.standard
+            .string(forKey: storageKey(key))
+        let today = String(currentStamp().prefix(5))
+        recordLock.unlock()
+        guard let stored else {
             return "未取得"
         }
         guard let parts = splitPrefix(stored) else {
             return stored
         }
-        // DateFormatterはスレッド安全でないため記録と
-        // 同じロックで直列化する
-        recordLock.lock()
-        let today = String(
-            timeFormatter.string(from: Date()).prefix(5))
-        recordLock.unlock()
         var head = parts.stamp.hasPrefix(today + " ")
             ? String(parts.stamp.dropFirst(6))
             : parts.stamp
@@ -192,6 +246,10 @@ enum Diag {
     static func clearAll() {
         recordLock.lock()
         defer { recordLock.unlock() }
+        // 未書き込み分も捨てる（消した直後に書き戻らない）
+        pending.removeAll()
+        flushWork?.cancel()
+        flushWork = nil
         let defaults = UserDefaults.standard
         for key in defaults.dictionaryRepresentation().keys
         where key.hasPrefix("ytlite.diag.") {

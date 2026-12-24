@@ -7,28 +7,30 @@ enum Format {
     /// 英語設定では公式英語表記（1.2M / 345K）に切り替える
     static func compactCount(_ value: Int64) -> String {
         let v = Double(value)
-        if Settings.isEnglish {
-            if value >= 1_000_000_000 {
-                return trimZero(v / 1_000_000_000) + "B"
+        // 単位は小さい順。丸めた結果が次の単位へ届く場合は
+        // 繰り上げる（999,999を「1000K」、99,999,999を
+        // 「10000万」と出さないため）。最後の単位は繰り上げ先が
+        // 無いのでそのまま出す
+        let units: [(divisor: Double, suffix: String,
+                     promoteAt: Double?)] =
+            Settings.isEnglish
+            ? [(1_000, "K", 1_000), (1_000_000, "M", 1_000),
+               (1_000_000_000, "B", nil)]
+            : [(10_000, "万", 10_000), (100_000_000, "億", nil)]
+        for (index, unit) in units.enumerated()
+        where v >= unit.divisor {
+            let isLastApplicable = index == units.count - 1
+                || v < units[index + 1].divisor
+            guard isLastApplicable else { continue }
+            let scaled = v / unit.divisor
+            if let promoteAt = unit.promoteAt,
+               Double(trimZero(scaled)) ?? 0 >= promoteAt {
+                let next = units[index + 1]
+                return trimZero(v / next.divisor) + next.suffix
             }
-            if value >= 1_000_000 {
-                return trimZero(v / 1_000_000) + "M"
-            }
-            if value >= 1_000 {
-                return trimZero(v / 1_000) + "K"
-            }
-            return "\(value)"
+            return trimZero(scaled) + unit.suffix
         }
-        if value >= 100_000_000 {
-            return trimZero(v / 100_000_000) + "億"
-        }
-        if value >= 10_000 {
-            return trimZero(v / 10_000) + "万"
-        }
-        if value >= 1_000 {
-            // 公式は千の位もそのまま数字で出すことが多い
-            return "\(value)"
-        }
+        // 公式は千の位もそのまま数字で出すことが多い
         return "\(value)"
     }
 

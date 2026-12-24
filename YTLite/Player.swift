@@ -340,6 +340,55 @@ final class PlayerController: ObservableObject {
     /// 通常再生と音声のみでは候補が違うため、切替時は
     /// 同じIDでも読み直す。先読みキャッシュも分ける
     @Published private(set) var currentAudioOnly = false
+    /// バックグラウンド音声継続のため映像トラックを
+    /// 無効化中か。PiP無しのバックグラウンド移行では
+    /// 映像描画が止まる切り替えで音声まで一瞬止まるため、
+    /// 非アクティブ化の時点で先に映像だけ止める。
+    /// アイテム差し替え（次動画・候補切替・再読み込み）でも
+    /// 前面復帰までは無効化を維持するため、希望状態として持ち、
+    /// 新アイテム・ready・再生中の定期確認で再適用する
+    private(set) var videoTracksDisabledForBackground = false
+
+    /// 映像トラックの無効化／再有効化を切り替える。
+    /// 実際にトラックへ効いたかは診断に件数を残す
+    /// （HLSではトラック一覧が空・assetTrack無しの
+    /// 形があり、その場合は無効化できていない）
+    func setVideoTracksDisabledForBackground(_ disabled: Bool) {
+        let changed = videoTracksDisabledForBackground != disabled
+        videoTracksDisabledForBackground = disabled
+        let counts = applyVideoTrackState(to: player.currentItem)
+        if changed {
+            Diag.record(
+                Diag.background,
+                "backgroundVideoTrack: "
+                    + (disabled ? "disable" : "enable")
+                    + " tracks=\(counts.total)"
+                    + " video=\(counts.video)"
+                    + " disabled=\(counts.disabled)")
+        }
+    }
+
+    /// 希望状態をアイテムの映像トラックへ適用する
+    @discardableResult
+    private func applyVideoTrackState(
+        to item: AVPlayerItem?
+    ) -> (total: Int, video: Int, disabled: Int) {
+        guard let item else { return (0, 0, 0) }
+        var video = 0
+        var disabled = 0
+        for track in item.tracks {
+            guard track.assetTrack?.mediaType == .video
+            else { continue }
+            video += 1
+            let shouldEnable = !videoTracksDisabledForBackground
+            if track.isEnabled != shouldEnable {
+                track.isEnabled = shouldEnable
+            }
+            if !track.isEnabled { disabled += 1 }
+        }
+        return (item.tracks.count, video, disabled)
+    }
+
     /// 現在試している再生候補。Musicのプレイリスト曲
     /// キャッシュが、解決済みの音声URLをそのまま使って
     /// 保存するために読む（追加のplayerリクエストを出さない）。
@@ -490,9 +539,6 @@ final class PlayerController: ObservableObject {
             // 外してSDRだけをAVPlayerへ渡す
             proxyLoader.excludeHDRVariants =
                 excludesHDRVariants(attempt.candidate)
-            proxyLoader.isHLSProxy =
-                attempt.candidate.url.path.contains("manifest")
-                || attempt.candidate.url.pathExtension == "m3u8"
             let candidateURL = attempt.candidate.url
             proxyLoader.onStatus = { [weak self] status in
                 Task { @MainActor [weak self] in
@@ -661,6 +707,12 @@ final class PlayerController: ObservableObject {
                 }
                 if playing != self.isPlaying {
                     self.isPlaying = playing
+                }
+                // バックグラウンド音声継続中は、variant切替等で
+                // 映像トラックが作り直されても無効化を維持する
+                if self.videoTracksDisabledForBackground {
+                    self.applyVideoTrackState(
+                        to: self.player.currentItem)
                 }
                 self.refreshBuffering()
                 // 安全網: 再生意図があるのにrateが落ちたまま
@@ -1310,6 +1362,9 @@ final class PlayerController: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
+        // バックグラウンド音声継続中の差し替え（次動画・
+        // 候補切替・再読み込み）でも映像無効化を維持する
+        applyVideoTrackState(to: item)
         // Musicの円形波形用。音声のみ再生の時は表示の
         // オン／オフに関わらず解析タップを常時付ける
         // （FFT解析は波形が見えている時だけ、それ以外は素通り）
@@ -1369,6 +1424,9 @@ final class PlayerController: ObservableObject {
         readyHandledItem = item
         isLoading = false
         readyAt = Date()
+        // トラック一覧はready後に揃うことがあるため、
+        // バックグラウンド音声継続中はここでも適用する
+        applyVideoTrackState(to: item)
         // 音声レンディション一覧はアイテム準備後にしか
         // 取れないため、ready時点で取り直す
         Task { await refreshAudioTracks() }
@@ -1923,20 +1981,20 @@ final class PlayerController: ObservableObject {
         let shouldPlay = ended || wantsToPlay
         if let fileURL = currentFileURL {
             // ダウンロード済み／Musicキャッシュ。同じファイルを
-            // 新しいアイテムで開き直す（loadFileは頭から再生する
-            // ため、位置と一時停止状態を後から戻す）
+            // 新しいアイテムで開き直す（位置は後から戻すが、
+            // 一時停止状態は再生開始前に渡し一瞬鳴らさない）
             let savedChapters = chapters
             let savedDuration = duration
             let savedAudioTrackID = preferredAudioTrackID
             loadFile(url: fileURL, videoID: videoID,
                      audioOnly: currentAudioOnly,
-                     expectedDuration: expectedDuration)
+                     expectedDuration: expectedDuration,
+                     autoplay: shouldPlay)
             preferredAudioTrackID = savedAudioTrackID
             Task { await refreshAudioTracks() }
             chapters = savedChapters
             if savedDuration > 0 { duration = savedDuration }
             bufferedFraction = 0
-            if !shouldPlay { pause() }
             if position > 0 { seek(to: position) }
             currentTime = position
             return
@@ -2243,9 +2301,13 @@ final class PlayerController: ObservableObject {
     /// Musicのプレイリスト曲キャッシュ）。
     /// audioOnly=true はMusicキャッシュ（音声のみ）で、
     /// 同じ曲の通常再生と区別する
+    /// autoplay=falseは一時停止状態の保持（再読み込み等）。
+    /// 再生開始前に意図を反映し、後からpause()で止める形に
+    /// しない（一瞬鳴ってしまうため）
     func loadFile(url: URL, videoID: String,
                   audioOnly: Bool = false,
-                  expectedDuration: Double = 0) {
+                  expectedDuration: Double = 0,
+                  autoplay: Bool = true) {
         // ローカル再生はサーバー履歴に送らない
         // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
@@ -2263,6 +2325,11 @@ final class PlayerController: ObservableObject {
         pendingResumeTime = 0
         boosting = false
         boostWasPlaying = false
+        // 前アイテムを止め、一時停止保持なら最初から
+        // 再生意図なしで開く（ready時の自動再生も効かない）
+        player.pause()
+        wantsToPlay = autoplay
+        isPlaying = false
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -2334,6 +2401,9 @@ final class PlayerController: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     self.readyAt = Date()
+                    // バックグラウンド音声継続中はreadyでも
+                    // 映像無効化を適用する（attach側と同等）
+                    self.applyVideoTrackState(to: item)
                     Task { await self.refreshAudioTracks() }
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
@@ -2357,6 +2427,7 @@ final class PlayerController: ObservableObject {
             }
         }
         player.replaceCurrentItem(with: item)
+        applyVideoTrackState(to: item)
         if audioOnly {
             WaveformAnalyzer.shared.itemChanged(item)
         }
@@ -2374,7 +2445,13 @@ final class PlayerController: ObservableObject {
             readyAt = Date()
             Task { await refreshAudioTracks() }
         }
-        play()
+        if autoplay {
+            play()
+        } else {
+            player.pause()
+            isPlaying = false
+            refreshBuffering()
+        }
     }
 
     func play() {
@@ -3061,6 +3138,8 @@ final class PlayerController: ObservableObject {
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
         currentAudioOnly = false
+        // 再生終了後は次の前面再生に映像無効化を残さない
+        videoTracksDisabledForBackground = false
         currentFileURL = nil
         expectedDuration = 0
         pendingExpectedDuration = 0
@@ -3307,6 +3386,26 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     private var pipController: AVPictureInPictureController?
     private weak var pipPlayerLayer: AVPlayerLayer?
+    /// これまでに作ったPiPコントローラ全部（弱参照）。
+    /// 動画ページとミニプレーヤーは両方のレイヤーが同時に
+    /// 階層に残り、レイヤー差し替えのたびに新しい
+    /// コントローラを作って古い方を上書きしていた。古い
+    /// コントローラがシステム側に残っていると、現在の
+    /// pipControllerだけ設定を反映しても、古い方の
+    /// canStartPictureInPictureAutomaticallyFromInline が
+    /// ONのまま残り、自動PiP OFFでも動画ページ・横全画面で
+    /// PiPが始まっていた（ミニは現在のコントローラが
+    /// ミニ側になるため起きない）。生きている全部へ
+    /// 設定を反映できるよう保持する
+    private var allPiPControllers:
+        [WeakPiPController] = []
+
+    private final class WeakPiPController {
+        weak var controller: AVPictureInPictureController?
+        init(_ controller: AVPictureInPictureController) {
+            self.controller = controller
+        }
+    }
     /// PiPから戻る時に動画ページを開き直すか
     private var restorePresentedOnPiPStop = false
     private var autoPiPSettingObserver: NSObjectProtocol?
@@ -3339,6 +3438,17 @@ final class PlaybackSession: NSObject, ObservableObject,
             forName: .ytAutoPiPSettingChanged, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.refreshAutoPiPSetting()
+            }
+        }
+        // SwiftUIのscenePhase変化はシステムの自動PiP判定より
+        // 後に届く場合があるため、非アクティブ化の通知でも
+        // 同期的に現在設定を全コントローラへ再適用する
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
                 self?.refreshAutoPiPSetting()
             }
         }
@@ -3553,7 +3663,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         // （HDRトグルの有効条件にも使っているため）
         player.sponsorBlockEnabled = true
         currentVideo = video
-        player.loadFile(url: fileURL, videoID: video.id)
+        // ダウンロード一覧の明示タップなので通常openと
+        // 同じく再生開始する
+        player.loadFile(url: fileURL, videoID: video.id,
+                        autoplay: true)
         withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
             presentedVideo = video
         }
@@ -3933,10 +4046,37 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 設定変更時と、アプリが非アクティブ／バックグラウンドへ
     /// 移る直前に呼ぶ（自動PiPの判定はその時点で効くため）
     func refreshAutoPiPSetting() {
-        // Musicの曲は音声のみで映像が無いためPiPにしない
-        pipController?.canStartPictureInPictureAutomaticallyFromInline =
-            Settings.autoPiP && Settings.backgroundPlayback
-            && !isMusicTrack
+        // Musicの曲は音声のみで映像が無いためPiPにしない。
+        // 現在のコントローラだけでなく、レイヤー差し替えで
+        // 上書きされた古いコントローラも含め、生きている
+        // 全部へ反映する（古い方がONのまま残ると自動PiP
+        // OFFでも動画ページ・横全画面でPiPが始まる）
+        let enabled = Settings.autoPiP
+            && Settings.backgroundPlayback && !isMusicTrack
+        allPiPControllers.removeAll { $0.controller == nil }
+        for entry in allPiPControllers {
+            entry.controller?
+                .canStartPictureInPictureAutomaticallyFromInline
+                = enabled
+        }
+        pipController?
+            .canStartPictureInPictureAutomaticallyFromInline
+            = enabled
+        // 映像トラック無効化の診断行と同じ枠のため、
+        // 既存行があれば残して併記する
+        let line = "autoPiP: setting=\(Settings.autoPiP) "
+            + "enabled=\(enabled) "
+            + "controllers=\(allPiPControllers.count)"
+        if let existing = Diag.body(Diag.background),
+           existing.contains("backgroundVideoTrack:") {
+            let head = existing
+                .components(separatedBy: " / autoPiP:").first
+                ?? existing
+            Diag.record(Diag.background,
+                        head + " / " + line)
+        } else {
+            Diag.record(Diag.background, line)
+        }
     }
 
     /// 表示中のプレーヤーレイヤーを登録（ボタン開始・自動PiPの起点）。
@@ -3951,11 +4091,13 @@ final class PlaybackSession: NSObject, ObservableObject,
         pipPlayerLayer = layer
         let controller = AVPictureInPictureController(playerLayer: layer)
         controller?.delegate = self
-        // ホームに戻った時に自動でPiPへ（公式方式、iOS 14.2+。設定でOFF可）
-        controller?.canStartPictureInPictureAutomaticallyFromInline =
-            Settings.autoPiP && Settings.backgroundPlayback
-            && !isMusicTrack
         pipController = controller
+        if let controller {
+            allPiPControllers.append(WeakPiPController(controller))
+        }
+        // ホームに戻った時に自動でPiPへ（公式方式、iOS 14.2+。設定でOFF可）。
+        // 新規分だけでなく古いコントローラ全部へ現在設定を反映する
+        refreshAutoPiPSetting()
     }
 
     func startPiP() {
@@ -3974,6 +4116,27 @@ final class PlaybackSession: NSObject, ObservableObject,
         startPiP()
     }
 
+    /// PiP無しのバックグラウンド音声継続に入る前に、
+    /// 映像トラックだけ先に無効化する。映像描画が止まる
+    /// 切り替えで音声まで一瞬止まるのを避けるため、
+    /// バックグラウンド化を待たず非アクティブ化で呼ぶ。
+    /// 自動PiP ON・PiP中・Music・音声のみ再生は触らない
+    func disableVideoTracksForBackgroundIfNeeded() {
+        guard Settings.backgroundPlayback, !Settings.autoPiP,
+              !isMusicTrack, !player.currentAudioOnly,
+              player.currentVideoID != nil,
+              pipController?.isPictureInPictureActive != true
+        else { return }
+        player.setVideoTracksDisabledForBackground(true)
+    }
+
+    /// 前面復帰で映像トラックを再有効化する。
+    /// 無効化していなければ何もしない
+    func restoreVideoTracksAfterForeground() {
+        guard player.videoTracksDisabledForBackground else { return }
+        player.setVideoTracksDisabledForBackground(false)
+    }
+
     // MARK: AVPictureInPictureControllerDelegate
 
     nonisolated func pictureInPictureController(
@@ -3986,6 +4149,22 @@ final class PlaybackSession: NSObject, ObservableObject,
                 presentedVideo = video
             }
             completionHandler(true)
+        }
+    }
+
+    /// PiPをバックグラウンドで閉じて音声だけ継続する形でも、
+    /// 映像描画の停止で音が一瞬止まらないよう映像を止める。
+    /// アプリへ戻る形（前面）では触らない。自動PiP設定に
+    /// 関わらず、PiPが終わった後の音声継続が対象
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            guard UIApplication.shared.applicationState
+                    == .background,
+                  Settings.backgroundPlayback,
+                  !isMusicTrack, !player.currentAudioOnly,
+                  player.currentVideoID != nil else { return }
+            player.setVideoTracksDisabledForBackground(true)
         }
     }
 }
@@ -4678,8 +4857,6 @@ struct PlayerView: View {
     /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
     /// 原点を越えて反対側の動作には移らない
     @State private var fullscreenDragDirection: CGFloat = 0
-    /// その他の動画欄のチップ選択（すべて／おすすめ）
-    @State private var upNextChip = 0
     /// その他の動画カード「…」メニューの再生リスト保存先
     @State private var upNextSaveTarget: VideoItem?
     /// 「…」メニューの保存結果表示（無反応に見えないように）
@@ -4697,8 +4874,6 @@ struct PlayerView: View {
     @State private var embedApprovedKey: String? = nil
     @State private var embedDeclinedKey: String? = nil
     @EnvironmentObject private var session: PlaybackSession
-
-    private let speeds: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
 
     /// 方向固定を適用した実効ドラッグ量（下方向が正）。
     /// 最初の方向を固定し、その方向側の量だけを返す。
@@ -5791,28 +5966,6 @@ struct PlayerView: View {
             .padding(.trailing, 12)
             .padding(.top, 10)
 
-            HStack(spacing: 10) {
-                ForEach(Array([L("すべて"), L("おすすめ")].enumerated()),
-                        id: \.offset) { index, label in
-                    Button {
-                        upNextChip = index
-                    } label: {
-                        Text(label)
-                            .font(.subheadline.bold())
-                            .foregroundColor(upNextChip == index
-                                             ? .black : .white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(upNextChip == index
-                                        ? Color.white
-                                        : Color.white.opacity(0.18))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 24)
-
             if session.upNext.isEmpty {
                 Text(verbatim: L("関連動画を読み込み中…"))
                     .font(.footnote)
@@ -6002,10 +6155,6 @@ struct PlayerView: View {
                 .ytGlassCircleOnly()
                 .contentShape(Rectangle())
         }
-    }
-
-    private func speedLabel(_ speed: Float) -> String {
-        speed == 1.0 ? L("標準") : String(format: L("%g倍"), speed)
     }
 }
 
@@ -6417,11 +6566,11 @@ struct MiniPlayerView: View {
 }
 
 
-/// 再生位置（秒）をメインスレッドからローダーのキューへ
-/// 渡すための箱。HDR先読み制限の判定に使う
-/// googlevideo のメディア取得を URLSession 経由に差し替えるローダー。
-/// AVPlayer の直fetchは IP/UA の不一致で 403 になることがあるため、
-/// API と同じ経路・同じ UA で取得して AVPlayer に渡す。
+/// HLSプレイリスト取得を URLSession 経由に差し替えるローダー。
+/// VP9絞り込み・HDR variant除外でマスター書き換えが要る
+/// 候補だけが経由し、セグメントはhttpsへリダイレクトして
+/// AVPlayerに直接取らせる。プレイリストはAPIと同じ経路・
+/// 同じUAで取得して書き換えてから渡す。
 final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                                URLSessionDataDelegate {
     static let queue = DispatchQueue(label: "ytlite.stream-proxy")
@@ -6449,41 +6598,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// そちらの絞り込み（コーデック・HDR/SDR指定済み）が
     /// 優先される
     var excludeHDRVariants = false
-    /// HLSマスター／プレイリストの取得用ローダーか。
-    /// HLSのセグメントはカスタムスキームのままデータで
-    /// 渡すとAVPlayerが「custom url not redirect」
-    /// （CoreMediaErrorDomain -12881）で失敗するため、
-    /// セグメント要求はhttpsへリダイレクトして答える
-    var isHLSProxy = false
-    /// 応答で判明したリソース全体長（queue上のみ）
-    var knownTotalLength: Int64? = nil
-    /// 1回の取得で要求する最大バイト数。googlevideoの
-    /// 範囲要求には時間換算で約60秒分の上限がある
-    /// （VM実測2026-12-20、動画2Zhv7SjAKeg: 音声
-    /// 130kbpsは1MB=約62秒分まで206・1.1MBから403、
-    /// 映像1080p60 HDRは44MB=約60秒分まで206・
-    /// 45MBから403。末尾までの開いた要求も403）。
-    /// 固定8MB区切りだと映像は約11秒分で通るのに
-    /// 音声は約490秒分になって403で失敗していた。
-    /// 全体長と実長が
-    /// 分かる取得は約25秒分に区切り、分からない取得は
-    /// この上限以下に区切って、足りない分は完了後に
-    /// 続きを取る。403が返ったら区切りを半分にして
-    /// 取り直す受け皿も付ける（下の応答処理）
-    static let fetchChunkBytes: Int64 = 8_000_000
-    /// 403時に区切りを下げていく下限
-    static let minFetchChunkBytes: Int64 = 262_144
+    /// プレイリスト蓄積の上限（バイト）。先読みの1件上限
+    /// （2MB）より大きく取り、先読みを諦めた通常取得の
+    /// フォールバックを狭めない。超えたら取得失敗にする
+    private static let maxPlaylistBytes = 8_000_000
 
-    /// このローダーの取得区切り（固定上限。403で半減）
-    var fetchChunkLimit: Int64 { Self.fetchChunkBytes }
-
-    /// 進行中リクエスト。プレイリストだけ書き換えのため全体を溜め、
-    /// セグメント/プログレッシブは受け取りながら渡す（メモリピークと開始遅延を削減）。
+    /// 進行中リクエスト。プレイリストは書き換えのため
+    /// 全体を溜めてから渡す
     private struct Pending {
         let loadingRequest: AVAssetResourceLoadingRequest
         /// キャンセル時に即止めるためのタスク参照。getAllTasks
-        /// 経由だと非同期で、その間も旧位置のセグメント取得が
-        /// 接続と帯域を取り合い、シーク先の取得が遅れる
+        /// 経由だと非同期で、その間も旧位置の取得が接続と
+        /// 帯域を取り合い、シーク先の取得が遅れる
         var task: URLSessionDataTask
         /// 取得URL
         var url: URL
@@ -6491,26 +6617,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let cacheKey: String
         let userAgent: String
         weak var loader: StreamProxyLoader?
-        var playlistData: Data? // nil=逐次方式 / 非nil=プレイリスト蓄積中
+        var playlistData = Data()
         var mimeType: String?
-        /// AVPlayerへ渡し終えた末尾のバイト位置
-        var deliveredEndOffset: Int64
-        /// 要求範囲の末尾（排他）。末尾まで要求ならnil
-        let requestedEndOffset: Int64?
-        /// リソース全体の長さ（応答で判明したら入る）
-        var totalLength: Int64? = nil
-        /// contentInformationを渡し済みか（再開時に二重に渡さない）
-        var infoSent = false
-        /// 今回取得する範囲の末尾（排他）。区切って取る場合の
-        /// 続き判定に使う
-        var fetchEndOffset: Int64? = nil
-        /// この要求の取得区切り（バイト）。403で半分に
-        /// 下げたら、続きもその大きさで取る
-        var fetchChunkLimit: Int64 =
-            StreamProxyLoader.fetchChunkBytes
-        /// 要求範囲を区切って今回分だけ取る形か。全体長を
-        /// 応答長から推定してはいけない判定に使う
-        var isChunkTruncated = false
     }
     /// 進行中リクエストはタスクIDで引く。アクセスは全てSelf.queue上
     /// （resourceLoaderデリゲートもURLSessionデリゲートも同じキュー）
@@ -6519,16 +6627,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     //
     // HLS開始は「マスター→variantプレイリスト→初回セグメント」と
     // 往復が直列に3回並ぶ。マスター取得完了の時点でvariant
-    // プレイリストを並行先読みし、初期上限（1.5Mbps）内で
-    // 選ばれそうなvariantの初回セグメントまで先読みしておくと、
-    // AVPlayerの要求がキャッシュ命中／進行中取得への相乗りになり、
-    // 往復1〜2回分（推定50〜300ms）開始が早くなる。
+    // プレイリストを並行先読みしておくと、AVPlayerの要求が
+    // キャッシュ命中／進行中取得への相乗りになり、往復1回分
+    // （推定50〜300ms）開始が早くなる。セグメントは
+    // リダイレクト取得のため先読みしない。
     // キャッシュは1回使ったら捨てる（ライブの古いプレイリストを
-    // 繰り返し渡さないため）。命中しなければ従来経路そのまま。
+    // 繰り返し渡さないため）。命中しなければ通常取得そのまま。
     private struct CachedResponse {
         var data: Data
         var mimeType: String?
-        var isPlaylist: Bool
         var storedAt: Date
         var ttl: TimeInterval
     }
@@ -6542,9 +6649,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private struct Prefetch {
         let cacheKey: String
         let url: URL
-        let isPlaylist: Bool
-        /// variantプレイリストの場合、初回セグメントも先読みするか
-        let prefetchSegments: Bool
         let userAgent: String
         let task: URLSessionDataTask
         var data = Data()
@@ -6651,21 +6755,21 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
               let originalURL = Self.original(requestURL) else { return false }
         let url = originalURL
         let cacheKey = originalURL.absoluteString
-        // HLSセグメント（プレイリスト以外）はカスタムスキームの
-        // ままデータを渡さず、httpsへリダイレクトして答える。
-        // プレイリストはカスタムスキームで渡せるが、セグメントは
-        // リダイレクトでないとAVPlayerが-12881
-        // 「custom url not redirect」で失敗する（VP9 HLS候補と
-        // HDRオフの従来HLSがプロキシ経由になった#229〜#230で
-        // 実機発生）。UAはリダイレクト要求に載せる
+        // このローダーはHLSプレイリスト専用（VP9絞り込み・
+        // HDR variant除外のマスター書き換えが要る候補だけが
+        // 経由する）。プレイリスト以外（セグメント等）は
+        // カスタムスキームのままデータを渡さず、httpsへ
+        // リダイレクトして答える。セグメントはリダイレクトで
+        // ないとAVPlayerが-12881「custom url not redirect」で
+        // 失敗する（#229〜#230で実機発生）。UAはリダイレクト
+        // 要求に載せる。
         // プレイリスト判定は拡張子だけ。セグメントURLにも
         // /api/manifest/.../sq/... や
         // .../playlist/index.m3u8/sq/.../file/seg.ts の形で
         // "manifest" が含まれるため、path.contains("manifest")
         // で判定するとセグメントまでプレイリスト扱いになり
         // リダイレクトされず-12881になる（HDRオフ実機報告）
-        if isHLSProxy,
-           originalURL.pathExtension != "m3u8" {
+        if originalURL.pathExtension != "m3u8" {
             var redirect = AppNetwork.request(url: url)
             redirect.setValue(userAgent,
                               forHTTPHeaderField: "User-Agent")
@@ -6679,19 +6783,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
            Self.canServe(cached.data, for: loadingRequest) {
             Self.serve(loadingRequest, data: cached.data,
                        mimeType: cached.mimeType,
-                       isPlaylist: cached.isPlaylist,
                        hlsSelection: hlsSelection,
                        excludeHDRVariants: excludeHDRVariants)
-            // 選ばれたvariantが先読み対象外だった場合でも、
-            // ここで初回セグメント先読みを始める（マスターは
-            // 先読み完了時に連鎖済みなので除く）
-            if cached.isPlaylist,
-               let text = String(data: cached.data, encoding: .utf8),
-               !text.contains("#EXT-X-STREAM-INF") {
-                Self.prefetchFirstSegments(
-                    playlistText: text, baseURL: originalURL,
-                    userAgent: userAgent)
-            }
             return true
         }
         // 先読みが進行中なら相乗る（重複取得しない）。
@@ -6711,6 +6804,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         return true
     }
 
+    /// プレイリスト取得の開始。範囲指定せず全体を取る
+    /// （Range付きで206の部分プレイリストが返ると、
+    /// serve側が全体として扱って切り取り位置がずれ、
+    /// 壊れたマスターを渡して-12881で失敗し得る。
+    /// HTTP 206 manifestで-12881の実機報告）。
+    /// 要求範囲への切り取りはserve側で行う
     private static func startFetch(
         loadingRequest: AVAssetResourceLoadingRequest, url: URL,
         cacheKey: String, userAgent: String,
@@ -6719,113 +6818,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // サムネイル等の通常取得より優先させる
         request.networkServiceType = .responsiveAV
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        // プレイリストは全体を溜めて書き換えるため区切らない。
-        // メディア本体はfetchChunkBytes以下に区切る（大きい
-        // 範囲・開いた範囲要求はgooglevideoに403で弾かれる
-        // ことがあるため。続きは完了処理で取り足す）
-        let isPlaylistURL = url.pathExtension == "m3u8"
-        var fetchEndOffset: Int64? = nil
-        var isChunkTruncated = false
-        let chunkLimit = loader?.fetchChunkLimit
-            ?? fetchChunkBytes
-        if let dataRequest = loadingRequest.dataRequest {
-            let start = dataRequest.requestedOffset
-            if let total = loader?.knownTotalLength, total > 0,
-               start >= total, !isPlaylistURL {
-                // 既知の終端より先の要求は、データ無しで
-                // 完了させる（416で失敗にしない）
-                if let info = loadingRequest
-                    .contentInformationRequest {
-                    info.isByteRangeAccessSupported = true
-                    info.contentLength = total
-                }
-                loadingRequest.finishLoading()
-                return
-            }
-            if isPlaylistURL {
-                // プレイリストは範囲指定せず全体を取る。
-                // Range付きで206の部分プレイリストが返ると、
-                // serve側が全体として扱って切り取り位置がずれ、
-                // 壊れたマスターを渡して-12881で失敗し得る
-                // （HTTP 206 manifestで-12881の実機報告）。
-                // 要求範囲への切り取りはserve側で行う
-            } else {
-                let requestedEnd: Int64? = dataRequest
-                    .requestsAllDataToEndOfResource
-                    ? nil
-                    : start + Int64(dataRequest.requestedLength)
-                var fetchEnd = min(requestedEnd
-                                       ?? start + chunkLimit,
-                                   start + chunkLimit)
-                if let total = loader?.knownTotalLength, total > 0 {
-                    fetchEnd = min(fetchEnd, total)
-                }
-                fetchEndOffset = fetchEnd
-                isChunkTruncated = requestedEnd == nil
-                    ? (loader?.knownTotalLength ?? 0) <= 0
-                        || fetchEnd
-                            < (loader?.knownTotalLength ?? fetchEnd)
-                    : fetchEnd < (requestedEnd ?? fetchEnd)
-                if fetchEnd > start {
-                    request.setValue(
-                        "bytes=\(start)-\(fetchEnd - 1)",
-                        forHTTPHeaderField: "Range")
-                }
-            }
-        }
         let task = session.dataTask(with: request)
-        let dataRequest = loadingRequest.dataRequest
-        var entry = Pending(
+        pending[task.taskIdentifier] = Pending(
             loadingRequest: loadingRequest, task: task,
             url: url, cacheKey: cacheKey,
-            userAgent: userAgent, loader: loader,
-            playlistData: nil, mimeType: nil,
-            deliveredEndOffset: dataRequest?.requestedOffset ?? 0,
-            requestedEndOffset: dataRequest.flatMap {
-                $0.requestsAllDataToEndOfResource
-                    ? nil
-                    : $0.requestedOffset + Int64($0.requestedLength)
-            })
-        entry.totalLength = loader?.knownTotalLength
-        entry.fetchEndOffset = fetchEndOffset
-        entry.isChunkTruncated = isChunkTruncated
-        entry.fetchChunkLimit = chunkLimit
-        pending[task.taskIdentifier] = entry
-        task.resume()
-    }
-
-    /// 区切り取得の続きを渡し済み位置から範囲指定で取る
-    /// 待機中の要求を渡し済み位置から範囲指定で再開する
-    private static func restartFetch(_ entry: Pending) {
-        var entry = entry
-        var request = AppNetwork.request(url: entry.url)
-        request.networkServiceType = .responsiveAV
-        request.setValue(entry.userAgent,
-                         forHTTPHeaderField: "User-Agent")
-        let start = entry.deliveredEndOffset
-        // 再開も区切って取る。末尾までの開いた範囲要求は
-        // googlevideoに403で弾かれることがあり、再開の
-        // たびに失敗して再生が止まる経路になっていた
-        var fetchEnd = min(entry.requestedEndOffset
-                               ?? start + entry.fetchChunkLimit,
-                           start + entry.fetchChunkLimit)
-        if let total = entry.totalLength, total > 0 {
-            fetchEnd = min(fetchEnd, total)
-        }
-        guard fetchEnd > start else {
-            entry.loadingRequest.finishLoading()
-            return
-        }
-        entry.fetchEndOffset = fetchEnd
-        entry.isChunkTruncated = entry.requestedEndOffset == nil
-            ? (entry.totalLength ?? 0) <= 0
-                || fetchEnd < (entry.totalLength ?? fetchEnd)
-            : fetchEnd < (entry.requestedEndOffset ?? fetchEnd)
-        request.setValue("bytes=\(start)-\(fetchEnd - 1)",
-                         forHTTPHeaderField: "Range")
-        let task = session.dataTask(with: request)
-        entry.task = task
-        pending[task.taskIdentifier] = entry
+            userAgent: userAgent, loader: loader)
         task.resume()
     }
 
@@ -6849,11 +6846,11 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// なり得る）
     private static func serve(
         _ loadingRequest: AVAssetResourceLoadingRequest, data: Data,
-        mimeType: String?, isPlaylist: Bool,
+        mimeType: String?,
         hlsSelection: HLSVariantSelection? = nil,
         excludeHDRVariants: Bool = false) {
         var payload = data
-        if isPlaylist, let text = String(data: data, encoding: .utf8) {
+        if let text = String(data: data, encoding: .utf8) {
             var playlistText = text
             if text.contains("#EXT-X-STREAM-INF") {
                 if let hlsSelection {
@@ -6906,7 +6903,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             if let mimeType,
                let uti = UTType(mimeType: mimeType)?.identifier {
                 info.contentType = uti
-            } else if isPlaylist {
+            } else {
                 // MIMEが取れない／変換できないプレイリストでも
                 // HLSとして認識させる（種別不明のまま渡すと
                 // -12881で失敗し得る）
@@ -6918,17 +6915,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         if let dataRequest = loadingRequest.dataRequest {
             let offset = Int(dataRequest.requestedOffset)
             if offset < payload.count {
-                if isPlaylist || dataRequest.requestsAllDataToEndOfResource {
-                    dataRequest.respond(
-                        with: payload.subdata(in: offset..<payload.count))
-                } else {
-                    let end = min(offset + dataRequest.requestedLength,
-                                  payload.count)
-                    if offset < end {
-                        dataRequest.respond(
-                            with: payload.subdata(in: offset..<end))
-                    }
-                }
+                dataRequest.respond(
+                    with: payload.subdata(in: offset..<payload.count))
             }
         }
         loadingRequest.finishLoading()
@@ -7101,9 +7089,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     // MARK: 先読みの開始とプレイリスト解析（Self.queue上でのみ呼ぶ）
 
-    private static func startPrefetch(
-        url: URL, isPlaylist: Bool, prefetchSegments: Bool,
-        userAgent: String) {
+    private static func startPrefetch(url: URL, userAgent: String) {
         let cacheKey = url.absoluteString
         pruneResponseCache()
         guard responseCache[cacheKey] == nil,
@@ -7114,17 +7100,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         let task = session.dataTask(with: request)
         prefetches[task.taskIdentifier] = Prefetch(
-            cacheKey: cacheKey, url: url, isPlaylist: isPlaylist,
-            prefetchSegments: prefetchSegments, userAgent: userAgent,
-            task: task)
+            cacheKey: cacheKey, url: url,
+            userAgent: userAgent, task: task)
         prefetchByKey[cacheKey] = task.taskIdentifier
         task.resume()
     }
 
     /// マスター取得完了時: variantプレイリストを並行先読みする。
     /// 初期ビットレート上限（1.5Mbps）内で最も高いvariantと
-    /// 音声レンディションだけ初回セグメントまで先読みする
-    /// （全variantのセグメントを取ると帯域の無駄が大きいため）。
+    /// 音声レンディションを先に開始する
     private static func prefetchVariants(
         masterText: String, baseURL: URL,
         userAgent: String,
@@ -7161,7 +7145,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let chosen: (url: URL, bandwidth: Int, height: Int?)?
         if let maxHeight = hlsSelection?.maxHeight {
             // 絞り込み経路は上限高さのvariantが選ばれる想定で、
-            // その初回セグメントまで先読みする
+            // そのプレイリストを先に先読みする
             let within = variants.filter {
                 ($0.height ?? Int.max) <= maxHeight
             }
@@ -7181,43 +7165,17 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             ($0.url == chosen?.url ? 0 : 1) < ($1.url == chosen?.url ? 0 : 1)
         }
         if let first = ordered.first {
-            startPrefetch(
-                url: first.url, isPlaylist: true,
-                prefetchSegments: first.url == chosen?.url,
-                userAgent: userAgent)
+            startPrefetch(url: first.url, userAgent: userAgent)
         }
         if let firstAudio = audioURLs.first {
-            startPrefetch(
-                url: firstAudio, isPlaylist: true,
-                prefetchSegments: true,
-                userAgent: userAgent)
+            startPrefetch(url: firstAudio, userAgent: userAgent)
         }
         for variant in ordered.dropFirst().prefix(7) {
-            startPrefetch(
-                url: variant.url, isPlaylist: true,
-                prefetchSegments: variant.url == chosen?.url,
-                userAgent: userAgent)
+            startPrefetch(url: variant.url, userAgent: userAgent)
         }
         for audioURL in audioURLs.dropFirst().prefix(1) {
-            startPrefetch(
-                url: audioURL, isPlaylist: true,
-                prefetchSegments: false,
-                userAgent: userAgent)
+            startPrefetch(url: audioURL, userAgent: userAgent)
         }
-    }
-
-    /// variantプレイリスト取得完了時: 初回セグメント（と初期化
-    /// セグメント）を先読みする。VODのみ（ライブはセグメントが
-    /// 進むため古いものを掴まない）。
-    /// ただしHLSセグメントはリダイレクトでhttpsから直接
-    /// 取らせる形に変えたため、先読みしたセグメントデータを
-    /// 渡す経路が無く、先読み自体が帯域の無駄になる。
-    /// プレイリスト先読み（マスター→variant）は従来通り効く
-    private static func prefetchFirstSegments(
-        playlistText: String, baseURL: URL,
-        userAgent: String) {
-        // セグメントはリダイレクト取得のため先読みしない
-        _ = (playlistText, baseURL, userAgent)
     }
 
     private static func attributeURI(_ line: String) -> String? {
@@ -7228,51 +7186,48 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         return String(line[start.upperBound..<end.lowerBound])
     }
 
-    /// プレイリスト取得完了後の次段先読み（通常取得・先読み共通）
+    /// マスター取得完了後のvariant先読み（通常取得・先読み共通）。
+    /// variantプレイリストでは次段は無い（セグメントは
+    /// リダイレクト取得のため先読みしない）
     private static func chainPrefetch(
-        playlistText: String, baseURL: URL, prefetchSegments: Bool,
+        playlistText: String, baseURL: URL,
         userAgent: String, keepingKey: String?,
         hlsSelection: HLSVariantSelection? = nil,
         excludeHDRVariants: Bool = false) {
-        if playlistText.contains("#EXT-X-STREAM-INF") {
-            // 別動画のマスターが来たら古い先読みは捨てる。
-            // 進行中も、実際の要求が相乗りしていない分は止める
-            // （相乗り中は再生に必要な取得なので止めない）
-            responseCache = responseCache.filter { $0.key == keepingKey }
-            for (id, prefetch) in prefetches
-            where prefetch.cacheKey != keepingKey
-                    && prefetch.waiters.isEmpty {
-                prefetch.task.cancel()
-                // 完了通知を待つと上限枠を塞いで新しい先読みが
-                // 始められないため、登録もここで外す（完了通知は
-                // 登録なしで素通りする）
-                prefetches[id] = nil
-                prefetchByKey[prefetch.cacheKey] = nil
-            }
-            pruneResponseCache()
-            // 絞り込み経路・HDRオフでは残したvariantだけ先読みする
-            // （落としたvariantの取得で帯域を使わない。
-            // 合うvariantが無ければ先読み自体しない）
-            let masterText: String
-            if let hlsSelection {
-                guard let filtered = filteredSelectionMaster(
-                    playlistText, selection: hlsSelection)
-                else { return }
-                masterText = filtered
-            } else if excludeHDRVariants,
-                      let filtered = filteredSDRMaster(playlistText) {
-                masterText = filtered
-            } else {
-                masterText = playlistText
-            }
-            prefetchVariants(masterText: masterText, baseURL: baseURL,
-                             userAgent: userAgent,
-                             hlsSelection: hlsSelection)
-        } else if prefetchSegments {
-            prefetchFirstSegments(playlistText: playlistText,
-                                  baseURL: baseURL,
-                                  userAgent: userAgent)
+        guard playlistText.contains("#EXT-X-STREAM-INF") else { return }
+        // 別動画のマスターが来たら古い先読みは捨てる。
+        // 進行中も、実際の要求が相乗りしていない分は止める
+        // （相乗り中は再生に必要な取得なので止めない）
+        responseCache = responseCache.filter { $0.key == keepingKey }
+        for (id, prefetch) in prefetches
+        where prefetch.cacheKey != keepingKey
+                && prefetch.waiters.isEmpty {
+            prefetch.task.cancel()
+            // 完了通知を待つと上限枠を塞いで新しい先読みが
+            // 始められないため、登録もここで外す（完了通知は
+            // 登録なしで素通りする）
+            prefetches[id] = nil
+            prefetchByKey[prefetch.cacheKey] = nil
         }
+        pruneResponseCache()
+        // 絞り込み経路・HDRオフでは残したvariantだけ先読みする
+        // （落としたvariantの取得で帯域を使わない。
+        // 合うvariantが無ければ先読み自体しない）
+        let masterText: String
+        if let hlsSelection {
+            guard let filtered = filteredSelectionMaster(
+                playlistText, selection: hlsSelection)
+            else { return }
+            masterText = filtered
+        } else if excludeHDRVariants,
+                  let filtered = filteredSDRMaster(playlistText) {
+            masterText = filtered
+        } else {
+            masterText = playlistText
+        }
+        prefetchVariants(masterText: masterText, baseURL: baseURL,
+                         userAgent: userAgent,
+                         hlsSelection: hlsSelection)
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -7294,7 +7249,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
     }
 
-    // MARK: URLSessionDataDelegate（逐次方式）
+    // MARK: URLSessionDataDelegate（プレイリスト蓄積方式）
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
                     didReceive response: URLResponse,
@@ -7319,32 +7274,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
         entry.loader?.onStatus?("HTTP \(http.statusCode) \(entry.url.host ?? "")")
-        if http.statusCode == 416,
-           entry.loadingRequest.dataRequest != nil {
-            // 要求範囲が終端より先。データ無しで完了させる
-            // （区切って取る続き判定で終端を踏んだ場合も含む）
-            Self.pending[dataTask.taskIdentifier] = nil
-            entry.loadingRequest.finishLoading()
-            completionHandler(.cancel)
-            return
-        }
-        if http.statusCode == 403,
-           entry.loadingRequest.dataRequest != nil,
-           entry.url.pathExtension != "m3u8",
-           entry.fetchChunkLimit > Self.minFetchChunkBytes {
-            // 範囲が大きすぎて弾かれた可能性。区切りを
-            // 半分にして渡し済み位置から取り直す
-            // （全体長が分からず時間換算できなかった
-            // 取得や、上限が想定より小さい場合の受け皿。
-            // 本当に弾かれている場合は下限まで下げて
-            // 数回で通常の失敗に落ちる）
-            Self.pending[dataTask.taskIdentifier] = nil
-            entry.fetchChunkLimit = max(
-                Self.minFetchChunkBytes, entry.fetchChunkLimit / 2)
-            Self.restartFetch(entry)
-            completionHandler(.cancel)
-            return
-        }
         if http.statusCode >= 400 {
             Self.pending[dataTask.taskIdentifier] = nil
             entry.loadingRequest.finishLoading(
@@ -7353,63 +7282,15 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             completionHandler(.cancel)
             return
         }
-        // 先読み制限で止めた取得の再開で範囲指定が無視され
-        // 200（全体）が返ったら、渡し済み位置とずれたデータを
-        // 渡して壊すより失敗にして次の候補へ落とす
-        if entry.infoSent, http.statusCode == 200, entry.url.pathExtension != "m3u8" {
-            Self.pending[dataTask.taskIdentifier] = nil
-            entry.loadingRequest.finishLoading(
-                with: NSError(domain: "YTLiteStream", code: http.statusCode,
-                              userInfo: [NSLocalizedDescriptionKey: "Range ignored"]))
-            completionHandler(.cancel)
-            return
-        }
-        let isPlaylist = entry.url.pathExtension == "m3u8"
-            || (http.mimeType?.contains("mpegurl") ?? false)
-        if isPlaylist { entry.playlistData = Data() }
+        entry.playlistData = Data()
         entry.mimeType = http.mimeType
-        // 先読み制限の換算用に全体長を控える。範囲要求への
-        // 206応答ではContent-Rangeの総量、無ければ
-        // 開始位置+残量。200応答（範囲無視）は応答長が全体
-        if let range = http.value(forHTTPHeaderField: "Content-Range"),
-           let total = range.split(separator: "/").last,
-           let length = Int64(total), length > 0 {
-            entry.totalLength = length
-        } else if http.expectedContentLength > 0, !isPlaylist,
-                  !entry.isChunkTruncated {
-            // 区切って取っている場合は応答長が今回分だけ
-            // なので、全体長として推定しない
-            // （Content-Rangeがあれば上の分岐で取れている）
-            entry.totalLength = http.statusCode == 206
-                ? entry.deliveredEndOffset + http.expectedContentLength
-                : http.expectedContentLength
-        }
-        // 次の範囲要求を開始前に制限へ掛けられるよう、
-        // 全体長をローダー側にも覚えさせる
-        if let total = entry.totalLength, !isPlaylist {
-            entry.loader?.knownTotalLength = total
-        }
-        // 先読み制限で止めた取得の再開時は、既に渡した
-        // contentInformationを二重に渡さない
-        if !entry.infoSent,
-           let info = entry.loadingRequest.contentInformationRequest {
+        if let info = entry.loadingRequest.contentInformationRequest {
             if let mime = http.mimeType,
                let uti = UTType(mimeType: mime)?.identifier {
                 info.contentType = uti
             }
             info.isByteRangeAccessSupported = true
-            if let total = entry.totalLength {
-                info.contentLength = total
-            } else if http.expectedContentLength > 0, !isPlaylist,
-                      !entry.isChunkTruncated {
-                // 区切って取っている場合は応答長が今回分だけ
-                // なので、全体長として渡さない（渡すと区切り
-                // 位置で終端とみなされ、続きを渡しても
-                // 再生が止まる）。全体長不明のままにする
-                info.contentLength = http.expectedContentLength
-            }
         }
-        entry.infoSent = true
         Self.pending[dataTask.taskIdentifier] = entry
         completionHandler(.allow)
     }
@@ -7420,13 +7301,12 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             prefetch.data.append(data)
             // 想定より大きいものは先読みを諦める（メモリ保護）。
             // 待機者は完了処理で通常取得へ落ちる
-            let cap = prefetch.isPlaylist ? 2_000_000 : 8_000_000
             // 1件ずつは上限内でも、並行分を合わせると膨らむため
             // 合計でも頭打ちにする（超えた分はこの先読みを諦める）
             let inFlightBytes = Self.prefetches.values.reduce(0) {
                 $0 + $1.data.count
             } + data.count
-            if prefetch.data.count > cap
+            if prefetch.data.count > 2_000_000
                 || inFlightBytes > Self.maxInFlightPrefetchBytes {
                 prefetch.failed = true
                 prefetch.data = Data()
@@ -7438,32 +7318,19 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             return
         }
         guard var entry = Self.pending[dataTask.taskIdentifier] else { return }
-        if entry.playlistData != nil {
-            entry.playlistData?.append(data)
-            Self.pending[dataTask.taskIdentifier] = entry
-        } else if let dataRequest = entry.loadingRequest.dataRequest {
-            // 要求範囲を超えて渡さない。超えた分まで渡し済み
-            // として数えると、再開位置が実際に受け取られた
-            // 位置とずれてデータが欠け、再生が止まる
-            var payload = data
-            if let end = entry.requestedEndOffset {
-                let remaining = end - dataRequest.currentOffset
-                if remaining <= 0 {
-                    payload = Data()
-                } else if Int64(payload.count) > remaining {
-                    payload = Data(payload.prefix(Int(remaining)))
-                }
-            }
-            if !payload.isEmpty {
-                dataRequest.respond(with: payload)
-            }
-            // 再開位置は実際に受け取られた位置に合わせる
-            entry.deliveredEndOffset = dataRequest.currentOffset
-            Self.pending[dataTask.taskIdentifier] = entry
-        } else {
-            entry.deliveredEndOffset += Int64(data.count)
-            Self.pending[dataTask.taskIdentifier] = entry
+        entry.playlistData.append(data)
+        if entry.playlistData.count > Self.maxPlaylistBytes {
+            // 上限超えは蓄積を止めて取得失敗にする（完了通知は
+            // 登録を外してあるため素通りする）
+            Self.pending[dataTask.taskIdentifier] = nil
+            dataTask.cancel()
+            entry.loadingRequest.finishLoading(
+                with: NSError(domain: "YTLiteStream", code: -3,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                            "Playlist too large"]))
+            return
         }
+        Self.pending[dataTask.taskIdentifier] = entry
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -7483,14 +7350,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 }
                 return
             }
-            let text = prefetch.isPlaylist
-                ? String(data: prefetch.data, encoding: .utf8) : nil
+            let text = String(data: prefetch.data, encoding: .utf8)
             let isMaster = text?.contains("#EXT-X-STREAM-INF") ?? false
             let isVOD = text?.contains("#EXT-X-ENDLIST") ?? false
-            // ライブのvariantはすぐ古くなるので短命、VODと
-            // セグメントは先読み解決の再利用期限（10分）に合わせる
+            // ライブのvariantはすぐ古くなるので短命、VODは
+            // 先読み解決の再利用期限（10分）に合わせる
             let ttl: TimeInterval = isMaster ? 120
-                : (prefetch.isPlaylist && !isVOD ? 15 : 600)
+                : (!isVOD ? 15 : 600)
             if prefetch.waiters.isEmpty {
                 // 合計上限より大きい1件は抱えない。格納後に
                 // 期限切れ・古い分から掃除して上限内に収める
@@ -7500,7 +7366,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         CachedResponse(
                             data: prefetch.data,
                             mimeType: prefetch.mimeType,
-                            isPlaylist: prefetch.isPlaylist,
                             storedAt: Date(), ttl: ttl)
                     Self.pruneResponseCache()
                 }
@@ -7511,7 +7376,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                         Self.serve(waiter.loadingRequest,
                                    data: prefetch.data,
                                    mimeType: prefetch.mimeType,
-                                   isPlaylist: prefetch.isPlaylist,
                                    hlsSelection:
                                        waiter.loader?.hlsSelection,
                                    excludeHDRVariants:
@@ -7530,8 +7394,6 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             if let text {
                 Self.chainPrefetch(
                     playlistText: text, baseURL: prefetch.url,
-                    prefetchSegments: prefetch.prefetchSegments
-                        || !prefetch.waiters.isEmpty,
                     userAgent: prefetch.userAgent,
                     keepingKey: prefetch.cacheKey,
                     hlsSelection: prefetch.waiters
@@ -7549,47 +7411,24 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             entry.loadingRequest.finishLoading(with: error)
             return
         }
-        if let playlist = entry.playlistData {
-            let text = String(data: playlist, encoding: .utf8)
-            Self.serve(entry.loadingRequest, data: playlist,
-                       mimeType: entry.mimeType, isPlaylist: true,
-                       hlsSelection: entry.loader?.hlsSelection,
-                       excludeHDRVariants:
-                           entry.loader?.excludeHDRVariants
-                           ?? false)
-            // 次段（variant／初回セグメント）の先読みを始める。
-            // AVPlayerがvariantを要求した時点でそのvariantが
-            // 選ばれたことが分かるため、通常取得のvariantでも
-            // 初回セグメント先読みの対象にする
-            if let text {
-                Self.chainPrefetch(
-                    playlistText: text,
-                    baseURL: URL(string: entry.cacheKey) ?? entry.url,
-                    prefetchSegments: true,
-                    userAgent: entry.userAgent,
-                    keepingKey: nil,
-                    hlsSelection: entry.loader?.hlsSelection,
-                    excludeHDRVariants:
-                        entry.loader?.excludeHDRVariants ?? false)
-            }
-            return
+        let playlist = entry.playlistData
+        Self.serve(entry.loadingRequest, data: playlist,
+                   mimeType: entry.mimeType,
+                   hlsSelection: entry.loader?.hlsSelection,
+                   excludeHDRVariants:
+                       entry.loader?.excludeHDRVariants
+                       ?? false)
+        // マスターなら次段（variantプレイリスト）の先読みを始める
+        if let text = String(data: playlist, encoding: .utf8) {
+            Self.chainPrefetch(
+                playlistText: text,
+                baseURL: URL(string: entry.cacheKey) ?? entry.url,
+                userAgent: entry.userAgent,
+                keepingKey: nil,
+                hlsSelection: entry.loader?.hlsSelection,
+                excludeHDRVariants:
+                    entry.loader?.excludeHDRVariants ?? false)
         }
-        // 区切って取った分が終わっても要求範囲が残っていれば
-        // 続きを取る。
-        // ここで完了させると、末尾まで要求されたメディアが
-        // 最初の区切り分だけで終わり、再生が止まる
-        let target = entry.requestedEndOffset ?? entry.totalLength
-        let needsMore = target.map {
-            entry.deliveredEndOffset < $0
-        } ?? (entry.isChunkTruncated
-              && (entry.fetchEndOffset.map {
-                  entry.deliveredEndOffset >= $0
-              } ?? false))
-        if needsMore, !entry.loadingRequest.isCancelled {
-            Self.restartFetch(entry)
-            return
-        }
-        entry.loadingRequest.finishLoading()
     }
 }
 

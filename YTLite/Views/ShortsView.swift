@@ -37,17 +37,6 @@ struct ShortsView: View {
     @State private var continuation: String?
     @State private var toastMessage: String?
     @State private var toastToken = 0
-    /// コメントパネルを開いているページのID。開いている間は
-    /// 外側のページングスクロールを止める（コメント欄の最下部で
-    /// さらにスクロールすると、その動きが外側へ伝わって
-    /// 次のショートへ進んでしまうため）
-    @State private var commentsOpenID: String?
-    /// スクロールが止まっているか。scrollPositionの現在ページは
-    /// 移動途中で切り替わるため、そのまま再生を始めると
-    /// スクロールしきる前に次のショートが鳴り始める。
-    /// 止まるまで再生開始を保留する（iOS 18未満は従来通り即時）
-    @State private var scrollSettled = true
-    @State private var pendingPlayID: String?
     /// 左スワイプで開くクリエイターのチャンネルページ（別ページ）。
     /// シートではなく右からスライドする全画面ページで出す（公式方式）
     @State private var creatorPage: CreatorPageRequest?
@@ -86,60 +75,34 @@ struct ShortsView: View {
                         .cornerRadius(20)
                 }
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(shorts) { short in
-                            ShortPageView(short: short,
-                                          player: player,
-                                          isCurrent: short.id == currentID,
-                                          bottomInset: bottomInset,
-                                          tabBarGap: tabBarGap,
-                                          onNotInterested: {
-                                              markNotInterested(short.id)
-                                          },
-                                          onSelectAudioShort: { video in
-                                              selectAudioShort(video,
-                                                               after: short.id)
-                                          },
-                                          onOpenCreator: { channelID, title, avatarURL in
-                                              openCreatorPage(
-                                                  from: short.id,
-                                                  channelID: channelID,
-                                                  title: title,
-                                                  avatarURL: avatarURL)
-                                          },
-                                          onCommentsChange: { open in
-                                              if open {
-                                                  commentsOpenID = short.id
-                                              } else if commentsOpenID
-                                                            == short.id {
-                                                  commentsOpenID = nil
-                                              }
-                                          })
-                                .containerRelativeFrame([.horizontal, .vertical])
-                                .id(short.id)
-                                .onAppear {
-                                    // 末尾3件で先読みしてスワイプを止めない
-                                    if let index = shorts.firstIndex(where: { $0.id == short.id }),
-                                       index >= shorts.count - 3 {
-                                        Task { await loadMore() }
-                                    }
-                                }
+                ShortsFeedView(
+                    videos: $shorts, currentID: $currentID,
+                    player: player,
+                    bottomInset: bottomInset, tabBarGap: tabBarGap,
+                    isActive: isActive, playbackEnabled: isActive,
+                    onLoadMore: { await loadMore() },
+                    onPlayRequest: { id, videos in
+                        startShortPlayback(
+                            id, videos: videos, player: player,
+                            hasContinuation: { continuation != nil })
+                    },
+                    onOpenCreator: { videoID, channelID, title,
+                                     avatarURL in
+                        openCreatorPage(from: videoID,
+                                        channelID: channelID,
+                                        title: title,
+                                        avatarURL: avatarURL)
+                    },
+                    onNotInterestedRemoved: { _, _, _ in
+                        toastMessage = L("興味なしにしました")
+                        toastToken += 1
+                        if shorts.isEmpty {
+                            Task {
+                                await loadMore()
+                                if shorts.isEmpty { await load() }
+                            }
                         }
-                    }
-                    .scrollTargetLayout()
-                }
-                .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $currentID)
-                .scrollDisabled(commentsOpenID != nil)
-                .onShortsScrollSettledChange { settled in
-                    scrollSettled = settled
-                    guard settled, let id = pendingPlayID else { return }
-                    pendingPlayID = nil
-                    guard isActive, currentID == id else { return }
-                    startPlayback(id)
-                }
-                .ignoresSafeArea(edges: .top)
+                    })
             }
 
             if let toastMessage {
@@ -200,34 +163,6 @@ struct ShortsView: View {
             // 帯域を取り合わないため）
             if isActive, shorts.isEmpty { await load() }
         }
-        .onChange(of: currentID) { _, id in
-            guard isActive, let id else { return }
-            // スクロール途中（現在ページだけ先に切り替わった状態）では
-            // まだ再生しない。止まった時点でstartPlaybackする。
-            // 途中で戻ればcurrentIDも戻り、前の動画は止めずに済む
-            if scrollSettled {
-                startPlayback(id)
-            } else {
-                pendingPlayID = id
-            }
-        }
-        .onChange(of: player.ended) { _, ended in
-            // 自動スクロールONなら終了時に次のショートへ
-            guard ended, isActive, Settings.shortsAutoScroll,
-                  let id = currentID,
-                  let index = shorts.firstIndex(where: { $0.id == id })
-            else { return }
-            if index + 1 < shorts.count {
-                withAnimation { currentID = shorts[index + 1].id }
-            } else {
-                Task {
-                    await loadMore()
-                    if index + 1 < shorts.count {
-                        withAnimation { currentID = shorts[index + 1].id }
-                    }
-                }
-            }
-        }
         .onChange(of: isActive) { _, active in
             player.loopEnabled = !Settings.shortsAutoScroll
             session.nowPlayingSuppressed = active
@@ -244,13 +179,10 @@ struct ShortsView: View {
                     player.load(videoID: id)
                 }
             } else {
-                pendingPlayID = nil
-                scrollSettled = true
                 player.pause()
             }
         }
         .onDisappear {
-            pendingPlayID = nil
             player.pause()
             session.nowPlayingSuppressed = false
         }
@@ -283,21 +215,6 @@ struct ShortsView: View {
         creatorPage = nil
         if resumeAfterCreator, isActive { player.play() }
         resumeAfterCreator = false
-    }
-
-    /// スクロールが止まって現在ページが確定してから再生を始める。
-    /// 視聴記録も確定時点だけに付け、通過しただけ・戻したページを
-    /// 視聴済みにしない
-    private func startPlayback(_ id: String) {
-        SeenShorts.record(id)
-        if let short = shorts.first(where: { $0.id == id }) {
-            LocalWatchHistory.record(short, isShort: true)
-        }
-        // スクロールが戻って同じ動画に戻った場合は読み直さない
-        // （一時停止していた場合も勝手に再開しない）
-        guard player.currentVideoID != id else { return }
-        player.load(videoID: id)
-        prefetchNext(after: id)
     }
 
     private func load() async {
@@ -334,7 +251,9 @@ struct ShortsView: View {
             currentID = shorts.first?.id
             if isActive, let id = currentID {
                 player.load(videoID: id)
-                prefetchNext(after: id)
+                prefetchShortNext(
+                    after: id, videos: shorts, player: player,
+                    hasContinuation: { continuation != nil })
             }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
@@ -345,88 +264,6 @@ struct ShortsView: View {
                 "フィード取得失敗: \(nsError.domain) \(nsError.code)")
         }
         isLoading = false
-    }
-
-    /// 次の1件だけ読み込んで0秒で再生停止しておく
-    /// （スクロール時にすぐ再生できる形。凌の指示）。
-    /// 以前は4件並行でplayerリクエストが飛び、botフラグの
-    /// 原因になった可能性があるため1件に絞り、解決の
-    /// bot対策ガード（遅延・間隔）はprefetch側のまま使う。
-    private func prefetchNext(after id: String) {
-        guard let index = shorts.firstIndex(where: { $0.id == id })
-        else {
-            Diag.record(Diag.shorts,
-                        "先読み見送り: 現在位置が一覧に無い")
-            return
-        }
-        guard index + 1 < shorts.count else {
-            Diag.record(
-                Diag.shorts,
-                "先読み見送り: 次が無い（末尾、continuation="
-                    + (continuation == nil ? "無" : "有") + "）")
-            return
-        }
-        let next = shorts[index + 1]
-        let cooldown = InnerTube.cooldownRemainingMinutes
-        if cooldown > 0 {
-            Diag.record(
-                Diag.shorts,
-                "先読み: クールダウン残り\(cooldown)分"
-                    + "（解決済みキャッシュが無ければ見送り）")
-        }
-        player.prefetch(videoID: next.id)
-        // ショート項目はチャンネル情報を持たないので先に解決しておく
-        AvatarStore.shared.request(videoID: next.id,
-                                   channelID: next.channelID)
-        // 静止画はカバーではなく開始フレームを先に取っておく
-        if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
-            Task { _ = await ImageCache.shared.image(for: url) }
-        }
-    }
-
-    /// 「興味なし」: ショート取得元（検索）にはサーバーへ送れる
-    /// feedbackトークンが無いため、ローカルに記録して今後出さず、
-    /// その場で次のショートへ進む
-    private func markNotInterested(_ id: String) {
-        NotInterestedShorts.record(id)
-        SeenShorts.record(id)
-        guard let index = shorts.firstIndex(where: { $0.id == id }) else {
-            return
-        }
-        let wasCurrent = currentID == id
-        let nextID = index + 1 < shorts.count
-            ? shorts[index + 1].id
-            : (index > 0 ? shorts[index - 1].id : nil)
-        withAnimation(.easeInOut(duration: 0.2)) {
-            shorts.remove(at: index)
-            if wasCurrent { currentID = nextID }
-        }
-        if wasCurrent, nextID == nil { player.pause() }
-        toastMessage = L("興味なしにしました")
-        toastToken += 1
-        if shorts.isEmpty {
-            Task {
-                await loadMore()
-                if shorts.isEmpty { await load() }
-            }
-        }
-    }
-
-    /// 音源一覧で選んだショートへ移動する。一覧に無ければ
-    /// 現在の次へ差し込んでから移動する
-    private func selectAudioShort(_ video: VideoItem, after id: String) {
-        if shorts.contains(where: { $0.id == video.id }) {
-            if currentID != video.id {
-                withAnimation { currentID = video.id }
-            }
-            return
-        }
-        if let index = shorts.firstIndex(where: { $0.id == id }) {
-            shorts.insert(video, at: index + 1)
-        } else {
-            shorts.append(video)
-        }
-        withAnimation { currentID = video.id }
     }
 
     private func loadMore() async {
@@ -449,6 +286,285 @@ struct ShortsView: View {
                 "continuation取得失敗: \(nsError.domain)"
                     + " \(nsError.code) → 末尾固定")
         }
+    }
+}
+
+/// ショートの縦ページングフィード。元のフィードと
+/// クリエイターページ内フィードで共通に使う。
+/// スクロール停止待ち・コメント開閉・自動スクロール・
+/// 「興味なし」／音源選択の移動はここに閉じ込め、
+/// 再生開始（記録・先読み）・追加取得・「興味なし」後の
+/// 後始末だけを親へ委ねる。プレーヤーの所有は親のまま
+/// （別ページから戻った時に元の位置・再生状態を戻すため）
+private struct ShortsFeedView: View {
+    @Binding var videos: [VideoItem]
+    @Binding var currentID: String?
+    @ObservedObject var player: PlayerController
+    var bottomInset: CGFloat = 0
+    var tabBarGap: CGFloat = 0
+    /// タブが表示中か。非表示で止め、戻ったら条件により再開する
+    var isActive: Bool
+    /// 再生してよい状態か（別ページ内はフィード表示中も含む）
+    var playbackEnabled: Bool
+    /// タブへ戻った時に止めた分を再開するか。別ページ内のみ
+    /// （元のフィードは親が現在ページを読み直す）
+    var resumesOnActive: Bool = false
+    /// 表示時に現在ページへスクロールを合わせるか。別ページ内のみ
+    /// （scrollPositionの初期値だけでは先頭から始まる場合があるため）
+    var scrollsToCurrentOnAppear: Bool = false
+    var onLoadMore: () async -> Void
+    /// 現在ページが確定した（スクロール停止後）時の再生開始。
+    /// 一覧は確定時点のものを渡す
+    var onPlayRequest: (String, [VideoItem]) -> Void
+    /// 左スワイプでクリエイターのチャンネルページを開く
+    /// （元のショートID, channelID, チャンネル名, アバターURL）。
+    /// 別ページ内ではnilで、代わりにonSwipeRightを使う
+    var onOpenCreator: ((String, String, String, URL?) -> Void)? = nil
+    /// 別ページ内フィード用。右スワイプでグリッドへ戻る
+    var onSwipeRight: (() -> Void)? = nil
+    /// 「興味なし」で外した後の後始末（トースト表示・
+    /// グリッド除去等）。引数はID・現在ページだったか・次のID
+    var onNotInterestedRemoved: (String, Bool, String?) -> Void
+
+    /// コメントパネルを開いているページのID。開いている間は
+    /// ページングスクロールを止める（コメント欄の最下部で
+    /// さらにスクロールすると、その動きが外側へ伝わって
+    /// 次のショートへ進んでしまうため）
+    @State private var commentsOpenID: String?
+    /// スクロールが止まっているか。scrollPositionの現在ページは
+    /// 移動途中で切り替わるため、そのまま再生を始めると
+    /// スクロールしきる前に次のショートが鳴り始める。
+    /// 止まるまで再生開始を保留する（iOS 18未満は従来通り即時）
+    @State private var scrollSettled = true
+    @State private var pendingPlayID: String?
+    /// タブを離れた時に再生中だったか（戻った時の再開判定）
+    @State private var resumeAfterActive = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea(
+                edges: bottomInset > 0 ? .top : .all)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 0) {
+                        ForEach(videos) { short in
+                            ShortPageView(
+                                short: short,
+                                player: player,
+                                isCurrent: short.id == currentID,
+                                bottomInset: bottomInset,
+                                tabBarGap: tabBarGap,
+                                onNotInterested: {
+                                    markNotInterested(short.id)
+                                },
+                                onSelectAudioShort: { video in
+                                    selectAudioShort(video,
+                                                     after: short.id)
+                                },
+                                onOpenCreator: { channelID, title,
+                                                 avatarURL in
+                                    onOpenCreator?(short.id, channelID,
+                                                   title, avatarURL)
+                                },
+                                onSwipeRight: onSwipeRight,
+                                onCommentsChange: { open in
+                                    if open {
+                                        commentsOpenID = short.id
+                                    } else if commentsOpenID
+                                                == short.id {
+                                        commentsOpenID = nil
+                                    }
+                                })
+                                .containerRelativeFrame(
+                                    [.horizontal, .vertical])
+                                .id(short.id)
+                                .onAppear {
+                                    // 末尾3件で先読みして
+                                    // スワイプを止めない
+                                    if let index = videos.firstIndex(
+                                        where: { $0.id == short.id }),
+                                       index >= videos.count - 3 {
+                                        Task { await onLoadMore() }
+                                    }
+                                }
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $currentID)
+                .scrollDisabled(commentsOpenID != nil)
+                .onShortsScrollSettledChange { settled in
+                    scrollSettled = settled
+                    guard settled, let id = pendingPlayID
+                    else { return }
+                    pendingPlayID = nil
+                    guard playbackEnabled, currentID == id
+                    else { return }
+                    onPlayRequest(id, videos)
+                }
+                .ignoresSafeArea(edges: .top)
+                .onAppear {
+                    if scrollsToCurrentOnAppear, let id = currentID {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+            }
+        }
+        .onChange(of: currentID) { _, id in
+            guard playbackEnabled, let id else { return }
+            // スクロール途中（現在ページだけ先に切り替わった状態）では
+            // まだ再生しない。止まった時点で再生を始める。
+            // 途中で戻ればcurrentIDも戻り、前の動画は止めずに済む
+            if scrollSettled {
+                onPlayRequest(id, videos)
+            } else {
+                pendingPlayID = id
+            }
+        }
+        .onChange(of: player.ended) { _, ended in
+            // 自動スクロールONなら終了時に次のショートへ
+            guard ended, playbackEnabled, Settings.shortsAutoScroll,
+                  let id = currentID,
+                  let index = videos.firstIndex(where: { $0.id == id })
+            else { return }
+            if index + 1 < videos.count {
+                withAnimation { currentID = videos[index + 1].id }
+            } else {
+                Task {
+                    await onLoadMore()
+                    if index + 1 < videos.count {
+                        withAnimation {
+                            currentID = videos[index + 1].id
+                        }
+                    }
+                }
+            }
+        }
+        .onChange(of: isActive) { _, active in
+            if active {
+                if resumesOnActive, resumeAfterActive {
+                    player.play()
+                }
+                resumeAfterActive = false
+            } else {
+                resumeAfterActive = resumesOnActive && player.isPlaying
+                pendingPlayID = nil
+                scrollSettled = true
+                player.pause()
+            }
+        }
+        .onDisappear {
+            pendingPlayID = nil
+            player.pause()
+        }
+    }
+
+    /// 「興味なし」: ショート取得元（検索）にはサーバーへ送れる
+    /// feedbackトークンが無いため、ローカルに記録して今後出さず、
+    /// その場で次のショートへ進む
+    private func markNotInterested(_ id: String) {
+        NotInterestedShorts.record(id)
+        SeenShorts.record(id)
+        guard let index = videos.firstIndex(where: { $0.id == id })
+        else { return }
+        let wasCurrent = currentID == id
+        let nextID = index + 1 < videos.count
+            ? videos[index + 1].id
+            : (index > 0 ? videos[index - 1].id : nil)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            videos.remove(at: index)
+            if wasCurrent { currentID = nextID }
+        }
+        if wasCurrent, nextID == nil { player.pause() }
+        onNotInterestedRemoved(id, wasCurrent, nextID)
+    }
+
+    /// 音源一覧で選んだショートへ移動する。一覧に無ければ
+    /// 現在の次へ差し込んでから移動する
+    private func selectAudioShort(_ video: VideoItem, after id: String) {
+        if videos.contains(where: { $0.id == video.id }) {
+            if currentID != video.id {
+                withAnimation { currentID = video.id }
+            }
+            return
+        }
+        if let index = videos.firstIndex(where: { $0.id == id }) {
+            videos.insert(video, at: index + 1)
+        } else {
+            videos.append(video)
+        }
+        withAnimation { currentID = video.id }
+    }
+}
+
+/// スクロールが止まって現在ページが確定してから再生を始める
+/// （元のフィード・別ページ内フィード共通）。視聴記録も
+/// 確定時点だけに付け、通過しただけ・戻したページを
+/// 視聴済みにしない。diagPrefixは診断文言の接頭辞
+/// （別ページ内は「別ページ内」）
+private func startShortPlayback(
+    _ id: String, videos: [VideoItem], player: PlayerController,
+    resumeIfSame: Bool = false, canResume: Bool = false,
+    diagPrefix: String = "", hasContinuation: () -> Bool
+) {
+    SeenShorts.record(id)
+    if let short = videos.first(where: { $0.id == id }) {
+        LocalWatchHistory.record(short, isShort: true)
+    }
+    // スクロールが戻って同じ動画に戻った場合は読み直さない
+    // （一時停止していた場合も勝手に再開しない）
+    guard player.currentVideoID != id else {
+        // グリッドから選び直した時だけ、戻る時に止めた分を
+        // 再開する（スクロールを戻しただけでは再開しない）
+        if resumeIfSame, canResume, !player.isPlaying {
+            player.play()
+        }
+        return
+    }
+    player.load(videoID: id)
+    prefetchShortNext(after: id, videos: videos, player: player,
+                      diagPrefix: diagPrefix,
+                      hasContinuation: hasContinuation)
+}
+
+/// 次の1件だけ読み込んで0秒で再生停止しておく
+/// （スクロール時にすぐ再生できる形。凌の指示）。
+/// 以前は4件並行でplayerリクエストが飛び、botフラグの
+/// 原因になった可能性があるため1件に絞り、解決の
+/// bot対策ガード（遅延・間隔）はprefetch側のまま使う
+private func prefetchShortNext(
+    after id: String, videos: [VideoItem], player: PlayerController,
+    diagPrefix: String = "", hasContinuation: () -> Bool
+) {
+    guard let index = videos.firstIndex(where: { $0.id == id })
+    else {
+        Diag.record(Diag.shorts,
+                    "\(diagPrefix)先読み見送り: 現在位置が一覧に無い")
+        return
+    }
+    guard index + 1 < videos.count else {
+        Diag.record(
+            Diag.shorts,
+            "\(diagPrefix)先読み見送り: 次が無い（末尾、continuation="
+                + (hasContinuation() ? "有" : "無") + "）")
+        return
+    }
+    let next = videos[index + 1]
+    let cooldown = InnerTube.cooldownRemainingMinutes
+    if cooldown > 0 {
+        Diag.record(
+            Diag.shorts,
+            "\(diagPrefix)先読み: クールダウン残り\(cooldown)分"
+                + "（解決済みキャッシュが無ければ見送り）")
+    }
+    player.prefetch(videoID: next.id)
+    // ショート項目はチャンネル情報を持たないので先に解決しておく
+    AvatarStore.shared.request(videoID: next.id,
+                               channelID: next.channelID)
+    // 静止画はカバーではなく開始フレームを先に取っておく
+    if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
+        Task { _ = await ImageCache.shared.image(for: url) }
     }
 }
 
@@ -1003,15 +1119,21 @@ private struct ShortPageView: View {
 }
 
 
-/// 視聴済みショートIDの永続記録。再起動後に同じものが
-/// 先頭から流れてこないよう、取得時に除外する。
-enum SeenShorts {
-    private static let key = "ytlite.seenShorts"
-    private static let cap = 600
-    private static var cached: [String]?
-    private static var cachedSet: Set<String>?
+/// ショートIDの永続記録（視聴済み／興味なしで共通）。
+/// 再起動後に同じものが先頭から流れてこないよう、
+/// 取得時に除外するために使う
+private final class ShortIDRecord {
+    private let key: String
+    private let cap: Int
+    private var cached: [String]?
+    private var cachedSet: Set<String>?
 
-    private static var ids: [String] {
+    init(key: String, cap: Int) {
+        self.key = key
+        self.cap = cap
+    }
+
+    private var ids: [String] {
         if let cached { return cached }
         let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
         cached = saved
@@ -1019,18 +1141,18 @@ enum SeenShorts {
         return saved
     }
 
-    static func contains(_ id: String) -> Bool {
+    func contains(_ id: String) -> Bool {
         _ = ids
         return cachedSet?.contains(id) ?? false
     }
 
-    static func clear() {
+    func clear() {
         cached = []
         cachedSet = []
         UserDefaults.standard.removeObject(forKey: key)
     }
 
-    static func record(_ id: String) {
+    func record(_ id: String) {
         var list = ids
         list.removeAll { $0 == id }
         list.append(id)
@@ -1041,43 +1163,24 @@ enum SeenShorts {
     }
 }
 
+/// 視聴済みショートIDの永続記録
+enum SeenShorts {
+    private static let store = ShortIDRecord(
+        key: "ytlite.seenShorts", cap: 600)
+    static func contains(_ id: String) -> Bool { store.contains(id) }
+    static func clear() { store.clear() }
+    static func record(_ id: String) { store.record(id) }
+}
+
 /// 「興味なし」にしたショートIDの永続記録。
 /// ショート取得元（検索）の応答にはサーバーへ送れるfeedback
-/// トークンが含まれないため、ローカルで除外し続ける。
+/// トークンが含まれないため、ローカルで除外し続ける
 enum NotInterestedShorts {
-    private static let key = "ytlite.notInterestedShorts"
-    private static let cap = 1000
-    private static var cached: [String]?
-    private static var cachedSet: Set<String>?
-
-    private static var ids: [String] {
-        if let cached { return cached }
-        let saved = UserDefaults.standard.stringArray(forKey: key) ?? []
-        cached = saved
-        cachedSet = Set(saved)
-        return saved
-    }
-
-    static func contains(_ id: String) -> Bool {
-        _ = ids
-        return cachedSet?.contains(id) ?? false
-    }
-
-    static func clear() {
-        cached = []
-        cachedSet = []
-        UserDefaults.standard.removeObject(forKey: key)
-    }
-
-    static func record(_ id: String) {
-        var list = ids
-        list.removeAll { $0 == id }
-        list.append(id)
-        if list.count > cap { list.removeFirst(list.count - cap) }
-        cached = list
-        cachedSet = Set(list)
-        UserDefaults.standard.set(list, forKey: key)
-    }
+    private static let store = ShortIDRecord(
+        key: "ytlite.notInterestedShorts", cap: 1000)
+    static func contains(_ id: String) -> Bool { store.contains(id) }
+    static func clear() { store.clear() }
+    static func record(_ id: String) { store.record(id) }
 }
 
 /// 音源ページ（この音源を使ったショート一覧）の自前表示。
@@ -1283,10 +1386,6 @@ private struct CreatorChannelPageView: View {
     /// 他クリエイターのショートをグリッドへ混ぜないため）
     @State private var feedVideos: [VideoItem] = []
     @State private var feedCurrentID: String?
-    @State private var feedScrollSettled = true
-    @State private var feedPendingPlayID: String?
-    @State private var feedCommentsOpenID: String?
-    @State private var resumeFeedAfterActive = false
     private let api = InnerTubeData()
 
     private enum SortOrder: String, CaseIterable {
@@ -1389,49 +1488,12 @@ private struct CreatorChannelPageView: View {
             feedPlayer.loopEnabled = !Settings.shortsAutoScroll
             await load()
         }
-        .onChange(of: feedCurrentID) { _, id in
-            guard showFeed, isActive, let id else { return }
-            // 元のフィードと同じく、スクロールが止まるまで
-            // 再生開始を保留する（通過しただけのページを鳴らさない）
-            if feedScrollSettled {
-                startFeedPlayback(id)
-            } else {
-                feedPendingPlayID = id
-            }
-        }
-        .onChange(of: feedPlayer.ended) { _, ended in
-            // 自動スクロールONなら終了時に次のショートへ（元のフィードと同じ）
-            guard ended, showFeed, isActive, Settings.shortsAutoScroll,
-                  let id = feedCurrentID,
-                  let index = feedVideos.firstIndex(where: { $0.id == id })
-            else { return }
-            if index + 1 < feedVideos.count {
-                withAnimation { feedCurrentID = feedVideos[index + 1].id }
-            } else {
-                Task {
-                    await loadMore()
-                    if index + 1 < feedVideos.count {
-                        withAnimation {
-                            feedCurrentID = feedVideos[index + 1].id
-                        }
-                    }
-                }
-            }
-        }
-        .onChange(of: isActive) { _, active in
+        .onChange(of: isActive) { _, _ in
+            // 停止／再開はフィード側（ShortsFeedView）が担う。
+            // フィードを閉じている間はcloseFeedで停止済み
             feedPlayer.loopEnabled = !Settings.shortsAutoScroll
-            if active {
-                if showFeed, resumeFeedAfterActive { feedPlayer.play() }
-                resumeFeedAfterActive = false
-            } else {
-                resumeFeedAfterActive = showFeed && feedPlayer.isPlaying
-                feedPendingPlayID = nil
-                feedScrollSettled = true
-                feedPlayer.pause()
-            }
         }
         .onDisappear {
-            feedPendingPlayID = nil
             feedPlayer.pause()
         }
         .alert("YTLite", isPresented: Binding(
@@ -1444,83 +1506,31 @@ private struct CreatorChannelPageView: View {
         }
     }
 
-    /// 別ページ内フィード。元のフィードと同じ縦ページング・
-    /// 同じページUI（ShortPageView）で、並び替え順に再生する
     private var feedView: some View {
-        ZStack {
-            Color.black.ignoresSafeArea(edges: bottomInset > 0
-                                        ? .top : .all)
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(feedVideos) { short in
-                            ShortPageView(
-                                short: short,
-                                player: feedPlayer,
-                                isCurrent: short.id == feedCurrentID,
-                                bottomInset: bottomInset,
-                                tabBarGap: tabBarGap,
-                                onNotInterested: {
-                                    markFeedNotInterested(short.id)
-                                },
-                                onSelectAudioShort: { video in
-                                    selectFeedAudioShort(video,
-                                                         after: short.id)
-                                },
-                                // 右スワイプはチャンネルページ
-                                // （グリッド）へ戻る（公式方式）
-                                onSwipeRight: {
-                                    closeFeed()
-                                },
-                                onCommentsChange: { open in
-                                    if open {
-                                        feedCommentsOpenID = short.id
-                                    } else if feedCommentsOpenID
-                                                == short.id {
-                                        feedCommentsOpenID = nil
-                                    }
-                                })
-                                .containerRelativeFrame(
-                                    [.horizontal, .vertical])
-                                .id(short.id)
-                                .onAppear {
-                                    // 末尾3件で先読みして
-                                    // スワイプを止めない（元のフィードと同じ）
-                                    if let index = feedVideos
-                                        .firstIndex(where: {
-                                            $0.id == short.id
-                                        }),
-                                       index >= feedVideos.count - 3 {
-                                        Task { await loadMore() }
-                                    }
-                                }
-                        }
-                    }
-                    .scrollTargetLayout()
-                }
-                .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $feedCurrentID)
-                .scrollDisabled(feedCommentsOpenID != nil)
-                .onShortsScrollSettledChange { settled in
-                    feedScrollSettled = settled
-                    guard settled, let id = feedPendingPlayID
-                    else { return }
-                    feedPendingPlayID = nil
-                    guard showFeed, isActive, feedCurrentID == id
-                    else { return }
-                    startFeedPlayback(id)
-                }
-                .ignoresSafeArea(edges: .top)
-                .onAppear {
-                    // 選んだショートのページから始める
-                    // （scrollPositionの初期値だけでは
-                    // 先頭から始まる場合があるため合わせる）
-                    if let id = feedCurrentID {
-                        proxy.scrollTo(id, anchor: .center)
-                    }
-                }
-            }
-        }
+        ShortsFeedView(
+            videos: $feedVideos, currentID: $feedCurrentID,
+            player: feedPlayer,
+            bottomInset: bottomInset, tabBarGap: tabBarGap,
+            isActive: isActive,
+            playbackEnabled: showFeed && isActive,
+            resumesOnActive: true,
+            scrollsToCurrentOnAppear: true,
+            onLoadMore: { await loadMore() },
+            onPlayRequest: { id, videos in
+                startShortPlayback(
+                    id, videos: videos, player: feedPlayer,
+                    diagPrefix: "別ページ内",
+                    hasContinuation: { continuation != nil })
+            },
+            // 右スワイプはチャンネルページ（グリッド）へ戻る
+            // （公式方式）
+            onSwipeRight: { closeFeed() },
+            onNotInterestedRemoved: { id, wasCurrent, nextID in
+                // グリッド側からも外す（フィード側は共通側で除去済み）
+                videos.removeAll { $0.id == id }
+                // 残りが無ければグリッドへ戻る
+                if wasCurrent, nextID == nil { closeFeed() }
+            })
     }
 
     /// グリッドで選んだショートを別ページ内フィードで再生する。
@@ -1528,114 +1538,20 @@ private struct CreatorChannelPageView: View {
     private func openFeed(_ video: VideoItem) {
         feedVideos = sortedVideos
         feedCurrentID = video.id
-        feedScrollSettled = true
-        feedPendingPlayID = nil
-        feedCommentsOpenID = nil
         feedPlayer.loopEnabled = !Settings.shortsAutoScroll
         showFeed = true
-        startFeedPlayback(video.id, resumeIfSame: true)
+        startShortPlayback(
+            video.id, videos: feedVideos, player: feedPlayer,
+            resumeIfSame: true, canResume: showFeed && isActive,
+            diagPrefix: "別ページ内",
+            hasContinuation: { continuation != nil })
     }
 
     /// 右スワイプでチャンネルページ（グリッド）へ戻る。
     /// 元のフィードの再生状態には触らない
     private func closeFeed() {
-        feedPendingPlayID = nil
-        feedScrollSettled = true
         feedPlayer.pause()
         showFeed = false
-    }
-
-    /// スクロールが止まって現在ページが確定してから再生を始める
-    /// （元のフィードのstartPlaybackと同じ）
-    private func startFeedPlayback(_ id: String,
-                                   resumeIfSame: Bool = false) {
-        SeenShorts.record(id)
-        if let short = feedVideos.first(where: { $0.id == id }) {
-            LocalWatchHistory.record(short, isShort: true)
-        }
-        // 同じ動画に戻った場合は読み直さない
-        // （一時停止していた場合も勝手に再開しない）
-        guard feedPlayer.currentVideoID != id else {
-            // グリッドから選び直した時だけ、戻る時に止めた分を
-            // 再開する（スクロールを戻しただけでは再開しない）
-            if resumeIfSame, showFeed, isActive,
-               !feedPlayer.isPlaying {
-                feedPlayer.play()
-            }
-            return
-        }
-        feedPlayer.load(videoID: id)
-        prefetchFeedNext(after: id)
-    }
-
-    /// 次の1件の先読み（元のフィードのprefetchNextと同じ方式・
-    /// 同じbot対策ガード。解決・開始フレーム・アバターまで）
-    private func prefetchFeedNext(after id: String) {
-        guard let index = feedVideos.firstIndex(where: { $0.id == id })
-        else {
-            Diag.record(Diag.shorts,
-                        "別ページ内先読み見送り: 現在位置が一覧に無い")
-            return
-        }
-        guard index + 1 < feedVideos.count else {
-            Diag.record(
-                Diag.shorts,
-                "別ページ内先読み見送り: 次が無い（末尾、continuation="
-                    + (continuation == nil ? "無" : "有") + "）")
-            return
-        }
-        let next = feedVideos[index + 1]
-        let cooldown = InnerTube.cooldownRemainingMinutes
-        if cooldown > 0 {
-            Diag.record(
-                Diag.shorts,
-                "別ページ内先読み: クールダウン残り\(cooldown)分"
-                    + "（解決済みキャッシュが無ければ見送り）")
-        }
-        feedPlayer.prefetch(videoID: next.id)
-        AvatarStore.shared.request(videoID: next.id,
-                                   channelID: next.channelID)
-        if let url = ITParse.shortsFirstFrameURL(videoID: next.id) {
-            Task { _ = await ImageCache.shared.image(for: url) }
-        }
-    }
-
-    /// 「興味なし」: 元のフィードと同じくローカル記録して
-    /// フィードとグリッドの両方から外し、次のショートへ進む。
-    /// 残りが無ければグリッドへ戻る
-    private func markFeedNotInterested(_ id: String) {
-        NotInterestedShorts.record(id)
-        SeenShorts.record(id)
-        guard let index = feedVideos.firstIndex(where: { $0.id == id })
-        else { return }
-        let wasCurrent = feedCurrentID == id
-        let nextID = index + 1 < feedVideos.count
-            ? feedVideos[index + 1].id
-            : (index > 0 ? feedVideos[index - 1].id : nil)
-        withAnimation(.easeInOut(duration: 0.2)) {
-            feedVideos.remove(at: index)
-            videos.removeAll { $0.id == id }
-            if wasCurrent { feedCurrentID = nextID }
-        }
-        if wasCurrent, nextID == nil { closeFeed() }
-    }
-
-    /// 音源一覧で選んだショートへ別ページ内フィードの中で移動する。
-    /// 一覧に無ければ現在の次へ差し込む（グリッドには混ぜない）
-    private func selectFeedAudioShort(_ video: VideoItem,
-                                      after id: String) {
-        if feedVideos.contains(where: { $0.id == video.id }) {
-            if feedCurrentID != video.id {
-                withAnimation { feedCurrentID = video.id }
-            }
-            return
-        }
-        if let index = feedVideos.firstIndex(where: { $0.id == id }) {
-            feedVideos.insert(video, at: index + 1)
-        } else {
-            feedVideos.append(video)
-        }
-        withAnimation { feedCurrentID = video.id }
     }
 
     private var header: some View {

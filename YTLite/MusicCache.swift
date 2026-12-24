@@ -220,7 +220,9 @@ final class MusicCacheStore: ObservableObject {
 
     /// 記録から参照されていないファイル（取得途中・
     /// 削除途中で終了した.m4a／アートワーク／部分取得の
-    /// 残骸）を掃除し、容量管理と実ファイルを一致させる
+    /// 残骸）を掃除し、容量管理と実ファイルを一致させる。
+    /// ただし再開用部分ファイル（GoogleVideoFetcher）は
+    /// 7日以内なら残し、次回取得で続きから取る
     private func cleanupOrphanFiles() {
         var referenced = Set(items.map(\.fileName))
         referenced.formUnion(items.compactMap(\.artworkFileName))
@@ -228,6 +230,54 @@ final class MusicCacheStore: ObservableObject {
             .contentsOfDirectory(atPath: directory.path)
         else { return }
         for name in names where !referenced.contains(name) {
+            let url = directory.appendingPathComponent(name)
+            if Self.isFreshPartialFile(name: name, url: url) {
+                continue
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// 再開用部分ファイル（.partial／.partial.json）で、
+    /// 更新から7日以内か
+    private static func isFreshPartialFile(
+        name: String, url: URL) -> Bool {
+        guard name.hasPrefix("."),
+              name.hasSuffix(".partial")
+                  || name.hasSuffix(".partial.json")
+        else { return false }
+        let attributes = try? FileManager.default
+            .attributesOfItem(atPath: url.path)
+        guard let modified = attributes?[
+            .modificationDate] as? Date
+        else { return false }
+        return Date().timeIntervalSince(modified)
+            < 7 * 24 * 60 * 60
+    }
+
+    /// 再開用部分ファイルを消す（明示削除・全削除用。
+    /// 孤児掃除では7日以内のものを残すため別に用意）
+    private func removePartialFiles(fileName: String? = nil) {
+        let names: [String]
+        if let fileName {
+            let destination = directory
+                .appendingPathComponent(fileName)
+            names = [
+                GoogleVideoFetcher.partialFileName(
+                    for: destination),
+                GoogleVideoFetcher.partialMetaFileName(
+                    for: destination),
+            ]
+        } else {
+            names = (try? FileManager.default
+                .contentsOfDirectory(atPath: directory.path))?
+                .filter {
+                    $0.hasPrefix(".")
+                        && ($0.hasSuffix(".partial")
+                            || $0.hasSuffix(".partial.json"))
+                } ?? []
+        }
+        for name in names {
             try? FileManager.default.removeItem(
                 at: directory.appendingPathComponent(name))
         }
@@ -1491,6 +1541,7 @@ final class MusicCacheStore: ObservableObject {
             lastError = L("削除できませんでした。")
             return
         }
+        removePartialFiles(fileName: item.fileName)
         items.removeAll { $0.id == item.id }
         persistItems()
     }
@@ -1499,6 +1550,9 @@ final class MusicCacheStore: ObservableObject {
     /// 取得中の場合も、完了後に復活しないよう無効化する
     func delete(videoID: String) {
         itemGenerations[videoID, default: 0] += 1
+        // 取得中だけ（未保存）の手動削除でも、再開用
+        // 部分ファイルを残さない
+        removePartialFiles(fileName: "\(videoID).m4a")
         guard let item = items.first(where: { $0.id == videoID })
         else { return }
         // delete(_:)側でも世代を進めるが、二重に進んでも
@@ -1523,8 +1577,11 @@ final class MusicCacheStore: ObservableObject {
             lastError = L("削除できませんでした。")
         }
         persistItems()
-        // 部分取得等の残骸も掃除する（再生中の曲の
-        // ファイルは記録が残るため掃除対象にならない）
+        // 全削除は空き容量を戻す意図のため再開用部分
+        // ファイルも残さない。部分取得等の残骸も掃除する
+        // （再生中の曲のファイルは記録が残るため
+        // 掃除対象にならない）
+        removePartialFiles()
         cleanupOrphanFiles()
     }
 

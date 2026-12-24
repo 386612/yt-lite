@@ -40,53 +40,53 @@ struct RootView: View {
     // 公式風タブバー実験設定（設定→その他→実験）。
     // AppStorageで直接監視し、変更を即時反映する
     @AppStorage(Settings.officialTabDarkTintKey)
-    private var officialTabDarkTint = 0.70
+    private var officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
     @AppStorage(Settings.officialTabDarkGlossTopKey)
-    private var officialTabDarkGlossTop = 0.00
+    private var officialTabDarkGlossTop = YTExperimentDefaults.officialTabDarkGlossTop
     @AppStorage(Settings.officialTabDarkGlossMiddleKey)
-    private var officialTabDarkGlossMiddle = 0.00
+    private var officialTabDarkGlossMiddle = YTExperimentDefaults.officialTabDarkGlossMiddle
     @AppStorage(Settings.officialTabDarkGlossBottomKey)
-    private var officialTabDarkGlossBottom = 0.00
+    private var officialTabDarkGlossBottom = YTExperimentDefaults.officialTabDarkGlossBottom
     @AppStorage(Settings.officialTabDarkRimTopKey)
-    private var officialTabDarkRimTop = 0.05
+    private var officialTabDarkRimTop = YTExperimentDefaults.officialTabDarkRimTop
     @AppStorage(Settings.officialTabDarkRimMiddleKey)
-    private var officialTabDarkRimMiddle = 0.05
+    private var officialTabDarkRimMiddle = YTExperimentDefaults.officialTabDarkRimMiddle
     @AppStorage(Settings.officialTabDarkRimBottomKey)
-    private var officialTabDarkRimBottom = 0.05
+    private var officialTabDarkRimBottom = YTExperimentDefaults.officialTabDarkRimBottom
     @AppStorage(Settings.officialTabDarkPillKey)
-    private var officialTabDarkPill = 0.12
+    private var officialTabDarkPill = YTExperimentDefaults.officialTabDarkPill
     @AppStorage(Settings.officialTabDarkPillRimKey)
-    private var officialTabDarkPillRim = 0.12
+    private var officialTabDarkPillRim = YTExperimentDefaults.officialTabDarkPillRim
     @AppStorage(Settings.officialTabDarkShadowKey)
-    private var officialTabDarkShadow = 0.00
+    private var officialTabDarkShadow = YTExperimentDefaults.officialTabDarkShadow
     @AppStorage(Settings.officialTabLightTintKey)
-    private var officialTabLightTint = 0.30
+    private var officialTabLightTint = YTExperimentDefaults.officialTabLightTint
     @AppStorage(Settings.officialTabLightGlossTopKey)
-    private var officialTabLightGlossTop = 0.30
+    private var officialTabLightGlossTop = YTExperimentDefaults.officialTabLightGlossTop
     @AppStorage(Settings.officialTabLightGlossMiddleKey)
-    private var officialTabLightGlossMiddle = 0.10
+    private var officialTabLightGlossMiddle = YTExperimentDefaults.officialTabLightGlossMiddle
     @AppStorage(Settings.officialTabLightGlossBottomKey)
-    private var officialTabLightGlossBottom = 0.03
+    private var officialTabLightGlossBottom = YTExperimentDefaults.officialTabLightGlossBottom
     @AppStorage(Settings.officialTabLightRimTopKey)
-    private var officialTabLightRimTop = 0.55
+    private var officialTabLightRimTop = YTExperimentDefaults.officialTabLightRimTop
     @AppStorage(Settings.officialTabLightRimMiddleKey)
-    private var officialTabLightRimMiddle = 0.20
+    private var officialTabLightRimMiddle = YTExperimentDefaults.officialTabLightRimMiddle
     @AppStorage(Settings.officialTabLightRimBottomKey)
-    private var officialTabLightRimBottom = 0.30
+    private var officialTabLightRimBottom = YTExperimentDefaults.officialTabLightRimBottom
     @AppStorage(Settings.officialTabLightPillKey)
-    private var officialTabLightPill = 0.10
+    private var officialTabLightPill = YTExperimentDefaults.officialTabLightPill
     @AppStorage(Settings.officialTabLightPillRimKey)
-    private var officialTabLightPillRim = 0.35
+    private var officialTabLightPillRim = YTExperimentDefaults.officialTabLightPillRim
     @AppStorage(Settings.officialTabLightShadowKey)
-    private var officialTabLightShadow = 0.12
+    private var officialTabLightShadow = YTExperimentDefaults.officialTabLightShadow
     @AppStorage(Settings.officialTabSaturationKey)
-    private var officialTabSaturation = 1.35
+    private var officialTabSaturation = YTExperimentDefaults.officialTabSaturation
     @AppStorage(Settings.officialTabRimWidthKey)
-    private var officialTabRimWidth = 0.8
+    private var officialTabRimWidth = YTExperimentDefaults.officialTabRimWidth
     @AppStorage(Settings.officialTabPillRimWidthKey)
-    private var officialTabPillRimWidth = 0.7
+    private var officialTabPillRimWidth = YTExperimentDefaults.officialTabPillRimWidth
     @AppStorage(Settings.officialTabInactiveIconOpacityKey)
-    private var officialTabInactiveIconOpacity = 0.92
+    private var officialTabInactiveIconOpacity = YTExperimentDefaults.officialTabInactiveIconOpacity
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -198,7 +198,7 @@ struct RootView: View {
     /// ならない
     private var tabSelection: Binding<Int> {
         Binding(
-            get: { musicMode ? 5 + musicState.tab : selectedTab },
+            get: { musicMode ? 5 + musicNav.tab : selectedTab },
             set: { newValue in
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
@@ -206,14 +206,14 @@ struct RootView: View {
                     // Musicタブを押したら開いている詳細は閉じる。
                     // 詳細が無く探すタブの再タップなら、検索結果を
                     // 消して最初の検索画面（履歴表示）へ戻す
-                    if musicState.openedList != nil {
-                        musicState.openedList = nil
-                        musicState.openedTracks = []
-                    } else if newValue == 6, musicState.tab == 1 {
-                        musicState.resetSearch()
+                    if musicNav.openedList != nil {
+                        musicNav.openedList = nil
+                        musicNav.openedTracks = []
+                    } else if newValue == 6, musicNav.tab == 1 {
+                        musicState.search.resetSearch()
                     }
                     withTransaction(transaction) {
-                        musicState.tab = newValue - 5
+                        musicNav.tab = newValue - 5
                     }
                 } else if newValue == selectedTab, newValue != 2 {
                     scrollTopSignals[newValue] += 1
@@ -240,7 +240,7 @@ struct RootView: View {
     }
 
     private var customTabBarSelected: Int {
-        musicMode ? musicState.tab : selectedTab
+        musicMode ? musicNav.tab : selectedTab
     }
 
     private var accountAvatarURL: URL? {
@@ -305,20 +305,20 @@ struct RootView: View {
             // （同じタブの再タップでも）。詳細が無く
             // 探すタブの再タップなら、検索結果を消して
             // 最初の検索画面（履歴表示）へ戻す
-            if musicState.openedList != nil {
-                musicState.openedList = nil
-                musicState.openedTracks = []
+            if musicNav.openedList != nil {
+                musicNav.openedList = nil
+                musicNav.openedTracks = []
             } else if index == 1,
-                      musicState.tab == 1 {
-                musicState.resetSearch()
+                      musicNav.tab == 1 {
+                musicState.search.resetSearch()
             }
             if index == 2 {
-                musicState.libraryLoadRequest += 1
+                musicNav.libraryLoadRequest += 1
             }
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
-                musicState.tab = index
+                musicNav.tab = index
             }
         } else {
             tabSelection.wrappedValue = index
@@ -1157,10 +1157,18 @@ struct RootView: View {
             session.handleDeviceOrientation()
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                // 前面復帰で映像トラックを戻す
+                session.restoreVideoTracksAfterForeground()
+            }
             // 自動PiPの判定が効く前に、現在設定をコントローラへ
             // 再適用する（設定変更の反映漏れでOFFでも始まっていた）
             if phase == .inactive || phase == .background {
                 session.refreshAutoPiPSetting()
+                // PiP無しのバックグラウンド音声継続では、
+                // 映像描画が止まる前に映像トラックだけ止める
+                // （音声まで一瞬止まる切り替えを避ける）
+                session.disableVideoTracksForBackgroundIfNeeded()
             }
             guard phase == .background else { return }
             if !Settings.backgroundPlayback {

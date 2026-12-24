@@ -111,6 +111,10 @@ struct SubscriptionsView: View {
     /// フィードに現れないライブを「ライブ」絞り込みで出すため）
     @State private var channelLiveVideos: [String: [VideoItem]] = [:]
     @State private var channelContinuations: [String: String] = [:]
+    /// チャンネル別保持の利用順（上限を超えたら古い順に捨てる。
+    /// 再選択時に取り直さないための保持なので、捨てた分は
+    /// 次回選択時に取り直すだけ）
+    @State private var channelCacheOrder: [String] = []
     /// 全登録チャンネルライブ確認の結果。タブ表示時と
     /// 「ライブ」チップ押下時に確認する。
     /// 登録フィードは開始時刻順のため、数ヶ月前から続く長期
@@ -161,6 +165,16 @@ struct SubscriptionsView: View {
     }
 
     private func saveChannelLastSeenAt() {
+        // 永続化する記録に上限を付ける（古い順に落とす。
+        // 落ちたチャンネルは記録なし＝新着扱いに戻るが、
+        // 1000チャンネルを超えた場合だけ）
+        if channelLastSeenAt.count > 1000 {
+            channelLastSeenAt = Dictionary(
+                uniqueKeysWithValues: channelLastSeenAt
+                    .sorted { $0.value < $1.value }
+                    .suffix(1000)
+                    .map { ($0.key, $0.value) })
+        }
         if let data = try? JSONEncoder().encode(channelLastSeenAt) {
             UserDefaults.standard.set(data, forKey: Self.channelLastSeenKey)
         }
@@ -253,17 +267,18 @@ struct SubscriptionsView: View {
 
     /// フィードに現れるチャンネル（公式の上部アバター行用、出現順）
     private var feedChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
-        var seen = Set<String>()
+        // 既出チャンネルの位置を辞書で引く（動画ごとに
+        // 結果一覧を線形探索すると動画数×チャンネル数になる）
+        var indexByChannelID: [String: Int] = [:]
         var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
         for video in videos where !video.channelID.isEmpty {
-            if seen.contains(video.channelID) {
+            if let index = indexByChannelID[video.channelID] {
                 // 後からライブ動画が現れたら、そのチャンネルをライブ中にする
-                if video.isLive,
-                   let index = result.firstIndex(where: { $0.id == video.channelID }) {
+                if video.isLive {
                     result[index].isLive = true
                 }
             } else {
-                seen.insert(video.channelID)
+                indexByChannelID[video.channelID] = result.count
                 result.append((video.channelID, video.channelTitle,
                                video.channelAvatarURL, video.isLive))
             }
@@ -480,7 +495,10 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 8)
                     }
                     let filtered = filteredVideos
-                    ForEach(filtered) { video in
+                    // 位置は列挙で持つ（カード表示のたびに
+                    // 一覧を線形探索すると表示数×一覧長になる）
+                    ForEach(Array(filtered.enumerated()),
+                            id: \.element.id) { index, video in
                         VideoCardView(video: video,
                                       onVideoTap: { session.open(video) }) { channelID in
                             path.append(.channel(channelID))
@@ -489,8 +507,7 @@ struct SubscriptionsView: View {
                             // 絞り込み後の位置で判定する。絞り込み前だと
                             // チャンネル選択時に該当動画が先頭付近に
                             // あるだけで最下部でも読み込まれなかった
-                            if let index = filtered.firstIndex(where: { $0.id == video.id }),
-                               index >= filtered.count - 5 {
+                            if index >= filtered.count - 5 {
                                 Task { await loadMore() }
                             }
                         }
@@ -871,7 +888,10 @@ struct SubscriptionsView: View {
     /// フィードに新着が無いチャンネルでも動画が出るようにする
     private func loadChannelVideos(_ channelID: String,
                                    force: Bool = false) async {
-        if !force && channelVideos[channelID] != nil { return }
+        if !force && channelVideos[channelID] != nil {
+            trimChannelCache(keeping: channelID)
+            return
+        }
         if loadingChannelIDs.contains(channelID) { return }
         loadingChannelIDs.insert(channelID)
         channelLoadFailed.remove(channelID)
@@ -899,6 +919,25 @@ struct SubscriptionsView: View {
         }
         channelLiveVideos[channelID] = (livePage?.videos ?? [])
             .filter(\.isLive)
+        trimChannelCache(keeping: channelID)
+    }
+
+    /// チャンネル別保持は24チャンネルまで。選択中と
+    /// 今使ったチャンネルは捨てない（ライブ全確認で入った
+    /// channelLiveVideosの他チャンネル分は登録数で
+    /// 頭打ちになるため対象外）
+    private func trimChannelCache(keeping channelID: String) {
+        channelCacheOrder.removeAll { $0 == channelID }
+        channelCacheOrder.append(channelID)
+        while channelCacheOrder.count > 24 {
+            guard let evict = channelCacheOrder.first(
+                where: { $0 != selectedChannelID
+                    && $0 != channelID }) else { break }
+            channelCacheOrder.removeAll { $0 == evict }
+            channelVideos.removeValue(forKey: evict)
+            channelContinuations.removeValue(forKey: evict)
+            channelLiveVideos.removeValue(forKey: evict)
+        }
     }
 
     private func loadMore(fromBottom: Bool = false) async {
@@ -1548,33 +1587,42 @@ struct MyPageView: View {
     @Environment(\.colorScheme) private var colorScheme
     // マイページグラデーション実験設定（設定→その他→実験）
     @AppStorage(Settings.myPageGradientDarkCenterKey)
-    private var gradientDarkCenter = 0.55
+    private var gradientDarkCenter =
+        YTExperimentDefaults.myPageGradientDarkCenter
     @AppStorage(Settings.myPageGradientDarkMiddleKey)
-    private var gradientDarkMiddle = 0.18
+    private var gradientDarkMiddle =
+        YTExperimentDefaults.myPageGradientDarkMiddle
     @AppStorage(Settings.myPageGradientDarkOuterKey)
-    private var gradientDarkOuter = 0.05
+    private var gradientDarkOuter = YTExperimentDefaults.myPageGradientDarkOuter
     @AppStorage(Settings.myPageGradientLightCenterKey)
-    private var gradientLightCenter = 0.32
+    private var gradientLightCenter =
+        YTExperimentDefaults.myPageGradientLightCenter
     @AppStorage(Settings.myPageGradientLightMiddleKey)
-    private var gradientLightMiddle = 0.10
+    private var gradientLightMiddle =
+        YTExperimentDefaults.myPageGradientLightMiddle
     @AppStorage(Settings.myPageGradientLightOuterKey)
-    private var gradientLightOuter = 0.03
+    private var gradientLightOuter =
+        YTExperimentDefaults.myPageGradientLightOuter
     @AppStorage(Settings.myPageGradientMiddleLocationKey)
-    private var gradientMiddleLocation = 0.45
+    private var gradientMiddleLocation =
+        YTExperimentDefaults.myPageGradientMiddleLocation
     @AppStorage(Settings.myPageGradientOuterLocationKey)
-    private var gradientOuterLocation = 0.65
+    private var gradientOuterLocation =
+        YTExperimentDefaults.myPageGradientOuterLocation
     @AppStorage(Settings.myPageGradientRadiusKey)
-    private var gradientRadius = 450.0
+    private var gradientRadius = YTExperimentDefaults.myPageGradientRadius
     @AppStorage(Settings.myPageGradientHeightKey)
-    private var gradientHeight = 600.0
+    private var gradientHeight = YTExperimentDefaults.myPageGradientHeight
     @AppStorage(Settings.myPageGradientTopOverflowKey)
-    private var gradientTopOverflow = 100.0
+    private var gradientTopOverflow =
+        YTExperimentDefaults.myPageGradientTopOverflow
     @AppStorage(Settings.myPageGradientCenterXKey)
-    private var gradientCenterX = 45.0
+    private var gradientCenterX = YTExperimentDefaults.myPageGradientCenterX
     @AppStorage(Settings.myPageGradientCenterYKey)
-    private var gradientCenterY = 49.0
+    private var gradientCenterY = YTExperimentDefaults.myPageGradientCenterY
     @AppStorage(Settings.myPageGradientSaturationKey)
-    private var gradientSaturation = 2.0
+    private var gradientSaturation =
+        YTExperimentDefaults.myPageGradientSaturation
 
     private let api = InnerTubeData()
 
@@ -2008,7 +2056,10 @@ struct MyPageView: View {
                     // するため使わず、自前キャッシュ経由にする
                     ZStack {
                         Rectangle().fill(YTColor.placeholder)
-                        CachedImage(url: playlist.thumbnailURL, maxPixelSize: 480)
+                        // 86pt枠×3倍で足りる（480pxデコードは過大。
+                        // 256はMusicアートワーク寸法として黒帯
+                        // 切り抜き対象になるため258にする）
+                        CachedImage(url: playlist.thumbnailURL, maxPixelSize: 258)
                     }
                     .frame(width: 86, height: 48)
                     .clipped()
@@ -2328,82 +2379,113 @@ struct SettingsSheetView: View {
     private var trafficHUD = false
     // 公式風タブバー実験設定（設定→その他→実験）
     @AppStorage(Settings.officialTabDarkTintKey)
-    private var officialTabDarkTint = 0.70
+    private var officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
     @AppStorage(Settings.officialTabDarkGlossTopKey)
-    private var officialTabDarkGlossTop = 0.00
+    private var officialTabDarkGlossTop =
+        YTExperimentDefaults.officialTabDarkGlossTop
     @AppStorage(Settings.officialTabDarkGlossMiddleKey)
-    private var officialTabDarkGlossMiddle = 0.00
+    private var officialTabDarkGlossMiddle =
+        YTExperimentDefaults.officialTabDarkGlossMiddle
     @AppStorage(Settings.officialTabDarkGlossBottomKey)
-    private var officialTabDarkGlossBottom = 0.00
+    private var officialTabDarkGlossBottom =
+        YTExperimentDefaults.officialTabDarkGlossBottom
     @AppStorage(Settings.officialTabDarkRimTopKey)
-    private var officialTabDarkRimTop = 0.05
+    private var officialTabDarkRimTop =
+        YTExperimentDefaults.officialTabDarkRimTop
     @AppStorage(Settings.officialTabDarkRimMiddleKey)
-    private var officialTabDarkRimMiddle = 0.05
+    private var officialTabDarkRimMiddle =
+        YTExperimentDefaults.officialTabDarkRimMiddle
     @AppStorage(Settings.officialTabDarkRimBottomKey)
-    private var officialTabDarkRimBottom = 0.05
+    private var officialTabDarkRimBottom =
+        YTExperimentDefaults.officialTabDarkRimBottom
     @AppStorage(Settings.officialTabDarkPillKey)
-    private var officialTabDarkPill = 0.12
+    private var officialTabDarkPill = YTExperimentDefaults.officialTabDarkPill
     @AppStorage(Settings.officialTabDarkPillRimKey)
-    private var officialTabDarkPillRim = 0.12
+    private var officialTabDarkPillRim =
+        YTExperimentDefaults.officialTabDarkPillRim
     @AppStorage(Settings.officialTabDarkShadowKey)
-    private var officialTabDarkShadow = 0.00
+    private var officialTabDarkShadow =
+        YTExperimentDefaults.officialTabDarkShadow
     @AppStorage(Settings.officialTabLightTintKey)
-    private var officialTabLightTint = 0.30
+    private var officialTabLightTint = YTExperimentDefaults.officialTabLightTint
     @AppStorage(Settings.officialTabLightGlossTopKey)
-    private var officialTabLightGlossTop = 0.30
+    private var officialTabLightGlossTop =
+        YTExperimentDefaults.officialTabLightGlossTop
     @AppStorage(Settings.officialTabLightGlossMiddleKey)
-    private var officialTabLightGlossMiddle = 0.10
+    private var officialTabLightGlossMiddle =
+        YTExperimentDefaults.officialTabLightGlossMiddle
     @AppStorage(Settings.officialTabLightGlossBottomKey)
-    private var officialTabLightGlossBottom = 0.03
+    private var officialTabLightGlossBottom =
+        YTExperimentDefaults.officialTabLightGlossBottom
     @AppStorage(Settings.officialTabLightRimTopKey)
-    private var officialTabLightRimTop = 0.55
+    private var officialTabLightRimTop =
+        YTExperimentDefaults.officialTabLightRimTop
     @AppStorage(Settings.officialTabLightRimMiddleKey)
-    private var officialTabLightRimMiddle = 0.20
+    private var officialTabLightRimMiddle =
+        YTExperimentDefaults.officialTabLightRimMiddle
     @AppStorage(Settings.officialTabLightRimBottomKey)
-    private var officialTabLightRimBottom = 0.30
+    private var officialTabLightRimBottom =
+        YTExperimentDefaults.officialTabLightRimBottom
     @AppStorage(Settings.officialTabLightPillKey)
-    private var officialTabLightPill = 0.10
+    private var officialTabLightPill = YTExperimentDefaults.officialTabLightPill
     @AppStorage(Settings.officialTabLightPillRimKey)
-    private var officialTabLightPillRim = 0.35
+    private var officialTabLightPillRim =
+        YTExperimentDefaults.officialTabLightPillRim
     @AppStorage(Settings.officialTabLightShadowKey)
-    private var officialTabLightShadow = 0.12
+    private var officialTabLightShadow =
+        YTExperimentDefaults.officialTabLightShadow
     @AppStorage(Settings.officialTabSaturationKey)
-    private var officialTabSaturation = 1.35
+    private var officialTabSaturation =
+        YTExperimentDefaults.officialTabSaturation
     @AppStorage(Settings.officialTabRimWidthKey)
-    private var officialTabRimWidth = 0.8
+    private var officialTabRimWidth = YTExperimentDefaults.officialTabRimWidth
     @AppStorage(Settings.officialTabPillRimWidthKey)
-    private var officialTabPillRimWidth = 0.7
+    private var officialTabPillRimWidth =
+        YTExperimentDefaults.officialTabPillRimWidth
     @AppStorage(Settings.officialTabInactiveIconOpacityKey)
-    private var officialTabInactiveIconOpacity = 0.92
+    private var officialTabInactiveIconOpacity =
+        YTExperimentDefaults.officialTabInactiveIconOpacity
     // マイページグラデーション実験設定（設定→その他→実験）
     @AppStorage(Settings.myPageGradientDarkCenterKey)
-    private var myPageGradientDarkCenter = 0.55
+    private var myPageGradientDarkCenter =
+        YTExperimentDefaults.myPageGradientDarkCenter
     @AppStorage(Settings.myPageGradientDarkMiddleKey)
-    private var myPageGradientDarkMiddle = 0.18
+    private var myPageGradientDarkMiddle =
+        YTExperimentDefaults.myPageGradientDarkMiddle
     @AppStorage(Settings.myPageGradientDarkOuterKey)
-    private var myPageGradientDarkOuter = 0.05
+    private var myPageGradientDarkOuter =
+        YTExperimentDefaults.myPageGradientDarkOuter
     @AppStorage(Settings.myPageGradientLightCenterKey)
-    private var myPageGradientLightCenter = 0.32
+    private var myPageGradientLightCenter =
+        YTExperimentDefaults.myPageGradientLightCenter
     @AppStorage(Settings.myPageGradientLightMiddleKey)
-    private var myPageGradientLightMiddle = 0.10
+    private var myPageGradientLightMiddle =
+        YTExperimentDefaults.myPageGradientLightMiddle
     @AppStorage(Settings.myPageGradientLightOuterKey)
-    private var myPageGradientLightOuter = 0.03
+    private var myPageGradientLightOuter =
+        YTExperimentDefaults.myPageGradientLightOuter
     @AppStorage(Settings.myPageGradientMiddleLocationKey)
-    private var myPageGradientMiddleLocation = 0.45
+    private var myPageGradientMiddleLocation =
+        YTExperimentDefaults.myPageGradientMiddleLocation
     @AppStorage(Settings.myPageGradientOuterLocationKey)
-    private var myPageGradientOuterLocation = 0.65
+    private var myPageGradientOuterLocation =
+        YTExperimentDefaults.myPageGradientOuterLocation
     @AppStorage(Settings.myPageGradientRadiusKey)
-    private var myPageGradientRadius = 450.0
+    private var myPageGradientRadius = YTExperimentDefaults.myPageGradientRadius
     @AppStorage(Settings.myPageGradientHeightKey)
-    private var myPageGradientHeight = 600.0
+    private var myPageGradientHeight = YTExperimentDefaults.myPageGradientHeight
     @AppStorage(Settings.myPageGradientTopOverflowKey)
-    private var myPageGradientTopOverflow = 100.0
+    private var myPageGradientTopOverflow =
+        YTExperimentDefaults.myPageGradientTopOverflow
     @AppStorage(Settings.myPageGradientCenterXKey)
-    private var myPageGradientCenterX = 45.0
+    private var myPageGradientCenterX =
+        YTExperimentDefaults.myPageGradientCenterX
     @AppStorage(Settings.myPageGradientCenterYKey)
-    private var myPageGradientCenterY = 49.0
+    private var myPageGradientCenterY =
+        YTExperimentDefaults.myPageGradientCenterY
     @AppStorage(Settings.myPageGradientSaturationKey)
-    private var myPageGradientSaturation = 2.0
+    private var myPageGradientSaturation =
+        YTExperimentDefaults.myPageGradientSaturation
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
     @State private var playlistDebug = Settings.playlistDebug
@@ -2604,9 +2686,11 @@ struct SettingsSheetView: View {
                             ZStack {
                                 Rectangle()
                                     .fill(YTColor.placeholder)
+                                // 86pt枠×3倍（マイページの
+                                // プレイリスト行と同じ理由で258）
                                 CachedImage(
                                     url: playlist.thumbnailURL,
-                                    maxPixelSize: 480)
+                                    maxPixelSize: 258)
                             }
                             .frame(width: 86, height: 48)
                             .clipped()
@@ -2722,52 +2806,54 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("黒tint濃さ"),
                     value: $officialTabDarkTint,
-                    defaultValue: 0.70,
+                    defaultValue: YTExperimentDefaults.officialTabDarkTint,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・上（白）"),
                     value: $officialTabDarkGlossTop,
-                    defaultValue: 0.00,
+                    defaultValue: YTExperimentDefaults.officialTabDarkGlossTop,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・中（白）"),
                     value: $officialTabDarkGlossMiddle,
-                    defaultValue: 0.00,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabDarkGlossMiddle,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・下（黒）"),
                     value: $officialTabDarkGlossBottom,
-                    defaultValue: 0.00,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabDarkGlossBottom,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・上（白）"),
                     value: $officialTabDarkRimTop,
-                    defaultValue: 0.05,
+                    defaultValue: YTExperimentDefaults.officialTabDarkRimTop,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・中（白）"),
                     value: $officialTabDarkRimMiddle,
-                    defaultValue: 0.05,
+                    defaultValue: YTExperimentDefaults.officialTabDarkRimMiddle,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・下（白）"),
                     value: $officialTabDarkRimBottom,
-                    defaultValue: 0.05,
+                    defaultValue: YTExperimentDefaults.officialTabDarkRimBottom,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル（白）"),
                     value: $officialTabDarkPill,
-                    defaultValue: 0.12,
+                    defaultValue: YTExperimentDefaults.officialTabDarkPill,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル縁（白）"),
                     value: $officialTabDarkPillRim,
-                    defaultValue: 0.12,
+                    defaultValue: YTExperimentDefaults.officialTabDarkPillRim,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("影（黒）"),
                     value: $officialTabDarkShadow,
-                    defaultValue: 0.00,
+                    defaultValue: YTExperimentDefaults.officialTabDarkShadow,
                     range: 0...0.6, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（ダーク）"))
@@ -2778,52 +2864,56 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("白tint濃さ"),
                     value: $officialTabLightTint,
-                    defaultValue: 0.30,
+                    defaultValue: YTExperimentDefaults.officialTabLightTint,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・上（白）"),
                     value: $officialTabLightGlossTop,
-                    defaultValue: 0.30,
+                    defaultValue: YTExperimentDefaults.officialTabLightGlossTop,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・中（白）"),
                     value: $officialTabLightGlossMiddle,
-                    defaultValue: 0.10,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabLightGlossMiddle,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("光沢・下（黒）"),
                     value: $officialTabLightGlossBottom,
-                    defaultValue: 0.03,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabLightGlossBottom,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・上（白）"),
                     value: $officialTabLightRimTop,
-                    defaultValue: 0.55,
+                    defaultValue: YTExperimentDefaults.officialTabLightRimTop,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・中（白）"),
                     value: $officialTabLightRimMiddle,
-                    defaultValue: 0.20,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabLightRimMiddle,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁・下（白）"),
                     value: $officialTabLightRimBottom,
-                    defaultValue: 0.30,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabLightRimBottom,
                     range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル（黒）"),
                     value: $officialTabLightPill,
-                    defaultValue: 0.10,
+                    defaultValue: YTExperimentDefaults.officialTabLightPill,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("ピル縁（白）"),
                     value: $officialTabLightPillRim,
-                    defaultValue: 0.35,
+                    defaultValue: YTExperimentDefaults.officialTabLightPillRim,
                     range: 0...0.5, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("影（黒）"),
                     value: $officialTabLightShadow,
-                    defaultValue: 0.12,
+                    defaultValue: YTExperimentDefaults.officialTabLightShadow,
                     range: 0...0.6, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（ライト）"))
@@ -2832,22 +2922,23 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $officialTabSaturation,
-                    defaultValue: 1.35,
+                    defaultValue: YTExperimentDefaults.officialTabSaturation,
                     range: 0.5...2, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("縁の太さ"),
                     value: $officialTabRimWidth,
-                    defaultValue: 0.8,
+                    defaultValue: YTExperimentDefaults.officialTabRimWidth,
                     range: 0...3, step: 0.05)
                 OfficialTabBarValueRow(
                     title: L("ピル縁の太さ"),
                     value: $officialTabPillRimWidth,
-                    defaultValue: 0.7,
+                    defaultValue: YTExperimentDefaults.officialTabPillRimWidth,
                     range: 0...3, step: 0.05)
                 OfficialTabBarValueRow(
                     title: L("非選択アイコンの不透明度"),
                     value: $officialTabInactiveIconOpacity,
-                    defaultValue: 0.92,
+                    defaultValue:
+                        YTExperimentDefaults.officialTabInactiveIconOpacity,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（共通）"))
@@ -2856,17 +2947,17 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientDarkCenter,
-                    defaultValue: 0.55,
+                    defaultValue: YTExperimentDefaults.myPageGradientDarkCenter,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("中間の濃さ"),
                     value: $myPageGradientDarkMiddle,
-                    defaultValue: 0.18,
+                    defaultValue: YTExperimentDefaults.myPageGradientDarkMiddle,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側の濃さ"),
                     value: $myPageGradientDarkOuter,
-                    defaultValue: 0.05,
+                    defaultValue: YTExperimentDefaults.myPageGradientDarkOuter,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（ダーク）"))
@@ -2877,17 +2968,19 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientLightCenter,
-                    defaultValue: 0.32,
+                    defaultValue:
+                        YTExperimentDefaults.myPageGradientLightCenter,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("中間の濃さ"),
                     value: $myPageGradientLightMiddle,
-                    defaultValue: 0.10,
+                    defaultValue:
+                        YTExperimentDefaults.myPageGradientLightMiddle,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側の濃さ"),
                     value: $myPageGradientLightOuter,
-                    defaultValue: 0.03,
+                    defaultValue: YTExperimentDefaults.myPageGradientLightOuter,
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（ライト）"))
@@ -2896,42 +2989,45 @@ struct SettingsSheetView: View {
                 OfficialTabBarValueRow(
                     title: L("中間位置"),
                     value: $myPageGradientMiddleLocation,
-                    defaultValue: 0.45,
+                    defaultValue:
+                        YTExperimentDefaults.myPageGradientMiddleLocation,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("外側位置"),
                     value: $myPageGradientOuterLocation,
-                    defaultValue: 0.65,
+                    defaultValue:
+                        YTExperimentDefaults.myPageGradientOuterLocation,
                     range: 0...1, step: 0.01)
                 OfficialTabBarValueRow(
                     title: L("半径"),
                     value: $myPageGradientRadius,
-                    defaultValue: 450.0,
+                    defaultValue: YTExperimentDefaults.myPageGradientRadius,
                     range: 50...1000, step: 10)
                 OfficialTabBarValueRow(
                     title: L("高さ"),
                     value: $myPageGradientHeight,
-                    defaultValue: 600.0,
+                    defaultValue: YTExperimentDefaults.myPageGradientHeight,
                     range: 100...1200, step: 10)
                 OfficialTabBarValueRow(
                     title: L("上へのはみ出し"),
                     value: $myPageGradientTopOverflow,
-                    defaultValue: 100.0,
+                    defaultValue:
+                        YTExperimentDefaults.myPageGradientTopOverflow,
                     range: 0...400, step: 10)
                 OfficialTabBarValueRow(
                     title: L("中心X"),
                     value: $myPageGradientCenterX,
-                    defaultValue: 45.0,
+                    defaultValue: YTExperimentDefaults.myPageGradientCenterX,
                     range: 0...200, step: 1)
                 OfficialTabBarValueRow(
                     title: L("中心Y"),
                     value: $myPageGradientCenterY,
-                    defaultValue: 49.0,
+                    defaultValue: YTExperimentDefaults.myPageGradientCenterY,
                     range: -100...300, step: 1)
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $myPageGradientSaturation,
-                    defaultValue: 2.0,
+                    defaultValue: YTExperimentDefaults.myPageGradientSaturation,
                     range: 0...2, step: 0.01)
             } header: {
                 Text(verbatim: L("マイページグラデーション（共通）"))
@@ -2976,79 +3072,117 @@ struct SettingsSheetView: View {
                    defaultValue: Double)])] {
         [
             (L("公式風タブバー（ダーク）"), [
-                (L("黒tint濃さ"), officialTabDarkTint, 0.70),
+                (L("黒tint濃さ"), officialTabDarkTint,
+                 YTExperimentDefaults.officialTabDarkTint),
                 (L("光沢・上（白）"),
-                 officialTabDarkGlossTop, 0.00),
+                 officialTabDarkGlossTop,
+                 YTExperimentDefaults.officialTabDarkGlossTop),
                 (L("光沢・中（白）"),
-                 officialTabDarkGlossMiddle, 0.00),
+                 officialTabDarkGlossMiddle,
+                 YTExperimentDefaults.officialTabDarkGlossMiddle),
                 (L("光沢・下（黒）"),
-                 officialTabDarkGlossBottom, 0.00),
+                 officialTabDarkGlossBottom,
+                 YTExperimentDefaults.officialTabDarkGlossBottom),
                 (L("縁・上（白）"),
-                 officialTabDarkRimTop, 0.05),
+                 officialTabDarkRimTop,
+                 YTExperimentDefaults.officialTabDarkRimTop),
                 (L("縁・中（白）"),
-                 officialTabDarkRimMiddle, 0.05),
+                 officialTabDarkRimMiddle,
+                 YTExperimentDefaults.officialTabDarkRimMiddle),
                 (L("縁・下（白）"),
-                 officialTabDarkRimBottom, 0.05),
-                (L("ピル（白）"), officialTabDarkPill, 0.12),
+                 officialTabDarkRimBottom,
+                 YTExperimentDefaults.officialTabDarkRimBottom),
+                (L("ピル（白）"), officialTabDarkPill,
+                 YTExperimentDefaults.officialTabDarkPill),
                 (L("ピル縁（白）"),
-                 officialTabDarkPillRim, 0.12),
-                (L("影（黒）"), officialTabDarkShadow, 0.00),
+                 officialTabDarkPillRim,
+                 YTExperimentDefaults.officialTabDarkPillRim),
+                (L("影（黒）"), officialTabDarkShadow,
+                 YTExperimentDefaults.officialTabDarkShadow),
             ]),
             (L("公式風タブバー（ライト）"), [
-                (L("白tint濃さ"), officialTabLightTint, 0.30),
+                (L("白tint濃さ"), officialTabLightTint,
+                 YTExperimentDefaults.officialTabLightTint),
                 (L("光沢・上（白）"),
-                 officialTabLightGlossTop, 0.30),
+                 officialTabLightGlossTop,
+                 YTExperimentDefaults.officialTabLightGlossTop),
                 (L("光沢・中（白）"),
-                 officialTabLightGlossMiddle, 0.10),
+                 officialTabLightGlossMiddle,
+                 YTExperimentDefaults.officialTabLightGlossMiddle),
                 (L("光沢・下（黒）"),
-                 officialTabLightGlossBottom, 0.03),
+                 officialTabLightGlossBottom,
+                 YTExperimentDefaults.officialTabLightGlossBottom),
                 (L("縁・上（白）"),
-                 officialTabLightRimTop, 0.55),
+                 officialTabLightRimTop,
+                 YTExperimentDefaults.officialTabLightRimTop),
                 (L("縁・中（白）"),
-                 officialTabLightRimMiddle, 0.20),
+                 officialTabLightRimMiddle,
+                 YTExperimentDefaults.officialTabLightRimMiddle),
                 (L("縁・下（白）"),
-                 officialTabLightRimBottom, 0.30),
-                (L("ピル（黒）"), officialTabLightPill, 0.10),
+                 officialTabLightRimBottom,
+                 YTExperimentDefaults.officialTabLightRimBottom),
+                (L("ピル（黒）"), officialTabLightPill,
+                 YTExperimentDefaults.officialTabLightPill),
                 (L("ピル縁（白）"),
-                 officialTabLightPillRim, 0.35),
-                (L("影（黒）"), officialTabLightShadow, 0.12),
+                 officialTabLightPillRim,
+                 YTExperimentDefaults.officialTabLightPillRim),
+                (L("影（黒）"), officialTabLightShadow,
+                 YTExperimentDefaults.officialTabLightShadow),
             ]),
             (L("公式風タブバー（共通）"), [
-                (L("彩度"), officialTabSaturation, 1.35),
-                (L("縁の太さ"), officialTabRimWidth, 0.8),
+                (L("彩度"), officialTabSaturation,
+                 YTExperimentDefaults.officialTabSaturation),
+                (L("縁の太さ"), officialTabRimWidth,
+                 YTExperimentDefaults.officialTabRimWidth),
                 (L("ピル縁の太さ"),
-                 officialTabPillRimWidth, 0.7),
+                 officialTabPillRimWidth,
+                 YTExperimentDefaults.officialTabPillRimWidth),
                 (L("非選択アイコンの不透明度"),
-                 officialTabInactiveIconOpacity, 0.92),
+                 officialTabInactiveIconOpacity,
+                 YTExperimentDefaults.officialTabInactiveIconOpacity),
             ]),
             (L("マイページグラデーション（ダーク）"), [
                 (L("中心の濃さ"),
-                 myPageGradientDarkCenter, 0.55),
+                 myPageGradientDarkCenter,
+                 YTExperimentDefaults.myPageGradientDarkCenter),
                 (L("中間の濃さ"),
-                 myPageGradientDarkMiddle, 0.18),
+                 myPageGradientDarkMiddle,
+                 YTExperimentDefaults.myPageGradientDarkMiddle),
                 (L("外側の濃さ"),
-                 myPageGradientDarkOuter, 0.05),
+                 myPageGradientDarkOuter,
+                 YTExperimentDefaults.myPageGradientDarkOuter),
             ]),
             (L("マイページグラデーション（ライト）"), [
                 (L("中心の濃さ"),
-                 myPageGradientLightCenter, 0.32),
+                 myPageGradientLightCenter,
+                 YTExperimentDefaults.myPageGradientLightCenter),
                 (L("中間の濃さ"),
-                 myPageGradientLightMiddle, 0.10),
+                 myPageGradientLightMiddle,
+                 YTExperimentDefaults.myPageGradientLightMiddle),
                 (L("外側の濃さ"),
-                 myPageGradientLightOuter, 0.03),
+                 myPageGradientLightOuter,
+                 YTExperimentDefaults.myPageGradientLightOuter),
             ]),
             (L("マイページグラデーション（共通）"), [
                 (L("中間位置"),
-                 myPageGradientMiddleLocation, 0.45),
+                 myPageGradientMiddleLocation,
+                 YTExperimentDefaults.myPageGradientMiddleLocation),
                 (L("外側位置"),
-                 myPageGradientOuterLocation, 0.65),
-                (L("半径"), myPageGradientRadius, 450.0),
-                (L("高さ"), myPageGradientHeight, 600.0),
+                 myPageGradientOuterLocation,
+                 YTExperimentDefaults.myPageGradientOuterLocation),
+                (L("半径"), myPageGradientRadius,
+                 YTExperimentDefaults.myPageGradientRadius),
+                (L("高さ"), myPageGradientHeight,
+                 YTExperimentDefaults.myPageGradientHeight),
                 (L("上へのはみ出し"),
-                 myPageGradientTopOverflow, 100.0),
-                (L("中心X"), myPageGradientCenterX, 45.0),
-                (L("中心Y"), myPageGradientCenterY, 49.0),
-                (L("彩度"), myPageGradientSaturation, 2.0),
+                 myPageGradientTopOverflow,
+                 YTExperimentDefaults.myPageGradientTopOverflow),
+                (L("中心X"), myPageGradientCenterX,
+                 YTExperimentDefaults.myPageGradientCenterX),
+                (L("中心Y"), myPageGradientCenterY,
+                 YTExperimentDefaults.myPageGradientCenterY),
+                (L("彩度"), myPageGradientSaturation,
+                 YTExperimentDefaults.myPageGradientSaturation),
             ]),
         ]
     }
@@ -3099,47 +3233,59 @@ struct SettingsSheetView: View {
     }
 
     private func resetOfficialTabBarValues() {
-        officialTabDarkTint = 0.70
-        officialTabDarkGlossTop = 0.00
-        officialTabDarkGlossMiddle = 0.00
-        officialTabDarkGlossBottom = 0.00
-        officialTabDarkRimTop = 0.05
-        officialTabDarkRimMiddle = 0.05
-        officialTabDarkRimBottom = 0.05
-        officialTabDarkPill = 0.12
-        officialTabDarkPillRim = 0.12
-        officialTabDarkShadow = 0.00
-        officialTabLightTint = 0.30
-        officialTabLightGlossTop = 0.30
-        officialTabLightGlossMiddle = 0.10
-        officialTabLightGlossBottom = 0.03
-        officialTabLightRimTop = 0.55
-        officialTabLightRimMiddle = 0.20
-        officialTabLightRimBottom = 0.30
-        officialTabLightPill = 0.10
-        officialTabLightPillRim = 0.35
-        officialTabLightShadow = 0.12
-        officialTabSaturation = 1.35
-        officialTabRimWidth = 0.8
-        officialTabPillRimWidth = 0.7
-        officialTabInactiveIconOpacity = 0.92
+        officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
+        officialTabDarkGlossTop = YTExperimentDefaults.officialTabDarkGlossTop
+        officialTabDarkGlossMiddle =
+            YTExperimentDefaults.officialTabDarkGlossMiddle
+        officialTabDarkGlossBottom =
+            YTExperimentDefaults.officialTabDarkGlossBottom
+        officialTabDarkRimTop = YTExperimentDefaults.officialTabDarkRimTop
+        officialTabDarkRimMiddle = YTExperimentDefaults.officialTabDarkRimMiddle
+        officialTabDarkRimBottom = YTExperimentDefaults.officialTabDarkRimBottom
+        officialTabDarkPill = YTExperimentDefaults.officialTabDarkPill
+        officialTabDarkPillRim = YTExperimentDefaults.officialTabDarkPillRim
+        officialTabDarkShadow = YTExperimentDefaults.officialTabDarkShadow
+        officialTabLightTint = YTExperimentDefaults.officialTabLightTint
+        officialTabLightGlossTop = YTExperimentDefaults.officialTabLightGlossTop
+        officialTabLightGlossMiddle =
+            YTExperimentDefaults.officialTabLightGlossMiddle
+        officialTabLightGlossBottom =
+            YTExperimentDefaults.officialTabLightGlossBottom
+        officialTabLightRimTop = YTExperimentDefaults.officialTabLightRimTop
+        officialTabLightRimMiddle =
+            YTExperimentDefaults.officialTabLightRimMiddle
+        officialTabLightRimBottom =
+            YTExperimentDefaults.officialTabLightRimBottom
+        officialTabLightPill = YTExperimentDefaults.officialTabLightPill
+        officialTabLightPillRim = YTExperimentDefaults.officialTabLightPillRim
+        officialTabLightShadow = YTExperimentDefaults.officialTabLightShadow
+        officialTabSaturation = YTExperimentDefaults.officialTabSaturation
+        officialTabRimWidth = YTExperimentDefaults.officialTabRimWidth
+        officialTabPillRimWidth = YTExperimentDefaults.officialTabPillRimWidth
+        officialTabInactiveIconOpacity =
+            YTExperimentDefaults.officialTabInactiveIconOpacity
     }
 
     private func resetMyPageGradientValues() {
-        myPageGradientDarkCenter = 0.55
-        myPageGradientDarkMiddle = 0.18
-        myPageGradientDarkOuter = 0.05
-        myPageGradientLightCenter = 0.32
-        myPageGradientLightMiddle = 0.10
-        myPageGradientLightOuter = 0.03
-        myPageGradientMiddleLocation = 0.45
-        myPageGradientOuterLocation = 0.65
-        myPageGradientRadius = 450
-        myPageGradientHeight = 600
-        myPageGradientTopOverflow = 100
-        myPageGradientCenterX = 45
-        myPageGradientCenterY = 49
-        myPageGradientSaturation = 2.0
+        myPageGradientDarkCenter = YTExperimentDefaults.myPageGradientDarkCenter
+        myPageGradientDarkMiddle = YTExperimentDefaults.myPageGradientDarkMiddle
+        myPageGradientDarkOuter = YTExperimentDefaults.myPageGradientDarkOuter
+        myPageGradientLightCenter =
+            YTExperimentDefaults.myPageGradientLightCenter
+        myPageGradientLightMiddle =
+            YTExperimentDefaults.myPageGradientLightMiddle
+        myPageGradientLightOuter = YTExperimentDefaults.myPageGradientLightOuter
+        myPageGradientMiddleLocation =
+            YTExperimentDefaults.myPageGradientMiddleLocation
+        myPageGradientOuterLocation =
+            YTExperimentDefaults.myPageGradientOuterLocation
+        myPageGradientRadius = YTExperimentDefaults.myPageGradientRadius
+        myPageGradientHeight = YTExperimentDefaults.myPageGradientHeight
+        myPageGradientTopOverflow =
+            YTExperimentDefaults.myPageGradientTopOverflow
+        myPageGradientCenterX = YTExperimentDefaults.myPageGradientCenterX
+        myPageGradientCenterY = YTExperimentDefaults.myPageGradientCenterY
+        myPageGradientSaturation = YTExperimentDefaults.myPageGradientSaturation
     }
 
     private var accountPage: some View {

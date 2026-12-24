@@ -13,8 +13,10 @@ import UIKit
 /// 再評価されていた。用途ごとに分割し、各画面は必要な
 /// グループだけを購読する（MusicViewのホスト参照）。
 /// Rootはナビゲーションだけを購読する。
-/// MusicState自体は購読対象ではない入れ物で、従来の
-/// state.xxx参照を各グループへ転送する
+/// MusicState自体は購読対象ではない入れ物で、参照は
+/// state.<グループ>.xxxと直接書く（RootViewも
+/// ナビゲーションはmusicNav、検索リセットは
+/// musicState.searchを直接使う）
 
 /// タブ・詳細表示など、Rootも見るナビゲーション状態
 final class MusicNavigationState: ObservableObject {
@@ -256,324 +258,13 @@ final class MusicState {
     init(nav: MusicNavigationState = MusicNavigationState()) {
         self.nav = nav
     }
-
-    func resetSearch() { search.resetSearch() }
-
-    // 各グループへの転送（従来のstate.xxx参照を保つため）
-    var tab: Int {
-        get { nav.tab }
-        set { nav.tab = newValue }
-    }
-    var openedList: MusicItem? {
-        get { nav.openedList }
-        set { nav.openedList = newValue }
-    }
-    var openedListGeneration: Int { nav.openedListGeneration }
-    var openedTracks: [MusicItem] {
-        get { nav.openedTracks }
-        set { nav.openedTracks = newValue }
-    }
-    var removingPlaylistTrackKeys: Set<String> {
-        get { nav.removingPlaylistTrackKeys }
-        set { nav.removingPlaylistTrackKeys = newValue }
-    }
-    var isLoadingList: Bool {
-        get { nav.isLoadingList }
-        set { nav.isLoadingList = newValue }
-    }
-    var libraryLoadRequest: Int {
-        get { nav.libraryLoadRequest }
-        set { nav.libraryLoadRequest = newValue }
-    }
-    var shelves: [MusicShelf] {
-        get { home.shelves }
-        set { home.shelves = newValue }
-    }
-    var extraShelves: [MusicShelf] {
-        get { home.extraShelves }
-        set { home.extraShelves = newValue }
-    }
-    var expandedExtraShelfTitles: Set<String> {
-        get { shelfExpansion.expandedExtraShelfTitles }
-        set { shelfExpansion.expandedExtraShelfTitles = newValue }
-    }
-    var loadingExtraShelfTitles: Set<String> {
-        get { home.loadingExtraShelfTitles }
-        set { home.loadingExtraShelfTitles = newValue }
-    }
-    var extraShelfErrors: [String: String] {
-        get { home.extraShelfErrors }
-        set { home.extraShelfErrors = newValue }
-    }
-    var expandedHomeShelfKeys: Set<String> {
-        get { shelfExpansion.expandedHomeShelfKeys }
-        set { shelfExpansion.expandedHomeShelfKeys = newValue }
-    }
-    var isLoadingHome: Bool {
-        get { home.isLoadingHome }
-        set { home.isLoadingHome = newValue }
-    }
-    var homeError: String? {
-        get { home.homeError }
-        set { home.homeError = newValue }
-    }
-    var didLoadHome: Bool {
-        get { home.didLoadHome }
-        set { home.didLoadHome = newValue }
-    }
-    var query: String {
-        get { search.query }
-        set { search.query = newValue }
-    }
-    var searchResults: [MusicItem] {
-        get { search.searchResults }
-        set { search.searchResults = newValue }
-    }
-    var isSearching: Bool {
-        get { search.isSearching }
-        set { search.isSearching = newValue }
-    }
-    var searchError: String? {
-        get { search.searchError }
-        set { search.searchError = newValue }
-    }
-    var searchSuggestions: [String] {
-        get { search.searchSuggestions }
-        set { search.searchSuggestions = newValue }
-    }
-    var suggestionItems: [MusicItem] {
-        get { search.suggestionItems }
-        set { search.suggestionItems = newValue }
-    }
-    var suggestionsActive: Bool {
-        get { search.suggestionsActive }
-        set { search.suggestionsActive = newValue }
-    }
-    var suggestionTask: Task<Void, Never>? {
-        get { search.suggestionTask }
-        set { search.suggestionTask = newValue }
-    }
-    var musicSearchHistory: [String] {
-        get { search.musicSearchHistory }
-        set { search.musicSearchHistory = newValue }
-    }
-    var searchFocusRequest: Int {
-        get { search.searchFocusRequest }
-        set { search.searchFocusRequest = newValue }
-    }
-    var searchGeneration: Int {
-        get { search.searchGeneration }
-        set { search.searchGeneration = newValue }
-    }
-    var myPlaylists: [PlaylistItem] {
-        get { library.myPlaylists }
-        set { library.myPlaylists = newValue }
-    }
-    var playlistOrder: [String] {
-        get { library.playlistOrder }
-        set { library.playlistOrder = newValue }
-    }
-    var manuallyHiddenPlaylistIDs: Set<String> {
-        get { library.manuallyHiddenPlaylistIDs }
-        set { library.manuallyHiddenPlaylistIDs = newValue }
-    }
-    var isEditingPlaylists: Bool {
-        get { library.isEditingPlaylists }
-        set { library.isEditingPlaylists = newValue }
-    }
-    var knownLinkedPlaylistIDs: Set<String> {
-        get { library.knownLinkedPlaylistIDs }
-        set { library.knownLinkedPlaylistIDs = newValue }
-    }
-    var libraryShelves: [MusicShelf] {
-        get { library.libraryShelves }
-        set { library.libraryShelves = newValue }
-    }
-    var ownPlaylistTrackIDs: [String: [String]] {
-        get { library.ownPlaylistTrackIDs }
-        set { library.ownPlaylistTrackIDs = newValue }
-    }
-    var isLoadingLibrary: Bool {
-        get { library.isLoadingLibrary }
-        set { library.isLoadingLibrary = newValue }
-    }
-    var queue: [VideoItem] {
-        get { queueState.queue }
-        set { queueState.queue = newValue }
-    }
-    var queueSourceBrowseIDs: [String?] {
-        get { queueState.queueSourceBrowseIDs }
-        set { queueState.queueSourceBrowseIDs = newValue }
-    }
-    var queueIndex: Int {
-        get { queueState.queueIndex }
-        set { queueState.queueIndex = newValue }
-    }
-    var shuffleOn: Bool {
-        get { queueState.shuffleOn }
-        set { queueState.shuffleOn = newValue }
-    }
-    var repeatMode: Int {
-        get { queueState.repeatMode }
-        set { queueState.repeatMode = newValue }
-    }
-    var likedIDs: Set<String> {
-        get { queueState.likedIDs }
-        set { queueState.likedIDs = newValue }
-    }
-    var nowPlayingProgress: Double {
-        get { nowPlaying.nowPlayingProgress }
-        set { nowPlaying.nowPlayingProgress = newValue }
-    }
-    var nowPlayingExpandedSettled: Bool {
-        get { nowPlaying.nowPlayingExpandedSettled }
-        set { nowPlaying.nowPlayingExpandedSettled = newValue }
-    }
-    var nowPlayingTransitionGeneration: Int {
-        get { nowPlaying.nowPlayingTransitionGeneration }
-        set { nowPlaying.nowPlayingTransitionGeneration = newValue }
-    }
-    var barArtworkFrame: CGRect {
-        get { nowPlaying.barArtworkFrame }
-        set { nowPlaying.barArtworkFrame = newValue }
-    }
-    var fullArtworkFrame: CGRect {
-        get { nowPlaying.fullArtworkFrame }
-        set { nowPlaying.fullArtworkFrame = newValue }
-    }
-    var artworkAspects: [String: Double] {
-        get { nowPlaying.artworkAspects }
-        set { nowPlaying.artworkAspects = newValue }
-    }
-    var artworkHighRes: Bool {
-        get { nowPlaying.artworkHighRes }
-        set { nowPlaying.artworkHighRes = newValue }
-    }
-    var nowPlayingPullLocked: Bool? {
-        get { nowPlaying.nowPlayingPullLocked }
-        set { nowPlaying.nowPlayingPullLocked = newValue }
-    }
-    var showSettings: Bool {
-        get { chrome.showSettings }
-        set { chrome.showSettings = newValue }
-    }
-    var settingsLoginScope: String? {
-        get { chrome.settingsLoginScope }
-        set { chrome.settingsLoginScope = newValue }
-    }
-    var showQueue: Bool {
-        get { chrome.showQueue }
-        set { chrome.showQueue = newValue }
-    }
-    var saveTarget: VideoItem? {
-        get { chrome.saveTarget }
-        set { chrome.saveTarget = newValue }
-    }
-    var toast: String? {
-        get { chrome.toast }
-        set { chrome.toast = newValue }
-    }
-    var sleepMinutes: Int {
-        get { chrome.sleepMinutes }
-        set { chrome.sleepMinutes = newValue }
-    }
-    var sleepTask: Task<Void, Never>? {
-        get { chrome.sleepTask }
-        set { chrome.sleepTask = newValue }
-    }
-    var cacheScheduleTask: Task<Void, Never>? {
-        get { chrome.cacheScheduleTask }
-        set { chrome.cacheScheduleTask = newValue }
-    }
-    var artworkPalettes: [String: [Double]] {
-        get { chrome.artworkPalettes }
-        set { chrome.artworkPalettes = newValue }
-    }
-    var waveformStyle: MusicWaveformStyle {
-        get { waveform.waveformStyle }
-        set { waveform.waveformStyle = newValue }
-    }
-    var waveformArtworkOn: Bool {
-        get { waveform.waveformArtworkOn }
-        set { waveform.waveformArtworkOn = newValue }
-    }
-    var artworkPosition: WaveformArtworkPosition {
-        get { waveform.artworkPosition }
-        set { waveform.artworkPosition = newValue }
-    }
-    var waveformRainbowOn: Bool {
-        get { waveform.waveformRainbowOn }
-        set { waveform.waveformRainbowOn = newValue }
-    }
-    var membraneRainbowOn: Bool {
-        get { waveform.membraneRainbowOn }
-        set { waveform.membraneRainbowOn = newValue }
-    }
-    var membraneParticles: MembraneParticleLevel {
-        get { waveform.membraneParticles }
-        set { waveform.membraneParticles = newValue }
-    }
-    var membraneResolution: MembraneResolutionLevel {
-        get { waveform.membraneResolution }
-        set { waveform.membraneResolution = newValue }
-    }
-    var membraneFPS: MembraneFPSLevel {
-        get { waveform.membraneFPS }
-        set { waveform.membraneFPS = newValue }
-    }
-    var showLyrics: Bool {
-        get { lyricsState.showLyrics }
-        set { lyricsState.showLyrics = newValue }
-    }
-    var lyricsCache: [String: MusicLyrics] {
-        get { lyricsState.lyricsCache }
-        set { lyricsState.lyricsCache = newValue }
-    }
-    var lyricsLoadingID: String? {
-        get { lyricsState.lyricsLoadingID }
-        set { lyricsState.lyricsLoadingID = newValue }
-    }
-    var lyricsFailedIDs: Set<String> {
-        get { lyricsState.lyricsFailedIDs }
-        set { lyricsState.lyricsFailedIDs = newValue }
-    }
-    var showLyricsProviderPicker: Bool {
-        get { lyricsState.showLyricsProviderPicker }
-        set { lyricsState.showLyricsProviderPicker = newValue }
-    }
-    var lyricsUnavailableProviders: [String: Set<LyricsProvider>] {
-        get { lyricsState.lyricsUnavailableProviders }
-        set { lyricsState.lyricsUnavailableProviders = newValue }
-    }
-    var manualLyricsProviders: [String: LyricsProvider] {
-        get { lyricsState.manualLyricsProviders }
-        set { lyricsState.manualLyricsProviders = newValue }
-    }
-    var lyricsOffsets: [String: Double] {
-        get { lyricsState.lyricsOffsets }
-        set { lyricsState.lyricsOffsets = newValue }
-    }
-    var lyricsWordSyncOn: Bool {
-        get { lyricsState.lyricsWordSyncOn }
-        set { lyricsState.lyricsWordSyncOn = newValue }
-    }
-    var lyricsGenerations: [String: Int] {
-        get { lyricsState.lyricsGenerations }
-        set { lyricsState.lyricsGenerations = newValue }
-    }
-    var lyricsPickerPendingTrackID: String? {
-        get { lyricsState.lyricsPickerPendingTrackID }
-        set { lyricsState.lyricsPickerPendingTrackID = newValue }
-    }
-    var lyricsSettingsSignature: String {
-        get { lyricsState.lyricsSettingsSignature }
-        set { lyricsState.lyricsSettingsSignature = newValue }
-    }
 }
 
 /// Music画面の入口。担当部分ごとに必要な状態グループ
-/// だけを購読するホストへ振り分ける（検索入力でホームや
-/// Rootが、再生画面プルでタブ中身が再評価されないように）
+/// だけを購読する（検索入力でホームやRootが、
+/// 再生画面プルでタブ中身が再評価されないように）。
+/// 購読はMusicObserveモディファイアの連鎖で表し、
+/// 担当部分ごとに連鎖の組み合わせを変える
 struct MusicView: View {
     @Binding var isPresented: Bool
     let player: PlayerController
@@ -591,210 +282,95 @@ struct MusicView: View {
         case all
     }
 
+    private var content: MusicViewContent {
+        MusicViewContent(isPresented: $isPresented,
+                         player: player, state: state, part: part)
+    }
+
     var body: some View {
         switch part {
         case .tab(let index):
             switch index {
             case 1:
-                MusicSearchTabHost(isPresented: $isPresented,
-                                   player: player, state: state,
-                                   part: part)
+                // 探すタブの購読範囲（ホーム・再生画面・波形・歌詞は
+                // 購読しない。詳細表示がライブラリ情報を見るため
+                // libraryも含める）
+                content
+                    .musicObserving(state.nav)
+                    .musicObserving(state.search)
+                    .musicObserving(state.library)
+                    .musicObserving(state.queueState)
             case 2:
-                MusicLibraryTabHost(isPresented: $isPresented,
-                                    player: player, state: state,
-                                    part: part)
+                // ライブラリタブの購読範囲（ホーム・検索・再生画面・
+                // 波形・歌詞は購読しない。棚開閉は専用グループを
+                // 購読する）
+                content
+                    .musicObserving(state.nav)
+                    .musicObserving(state.shelfExpansion)
+                    .musicObserving(state.library)
+                    .musicObserving(state.queueState)
             default:
-                MusicHomeTabHost(isPresented: $isPresented,
-                                 player: player, state: state,
-                                 part: part)
+                // ホームタブの購読範囲（検索・再生画面・波形・
+                // 歌詞は購読しない）
+                content
+                    .musicObserving(state.nav)
+                    .musicObserving(state.home)
+                    .musicObserving(state.shelfExpansion)
+                    .musicObserving(state.library)
+                    .musicObserving(state.queueState)
             }
         case .chrome:
-            MusicChromeHost(isPresented: $isPresented,
-                            player: player, state: state,
-                            part: part)
+            // 再生バー／再生画面オーバーレイの購読範囲（検索は
+            // 購読しない。設定シートを閉じた時の再取得判定でhome、
+            // キュー・保存先でlibraryも見る）
+            content
+                .musicObserving(state.nav)
+                .musicObserving(state.home)
+                .musicObserving(state.library)
+                .musicObserving(state.queueState)
+                .musicObserving(state.nowPlaying)
+                .musicObserving(state.chrome)
+                .musicObserving(state.waveform)
+                .musicObserving(state.lyricsState)
         case .all:
-            MusicAllHost(isPresented: $isPresented,
-                         player: player, state: state,
-                         part: part)
+            // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
+            // 一つの画面で全部表示するため全グループを購読する
+            content
+                .musicObserving(state.nav)
+                .musicObserving(state.home)
+                .musicObserving(state.shelfExpansion)
+                .musicObserving(state.search)
+                .musicObserving(state.library)
+                .musicObserving(state.queueState)
+                .musicObserving(state.nowPlaying)
+                .musicObserving(state.chrome)
+                .musicObserving(state.waveform)
+                .musicObserving(state.lyricsState)
         }
     }
 }
 
-/// ホームタブの購読範囲（検索・再生画面・波形・歌詞は購読しない）
-private struct MusicHomeTabHost: View {
-    @Binding var isPresented: Bool
-    let player: PlayerController
-    let state: MusicState
-    let part: MusicView.Part
-    @ObservedObject private var nav: MusicNavigationState
-    @ObservedObject private var home: MusicHomeState
-    @ObservedObject private var shelfExpansion:
-        MusicShelfExpansionState
-    @ObservedObject private var library: MusicLibraryState
-    @ObservedObject private var queueState: MusicQueueState
+/// 状態グループ1つを購読するだけのモディファイア。
+/// 中身は読まず、変更で再評価させるためだけに持つ
+/// （従来のホスト5種と同じ仕組みで、連鎖の組み合わせが
+/// 担当部分ごとの購読範囲になる）
+private struct MusicObserve<O: ObservableObject>: ViewModifier {
+    @ObservedObject private var object: O
 
-    init(isPresented: Binding<Bool>, player: PlayerController,
-         state: MusicState, part: MusicView.Part) {
-        _isPresented = isPresented
-        self.player = player
-        self.state = state
-        self.part = part
-        _nav = ObservedObject(wrappedValue: state.nav)
-        _home = ObservedObject(wrappedValue: state.home)
-        _shelfExpansion = ObservedObject(
-            wrappedValue: state.shelfExpansion)
-        _library = ObservedObject(wrappedValue: state.library)
-        _queueState = ObservedObject(wrappedValue: state.queueState)
+    init(_ object: O) {
+        _object = ObservedObject(wrappedValue: object)
     }
 
-    var body: some View {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
+    func body(content: Content) -> some View {
+        content
     }
 }
 
-/// 探すタブの購読範囲（ホーム・再生画面・波形・歌詞は購読しない。
-/// 詳細表示がライブラリ情報を見るためlibraryも含める）
-private struct MusicSearchTabHost: View {
-    @Binding var isPresented: Bool
-    let player: PlayerController
-    let state: MusicState
-    let part: MusicView.Part
-    @ObservedObject private var nav: MusicNavigationState
-    @ObservedObject private var search: MusicSearchState
-    @ObservedObject private var library: MusicLibraryState
-    @ObservedObject private var queueState: MusicQueueState
-
-    init(isPresented: Binding<Bool>, player: PlayerController,
-         state: MusicState, part: MusicView.Part) {
-        _isPresented = isPresented
-        self.player = player
-        self.state = state
-        self.part = part
-        _nav = ObservedObject(wrappedValue: state.nav)
-        _search = ObservedObject(wrappedValue: state.search)
-        _library = ObservedObject(wrappedValue: state.library)
-        _queueState = ObservedObject(wrappedValue: state.queueState)
-    }
-
-    var body: some View {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
-    }
-}
-
-/// ライブラリタブの購読範囲（ホーム・検索・再生画面・
-/// 波形・歌詞は購読しない。棚開閉は専用グループを購読する）
-private struct MusicLibraryTabHost: View {
-    @Binding var isPresented: Bool
-    let player: PlayerController
-    let state: MusicState
-    let part: MusicView.Part
-    @ObservedObject private var nav: MusicNavigationState
-    @ObservedObject private var shelfExpansion:
-        MusicShelfExpansionState
-    @ObservedObject private var library: MusicLibraryState
-    @ObservedObject private var queueState: MusicQueueState
-
-    init(isPresented: Binding<Bool>, player: PlayerController,
-         state: MusicState, part: MusicView.Part) {
-        _isPresented = isPresented
-        self.player = player
-        self.state = state
-        self.part = part
-        _nav = ObservedObject(wrappedValue: state.nav)
-        _shelfExpansion = ObservedObject(
-            wrappedValue: state.shelfExpansion)
-        _library = ObservedObject(wrappedValue: state.library)
-        _queueState = ObservedObject(wrappedValue: state.queueState)
-    }
-
-    var body: some View {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
-    }
-}
-
-/// 再生バー／再生画面オーバーレイの購読範囲（検索は購読しない。
-/// 設定シートを閉じた時の再取得判定でhome、キュー・保存先で
-/// libraryも見る）
-private struct MusicChromeHost: View {
-    @Binding var isPresented: Bool
-    let player: PlayerController
-    let state: MusicState
-    let part: MusicView.Part
-    @ObservedObject private var nav: MusicNavigationState
-    @ObservedObject private var home: MusicHomeState
-    @ObservedObject private var library: MusicLibraryState
-    @ObservedObject private var queueState: MusicQueueState
-    @ObservedObject private var nowPlaying: MusicNowPlayingState
-    @ObservedObject private var chrome: MusicChromeState
-    @ObservedObject private var waveform: MusicWaveformState
-    @ObservedObject private var lyricsState: MusicLyricsState
-
-    init(isPresented: Binding<Bool>, player: PlayerController,
-         state: MusicState, part: MusicView.Part) {
-        _isPresented = isPresented
-        self.player = player
-        self.state = state
-        self.part = part
-        _nav = ObservedObject(wrappedValue: state.nav)
-        _home = ObservedObject(wrappedValue: state.home)
-        _library = ObservedObject(wrappedValue: state.library)
-        _queueState = ObservedObject(wrappedValue: state.queueState)
-        _nowPlaying = ObservedObject(wrappedValue: state.nowPlaying)
-        _chrome = ObservedObject(wrappedValue: state.chrome)
-        _waveform = ObservedObject(wrappedValue: state.waveform)
-        _lyricsState = ObservedObject(wrappedValue: state.lyricsState)
-    }
-
-    var body: some View {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
-    }
-}
-
-/// iOS 17用（タブ中身とオーバーレイを重ねた全体）。
-/// 一つの画面で全部表示するため全グループを購読する
-private struct MusicAllHost: View {
-    @Binding var isPresented: Bool
-    let player: PlayerController
-    let state: MusicState
-    let part: MusicView.Part
-    @ObservedObject private var nav: MusicNavigationState
-    @ObservedObject private var home: MusicHomeState
-    @ObservedObject private var shelfExpansion:
-        MusicShelfExpansionState
-    @ObservedObject private var search: MusicSearchState
-    @ObservedObject private var library: MusicLibraryState
-    @ObservedObject private var queueState: MusicQueueState
-    @ObservedObject private var nowPlaying: MusicNowPlayingState
-    @ObservedObject private var chrome: MusicChromeState
-    @ObservedObject private var waveform: MusicWaveformState
-    @ObservedObject private var lyricsState: MusicLyricsState
-
-    init(isPresented: Binding<Bool>, player: PlayerController,
-         state: MusicState, part: MusicView.Part) {
-        _isPresented = isPresented
-        self.player = player
-        self.state = state
-        self.part = part
-        _nav = ObservedObject(wrappedValue: state.nav)
-        _home = ObservedObject(wrappedValue: state.home)
-        _shelfExpansion = ObservedObject(
-            wrappedValue: state.shelfExpansion)
-        _search = ObservedObject(wrappedValue: state.search)
-        _library = ObservedObject(wrappedValue: state.library)
-        _queueState = ObservedObject(wrappedValue: state.queueState)
-        _nowPlaying = ObservedObject(wrappedValue: state.nowPlaying)
-        _chrome = ObservedObject(wrappedValue: state.chrome)
-        _waveform = ObservedObject(wrappedValue: state.waveform)
-        _lyricsState = ObservedObject(wrappedValue: state.lyricsState)
-    }
-
-    var body: some View {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
+private extension View {
+    func musicObserving<O: ObservableObject>(
+        _ object: O
+    ) -> some View {
+        modifier(MusicObserve(object))
     }
 }
 
@@ -1116,136 +692,136 @@ private struct MusicViewContent: View {
 
     // 共有状態への転送（本文側の参照を従来通り保つため）
     private var tab: Int {
-        get { state.tab }
-        nonmutating set { state.tab = newValue }
+        get { state.nav.tab }
+        nonmutating set { state.nav.tab = newValue }
     }
     private var shelves: [MusicShelf] {
-        get { state.shelves }
-        nonmutating set { state.shelves = newValue }
+        get { state.home.shelves }
+        nonmutating set { state.home.shelves = newValue }
     }
     private var extraShelves: [MusicShelf] {
-        get { state.extraShelves }
-        nonmutating set { state.extraShelves = newValue }
+        get { state.home.extraShelves }
+        nonmutating set { state.home.extraShelves = newValue }
     }
     private var expandedExtraShelfTitles: Set<String> {
-        get { state.expandedExtraShelfTitles }
-        nonmutating set { state.expandedExtraShelfTitles = newValue }
+        get { state.shelfExpansion.expandedExtraShelfTitles }
+        nonmutating set { state.shelfExpansion.expandedExtraShelfTitles = newValue }
     }
     private var loadingExtraShelfTitles: Set<String> {
-        get { state.loadingExtraShelfTitles }
-        nonmutating set { state.loadingExtraShelfTitles = newValue }
+        get { state.home.loadingExtraShelfTitles }
+        nonmutating set { state.home.loadingExtraShelfTitles = newValue }
     }
     private var extraShelfErrors: [String: String] {
-        get { state.extraShelfErrors }
-        nonmutating set { state.extraShelfErrors = newValue }
+        get { state.home.extraShelfErrors }
+        nonmutating set { state.home.extraShelfErrors = newValue }
     }
     private var expandedHomeShelfKeys: Set<String> {
-        get { state.expandedHomeShelfKeys }
-        nonmutating set { state.expandedHomeShelfKeys = newValue }
+        get { state.shelfExpansion.expandedHomeShelfKeys }
+        nonmutating set { state.shelfExpansion.expandedHomeShelfKeys = newValue }
     }
     private var isLoadingHome: Bool {
-        get { state.isLoadingHome }
-        nonmutating set { state.isLoadingHome = newValue }
+        get { state.home.isLoadingHome }
+        nonmutating set { state.home.isLoadingHome = newValue }
     }
     private var homeError: String? {
-        get { state.homeError }
-        nonmutating set { state.homeError = newValue }
+        get { state.home.homeError }
+        nonmutating set { state.home.homeError = newValue }
     }
     private var didLoadHome: Bool {
-        get { state.didLoadHome }
-        nonmutating set { state.didLoadHome = newValue }
+        get { state.home.didLoadHome }
+        nonmutating set { state.home.didLoadHome = newValue }
     }
     private var query: String {
-        get { state.query }
-        nonmutating set { state.query = newValue }
+        get { state.search.query }
+        nonmutating set { state.search.query = newValue }
     }
     private var searchResults: [MusicItem] {
-        get { state.searchResults }
-        nonmutating set { state.searchResults = newValue }
+        get { state.search.searchResults }
+        nonmutating set { state.search.searchResults = newValue }
     }
     private var isSearching: Bool {
-        get { state.isSearching }
-        nonmutating set { state.isSearching = newValue }
+        get { state.search.isSearching }
+        nonmutating set { state.search.isSearching = newValue }
     }
     private var searchError: String? {
-        get { state.searchError }
-        nonmutating set { state.searchError = newValue }
+        get { state.search.searchError }
+        nonmutating set { state.search.searchError = newValue }
     }
     private var searchSuggestions: [String] {
-        get { state.searchSuggestions }
-        nonmutating set { state.searchSuggestions = newValue }
+        get { state.search.searchSuggestions }
+        nonmutating set { state.search.searchSuggestions = newValue }
     }
     private var suggestionItems: [MusicItem] {
-        get { state.suggestionItems }
-        nonmutating set { state.suggestionItems = newValue }
+        get { state.search.suggestionItems }
+        nonmutating set { state.search.suggestionItems = newValue }
     }
     private var suggestionsActive: Bool {
-        get { state.suggestionsActive }
-        nonmutating set { state.suggestionsActive = newValue }
+        get { state.search.suggestionsActive }
+        nonmutating set { state.search.suggestionsActive = newValue }
     }
     private var suggestionTask: Task<Void, Never>? {
-        get { state.suggestionTask }
-        nonmutating set { state.suggestionTask = newValue }
+        get { state.search.suggestionTask }
+        nonmutating set { state.search.suggestionTask = newValue }
     }
     private var myPlaylists: [PlaylistItem] {
-        get { state.myPlaylists }
-        nonmutating set { state.myPlaylists = newValue }
+        get { state.library.myPlaylists }
+        nonmutating set { state.library.myPlaylists = newValue }
     }
     private var playlistOrder: [String] {
-        get { state.playlistOrder }
-        nonmutating set { state.playlistOrder = newValue }
+        get { state.library.playlistOrder }
+        nonmutating set { state.library.playlistOrder = newValue }
     }
     private var manuallyHiddenPlaylistIDs: Set<String> {
-        get { state.manuallyHiddenPlaylistIDs }
+        get { state.library.manuallyHiddenPlaylistIDs }
         nonmutating set {
-            state.manuallyHiddenPlaylistIDs = newValue
+            state.library.manuallyHiddenPlaylistIDs = newValue
         }
     }
     private var isEditingPlaylists: Bool {
-        get { state.isEditingPlaylists }
-        nonmutating set { state.isEditingPlaylists = newValue }
+        get { state.library.isEditingPlaylists }
+        nonmutating set { state.library.isEditingPlaylists = newValue }
     }
     private var knownLinkedPlaylistIDs: Set<String> {
-        get { state.knownLinkedPlaylistIDs }
-        nonmutating set { state.knownLinkedPlaylistIDs = newValue }
+        get { state.library.knownLinkedPlaylistIDs }
+        nonmutating set { state.library.knownLinkedPlaylistIDs = newValue }
     }
     private var libraryShelves: [MusicShelf] {
-        get { state.libraryShelves }
-        nonmutating set { state.libraryShelves = newValue }
+        get { state.library.libraryShelves }
+        nonmutating set { state.library.libraryShelves = newValue }
     }
     private var ownPlaylistTrackIDs: [String: [String]] {
-        get { state.ownPlaylistTrackIDs }
-        nonmutating set { state.ownPlaylistTrackIDs = newValue }
+        get { state.library.ownPlaylistTrackIDs }
+        nonmutating set { state.library.ownPlaylistTrackIDs = newValue }
     }
     private var isLoadingLibrary: Bool {
-        get { state.isLoadingLibrary }
-        nonmutating set { state.isLoadingLibrary = newValue }
+        get { state.library.isLoadingLibrary }
+        nonmutating set { state.library.isLoadingLibrary = newValue }
     }
     private var openedList: MusicItem? {
-        get { state.openedList }
-        nonmutating set { state.openedList = newValue }
+        get { state.nav.openedList }
+        nonmutating set { state.nav.openedList = newValue }
     }
     private var openedTracks: [MusicItem] {
-        get { state.openedTracks }
-        nonmutating set { state.openedTracks = newValue }
+        get { state.nav.openedTracks }
+        nonmutating set { state.nav.openedTracks = newValue }
     }
     private var removingPlaylistTrackKeys: Set<String> {
-        get { state.removingPlaylistTrackKeys }
+        get { state.nav.removingPlaylistTrackKeys }
         nonmutating set {
-            state.removingPlaylistTrackKeys = newValue
+            state.nav.removingPlaylistTrackKeys = newValue
         }
     }
     private var isLoadingList: Bool {
-        get { state.isLoadingList }
-        nonmutating set { state.isLoadingList = newValue }
+        get { state.nav.isLoadingList }
+        nonmutating set { state.nav.isLoadingList = newValue }
     }
     private var queue: [VideoItem] {
-        get { state.queue }
-        nonmutating set { state.queue = newValue }
+        get { state.queueState.queue }
+        nonmutating set { state.queueState.queue = newValue }
     }
     private var queueSourceBrowseIDs: [String?] {
-        get { state.queueSourceBrowseIDs }
-        nonmutating set { state.queueSourceBrowseIDs = newValue }
+        get { state.queueState.queueSourceBrowseIDs }
+        nonmutating set { state.queueState.queueSourceBrowseIDs = newValue }
     }
     /// 現在の曲の再生元browseID（不明ならnil）
     private var currentQueueSourceBrowseID: String? {
@@ -1253,38 +829,38 @@ private struct MusicViewContent: View {
             ? queueSourceBrowseIDs[queueIndex] : nil
     }
     private var queueIndex: Int {
-        get { state.queueIndex }
-        nonmutating set { state.queueIndex = newValue }
+        get { state.queueState.queueIndex }
+        nonmutating set { state.queueState.queueIndex = newValue }
     }
     private var shuffleOn: Bool {
-        get { state.shuffleOn }
-        nonmutating set { state.shuffleOn = newValue }
+        get { state.queueState.shuffleOn }
+        nonmutating set { state.queueState.shuffleOn = newValue }
     }
     private var repeatMode: Int {
-        get { state.repeatMode }
-        nonmutating set { state.repeatMode = newValue }
+        get { state.queueState.repeatMode }
+        nonmutating set { state.queueState.repeatMode = newValue }
     }
     private var nowPlayingProgress: Double {
-        get { state.nowPlayingProgress }
-        nonmutating set { state.nowPlayingProgress = newValue }
+        get { state.nowPlaying.nowPlayingProgress }
+        nonmutating set { state.nowPlaying.nowPlayingProgress = newValue }
     }
     private var nowPlayingExpandedSettled: Bool {
-        get { state.nowPlayingExpandedSettled }
+        get { state.nowPlaying.nowPlayingExpandedSettled }
         nonmutating set {
-            state.nowPlayingExpandedSettled = newValue
+            state.nowPlaying.nowPlayingExpandedSettled = newValue
         }
     }
     private var barArtworkFrame: CGRect {
-        get { state.barArtworkFrame }
-        nonmutating set { state.barArtworkFrame = newValue }
+        get { state.nowPlaying.barArtworkFrame }
+        nonmutating set { state.nowPlaying.barArtworkFrame = newValue }
     }
     private var fullArtworkFrame: CGRect {
-        get { state.fullArtworkFrame }
-        nonmutating set { state.fullArtworkFrame = newValue }
+        get { state.nowPlaying.fullArtworkFrame }
+        nonmutating set { state.nowPlaying.fullArtworkFrame = newValue }
     }
     private var artworkAspects: [String: Double] {
-        get { state.artworkAspects }
-        nonmutating set { state.artworkAspects = newValue }
+        get { state.nowPlaying.artworkAspects }
+        nonmutating set { state.nowPlaying.artworkAspects = newValue }
     }
     /// 再生画面の枠に使う縦横比。「画像比率に合わせる」
     /// OFF・未取得の間は従来通り1（正方形）
@@ -1295,8 +871,8 @@ private struct MusicViewContent: View {
         return CGFloat(aspect)
     }
     private var artworkHighRes: Bool {
-        get { state.artworkHighRes }
-        nonmutating set { state.artworkHighRes = newValue }
+        get { state.nowPlaying.artworkHighRes }
+        nonmutating set { state.nowPlaying.artworkHighRes = newValue }
     }
     /// 展開時のアートワーク寸法（設定値が候補外なら720）
     private var expandedArtworkSize: Int {
@@ -1304,44 +880,44 @@ private struct MusicViewContent: View {
             ? musicArtworkQuality : 720
     }
     private var nowPlayingPullLocked: Bool? {
-        get { state.nowPlayingPullLocked }
-        nonmutating set { state.nowPlayingPullLocked = newValue }
+        get { state.nowPlaying.nowPlayingPullLocked }
+        nonmutating set { state.nowPlaying.nowPlayingPullLocked = newValue }
     }
     private var showSettings: Bool {
-        get { state.showSettings }
-        nonmutating set { state.showSettings = newValue }
+        get { state.chrome.showSettings }
+        nonmutating set { state.chrome.showSettings = newValue }
     }
     private var settingsLoginScope: String? {
-        get { state.settingsLoginScope }
-        nonmutating set { state.settingsLoginScope = newValue }
+        get { state.chrome.settingsLoginScope }
+        nonmutating set { state.chrome.settingsLoginScope = newValue }
     }
     private var showQueue: Bool {
-        get { state.showQueue }
-        nonmutating set { state.showQueue = newValue }
+        get { state.chrome.showQueue }
+        nonmutating set { state.chrome.showQueue = newValue }
     }
     private var saveTarget: VideoItem? {
-        get { state.saveTarget }
-        nonmutating set { state.saveTarget = newValue }
+        get { state.chrome.saveTarget }
+        nonmutating set { state.chrome.saveTarget = newValue }
     }
     private var toast: String? {
-        get { state.toast }
-        nonmutating set { state.toast = newValue }
+        get { state.chrome.toast }
+        nonmutating set { state.chrome.toast = newValue }
     }
     private var likedIDs: Set<String> {
-        get { state.likedIDs }
-        nonmutating set { state.likedIDs = newValue }
+        get { state.queueState.likedIDs }
+        nonmutating set { state.queueState.likedIDs = newValue }
     }
     private var musicSearchHistory: [String] {
-        get { state.musicSearchHistory }
-        nonmutating set { state.musicSearchHistory = newValue }
+        get { state.search.musicSearchHistory }
+        nonmutating set { state.search.musicSearchHistory = newValue }
     }
     private var waveformStyle: MusicWaveformStyle {
-        get { state.waveformStyle }
-        nonmutating set { state.waveformStyle = newValue }
+        get { state.waveform.waveformStyle }
+        nonmutating set { state.waveform.waveformStyle = newValue }
     }
     private var waveformArtworkOn: Bool {
-        get { state.waveformArtworkOn }
-        nonmutating set { state.waveformArtworkOn = newValue }
+        get { state.waveform.waveformArtworkOn }
+        nonmutating set { state.waveform.waveformArtworkOn = newValue }
     }
     /// 波形（棒／膜）でアートワークをオフにしているか
     private var waveformHidesArtwork: Bool {
@@ -1358,91 +934,91 @@ private struct MusicViewContent: View {
             || !musicArtworkAnimation
     }
     private var artworkPosition: WaveformArtworkPosition {
-        get { state.artworkPosition }
-        nonmutating set { state.artworkPosition = newValue }
+        get { state.waveform.artworkPosition }
+        nonmutating set { state.waveform.artworkPosition = newValue }
     }
     private var waveformRainbowOn: Bool {
-        get { state.waveformRainbowOn }
-        nonmutating set { state.waveformRainbowOn = newValue }
+        get { state.waveform.waveformRainbowOn }
+        nonmutating set { state.waveform.waveformRainbowOn = newValue }
     }
     private var membraneRainbowOn: Bool {
-        get { state.membraneRainbowOn }
-        nonmutating set { state.membraneRainbowOn = newValue }
+        get { state.waveform.membraneRainbowOn }
+        nonmutating set { state.waveform.membraneRainbowOn = newValue }
     }
     private var membraneParticles: MembraneParticleLevel {
-        get { state.membraneParticles }
-        nonmutating set { state.membraneParticles = newValue }
+        get { state.waveform.membraneParticles }
+        nonmutating set { state.waveform.membraneParticles = newValue }
     }
     private var membraneResolution: MembraneResolutionLevel {
-        get { state.membraneResolution }
-        nonmutating set { state.membraneResolution = newValue }
+        get { state.waveform.membraneResolution }
+        nonmutating set { state.waveform.membraneResolution = newValue }
     }
     private var membraneFPS: MembraneFPSLevel {
-        get { state.membraneFPS }
-        nonmutating set { state.membraneFPS = newValue }
+        get { state.waveform.membraneFPS }
+        nonmutating set { state.waveform.membraneFPS = newValue }
     }
     private var showLyrics: Bool {
-        get { state.showLyrics }
-        nonmutating set { state.showLyrics = newValue }
+        get { state.lyricsState.showLyrics }
+        nonmutating set { state.lyricsState.showLyrics = newValue }
     }
     private var lyricsCache: [String: MusicLyrics] {
-        get { state.lyricsCache }
-        nonmutating set { state.lyricsCache = newValue }
+        get { state.lyricsState.lyricsCache }
+        nonmutating set { state.lyricsState.lyricsCache = newValue }
     }
     private var lyricsLoadingID: String? {
-        get { state.lyricsLoadingID }
-        nonmutating set { state.lyricsLoadingID = newValue }
+        get { state.lyricsState.lyricsLoadingID }
+        nonmutating set { state.lyricsState.lyricsLoadingID = newValue }
     }
     private var lyricsFailedIDs: Set<String> {
-        get { state.lyricsFailedIDs }
-        nonmutating set { state.lyricsFailedIDs = newValue }
+        get { state.lyricsState.lyricsFailedIDs }
+        nonmutating set { state.lyricsState.lyricsFailedIDs = newValue }
     }
     private var showLyricsProviderPicker: Bool {
-        get { state.showLyricsProviderPicker }
-        nonmutating set { state.showLyricsProviderPicker = newValue }
+        get { state.lyricsState.showLyricsProviderPicker }
+        nonmutating set { state.lyricsState.showLyricsProviderPicker = newValue }
     }
     private var lyricsUnavailableProviders:
         [String: Set<LyricsProvider>] {
-        get { state.lyricsUnavailableProviders }
+        get { state.lyricsState.lyricsUnavailableProviders }
         nonmutating set {
-            state.lyricsUnavailableProviders = newValue
+            state.lyricsState.lyricsUnavailableProviders = newValue
         }
     }
     private var manualLyricsProviders: [String: LyricsProvider] {
-        get { state.manualLyricsProviders }
-        nonmutating set { state.manualLyricsProviders = newValue }
+        get { state.lyricsState.manualLyricsProviders }
+        nonmutating set { state.lyricsState.manualLyricsProviders = newValue }
     }
     private var lyricsOffsets: [String: Double] {
-        get { state.lyricsOffsets }
-        nonmutating set { state.lyricsOffsets = newValue }
+        get { state.lyricsState.lyricsOffsets }
+        nonmutating set { state.lyricsState.lyricsOffsets = newValue }
     }
     private var lyricsWordSyncOn: Bool {
-        get { state.lyricsWordSyncOn }
-        nonmutating set { state.lyricsWordSyncOn = newValue }
+        get { state.lyricsState.lyricsWordSyncOn }
+        nonmutating set { state.lyricsState.lyricsWordSyncOn = newValue }
     }
     private var sleepMinutes: Int {
-        get { state.sleepMinutes }
-        nonmutating set { state.sleepMinutes = newValue }
+        get { state.chrome.sleepMinutes }
+        nonmutating set { state.chrome.sleepMinutes = newValue }
     }
     private var sleepTask: Task<Void, Never>? {
-        get { state.sleepTask }
-        nonmutating set { state.sleepTask = newValue }
+        get { state.chrome.sleepTask }
+        nonmutating set { state.chrome.sleepTask = newValue }
     }
     private var cacheScheduleTask: Task<Void, Never>? {
-        get { state.cacheScheduleTask }
-        nonmutating set { state.cacheScheduleTask = newValue }
+        get { state.chrome.cacheScheduleTask }
+        nonmutating set { state.chrome.cacheScheduleTask = newValue }
     }
     private var artworkPalettes: [String: [Double]] {
-        get { state.artworkPalettes }
-        nonmutating set { state.artworkPalettes = newValue }
+        get { state.chrome.artworkPalettes }
+        nonmutating set { state.chrome.artworkPalettes = newValue }
     }
     private var searchFocusRequest: Int {
-        get { state.searchFocusRequest }
-        nonmutating set { state.searchFocusRequest = newValue }
+        get { state.search.searchFocusRequest }
+        nonmutating set { state.search.searchFocusRequest = newValue }
     }
     private var libraryLoadRequest: Int {
-        get { state.libraryLoadRequest }
-        nonmutating set { state.libraryLoadRequest = newValue }
+        get { state.nav.libraryLoadRequest }
+        nonmutating set { state.nav.libraryLoadRequest = newValue }
     }
     @FocusState private var searchFocused: Bool
 
@@ -1501,12 +1077,12 @@ private struct MusicViewContent: View {
                     // 追従量はラッパー側に閉じ込める（指の
                     // 移動でタブ中身全体を再評価させない）
                     MusicListBackSwipe(
-                        generation: state.openedListGeneration,
+                        generation: state.nav.openedListGeneration,
                         onClose: { [state] generation in
-                            guard state.openedListGeneration
+                            guard state.nav.openedListGeneration
                                     == generation else { return }
-                            state.openedList = nil
-                            state.openedTracks = []
+                            state.nav.openedList = nil
+                            state.nav.openedTracks = []
                         },
                         tapSuppressor: state.nav.detailTapSuppressor) {
                         listView(openedList)
@@ -1732,7 +1308,7 @@ private struct MusicViewContent: View {
             get: { showLyricsProviderPicker },
             set: { showLyricsProviderPicker = $0 }),
                onDismiss: {
-                   state.lyricsPickerPendingTrackID = nil
+                   state.lyricsState.lyricsPickerPendingTrackID = nil
                }) {
             lyricsProviderPickerView
         }
@@ -2593,7 +2169,7 @@ private struct MusicViewContent: View {
                     }
                 if !query.isEmpty {
                     Button {
-                        state.resetSearch()
+                        state.search.resetSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.gray)
@@ -3705,7 +3281,7 @@ private struct MusicViewContent: View {
                     // プル開始で膜レイヤーをフェードアウトして
                     // 外し、進行中だった展開アニメーションの
                     // 完了通知も無効化する
-                    state.nowPlayingTransitionGeneration += 1
+                    state.nowPlaying.nowPlayingTransitionGeneration += 1
                     withAnimation(.easeOut(duration: 0.15)) {
                         nowPlayingExpandedSettled = false
                     }
@@ -4020,8 +3596,8 @@ private struct MusicViewContent: View {
     /// 世代が進んで古い完了通知は捨てられる
     private func animateNowPlayingProgress(
         to target: Double, animation: Animation) {
-        state.nowPlayingTransitionGeneration += 1
-        let generation = state.nowPlayingTransitionGeneration
+        state.nowPlaying.nowPlayingTransitionGeneration += 1
+        let generation = state.nowPlaying.nowPlayingTransitionGeneration
         // 既に展開しきって静止している所への再指示
         // （曲行タップ等）では膜を止めない
         let alreadySettled = target >= 0.999
@@ -4042,7 +3618,7 @@ private struct MusicViewContent: View {
         } completion: {
             Task { @MainActor in
                 guard generation
-                        == state.nowPlayingTransitionGeneration,
+                        == state.nowPlaying.nowPlayingTransitionGeneration,
                       nowPlayingPullLocked == nil,
                       target >= 0.999,
                       nowPlayingProgress >= 0.999
@@ -4891,7 +4467,7 @@ private struct MusicViewContent: View {
         if provider == manual {
             if lyricsLoadingID == track.id {
                 // 取得中なら結果を待つ。成功したら閉じる
-                state.lyricsPickerPendingTrackID = track.id
+                state.lyricsState.lyricsPickerPendingTrackID = track.id
                 return
             }
             if lyricsCache[track.id] != nil {
@@ -4908,7 +4484,7 @@ private struct MusicViewContent: View {
         }
         saveManualLyricsProviders()
         lyricsFailedIDs.remove(track.id)
-        state.lyricsPickerPendingTrackID = track.id
+        state.lyricsState.lyricsPickerPendingTrackID = track.id
         loadLyrics(track, force: true)
     }
 
@@ -5345,8 +4921,8 @@ private struct MusicViewContent: View {
     private func loadLyrics(_ track: VideoItem, force: Bool) {
         let id = track.id
         let signature = Settings.lyricsProviderSignature
-        if state.lyricsSettingsSignature != signature {
-            state.lyricsSettingsSignature = signature
+        if state.lyricsState.lyricsSettingsSignature != signature {
+            state.lyricsState.lyricsSettingsSignature = signature
             lyricsCache = [:]
             lyricsFailedIDs = []
             lyricsUnavailableProviders = [:]
@@ -5354,8 +4930,8 @@ private struct MusicViewContent: View {
         guard force || (lyricsCache[id] == nil
               && !lyricsFailedIDs.contains(id)
               && lyricsLoadingID != id) else { return }
-        let generation = (state.lyricsGenerations[id] ?? 0) + 1
-        state.lyricsGenerations[id] = generation
+        let generation = (state.lyricsState.lyricsGenerations[id] ?? 0) + 1
+        state.lyricsState.lyricsGenerations[id] = generation
         lyricsLoadingID = id
         // 長さは曲データ側を優先する。キューで曲が変わった
         // 直後はplayer.durationがまだ前の曲の値で、それで
@@ -5391,7 +4967,7 @@ private struct MusicViewContent: View {
                 unavailable = outcome.unavailable
             }
             // 提供元を続けて切り替えた等で古くなった取得は捨てる
-            guard state.lyricsGenerations[id] == generation
+            guard state.lyricsState.lyricsGenerations[id] == generation
             else { return }
             // 取得できなかった提供元を覚え、手動選択シートで
             // 押せなくする。自動取得では有効な提供元分を
@@ -5432,8 +5008,8 @@ private struct MusicViewContent: View {
             // 取得できた時だけシートを閉じる。失敗したら
             // 開いたままにして選び直せるようにする
             // （取れなかった提供元は上の記録で押せなくなる）
-            if state.lyricsPickerPendingTrackID == id {
-                state.lyricsPickerPendingTrackID = nil
+            if state.lyricsState.lyricsPickerPendingTrackID == id {
+                state.lyricsState.lyricsPickerPendingTrackID = nil
                 if result != nil, currentTrack?.id == id {
                     showLyricsProviderPicker = false
                 }
@@ -6028,8 +5604,8 @@ private struct MusicViewContent: View {
         guard !text.isEmpty else { return }
         // 世代を進めて、前の検索やリセット前の取得が
         // 後から結果を書き戻さないようにする
-        state.searchGeneration += 1
-        let generation = state.searchGeneration
+        state.search.searchGeneration += 1
+        let generation = state.search.searchGeneration
         suggestionTask?.cancel()
         suggestionsActive = false
         isSearching = true
@@ -6043,17 +5619,17 @@ private struct MusicViewContent: View {
         do {
             let results = try await api.search(text)
             // 取得中にリセット／再検索されていたら捨てる
-            guard generation == state.searchGeneration else { return }
+            guard generation == state.search.searchGeneration else { return }
             searchResults = results
             if searchResults.isEmpty {
                 searchError = L("見つかりませんでした")
             }
         } catch {
-            guard generation == state.searchGeneration else { return }
+            guard generation == state.search.searchGeneration else { return }
             searchError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        if generation == state.searchGeneration {
+        if generation == state.search.searchGeneration {
             isSearching = false
         }
     }
@@ -6608,8 +6184,6 @@ struct MusicShelf: Identifiable {
 /// 組み合わせると400になるため付けない（いいねした曲は
 /// TV文脈、書き込みもTV固定）。
 struct MusicAPI {
-    private static let clientVersion = "1.20241202.01.00"
-
     /// 診断用のエラー表記。localizedDescriptionは
     /// サーバー側文言を含み得るため、種別とコードだけ出す
     static func diagError(_ error: Error) -> String {
@@ -8051,55 +7625,23 @@ struct MusicAPI {
                 + "\(endpoint)?alt=json&key="
                 + "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30")
         else { throw InnerTubeData.APIError.badResponse }
-        var client: [String: Any] = [
-            "clientName": "WEB_REMIX",
-            "clientVersion": Self.clientVersion,
-            "hl": "ja", "gl": "JP",
-        ]
-        // visitorDataはゲスト用だけを使う
+        // クライアント定義（WEB_REMIXの版・UA・Origin／
+        // Referer・visitorDataの付け方）はInnerTubeTransport
+        // へ集約済みの定義を使う。タイムアウトは従来の
+        // 未設定（60秒）から共通既定の15秒へ揃える
         let visitorData = Settings.guestVisitorData
-        if !visitorData.isEmpty {
-            client["visitorData"] = visitorData
-        }
-        var payload = body
-        payload["context"] = ["client": client,
-                              "user": ["lockedSafetyMode": false]]
-        var request = AppNetwork.request(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json",
-                         forHTTPHeaderField: "Content-Type")
-        request.setValue("gzip, deflate, br",
-                         forHTTPHeaderField: "Accept-Encoding")
-        // 公式WEB_REMIXと同じデスクトップブラウザのUAを付ける
-        request.setValue(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
-                + "Version/17.4 Safari/605.1.15",
-            forHTTPHeaderField: "User-Agent")
-        request.setValue("67", forHTTPHeaderField: "X-Youtube-Client-Name")
-        request.setValue(Self.clientVersion,
-                         forHTTPHeaderField: "X-Youtube-Client-Version")
-        // context内のvisitorDataと同値をヘッダーでも送る
-        // （InnerTubeData側と同じ形）
-        if !visitorData.isEmpty {
-            request.setValue(visitorData,
-                             forHTTPHeaderField: "X-Goog-Visitor-Id")
-        }
-        request.setValue("https://music.youtube.com",
-                         forHTTPHeaderField: "Origin")
-        request.setValue("https://music.youtube.com/",
-                         forHTTPHeaderField: "Referer")
-        request.httpBody = try? JSONSerialization.data(
-            withJSONObject: payload)
-        let data: Data
+        let request = InnerTubeTransport.makePost(
+            url: url, profile: .webRemix, body: body,
+            visitorData: visitorData.isEmpty ? nil : visitorData,
+            timeout: 15)
         let response: URLResponse
+        let json: [String: Any]?
         do {
-            (data, response) = try await AppNetwork.session.data(for: request)
+            (_, response, json) = try await InnerTubeTransport
+                .sendJSON(request)
         } catch {
             throw InnerTubeData.APIError.network(error.localizedDescription)
         }
-        let json = (try? JSONSerialization.jsonObject(with: data))
-            as? [String: Any]
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             throw InnerTubeData.APIError.http(http.statusCode, nil)
         }

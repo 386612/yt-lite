@@ -595,12 +595,9 @@ struct InnerTubeData {
 
     // MARK: - 通信
 
-    private static let clientVersion = "2.20251101.00.00"
-    private static let tvClientVersion = "7.20260213.00.00"
-    private static let userAgent =
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-    private static let mwebUserAgent =
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    // クライアント定義（版・UA・ヘッダー）は
+    // InnerTubeTransport.Profileへ集約済み。ここでは
+    // 経路選択（TV／MWEB／WEB）と診断だけを持つ
 
     /// authenticated=true の取得（登録チャンネル/履歴/書き込み等）。
     /// OAuth トークン（TVクライアント発行）は WEB 文脈と組み合わせると
@@ -622,6 +619,16 @@ struct InnerTubeData {
 
     private static let postMetaLock = NSLock()
     private static var postMetas: [String: PostMeta] = [:]
+
+    /// 検索候補キャッシュ。入力の往復（削除して打ち直し等）で
+    /// 同じクエリを何度も取りに行かないため、成功分だけ
+    /// 5分・最大64件保持する。失敗・空は保持しない
+    /// （一時的な失敗で候補が出ないまま固定されないため）。
+    /// クエリ文字列自体は診断へ出さない
+    private static let suggestionsCacheLock = NSLock()
+    private static var suggestionsCache:
+        [String: (expires: Date, values: [String])] = [:]
+    private static var suggestionsCacheOrder: [String] = []
 
     private static func recordPostMeta(_ label: String?,
                                        _ meta: PostMeta) {
@@ -655,19 +662,20 @@ struct InnerTubeData {
         return postMetas[label]
     }
 
-    private static func recordCacheHit(_ label: String?,
-                                       json: [String: Any]) {
+    /// 応答キャッシュ命中を記録する。バイト数は測らない
+    /// （1MB級JSONの再シリアライズは命中時の利点を消す。
+    /// 診断でもcache命中時はサイズを出さず「cache」だけ
+    /// 表示するため、既存metaのbytesはそのまま残し、
+    /// 無ければ0のままにする）
+    private static func recordCacheHit(_ label: String?) {
         guard let label else { return }
-        let bytes = (try? JSONSerialization.data(
-            withJSONObject: json))?.count ?? 0
         postMetaLock.lock()
         if var meta = postMetas[label] {
             meta.cacheHit = true
-            meta.bytes = bytes
             postMetas[label] = meta
         } else {
             postMetas[label] = PostMeta(
-                status: 200, bytes: bytes, context: "cache",
+                status: 200, bytes: 0, context: "cache",
                 authApplied: false, cacheHit: true)
         }
         postMetaLock.unlock()
@@ -930,7 +938,7 @@ struct InnerTubeData {
                 }
             }) {
         case .hit(let json):
-            Self.recordCacheHit(diagnosticLabel, json: json)
+            Self.recordCacheHit(diagnosticLabel)
             // 応答キャッシュ命中も記録する（古い応答を
             // 見ているのか新規取得なのかの切り分け用）。
             // 頻度が高いため成功行と同じく間引く
@@ -988,102 +996,33 @@ struct InnerTubeData {
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
         let useMWEB = lightweight && !authenticated
-        // MWEB読み取りはゲスト固定でwww宛て
+        // MWEB読み取りはゲスト固定でwww宛て。
+        // 経路選択だけここで行い、定義・ヘッダー・context・
+        // visitorData対・圧縮・タイムアウト（15秒。以前は
+        // 未設定で既定60秒だった）はtransportに任せる
         guard let url = URL(
             string: "https://www.youtube.com/youtubei/v1/\(endpoint)")
         else {
             throw APIError.badResponse
         }
-        var request = AppNetwork.request(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // gzip圧縮を明示（URLSessionは通常自動付与するが、応答が1MB級なので保証する。
-        // 実測: 検索応答 wire 85KB vs 無圧縮1.35MB）
-        request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        if useMWEB {
-            request.setValue(Self.mwebUserAgent, forHTTPHeaderField: "User-Agent")
-            request.setValue("2", forHTTPHeaderField: "X-Youtube-Client-Name")
-            request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-            request.setValue("https://m.youtube.com/", forHTTPHeaderField: "Referer")
-        } else if useTV {
-            // サーバー履歴用TV取得と同じPS4名乗りに揃える
-            // （同じOAuthがTizenとPS4の2台に見えないように）
-            request.setValue(InnerTube.tvUserAgent,
-                             forHTTPHeaderField: "User-Agent")
-            request.setValue("7", forHTTPHeaderField: "X-Youtube-Client-Name")
-            request.setValue(Self.tvClientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-        } else {
-            request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-            request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
-            request.setValue(Self.clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
-            request.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
-            // 公式WEBと同じOrigin（末尾スラッシュ無し）
-            request.setValue("https://www.youtube.com",
-                             forHTTPHeaderField: "Origin")
-        }
-        var authApplied = false
-        if useTV {
-            // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る
-            authApplied = await Auth.applyOAuth(to: &request)
-        }
-        // MWEB／WEB読み取りはゲスト固定。認証は付けない
+        let profile: InnerTubeTransport.Profile =
+            useMWEB ? .mweb : (useTV ? .tv : .webData)
+        // MWEB／WEB読み取りはゲスト固定でゲスト用visitorData
+        // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
         // 未ログインの個人向け取得はゲストWEBで空が返る）
-
-        var client: [String: Any]
-        if useMWEB {
-            client = [
-                "clientName": "MWEB",
-                "clientVersion": Self.clientVersion,
-                "hl": "ja",
-                "gl": "JP",
-            ]
-            // MWEBはゲスト用visitorDataだけを使う
-            let visitorData = Settings.guestVisitorData
-            if !visitorData.isEmpty {
-                client["visitorData"] = visitorData
-            }
-        } else if useTV {
-            client = [
-                "clientName": "TVHTML5",
-                "clientVersion": Self.tvClientVersion,
-                "hl": "ja",
-                "gl": "JP",
-                // ヘッダーと同値をcontextにも入れる
-                // （サーバー履歴用TV取得と同じ形）
-                "userAgent": InnerTube.tvUserAgent,
-            ]
-        } else {
-            client = [
-                "clientName": "WEB",
-                "clientVersion": Self.clientVersion,
-                "hl": "ja",
-                "gl": "JP",
-            ]
-            // WEB読み取りはゲスト固定。ゲスト用visitorDataを付ける
-            if !Settings.guestVisitorData.isEmpty {
-                client["visitorData"] =
-                    Settings.guestVisitorData
-            }
+        let visitorData = Settings.guestVisitorData
+        var request = InnerTubeTransport.makePost(
+            url: url, profile: profile, body: body,
+            visitorData: visitorData.isEmpty ? nil : visitorData)
+        var authApplied = false
+        if useTV {
+            // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
+            // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
+            // 同じOAuthが2台に見えないようにする
+            authApplied = await Auth.applyOAuth(to: &request)
         }
-        // 公式WEB／MWEBはcontext内のvisitorDataと同値を
-        // X-Goog-Visitor-Idヘッダーでも送る。contextへ入れた
-        // 場合だけ同値を付け、TV＋OAuth（visitorData無し）では
-        // 付けない
-        if let visitorData = client["visitorData"] as? String,
-           !visitorData.isEmpty {
-            request.setValue(visitorData,
-                             forHTTPHeaderField: "X-Goog-Visitor-Id")
-        }
-        var payload = body
-        payload["context"] = [
-            "client": client,
-            "user": ["lockedSafetyMode": false],
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        let contextName = useTV ? "TVHTML5"
-            : (useMWEB ? "MWEB" : "WEB")
+        let contextName = profile.clientName
         // 共通診断記録。読み取りはDiag.data、書き込みは
         // Diag.write、ライブチャット取得はDiag.liveChatへ。
         // 認証が実際に付いたか（authApplied）を含めることで、
@@ -1152,8 +1091,10 @@ struct InnerTubeData {
         }
         let data: Data
         let response: URLResponse
+        let json: [String: Any]?
         do {
-            (data, response) = try await AppNetwork.session.data(for: request)
+            (data, response, json) = try await InnerTubeTransport
+                .sendJSON(request)
         } catch {
             Self.recordPostMeta(diagnosticLabel, PostMeta(
                 status: 0, bytes: 0, context: contextName,
@@ -1168,8 +1109,6 @@ struct InnerTubeData {
             status: httpStatus,
             bytes: data.count, context: contextName,
             authApplied: authApplied))
-
-        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
 
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
             let message = ((json?["error"] as? [String: Any])?["message"] as? String)
@@ -2375,18 +2314,73 @@ extension InnerTubeData {
     // MARK: 検索候補
 
     /// suggestqueries から検索候補を取る。失敗時は空配列。
+    /// 成功分は5分キャッシュし、タイムアウトは5秒
+    /// （入力途中の候補は古くなると無意味なため長く待たない）
     func suggestions(query: String) async -> [String] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty,
-              let encoded = trimmed.addingPercentEncoding(
-                withAllowedCharacters: .urlQueryAllowed),
+        guard !trimmed.isEmpty else { return [] }
+        if let cached = Self.cachedSuggestions(trimmed) {
+            return cached
+        }
+        // .urlQueryAllowedは & = + ? 等を通すため、クエリに
+        // それらが入るとqが途中で切れたり別パラメータに
+        // 化けたりしていた（例: "a&b" は q=a になる）。
+        // 非予約文字（英数字と -._~）だけを通し、他は全て
+        // パーセントエンコードする。CharacterSet.alphanumericsは
+        // 日本語も通してしまうため使わない
+        let unreserved = CharacterSet(charactersIn:
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                + "abcdefghijklmnopqrstuvwxyz"
+                + "0123456789-._~")
+        guard let encoded = trimmed.addingPercentEncoding(
+                withAllowedCharacters: unreserved),
               let url = URL(string: "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&hl=ja&q=\(encoded)")
         else { return [] }
         var request = AppNetwork.request(url: url)
-        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await AppNetwork.session.data(for: request),
-              let text = String(data: data, encoding: .utf8) else { return [] }
-        return ITParse.suggestions(from: text)
+        request.timeoutInterval = 5
+        request.setValue(
+            InnerTubeTransport.Profile.webData.userAgent,
+            forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await AppNetwork.session
+                .data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: data, encoding: .utf8)
+        else { return [] }
+        let values = ITParse.suggestions(from: text)
+        if !values.isEmpty {
+            Self.storeSuggestions(trimmed, values: values)
+        }
+        return values
+    }
+
+    private static func cachedSuggestions(
+        _ query: String) -> [String]? {
+        suggestionsCacheLock.lock()
+        defer { suggestionsCacheLock.unlock() }
+        guard let entry = suggestionsCache[query] else {
+            return nil
+        }
+        guard entry.expires > Date() else {
+            suggestionsCache[query] = nil
+            suggestionsCacheOrder.removeAll { $0 == query }
+            return nil
+        }
+        return entry.values
+    }
+
+    private static func storeSuggestions(
+        _ query: String, values: [String]) {
+        suggestionsCacheLock.lock()
+        defer { suggestionsCacheLock.unlock() }
+        suggestionsCacheOrder.removeAll { $0 == query }
+        suggestionsCacheOrder.append(query)
+        suggestionsCache[query] = (
+            expires: Date().addingTimeInterval(300),
+            values: values)
+        while suggestionsCacheOrder.count > 64 {
+            suggestionsCache[
+                suggestionsCacheOrder.removeFirst()] = nil
+        }
     }
 
     // MARK: ショート
