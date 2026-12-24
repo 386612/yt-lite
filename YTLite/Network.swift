@@ -241,7 +241,7 @@ enum GoogleVideoFetcher {
         fallbackChunk: Int64,
         maxBytes: Int64? = nil,
         freeBytes: (() -> Int64?)? = nil,
-        isCurrent: () -> Bool) async -> Result {
+        isCurrent: @escaping () -> Bool) async -> Result {
         let url = candidate.url
         var chunkHalvings = 0
         var chunkRetries = 0
