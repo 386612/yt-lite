@@ -314,7 +314,7 @@ enum GoogleVideoFetcher {
             } ?? (offset + chunkBytes - 1)
             var request = AppNetwork.request(url: url)
             request.setValue(candidate.userAgent,
-                             forHTTPHeaderField: userAgentHeader)
+                             forHTTPHeaderField: AppNetwork.userAgentHeader)
             request.setValue("bytes=\(offset)-\(end)",
                              forHTTPHeaderField: "Range")
 

@@ -348,7 +348,8 @@ extension MusicAPI {
             guard seen.insert(key).inserted else { continue }
             lines.append(SyncedLyricLine(id: lines.count,
                                          time: line.time,
-                                         text: text))
+                                         text: text,
+                                         words: line.words))
         }
         guard lines.count >= 3 else {
             LyricsDiagLog.noteReject("parse")
@@ -517,27 +518,35 @@ extension MusicAPI {
                 .joined(separator: " ")
             var words: [SyncedLyricWord] = []
             if let spanRegex = try? NSRegularExpression(
-                pattern: "<span\\b[^>]*?\\bbegin=[\"']"
-                    + "([^\"']+)[\"'][^>]*?"
-                    + "(?:\\bend=[\"']([^\"']+)[\"'])?[^>]*>"
-                    + "(.*?)</span>",
+                pattern: "<span\\b([^>]*)>(.*?)</span>",
                 options: [.dotMatchesLineSeparators]) {
                 let bodyNS = rawBody as NSString
                 for span in spanRegex.matches(
                     in: rawBody,
                     range: NSRange(location: 0,
                                    length: bodyNS.length)) {
-                    guard let begin = parseTTMLTime(
-                        bodyNS.substring(
-                            with: span.range(at: 1)))
+                    let attrs = bodyNS.substring(
+                        with: span.range(at: 1))
+                    func attr(_ name: String) -> String? {
+                        guard let regex = try? NSRegularExpression(
+                            pattern: "\\b" + name
+                                + "=[\"']([^\"']+)[\"']"),
+                              let match = regex.firstMatch(
+                                in: attrs,
+                                range: NSRange(
+                                    location: 0,
+                                    length: (attrs as NSString)
+                                        .length))
+                        else { return nil }
+                        return (attrs as NSString).substring(
+                            with: match.range(at: 1))
+                    }
+                    guard let beginText = attr("begin"),
+                          let begin = parseTTMLTime(beginText)
                     else { continue }
-                    let end = span.range(at: 2).location
-                        != NSNotFound
-                        ? parseTTMLTime(bodyNS.substring(
-                            with: span.range(at: 2)))
-                        : nil
+                    let end = attr("end").flatMap(parseTTMLTime)
                     let text = stripHTMLTags(
-                        bodyNS.substring(with: span.range(at: 3)))
+                        bodyNS.substring(with: span.range(at: 2)))
                     if !text.isEmpty {
                         words.append(SyncedLyricWord(
                             time: begin,
