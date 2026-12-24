@@ -1,23 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// プロフィール部分（バナー〜登録ボタン）の自然な高さ（畳み量の上限）
-private struct ChannelHeaderHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-/// 動画一覧先頭アンカーのスクロール内位置。
-/// プル時は正、スクロールで上へ行くと負になる
-private struct ChannelScrollOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 /// チャンネルページ：バナー＋アイコン＋名前＋登録者数＋タブ（ホーム/動画/ショート/ライブ/再生リスト）
 struct ChannelView: View {
     let channelID: String
@@ -59,57 +42,31 @@ struct ChannelView: View {
         var seenContinuationTokens: Set<String> = []
     }
     @State private var tabCaches: [ChannelTab: TabCache] = [:]
-    /// プロフィール部分の畳み用（登録チャンネルと同じ方式）。
-    /// タブ行は畳まず固定し、一覧だけスクロール＋プル更新の
-    /// 対象にする。プル時は一覧だけ下がり、くるくるが
-    /// タブと動画の間に出る
-    @State private var headerHeight: CGFloat = 0
-    @State private var scrollOffset: CGFloat = 0
-
-    private var headerCollapse: CGFloat {
-        guard headerHeight > 0 else { return 0 }
-        return min(max(-scrollOffset, 0), headerHeight)
-    }
+    /// プロフィール＋タブ行の一体畳み用（共通部品）。
+    /// 境目はタブ行と一覧の間で、プル時は一覧だけ
+    /// 下がり、くるくるがタブと動画の間に出る
+    @StateObject private var headerState =
+        CollapsingHeaderState(name: "channel")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let channel {
-                collapsibleHeader(channel)
-                tabRow
-                Divider().background(YTColor.divider)
+                channelHeader(channel)
                 ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        Color.clear.frame(height: 1)
+                        CollapsingHeaderAnchor(state: headerState)
                             .id("channel-top")
-                            .background {
-                                GeometryReader { geo in
-                                    Color.clear.preference(
-                                        key: ChannelScrollOffsetKey.self,
-                                        value: geo.frame(
-                                            in: .named("channelScroll")).minY)
-                                }
-                            }
                         tabContent
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    // 一覧が短くてもプル更新できるよう、
-                    // 最低でも表示領域の高さにする
-                    .containerRelativeFrame(.vertical, alignment: .top)
                 }
-                .coordinateSpace(name: "channelScroll")
-                .onPreferenceChange(ChannelScrollOffsetKey.self) {
-                    // 畳みに効く範囲へ丸め、実質変わらない時は
-                    // 状態を更新しない（登録チャンネルと同じ）
-                    let clamped = headerHeight > 0
-                        ? min(max($0, -headerHeight), 0)
-                        : $0
-                    if abs(clamped - scrollOffset) > 0.5
-                        || clamped == 0
-                        || clamped == -headerHeight {
-                        scrollOffset = clamped
-                    }
-                }
+                // 一覧が短くてもプル更新できるよう、常に
+                // バウンスさせる。containerRelativeFrameで
+                // 高さを固定すると、スクロール範囲自体が
+                // 表示領域分に制限されてスクロールできない
+                .scrollBounceBehavior(.always)
+                .collapsingHeaderScroll(headerState)
                 // プル更新。くるくるはタブと動画の間に出る
                 .refreshable { await refresh() }
                 .onChange(of: selectedTab) { _, _ in
@@ -199,9 +156,23 @@ struct ChannelView: View {
         .buttonStyle(.plain)
     }
 
-    /// バナー〜登録ボタン。スクロール量に応じて上へ畳む。
-    /// 内側は自然な高さのまま固定し、外側の高さだけを
-    /// 縮めてクリップするので中身が圧縮されない
+    /// プロフィール＋タブ行を一体のヘッダーとして畳む。
+    /// 境目はタブ行と一覧の間で、スクロール時は全体が
+    /// 上へずれながら高さが縮み、チップもプロフィールと
+    /// 同じく畳み切って消える（登録タブのアバター行＋
+    /// チップ行と同じ処理）。プル時は畳み量0のため
+    /// ヘッダーは止まり、一覧だけ下がる
+    private func channelHeader(_ channel: ChannelItem) -> some View {
+        CollapsingHeader(state: headerState) {
+            VStack(alignment: .leading, spacing: 0) {
+                collapsibleHeader(channel)
+                tabRow
+            }
+        }
+    }
+
+    /// バナー〜登録ボタン。内側は自然な高さのまま固定し、
+    /// 畳みはchannelHeader側で一体に行う
     private func collapsibleHeader(_ channel: ChannelItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // バナー（AsyncImageのfillは画像の実寸で横に広がり、
@@ -260,35 +231,9 @@ struct ChannelView: View {
             .padding(.bottom, 10)
         }
         .fixedSize(horizontal: false, vertical: true)
-        .offset(y: -headerCollapse)
-        .background {
-            GeometryReader { geo in
-                Color.clear.preference(
-                    key: ChannelHeaderHeightKey.self,
-                    value: geo.size.height)
-            }
-        }
-        .frame(height: headerHeight > 0
-               ? headerHeight - headerCollapse
-               : nil,
-               alignment: .top)
-        .clipped()
-        .opacity(headerHeight > 0
-                 ? Double(1 - headerCollapse / headerHeight)
-                 : 1)
-        .allowsHitTesting(headerCollapse < headerHeight)
-        .onPreferenceChange(ChannelHeaderHeightKey.self) {
-            guard $0 > 0, $0 != headerHeight else { return }
-            let wasCollapsed = headerHeight > 0
-                && scrollOffset <= -headerHeight
-            headerHeight = $0
-            scrollOffset = wasCollapsed
-                ? -$0
-                : min(max(scrollOffset, -$0), 0)
-        }
     }
 
-    /// タブ行（畳まず固定）
+    /// タブ行（プロフィールと一体で畳み切って消える）
     private var tabRow: some View {
         VStack(alignment: .leading, spacing: 0) {
             // タブ（公式の ホーム/動画/ショート/ライブ/再生リスト）
@@ -323,6 +268,7 @@ struct ChannelView: View {
                 }
                 .padding(.horizontal, 4)
             }
+            Divider().background(YTColor.divider)
         }
     }
 
@@ -390,8 +336,7 @@ struct ChannelView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4),
                                          count: 3),
                           spacing: 4) {
-                    ForEach(Array(videos.enumerated()),
-                            id: \.element.id) { index, short in
+                    ForEach(videos) { short in
                         ZStack(alignment: .bottomLeading) {
                             Rectangle()
                                 .fill(YTColor.placeholder)
@@ -414,8 +359,11 @@ struct ChannelView: View {
                         .onAppear {
                             // 末尾2行以内で続きを先読みする
                             // （他タブと違い追加読み込みが
-                            // 発火していなかった）
-                            if index >= videos.count - 6 {
+                            // 発火していなかった）。enumerated
+                            // 配列は描画のたびに作り直しになる
+                            // ため、末尾6件のID照合で判定する
+                            if videos.suffix(6).contains(
+                                where: { $0.id == short.id }) {
                                 Task { await loadMore() }
                             }
                         }

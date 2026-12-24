@@ -109,6 +109,13 @@ enum Diag {
     /// 場合だけ、直近の記録が残らない
     private static var pending: [String: String] = [:]
     private static var flushWork: DispatchWorkItem?
+    /// UserDefaultsへの書き出し自体を直列化する。
+    /// recordLockとは分ける（書き出し中の変更通知が
+    /// SwiftUI側のロック待ちになっても、record側が
+    /// recordLock待ちで固まらないようにするため。
+    /// バックグラウンド書き出しとメインスレッドの
+    /// onChangeが互いのロックを待つデッドロック対策）
+    private static let flushLock = NSLock()
 
     /// 時刻文字列のキャッシュ（同じ秒の連続記録で
     /// DateFormatterを回し直さない。recordLock保持下で使う）
@@ -125,14 +132,43 @@ enum Diag {
         return text
     }
 
-    /// pendingをUserDefaultsへ書き出す（recordLock保持下）
-    private static func flushPendingLocked() {
-        guard !pending.isEmpty else { return }
+    /// pendingをUserDefaultsへ書き出す。recordLockを
+    /// 離してから書く（UserDefaultsの変更通知を受けた
+    /// SwiftUI側がメインスレッドの描画ロック待ちになり、
+    /// メイン側がrecordLock待ちになる循環を避けるため）
+    private static func flushPending() {
+        flushLock.lock()
+        defer { flushLock.unlock() }
+        recordLock.lock()
+        let writes = pending
+        pending.removeAll()
+        recordLock.unlock()
+        guard !writes.isEmpty else { return }
         let defaults = UserDefaults.standard
-        for (key, text) in pending {
+        for (key, text) in writes {
             defaults.set(text, forKey: storageKey(key))
         }
-        pending.removeAll()
+    }
+
+    /// 書き出しを予約する（recordLock保持下）。
+    /// メインキューで書くことで、UserDefaults変更通知の
+    /// 受け手（SwiftUIのAppStorage監視）と描画が
+    /// 別スレッドでロックを取り合わないようにする
+    private static func scheduleFlushLocked() {
+        guard flushWork == nil else { return }
+        let work = DispatchWorkItem {
+            flushPending()
+            recordLock.lock()
+            flushWork = nil
+            // 書き出し中に増えた分は次回へ回す
+            if !pending.isEmpty {
+                scheduleFlushLocked()
+            }
+            recordLock.unlock()
+        }
+        flushWork = work
+        DispatchQueue.main
+            .asyncAfter(deadline: .now() + 2, execute: work)
     }
 
     static func record(_ key: String, _ value: String) {
@@ -144,17 +180,7 @@ enum Diag {
         let text = "[\(stamp) v\(appVersion) auth=\(authForm)] "
             + stripPrefixes(value)
         pending[key] = text
-        if flushWork == nil {
-            let work = DispatchWorkItem {
-                recordLock.lock()
-                flushPendingLocked()
-                flushWork = nil
-                recordLock.unlock()
-            }
-            flushWork = work
-            DispatchQueue.global(qos: .utility)
-                .asyncAfter(deadline: .now() + 2, execute: work)
-        }
+        scheduleFlushLocked()
     }
 
     /// 前置 "[MM-dd HH:mm:ss v版 (build) auth=形態] " を分解する
@@ -193,11 +219,9 @@ enum Diag {
     /// 前置なしの本文（読み戻して再記録する経路用）。
     /// 未記録はnil
     static func body(_ key: String) -> String? {
-        recordLock.lock()
-        flushPendingLocked()
+        flushPending()
         let stored = UserDefaults.standard
             .string(forKey: storageKey(key))
-        recordLock.unlock()
         guard let stored else { return nil }
         return stripPrefixes(stored)
     }
@@ -208,13 +232,13 @@ enum Diag {
     /// 時刻だけ、違う分だけ版・認証形態を添える
     /// （現在状態スナップショットと重複するため）
     static func value(_ key: String) -> String {
-        // 未書き込み分を先に書き出してから読む。
-        // DateFormatterもスレッド安全でないため、
-        // 記録と同じロックで直列化する
-        recordLock.lock()
-        flushPendingLocked()
+        // 未書き込み分を先に書き出してから読む
+        flushPending()
         let stored = UserDefaults.standard
             .string(forKey: storageKey(key))
+        // DateFormatterはスレッド安全でないため
+        // 記録と同じロックで直列化する
+        recordLock.lock()
         let today = String(currentStamp().prefix(5))
         recordLock.unlock()
         guard let stored else {
@@ -244,12 +268,17 @@ enum Diag {
     /// entries外の旧キーも含め ytlite.diag. 接頭辞で一掃する。
     /// 現在状態スナップショットは表示時生成なので対象外
     static func clearAll() {
+        // 書き出し中の分が消去後に書き戻らないよう、
+        // flushLockで書き出しと直列化する。UserDefaults
+        // 操作自体はrecordLockを離してから行う
+        flushLock.lock()
+        defer { flushLock.unlock() }
         recordLock.lock()
-        defer { recordLock.unlock() }
         // 未書き込み分も捨てる（消した直後に書き戻らない）
         pending.removeAll()
         flushWork?.cancel()
         flushWork = nil
+        recordLock.unlock()
         let defaults = UserDefaults.standard
         for key in defaults.dictionaryRepresentation().keys
         where key.hasPrefix("ytlite.diag.") {

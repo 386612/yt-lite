@@ -59,23 +59,6 @@ struct CreateSheetView: View {
 
 // MARK: - 登録チャンネル
 
-/// アバター行＋チップ行の自然な高さ（畳み量の上限）
-private struct SubsHeaderHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
-/// 動画一覧先頭アンカーのスクロール内位置。
-/// プル時は正、スクロールで上へ行くと負になる
-private struct SubsScrollOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct SubscriptionsView: View {
     @Binding var selectedTab: Int
     /// 左上ロゴタップでMusic専用UIへ切り替える（ホームと同じ）
@@ -129,22 +112,11 @@ struct SubscriptionsView: View {
     @State private var loadingChannelIDs: Set<String> = []
     @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
-    /// アバター行＋チップ行の畳み用。自然な高さと、
-    /// 動画一覧のスクロール量（先頭アンカー位置）。
-    /// offsetは畳みに効く範囲（-高さ〜0）へ丸めて保持する。
-    /// 生の位置を保持すると畳み切った後・プル中も毎フレーム
-    /// 状態が変わり、画面全体（絞り込み・アバター行等）が
-    /// 再計算され続けるため
-    @State private var subsHeaderHeight: CGFloat = 0
-    @State private var subsScrollOffset: CGFloat = 0
-
-    /// スクロール量に応じた畳み量。プル時（offsetが正）は0で
-    /// 固定され、一覧だけが下がってスピナーがチップ下に出る。
-    /// 先頭へ戻れば0に戻って再表示される
-    private var subsHeaderCollapse: CGFloat {
-        guard subsHeaderHeight > 0 else { return 0 }
-        return min(max(-subsScrollOffset, 0), subsHeaderHeight)
-    }
+    /// アバター行＋チップ行の一体畳み用（共通部品）。
+    /// 境目はチップ行と一覧の間で、プル時は一覧だけ
+    /// 下がり、スピナーがチップの下に出る
+    @StateObject private var headerState =
+        CollapsingHeaderState(name: "subs")
 
     /// 青バッジ（新着の青い点）用。チャンネルごとに最後に
     /// アバター選択で見た時刻（epoch秒）をローカル保存し、
@@ -437,71 +409,22 @@ struct SubscriptionsView: View {
             }
             Spacer()
         } else {
-            // アバター行とチップ行は固定し、動画一覧だけを
-            // スクロール＋プル更新の対象にする。プル時は
-            // 一覧だけが下がってチップの下にスピナーが出る
             VStack(spacing: 0) {
-                // アバター行＋チップ行。プル時は固定し、動画一覧の
-                // スクロール量に応じて上へ畳む（高さ・不透明度連動）。
-                // 内側は自然な高さのまま固定し、外側の高さだけを
-                // 縮めてクリップするので、中身が圧縮されない
-                VStack(spacing: 0) {
-                    // 従来スクロール内だった時の上端・行間
-                    // （先頭アンカー1pt＋行間6pt）を保つ
-                    channelAvatarRow
-                        .padding(.top, 7)
-                        .padding(.bottom, 6)
-                    filterChipsRow
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                // 畳み量ぶん上へずらす。見えている範囲と
-                // タップ判定が一致し、下の動画を邪魔しない
-                .offset(y: -subsHeaderCollapse)
-                .background {
-                    GeometryReader { geo in
-                        Color.clear.preference(
-                            key: SubsHeaderHeightKey.self,
-                            value: geo.size.height)
+                CollapsingHeader(state: headerState) {
+                    VStack(spacing: 0) {
+                        // 従来スクロール内だった時の上端・行間
+                        // （先頭アンカー1pt＋行間6pt）を保つ
+                        channelAvatarRow
+                            .padding(.top, 7)
+                            .padding(.bottom, 6)
+                        filterChipsRow
                     }
-                }
-                .frame(
-                    height: subsHeaderHeight > 0
-                        ? subsHeaderHeight - subsHeaderCollapse
-                        : nil,
-                    alignment: .top)
-                .clipped()
-                .opacity(subsHeaderHeight > 0
-                    ? Double(1 - subsHeaderCollapse / subsHeaderHeight)
-                    : 1)
-                // 畳み切ったらタップ判定を残さない
-                .allowsHitTesting(
-                    subsHeaderCollapse < subsHeaderHeight)
-                .onPreferenceChange(SubsHeaderHeightKey.self) {
-                    guard $0 > 0, $0 != subsHeaderHeight
-                    else { return }
-                    // 畳み切っていた場合は新しい高さでも
-                    // 畳み切ったままにする（高さが増えた時に
-                    // 一部だけ再表示されないように）。高さが
-                    // 分かる前にスクロールしていた分もここで丸める
-                    let wasCollapsed = subsHeaderHeight > 0
-                        && subsScrollOffset <= -subsHeaderHeight
-                    subsHeaderHeight = $0
-                    subsScrollOffset = wasCollapsed
-                        ? -$0
-                        : min(max(subsScrollOffset, -$0), 0)
                 }
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 6) {
-                    Color.clear.frame(height: 1).id("subs-top")
-                        .background {
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: SubsScrollOffsetKey.self,
-                                    value: geo.frame(
-                                        in: .named("subsScroll")).minY)
-                            }
-                        }
+                    CollapsingHeaderAnchor(state: headerState)
+                        .id("subs-top")
                     if selectedFilter == "ライブ" && isLiveSweeping {
                         HStack(spacing: 8) {
                             ProgressView()
@@ -575,22 +498,7 @@ struct SubscriptionsView: View {
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
             }
-            .coordinateSpace(name: "subsScroll")
-            .onPreferenceChange(SubsScrollOffsetKey.self) {
-                // 畳みに効く範囲へ丸め、実質変わらない時は
-                // 状態を更新しない。畳み切った後のスクロールと
-                // プル中はここで止まり、画面全体の再計算が
-                // 毎フレーム走らなくなる（畳み量自体は従来通り）
-                let clamped = subsHeaderHeight > 0
-                    ? min(max($0, -subsHeaderHeight), 0)
-                    : $0
-                // 両端（完全表示・完全畳み）は誤差なく合わせる
-                if abs(clamped - subsScrollOffset) > 0.5
-                    || clamped == 0
-                    || clamped == -subsHeaderHeight {
-                    subsScrollOffset = clamped
-                }
-            }
+            .collapsingHeaderScroll(headerState)
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
