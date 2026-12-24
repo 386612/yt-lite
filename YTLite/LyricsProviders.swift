@@ -848,9 +848,11 @@ extension MusicAPI {
                     ?? []
                 var text = row["text"] as? String ?? ""
                 if text.isEmpty, !syllables.isEmpty {
-                    text = syllables
-                        .compactMap { $0["text"] as? String }
-                        .joined()
+                    text = syllables.compactMap {
+                        ($0["text"] as? String)
+                            ?? ($0["syllable"] as? String)
+                            ?? ($0["word"] as? String)
+                    }.joined()
                 }
                 var time = Self.lyricsTimeValue(row, query: query)
                 if time == nil, let first = syllables.first {
@@ -862,7 +864,9 @@ extension MusicAPI {
                     guard let wordTime = Self.lyricsTimeValue(
                             syllable, query: query),
                           let wordText =
-                            syllable["text"] as? String,
+                            (syllable["text"] as? String)
+                            ?? (syllable["syllable"] as? String)
+                            ?? (syllable["word"] as? String),
                           !wordText.isEmpty else { continue }
                     words.append(SyncedLyricWord(
                         time: wordTime, end: wordTime + 0.4,
@@ -889,8 +893,9 @@ extension MusicAPI {
     static func lyricsTimeValue(_ row: [String: Any],
                                 query: LyricsQuery) -> Double? {
         for key in ["time", "startTime", "start", "timestamp",
-                    "begin"] {
-            guard let value = row[key] as? Double else { continue }
+                    "begin", "start_time", "offset"] {
+            guard let value = (row[key] as? NSNumber)?
+                    .doubleValue else { continue }
             if value > 1000
                 || (query.duration > 0
                     && value > query.duration * 2 + 60) {

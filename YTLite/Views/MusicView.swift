@@ -344,11 +344,9 @@ struct MusicView: View {
                            state.queueState.objectWillChange]
             }
         case .chrome:
-            // 再生バー／再生画面オーバーレイ（検索は購読しない。
-            // 設定シートを閉じた時の再取得判定でhome、
-            // キュー・保存先でlibraryも見る）
+            // 再生バー／再生画面オーバーレイ（検索・ホームは
+            // 購読しない。キュー・保存先でlibraryも見る）
             objects = [state.nav.objectWillChange,
-                       state.home.objectWillChange,
                        state.library.objectWillChange,
                        state.queueState.objectWillChange,
                        state.nowPlaying.objectWillChange,
@@ -395,6 +393,7 @@ private struct MusicHost<Content: View>: View {
     private let publisher: AnyPublisher<Void, Never>
     private let content: () -> Content
     @State private var tick = 0
+    @State private var tickScheduled = false
 
     init(publishers: [AnyPublisher<Void, Never>],
          @ViewBuilder content: @escaping () -> Content) {
@@ -409,7 +408,13 @@ private struct MusicHost<Content: View>: View {
         let _ = tick
         content()
             .onReceive(publisher) { _ in
-                tick &+= 1
+                // 同じフレーム内の複数変更は1回の再評価にまとめる
+                guard !tickScheduled else { return }
+                tickScheduled = true
+                DispatchQueue.main.async {
+                    tickScheduled = false
+                    tick &+= 1
+                }
             }
     }
 }
@@ -3691,10 +3696,10 @@ private struct MusicViewContent: View {
             ZStack {
                 Color.black
                 CachedImage(
-                    url: artwork(track.thumbnailURL, size: 256),
-                    maxPixelSize: 256, fadesIn: false)
+                    url: artwork(track.thumbnailURL, size: 128),
+                    maxPixelSize: 128, fadesIn: false)
                     .scaledToFill()
-                    .blur(radius: 60)
+                    .blur(radius: 40)
                     .opacity(0.8)
                 Color.black.opacity(0.35)
             }
@@ -4248,7 +4253,8 @@ private struct MusicViewContent: View {
     /// ミニ表示（展開度0）・歌詞表示中・Musicを離れて
     /// いる間は解析を止める
     private var waveformAnalyzing: Bool {
-        isPresented && !showLyrics
+        isPresented && !showLyrics && player.isPlaying
+            && !showWaveformSettings && !showQueue
             && (nowPlayingProgress > 0.55
                 || (waveformStyle == .membrane
                     && nowPlayingProgress > 0.01))

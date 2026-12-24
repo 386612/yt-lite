@@ -108,7 +108,7 @@ struct SubscriptionsView: View {
     @State private var isLiveSweeping = false
     /// 全確認のキャッシュ時間。タブ表示・チップ押下のたびに
     /// 再確認しない（全チャンネル分の通信を繰り返さないため）
-    private static let liveSweepCacheSeconds: TimeInterval = 300
+    private static let liveSweepCacheSeconds: TimeInterval = 600
     @State private var loadingChannelIDs: Set<String> = []
     @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
@@ -822,7 +822,7 @@ struct SubscriptionsView: View {
             of: (String, [VideoItem]?).self
         ) { group in
             var index = 0
-            while index < min(5, ids.count) {
+            while index < min(3, ids.count) {
                 let channelID = ids[index]
                 index += 1
                 group.addTask { await fetchLive(channelID) }
