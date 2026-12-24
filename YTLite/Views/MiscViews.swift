@@ -94,9 +94,79 @@ struct SubscriptionsView: View {
     /// フィードに現れないライブを「ライブ」絞り込みで出すため）
     @State private var channelLiveVideos: [String: [VideoItem]] = [:]
     @State private var channelContinuations: [String: String] = [:]
+    /// 全登録チャンネルライブ確認の結果。タブ表示時と
+    /// 「ライブ」チップ押下時に確認する。
+    /// 登録フィードは開始時刻順のため、数ヶ月前から続く長期
+    /// ライブは初期ページに現れない。各チャンネルのライブタブを
+    /// 直接確認して拾い、絞り込み一覧とアバター赤丸へ統合する
+    @State private var allLiveVideos: [VideoItem] = []
+    @State private var liveSweepAt: Date?
+    @State private var isLiveSweeping = false
+    /// 全確認のキャッシュ時間。タブ表示・チップ押下のたびに
+    /// 再確認しない（全チャンネル分の通信を繰り返さないため）
+    private static let liveSweepCacheSeconds: TimeInterval = 300
     @State private var loadingChannelIDs: Set<String> = []
     @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
+
+    /// 青バッジ（新着の青い点）用。チャンネルごとに最後に
+    /// アバター選択で見た時刻（epoch秒）をローカル保存し、
+    /// それより新しい動画がフィードにあるチャンネルに付ける
+    private static let channelLastSeenKey = "ytlite.subsChannelLastSeenAt"
+    private static let channelSeenInitializedKey =
+        "ytlite.subsChannelSeenInitialized"
+    @State private var channelLastSeenAt: [String: Double] =
+        SubscriptionsView.loadChannelLastSeenAt()
+    /// 初回初期化が済んだか。済むまではバッジを出さない
+    /// （初回に全部へ付くのを防ぐ）
+    @State private var channelSeenInitialized =
+        UserDefaults.standard.bool(
+            forKey: SubscriptionsView.channelSeenInitializedKey)
+
+    private static func loadChannelLastSeenAt() -> [String: Double] {
+        guard let data = UserDefaults.standard.data(
+                forKey: channelLastSeenKey),
+              let decoded = try? JSONDecoder().decode(
+                [String: Double].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private func saveChannelLastSeenAt() {
+        if let data = try? JSONEncoder().encode(channelLastSeenAt) {
+            UserDefaults.standard.set(data, forKey: Self.channelLastSeenKey)
+        }
+    }
+
+    /// アバター選択でそのチャンネルを見たら新着扱いを消す
+    private func markChannelSeen(_ channelID: String) {
+        channelLastSeenAt[channelID] = Date().timeIntervalSince1970
+        saveChannelLastSeenAt()
+    }
+
+    /// フィード内のチャンネルごとの最新投稿日時（推定）。
+    /// 投稿時刻は相対表記中心のため推定値で比べる
+    private var latestPublishedAtByChannel: [String: Date] {
+        var result: [String: Date] = [:]
+        for video in videos where !video.channelID.isEmpty {
+            guard let date = video.publishedAt
+                ?? Format.estimatedPublishedDate(
+                    text: video.publishedText) else { continue }
+            if let current = result[video.channelID], current >= date {
+                continue
+            }
+            result[video.channelID] = date
+        }
+        return result
+    }
+
+    private func hasNewVideos(channelID: String,
+                              latest: [String: Date]) -> Bool {
+        guard channelSeenInitialized,
+              selectedChannelID != channelID,
+              let latestDate = latest[channelID] else { return false }
+        let lastSeen = channelLastSeenAt[channelID] ?? 0
+        return latestDate.timeIntervalSince1970 > lastSeen
+    }
 
     private let api = InnerTubeData()
     private let filters = ["すべて", "今日", "動画", "ショート", "ライブ",
@@ -128,7 +198,16 @@ struct SubscriptionsView: View {
         }
         switch selectedFilter {
         case "今日": return result.filter(isToday)
-        case "ライブ": return result.filter(\.isLive)
+        case "ライブ":
+            // フィード内のライブに、全確認で拾った分（長期ライブ
+            // 含む）を足す。チャンネル選択中はその分だけ
+            var seen = Set<String>()
+            let swept = allLiveVideos.filter {
+                selectedChannelID == nil
+                    || $0.channelID == selectedChannelID
+            }
+            return (result.filter(\.isLive) + swept)
+                .filter { seen.insert($0.id).inserted }
         case "動画": return result.filter { !$0.isLive && !isShort($0) }
         case "ショート": return result.filter(isShort)
         case "続きを見る":
@@ -171,6 +250,12 @@ struct SubscriptionsView: View {
     /// 取れている時は一覧に含まれるチャンネルだけを出す。
     /// 一覧取得に失敗した時だけ従来通りフィード分で表示する
     private var displayChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
+        // 全確認・選択時取得でライブ中と分かったチャンネル
+        // （フィードに現れない長期ライブの赤丸用）
+        var liveIDs = Set(allLiveVideos.map(\.channelID))
+        for (channelID, live) in channelLiveVideos where !live.isEmpty {
+            liveIDs.insert(channelID)
+        }
         let listed = Dictionary(allChannels.map { ($0.id, $0) },
                                 uniquingKeysWith: { first, _ in first })
         let filterByList = allChannelsLoaded && !allChannels.isEmpty
@@ -183,7 +268,7 @@ struct SubscriptionsView: View {
             result.append((channel.id,
                            channel.title.isEmpty ? (item?.title ?? "") : channel.title,
                            channel.avatar ?? item?.avatarURL,
-                           channel.isLive))
+                           channel.isLive || liveIDs.contains(channel.id)))
         }
         // タイトルが取れない項目はID照合用に含めているだけなので、
         // アイコン行には出さない（フィード側で名前が取れていれば
@@ -192,7 +277,8 @@ struct SubscriptionsView: View {
         where !item.id.isEmpty && !item.title.isEmpty
             && !seen.contains(item.id) {
             seen.insert(item.id)
-            result.append((item.id, item.title, item.avatarURL, false))
+            result.append((item.id, item.title, item.avatarURL,
+                           liveIDs.contains(item.id)))
         }
         return result
     }
@@ -251,11 +337,14 @@ struct SubscriptionsView: View {
                     && (videos.isEmpty || (allChannels.isEmpty && !allChannelsLoaded)) {
                     await load()
                 }
+                // 起動直後からこのタブなら赤丸用に確認する
+                if selectedTab == 3 {
+                    await sweepLiveOnTabShown()
+                }
             }
             .onChange(of: selectedTab) { _, tab in
-                if tab == 3 && Settings.isLoggedIn
-                    && (videos.isEmpty || (allChannels.isEmpty && !allChannelsLoaded)) {
-                    Task { await load() }
+                if tab == 3 {
+                    Task { await sweepLiveOnTabShown() }
                 }
             }
         }
@@ -303,6 +392,16 @@ struct SubscriptionsView: View {
                     Color.clear.frame(height: 1).id("subs-top")
                     channelAvatarRow
                     filterChipsRow
+                    if selectedFilter == "ライブ" && isLiveSweeping {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .tint(YTColor.primaryText)
+                            Text(verbatim: L("ライブを確認中…"))
+                                .font(.footnote)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
+                        .padding(.vertical, 8)
+                    }
                     let filtered = filteredVideos
                     ForEach(filtered) { video in
                         VideoCardView(video: video,
@@ -320,6 +419,7 @@ struct SubscriptionsView: View {
                         }
                     }
                     if filtered.isEmpty && !hasMoreToLoad
+                        && !isLiveSweeping
                         && !(selectedChannelID.map {
                             loadingChannelIDs.contains($0)
                         } ?? false) {
@@ -361,8 +461,17 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 12)
                     }
                 }
+                // 下のcontentMargins分を相殺し、初期位置は
+                // 従来通りヘッダー直下から始める
+                .padding(.top, -163)
                 .padding(.bottom, 16 + tabBarBottomInset)
             }
+            // ホームのプル更新スピナーはチップの下・動画の上。
+            // こちらはアバター行（約98pt）＋チップ行（約52pt）
+            // ＋間隔分だけ下げるため、スクロール内容の上
+            // マージンをその合計約163ptにする
+            // （初期位置は上の負paddingで相殺）
+            .contentMargins(.top, 163, for: .scrollContent)
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
@@ -383,7 +492,8 @@ struct SubscriptionsView: View {
     /// 右端の青文字「すべて」は公式iOS同様、横スクロール
     /// しても右端に固定表示され、タップで全一覧へ行く
     private var channelAvatarRow: some View {
-        HStack(spacing: 0) {
+        let latestPublished = latestPublishedAtByChannel
+        return HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
             // 登録チャンネル全部を出すため、画面外まで全部作らない
             LazyHStack(spacing: 16) {
@@ -394,8 +504,11 @@ struct SubscriptionsView: View {
                         // 動画を直接読み込む
                         if selectedChannelID == channel.id {
                             selectedChannelID = nil
+                            // 見終わって外す時も既読時刻を進める
+                            markChannelSeen(channel.id)
                         } else {
                             selectedChannelID = channel.id
+                            markChannelSeen(channel.id)
                             Task { await loadChannelVideos(channel.id) }
                         }
                         bottomLoadStalled = false
@@ -405,8 +518,7 @@ struct SubscriptionsView: View {
                                 url: channel.avatar
                                     ?? avatarStore.avatarURL(for: channel.id),
                                 size: 56,
-                                initial: channel.title,
-                                isLive: channel.isLive
+                                initial: channel.title
                             )
                             .onAppear { avatarStore.request(channel.id) }
                             // 公式方式：選択枠はアイコンぴったりではなく少し離して太めに
@@ -416,6 +528,33 @@ struct SubscriptionsView: View {
                                     Circle()
                                         .stroke(YTColor.primaryText, lineWidth: 3)
                                         .frame(width: 64, height: 64)
+                                }
+                            }
+                            // 右下の点は同じ場所で1つだけ。
+                            // ライブ中は赤丸を優先し、新着の青丸は出さない
+                            .overlay(alignment: .bottomTrailing) {
+                                if channel.isLive {
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 12, height: 12)
+                                        .overlay {
+                                            Circle().stroke(
+                                                YTColor.background,
+                                                lineWidth: 2)
+                                        }
+                                        .padding(.bottom, 4)
+                                } else if hasNewVideos(
+                                    channelID: channel.id,
+                                    latest: latestPublished) {
+                                    Circle()
+                                        .fill(YTColor.blue)
+                                        .frame(width: 12, height: 12)
+                                        .overlay {
+                                            Circle().stroke(
+                                                YTColor.background,
+                                                lineWidth: 2)
+                                        }
+                                        .padding(.bottom, 4)
                                 }
                             }
                             Text(channel.title)
@@ -463,6 +602,11 @@ struct SubscriptionsView: View {
                     Button {
                         selectedFilter = filter
                         bottomLoadStalled = false
+                        // ライブ押下でも確認する（5分キャッシュ内は
+                        // 再通信しない）
+                        if filter == "ライブ" {
+                            Task { await sweepAllLive() }
+                        }
                     } label: {
                         Text(verbatim: L(filter))
                             .font(.subheadline.bold())
@@ -497,9 +641,11 @@ struct SubscriptionsView: View {
             try? await api.subscribedChannels(
                 includeTitleless: true, forceRefresh: forceRefresh)
         }
+        var feedLoaded = false
         do {
             let page = try await api.subscriptions(
                 forceRefresh: forceRefresh)
+            feedLoaded = true
             withAnimation(.easeOut(duration: 0.3)) {
                 videos = page.videos
             }
@@ -520,11 +666,118 @@ struct SubscriptionsView: View {
                 self.selectedChannelID = nil
             }
         }
+        // 青バッジの初回初期化。フィードと登録一覧に出ている
+        // 全チャンネルを今の時刻で既読扱いにし、初回に全部へ
+        // 青い点が付かないようにする。以後に現れたチャンネルは
+        // 記録が無い＝新着ありとして扱う
+        if feedLoaded && !channelSeenInitialized && !videos.isEmpty {
+            let now = Date().timeIntervalSince1970
+            for channel in displayChannels {
+                channelLastSeenAt[channel.id] = now
+            }
+            saveChannelLastSeenAt()
+            channelSeenInitialized = true
+            UserDefaults.standard.set(
+                true, forKey: Self.channelSeenInitializedKey)
+        }
         isLoading = false
         // プル更新時は選択中チャンネルの動画も取り直す
         if forceRefresh, let selectedChannelID {
             await loadChannelVideos(selectedChannelID, force: true)
         }
+        // プル更新時はライブ全確認のキャッシュも捨てて
+        // 確認し直す（赤丸を最新にするため絞り込みによらない）
+        if forceRefresh {
+            liveSweepAt = nil
+            await sweepAllLive()
+        }
+    }
+
+    /// タブ表示時のライブ全確認。赤丸を最初から出すため、
+    /// 登録一覧がまだ無ければ先に読み込んでから確認する。
+    /// 5分キャッシュ内は sweepAllLive 側で再通信しない
+    private func sweepLiveOnTabShown() async {
+        guard Settings.isLoggedIn else { return }
+        // 読み込み中なら終わるまで待つ（一部だけ確認して
+        // キャッシュ時刻を進めてしまうのを防ぐ）
+        while isLoading && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        guard !Task.isCancelled else { return }
+        if videos.isEmpty || (allChannels.isEmpty && !allChannelsLoaded) {
+            await load()
+        }
+        await sweepAllLive()
+    }
+
+    /// 全登録チャンネルのライブタブを確認し、ライブ中動画を
+    /// 集める。タブ表示時と「ライブ」チップ押下時に呼ぶ。
+    /// 並列は5件までに制限し（ゲストMWEBの連打を避ける）、
+    /// 結果は5分キャッシュする。失敗したチャンネルは既存
+    /// 表示を壊さず飛ばし、1件も成功しなければ前回結果を保持する
+    private func sweepAllLive() async {
+        guard !isLiveSweeping else { return }
+        if let liveSweepAt,
+           Date().timeIntervalSince(liveSweepAt)
+               < Self.liveSweepCacheSeconds {
+            return
+        }
+        // 登録一覧が取れていれば全件、無ければアバター行の分
+        var ids = allChannels.map(\.id).filter { !$0.isEmpty }
+        if ids.isEmpty {
+            ids = displayChannels.map(\.id)
+        }
+        var seenIDs = Set<String>()
+        ids = ids.filter { seenIDs.insert($0).inserted }
+        guard !ids.isEmpty else { return }
+        isLiveSweeping = true
+        defer { isLiveSweeping = false }
+        let api = self.api
+        var collected: [String: [VideoItem]] = [:]
+        var succeeded = 0
+        // 1件終わるごとに次を投入し、同時実行を5件までに保つ
+        let fetchLive: @Sendable (String) async -> (String, [VideoItem]?) = {
+            channelID in
+            guard let page = try? await api.channel(
+                id: channelID, tab: .live) else {
+                return (channelID, nil)
+            }
+            return (channelID, page.videos.filter(\.isLive))
+        }
+        await withTaskGroup(
+            of: (String, [VideoItem]?).self
+        ) { group in
+            var index = 0
+            while index < min(5, ids.count) {
+                let channelID = ids[index]
+                index += 1
+                group.addTask { await fetchLive(channelID) }
+            }
+            for await (channelID, live) in group {
+                if let live {
+                    succeeded += 1
+                    collected[channelID] = live
+                }
+                if index < ids.count {
+                    let nextID = ids[index]
+                    index += 1
+                    group.addTask { await fetchLive(nextID) }
+                }
+            }
+        }
+        // 全滅時は前回結果とキャッシュ時刻を保持し、
+        // 次のタブ表示・チップ押下で再試行できるようにする
+        guard succeeded > 0 else { return }
+        var seen = Set<String>()
+        allLiveVideos = ids
+            .flatMap { collected[$0] ?? [] }
+            .filter { seen.insert($0.id).inserted }
+        // 選択時取得の保持分にも反映する（赤丸・選択時一覧用）。
+        // 失敗したチャンネルは既存分を上書きしない
+        for (channelID, live) in collected {
+            channelLiveVideos[channelID] = live
+        }
+        liveSweepAt = Date()
     }
 
     /// 選択したチャンネルの動画（動画タブ＋ライブ中）を直接読み込む。

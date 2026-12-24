@@ -4092,7 +4092,9 @@ struct PlayerGestureLayer: View {
             // シングルタップは即時反応（ダブルタップ判定待ちで
             // オーバーレイ表示が遅れないようにする。公式方式）。
             // 表示・非表示とも即時。ダブルタップの2回目は
-            // lastTapDate判定で表示状態を変えない
+            // lastTapDate判定で表示状態を変えない。±10秒の累積表示中も
+            // 継続タップで表示状態を変えず、最初のダブルタップで
+            // 開いた／閉じた状態を維持する
             .simultaneousGesture(
                 SpatialTapGesture(count: 1).onEnded { _ in
                     guard tapsEnabled else { return }
@@ -4106,6 +4108,16 @@ struct PlayerGestureLayer: View {
                         return
                     }
                     lastTapDate = now
+                    if seekIndicator != nil {
+                        // ±10秒を継続中。表示状態は切り替えず、
+                        // 表示中なら自動非表示だけ先送りする
+                        pendingHideTask?.cancel()
+                        pendingHideTask = nil
+                        if controlsVisible {
+                            onShowControls()
+                        }
+                        return
+                    }
                     if !controlsVisible {
                         onShowControls()
                     } else {

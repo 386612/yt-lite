@@ -34,6 +34,9 @@ struct WatchPage {
     var channel: ChannelItem?
     var upNext: [VideoItem]
     var commentsContinuation: String?
+    /// コメント並び替えトークン（WEB watch応答のメニューから。
+    /// MWEB watch応答には無いためnilのことがある）
+    var commentsSortTokens: CommentSortTokens? = nil
     /// コメント「時刻に合わせて」並び替え用トークン（弾幕用、取れた場合）
     var commentsTimedContinuation: String?
     var isSubscribed: Bool = false
@@ -458,6 +461,32 @@ struct InnerTubeData {
             .replacingOccurrences(of: "=", with: "%3D")
     }
 
+    /// コメント並び替えトークンをWEB watch応答から取る。
+    /// 初回トークンがMWEB由来だと、WEBでコメントを取り直しても
+    /// 並び替えメニューが付かない（VM実測2026-12-24）。
+    /// メニューはWEB watch応答のcommentsHeaderRendererにある
+    func commentSortTokens(videoID: String) async
+        -> CommentSortTokens? {
+        do {
+            let json = try await post(
+                "next", body: ["videoId": videoID],
+                diagName: "comments:sortMenu")
+            let tokens = ITParse.commentSortTokens(in: json)
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:sort",
+                line: "comments:sort: WEB watchメニュー"
+                    + " top=\(tokens?.top != nil)"
+                    + " newest=\(tokens?.newest != nil)")
+            return tokens
+        } catch {
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:sort",
+                line: "comments:sort: WEB watch取得失敗"
+                    + " \(Self.diagErrorText(error))")
+            return nil
+        }
+    }
+
     /// コメント＋次ページトークン（弾幕の複数ページ取得用）。
     /// コメント数はMWEBのwatch応答に無いため、ここで一緒に返す
     func commentsPage(continuation: String,
@@ -678,26 +707,56 @@ struct InnerTubeData {
     /// フィールドの出現数だけを診断に1行出す。
     /// 数えるのはキー liveBadge／liveBadgeRenderer と、
     /// 値 BADGE_STYLE_TYPE_LIVE_NOW（metadataBadgeRenderer
-    /// の style 等）の3種。タイトル・IDは含めない
+    /// の style 等）の3種。あわせて新着バッジ（青い点）
+    /// 相当フィールドの候補も数える：キー名にnew/unseenと
+    /// badgeを含むもの、値 BADGE_STYLE_TYPE_*NEW*／*UNSEEN*、
+    /// および参考としてbadge系キー全体・
+    /// metadataBadgeRenderer・badges配列の出現数。
+    /// タイトル・IDは含めない
     static func recordLiveBadgeDiag(source: String,
                                     json: [String: Any]) {
         var liveBadge = 0
         var liveBadgeRenderer = 0
         var liveNowStyle = 0
+        var newBadgeKeys = 0
+        var newBadgeStyles = 0
+        var badgeKeys = 0
+        var metadataBadge = 0
+        var badgesArrays = 0
         func walk(_ node: Any) {
             if let dict = node as? [String: Any] {
                 for (key, value) in dict {
+                    let lower = key.lowercased()
                     if key == "liveBadge" { liveBadge += 1 }
                     if key == "liveBadgeRenderer" {
                         liveBadgeRenderer += 1
+                    }
+                    if lower.contains("badge") { badgeKeys += 1 }
+                    if key == "metadataBadgeRenderer" {
+                        metadataBadge += 1
+                    }
+                    if key == "badges" { badgesArrays += 1 }
+                    if (lower.contains("new") || lower.contains("unseen"))
+                        && lower.contains("badge") {
+                        newBadgeKeys += 1
+                    }
+                    if lower == "hasnewcontent"
+                        || lower == "hasunseencontent" {
+                        newBadgeKeys += 1
                     }
                     walk(value)
                 }
             } else if let array = node as? [Any] {
                 for value in array { walk(value) }
-            } else if let text = node as? String,
-                      text == "BADGE_STYLE_TYPE_LIVE_NOW" {
-                liveNowStyle += 1
+            } else if let text = node as? String {
+                if text == "BADGE_STYLE_TYPE_LIVE_NOW" {
+                    liveNowStyle += 1
+                }
+                if text.hasPrefix("BADGE_STYLE_TYPE_")
+                    && (text.contains("NEW")
+                        || text.contains("UNSEEN")) {
+                    newBadgeStyles += 1
+                }
             }
         }
         walk(json)
@@ -706,7 +765,12 @@ struct InnerTubeData {
             line: "liveBadge:\(source):"
                 + " liveBadge=\(liveBadge)"
                 + " liveBadgeRenderer=\(liveBadgeRenderer)"
-                + " LIVE_NOW=\(liveNowStyle)")
+                + " LIVE_NOW=\(liveNowStyle)"
+                + " 新着候補key=\(newBadgeKeys)"
+                + " 新着候補style=\(newBadgeStyles)"
+                + " badgeKeys=\(badgeKeys)"
+                + " metadataBadge=\(metadataBadge)"
+                + " badges=\(badgesArrays)")
     }
 
     /// 診断クリア時、メモリ内の蓄積行も消す
@@ -1835,6 +1899,7 @@ enum ITParse {
         let chat = liveChatInfo(in: json)
         return WatchPage(video: video, channel: channel, upNext: upNext,
                          commentsContinuation: commentsToken(in: json),
+                         commentsSortTokens: commentSortTokens(in: json),
                          commentsTimedContinuation: timedCommentsToken(in: json),
                          isSubscribed: subscribedState(in: json) ?? false,
                          likeState: likeState(in: json),
@@ -1998,15 +2063,32 @@ enum ITParse {
         -> CommentSortTokens? {
         var top: String?
         var newest: String?
+        // 実形状はsortFilterSubMenuRenderer.subMenuItemsの
+        // 直接の辞書（title/serviceEndpoint）。旧来想定の
+        // sortFilterSubMenuItemRenderer包みも受ける
+        // （VM実測2026-12-24: 包み形式では0件だった）
+        var items: [JDict] = []
         walk(json) { d in
-            guard let item = dict(d["sortFilterSubMenuItemRenderer"])
-            else { return }
+            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
+                for entry in array(menu["subMenuItems"]) {
+                    if let item = dict(entry) {
+                        items.append(
+                            dict(item["sortFilterSubMenuItemRenderer"])
+                                ?? item)
+                    }
+                }
+            }
+            if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
+                items.append(item)
+            }
+        }
+        for item in items {
             let title = text(item["title"]) ?? ""
             if title.contains("チャット")
-                || title.lowercased().contains("chat") { return }
-            let token = findText(in: item, key: "continuation")
-                ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
-            guard let token else { return }
+                || title.lowercased().contains("chat") { continue }
+            let token = string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
+                ?? findText(in: item, key: "continuation")
+            guard let token else { continue }
             if title.contains("人気") || title == "Top"
                 || title.lowercased().contains("top comments") {
                 if top == nil { top = token }

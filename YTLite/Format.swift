@@ -154,6 +154,40 @@ enum Format {
             withTemplate: "$1$2前")
     }
 
+    /// 「3時間前」「2 days ago」等の相対表記から投稿日時の
+    /// 推定値を返す。表記の粒度ぶんの誤差がある（「3時間前」は
+    /// 実際には3〜4時間前）。取れない表記はnil
+    static func estimatedPublishedDate(text: String?,
+                                       now: Date = Date()) -> Date? {
+        guard let text, !text.isEmpty else { return nil }
+        let units: [(String, TimeInterval)] = [
+            ("週間", 7 * 86400), ("か月", 30 * 86400),
+            ("ヶ月", 30 * 86400), ("時間", 3600),
+            ("秒", 1), ("分", 60), ("日", 86400), ("年", 365 * 86400),
+            ("second", 1), ("minute", 60), ("hour", 3600),
+            ("day", 86400), ("week", 7 * 86400),
+            ("month", 30 * 86400), ("year", 365 * 86400),
+        ]
+        // 数字の直後に単位が来る箇所を探す（「配信開始: 3時間前」等も拾う）
+        var number = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch.isNumber {
+                number.append(ch)
+            } else if !number.isEmpty {
+                let rest = text[index...].drop(while: { $0 == " " })
+                for (unit, seconds) in units where rest.hasPrefix(unit) {
+                    guard let value = Double(number) else { return nil }
+                    return now.addingTimeInterval(-value * seconds)
+                }
+                number = ""
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
     static func viewCountDisplay(text: String?, value: Int64?) -> String? {
         normalizeViewCountText(text) ?? viewCountText(value)
     }

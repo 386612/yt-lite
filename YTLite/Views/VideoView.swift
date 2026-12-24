@@ -1128,6 +1128,7 @@ struct VideoView: View {
         }
         likeState = page.likeState
         commentsToken = page.commentsContinuation
+        commentsSortTokens = page.commentsSortTokens
         timedToken = page.commentsTimedContinuation
         createCommentParams = page.createCommentParams
         liveChatContinuation = page.liveChatContinuation
@@ -1155,6 +1156,7 @@ struct VideoView: View {
             comments = fetched.comments
             commentsNextToken = fetched.continuation
             commentsSortTokens = fetched.sortTokens
+                ?? commentsSortTokens
             if let count = fetched.commentCount {
                 detail?.commentCount = count
             }
@@ -2065,6 +2067,13 @@ struct CommentsSheetView: View {
         sortFailed = false
         var tokens = sortTokens ?? initialSortTokens
         var target = newest ? tokens?.newest : tokens?.top
+        // MWEB由来の初回トークンではWEB取得でもメニューが
+        // 付かないため、WEB watch応答から取り直す
+        if target == nil, let videoID {
+            tokens = await api.commentSortTokens(videoID: videoID)
+            sortTokens = tokens
+            target = newest ? tokens?.newest : tokens?.top
+        }
         if target == nil, let initialContinuation,
            let menu = try? await api.commentsPage(
                continuation: initialContinuation, forceWeb: true) {

@@ -741,12 +741,14 @@ private struct ShortPageView: View {
             if let page = try? await api.watch(videoID: short.id) {
                 shortCreateParams = page.createCommentParams
                 shortCommentsInitialToken = page.commentsContinuation
+                shortCommentsSortTokens = page.commentsSortTokens
                 if let token = page.commentsContinuation,
                    let fetched = try? await api.commentsPage(
                        continuation: token) {
                     shortComments = fetched.comments
                     shortCommentsToken = fetched.continuation
                     shortCommentsSortTokens = fetched.sortTokens
+                        ?? shortCommentsSortTokens
                     shortCommentCount = fetched.commentCount
                 }
             }
