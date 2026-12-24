@@ -72,6 +72,37 @@ enum StorageScanner {
         return total
     }
 
+    /// 再開用部分ファイルの集計。件数は.partial本体のみ、
+    /// 容量はメタ（.partial.json）込み
+    struct PartialSummary {
+        var count = 0
+        var bytes: Int64 = 0
+    }
+
+    static func partialSummary(
+        directoryName: String) async -> PartialSummary {
+        await Task.detached(priority: .utility) {
+            var summary = PartialSummary()
+            guard let directory = documentsURL?
+                .appendingPathComponent(directoryName,
+                                        isDirectory: true),
+                  let names = try? FileManager.default
+                      .contentsOfDirectory(atPath: directory.path)
+            else { return summary }
+            for name in names
+            where name.hasPrefix(".")
+                && (name.hasSuffix(".partial")
+                    || name.hasSuffix(".partial.json")) {
+                if name.hasSuffix(".partial") {
+                    summary.count += 1
+                }
+                summary.bytes += remainingBytes(
+                    of: directory.appendingPathComponent(name))
+            }
+            return summary
+        }.value
+    }
+
     static func scan() async -> StorageSnapshot {
         await Task.detached(priority: .utility) {
             var snapshot = StorageSnapshot()
@@ -374,6 +405,21 @@ private struct StorageCard<Content: View>: View {
 
 private func storageDivider() -> some View {
     Divider().overlay(YTColor.divider)
+}
+
+/// 再開用部分ファイルの行（「途中 ◯件・◯MB」）。
+/// 0件の時は呼び出し側で出さない
+private func partialRow(
+    _ summary: StorageScanner.PartialSummary) -> some View {
+    HStack(spacing: 12) {
+        Text(verbatim: L("途中"))
+            .foregroundColor(YTColor.primaryText)
+        Spacer()
+        Text(verbatim: Lf("%@件・%@", "\(summary.count)",
+                           Format.fileSize(summary.bytes)))
+            .font(.caption)
+            .foregroundColor(YTColor.secondaryText)
+    }
 }
 
 /// 削除・永続化の失敗を画面にも出す（従来はlastErrorが
@@ -898,6 +944,7 @@ private struct DownloadsListView: View {
     @ObservedObject private var downloads = DownloadManager.shared
     @State private var confirmDeleteAll = false
     @State private var deleteError: String?
+    @State private var partial = StorageScanner.PartialSummary()
 
     var body: some View {
         ScrollView {
@@ -905,10 +952,18 @@ private struct DownloadsListView: View {
                 if let deleteError {
                     storageErrorBanner(deleteError)
                 }
+                if partial.count > 0 {
+                    StorageCard {
+                        partialRow(partial)
+                            .padding(.vertical, 10)
+                    }
+                }
                 if downloads.items.isEmpty {
-                    Text(verbatim: L("ダウンロードした動画はありません"))
-                        .foregroundColor(YTColor.secondaryText)
-                        .padding(.top, 40)
+                    if partial.count == 0 {
+                        Text(verbatim: L("ダウンロードした動画はありません"))
+                            .foregroundColor(YTColor.secondaryText)
+                            .padding(.top, 40)
+                    }
                 } else {
                     StorageCard {
                         ForEach(downloads.items) { item in
@@ -958,6 +1013,10 @@ private struct DownloadsListView: View {
         }
         .background(YTColor.background)
         .tint(YTColor.blue)
+        .task(id: downloads.items.count) {
+            partial = await StorageScanner.partialSummary(
+                directoryName: "Downloads")
+        }
         .navigationTitle(LK("ダウンロード済み"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -1344,6 +1403,7 @@ private struct AppDataDetailView: View {
 struct MusicCacheListView: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     @State private var deleteError: String?
+    @State private var partial = StorageScanner.PartialSummary()
     /// アートワーク実寸法の測定結果（キー→"720×720px"）。
     /// 描画のたびにファイルを読まないよう一覧表示時に
     /// まとめて測り、画質変更でファイルが替わったら測り直す
@@ -1368,6 +1428,12 @@ struct MusicCacheListView: View {
                 Section {
                     storageErrorBanner(deleteError)
                         .listRowBackground(Color.clear)
+                }
+            }
+            if partial.count > 0 {
+                Section {
+                    partialRow(partial)
+                        .listRowBackground(YTColor.surface)
                 }
             }
             Section {
@@ -1415,10 +1481,14 @@ struct MusicCacheListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .overlay {
-            if musicCache.items.isEmpty {
+            if musicCache.items.isEmpty && partial.count == 0 {
                 Text(verbatim: L("まだキャッシュがありません"))
                     .foregroundColor(YTColor.secondaryText)
             }
+        }
+        .task(id: musicCache.items.count) {
+            partial = await StorageScanner.partialSummary(
+                directoryName: "MusicCache")
         }
         .task(id: artworkSignature) {
             let targets: [(String, URL)] =

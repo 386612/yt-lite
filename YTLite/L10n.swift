@@ -26,6 +26,8 @@ enum L10n {
         "%@への返信": "Replying to %@",
         "%@をスキップ": "Skip %@",
         "%@件": "%@ items",
+        "%@件・%@": "%@ files · %@",
+        "途中": "In progress",
         "%@ MB/分": "%@ MB/min",
         "%@分": "%@ min",
         "%@分後に停止します": "Will stop in %@ minutes",

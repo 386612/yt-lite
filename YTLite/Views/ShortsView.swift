@@ -503,6 +503,7 @@ private struct ShortsFeedView: View {
 /// 確定時点だけに付け、通過しただけ・戻したページを
 /// 視聴済みにしない。diagPrefixは診断文言の接頭辞
 /// （別ページ内は「別ページ内」）
+@MainActor
 private func startShortPlayback(
     _ id: String, videos: [VideoItem], player: PlayerController,
     resumeIfSame: Bool = false, canResume: Bool = false,
@@ -533,6 +534,7 @@ private func startShortPlayback(
 /// 以前は4件並行でplayerリクエストが飛び、botフラグの
 /// 原因になった可能性があるため1件に絞り、解決の
 /// bot対策ガード（遅延・間隔）はprefetch側のまま使う
+@MainActor
 private func prefetchShortNext(
     after id: String, videos: [VideoItem], player: PlayerController,
     diagPrefix: String = "", hasContinuation: () -> Bool

@@ -464,7 +464,7 @@ struct SubscriptionsView: View {
                     alignment: .top)
                 .clipped()
                 .opacity(subsHeaderHeight > 0
-                    ? 1 - subsHeaderCollapse / subsHeaderHeight
+                    ? Double(1 - subsHeaderCollapse / subsHeaderHeight)
                     : 1)
                 // 畳み切ったらタップ判定を残さない
                 .allowsHitTesting(
