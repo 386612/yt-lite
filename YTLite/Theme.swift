@@ -3,37 +3,74 @@ import UIKit
 
 /// 公式アプリの配色（ライト/ダーク両対応、システム追従）
 enum YTColor {
-    private static func dynamic(light: UIColor, dark: UIColor) -> Color {
-        Color(UIColor { traits in
+    /// QLEDテーマ（有機EL向けの純黒基調で、黒い画素を
+    /// 消灯して消費電力を抑える配色）かどうか。テーマ変更で即時
+    /// 反映させるため、色はcomputedで毎回判定する
+    private static var isQLED: Bool {
+        UserDefaults.standard.string(
+            forKey: Settings.themeModeKey) == "qled"
+    }
+    private static func dynamic(light: UIColor, dark: UIColor,
+                                qled: UIColor) -> Color {
+        if isQLED { return Color(qled) }
+        return Color(UIColor { traits in
             traits.userInterfaceStyle == .dark ? dark : light
         })
     }
-    /// 背景 ダーク #0f0f0f / ライト #ffffff
-    static let background = dynamic(light: .white,
-                                    dark: UIColor(red: 0.059, green: 0.059, blue: 0.059, alpha: 1))
+    /// 背景 ダーク #0f0f0f / ライト #ffffff / QLED 純黒
+    static var background: Color {
+        dynamic(light: .white,
+                dark: UIColor(red: 0.059, green: 0.059,
+                              blue: 0.059, alpha: 1),
+                qled: .black)
+    }
     /// チップ・ピル・検索欄などの面
-    static let surface = dynamic(light: UIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1),
-                                 dark: UIColor(red: 0.153, green: 0.153, blue: 0.153, alpha: 1))
+    static var surface: Color {
+        dynamic(light: UIColor(red: 0.95, green: 0.95,
+                               blue: 0.95, alpha: 1),
+                dark: UIColor(red: 0.153, green: 0.153,
+                              blue: 0.153, alpha: 1),
+                qled: UIColor(white: 0.08, alpha: 1))
+    }
     /// 説明欄などの面
-    static let surfaceDim = dynamic(light: UIColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1),
-                                    dark: UIColor(red: 0.122, green: 0.122, blue: 0.122, alpha: 1))
-    static let primaryText = dynamic(light: UIColor(red: 0.06, green: 0.06, blue: 0.06, alpha: 1),
-                                     dark: .white)
+    static var surfaceDim: Color {
+        dynamic(light: UIColor(red: 0.96, green: 0.96,
+                               blue: 0.96, alpha: 1),
+                dark: UIColor(red: 0.122, green: 0.122,
+                              blue: 0.122, alpha: 1),
+                qled: UIColor(white: 0.06, alpha: 1))
+    }
+    static var primaryText: Color {
+        dynamic(light: UIColor(red: 0.06, green: 0.06,
+                               blue: 0.06, alpha: 1),
+                dark: .white, qled: .white)
+    }
     /// 補助テキスト
-    static let secondaryText = dynamic(light: UIColor(red: 0.38, green: 0.38, blue: 0.38, alpha: 1),
-                                       dark: UIColor(red: 0.667, green: 0.667, blue: 0.667, alpha: 1))
-    static let divider = dynamic(light: UIColor(white: 0.88, alpha: 1),
-                                 dark: UIColor(white: 0.2, alpha: 1))
-    /// 投稿主コメントの名前ピル背景（公式風）。
-    /// ダークは濃いグレー、ライトは薄グレー。
-    /// 文字はprimaryText（ダーク白／ライト黒）
-    static let creatorPill = dynamic(light: UIColor(white: 0.90, alpha: 1),
-                                     dark: UIColor(white: 0.24, alpha: 1))
-    static let placeholder = dynamic(light: UIColor(white: 0.9, alpha: 1),
-                                     dark: UIColor(white: 0.18, alpha: 1))
+    static var secondaryText: Color {
+        dynamic(light: UIColor(red: 0.38, green: 0.38,
+                               blue: 0.38, alpha: 1),
+                dark: UIColor(red: 0.667, green: 0.667,
+                              blue: 0.667, alpha: 1),
+                qled: UIColor(red: 0.667, green: 0.667, blue: 0.667, alpha: 1))
+    }
+    static var divider: Color {
+        dynamic(light: UIColor(white: 0.88, alpha: 1),
+                dark: UIColor(white: 0.2, alpha: 1),
+                qled: UIColor(white: 0.14, alpha: 1))
+    }
+    /// 投稿主コメントの名前ピル背景（公式風）
+    static var creatorPill: Color {
+        dynamic(light: UIColor(white: 0.90, alpha: 1),
+                dark: UIColor(white: 0.24, alpha: 1),
+                qled: UIColor(white: 0.14, alpha: 1))
+    }
+    static var placeholder: Color {
+        dynamic(light: UIColor(white: 0.9, alpha: 1),
+                dark: UIColor(white: 0.18, alpha: 1),
+                qled: UIColor(white: 0.10, alpha: 1))
+    }
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)
-    /// 公式のリンク・トグルON色（#3ea6ff）。RootViewのtintが
-    /// primaryText（ダークで白）のため、トグルONが真っ白になっていた
+    /// 公式のリンク・トグルON色（#3ea6ff）
     static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
 }
 

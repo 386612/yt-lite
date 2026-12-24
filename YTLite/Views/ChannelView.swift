@@ -49,7 +49,7 @@ struct ChannelView: View {
     /// 境目はタブ行と一覧の間で、プル時は一覧だけ
     /// 下がり、くるくるがタブと動画の間に出る
     @StateObject private var headerState =
-        CollapsingHeaderState(name: "channel")
+        CollapsingHeaderState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {

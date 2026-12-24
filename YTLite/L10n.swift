@@ -111,6 +111,7 @@ enum L10n {
         "あなた": "You",
         "あり": "Yes",
         "いいね": "Like",
+        "通知": "Notifications",
         "最小化": "Minimize",
         "全画面": "Full screen",
         "スリープタイマー": "Sleep timer",

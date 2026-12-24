@@ -40,17 +40,16 @@ enum Format {
         return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
     }
 
+    /// 公式ホーム方式の視聴回数表記（「▷ 374万」）。
+    /// 「回視聴」は付けない
     static func viewCountText(_ value: Int64?) -> String? {
         guard let value else { return nil }
-        if Settings.isEnglish {
-            return compactCount(value)
-                + (value == 1 ? " view" : " views")
-        }
-        return compactCount(value) + "回視聴"
+        return "▷ " + compactCount(value)
     }
 
-    /// サーバー表記「1,467,560 回視聴」を公式の短縮表記「146万回視聴」に統一する。
-    /// 既に万/億表記・ライブ視聴中表記はそのまま（空白だけ除去）。
+    /// サーバー表記「1,467,560 回視聴」を公式ホームの
+    /// 短縮表記「▷ 146万」に統一する。
+    /// ライブ視聴中表記はそのまま。
     static func normalizeViewCountText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
         if Settings.isEnglish {
@@ -61,12 +60,14 @@ enum Format {
             }
             return text
         }
-        if text.contains("万") || text.contains("億") || text.contains("視聴中") {
+        if text.contains("視聴中") {
             return text.replacingOccurrences(of: " ", with: "")
         }
-        let digits = text.filter { $0.isNumber }
-        guard let value = Int64(digits), text.contains("視聴") else { return text }
-        return compactCount(value) + "回視聴"
+        if let value = parseJapaneseCount(text),
+           text.contains("視聴") {
+            return viewCountText(value)
+        }
+        return text
     }
 
     /// 「146万」「1.2億」「1,467,560」等から数値を復元する

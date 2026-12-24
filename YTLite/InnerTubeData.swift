@@ -200,6 +200,44 @@ struct InnerTubeData {
                         continuationSource: "guest")
     }
 
+    /// 通知一覧がデバイスコード認証＋TV名乗りで取得できるかの
+    /// 実験。結果は診断（データ取得）へ残し、要約を返す
+    func probeNotifications() async -> String {
+        guard Settings.isLoggedIn else {
+            return L("ログインが必要です。マイページからログインしてください。")
+        }
+        do {
+            let json = try await post(
+                "browse",
+                body: ["browseId": "FEnotifications_inbox"],
+                authenticated: true, forceRefresh: true)
+            var rendererCount = 0
+            var videoCount = 0
+            ITParse.walk(json) { d in
+                if d["notificationRenderer"] != nil {
+                    rendererCount += 1
+                }
+                if d["videoRenderer"] != nil
+                    || d["lockupViewModel"] != nil {
+                    videoCount += 1
+                }
+            }
+            let summary = "通知実験: notificationRenderer"
+                + "\(rendererCount)件 動画系\(videoCount)件"
+            Self.recordDiagLine(
+                key: Diag.data, label: "notifications:probe",
+                line: summary)
+            return summary
+        } catch {
+            let summary = "通知実験: 失敗 "
+                + Self.diagErrorText(error)
+            Self.recordDiagLine(
+                key: Diag.data, label: "notifications:probe",
+                line: summary)
+            return summary
+        }
+    }
+
     func subscriptions(continuation: String? = nil,
                        forceRefresh: Bool = false) async throws -> FeedPage {
         guard Settings.isLoggedIn else {
@@ -1779,12 +1817,18 @@ enum ITParse {
         var durationText: String?
         var isLive = false
         walk(r["contentImage"]) { d in
-            if let badge = dict(d["thumbnailBadgeViewModel"]),
-               let badgeText = string(badge["text"]) {
-                if parseDurationText(badgeText) != nil {
-                    durationText = badgeText
+            // バッジのキー名は形式で変わるため、配下の
+            // 文字列から時間形式（mm:ss／h:mm:ss）を拾う
+            for value in d.values {
+                guard let badgeText = string(value) else {
+                    continue
+                }
+                let trimmed = badgeText.trimmingCharacters(
+                    in: .whitespaces)
+                if parseDurationText(trimmed) != nil {
+                    durationText = trimmed
                 } else if badgeText.contains("ライブ")
-                            || badgeText.uppercased().contains("LIVE") {
+                            || badgeText.uppercased() == "LIVE" {
                     isLive = true
                 }
             }

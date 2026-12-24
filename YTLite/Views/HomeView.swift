@@ -6,7 +6,6 @@ struct HomeView: View {
     /// 左上ロゴタップでMusic専用UIへ切り替える
     var onLogoTap: () -> Void = {}
     @EnvironmentObject private var session: PlaybackSession
-    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @State private var videos: [VideoItem] = FeedCache.load("home")
@@ -112,7 +111,7 @@ struct HomeView: View {
 
     private var chipsRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 ForEach(chips, id: \.name) { chip in
                     Button {
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
@@ -129,18 +128,16 @@ struct HomeView: View {
         }
     }
 
-    /// カテゴリチップ。選択中だけリキッドグラスのカプセル背景を
-    /// 敷き、未選択は背景なしで文字のみ。既存デザイン・旧iOSでは
-    /// 選択中が従来の実色（primaryText）カプセルになる
+    /// カテゴリチップ（公式ホーム寄せ）。文字は大きめで、
+    /// 選択中だけすりガラス＋薄い赤グラデーションの
+    /// カプセル背景を敷き、未選択は背景なしで文字のみ
     private func chipLabel(_ name: String) -> some View {
         let selected = selectedChip == name
         return Text(verbatim: L(name))
-            .font(.footnote.bold())
-            .foregroundColor(selected && !liquidGlass
-                             ? YTColor.background
-                             : YTColor.primaryText)
-            .padding(.horizontal, 15)
-            .padding(.vertical, 9)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundColor(YTColor.primaryText)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
             .contentShape(Capsule())
             .background {
                 if selected {
@@ -148,9 +145,19 @@ struct HomeView: View {
                     // 切替時にカプセルが次のチップへ
                     // スライドして移動する
                     Capsule()
-                        .fill(.clear)
-                        .ytGlassCapsule(fallback: YTColor.primaryText,
-                                        interactive: true)
+                        .fill(.ultraThinMaterial)
+                        .overlay {
+                            Capsule().fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.red.opacity(0.22),
+                                        YTColor.primaryText
+                                            .opacity(0.10),
+                                        YTColor.primaryText
+                                            .opacity(0.04)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing))
+                        }
                         .matchedGeometryEffect(
                             id: "homeChipGlass",
                             in: chipGlassNamespace)
@@ -368,6 +375,7 @@ struct HomeView: View {
 struct YTLogoSearchBar: View {
     var onLogoTap: () -> Void = {}
     var onSearchTap: () -> Void = {}
+    @State private var notificationProbe: String?
     @AppStorage(Settings.logoTextKey) private var logoText = ""
 
     var body: some View {
@@ -380,16 +388,19 @@ struct YTLogoSearchBar: View {
                     // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
                     // 中央やや右の白い三角。SFシンボルだと比率が違う
                     ZStack {
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color(red: 1.0, green: 0.0, blue: 0.2))
-                            .frame(width: 30, height: 21)
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color(red: 1.0, green: 0.0, blue: 0.0))
+                            .frame(width: 34, height: 24)
                         Image(systemName: "play.fill")
-                            .font(.system(size: 10))
+                            .font(.system(size: 12))
                             .foregroundColor(.white)
                             .offset(x: 1)
                     }
                     Text(verbatim: Settings.logoText(logoText))
-                        .font(.title3.bold())
+                        // 公式ロゴ書体寄せ（専用書体は同梱できないため、
+                        // 字間を詰めて近づける）
+                        .font(.system(size: 22, weight: .bold))
+                        .tracking(-0.5)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(1)
                 }
@@ -397,6 +408,18 @@ struct YTLogoSearchBar: View {
             }
             .buttonStyle(.plain)
             Spacer()
+            // 通知取得の実験用ベル（公式ホーム寄せ）。
+            // 取得可否を診断へ残して結果を表示する
+            Button {
+                Task {
+                    notificationProbe =
+                        await InnerTubeData().probeNotifications()
+                }
+            } label: {
+                Image(systemName: "bell")
+                    .foregroundColor(YTColor.primaryText)
+            }
+            .accessibilityLabel(L("通知"))
             Button {
                 onSearchTap()
             } label: {
@@ -408,6 +431,16 @@ struct YTLogoSearchBar: View {
         .font(.title3)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        .alert("YTLite", isPresented: Binding(
+            get: { notificationProbe != nil },
+            set: { if !$0 { notificationProbe = nil } }
+        )) {
+            Button("OK", role: .cancel) {
+                notificationProbe = nil
+            }
+        } message: {
+            Text(notificationProbe ?? "")
+        }
     }
 }
 

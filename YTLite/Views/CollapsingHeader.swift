@@ -12,34 +12,13 @@ import SwiftUI
 /// 領域の上端も上がって一覧だけ2倍速で動き、一体感が
 /// 無かった
 
-/// ヘッダーの自然な高さ。画面名で区別する
-/// （登録タブの上にチャンネルページが重なるため）
-private struct CollapsingHeaderHeightKey: PreferenceKey {
-    struct Entry: Equatable {
-        var name: String
-        var height: CGFloat
-    }
-    typealias Value = Entry?
-    static var defaultValue: Value = nil
-    static func reduce(value: inout Value, nextValue: () -> Value) {
-        if let next = nextValue() {
-            value = next
-        }
-    }
-}
-
 /// 畳み状態。offsetは畳みに効く範囲（-高さ〜0）へ
 /// 丸めて保持する。生の位置を保持すると畳み切った後・
 /// プル中も毎フレーム状態が変わり、画面全体が
 /// 再計算され続けるため
 final class CollapsingHeaderState: ObservableObject {
-    let name: String
     @Published private(set) var height: CGFloat = 0
     @Published private(set) var offset: CGFloat = 0
-
-    init(name: String) {
-        self.name = name
-    }
 
     /// スクロール量に応じた畳み量。プル時（offsetが正）は
     /// 0で固定され、一覧だけが下がる
@@ -85,23 +64,17 @@ struct CollapsingHeader<Content: View>: View {
     var body: some View {
         content()
             .fixedSize(horizontal: false, vertical: true)
-            .offset(y: -state.collapse)
-            .background {
-                GeometryReader { geo in
-                    Color.clear.preference(
-                        key: CollapsingHeaderHeightKey.self,
-                        value: .init(name: state.name,
-                                     height: geo.size.height))
-                }
-            }
             .background(YTColor.background)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                state.updateHeight(newHeight)
+            }
+            // 背景より後にずらす（前に付けると背景だけ
+            // 元の位置に残る）
+            .offset(y: -state.collapse)
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
-            .onPreferenceChange(CollapsingHeaderHeightKey.self) {
-                guard let value = $0, value.name == state.name
-                else { return }
-                state.updateHeight(value.height)
-            }
     }
 }
 

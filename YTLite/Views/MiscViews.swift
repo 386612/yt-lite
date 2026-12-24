@@ -116,7 +116,7 @@ struct SubscriptionsView: View {
     /// 境目はチップ行と一覧の間で、プル時は一覧だけ
     /// 下がり、スピナーがチップの下に出る
     @StateObject private var headerState =
-        CollapsingHeaderState(name: "subs")
+        CollapsingHeaderState()
 
     /// 青バッジ（新着の青い点）用。チャンネルごとに最後に
     /// アバター選択で見た時刻（epoch秒）をローカル保存し、
@@ -633,6 +633,8 @@ struct SubscriptionsView: View {
         }
         .buttonStyle(.plain)
         }
+        // アバター選択の切り替わりで軽く振動させる
+        .sensoryFeedback(.selection, trigger: selectedChannelID)
     }
 
     /// 公式方式：絞り込みチップ
@@ -3431,6 +3433,7 @@ struct SettingsSheetView: View {
             Section(LK("外観")) {
                 Picker(LK("テーマ"), selection: $themeMode) {
                     Text(verbatim: L("ダーク")).tag("dark")
+                    Text("QLED").tag("qled")
                     Text(verbatim: L("ライト")).tag("light")
                     Text(verbatim: L("システム")).tag("system")
                 }

@@ -103,7 +103,7 @@ struct VideoCardView: View {
             if video.isLive {
                 Text(verbatim: L("ライブ"))
                     .font(.caption2.bold())
-                    .foregroundColor(YTColor.primaryText)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.red)
@@ -112,7 +112,7 @@ struct VideoCardView: View {
             } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
                 Text(duration)
                     .font(.caption2.monospacedDigit())
-                    .foregroundColor(YTColor.primaryText)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Color.black.opacity(0.8))
@@ -217,7 +217,7 @@ struct VideoCardView: View {
         var parts = [video.channelTitle]
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
-        return parts.joined(separator: " • ")
+        return parts.joined(separator: "  ")
     }
 }
 
@@ -254,7 +254,7 @@ struct VideoRowView: View {
                 if video.isLive {
                     Text(verbatim: L("ライブ"))
                         .font(.caption2.bold())
-                        .foregroundColor(YTColor.primaryText)
+                        .foregroundColor(.white)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.red)
@@ -315,7 +315,7 @@ struct VideoRowView: View {
         var parts = [video.channelTitle]
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
-        return parts.joined(separator: " • ")
+        return parts.joined(separator: "  ")
     }
 }
 
