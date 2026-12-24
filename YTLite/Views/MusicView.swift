@@ -1328,6 +1328,11 @@ private struct MusicViewContent: View {
                                 dampingFraction: 0.92)
                       : .easeInOut(duration: 0.25)),
                    value: nowPlayingProgress)
+        .animation(.easeInOut(duration: 0.3), value: showLyrics)
+        .animation(.easeInOut(duration: 0.3),
+                   value: waveformStyle)
+        .animation(.easeInOut(duration: 0.3),
+                   value: artworkPosition)
         .animation(.easeInOut(duration: 0.2), value: toast)
         .sheet(isPresented: Binding(
             get: { showSettings },
@@ -2431,10 +2436,12 @@ private struct MusicViewContent: View {
         id: String) -> some View {
         let visible = !manuallyHiddenPlaylistIDs.contains(id)
         return Button {
-            if visible {
-                manuallyHiddenPlaylistIDs.insert(id)
-            } else {
-                manuallyHiddenPlaylistIDs.remove(id)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if visible {
+                    manuallyHiddenPlaylistIDs.insert(id)
+                } else {
+                    manuallyHiddenPlaylistIDs.remove(id)
+                }
             }
             UserDefaults.standard.set(
                 Array(manuallyHiddenPlaylistIDs),
@@ -2937,6 +2944,14 @@ private struct MusicViewContent: View {
                 .padding(.vertical, 14)
                 .padding(.bottom, contentBottomPadding(
                     currentTrack == nil ? 8 : 80))
+                // 状態通知経由の再評価ではwithAnimationが
+                // 伝わらないため、選択モード切替を明示する
+                .animation(.easeInOut(duration: 0.2),
+                           value: isEditingPlaylists)
+                .animation(.easeInOut(duration: 0.2),
+                           value: playlistOrder)
+                .animation(.easeInOut(duration: 0.2),
+                           value: manuallyHiddenPlaylistIDs)
             }
         }
         .refreshable { await loadLibrary(forceRefresh: true) }
@@ -3574,14 +3589,11 @@ private struct MusicViewContent: View {
                 Button {
                     player.togglePlayPause()
                 } label: {
-                    ZStack {
-                        Circle().fill(Color.white)
-                            .frame(width: 68, height: 68)
-                        Image(systemName: player.isPlaying
-                              ? "pause.fill" : "play.fill")
-                            .font(.title).foregroundColor(.black)
-                            .offset(x: player.isPlaying ? 0 : 2)
-                    }
+                    Image(systemName: player.isPlaying
+                          ? "pause.fill" : "play.fill")
+                        .font(.system(size: 54))
+                        .foregroundColor(.white)
+                        .frame(width: 68, height: 68)
                     .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(
@@ -3627,16 +3639,16 @@ private struct MusicViewContent: View {
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("歌詞"))
+                // AirPlay／出力先（イヤホン接続時は
+                // デバイス名を下に出す）
+                AirPlayRouteView()
+                    .frame(maxWidth: .infinity)
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("キュー"))
-                // AirPlay／出力先（イヤホン接続時は
-                // デバイス名を下に出す）
-                AirPlayRouteView()
-                    .frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 18)
@@ -3656,7 +3668,6 @@ private struct MusicViewContent: View {
                 Color.black.opacity(0.35)
             }
             .ignoresSafeArea()
-            .clipped()
         }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
@@ -4312,7 +4323,7 @@ private struct MusicViewContent: View {
                             }
                         }
                         .tint(YTColor.red)
-                        .listRowBackground(Color.black)
+                        .listRowBackground(Color.clear)
                     }
                     Section(LK("歌詞の誤差調整")) {
                         lyricsOffsetRow(track)
@@ -4329,7 +4340,7 @@ private struct MusicViewContent: View {
                                 loading: manual == nil
                                     && lyricsLoadingID == track.id)
                         }
-                        .listRowBackground(Color.black)
+                        .listRowBackground(Color.clear)
                     }
                     Section(LK("提供元")) {
                         ForEach(Settings.lyricsProviderOrder) {
@@ -4361,17 +4372,16 @@ private struct MusicViewContent: View {
                                             == track.id)
                             }
                             .disabled(unavailable)
-                            .listRowBackground(Color.black)
+                            .listRowBackground(Color.clear)
                         }
                     }
                 } else {
                     Text(verbatim: L("再生中の曲がありません"))
                         .foregroundColor(.gray)
-                        .listRowBackground(Color.black)
+                        .listRowBackground(Color.clear)
                 }
             }
             .listStyle(.plain)
-            .background(Color.black)
             .scrollContentBackground(.hidden)
             .navigationTitle(LK("歌詞の提供元"))
             .navigationBarTitleDisplayMode(.inline)
@@ -4430,7 +4440,7 @@ private struct MusicViewContent: View {
             .disabled(offset >= 10)
             .accessibilityLabel(LK("歌詞を0.1秒早める"))
         }
-        .listRowBackground(Color.black)
+        .listRowBackground(Color.clear)
     }
 
     private func adjustLyricsOffset(_ track: VideoItem,
@@ -4633,14 +4643,13 @@ private struct MusicViewContent: View {
                             }
                         }
                     }
-                    .listRowBackground(Color.black)
+                    .listRowBackground(Color.clear)
                 }
                 .onDelete { offsets in
                     removeFromQueue(at: offsets)
                 }
             }
             .listStyle(.plain)
-            .background(Color.black)
             .scrollContentBackground(.hidden)
             .navigationTitle(LK("キュー"))
             .navigationBarTitleDisplayMode(.inline)
@@ -5842,14 +5851,14 @@ private struct MusicSeekBar: View {
                 let width = max(geo.size.width, 1)
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.25))
-                        .frame(height: 6)
+                        .frame(height: 7)
                     // 読み込み済み区間は薄い白
-                    Capsule().fill(Color.white.opacity(0.55))
+                    Capsule().fill(Color.white.opacity(0.18))
                         .frame(width: width * min(
                             max(max(clock.bufferedFraction, fraction), 0),
-                            1), height: 6)
+                            1), height: 7)
                     Capsule().fill(Color.white)
-                        .frame(width: width * fraction, height: 6)
+                        .frame(width: width * fraction, height: 7)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -5917,28 +5926,25 @@ private struct MusicSeekBar: View {
 private struct AirPlayRouteView: View {
     @State private var routeName = ""
     @State private var pipelineText = ""
-    @State private var isHeadphones = false
     @State private var routeIcon = "airplayaudio"
     @State private var showSheet = false
 
     var body: some View {
-        Button { showSheet = true } label: {
-            VStack(spacing: 2) {
-                Image(systemName: isHeadphones
-                      ? "headphones" : "airplayaudio")
-                    .foregroundColor(routeName.isEmpty
-                                     ? .gray : .white)
-                    .frame(width: 36, height: 28)
-                if !routeName.isEmpty {
-                    Text(routeName)
-                        .font(.caption2)
-                        .foregroundColor(.gray)
-                        .lineLimit(1)
-                }
+        // タップで直接標準ピッカー、長押しで
+        // Audio Pipelineシート
+        VStack(spacing: 2) {
+            RoutePickerRepresentable()
+                .frame(width: 36, height: 28)
+            if !routeName.isEmpty {
+                Text(routeName)
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .onLongPressGesture { showSheet = true }
         .onAppear { updateRoute() }
         .onReceive(NotificationCenter.default.publisher(
             for: AVAudioSession.routeChangeNotification)) { _ in
@@ -6012,10 +6018,6 @@ private struct AirPlayRouteView: View {
         }
         routeName = output.portType == .builtInSpeaker
             ? "" : output.portName
-        isHeadphones = output.portType == .headphones
-            || output.portType == .bluetoothA2DP
-            || output.portType == .bluetoothLE
-            || output.portType == .bluetoothHFP
         switch output.portType {
         case .headphones, .bluetoothA2DP, .bluetoothLE,
              .bluetoothHFP:
