@@ -8,6 +8,8 @@ struct SearchView: View {
     @Environment(\.dismiss) private var dismiss
 
     private func close() {
+        // 画面を閉じる時に録音を止める（許可確認中含む）
+        voice.stop()
         if let onClose { onClose() } else { dismiss() }
     }
     @Environment(\.ytLiquidGlass) private var liquidGlass
@@ -135,6 +137,10 @@ struct SearchView: View {
                 didAutoFocus = true
                 fieldFocused = true
             }
+        }
+        .onDisappear {
+            // スワイプで閉じた場合等も録音を残さない
+            voice.stop()
         }
     }
 

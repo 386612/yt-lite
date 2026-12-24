@@ -36,7 +36,11 @@ enum SponsorBlock {
 
     private static var cache: [String: Entry] = [:]
     private static var inFlight:
-        [String: Task<[Segment], Never>] = [:]
+        [String: (generation: Int,
+                  task: Task<[Segment], Never>)] = [:]
+    /// clearCacheの世代。取得中だった結果が、消去後に
+    /// キャッシュへ復活しないようにする
+    private static var generation = 0
     private static let lock = NSLock()
     private static let maxEntries = 200
     private static let successTTL: TimeInterval = 6 * 60 * 60
@@ -51,9 +55,11 @@ enum SponsorBlock {
     static func clearCache() {
         lock.lock(); defer { lock.unlock() }
         cache.removeAll()
-        // 取得中のものは完了時にキャッシュへ入る場合が
-        // あるが、次回取得で上書きされるだけのため
-        // キャンセルはしない
+        generation += 1
+        // 消去前に始まった取得へ相乗りさせない。
+        // 取得自体はキャンセルしないが、完了時に世代が
+        // 進んでいたらキャッシュへ入れない
+        inFlight.removeAll()
     }
 
     static func segments(videoID: String) async -> [Segment] {
@@ -67,29 +73,34 @@ enum SponsorBlock {
             lock.unlock()
             return hit
         }
-        if let task = inFlight[cacheKey] {
+        if let entry = inFlight[cacheKey] {
             lock.unlock()
-            return await task.value
+            return await entry.task.value
         }
+        let gen = generation
         let task = Task<[Segment], Never> {
             await fetchAndStore(cacheKey: cacheKey,
                                 videoID: videoID,
-                                categories: categories)
+                                categories: categories,
+                                generation: gen)
         }
-        inFlight[cacheKey] = task
+        inFlight[cacheKey] = (generation: gen, task: task)
         lock.unlock()
         let result = await task.value
         lock.lock()
-        // 同一キーで別のタスクが登録されることはない
-        // （登録済みなら上の分岐で相乗りするため）
-        inFlight[cacheKey] = nil
+        // clear後に登録された新タスクを消さないよう、
+        // 自分の世代の登録だけを外す
+        if inFlight[cacheKey]?.generation == gen {
+            inFlight[cacheKey] = nil
+        }
         lock.unlock()
         return result
     }
 
     private static func fetchAndStore(
         cacheKey: String, videoID: String,
-        categories: [String]) async -> [Segment] {
+        categories: [String], generation gen: Int)
+        async -> [Segment] {
         var components = URLComponents(
             string: "https://sponsor.ajay.app/api/skipSegments")
         let categoriesJSON = "[" + categories.map { "\"\($0)\"" }
@@ -156,6 +167,12 @@ enum SponsorBlock {
         }
         let now = Date()
         lock.lock()
+        // clearCache後に完了した取得は保存しない
+        // （呼び出し側への結果返却はそのまま）
+        guard generation == gen else {
+            lock.unlock()
+            return result
+        }
         cache[cacheKey] = Entry(
             segments: result,
             expiresAt: now.addingTimeInterval(

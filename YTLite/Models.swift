@@ -7,6 +7,27 @@ extension Notification.Name {
         Notification.Name("ytlite.autoPiPSettingChanged")
 }
 
+/// 永続化データがデコードできない場合の退避。
+/// 空データとして扱って次の保存で上書きすると、破損した
+/// 記録を復旧する手がかりまで失われるため、初回だけ
+/// 別キーへそのまま残す
+enum PersistedDataGuard {
+    static func backupCorrupt(key: String, data: Data) {
+        let backupKey = key + ".corruptBackup"
+        // 2回目以降の破損も、内容が違えば退避を更新する
+        guard UserDefaults.standard.data(forKey: backupKey) != data
+        else { return }
+        UserDefaults.standard.set(data, forKey: backupKey)
+    }
+
+    /// 本体を消去する時は退避分も消す
+    /// （履歴等の写しを残し続けないため）
+    static func removeBackup(key: String) {
+        UserDefaults.standard.removeObject(
+            forKey: key + ".corruptBackup")
+    }
+}
+
 // MARK: - 設定
 
 enum Settings {
@@ -938,9 +959,12 @@ enum LinkedPlaylists {
     }
 
     private static func allLocked() -> [PlaylistItem] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let items = try? JSONDecoder().decode(
-                [PlaylistItem].self, from: data) else {
+        guard let data = UserDefaults.standard.data(forKey: key)
+        else { return [] }
+        guard let items = try? JSONDecoder().decode(
+            [PlaylistItem].self, from: data) else {
+            // 空として上書きされる前に退避しておく
+            PersistedDataGuard.backupCorrupt(key: key, data: data)
             return []
         }
         return items
@@ -1188,10 +1212,16 @@ enum LocalWatchHistory {
             cacheLock.unlock()
             if let cached { return cached }
             let decoded: [WatchRecord]
-            if let data = UserDefaults.standard.data(forKey: key),
-               let value = try? JSONDecoder().decode([WatchRecord].self,
-                                                     from: data) {
-                decoded = value
+            if let data = UserDefaults.standard.data(forKey: key) {
+                if let value = try? JSONDecoder()
+                    .decode([WatchRecord].self, from: data) {
+                    decoded = value
+                } else {
+                    // 空として上書きされる前に退避しておく
+                    PersistedDataGuard.backupCorrupt(
+                        key: key, data: data)
+                    decoded = []
+                }
             } else {
                 decoded = []
             }
@@ -1280,5 +1310,6 @@ enum LocalWatchHistory {
 
     static func clear() {
         records = []
+        PersistedDataGuard.removeBackup(key: key)
     }
 }

@@ -299,6 +299,9 @@ final class DanmakuController: ObservableObject {
     private var releaseTask: Task<Void, Never>?
     /// ライブチャット共有ポーリングの購読（チャット欄と共有）
     private var liveSubscription: (token: String, id: UUID)?
+    /// 継続トークン終了を受けたか。購読登録前に終了が
+    /// 届いた場合も、後から購読を残さないため
+    private var liveEnded = false
     /// チャットリプレイ共有取得の購読（チャット欄と共有）
     private var replaySubscription: (token: String, id: UUID)?
     /// ライブの流し始め位置・一時停止判定と、リプレイの
@@ -469,6 +472,7 @@ final class DanmakuController: ObservableObject {
     private func startLive(continuation: String, videoID: String,
                            generation gen: Int) {
         isLoaded = true
+        liveEnded = false
         // チャット欄と共有ポーリングする（両方表示中の
         // 二重取得を止める）。後から参加した場合は保持分が
         // 初回分として渡り、直近だけ流す従来処理に乗る
@@ -484,8 +488,15 @@ final class DanmakuController: ObservableObject {
             self.enqueueLive(messages, firstBatch: isFirst)
             if ended {
                 // 取得失敗も配信終了も同じ形（継続トークン
-                // 無し）で返るため区別できない。ここで
-                // ポーリングが無言停止する
+                // 無し）で返るため区別できない。購読を片付け、
+                // 同一動画の再読み込みで再開できるようにする
+                // （待ち行列はreleaseLoopが流し切って止まる）
+                self.liveEnded = true
+                if let sub = self.liveSubscription {
+                    LiveChatHub.shared.unsubscribe(
+                        initialToken: sub.token, id: sub.id)
+                    self.liveSubscription = nil
+                }
                 Diag.record(
                     Diag.liveChat,
                     "ライブチャット継続トークン無しで"
@@ -500,7 +511,13 @@ final class DanmakuController: ObservableObject {
                 initialToken: continuation, id: id)
             return
         }
-        liveSubscription = (token: continuation, id: id)
+        if liveEnded {
+            // 登録前に終了が届いていた分も購読を残さない
+            LiveChatHub.shared.unsubscribe(
+                initialToken: continuation, id: id)
+        } else {
+            liveSubscription = (token: continuation, id: id)
+        }
         releaseTask = Task { [weak self] in
             await self?.releaseLoop(videoID: videoID, generation: gen)
         }
@@ -548,6 +565,9 @@ final class DanmakuController: ObservableObject {
             liveQueue.removeAll {
                 now.timeIntervalSince($0.enqueuedAt) > 12
             }
+            // 継続トークン終了後は待ち行列を流し切ったら止まる
+            // （空キューで200ms確認を続けない）
+            if liveEnded, liveQueue.isEmpty { return }
             guard let player, player.isPlaying, !liveQueue.isEmpty else {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 continue

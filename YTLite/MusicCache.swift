@@ -130,6 +130,12 @@ final class MusicCacheStore: ObservableObject {
     /// 上限超過の自動削除か手動削除まで残る）
     private var memberships: [String: [String]] = [:]
     private var playlistTitles: [String: String] = [:]
+    /// プレイリスト所属を最後に確認した時刻。長く開いて
+    /// いないプレイリストの所属は期限で落とし、削除済み・
+    /// 別アカウントの所属が無期限に残らないようにする
+    private var membershipSeenAt: [String: Date] = [:]
+    private static let membershipTTL: TimeInterval =
+        180 * 24 * 3600
     private var playlistTrackIDs: Set<String> = []
 
     /// 取得を1曲ずつ直列化する（再生中の帯域を取り合わない）
@@ -164,17 +170,24 @@ final class MusicCacheStore: ObservableObject {
     private let itemsKey = "ytlite.musicCache.items"
     private let membershipsKey = "ytlite.musicCache.playlists"
     private let titlesKey = "ytlite.musicCache.playlistTitles"
+    private let membershipSeenAtKey =
+        "ytlite.musicCache.playlistSeenAt"
     private let excludedKey =
         "ytlite.musicCache.excludedPlaylists"
 
     private init() {
         let defaults = UserDefaults.standard
-        var recordsReadable = true
+        // 記録が存在して読めた場合だけ掃除する。記録自体が
+        // 無い場合に実ファイルまで全削除しない
+        var canCleanup = false
         if let data = defaults.data(forKey: itemsKey) {
             if let decoded = try? JSONDecoder()
                 .decode([Item].self, from: data) {
+                canCleanup = true
                 items = decoded.compactMap { item in
                     var item = item
+                    guard DownloadManager.isSafeFileName(
+                        item.fileName) else { return nil }
                     let url = directory
                         .appendingPathComponent(item.fileName)
                     let size = (try? FileManager.default
@@ -190,7 +203,9 @@ final class MusicCacheStore: ObservableObject {
                     if let artworkFileName = item.artworkFileName {
                         let artworkURL = directory
                             .appendingPathComponent(artworkFileName)
-                        if FileManager.default.fileExists(
+                        if DownloadManager.isSafeFileName(
+                            artworkFileName),
+                           FileManager.default.fileExists(
                             atPath: artworkURL.path) {
                             item.artworkBytes =
                                 fileSize(at: artworkURL)
@@ -203,23 +218,35 @@ final class MusicCacheStore: ObservableObject {
                     return item
                 }
             } else {
-                // 記録自体が読めない場合は実ファイルを消さない
-                recordsReadable = false
+                // 記録自体が読めない場合は実ファイルを消さず、
+                // 上書きで失われる前に退避しておく
+                PersistedDataGuard.backupCorrupt(
+                    key: itemsKey, data: data)
             }
         }
-        if recordsReadable {
+        if canCleanup {
             cleanupOrphanFiles()
         }
-        if let data = defaults.data(forKey: membershipsKey),
-           let decoded = try? JSONDecoder().decode(
-               [String: [String]].self, from: data) {
-            memberships = decoded
+        if let data = defaults.data(forKey: membershipsKey) {
+            if let decoded = try? JSONDecoder().decode(
+                [String: [String]].self, from: data) {
+                memberships = decoded
+            } else {
+                PersistedDataGuard.backupCorrupt(
+                    key: membershipsKey, data: data)
+            }
         }
-        if let data = defaults.data(forKey: titlesKey),
-           let decoded = try? JSONDecoder().decode(
-               [String: String].self, from: data) {
-            playlistTitles = decoded
+        if let data = defaults.data(forKey: titlesKey) {
+            if let decoded = try? JSONDecoder().decode(
+                [String: String].self, from: data) {
+                playlistTitles = decoded
+            } else {
+                PersistedDataGuard.backupCorrupt(
+                    key: titlesKey, data: data)
+            }
         }
+        loadMembershipSeenAt()
+        pruneMemberships()
         if let excluded = defaults.stringArray(
             forKey: excludedKey) {
             cacheExcludedPlaylistIDs = Set(excluded)
@@ -656,16 +683,41 @@ final class MusicCacheStore: ObservableObject {
     func registerPlaylist(id: String, title: String,
                           trackIDs: [String]) {
         guard !trackIDs.isEmpty else { return }
-        var merged = memberships[id] ?? []
-        var seen = Set(merged)
-        for trackID in trackIDs where seen.insert(trackID).inserted {
-            merged.append(trackID)
+        let newMembership: [String]
+        if trackIDs.count >= 1000 {
+            // 上限以上の全件が渡された場合は、その先頭1000件を
+            // 正とする。マージ＋末尾切り捨てだと、押し出された
+            // 曲が次回「新規」として戻り、開くたびに入れ替わる
+            var seen = Set<String>()
+            newMembership = Array(trackIDs.filter {
+                seen.insert($0).inserted
+            }.prefix(1000))
+        } else {
+            // 部分取得の場合は従来通りマージのみ
+            var merged = memberships[id] ?? []
+            var seen = Set(merged)
+            for trackID in trackIDs
+            where seen.insert(trackID).inserted {
+                merged.append(trackID)
+            }
+            newMembership = Array(merged.suffix(1000))
         }
-        let newMembership = Array(merged.prefix(1000))
         let membershipChanged = memberships[id] != newMembership
         if membershipChanged {
             memberships[id] = newMembership
             rebuildTrackIDSet()
+        }
+        // 確認時刻は1日単位でだけ更新し、開くたびの
+        // 全件JSON保存を増やさない
+        var seenAtChanged = false
+        if let seenAt = membershipSeenAt[id] {
+            if Date().timeIntervalSince(seenAt) > 24 * 3600 {
+                membershipSeenAt[id] = Date()
+                seenAtChanged = true
+            }
+        } else {
+            membershipSeenAt[id] = Date()
+            seenAtChanged = true
         }
         var titleChanged = false
         if !title.isEmpty, playlistTitles[id] != title {
@@ -683,13 +735,19 @@ final class MusicCacheStore: ObservableObject {
             where trackIDSet.contains(updated[index].id)
                 && !updated[index].playlistTitles.contains(title) {
                 updated[index].playlistTitles.append(title)
+                // 改名のたびに旧名が増え続けないよう上限を付ける
+                if updated[index].playlistTitles.count > 20 {
+                    updated[index].playlistTitles.removeFirst(
+                        updated[index].playlistTitles.count - 20)
+                }
                 changed = true
             }
             if changed { items = updated }
         }
         // 変化が無い再登録（プレイリストを開くたび等）では
         // 全件JSON保存を繰り返さない
-        if membershipChanged || titleChanged {
+        if membershipChanged || titleChanged || seenAtChanged {
+            pruneMemberships()
             persistMemberships()
         }
         if changed { persistItems() }
@@ -1617,6 +1675,7 @@ final class MusicCacheStore: ObservableObject {
         } else if !remaining.isEmpty {
             lastError = L("削除できませんでした。")
         }
+        PersistedDataGuard.removeBackup(key: itemsKey)
         persistItems()
         // 部分取得等の残骸も掃除する（再生中の曲の
         // ファイルは記録が残るため掃除対象にならない）
@@ -1675,12 +1734,68 @@ final class MusicCacheStore: ObservableObject {
         }
     }
 
+    private func loadMembershipSeenAt() {
+        if let data = UserDefaults.standard.data(
+            forKey: membershipSeenAtKey) {
+            if let decoded = try? JSONDecoder().decode(
+                [String: Date].self, from: data) {
+                membershipSeenAt = decoded
+            } else {
+                PersistedDataGuard.backupCorrupt(
+                    key: membershipSeenAtKey, data: data)
+            }
+        }
+        // 期限管理導入前の所属は、導入時点を確認時刻として
+        // 猶予を与える（即座に全部落とさない）。補完分は
+        // 保存しないと起動のたびに期限が延び続けるため、
+        // その場で書き切る
+        let now = Date()
+        var backfilled = false
+        for id in memberships.keys
+        where membershipSeenAt[id] == nil {
+            membershipSeenAt[id] = now
+            backfilled = true
+        }
+        if backfilled {
+            persistMemberships()
+        }
+    }
+
+    /// 期限切れのプレイリスト所属を落とす。
+    /// キャッシュ済み曲ファイル自体は消さない。
+    /// 件数上限は付けない（確認時刻が同点の既存分を
+    /// 任意に落とす形になるため、期限だけで管理する）
+    private func pruneMemberships() {
+        let now = Date()
+        let kept = memberships.filter { id, _ in
+            guard let seenAt = membershipSeenAt[id]
+            else { return false }
+            return now.timeIntervalSince(seenAt)
+                < Self.membershipTTL
+        }
+        guard kept.count != memberships.count else { return }
+        memberships = kept
+        playlistTitles = playlistTitles.filter {
+            kept[$0.key] != nil
+        }
+        membershipSeenAt = membershipSeenAt.filter {
+            kept[$0.key] != nil
+        }
+        rebuildTrackIDSet()
+        persistMemberships()
+    }
+
     private func persistMemberships() {
         if let data = try? JSONEncoder().encode(memberships) {
             UserDefaults.standard.set(data, forKey: membershipsKey)
         }
         if let data = try? JSONEncoder().encode(playlistTitles) {
             UserDefaults.standard.set(data, forKey: titlesKey)
+        }
+        if let data = try? JSONEncoder()
+            .encode(membershipSeenAt) {
+            UserDefaults.standard.set(
+                data, forKey: membershipSeenAtKey)
         }
     }
 }

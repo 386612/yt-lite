@@ -99,12 +99,26 @@ final class DownloadManager: ObservableObject {
     private var generation = 0
     private var itemGenerations: [String: Int] = [:]
 
+    /// fileNameは単一コンポーネントだけを許可する。
+    /// "../"等を含む記録で保存先ディレクトリの外を
+    /// 読み書き・削除しないため
+    nonisolated static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".."
+            && !name.contains("/")
+    }
+
     private init() {
-        var recordsReadable = true
+        // 記録が存在して読めた場合だけ掃除する。記録自体が
+        // 無い場合（UserDefaultsだけ消えた等）に、実ファイル
+        // まで全削除しない。「記録が空」とは区別する
+        var canCleanup = false
         if let data = UserDefaults.standard.data(forKey: defaultsKey) {
             if let decoded = try? JSONDecoder()
                 .decode([Item].self, from: data) {
+                canCleanup = true
                 items = decoded.filter { item in
+                    guard Self.isSafeFileName(item.fileName)
+                    else { return false }
                     let url = fileURL(for: item)
                     let size = (try? FileManager.default
                         .attributesOfItem(atPath: url.path)[.size]
@@ -112,11 +126,13 @@ final class DownloadManager: ObservableObject {
                     return size > 0
                 }
             } else {
-                // 記録が読めない時は実ファイルを消さない
-                recordsReadable = false
+                // 記録が読めない時は実ファイルを消さず、
+                // 上書きで失われる前に退避しておく
+                PersistedDataGuard.backupCorrupt(
+                    key: defaultsKey, data: data)
             }
         }
-        if recordsReadable {
+        if canCleanup {
             cleanupOrphanFiles()
         }
     }
@@ -476,6 +492,7 @@ final class DownloadManager: ObservableObject {
         if !remaining.isEmpty {
             lastError = L("削除できませんでした。")
         }
+        PersistedDataGuard.removeBackup(key: defaultsKey)
         persist()
         cleanupOrphanFiles()
     }
