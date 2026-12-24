@@ -9,6 +9,7 @@ import Foundation
 /// 結び付き得た。ここではephemeral設定を土台にCookie
 /// ストレージ自体を持たせず、保存も送信も自動では行わない。
 enum AppNetwork {
+    static let userAgentHeader = "User-Agent"
 
     /// 通常取得用（player／データ／Music／ダウンロード等）。
     /// 接続プールを全経路で共有し、事前接続もこのプールへ
@@ -313,7 +314,7 @@ enum GoogleVideoFetcher {
             } ?? (offset + chunkBytes - 1)
             var request = AppNetwork.request(url: url)
             request.setValue(candidate.userAgent,
-                             forHTTPHeaderField: "User-Agent")
+                             forHTTPHeaderField: userAgentHeader)
             request.setValue("bytes=\(offset)-\(end)",
                              forHTTPHeaderField: "Range")
 

@@ -218,10 +218,10 @@ final class NowPlayingCenter {
 
         // アートワークは後から差し込む（表示を待たせない）。
         // Musicの小さい寸法指定URLは設定画質へ寄せて取り直す
-        guard let effectiveArtworkURL, let artworkKey,
-              artworkKey != cachedArtworkKey else { return }
         artworkGeneration += 1
         let generation = artworkGeneration
+        guard let effectiveArtworkURL, let artworkKey,
+              artworkKey != cachedArtworkKey else { return }
         let fetchURL = Self.artworkFetchURL(
             effectiveArtworkURL, size: artworkSize)
         Task { [weak self] in

@@ -147,7 +147,7 @@ enum InnerTubeTransport {
     static func applyClientHeaders(to request: inout URLRequest,
                                    profile: Profile) {
         request.setValue(profile.userAgent,
-                         forHTTPHeaderField: "User-Agent")
+                         forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue(profile.clientNameHeader,
                          forHTTPHeaderField: "X-Youtube-Client-Name")
         request.setValue(profile.clientVersion,
@@ -690,6 +690,10 @@ enum InnerTube {
                     break
                 }
             }
+            if probeStatus == 403 {
+                // 引き直し全滅時は元のAAC→HLS候補へ戻す
+                resolution.candidates = originalCandidates
+            }
             Diag.record(
                 Diag.token,
                 "AAC末尾probe: status="
@@ -1203,7 +1207,7 @@ enum InnerTube {
         request.timeoutInterval = 5
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(candidate.userAgent,
-                         forHTTPHeaderField: "User-Agent")
+                         forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue("bytes=\(total - 1)-\(total - 1)",
                          forHTTPHeaderField: "Range")
         // 共有probeセッション（接続再利用）。ヘッダーで
@@ -1547,7 +1551,7 @@ enum InnerTube {
         request.timeoutInterval = 5
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue(Client.web.userAgent,
-                         forHTTPHeaderField: "User-Agent")
+                         forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue("ja-JP,ja;q=0.9",
                          forHTTPHeaderField: "Accept-Language")
         request.setValue("gzip, deflate, br",

@@ -282,7 +282,7 @@ extension MusicAPI {
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = timeout
         request.setValue(lyricsUserAgent,
-                         forHTTPHeaderField: "User-Agent")
+                         forHTTPHeaderField: AppNetwork.userAgentHeader)
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
@@ -640,7 +640,7 @@ extension MusicAPI {
         LyricsDiagLog.noteQuery(provider: "simpMusic",
                                 query: query)
         let headers = [
-            "User-Agent": "SimpMusicLyrics/1.0 YTLite/0.4.0 "
+            AppNetwork.userAgentHeader: "SimpMusicLyrics/1.0 YTLite/0.4.0 "
                 + "(https://github.com/386612/yt-lite)",
             "Accept": "application/json",
             "Content-Type": "application/json",
@@ -983,7 +983,7 @@ extension MusicAPI {
         LyricsDiagLog.noteQuery(provider: "musixmatch",
                                 query: query)
         let headers = [
-            "User-Agent": "Dalvik/2.1.0 (Linux; U; Android 14; "
+            AppNetwork.userAgentHeader: "Dalvik/2.1.0 (Linux; U; Android 14; "
                 + "Pixel 8 Build/AP1A.240405.002)",
         ]
         guard let tokenURL = Self.lyricsURL(
@@ -1265,7 +1265,7 @@ extension MusicAPI {
         LyricsDiagLog.noteQuery(provider: "genius",
                                 query: query)
         let headers = [
-            "User-Agent": "YTLite",
+            AppNetwork.userAgentHeader: "YTLite",
             "Accept": "text/html,application/xhtml+xml,"
                 + "application/xml;q=0.9,application/json,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",

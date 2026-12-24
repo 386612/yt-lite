@@ -1940,7 +1940,7 @@ struct CommentsSheetView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     Color.clear.frame(height: 1)
                         .id("commentsTop")
-                    ForEach(displayedPostedTexts, id: \.self) { text in
+                    ForEach(Array(displayedPostedTexts.enumerated()), id: \.offset) { _, text in
                         HStack(alignment: .top, spacing: 10) {
                             AvatarView(url: nil, size: 32, initial: "あ")
                             VStack(alignment: .leading, spacing: 3) {

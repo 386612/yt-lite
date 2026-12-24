@@ -973,6 +973,20 @@ struct InnerTubeData {
                 + " oauth=\(OAuth.isLoggedIn)")
     }
 
+    private static func jsonContainsKey(
+        _ value: Any, _ key: String) -> Bool {
+        if let dict = value as? [String: Any] {
+            if dict[key] != nil { return true }
+            return dict.values.contains {
+                jsonContainsKey($0, key)
+            }
+        }
+        if let array = value as? [Any] {
+            return array.contains { jsonContainsKey($0, key) }
+        }
+        return false
+    }
+
     private func post(_ endpoint: String, body: [String: Any],
                       authenticated: Bool = false,
                       lightweight: Bool = false,
@@ -2602,7 +2616,7 @@ extension InnerTubeData {
         request.timeoutInterval = 5
         request.setValue(
             InnerTubeTransport.Profile.webData.userAgent,
-            forHTTPHeaderField: "User-Agent")
+            forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
         guard let (data, response) = try? await AppNetwork.session
@@ -3202,8 +3216,9 @@ extension InnerTubeData {
             authenticated: true,
             diagnosticLabel: "browse:\(browseID):tv",
             resultTTL: { json in
-                ITParse.feedVideos(in: json).videos.isEmpty
-                    ? 15 : 120
+                Self.jsonContainsKey(json, "videoRenderer")
+                    || Self.jsonContainsKey(json, "lockupViewModel")
+                    ? 120 : 15
             },
             cacheScope: "liked")
     }
@@ -3410,9 +3425,8 @@ extension InnerTubeData {
             forceRefresh: forceRefresh,
             diagnosticLabel: label,
             resultTTL: { json in
-                ITParse.playlists(
-                    in: json, includeGuideEntries: true)
-                    .isEmpty ? 15 : 600
+                Self.jsonContainsKey(json, "guideEntryRenderer")
+                    ? 600 : 15
             }) else {
             return ([], false, Self.playlistDiagnostic(
                 source: sourceName, label: label, itemCount: 0,
@@ -3479,9 +3493,10 @@ extension InnerTubeData {
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
                 resultTTL: { json in
-                    ITParse.playlists(
-                        in: json, genericScan: true)
-                        .isEmpty ? 15 : 120
+                    Self.jsonContainsKey(json, "playlistRenderer")
+                        || Self.jsonContainsKey(
+                            json, "lockupViewModel")
+                        ? 120 : 15
                 },
                 cacheScope: "myPlaylists")
         } catch {
@@ -3510,9 +3525,11 @@ extension InnerTubeData {
                     diagnosticLabel: label,
                     diagName: "browse:\(browseID):cont",
                     resultTTL: { json in
-                        ITParse.playlists(
-                            in: json, genericScan: true)
-                            .isEmpty ? 15 : 120
+                        Self.jsonContainsKey(
+                            json, "playlistRenderer")
+                            || Self.jsonContainsKey(
+                                json, "lockupViewModel")
+                            ? 120 : 15
                     },
                     cacheScope: "myPlaylists")
             } catch {
