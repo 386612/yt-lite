@@ -131,9 +131,6 @@ final class ImageCache {
         cache.totalCostLimit = Self.byteLimit
     }
 
-    /// デコード済み画像の概算メモリ量（設定画面の容量表示用）
-    private(set) var currentBytes = 0
-
     /// 画像取得失敗の診断記録用（30秒に1回へ間引く。
     /// 失敗はカード表示のたびに起き得るため）
     private static let diagLock = NSLock()
@@ -169,7 +166,6 @@ final class ImageCache {
     func clear() {
         lock.lock()
         generation += 1
-        currentBytes = 0
         failures = [:]
         lock.unlock()
         cache.removeAllObjects()
@@ -462,8 +458,6 @@ final class ImageCache {
                         forKey: key(url, size,
                                     cropsBlackBars: crops))
                 }
-                currentBytes = min(currentBytes + max(cost, 1),
-                                   Self.byteLimit)
             }
             lock.unlock()
             return image
@@ -964,6 +958,34 @@ final class AvatarStore: ObservableObject {
             }
         }
         if changed { schedulePersist() }
+    }
+
+    /// 取得済み動画一覧からアバターと動画→チャンネル対応を
+    /// 種付けする。ホーム・検索・登録フィード等、応答に
+    /// 既に含まれている情報を捨てずに流用するため
+    func seedFromVideos(_ videos: [VideoItem]) {
+        seed(videos.compactMap { video in
+            video.channelAvatarURL.map {
+                (channelID: video.channelID, avatarURL: $0)
+            }
+        })
+        seedVideoChannels(videos.compactMap { video in
+            video.channelID.isEmpty
+                ? nil
+                : (videoID: video.id,
+                   channelID: video.channelID,
+                   channelTitle: video.channelTitle)
+        })
+    }
+
+    /// 取得済みチャンネル一覧からアバターを種付けする
+    /// （登録チャンネル一覧・検索のチャンネル結果など）
+    func seedFromChannels(_ channels: [ChannelItem]) {
+        seed(channels.compactMap { channel in
+            channel.avatarURL.map {
+                (channelID: channel.id, avatarURL: $0)
+            }
+        })
     }
 
     /// カード用: channelIDが空なら動画IDから解決してアバターまで取る

@@ -153,6 +153,7 @@ struct SearchView: View {
                     .foregroundColor(YTColor.primaryText)
                     .font(.title3)
             }
+            .accessibilityLabel(L("戻る"))
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
@@ -200,6 +201,7 @@ struct SearchView: View {
                     .foregroundColor(voice.isRecording ? .red : YTColor.primaryText)
                     .font(.title3)
             }
+            .accessibilityLabel(L("音声検索"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -355,6 +357,7 @@ struct SearchView: View {
             let page = try await api.search(query: text, params: params)
             guard generation == searchGeneration else { return }
             results = page.videos
+            AvatarStore.shared.seedFromVideos(page.videos)
             continuation = page.continuation
         } catch {
             guard generation == searchGeneration else { return }
@@ -473,6 +476,7 @@ struct SearchView: View {
             guard generation == searchGeneration else { return }
             let known = Set(results.map(\.id))
             results += page.videos.filter { !known.contains($0.id) }
+            AvatarStore.shared.seedFromVideos(page.videos)
             continuation = page.continuation
         } else if generation == searchGeneration {
             continuation = nil

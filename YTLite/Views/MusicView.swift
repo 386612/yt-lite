@@ -1510,6 +1510,7 @@ private struct MusicViewContent: View {
                         .foregroundColor(.white)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L("検索"))
             }
             // 旧「YTLiteへ」の場所に歯車（設定）
             Button {
@@ -1523,6 +1524,7 @@ private struct MusicViewContent: View {
                     .foregroundColor(.white)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L("設定"))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -3306,6 +3308,8 @@ private struct MusicViewContent: View {
                     .font(.title2).foregroundColor(.white)
                     .frame(width: 40, height: 44)
             }
+            .accessibilityLabel(
+                L(player.isPlaying ? "一時停止" : "再生"))
             Button {
                 playNext(auto: false)
             } label: {
@@ -3313,6 +3317,7 @@ private struct MusicViewContent: View {
                     .font(.title3).foregroundColor(.white)
                     .frame(width: 40, height: 44)
             }
+            .accessibilityLabel(L("次の曲"))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -3525,11 +3530,13 @@ private struct MusicViewContent: View {
                         .foregroundColor(shuffleOn ? YTColor.red : .gray)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("シャッフル"))
                 Button { playPrevious() } label: {
                     Image(systemName: "backward.fill")
                         .font(.title).foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("前の曲"))
                 Button {
                     player.togglePlayPause()
                 } label: {
@@ -3543,11 +3550,14 @@ private struct MusicViewContent: View {
                     }
                     .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(
+                    L(player.isPlaying ? "一時停止" : "再生"))
                 Button { playNext(auto: false) } label: {
                     Image(systemName: "forward.fill")
                         .font(.title).foregroundColor(.white)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("次の曲"))
                 Button {
                     repeatMode = (repeatMode + 1) % 3
                 } label: {
@@ -3557,6 +3567,7 @@ private struct MusicViewContent: View {
                                          ? .gray : YTColor.red)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("リピート"))
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 22)
@@ -3576,6 +3587,7 @@ private struct MusicViewContent: View {
                                          ? YTColor.red : .gray)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("いいね"))
                 Button {
                     // アートワークレイヤーの挿入・取り外しを
                     // フェードで切り替える
@@ -3588,11 +3600,13 @@ private struct MusicViewContent: View {
                         .foregroundColor(showLyrics ? YTColor.red : .gray)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("歌詞"))
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
                         .frame(maxWidth: .infinity)
                 }
+                .accessibilityLabel(L("キュー"))
                 Menu {
                     ForEach([15, 30, 45, 60], id: \.self) { minutes in
                         Button(Lf("%@分", "\(minutes)")) { setSleepTimer(minutes) }
@@ -4813,7 +4827,7 @@ private struct MusicViewContent: View {
     private func reflectLikeChange(track: VideoItem, liked: Bool) {
         // クイックピック除外用の「いいねした曲」分も合わせる
         var likedTrackIDs =
-            ownPlaylistTrackIDs["FEmusic_liked_videos"] ?? []
+            ownPlaylistTrackIDs[MusicCacheStore.likedBrowseID] ?? []
         if liked {
             if !likedTrackIDs.contains(track.id) {
                 likedTrackIDs.insert(track.id, at: 0)
@@ -4821,7 +4835,7 @@ private struct MusicViewContent: View {
         } else {
             likedTrackIDs.removeAll { $0 == track.id }
         }
-        ownPlaylistTrackIDs["FEmusic_liked_videos"] = likedTrackIDs
+        ownPlaylistTrackIDs[MusicCacheStore.likedBrowseID] = likedTrackIDs
         persistOwnPlaylistTrackIDs()
         var shelves = libraryShelves
         if liked, !shelves.contains(
@@ -4865,7 +4879,7 @@ private struct MusicViewContent: View {
         }
         // いいねした曲の詳細一覧を開いたまま外した場合も消す
         if !liked, let browseID = openedList?.browseID,
-           browseID == "FEmusic_liked_videos"
+           browseID == MusicCacheStore.likedBrowseID
             || browseID == "VLLL" || browseID == "LL" {
             openedTracks.removeAll { $0.videoID == track.id }
         }
@@ -5102,7 +5116,7 @@ private struct MusicViewContent: View {
             Task {
                 let tracks: [MusicItem]
                 var likedComplete = false
-                if browseID == "FEmusic_liked_videos" {
+                if browseID == MusicCacheStore.likedBrowseID {
                     let result = await api.likedTracks()
                     tracks = result.items
                     likedComplete = result.complete
@@ -5114,7 +5128,7 @@ private struct MusicViewContent: View {
                                        tracks: tracks)
                 // 自分のプレイリスト／いいねした曲を開いた
                 // 時は、クイックピック除外用の曲IDも更新する
-                if browseID == "FEmusic_liked_videos" {
+                if browseID == MusicCacheStore.likedBrowseID {
                     recordOwnPlaylistTracks(
                         playlistID: browseID, tracks: tracks)
                     let ids = Set(tracks.compactMap { $0.videoID })
@@ -5183,7 +5197,7 @@ private struct MusicViewContent: View {
                                         tracks: [MusicItem]) {
         guard browseID.hasPrefix("VL") || browseID.hasPrefix("PL")
                 || browseID.hasPrefix("OLAK")
-                || browseID == "FEmusic_liked_videos" else { return }
+                || browseID == MusicCacheStore.likedBrowseID else { return }
         musicCache.registerPlaylist(
             id: browseID, title: title,
             trackIDs: tracks.compactMap { $0.videoID })
@@ -5733,7 +5747,7 @@ private struct MusicViewContent: View {
             // （いいねした曲分は残す）
             if !fetched.isEmpty {
                 let currentIDs = Set(fetched.map { $0.id })
-                    .union(["FEmusic_liked_videos"])
+                    .union([MusicCacheStore.likedBrowseID])
                 ownPlaylistTrackIDs =
                     ownPlaylistTrackIDs.filter {
                         currentIDs.contains($0.key)
@@ -5768,10 +5782,10 @@ private struct MusicViewContent: View {
         if let liked = libraryShelves.first(
             where: { $0.title == "いいねした曲" }) {
             registerPlaylistTracks(
-                browseID: "FEmusic_liked_videos",
+                browseID: MusicCacheStore.likedBrowseID,
                 title: "いいねした曲", tracks: liked.items)
             recordOwnPlaylistTracks(
-                playlistID: "FEmusic_liked_videos",
+                playlistID: MusicCacheStore.likedBrowseID,
                 tracks: liked.items)
             // ハート表示はローカル記録だけで決まっていた
             // ため、公式側でいいねした曲は空ハートになり、
@@ -6858,7 +6872,7 @@ struct MusicAPI {
     }
 
     func tracks(browseID: String) async -> [MusicItem] {
-        let isLiked = browseID == "FEmusic_liked_videos"
+        let isLiked = browseID == MusicCacheStore.likedBrowseID
         // いいねした曲はTVHTML5＋OAuth取得へ統一
         // 未ログイン
         // では出ない。一般詳細はWEB_REMIXゲスト固定で、
@@ -6933,7 +6947,7 @@ struct MusicAPI {
             return ([], false)
         }
         var lines: [String] = []
-        for browseID in ["VLLM", "FEmusic_liked_videos"] {
+        for browseID in ["VLLM", MusicCacheStore.likedBrowseID] {
             do {
                 let json = try await InnerTubeData()
                     .tvBrowse(browseID: browseID)
@@ -7376,7 +7390,7 @@ struct MusicAPI {
                       let id = browse["browseId"]
                           as? String,
                       id == "VLLM"
-                        || id == "FEmusic_liked_videos"
+                        || id == MusicCacheStore.likedBrowseID
                 else { return }
                 found = true
             }

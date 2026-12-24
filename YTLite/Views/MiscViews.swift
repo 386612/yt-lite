@@ -409,24 +409,16 @@ struct SubscriptionsView: View {
             }
             Spacer()
         } else {
-            VStack(spacing: 0) {
-                CollapsingHeader(state: headerState) {
-                    VStack(spacing: 0) {
-                        // 従来スクロール内だった時の上端・行間
-                        // （先頭アンカー1pt＋行間6pt）を保つ
-                        channelAvatarRow
-                            .padding(.top, 7)
-                            .padding(.bottom, 6)
-                        filterChipsRow
-                    }
-                }
+            ZStack(alignment: .top) {
             ScrollViewReader { proxy in
             ScrollView {
                 // アンカーはLazyVStackの外に置く。内側だと
                 // 画面外判定で位置更新が止まり、ヘッダーが
                 // 畳まなくなることがある
                 VStack(spacing: 0) {
-                CollapsingHeaderAnchor(state: headerState)
+                // ヘッダーを重ねるための余白
+                Color.clear
+                    .frame(height: headerState.height)
                     .id("subs-top")
                 LazyVStack(spacing: 6) {
                     if selectedFilter == "ライブ" && isLiveSweeping {
@@ -440,19 +432,17 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 8)
                     }
                     let filtered = filteredVideos
-                    // 位置は列挙で持つ（カード表示のたびに
-                    // 一覧を線形探索すると表示数×一覧長になる）
-                    ForEach(Array(filtered.enumerated()),
-                            id: \.element.id) { index, video in
+                    // 末尾判定はID集合で持つ（enumerated配列を
+                    // 再描画のたびに作り直さないため。絞り込み後の
+                    // 末尾で判定する点は従来通り）
+                    let tailIDs = Set(filtered.suffix(5).map(\.id))
+                    ForEach(filtered) { video in
                         VideoCardView(video: video,
                                       onVideoTap: { session.open(video) }) { channelID in
                             path.append(.channel(channelID))
                         }
                         .onAppear {
-                            // 絞り込み後の位置で判定する。絞り込み前だと
-                            // チャンネル選択時に該当動画が先頭付近に
-                            // あるだけで最下部でも読み込まれなかった
-                            if index >= filtered.count - 5 {
+                            if tailIDs.contains(video.id) {
                                 Task { await loadMore() }
                             }
                         }
@@ -529,6 +519,14 @@ struct SubscriptionsView: View {
                     }
                 }
             }
+            }
+            CollapsingHeader(state: headerState) {
+                VStack(spacing: 0) {
+                    channelAvatarRow
+                        .padding(.top, 7)
+                        .padding(.bottom, 6)
+                    filterChipsRow
+                }
             }
             }
         }
@@ -711,6 +709,7 @@ struct SubscriptionsView: View {
             FeedCache.save("subscriptions", page.videos,
                            scope: scope)
             continuation = page.continuation
+            avatarStore.seedFromVideos(page.videos)
             avatarStore.requestAll(feedChannels.map(\.id))
         } catch {
             if Auth.loginScope != scope {
@@ -730,6 +729,7 @@ struct SubscriptionsView: View {
             }
             allChannels = channels
             allChannelsLoaded = true
+            avatarStore.seedFromChannels(channels)
             // 選択中チャンネルが登録一覧に無ければ絞り込みを外す
             // （アイコンが消えたまま絞り込みだけ残らないように）
             if let selectedChannelID, !channels.isEmpty,
@@ -1089,6 +1089,7 @@ struct VideoListView: View {
         do {
             let page = try await fetch(nil, forceRefresh)
             videos = page.videos
+            AvatarStore.shared.seedFromVideos(page.videos)
             continuation = page.continuation
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
@@ -1103,6 +1104,7 @@ struct VideoListView: View {
         if let page = try? await fetch(token, false) {
             let known = Set(videos.map(\.id))
             videos += page.videos.filter { !known.contains($0.id) }
+            AvatarStore.shared.seedFromVideos(page.videos)
             continuation = page.continuation
         } else {
             continuation = nil

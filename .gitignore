@@ -13,3 +13,7 @@ Payload/
 *.provisionprofile
 credentials*.json
 *secret*.json
+*.pem
+*.key
+xcuserdata/
+.build/

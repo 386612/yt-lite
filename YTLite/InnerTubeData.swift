@@ -2906,7 +2906,7 @@ extension InnerTubeData {
         // Music「いいねした曲」全件キャッシュ（120秒）も
         // ここで消えるため、ハート直後の再訪で反映される
         Self.invalidateBrowse(
-            ["VLLL", "VLLM", "FEmusic_liked_videos"])
+            ["VLLL", "VLLM", MusicCacheStore.likedBrowseID])
         Self.invalidateEndpoint("guide")
         Self.bumpCacheGeneration("liked")
         Self.bumpCacheGeneration("playlist:LL")

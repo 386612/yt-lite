@@ -46,12 +46,6 @@ enum SponsorBlock {
     private static let successTTL: TimeInterval = 6 * 60 * 60
     private static let failureTTL: TimeInterval = 60
 
-    /// ストレージ管理用
-    static var cachedCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return cache.count
-    }
-
     static func clearCache() {
         lock.lock(); defer { lock.unlock() }
         cache.removeAll()

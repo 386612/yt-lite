@@ -1727,6 +1727,9 @@ private struct CreatorChannelPageView: View {
         if !ITParse.isValidChannelID(resolvedID),
            let info = await api.channelInfo(forVideo: videoID) {
             resolvedID = info.channelID
+            AvatarStore.shared.seedVideoChannels(
+                [(videoID: videoID, channelID: info.channelID,
+                  channelTitle: info.channelTitle)])
         }
         guard ITParse.isValidChannelID(resolvedID) else {
             loading = false
@@ -1762,6 +1765,10 @@ private struct CreatorChannelPageView: View {
             }
         }
         videos = enriched(shorts?.videos ?? [])
+        AvatarStore.shared.seedFromVideos(videos)
+        if let channel {
+            AvatarStore.shared.seedFromChannels([channel])
+        }
         continuation = shorts?.continuation
         loading = false
     }
@@ -1797,6 +1804,7 @@ private struct CreatorChannelPageView: View {
                 !known.contains($0.id)
             })
             videos += newItems
+            AvatarStore.shared.seedFromVideos(newItems)
             if showFeed {
                 // フィード表示中に増えた分は末尾へ足して
                 // そのままスクロールで続けられるようにする。

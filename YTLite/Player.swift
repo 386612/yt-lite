@@ -40,8 +40,6 @@ final class CaptionState: ObservableObject {
     @Published var text: String? = nil
 }
 
-typealias Player = PlayerController
-
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
 @MainActor
 final class PlayerController: ObservableObject {

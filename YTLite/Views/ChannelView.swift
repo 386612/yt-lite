@@ -54,11 +54,14 @@ struct ChannelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let channel {
-                channelHeader(channel)
+                ZStack(alignment: .topLeading) {
                 ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        CollapsingHeaderAnchor(state: headerState)
+                        // ヘッダーを重ねるための余白。スクロール時は
+                        // ヘッダーと一覧が同じ一枚として動く
+                        Color.clear
+                            .frame(height: headerState.height)
                             .id("channel-top")
                         tabContent
                     }
@@ -75,6 +78,8 @@ struct ChannelView: View {
                 .onChange(of: selectedTab) { _, _ in
                     proxy.scrollTo("channel-top", anchor: .top)
                 }
+                }
+                channelHeader(channel)
                 }
             } else if isLoading {
                 ProgressView().tint(YTColor.primaryText)
@@ -157,6 +162,7 @@ struct ChannelView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(L("戻る"))
     }
 
     /// プロフィール＋タブ行を一体のヘッダーとして畳む。

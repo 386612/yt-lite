@@ -219,8 +219,13 @@ enum Diag {
     /// 前置なしの本文（読み戻して再記録する経路用）。
     /// 未記録はnil
     static func body(_ key: String) -> String? {
-        flushPending()
-        let stored = UserDefaults.standard
+        // 未書き込み分があればそれが最新。読み戻しのために
+        // バッチ書き込みを即時化しない（連続記録のたびに
+        // UserDefaults書き込みが起きるのを防ぐ）
+        recordLock.lock()
+        let pendingText = pending[key]
+        recordLock.unlock()
+        let stored = pendingText ?? UserDefaults.standard
             .string(forKey: storageKey(key))
         guard let stored else { return nil }
         return stripPrefixes(stored)
@@ -232,9 +237,12 @@ enum Diag {
     /// 時刻だけ、違う分だけ版・認証形態を添える
     /// （現在状態スナップショットと重複するため）
     static func value(_ key: String) -> String {
-        // 未書き込み分を先に書き出してから読む
-        flushPending()
-        let stored = UserDefaults.standard
+        // 未書き込み分があればそれが最新（bodyと同じく
+        // バッチ書き込みを即時化しない）
+        recordLock.lock()
+        let pendingText = pending[key]
+        recordLock.unlock()
+        let stored = pendingText ?? UserDefaults.standard
             .string(forKey: storageKey(key))
         // DateFormatterはスレッド安全でないため
         // 記録と同じロックで直列化する

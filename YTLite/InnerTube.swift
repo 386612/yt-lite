@@ -1077,8 +1077,6 @@ enum InnerTube {
     /// ここは既存参照用の転送だけ残す
     private typealias Client = InnerTubeTransport.Profile
 
-    static var tvUserAgent: String { Client.tv.userAgent }
-
     // MARK: - visitorData（ゲスト専用）
 
     private static let visitorFetchLock = NSLock()

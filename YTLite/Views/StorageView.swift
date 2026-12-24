@@ -72,43 +72,73 @@ enum StorageScanner {
         return total
     }
 
+    /// 1回の走査で配下ファイルを分類して合計する。
+    /// 分類はルート直下のフォルダ名で行い、戻り値は
+    /// フォルダ名→容量（直下ファイルは空キー）
+    private static func classifiedSizes(
+        of root: URL?
+    ) -> [String: Int64] {
+        guard let root else { return [:] }
+        let keys: [URLResourceKey] = [.isRegularFileKey,
+                                      .totalFileAllocatedSizeKey,
+                                      .fileAllocatedSizeKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: keys) else {
+            return [:]
+        }
+        let rootPath = root.standardizedFileURL.path
+        var sizes: [String: Int64] = [:]
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            guard values?.isRegularFile == true else { continue }
+            let bytes = Int64(values?.totalFileAllocatedSize
+                              ?? values?.fileAllocatedSize
+                              ?? values?.fileSize ?? 0)
+            let path = file.standardizedFileURL.path
+            let relative = path.hasPrefix(rootPath + "/")
+                ? String(path.dropFirst(rootPath.count + 1))
+                : file.lastPathComponent
+            let top = relative.split(separator: "/").first
+                .map(String.init) ?? ""
+            sizes[top, default: 0] += bytes
+        }
+        return sizes
+    }
+
     static func scan() async -> StorageSnapshot {
         await Task.detached(priority: .utility) {
             var snapshot = StorageSnapshot()
+            // Documents／Library／Temporaryを各1回だけ走査し、
+            // 直下フォルダ名で振り分ける（以前は区分ごとに
+            // 走査し直していて、大きいキャッシュほど多重だった）
             let documents = documentsURL
-            let downloads = documents?
-                .appendingPathComponent("Downloads", isDirectory: true)
-            snapshot.downloads = size(of: downloads)
-            let musicCache = documents?
-                .appendingPathComponent("MusicCache", isDirectory: true)
-            snapshot.musicCache = size(of: musicCache)
-            snapshot.otherDocuments = max(size(of: documents)
-                                          - snapshot.downloads
-                                          - snapshot.musicCache, 0)
-            snapshot.caches = size(of: cachesURL)
-            snapshot.webKit = size(of: webKitURL)
-            snapshot.otherLibrary = max(size(of: libraryURL)
-                                        - snapshot.caches
-                                        - snapshot.webKit, 0)
-            snapshot.temporary = size(
+            let documentSizes = classifiedSizes(of: documents)
+            snapshot.downloads = documentSizes["Downloads"] ?? 0
+            snapshot.musicCache = documentSizes["MusicCache"] ?? 0
+            snapshot.otherDocuments = documentSizes
+                .filter { $0.key != "Downloads"
+                    && $0.key != "MusicCache" }
+                .values.reduce(0, +)
+            let librarySizes = classifiedSizes(of: libraryURL)
+            snapshot.webKit = librarySizes["WebKit"] ?? 0
+            snapshot.otherLibrary = librarySizes
+                .filter { $0.key != "Caches" && $0.key != "WebKit" }
+                .values.reduce(0, +)
+            let cacheSizes = classifiedSizes(of: cachesURL)
+            snapshot.caches = cacheSizes.values.reduce(0, +)
+            // Snapshotsはシステム管理（アプリスイッチャー用）で
+            // 削除できず（NSCocoaErrorDomain 513）、
+            // 個別削除の対象として出さない
+            snapshot.cacheEntries = cacheSizes
+                .filter { !$0.key.isEmpty
+                    && !systemManagedCacheEntries.contains($0.key)
+                    && $0.value > 0 }
+                .map { StorageSnapshot.CacheEntry(
+                    name: $0.key, bytes: $0.value) }
+                .sorted { $0.bytes > $1.bytes }
+            snapshot.temporary = classifiedSizes(
                 of: FileManager.default.temporaryDirectory)
-            if let cachesURL,
-               let names = try? FileManager.default
-                   .contentsOfDirectory(atPath: cachesURL.path) {
-                // Snapshotsはシステム管理（アプリスイッチャー用）で
-                // 削除できず（NSCocoaErrorDomain 513）、
-                // 個別削除の対象として出さない
-                snapshot.cacheEntries = names
-                    .filter { !systemManagedCacheEntries.contains($0) }
-                    .map { name in
-                        StorageSnapshot.CacheEntry(
-                            name: name,
-                            bytes: size(of: cachesURL
-                                .appendingPathComponent(name)))
-                    }
-                    .filter { $0.bytes > 0 }
-                    .sorted { $0.bytes > $1.bytes }
-            }
+                .values.reduce(0, +)
             if let documents {
                 snapshot.freeBytes = try? documents.resourceValues(
                     forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -414,6 +444,7 @@ private func deleteButton(disabled: Bool,
     }
     .buttonStyle(.borderless)
     .disabled(disabled)
+    .accessibilityLabel(L("削除"))
 }
 
 // MARK: - ストレージ管理画面

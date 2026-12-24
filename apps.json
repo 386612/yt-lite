@@ -21,7 +21,7 @@
           "localizedDescription": "通常動画除外・Music再生前発行待ち・プレイリスト続き取得・トークン共通化",
           "downloadURL": "https://github.com/386612/yt-lite/releases/download/ytlite-latest/YTLite.ipa",
           "size": 2626822,
-          "minOSVersion": "17.0"
+          "minOSVersion": "18.0"
         }
       ],
       "version": "0.4.0",

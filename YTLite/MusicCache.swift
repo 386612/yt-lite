@@ -136,7 +136,6 @@ final class MusicCacheStore: ObservableObject {
     private var membershipSeenAt: [String: Date] = [:]
     private static let membershipTTL: TimeInterval =
         180 * 24 * 3600
-    private var playlistTrackIDs: Set<String> = []
 
     /// 取得を1曲ずつ直列化する（再生中の帯域を取り合わない）
     private var downloadChain: Task<Void, Never>?
@@ -251,7 +250,6 @@ final class MusicCacheStore: ObservableObject {
             forKey: excludedKey) {
             cacheExcludedPlaylistIDs = Set(excluded)
         }
-        rebuildTrackIDSet()
         rebuildArtworkLookup()
         rebuildItemIndex()
         backfillDurations()
@@ -434,10 +432,6 @@ final class MusicCacheStore: ObservableObject {
         itemIndexByID[videoID] != nil
     }
 
-    func isPlaylistTrack(_ videoID: String) -> Bool {
-        playlistTrackIDs.contains(videoID)
-    }
-
     /// いいねした曲のbrowseID（除外指定のIDも兼ねる）
     nonisolated static let likedBrowseID = "FEmusic_liked_videos"
 
@@ -477,17 +471,6 @@ final class MusicCacheStore: ObservableObject {
         UserDefaults.standard.set(
             Array(cacheExcludedPlaylistIDs).sorted(),
             forKey: excludedKey)
-    }
-
-    /// 自動保存の対象か。再生元プレイリストが分かる場合は
-    /// 再生元で判定する（除外中なら保存せず、除外して
-    /// いなければ所属記録が無くても保存する）。再生元が
-    /// 不明・プレイリスト以外（クイックピック／検索／
-    /// アルバム等）は従来通り所属記録で判定する
-    func shouldAutoCache(videoID: String,
-                         sourceBrowseID: String?) -> Bool {
-        autoCacheSkipReason(videoID: videoID,
-                            sourceBrowseID: sourceBrowseID) == nil
     }
 
     /// 自動保存しない理由コード（対象ならnil）。予約診断で
@@ -705,7 +688,6 @@ final class MusicCacheStore: ObservableObject {
         let membershipChanged = memberships[id] != newMembership
         if membershipChanged {
             memberships[id] = newMembership
-            rebuildTrackIDSet()
         }
         // 確認時刻は1日単位でだけ更新し、開くたびの
         // 全件JSON保存を増やさない
@@ -751,10 +733,6 @@ final class MusicCacheStore: ObservableObject {
             persistMemberships()
         }
         if changed { persistItems() }
-    }
-
-    private func rebuildTrackIDSet() {
-        playlistTrackIDs = Set(memberships.values.flatMap { $0 })
     }
 
     private func titles(for videoID: String) -> [String] {
@@ -1039,7 +1017,7 @@ final class MusicCacheStore: ObservableObject {
             // 手動追加（autoSourceBrowseID=nilで呼ばれる
             // 経路）は除外指定より優先する。自動取得は
             // cacheIfEligibleが再生元（不明含む）を渡すため、
-            // ここでもshouldAutoCacheで再判定する
+            // ここでもautoCacheSkipReasonで再判定する
             guard let autoSourceBrowseID else { return nil }
             return autoCacheSkipReason(
                 videoID: video.id,
@@ -1781,7 +1759,6 @@ final class MusicCacheStore: ObservableObject {
         membershipSeenAt = membershipSeenAt.filter {
             kept[$0.key] != nil
         }
-        rebuildTrackIDSet()
         persistMemberships()
     }
 

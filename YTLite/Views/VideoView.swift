@@ -1133,6 +1133,10 @@ struct VideoView: View {
             channel = fetchedChannel
         }
         upNext = page.upNext
+        AvatarStore.shared.seedFromVideos(page.upNext)
+        if let fetchedChannel = page.channel {
+            AvatarStore.shared.seedFromChannels([fetchedChannel])
+        }
         detailLoading = false
         // 横全画面の上プル「その他の動画」欄用にセッションへ渡す
         if session.currentVideo?.id == video.id {
@@ -2053,6 +2057,7 @@ struct CommentsSheetView: View {
                                          ? YTColor.secondaryText : YTColor.primaryText)
                 }
                 .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || posting)
+                .accessibilityLabel(L("送信"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)

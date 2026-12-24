@@ -279,6 +279,7 @@ struct HomeView: View {
             }
             continuation = page.continuation
             continuationSource = page.continuationSource
+            AvatarStore.shared.seedFromVideos(page.videos)
             AvatarStore.shared.requestAll(
                 page.videos.filter { $0.channelAvatarURL == nil }.map(\.channelID))
         } catch {
@@ -317,6 +318,7 @@ struct HomeView: View {
             let known = Set(videos.map(\.id))
             let fresh = page.videos.filter { !known.contains($0.id) }
             videos += fresh
+            AvatarStore.shared.seedFromVideos(fresh)
             AvatarStore.shared.requestAll(
                 fresh.filter { $0.channelAvatarURL == nil }.map(\.channelID))
             // 新規0件かつ同じトークンなら無限ループ回避で止める
@@ -401,6 +403,7 @@ struct YTLogoSearchBar: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundColor(YTColor.primaryText)
             }
+            .accessibilityLabel(L("検索"))
         }
         .font(.title3)
         .padding(.horizontal, 14)

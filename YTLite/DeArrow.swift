@@ -23,8 +23,6 @@ final class DeArrowStore: ObservableObject {
     }
 
     @Published private(set) var entries: [String: Entry] = [:]
-    /// 取得中・キュー待ちの分だけ。完了で外れる
-    private var requested = Set<String>()
     /// 取得失敗の時刻。一定時間後に再試行できる
     /// （以前は試行済み固定で再起動まで再取得されなかった）
     private var failedAt: [String: Date] = [:]
@@ -85,7 +83,7 @@ final class DeArrowStore: ObservableObject {
         guard !Settings.dataSaverEnabled else { return }
         guard Settings.dearrowThumbnailEnabled
                 || Settings.dearrowTitleEnabled else { return }
-        guard videoID.count == 11, !requested.contains(videoID) else { return }
+        guard videoID.count == 11, !pending.contains(videoID) else { return }
         if let entry = entries[videoID],
            Date().timeIntervalSince(entry.fetchedAt) < Self.ttl {
             return
@@ -96,7 +94,6 @@ final class DeArrowStore: ObservableObject {
                < Self.failureRetryInterval {
             return
         }
-        requested.insert(videoID)
         pending.insert(videoID)
         queue.append(videoID)
         // 高速スクロールで溜まった古い待ちは捨てる（表示済みカード分の
@@ -118,7 +115,6 @@ final class DeArrowStore: ObservableObject {
             } else {
                 suppressedDropCount += 1
             }
-            requested.remove(dropped)
             pending.remove(dropped)
             let droppedWaiters = waiters.removeValue(forKey: dropped) ?? []
             for waiter in droppedWaiters {
@@ -154,7 +150,6 @@ final class DeArrowStore: ObservableObject {
                 // 新しい待ち手も起こさない（待ち手はclearAll
                 // 側で起こし済み）
                 if generation == startGeneration {
-                    requested.remove(videoID)
                     pending.remove(videoID)
                     if let entry {
                         failedAt.removeValue(forKey: videoID)
@@ -217,7 +212,6 @@ final class DeArrowStore: ObservableObject {
         persistTask?.cancel()
         generation += 1
         entries = [:]
-        requested = []
         failedAt = [:]
         queue = []
         pending = []
