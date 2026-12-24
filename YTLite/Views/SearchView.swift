@@ -30,6 +30,14 @@ struct SearchView: View {
     private let api = InnerTubeData()
     @State private var continuation: String?
     @State private var isLoadingMore = false
+    /// 検索世代。再検索・フィルタ適用・入力し直しで
+    /// 新しい状態になったら、古い応答で結果や
+    /// continuationを上書きしない
+    @State private var searchGeneration = 0
+    /// 表示中結果に対応するクエリとフィルタ。入力欄の
+    /// 現在値とは切り離し、追加読み込みで混ぜない
+    @State private var searchedQuery = ""
+    @State private var searchedParams: String?
     @State private var suggestionTask: Task<Void, Never>?
     @StateObject private var voice = VoiceSearchController()
     @State private var showFilters = false
@@ -154,10 +162,17 @@ struct SearchView: View {
                     }
                 if !query.isEmpty {
                     Button {
+                        // 進行中の検索結果が後から戻らないよう
+                        // 世代を進めて無効化する
+                        searchGeneration += 1
                         query = ""
                         suggestions = []
                         hasSearched = false
                         results = []
+                        continuation = nil
+                        isLoading = false
+                        isLoadingMore = false
+                        errorMessage = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(YTColor.secondaryText)
@@ -287,6 +302,19 @@ struct SearchView: View {
     private func scheduleSuggestions(for text: String) {
         suggestionTask?.cancel()
         let trimmed = text.trimmingCharacters(in: .whitespaces)
+        // 表示中結果と違う入力になったら、進行中の検索／
+        // 追加読み込みを無効化する。候補タップ等で検索
+        // クエリそのものが入った場合は無効化しない
+        if trimmed != searchedQuery {
+            searchGeneration += 1
+            continuation = nil
+            isLoading = false
+            isLoadingMore = false
+        } else if hasSearched || isLoading {
+            // 候補タップ・音声検索で検索クエリが入った分。
+            // 結果表示を候補表示へ戻さない
+            return
+        }
         guard !trimmed.isEmpty else {
             suggestions = []
             return
@@ -304,21 +332,32 @@ struct SearchView: View {
     private func runSearch(_ rawQuery: String) async {
         let text = rawQuery.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
+        searchGeneration += 1
+        let generation = searchGeneration
+        // 開始時点のクエリとフィルタで固定する
+        let params = filterParams
+        searchedQuery = text
+        searchedParams = params
         fieldFocused = false
         Settings.addSearchHistory(text)
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
         hasSearched = true
         continuation = nil
         do {
-            let page = try await api.search(query: text, params: filterParams)
+            let page = try await api.search(query: text, params: params)
+            guard generation == searchGeneration else { return }
             results = page.videos
             continuation = page.continuation
         } catch {
+            guard generation == searchGeneration else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        isLoading = false
+        if generation == searchGeneration {
+            isLoading = false
+        }
     }
 
     private var filterSheet: some View {
@@ -411,15 +450,26 @@ struct SearchView: View {
 
     private func loadMore() async {
         guard let token = continuation, !isLoadingMore, !isLoading else { return }
+        // 入力欄の現在値ではなく、表示中結果のクエリと
+        // フィルタで続きを取る。途中で再検索や入力し直しが
+        // 起きたら結果を捨てる
+        let generation = searchGeneration
+        let text = searchedQuery
+        let params = searchedParams
         isLoadingMore = true
-        if let page = try? await api.search(query: query, params: filterParams,
+        defer {
+            if generation == searchGeneration {
+                isLoadingMore = false
+            }
+        }
+        if let page = try? await api.search(query: text, params: params,
                                             continuation: token) {
+            guard generation == searchGeneration else { return }
             let known = Set(results.map(\.id))
             results += page.videos.filter { !known.contains($0.id) }
             continuation = page.continuation
-        } else {
+        } else if generation == searchGeneration {
             continuation = nil
         }
-        isLoadingMore = false
     }
 }

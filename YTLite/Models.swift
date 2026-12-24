@@ -1071,31 +1071,83 @@ struct Chapter: Identifiable, Hashable {
 }
 
 
-/// フィード先頭ページの永続キャッシュ（起動直後に前回分を即表示し、裏で更新する）
+/// フィード先頭ページの永続キャッシュ（起動直後に前回分を即表示し、裏で更新する）。
+/// ホームも登録フィードもアカウント依存のため、保存キーを
+/// ログイン状態（Auth.loginScope）で分ける。ログアウト／
+/// アカウント切替後に前アカウントの内容を初期表示しない。
+/// あわせて保存時刻を持ち、古すぎる分は即表示に使わない
 enum FeedCache {
+    /// 即表示に使う上限。これより古い分は裏更新を待つ
+    private static let ttl: TimeInterval = 24 * 60 * 60
+
+    private struct Entry: Codable {
+        var savedAt: Date
+        var videos: [VideoItem]
+    }
+
+    private static func storageKey(_ key: String,
+                                   scope: String = Auth.loginScope)
+        -> String {
+        "ytlite.feedCache.\(key).\(scope)"
+    }
+
     /// 広告混入分（チャンネル名が区切り文字だけ）を既存キャッシュからも落とす
     private static func isAdLike(_ video: VideoItem) -> Bool {
         let name = video.channelTitle.trimmingCharacters(in: .whitespaces)
         return !name.isEmpty && name.allSatisfy { ".•・·-|/".contains($0) }
     }
 
-    static func load(_ key: String) -> [VideoItem] {
-        guard let data = UserDefaults.standard.data(forKey: "ytlite.feedCache.\(key)"),
-              let videos = try? JSONDecoder().decode([VideoItem].self, from: data)
-        else { return [] }
-        return videos.filter { !isAdLike($0) }
-    }
-
-    static func clear() {
-        for key in ["home", "subscriptions"] {
-            UserDefaults.standard.removeObject(forKey: "ytlite.feedCache.\(key)")
+    /// 現在のアカウント以外のキーを掃除する。ログアウトした
+    /// アカウントや、refresh token更新で変わった旧scopeの
+    /// フィードを端末内に残し続けないため
+    private static func purgeOtherScopes() {
+        let current = Set([
+            storageKey("home"), storageKey("subscriptions"),
+        ])
+        for key in UserDefaults.standard
+            .dictionaryRepresentation().keys
+        where key.hasPrefix("ytlite.feedCache.")
+            && !current.contains(key) {
+            UserDefaults.standard.removeObject(forKey: key)
         }
     }
 
-    static func save(_ key: String, _ videos: [VideoItem]) {
+    static func load(_ key: String) -> [VideoItem] {
+        // アカウント分離前の固定キー分も含め、現在以外は消す
+        purgeOtherScopes()
+        guard let data = UserDefaults.standard.data(
+                forKey: storageKey(key)),
+              let entry = try? JSONDecoder().decode(
+                Entry.self, from: data)
+        else { return [] }
+        guard Date().timeIntervalSince(entry.savedAt) < ttl else {
+            UserDefaults.standard.removeObject(
+                forKey: storageKey(key))
+            return []
+        }
+        return entry.videos.filter { !isAdLike($0) }
+    }
+
+    static func clear() {
+        // アカウント分離後のキーも含め、フィードキャッシュを
+        // 全て消す（ストレージ管理からの削除用）
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+        where key.hasPrefix("ytlite.feedCache.") {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// scopeは取得開始時点のログイン状態を渡す。取得中に
+    /// アカウントが切り替わっても、旧アカウントの結果を
+    /// 新アカウントのキーへ保存しないため
+    static func save(_ key: String, _ videos: [VideoItem],
+                     scope: String = Auth.loginScope) {
+        purgeOtherScopes()
         let head = Array(videos.filter { !isAdLike($0) }.prefix(20))
-        if let data = try? JSONEncoder().encode(head) {
-            UserDefaults.standard.set(data, forKey: "ytlite.feedCache.\(key)")
+        let entry = Entry(savedAt: Date(), videos: head)
+        if let data = try? JSONEncoder().encode(entry) {
+            UserDefaults.standard.set(
+                data, forKey: storageKey(key, scope: scope))
         }
     }
 }

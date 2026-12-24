@@ -762,6 +762,9 @@ struct SubscriptionsView: View {
     }
 
     private func load(forceRefresh: Bool = false) async {
+        // 取得中にアカウントが切り替わっても、旧アカウントの
+        // 登録フィードを新アカウントのキャッシュへ保存しない
+        let scope = Auth.loginScope
         isLoading = true
         errorMessage = nil
         continuation = nil
@@ -779,18 +782,38 @@ struct SubscriptionsView: View {
         do {
             let page = try await api.subscriptions(
                 forceRefresh: forceRefresh)
+            // 取得中にアカウントが切り替わっていたら、通信は
+            // 新アカウントで送られた可能性もあるため、表示も
+            // 保存もせずに現在の状態で取り直す
+            guard Auth.loginScope == scope else {
+                channelsTask.cancel()
+                await load(forceRefresh: forceRefresh)
+                return
+            }
             feedLoaded = true
             withAnimation(.easeOut(duration: 0.3)) {
                 videos = page.videos
             }
-            FeedCache.save("subscriptions", page.videos)
+            FeedCache.save("subscriptions", page.videos,
+                           scope: scope)
             continuation = page.continuation
             avatarStore.requestAll(feedChannels.map(\.id))
         } catch {
+            if Auth.loginScope != scope {
+                channelsTask.cancel()
+                await load(forceRefresh: forceRefresh)
+                return
+            }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
         if let channels = await channelsTask.value {
+            // 登録一覧の取得中に切り替わっていた場合も、
+            // 旧アカウントの一覧を表示へ反映しない
+            guard Auth.loginScope == scope else {
+                await load(forceRefresh: forceRefresh)
+                return
+            }
             allChannels = channels
             allChannelsLoaded = true
             // 選択中チャンネルが登録一覧に無ければ絞り込みを外す

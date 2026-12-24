@@ -51,8 +51,25 @@ enum OAuth {
         !Settings.oauthRefreshToken.isEmpty
     }
 
+    /// ログイン世代。ログアウトのたびに進め、通信中だった
+    /// ログイン／トークン更新が、完了時に古いトークンを
+    /// 保存してログイン状態を復活させないようにする。
+    /// refreshLockで守る（保存側も同じロック内で確認する）
+    private static var loginGeneration = 0
+
+    private static func currentLoginGeneration() -> Int {
+        refreshLock.withLock { loginGeneration }
+    }
+
     static func logout() {
-        Settings.clearOAuthTokens()
+        refreshLock.withLock {
+            loginGeneration += 1
+            refreshTask?.cancel()
+            refreshTask = nil
+            // 世代確認と保存を同じロックで直列化している
+            // ため、ここで消せば後から保存されることはない
+            Settings.clearOAuthTokens()
+        }
         Diag.record(Diag.auth, "OAuthログアウト")
     }
 
@@ -83,6 +100,9 @@ enum OAuth {
     /// ユーザーがコード入力を終えるまでポーリングし、成功したら
     /// トークンを保存して戻る。Task キャンセルで中断できる。
     static func pollForToken(_ code: DeviceCode) async throws {
+        // 開始後にログアウト／アカウント切替が起きたら、
+        // このログイン結果は保存しない
+        let generation = currentLoginGeneration()
         var interval = max(code.interval, 1)
         let deadline = Date().addingTimeInterval(TimeInterval(code.expiresIn))
         while Date() < deadline {
@@ -110,9 +130,22 @@ enum OAuth {
                 }
                 throw error
             }
-            if status == 200, storeTokens(from: json) {
-                Diag.record(Diag.auth, "OAuthログイン成功")
-                return
+            if status == 200 {
+                try Task.checkCancellation()
+                if storeTokens(
+                    from: json, expectedGeneration: generation) != nil {
+                    Diag.record(Diag.auth, "OAuthログイン成功")
+                    return
+                }
+                // 世代が進んでいた（ログアウト／切替）場合は
+                // 保存せずに中断する。トークンが入っていない
+                // 応答は従来通り下のerror判定へ回す
+                if generation != currentLoginGeneration() {
+                    Diag.record(
+                        Diag.auth,
+                        "OAuthログイン中止: ログアウト／切替後")
+                    throw CancellationError()
+                }
             }
             switch json["error"] as? String {
             case "authorization_pending":
@@ -206,6 +239,9 @@ enum OAuth {
     private static func performRefresh() async -> String? {
         let refresh = Settings.oauthRefreshToken
         guard !refresh.isEmpty else { return nil }
+        // 通信中にログアウト／アカウント切替が起きたら、
+        // 開始時点のrefresh tokenで得た結果を保存しない
+        let generation = currentLoginGeneration()
         do {
             let (json, status) = try await postFormRaw(
                 url: "https://oauth2.googleapis.com/token",
@@ -215,7 +251,9 @@ enum OAuth {
                     "refresh_token": refresh,
                     "grant_type": "refresh_token",
                 ])
-            if status == 200, storeTokens(from: json) {
+            if status == 200, let token = storeTokens(
+                from: json, expectedGeneration: generation,
+                expectedRefreshToken: refresh) {
                 lastRefreshError = nil
                 let remainMinutes = Int(
                     Settings.oauthTokenExpiry
@@ -224,7 +262,19 @@ enum OAuth {
                     Diag.auth,
                     "OAuth更新成功（トークン残り約"
                         + "\(remainMinutes)分）")
-                return Settings.oauthAccessToken
+                // 保存後に読み直すと、直後の切替で別アカウントの
+                // トークンを返し得るため、保存した値をそのまま返す
+                return token
+            }
+            // ログアウト／切替後の結果は、失敗理由の記録や
+            // invalid_grantでの破棄も含め、現在のログイン
+            // 状態へ反映しない
+            guard generation == currentLoginGeneration(),
+                  Settings.oauthRefreshToken == refresh else {
+                Diag.record(
+                    Diag.auth,
+                    "OAuth更新中止: ログアウト／切替後")
+                return nil
             }
             // HTTP 200でもトークンが入っていなければ
             // 形式違いとして区別する
@@ -232,13 +282,23 @@ enum OAuth {
                 ? "HTTP200だがトークン無し"
                 : ((json["error"] as? String) ?? "HTTP \(status)")
             lastRefreshError = code
-            // refresh token が無効化されていたらログイン状態を破棄する
+            // refresh token が無効化されていたらログイン状態を破棄する。
+            // 照合と破棄は同じロック内で行い、間に挟まった
+            // 再ログインのトークンを消さない
             if code == "invalid_grant" {
-                Settings.clearOAuthTokens()
+                let cleared = refreshLock.withLock { () -> Bool in
+                    guard loginGeneration == generation,
+                          Settings.oauthRefreshToken == refresh
+                    else { return false }
+                    Settings.clearOAuthTokens()
+                    return true
+                }
                 Diag.record(
                     Diag.auth,
                     "OAuth更新失敗: invalid_grant"
-                        + " (HTTP \(status)) ログイン状態を破棄")
+                        + " (HTTP \(status))"
+                        + (cleared ? " ログイン状態を破棄"
+                           : " 切替後のため破棄しない"))
             } else {
                 Diag.record(
                     Diag.auth,
@@ -246,6 +306,12 @@ enum OAuth {
             }
             return nil
         } catch {
+            // ログアウトでキャンセルされた分は失敗として
+            // 記録しない
+            guard generation == currentLoginGeneration(),
+                  Settings.oauthRefreshToken == refresh else {
+                return nil
+            }
             lastRefreshError = error.localizedDescription
             Diag.record(
                 Diag.auth,
@@ -258,18 +324,33 @@ enum OAuth {
 
     /// トークンレスポンスを保存する。refresh_token が含まれない
     /// （更新時の通常応答）場合は既存のものを保持する。
+    /// 世代確認と保存はrefreshLock内で行い、ログアウト
+    /// （世代加算＋破棄）との間で保存が割り込まないようにする
+    /// 保存できたら保存したaccess tokenを返す
     @discardableResult
-    private static func storeTokens(from json: [String: Any]) -> Bool {
+    private static func storeTokens(
+        from json: [String: Any],
+        expectedGeneration: Int,
+        expectedRefreshToken: String? = nil) -> String? {
         guard let access = json["access_token"] as? String, !access.isEmpty else {
-            return false
+            return nil
         }
-        Settings.oauthAccessToken = access
-        if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
-            Settings.oauthRefreshToken = refresh
+        return refreshLock.withLock {
+            guard loginGeneration == expectedGeneration else {
+                return nil
+            }
+            if let expectedRefreshToken,
+               Settings.oauthRefreshToken != expectedRefreshToken {
+                return nil
+            }
+            Settings.oauthAccessToken = access
+            if let refresh = json["refresh_token"] as? String, !refresh.isEmpty {
+                Settings.oauthRefreshToken = refresh
+            }
+            let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
+            Settings.oauthTokenExpiry = Date().addingTimeInterval(expiresIn)
+            return access
         }
-        let expiresIn = (json["expires_in"] as? NSNumber)?.doubleValue ?? 3600
-        Settings.oauthTokenExpiry = Date().addingTimeInterval(expiresIn)
-        return true
     }
 
     private static func postForm(url: String,

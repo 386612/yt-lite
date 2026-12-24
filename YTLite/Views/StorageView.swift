@@ -1210,8 +1210,11 @@ private enum AppDataKind: CaseIterable {
     var keys: [String] {
         switch self {
         case .feed:
-            return ["ytlite.feedCache.home",
-                    "ytlite.feedCache.subscriptions"]
+            // アカウント分離後はキーがログイン状態ごとに
+            // 増えるため、接頭辞で全て拾う
+            return UserDefaults.standard
+                .dictionaryRepresentation().keys
+                .filter { $0.hasPrefix("ytlite.feedCache.") }
         case .avatar:
             return ["ytlite.avatarURLs",
                     "ytlite.videoChannelIDs",

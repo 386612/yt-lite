@@ -373,12 +373,25 @@ struct ChannelView: View {
             }
         } else if selectedTab == .shorts {
             if videos.isEmpty {
-                emptyText(L("ショートがありません"))
+                if continuation == nil {
+                    emptyText(L("ショートがありません"))
+                } else {
+                    // 初回ページに項目が無く続きだけある形。
+                    // 空表示で止めず続きを取りに行く
+                    // （再生リストタブと同じ扱い）
+                    ProgressView().tint(YTColor.primaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                        .onAppear {
+                            Task { await loadMore() }
+                        }
+                }
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4),
                                          count: 3),
                           spacing: 4) {
-                    ForEach(videos) { short in
+                    ForEach(Array(videos.enumerated()),
+                            id: \.element.id) { index, short in
                         ZStack(alignment: .bottomLeading) {
                             Rectangle()
                                 .fill(YTColor.placeholder)
@@ -398,11 +411,24 @@ struct ChannelView: View {
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { session.open(short) }
+                        .onAppear {
+                            // 末尾2行以内で続きを先読みする
+                            // （他タブと違い追加読み込みが
+                            // 発火していなかった）
+                            if index >= videos.count - 6 {
+                                Task { await loadMore() }
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 12)
-                .padding(.bottom, 8 + tabBarBottomInset)
+                if isLoadingMore {
+                    ProgressView().tint(YTColor.primaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                Color.clear.frame(height: 8 + tabBarBottomInset)
             }
         } else {
             if videos.isEmpty {

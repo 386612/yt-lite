@@ -20,6 +20,10 @@ struct HomeView: View {
     @State private var continuation: String?
     @State private var continuationSource: String?
     @State private var isLoadingMore = false
+    /// 取得世代。チップ切替・プル更新で新しい取得が
+    /// 始まったら、古い応答で一覧やcontinuation、
+    /// FeedCache保存先を上書きしない
+    @State private var loadGeneration = 0
     var scrollTopSignal: Int = 0
 
     /// チップ名 -> 検索クエリ（nil はホームフィード、"live" はライブ絞り込み検索）
@@ -218,14 +222,32 @@ struct HomeView: View {
 
     private func load(forceReplace: Bool = false,
                       forceRefresh: Bool = false) async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        // 完了時点のselectedChipで判定すると、切替前の
+        // 結果を別チップのものとして保存・表示してしまう
+        // ため、開始時点のチップで固定する
+        let chip = selectedChip
+        let scope = Auth.loginScope
+        isLoadingMore = false
         if videos.isEmpty { isLoading = true }
         errorMessage = nil
         continuation = nil
         continuationSource = nil
         do {
-            let page = try await fetchPage(continuation: nil,
+            let page = try await fetchPage(chip: chip,
+                                           continuation: nil,
+                                           source: nil,
                                            forceRefresh: forceRefresh)
-            if forceReplace || videos.isEmpty || selectedChip != "すべて" {
+            guard generation == loadGeneration else { return }
+            // 取得中にアカウントが切り替わっていたら、通信は
+            // 新アカウントで送られた可能性もあるため、表示も
+            // 保存もせずに現在の状態で取り直す
+            guard Auth.loginScope == scope else {
+                await load(forceReplace: true)
+                return
+            }
+            if forceReplace || videos.isEmpty || chip != "すべて" {
                 withAnimation(.easeOut(duration: 0.3)) {
                     videos = page.videos
                 }
@@ -242,24 +264,46 @@ struct HomeView: View {
                 let known = Set(videos.map(\.id))
                 videos += page.videos.filter { !known.contains($0.id) }
             }
-            if selectedChip == "すべて" {
-                FeedCache.save("home", page.videos)
+            if chip == "すべて" {
+                FeedCache.save("home", page.videos, scope: scope)
             }
             continuation = page.continuation
             continuationSource = page.continuationSource
             AvatarStore.shared.requestAll(
                 page.videos.filter { $0.channelAvatarURL == nil }.map(\.channelID))
         } catch {
+            guard generation == loadGeneration else { return }
+            if Auth.loginScope != scope {
+                await load(forceReplace: true)
+                return
+            }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        isLoading = false
+        // 新しい取得が始まっていたら、読み込み表示は
+        // そちらが所有する
+        if generation == loadGeneration {
+            isLoading = false
+        }
     }
 
     private func loadMore() async {
         guard let token = continuation, !isLoadingMore, !isLoading else { return }
+        // 開始時点の世代・チップ・取得元で固定し、途中で
+        // チップ切替やプル更新が起きたら結果を捨てる
+        let generation = loadGeneration
+        let chip = selectedChip
+        let source = continuationSource
         isLoadingMore = true
-        if let page = try? await fetchPage(continuation: token) {
+        defer {
+            if generation == loadGeneration {
+                isLoadingMore = false
+            }
+        }
+        if let page = try? await fetchPage(chip: chip,
+                                           continuation: token,
+                                           source: source) {
+            guard generation == loadGeneration else { return }
             let known = Set(videos.map(\.id))
             let fresh = page.videos.filter { !known.contains($0.id) }
             videos += fresh
@@ -274,12 +318,13 @@ struct HomeView: View {
             }
         }
         // 失敗時はトークンを保持（次回スクロールで再試行できる）
-        isLoadingMore = false
     }
 
-    private func fetchPage(continuation: String?,
+    private func fetchPage(chip: String,
+                           continuation: String?,
+                           source: String?,
                            forceRefresh: Bool = false) async throws -> FeedPage {
-        let query = chips.first { $0.name == selectedChip }?.query ?? nil
+        let query = chips.first { $0.name == chip }?.query ?? nil
         if let query {
             if query == "live" {
                 // ライブ絞り込みフィルタ
@@ -292,7 +337,7 @@ struct HomeView: View {
                                         forceRefresh: forceRefresh)
         }
         // 検索フォールバックのトークンは search エンドポイントで使う
-        if let continuation, let source = continuationSource,
+        if let continuation, let source,
            source.hasPrefix("search:") {
             return try await api.search(
                 query: String(source.dropFirst("search:".count)),
@@ -300,7 +345,7 @@ struct HomeView: View {
                 forceRefresh: forceRefresh)
         }
         return try await api.home(continuation: continuation,
-                                  source: continuationSource,
+                                  source: source,
                                   forceRefresh: forceRefresh)
     }
 }

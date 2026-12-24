@@ -310,6 +310,10 @@ enum InnerTube {
     private static let cooldownKey = "ytlite.playerCooldownUntil"
     private static let cooldownStreakKey = "ytlite.playerCooldownStreak"
     private static let cooldownMinutes = 30
+    /// 開始・解除を直列化する。同時にbot判定を受けた
+    /// 並行解決がstreakを二重加算したり、並行する成功が
+    /// 開始直後のクールダウンを消したりしないため
+    private static let cooldownLock = NSLock()
 
     /// bot判定が続くほどクールダウンを伸ばす（30分→1時間→2時間…上限6時間）。
     /// フラグ中に叩き続けると解除が遠のくため。
@@ -328,20 +332,33 @@ enum InnerTube {
 
     @discardableResult
     private static func startCooldown() -> Int {
-        let minutes = nextCooldownMinutes
-        UserDefaults.standard.set(
-            Date().addingTimeInterval(Double(minutes) * 60)
-                .timeIntervalSince1970,
-            forKey: cooldownKey)
-        UserDefaults.standard.set(
-            UserDefaults.standard.integer(forKey: cooldownStreakKey) + 1,
-            forKey: cooldownStreakKey)
-        return minutes
+        cooldownLock.withLock {
+            // 並行していた解決が順にbot判定を受けても、既に
+            // クールダウン中なら延長もstreak加算もしない。
+            // 1回のフラグで上限まで伸びるのを防ぐ
+            let remaining = cooldownRemainingMinutes
+            if remaining > 0 { return remaining }
+            let minutes = nextCooldownMinutes
+            UserDefaults.standard.set(
+                Date().addingTimeInterval(Double(minutes) * 60)
+                    .timeIntervalSince1970,
+                forKey: cooldownKey)
+            UserDefaults.standard.set(
+                UserDefaults.standard.integer(forKey: cooldownStreakKey) + 1,
+                forKey: cooldownStreakKey)
+            return minutes
+        }
     }
 
     private static func clearCooldown() {
-        UserDefaults.standard.removeObject(forKey: cooldownKey)
-        UserDefaults.standard.removeObject(forKey: cooldownStreakKey)
+        cooldownLock.withLock {
+            // クールダウン開始前に送信していた解決が後から
+            // 成功しても、進行中のクールダウンは消さない。
+            // 期限切れ後の成功でstreakを消す従来挙動は維持
+            guard cooldownRemainingMinutes == 0 else { return }
+            UserDefaults.standard.removeObject(forKey: cooldownKey)
+            UserDefaults.standard.removeObject(forKey: cooldownStreakKey)
+        }
     }
 
     // MARK: - playerリクエストのレート制限
@@ -1687,6 +1704,19 @@ enum InnerTube {
             }
         }
         try Task.checkCancellation()
+        // 解決開始時の確認だけでは、レート制限ゲートや
+        // トークン更新を待つ間に始まったクールダウンを
+        // すり抜けて送信してしまう。送信直前に再確認し、
+        // クールダウン中なら送らずにbot判定として返す
+        // （呼び出し側の固定停止・診断にそのまま乗る）
+        let cooldown = cooldownRemainingMinutes
+        if cooldown > 0 {
+            diag.playability = "LOGIN_REQUIRED"
+            diag.detail = "bot判定のためクールダウン中"
+                + "（あと約\(cooldown)分）"
+            throw AttemptFailure(
+                diag: diag, resolveError: .noStream)
+        }
         let response: URLResponse
         let json: [String: Any]?
         do {
