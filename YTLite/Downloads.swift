@@ -439,7 +439,7 @@ final class DownloadManager: ObservableObject {
         _ candidate: InnerTube.StreamCandidate,
         to destination: URL,
         expectedDuration: Double?,
-        isCurrent: () -> Bool)
+        isCurrent: @escaping () -> Bool)
         async -> (ok: Bool, status: Int?, detail: String) {
         let result = await GoogleVideoFetcher.fetch(
             candidate, to: destination,
