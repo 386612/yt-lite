@@ -134,6 +134,19 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    /// googlevideo候補URLの失効時刻（expire=）を過ぎて
+    /// いる／間近か
+    nonisolated static func isExpiredCandidateURL(
+        _ url: URL) -> Bool {
+        guard let components = URLComponents(
+                  url: url, resolvingAgainstBaseURL: false),
+              let expireText = components.queryItems?
+                  .first(where: { $0.name == "expire" })?.value,
+              let expire = TimeInterval(expireText)
+        else { return false }
+        return expire < Date().timeIntervalSince1970 + 60
+    }
+
     private func isCurrent(videoID: String,
                            generation: Int,
                            itemGeneration: Int) -> Bool {
