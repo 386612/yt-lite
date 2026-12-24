@@ -465,6 +465,9 @@ private struct ShortPageView: View {
     /// 左スワイプでクリエイターのチャンネルページを開く
     /// （channelID, チャンネル名, アバターURL）。表示は親が持つ
     var onOpenCreator: (String, String, URL?) -> Void = { _, _, _ in }
+    /// 別ページ内フィード用。指定時は左スワイプで開かず、
+    /// 右スワイプでグリッドへ戻る（公式方式）
+    var onSwipeRight: (() -> Void)? = nil
     /// コメントパネルの開閉を親へ伝える（開いている間は
     /// 親のページングスクロールを止めてもらう）
     var onCommentsChange: (Bool) -> Void = { _ in }
@@ -555,19 +558,28 @@ private struct ShortPageView: View {
                              ? .top : .all)
             // 左スワイプでクリエイターのチャンネルページへ
             // （右からスライドする別ページ、公式方式）。
+            // 別ページ内フィードでは逆に右スワイプでグリッドへ戻る。
             // 背景（映像面）だけに付け、下部操作・レール・シークバーの
             // 横ドラッグとは競合させない。縦ページ送りとは同時認識し、
-            // 横優勢の時だけ開く
+            // 横優勢の時だけ反応する
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24)
                     .onEnded { value in
                         guard isCurrent, !showComments,
-                              value.translation.width < -70,
                               abs(value.translation.width)
                                 > abs(value.translation.height) * 1.5
                         else { return }
-                        onOpenCreator(resolvedChannelID, channelTitle,
-                                      channelAvatarURL)
+                        if let onSwipeRight {
+                            guard value.translation.width > 70
+                            else { return }
+                            onSwipeRight()
+                        } else {
+                            guard value.translation.width < -70
+                            else { return }
+                            onOpenCreator(resolvedChannelID,
+                                          channelTitle,
+                                          channelAvatarURL)
+                        }
                     }
             )
             // 最初の読み込みではサムネイルのまま繋ぎ、くるくるは
@@ -1238,7 +1250,7 @@ private struct CreatorPageRequest {
 /// チャンネル登録・並び替えチップ・ショートグリッド（説明行は出さない）。
 /// グリッドで選ぶと別ページの中で完結するフィード再生になり
 /// （元のフィードと同じUI・並び替え順に縦スクロールで順番に再生）、
-/// 左スワイプでこのチャンネルページ（グリッド）へ戻る（公式方式）
+/// 右スワイプでこのチャンネルページ（グリッド）へ戻る（公式方式）
 private struct CreatorChannelPageView: View {
     let videoID: String
     var channelID: String
@@ -1346,7 +1358,7 @@ private struct CreatorChannelPageView: View {
             .padding(.top, 4)
 
             // 別ページ内フィード。グリッドで選ぶと右から重なり、
-            // 左スワイプでグリッドへ戻る（公式方式）
+            // 右スワイプでグリッドへ戻る（公式方式）
             if showFeed {
                 feedView
                     .transition(.move(edge: .trailing))
@@ -1356,7 +1368,7 @@ private struct CreatorChannelPageView: View {
         .animation(.easeInOut(duration: 0.28), value: showFeed)
         // 右スワイプで閉じる（開く方向と対。縦スクロールとは同時認識し、
         // 横優勢の時だけ閉じる）。フィード表示中は閉じない
-        // （フィード内は左スワイプでグリッドへ戻る）
+        // （フィード内は右スワイプでグリッドへ戻る）
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
@@ -1453,9 +1465,9 @@ private struct CreatorChannelPageView: View {
                                     selectFeedAudioShort(video,
                                                          after: short.id)
                                 },
-                                // 左スワイプはチャンネルページ
+                                // 右スワイプはチャンネルページ
                                 // （グリッド）へ戻る（公式方式）
-                                onOpenCreator: { _, _, _ in
+                                onSwipeRight: {
                                     closeFeed()
                                 },
                                 onCommentsChange: { open in
@@ -1522,7 +1534,7 @@ private struct CreatorChannelPageView: View {
         startFeedPlayback(video.id, resumeIfSame: true)
     }
 
-    /// 左スワイプでチャンネルページ（グリッド）へ戻る。
+    /// 右スワイプでチャンネルページ（グリッド）へ戻る。
     /// 元のフィードの再生状態には触らない
     private func closeFeed() {
         feedPendingPlayID = nil

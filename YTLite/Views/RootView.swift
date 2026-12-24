@@ -1263,7 +1263,8 @@ struct RoutePage: View {
         // ボタンを二重に出させない（ここのバーが担当する）
         .environment(\.ytInCustomStack, true)
         // チャンネルページの戻るボタンはChannelView自身が
-        // バナー上に持つ（ホーム等から開いた時と共通化するため）
+        // すりガラスヘッダーに持つ（ホーム等から開いた時と
+        // 共通化するため）
     }
 
     private var backButton: some View {

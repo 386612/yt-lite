@@ -1123,7 +1123,7 @@ private struct WebDataDetailView: View {
                 StorageCard(title: L("Webサイトデータ")) {
                     info = StorageInfo(
                         title: L("Webサイトデータ"),
-                        message: L("公式ページ表示のWebView分。「Webキャッシュのみ削除」ではキャッシュだけ、「すべて削除」ではCookieを含む全データが消える。"))
+                        message: L("公式ページ表示のWebView分。「Webキャッシュのみ削除」ではキャッシュだけ、「すべて削除」では全データが消える。"))
                 } content: {
                     HStack(spacing: 12) {
                         Text(verbatim: L("Webサイトデータ"))
@@ -1168,7 +1168,7 @@ private struct WebDataDetailView: View {
             }
             Button(L("キャンセル"), role: .cancel) {}
         } message: {
-            Text(verbatim: L("Cookieを含むWebView側のデータが消えます。アプリ内に保存したログイン情報は消えません。"))
+            Text(verbatim: L("WebView側のデータが消えます。アプリ内に保存したログイン情報は消えません。"))
         }
     }
 

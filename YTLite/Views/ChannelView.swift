@@ -52,25 +52,24 @@ struct ChannelView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(YTColor.background)
-        // 戻るボタンは自前でバナー上に置く。ホーム等から開いた時は
+        // 本家同様、上部にすりガラスのヘッダーバーを置く。
+        // safeAreaInsetで浮かせるため、バナーはバーの下から
+        // 始まり、スクロール時はバーの下を透けて通る。
+        // 高さ・質感はホーム／登録チャンネル共通ヘッダー
+        // （YTLogoSearchBar＋YTFrostedBackground）に合わせる。
+        // 戻るボタンは自前で置く。ホーム等から開いた時は
         // システムの戻るボタンになり、iOS 26では既存デザインでも
         // Liquid Glassのまま戻らず、スライドで閉じる（インタラクティブ
         // pop）時にガラスのモーフィングでボタンがガタついていた。
-        // 自前ボタンなら既存デザインでは半透明黒円になり、ページと
-        // 一緒に滑らかにスライドする。動画ページ側の自前スタック
-        // （RoutePage）でも同じボタンが1つだけ出るよう、ここに集約する
-        .overlay(alignment: .topLeading) {
-            GeometryReader { geo in
-                backButton
-                    // 他ページの戻るボタン（RoutePage）と中心位置を
-                    // 揃える。円は36ptで、中心が左から28pt・
-                    // セーフエリア上端から22pt（ナビバー中央）に来る
-                    .padding(.leading, 10)
-                    // ScrollViewはセーフエリア上端まで広がるため、
-                    // その分を足してダイナミックアイランドを避ける。
-                    // 自前スタック側ではセーフエリア内なので0になる
-                    .padding(.top, geo.safeAreaInsets.top + 4)
-            }
+        // 自前ボタンならページと一緒に滑らかにスライドする。
+        // 動画ページ側の自前スタック（RoutePage）でも同じバーが
+        // 1つだけ出るよう、ここに集約する
+        .safeAreaInset(edge: .top, spacing: 0) {
+            headerBar
+                .background {
+                    YTFrostedBackground()
+                        .ignoresSafeArea(edges: .top)
+                }
         }
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
@@ -88,14 +87,24 @@ struct ChannelView: View {
         }
     }
 
-    /// バナー上の丸い戻るボタン（公式方式）。
-    /// ytGlassCircleはデザイン設定に従うため、既存デザインでは
-    /// 半透明黒円、Liquid Glass時のみガラスになる。
-    /// interactiveの押下モーフィングはスライド中に触れると
-    /// ガタつきの元になるため付けない。
-    /// 円の大きさは他ページの戻るボタンと同じ36pt。以前は
-    /// 32pt枠＋全周12pt余白で56ptの大きな円になり、古く
-    /// 見えるうえ中心も下にずれていた
+    /// すりガラスヘッダーバー。左に戻る矢印だけを置き、
+    /// 右側要素は増やさない。高さ41ptは共通ヘッダー
+    /// （上下8pt余白＋title3の行高約25pt）に合わせた値で、
+    /// 矢印の中心は左から28pt・バー上端から20.5ptに来る
+    /// （従来のバナー上ボタンの中心位置と同じ）
+    private var headerBar: some View {
+        HStack(spacing: 0) {
+            backButton
+            Spacer(minLength: 0)
+        }
+        .padding(.leading, 10)
+        .frame(height: 41)
+    }
+
+    /// ヘッダーバー左の戻る矢印。バー自体がすりガラス
+    /// なので円は敷かず、共通ヘッダーの虫眼鏡と同じく
+    /// 素のアイコンにする。色はテーマ追従（バナー上の
+    /// 白固定だとライトテーマで見えなくなるため）
     private var backButton: some View {
         Button {
             if !path.isEmpty { path.removeLast() }
@@ -103,13 +112,13 @@ struct ChannelView: View {
             Image(systemName: "chevron.left")
                 .font(.system(size: 16, weight: .semibold))
                 // シェブロンは字形の重心が右寄りのため、
-                // 円の中心に合って見えるよう少し左へ寄せる
+                // 当たり判定の中心に合って見えるよう少し左へ寄せる
                 .offset(x: -1)
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .frame(width: 36, height: 36)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
         }
-        .ytGlassCircle(interactive: false)
+        .buttonStyle(.plain)
     }
 
     private func header(_ channel: ChannelItem) -> some View {

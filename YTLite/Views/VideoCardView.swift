@@ -1,6 +1,25 @@
 import SwiftUI
 import UIKit
 
+/// サーバー視聴進捗の赤バー（公式同様、サムネイル下端）。
+/// 進捗がある場合だけ呼び出し側で重ねる
+struct WatchedProgressBar: View {
+    let percent: Int
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Color.white.opacity(0.3))
+                Rectangle().fill(Color.red)
+                    .frame(width: geo.size.width
+                           * CGFloat(min(max(percent, 0), 100)) / 100)
+            }
+        }
+        .frame(height: 3)
+        .allowsHitTesting(false)
+    }
+}
+
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
@@ -99,6 +118,11 @@ struct VideoCardView: View {
                     .background(Color.black.opacity(0.8))
                     .cornerRadius(4)
                     .padding(6)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let percent = video.watchedPercent, percent > 0 {
+                WatchedProgressBar(percent: percent)
             }
         }
         // 16:9でないサムネイル（sddefault/hqdefaultの4:3等）は
@@ -247,6 +271,12 @@ struct VideoRowView: View {
                         .padding(4)
                 }
             }
+            .overlay(alignment: .bottom) {
+                if let percent = video.watchedPercent, percent > 0 {
+                    WatchedProgressBar(percent: percent)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             // 大カードと同じく、fillではみ出した画像の当たり判定を
             // 表示枠（160x90）に一致させる
             .clipped()

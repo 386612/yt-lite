@@ -207,6 +207,15 @@ struct InnerTubeData {
         let json = try await post("browse", body: body, authenticated: authenticated,
                                   forceRefresh: forceRefresh)
         let parsed = ITParse.feedVideos(in: json)
+        // サーバー視聴進捗％がTV応答に含まれるかの実機確認用
+        let progressCount = parsed.videos.filter {
+            ($0.watchedPercent ?? 0) > 0
+        }.count
+        Self.recordDiagLine(
+            key: Diag.data, label: "browse:\(browseID):progress",
+            line: "browse:\(browseID): 進捗付き\(progressCount)件"
+                + "／全\(parsed.videos.count)件"
+                + (continuation != nil ? "（続き）" : ""))
         if parsed.videos.isEmpty {
             Self.recordDataZero(
                 label: "browse:\(browseID)"
@@ -661,6 +670,43 @@ struct InnerTubeData {
         diagLines[key] = lines
         Diag.record(key, lines.map { $0.line }
             .joined(separator: "\n"))
+    }
+
+    /// 登録チャンネルのライブ中バッジが既存応答
+    /// （FEchannels／guide）に含まれるかの実機確認用。
+    /// 追加通信はせず、取得済みJSON内のバッジ相当
+    /// フィールドの出現数だけを診断に1行出す。
+    /// 数えるのはキー liveBadge／liveBadgeRenderer と、
+    /// 値 BADGE_STYLE_TYPE_LIVE_NOW（metadataBadgeRenderer
+    /// の style 等）の3種。タイトル・IDは含めない
+    static func recordLiveBadgeDiag(source: String,
+                                    json: [String: Any]) {
+        var liveBadge = 0
+        var liveBadgeRenderer = 0
+        var liveNowStyle = 0
+        func walk(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                for (key, value) in dict {
+                    if key == "liveBadge" { liveBadge += 1 }
+                    if key == "liveBadgeRenderer" {
+                        liveBadgeRenderer += 1
+                    }
+                    walk(value)
+                }
+            } else if let array = node as? [Any] {
+                for value in array { walk(value) }
+            } else if let text = node as? String,
+                      text == "BADGE_STYLE_TYPE_LIVE_NOW" {
+                liveNowStyle += 1
+            }
+        }
+        walk(json)
+        recordDiagLine(
+            key: Diag.data, label: "liveBadge:\(source)",
+            line: "liveBadge:\(source):"
+                + " liveBadge=\(liveBadge)"
+                + " liveBadgeRenderer=\(liveBadgeRenderer)"
+                + " LIVE_NOW=\(liveNowStyle)")
     }
 
     /// 診断クリア時、メモリ内の蓄積行も消す
@@ -1255,6 +1301,44 @@ enum ITParse {
         return parts.reduce(0) { $0 * 60 + $1 }
     }
 
+    /// サーバー側の視聴進捗％（0〜100）をサムネイル
+    /// オーバーレイ配下から拾う。形式は3つ:
+    /// 旧形式 thumbnailOverlayResumePlaybackRenderer
+    /// .percentDurationWatched、lockup形式
+    /// thumbnailOverlayProgressBarViewModel.startPercent、
+    /// TV tile形式ヘッダーオーバーレイの
+    /// percentDurationWatched。0以下・無しはnil
+    static func watchedPercent(in node: Any?) -> Int? {
+        var found: Int?
+        walkUntil(node) { d in
+            for key in ["thumbnailOverlayResumePlaybackRenderer",
+                        "thumbnailOverlayProgressBarViewModel"] {
+                if let overlay = dict(d[key]) {
+                    found = percentValue(overlay["percentDurationWatched"])
+                        ?? percentValue(overlay["startPercent"])
+                    if found != nil { return true }
+                }
+            }
+            if let value = percentValue(d["percentDurationWatched"]) {
+                found = value
+                return true
+            }
+            return false
+        }
+        guard let found, found > 0 else { return nil }
+        return min(found, 100)
+    }
+
+    private static func percentValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let text = value as? String {
+            return Int(text) ?? Double(text).map { Int($0) }
+        }
+        return nil
+    }
+
     /// runs 内の browseEndpoint からチャンネルID（UC...）を取る
     static func channelID(in node: Any?) -> String? {
         var found: String?
@@ -1442,6 +1526,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            watchedPercent: watchedPercent(in: r["thumbnailOverlays"]),
             // 再生リスト項目の削除用ID。直下に無い形式では
             // メニューの削除エンドポイント内から拾う
             playlistSetVideoID: string(r["setVideoId"])
@@ -1522,7 +1607,8 @@ enum ITParse {
             viewCountText: tileViewText,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
-            isLive: isLive
+            isLive: isLive,
+            watchedPercent: watchedPercent(in: header)
         )
     }
 
@@ -1589,7 +1675,8 @@ enum ITParse {
             viewCountText: viewText,
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
-            isLive: isLive
+            isLive: isLive,
+            watchedPercent: watchedPercent(in: r["contentImage"])
         )
     }
 
@@ -2806,6 +2893,7 @@ extension InnerTubeData {
                 source: sourceName, label: label, itemCount: 0,
                 json: nil))
         }
+        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let items = ITParse.playlists(
             in: json, includeGuideEntries: true)
         return (items,
@@ -3036,6 +3124,8 @@ extension InnerTubeData {
         let json = try await post("browse", body: ["browseId": "FEchannels"],
                                   authenticated: true,
                                   forceRefresh: forceRefresh)
+        Self.recordLiveBadgeDiag(source: "FEchannels",
+                                 json: json)
         let channels = ITParse.channels(
             in: json, requireTitle: !includeTitleless)
         if channels.isEmpty {
@@ -3364,6 +3454,7 @@ extension InnerTubeData {
             debug.append(L("guide: 取得失敗"))
             return nil
         }
+        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let info = ITParse.account(in: json)
         let guideKeys = (info?.name.isEmpty != false
                          || info?.avatarURL == nil)

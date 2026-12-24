@@ -13,14 +13,9 @@ enum AppNetwork {
     /// 通常取得用（player／データ／Music／ダウンロード等）。
     /// 接続プールを全経路で共有し、事前接続もこのプールへ
     /// 効かせる（再生開始速度を落とさないため）
-    static let session: URLSession = {
-        clearLegacySharedCookiesIfNeeded()
-        return makeSession()
-    }()
+    static let session: URLSession = makeSession()
 
-    /// 起動時に呼ぶ。共有セッション生成と、旧共有Cookie
-    /// ストレージに溜まったYouTube/Google系Cookieの削除を
-    /// 最初の取得より前に済ませる
+    /// 起動時に呼ぶ。共有セッションを最初の取得より前に生成する
     static func prepare() {
         _ = session
     }
@@ -74,35 +69,6 @@ enum AppNetwork {
         return request
     }
 
-    /// 移行時に1回だけ、旧URLSession.sharedの共有Cookie
-    /// ストレージへ溜まったYouTube/Google系Cookieを消す。
-    /// WKWebView側の保存領域は対象外（埋め込み・報告画面は
-    /// 非永続ストアを使う。旧Cookieログイン分は
-    /// LegacyCookieCleanupが消す）
-    private static func clearLegacySharedCookiesIfNeeded() {
-        let key = "ytlite.cookieAutoHandlingDisabled.v2"
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: key) else { return }
-        let suffixes = [
-            "youtube.com", "youtube-nocookie.com",
-            "google.com", "googlevideo.com",
-            "googleapis.com", "googleusercontent.com",
-            "ytimg.com", "ggpht.com",
-        ]
-        let storage = HTTPCookieStorage.shared
-        for cookie in storage.cookies ?? [] {
-            var domain = cookie.domain.lowercased()
-            if domain.hasPrefix(".") {
-                domain.removeFirst()
-            }
-            if suffixes.contains(where: {
-                domain == $0 || domain.hasSuffix("." + $0)
-            }) {
-                storage.deleteCookie(cookie)
-            }
-        }
-        defaults.set(true, forKey: key)
-    }
 }
 
 /// googlevideoファイル取得の共通Fetcher（ダウンロード／

@@ -132,8 +132,11 @@ struct SubscriptionsView: View {
         case "動画": return result.filter { !$0.isLive && !isShort($0) }
         case "ショート": return result.filter(isShort)
         case "続きを見る":
-            // 再生位置を保存していないため未実装
-            return []
+            // サーバー視聴進捗％が0超〜95%未満のものだけ
+            return result.filter {
+                guard let percent = $0.watchedPercent else { return false }
+                return percent > 0 && percent < 95
+            }
         case "未視聴":
             return result.filter { !watchedIDs.contains($0.id) }
         default: return result
@@ -316,14 +319,11 @@ struct SubscriptionsView: View {
                             }
                         }
                     }
-                    if filtered.isEmpty
-                        && (!hasMoreToLoad || selectedFilter == "続きを見る")
+                    if filtered.isEmpty && !hasMoreToLoad
                         && !(selectedChannelID.map {
                             loadingChannelIDs.contains($0)
                         } ?? false) {
-                        Text(selectedFilter == "続きを見る"
-                             ? L("未実装です")
-                             : selectedChannelID != nil
+                        Text(selectedChannelID != nil
                              && channelLoadFailed.contains(selectedChannelID!)
                              ? L("このチャンネルの動画を取得できませんでした")
                              : (selectedChannelID == nil && videos.isEmpty
@@ -333,35 +333,33 @@ struct SubscriptionsView: View {
                             .foregroundColor(YTColor.secondaryText)
                             .padding(.vertical, 32)
                     }
-                    if isLoadingMore
-                        || (selectedChannelID.map {
-                            loadingChannelIDs.contains($0)
-                        } ?? false) {
-                        ProgressView().tint(YTColor.primaryText).padding(.vertical, 12)
-                    } else if bottomLoadStalled && hasMoreToLoad {
-                        Button(L("続きを読み込む")) {
+                    if hasMoreToLoad && bottomLoadStalled {
+                        let loading = isLoadingMore
+                            || (selectedChannelID.map {
+                                loadingChannelIDs.contains($0)
+                            } ?? false)
+                        Button {
                             bottomLoadStalled = false
                             Task { await loadMore(fromBottom: true) }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if loading {
+                                    ProgressView()
+                                        .tint(YTColor.primaryText)
+                                }
+                                Text(verbatim: L("続きを読み込む"))
+                            }
+                            .font(.subheadline.bold())
+                            .foregroundColor(YTColor.primaryText)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(YTColor.surfaceDim)
+                            .cornerRadius(20)
                         }
-                        .font(.subheadline.bold())
-                        .foregroundColor(YTColor.primaryText)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(YTColor.surfaceDim)
-                        .cornerRadius(20)
+                        .disabled(loading)
+                        .opacity(loading ? 0.6 : 1)
                         .padding(.vertical, 12)
                     }
-                    // 最下部の目印。絞り込み結果が少なく最下部が
-                    // 最初から見えている場合もここで読み込む。
-                    // idに件数と絞り込み条件を含め、読み込み後や
-                    // 条件変更後にまだ最下部が見えていれば再度発火する
-                    Color.clear.frame(height: 1)
-                        .id("subs-bottom-\(selectedChannelID ?? "all")-\(selectedFilter)-\(videos.count)-\(filtered.count)")
-                        .onAppear {
-                            if !bottomLoadStalled {
-                                Task { await loadMore(fromBottom: true) }
-                            }
-                        }
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
             }
@@ -1544,6 +1542,13 @@ struct MyPageView: View {
                                     .frame(width: 160, height: 90)
                                     .clipped()
                                     .cornerRadius(8)
+                                    .overlay(alignment: .bottom) {
+                                        if let percent = video.watchedPercent,
+                                           percent > 0 {
+                                            WatchedProgressBar(percent: percent)
+                                        }
+                                    }
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
                                     if let duration = video.durationText
                                         ?? Format.duration(video.durationSeconds) {
                                         Text(duration)

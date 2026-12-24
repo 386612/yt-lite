@@ -51,22 +51,6 @@ enum SecureStore {
         }
     }
 
-    /// キーの値をKeychainとUserDefaultsの両方から消す。
-    /// 旧Cookie消去移行用に、存在したかと消去成否を返す。
-    /// Keychain側は「項目なし」も消去済みとして成功扱い
-    static func deleteValue(
-        forKey key: String) -> (existed: Bool, succeeded: Bool) {
-        let existedInKeychain = keychainRead(key) != nil
-        let existedInDefaults =
-            UserDefaults.standard.object(forKey: key) != nil
-        let keychainOK = keychainDelete(key)
-        UserDefaults.standard.removeObject(forKey: key)
-        cacheLock.lock()
-        cache[key] = ""
-        cacheLock.unlock()
-        return (existedInKeychain || existedInDefaults,
-                keychainOK)
-    }
 
     // MARK: - Keychain 本体
 
