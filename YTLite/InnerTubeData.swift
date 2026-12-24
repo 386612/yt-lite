@@ -207,9 +207,11 @@ struct InnerTubeData {
             return L("ログインが必要です。マイページからログインしてください。")
         }
         do {
+            // browseのFEnotifications_inboxはHTTP 400だったため、
+            // 通知メニュー専用エンドポイントを試す
             let json = try await post(
-                "browse",
-                body: ["browseId": "FEnotifications_inbox"],
+                "notification/get_notification_menu",
+                body: [:],
                 authenticated: true, forceRefresh: true)
             var rendererCount = 0
             var videoCount = 0
@@ -1816,11 +1818,13 @@ enum ITParse {
         let thumbnailNode = findValue(in: r["contentImage"], key: "image")
         var durationText: String?
         var isLive = false
-        walk(r["contentImage"]) { d in
-            // バッジのキー名は形式で変わるため、配下の
-            // 文字列から時間形式（mm:ss／h:mm:ss）を拾う
+        walk(r) { d in
+            // バッジのキー名・置き場所は形式で変わるため、
+            // lockup全体の文字列から時間形式
+            // （mm:ss／h:mm:ss）を拾う
             for value in d.values {
-                guard let badgeText = string(value) else {
+                guard let badgeText = string(value)
+                        ?? text(value) else {
                     continue
                 }
                 let trimmed = badgeText.trimmingCharacters(

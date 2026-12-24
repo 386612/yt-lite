@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 import Combine
+import AVKit
+import AVFoundation
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
 /// 左上のロゴタップで通常UIへ戻る。
@@ -1315,6 +1317,17 @@ private struct MusicViewContent: View {
                     .transition(.opacity)
             }
         }
+        // 展開度の変化を明示的にアニメーションさせる。
+        // 状態通知経由の再評価ではwithAnimationの
+        // トランザクションが伝わらず即時切替になるため。
+        // プル中は指追従を優先してアニメーションを切る
+        .animation(nowPlayingPullLocked == true
+                   ? nil
+                   : (musicArtworkAnimation
+                      ? .spring(response: 0.55,
+                                dampingFraction: 0.92)
+                      : .easeInOut(duration: 0.25)),
+                   value: nowPlayingProgress)
         .animation(.easeInOut(duration: 0.2), value: toast)
         .sheet(isPresented: Binding(
             get: { showSettings },
@@ -3474,7 +3487,8 @@ private struct MusicViewContent: View {
                                          : (player.isPlaying
                                             ? 1.0 : 0.94))
                             .animation(
-                                .easeInOut(duration: 0.35),
+                                .spring(response: 0.42,
+                                        dampingFraction: 0.9),
                                 value: player.isPlaying)
                             .onTapGesture {
                                 player.togglePlayPause()
@@ -3506,15 +3520,35 @@ private struct MusicViewContent: View {
             Spacer()
             }
 
-            VStack(spacing: 4) {
-                Text(track.title)
-                    .font(.title3.bold()).foregroundColor(.white)
-                    .lineLimit(2).multilineTextAlignment(.center)
-                Text(track.channelTitle)
-                    .font(.subheadline).foregroundColor(.gray)
-                    .lineLimit(1)
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.title)
+                        .font(.title3.bold()).foregroundColor(.white)
+                        .lineLimit(1)
+                    Text(track.channelTitle)
+                        .font(.body)
+                        .foregroundColor(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button { toggleLike(track) } label: {
+                    Image(systemName: likedIDs.contains(track.id)
+                          ? "heart.fill" : "heart")
+                        .foregroundColor(likedIDs.contains(track.id)
+                                         ? YTColor.red : .white)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(L("いいね"))
+                // プレイリストの曲行と同じメニュー
+                trackMenu(MusicItem(
+                    id: track.id, title: track.title,
+                    subtitle: track.channelTitle,
+                    thumbnailURL: track.thumbnailURL,
+                    videoID: track.id,
+                    durationText: track.durationText))
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 28)
 
             MusicSeekBar(player: player,
                          fallbackDuration: track.durationSeconds
@@ -3580,14 +3614,6 @@ private struct MusicViewContent: View {
                     .padding(.bottom, 10)
             }
             HStack(spacing: 0) {
-                Button { toggleLike(track) } label: {
-                    Image(systemName: likedIDs.contains(track.id)
-                          ? "heart.fill" : "heart")
-                        .foregroundColor(likedIDs.contains(track.id)
-                                         ? YTColor.red : .gray)
-                        .frame(maxWidth: .infinity)
-                }
-                .accessibilityLabel(L("いいね"))
                 Button {
                     // アートワークレイヤーの挿入・取り外しを
                     // フェードで切り替える
@@ -3607,58 +3633,31 @@ private struct MusicViewContent: View {
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("キュー"))
-                Menu {
-                    ForEach([15, 30, 45, 60], id: \.self) { minutes in
-                        Button(Lf("%@分", "\(minutes)")) { setSleepTimer(minutes) }
-                    }
-                    if sleepMinutes > 0 {
-                        Button(L("オフ"), role: .destructive) {
-                            setSleepTimer(0)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "moon.zzz")
-                        if sleepMinutes > 0 {
-                            Text(verbatim: Lf("%@分", "\(sleepMinutes)")).font(.caption)
-                        }
-                    }
-                    .foregroundColor(sleepMinutes > 0
-                                     ? YTColor.red : .gray)
+                // AirPlay／出力先（イヤホン接続時は
+                // デバイス名を下に出す）
+                AirPlayRouteView()
                     .frame(maxWidth: .infinity)
-                }
-                Menu {
-                    ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0],
-                            id: \.self) { rate in
-                        Button {
-                            player.setRate(rate)
-                        } label: {
-                            if player.rate == rate {
-                                Label(String(format: L("%g倍"), rate),
-                                      systemImage: "checkmark")
-                            } else {
-                                Text(String(format: L("%g倍"), rate))
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "gauge.with.dots.needle.50percent")
-                        if player.rate != 1 {
-                            Text(String(format: L("%g倍"), player.rate))
-                                .font(.caption)
-                        }
-                    }
-                    .foregroundColor(player.rate != 1
-                                     ? YTColor.red : .gray)
-                    .frame(maxWidth: .infinity)
-                }
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(nowPlayingBackground(track).ignoresSafeArea())
+        .background {
+            // Apple Music風にアートワーク自体を大きく
+            // ぼかして背景にする（下地は黒）
+            ZStack {
+                Color.black
+                CachedImage(
+                    url: artwork(track.thumbnailURL, size: 256),
+                    maxPixelSize: 256, fadesIn: false)
+                    .scaledToFill()
+                    .blur(radius: 60)
+                    .opacity(0.8)
+                Color.black.opacity(0.35)
+            }
+            .ignoresSafeArea()
+            .clipped()
+        }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
                    value: artworkPalettes[track.id])
@@ -3853,7 +3852,9 @@ private struct MusicViewContent: View {
         .contentShape(RoundedRectangle(
             cornerRadius: cornerRadius, style: .circular))
         .scaleEffect(scale * pauseScale)
-        .animation(.easeInOut(duration: 0.35), value: player.isPlaying)
+        .animation(.spring(response: 0.42,
+                           dampingFraction: 0.9),
+                   value: player.isPlaying)
         // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
         .animation(.easeInOut(duration: 0.3), value: waveformStyle)
         // アートワークのオン／オフも滑らかに移る
@@ -3885,33 +3886,7 @@ private struct MusicViewContent: View {
                             && progress > 0.5))
     }
 
-    /// 再生画面の背景。アートワークの代表色2色から
-    /// 上→中段→黒のグラデーションを作る。
-    /// 抽出前・失敗時は従来の固定の赤グラデーション
-    private func nowPlayingBackground(_ track: VideoItem) -> LinearGradient {
-        guard let palette = artworkPalettes[track.id],
-              palette.count == 6 else {
-            return LinearGradient(
-                stops: [
-                    .init(color: Color(red: 0.18, green: 0.04,
-                                       blue: 0.06), location: 0),
-                    .init(color: .black, location: 0.95),
-                ],
-                startPoint: .top, endPoint: .bottom)
-        }
-        return LinearGradient(
-            stops: [
-                .init(color: Color(red: palette[0], green: palette[1],
-                                   blue: palette[2]), location: 0),
-                .init(color: Color(red: palette[3], green: palette[4],
-                                   blue: palette[5]), location: 0.6),
-                .init(color: .black, location: 1),
-            ],
-            startPoint: .top, endPoint: .bottom)
-    }
-
-    /// 円形波形の色。アートワークの代表色（背景グラデーション
-    /// 上段の色。白文字が読めるよう暗く抑えてある）を、
+    /// 円形波形の色。アートワークの代表色を、
     /// 色味はそのままに最大成分0.95まで明るくし、白を少し
     /// 混ぜて背景に埋もれないようにする。
     /// モノクロのアートワークでは明るいグレーになる。
@@ -5867,22 +5842,14 @@ private struct MusicSeekBar: View {
                 let width = max(geo.size.width, 1)
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.25))
-                        .frame(height: 4)
+                        .frame(height: 6)
                     // 読み込み済み区間は薄い白
                     Capsule().fill(Color.white.opacity(0.55))
                         .frame(width: width * min(
                             max(max(clock.bufferedFraction, fraction), 0),
-                            1), height: 4)
+                            1), height: 6)
                     Capsule().fill(Color.white)
-                        .frame(width: width * fraction, height: 4)
-                    Circle().fill(Color.white)
-                        .frame(width: scrubbing != nil ? 16 : 12,
-                               height: scrubbing != nil ? 16 : 12)
-                        .offset(x: min(max(width * fraction
-                                           - (scrubbing != nil ? 8 : 6),
-                                           0),
-                                       width
-                                           - (scrubbing != nil ? 16 : 12)))
+                        .frame(width: width * fraction, height: 6)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -5944,6 +5911,147 @@ private struct MusicSeekBar: View {
 }
 
 // MARK: - Musicデータ
+
+/// AirPlay／音声出力先ピッカー。接続中デバイス名を
+/// 下に出し、タップで出力先変更シートが開く
+private struct AirPlayRouteView: View {
+    @State private var routeName = ""
+    @State private var pipelineText = ""
+    @State private var isHeadphones = false
+    @State private var routeIcon = "airplayaudio"
+    @State private var showSheet = false
+
+    var body: some View {
+        Button { showSheet = true } label: {
+            VStack(spacing: 2) {
+                Image(systemName: isHeadphones
+                      ? "headphones" : "airplayaudio")
+                    .foregroundColor(routeName.isEmpty
+                                     ? .gray : .white)
+                    .frame(width: 36, height: 28)
+                if !routeName.isEmpty {
+                    Text(routeName)
+                        .font(.caption2)
+                        .foregroundColor(.gray)
+                        .lineLimit(1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onAppear { updateRoute() }
+        .onReceive(NotificationCenter.default.publisher(
+            for: AVAudioSession.routeChangeNotification)) { _ in
+            updateRoute()
+        }
+        .accessibilityLabel(L("AirPlay"))
+        .sheet(isPresented: $showSheet) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(L("オーディオ出力先"))
+                    .font(.headline)
+                HStack {
+                    Image(systemName: routeIcon)
+                        .foregroundColor(.secondary)
+                    Text(routeName.isEmpty
+                         ? L("スピーカー") : routeName)
+                    Spacer()
+                    RoutePickerRepresentable()
+                        .frame(width: 44, height: 36)
+                }
+                Divider()
+                DisclosureGroup {
+
+                    VStack(spacing: 6) {
+                        pipelineNode(L("音源"))
+                        pipelineArrow
+                        pipelineNode(L("デコード"))
+                        pipelineArrow
+                        pipelineNode(pipelineText.isEmpty
+                                     ? L("セッション")
+                                     : pipelineText)
+                        pipelineArrow
+                        pipelineNode(routeName.isEmpty
+                                     ? L("スピーカー") : routeName)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 8)
+                } label: {
+                    Label("Audio Pipeline",
+                          systemImage: "waveform")
+                }
+                Spacer()
+            }
+            .padding(24)
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func pipelineNode(_ text: String) -> some View {
+        Text(text)
+            .font(.caption2)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.12))
+            .clipShape(Capsule())
+    }
+
+    private var pipelineArrow: some View {
+        Image(systemName: "arrow.down")
+            .font(.caption2)
+            .foregroundColor(.secondary)
+    }
+
+    private func updateRoute() {
+        let outputs = AVAudioSession.sharedInstance()
+            .currentRoute.outputs
+        guard let output = outputs.first else {
+            routeName = ""
+            pipelineText = ""
+            return
+        }
+        routeName = output.portType == .builtInSpeaker
+            ? "" : output.portName
+        isHeadphones = output.portType == .headphones
+            || output.portType == .bluetoothA2DP
+            || output.portType == .bluetoothLE
+            || output.portType == .bluetoothHFP
+        switch output.portType {
+        case .headphones, .bluetoothA2DP, .bluetoothLE,
+             .bluetoothHFP:
+            routeIcon = "headphones"
+        case .builtInSpeaker:
+            routeIcon = "speaker.wave.2"
+        case .airPlay:
+            routeIcon = "airplayaudio"
+        case .carAudio:
+            routeIcon = "car"
+        case .HDMI, .displayPort:
+            routeIcon = "tv"
+        default:
+            routeIcon = "airplayaudio"
+        }
+        let session = AVAudioSession.sharedInstance()
+        let rate = session.sampleRate
+        let channels = session.outputNumberOfChannels
+        pipelineText = rate > 0 && channels > 0
+            ? String(format: "%.1fkHz · %dch",
+                     rate / 1000, channels)
+            : ""
+    }
+
+    private struct RoutePickerRepresentable: UIViewRepresentable {
+        func makeUIView(context: Context) -> AVRoutePickerView {
+            let view = AVRoutePickerView()
+            view.activeTintColor = .white
+            view.tintColor = .gray
+            view.prioritizesVideoDevices = false
+            return view
+        }
+        func updateUIView(_ uiView: AVRoutePickerView,
+                          context: Context) {}
+    }
+}
 
 struct MusicItem: Identifiable, Hashable, Codable {
     var id: String

@@ -134,10 +134,10 @@ struct HomeView: View {
     private func chipLabel(_ name: String) -> some View {
         let selected = selectedChip == name
         return Text(verbatim: L(name))
-            .font(.system(size: 16, weight: .medium))
+            .font(.system(size: 15, weight: .medium))
             .foregroundColor(YTColor.primaryText)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 9)
             .contentShape(Capsule())
             .background {
                 if selected {

@@ -19,6 +19,9 @@ import SwiftUI
 final class CollapsingHeaderState: ObservableObject {
     @Published private(set) var height: CGFloat = 0
     @Published private(set) var offset: CGFloat = 0
+    /// プル量（0〜80）。標準スピナーはヘッダーの裏に
+    /// 隠れるため、境目に自前スピナーを出す判定に使う
+    @Published private(set) var pullDistance: CGFloat = 0
 
     /// スクロール量に応じた畳み量。プル時（offsetが正）は
     /// 0で固定され、一覧だけが下がる
@@ -43,6 +46,11 @@ final class CollapsingHeaderState: ObservableObject {
     /// スクロール量（最上部で0、プルで負）を受け取る。
     /// プル時は畳み量0のままヘッダーが止まる
     func updateScroll(_ amount: CGFloat) {
+        let pull = min(max(-amount, 0), 80)
+        if abs(pull - pullDistance) > 0.5
+            || pull == 0 || pull == 80 {
+            pullDistance = pull
+        }
         guard height > 0 else { return }
         let clamped = min(max(-amount, -height), 0)
         // 両端（完全表示・完全畳み）は誤差なく合わせる
@@ -75,6 +83,15 @@ struct CollapsingHeader<Content: View>: View {
             .offset(y: -state.collapse)
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
+            .overlay(alignment: .bottom) {
+                if state.pullDistance > 12 {
+                    ProgressView()
+                        .opacity(min(
+                            (state.pullDistance - 12) / 40, 1))
+                        .offset(y: 28)
+                        .allowsHitTesting(false)
+                }
+            }
     }
 }
 

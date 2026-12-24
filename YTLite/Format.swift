@@ -64,7 +64,8 @@ enum Format {
             return text.replacingOccurrences(of: " ", with: "")
         }
         if let value = parseJapaneseCount(text),
-           text.contains("視聴") {
+           text.contains("視聴") || text.contains("回")
+            || text.hasSuffix("万") || text.hasSuffix("億") {
             return viewCountText(value)
         }
         return text
