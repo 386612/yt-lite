@@ -611,7 +611,7 @@ enum GoogleVideoFetcher {
     /// チャンク間・他経路と再利用される
     private static func downloadChunk(
         request: URLRequest,
-        isCurrent: () -> Bool) async -> ChunkOutcome {
+        isCurrent: @escaping () -> Bool) async -> ChunkOutcome {
         await withTaskGroup(of: ChunkOutcome.self) { group in
             group.addTask {
                 do {
