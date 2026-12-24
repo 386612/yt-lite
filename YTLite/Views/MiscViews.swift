@@ -59,6 +59,23 @@ struct CreateSheetView: View {
 
 // MARK: - 登録チャンネル
 
+/// アバター行＋チップ行の自然な高さ（畳み量の上限）
+private struct SubsHeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// 動画一覧先頭アンカーのスクロール内位置。
+/// プル時は正、スクロールで上へ行くと負になる
+private struct SubsScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct SubscriptionsView: View {
     @Binding var selectedTab: Int
     /// 左上ロゴタップでMusic専用UIへ切り替える（ホームと同じ）
@@ -108,6 +125,18 @@ struct SubscriptionsView: View {
     @State private var loadingChannelIDs: Set<String> = []
     @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
+    /// アバター行＋チップ行の畳み用。自然な高さと、
+    /// 動画一覧のスクロール量（先頭アンカー位置）
+    @State private var subsHeaderHeight: CGFloat = 0
+    @State private var subsScrollOffset: CGFloat = 0
+
+    /// スクロール量に応じた畳み量。プル時（offsetが正）は0で
+    /// 固定され、一覧だけが下がってスピナーがチップ下に出る。
+    /// 先頭へ戻れば0に戻って再表示される
+    private var subsHeaderCollapse: CGFloat {
+        guard subsHeaderHeight > 0 else { return 0 }
+        return min(max(-subsScrollOffset, 0), subsHeaderHeight)
+    }
 
     /// 青バッジ（新着の青い点）用。チャンネルごとに最後に
     /// アバター選択で見た時刻（epoch秒）をローカル保存し、
@@ -299,7 +328,7 @@ struct SubscriptionsView: View {
             // 浮かせ、フィードがその下をスクロールする形。
             // 背景はホーム上部と同じすりガラスで、デザインに
             // よらず同じ質感。アバター横並び・絞り込みチップは
-            // スクロール側のまま含めない
+            // content側で固定表示し、動画一覧だけスクロールする
             VStack(spacing: 0) {
                 content
             }
@@ -386,12 +415,60 @@ struct SubscriptionsView: View {
             }
             Spacer()
         } else {
+            // アバター行とチップ行は固定し、動画一覧だけを
+            // スクロール＋プル更新の対象にする。プル時は
+            // 一覧だけが下がってチップの下にスピナーが出る
+            VStack(spacing: 0) {
+                // アバター行＋チップ行。プル時は固定し、動画一覧の
+                // スクロール量に応じて上へ畳む（高さ・不透明度連動）。
+                // 内側は自然な高さのまま固定し、外側の高さだけを
+                // 縮めてクリップするので、中身が圧縮されない
+                VStack(spacing: 0) {
+                    // 従来スクロール内だった時の上端・行間
+                    // （先頭アンカー1pt＋行間6pt）を保つ
+                    channelAvatarRow
+                        .padding(.top, 7)
+                        .padding(.bottom, 6)
+                    filterChipsRow
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                // 畳み量ぶん上へずらす。見えている範囲と
+                // タップ判定が一致し、下の動画を邪魔しない
+                .offset(y: -subsHeaderCollapse)
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: SubsHeaderHeightKey.self,
+                            value: geo.size.height)
+                    }
+                }
+                .frame(
+                    height: subsHeaderHeight > 0
+                        ? subsHeaderHeight - subsHeaderCollapse
+                        : nil,
+                    alignment: .top)
+                .clipped()
+                .opacity(subsHeaderHeight > 0
+                    ? 1 - subsHeaderCollapse / subsHeaderHeight
+                    : 1)
+                // 畳み切ったらタップ判定を残さない
+                .allowsHitTesting(
+                    subsHeaderCollapse < subsHeaderHeight)
+                .onPreferenceChange(SubsHeaderHeightKey.self) {
+                    if $0 > 0 { subsHeaderHeight = $0 }
+                }
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 6) {
                     Color.clear.frame(height: 1).id("subs-top")
-                    channelAvatarRow
-                    filterChipsRow
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: SubsScrollOffsetKey.self,
+                                    value: geo.frame(
+                                        in: .named("subsScroll")).minY)
+                            }
+                        }
                     if selectedFilter == "ライブ" && isLiveSweeping {
                         HStack(spacing: 8) {
                             ProgressView()
@@ -461,17 +538,12 @@ struct SubscriptionsView: View {
                         .padding(.vertical, 12)
                     }
                 }
-                // 下のcontentMargins分を相殺し、初期位置は
-                // 従来通りヘッダー直下から始める
-                .padding(.top, -163)
                 .padding(.bottom, 16 + tabBarBottomInset)
             }
-            // ホームのプル更新スピナーはチップの下・動画の上。
-            // こちらはアバター行（約98pt）＋チップ行（約52pt）
-            // ＋間隔分だけ下げるため、スクロール内容の上
-            // マージンをその合計約163ptにする
-            // （初期位置は上の負paddingで相殺）
-            .contentMargins(.top, 163, for: .scrollContent)
+            .coordinateSpace(name: "subsScroll")
+            .onPreferenceChange(SubsScrollOffsetKey.self) {
+                subsScrollOffset = $0
+            }
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
@@ -482,7 +554,20 @@ struct SubscriptionsView: View {
                     withAnimation(.easeInOut(duration: 0.35)) {
                         proxy.scrollTo("subs-top", anchor: .top)
                     }
+                    // スクロールの慣性が残っていると1回目の
+                    // scrollToが打ち消されることがあるため、
+                    // 少し置いてもう一度寄せる（既に最上部なら
+                    // 見た目は変わらない）
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 300_000_000)
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo("subs-top",
+                                           anchor: .top)
+                        }
+                    }
                 }
+            }
             }
             }
         }
@@ -542,7 +627,8 @@ struct SubscriptionsView: View {
                                                 YTColor.background,
                                                 lineWidth: 2)
                                         }
-                                        .padding(.bottom, 4)
+                                        .padding(.bottom, 6)
+                                        .padding(.trailing, 6)
                                 } else if hasNewVideos(
                                     channelID: channel.id,
                                     latest: latestPublished) {
@@ -554,7 +640,8 @@ struct SubscriptionsView: View {
                                                 YTColor.background,
                                                 lineWidth: 2)
                                         }
-                                        .padding(.bottom, 4)
+                                        .padding(.bottom, 6)
+                                        .padding(.trailing, 6)
                                 }
                             }
                             Text(channel.title)
@@ -1622,6 +1709,18 @@ struct MyPageView: View {
                     withAnimation(.easeInOut(duration: 0.35)) {
                         proxy.scrollTo("mypage-top", anchor: .top)
                     }
+                    // スクロールの慣性が残っていると1回目の
+                    // scrollToが打ち消されることがあるため、
+                    // 少し置いてもう一度寄せる（既に最上部なら
+                    // 見た目は変わらない）
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 300_000_000)
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo("mypage-top",
+                                           anchor: .top)
+                        }
+                    }
                 }
             }
             // プル更新。アカウント（名前・アイコン）・履歴
@@ -2182,6 +2281,7 @@ struct SettingsSheetView: View {
                 }
             })
     }
+    @AppStorage(Settings.logoTextKey) private var logoText = ""
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
     @AppStorage(Settings.musicArtworkQualityKey)
@@ -3236,6 +3336,13 @@ struct SettingsSheetView: View {
                         Text(verbatim: L("tintなし")).tag("none")
                         Text("clear").tag("clear")
                     }
+                }
+                HStack {
+                    Text(verbatim: L("左上ロゴ文字"))
+                    Spacer()
+                    TextField("YTLite", text: $logoText)
+                        .multilineTextAlignment(.trailing)
+                        .autocorrectionDisabled()
                 }
                 Picker(LK("アプリアイコン"), selection: $appIcon) {
                     Text(verbatim: L("デフォルト")).tag("default")

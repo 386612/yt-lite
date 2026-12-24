@@ -559,6 +559,17 @@ enum Settings {
     /// 起動時に開く画面（"ytlite" / "music"、デフォルトYTLite）
     static let startScreenKey = "ytlite.startScreen"
 
+    /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
+    /// 既定のYTLiteを表示する）
+    static let logoTextKey = "ytlite.logoText"
+
+    /// 左上に表示するロゴ文字
+    static func logoText(_ stored: String) -> String {
+        let trimmed = stored.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "YTLite" : trimmed
+    }
+
     /// 起動時にMusic画面を開くか
     static var startScreenIsMusic: Bool {
         UserDefaults.standard.string(forKey: startScreenKey) == "music"

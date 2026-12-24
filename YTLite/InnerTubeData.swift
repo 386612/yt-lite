@@ -503,6 +503,12 @@ struct InnerTubeData {
                 diagName: "comments:mweb")
             let parsed = ITParse.comments(in: json)
             if !parsed.isEmpty {
+                Self.recordDiagLine(
+                    key: Diag.data, label: "comments:replies",
+                    line: "comments:replies: MWEB 返信表示"
+                        + "\(parsed.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
+                        + "／全\(parsed.count)件 token"
+                        + "\(parsed.filter { $0.repliesToken != nil }.count)件")
                 return (parsed, ITParse.feedContinuation(in: json),
                         ITParse.commentCount(in: json),
                         ITParse.commentSortTokens(in: json))
@@ -521,6 +527,14 @@ struct InnerTubeData {
             "next", body: ["continuation": continuation],
             diagName: "comments:web")
         let comments = ITParse.comments(in: json)
+        if !comments.isEmpty {
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:replies",
+                line: "comments:replies: WEB 返信表示"
+                    + "\(comments.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
+                    + "／全\(comments.count)件 token"
+                    + "\(comments.filter { $0.repliesToken != nil }.count)件")
+        }
         if comments.isEmpty {
             Self.recordDataZero(
                 label: "comments:web", json: json,
@@ -2171,13 +2185,35 @@ enum ITParse {
         }
         if !result.isEmpty { return result }
 
-        // 新形式: entity payload
+        // 新形式: entity payload（WEB）。thread側は
+        // commentViewModel形式で上の走査に掛からないため、
+        // viewReplies件数テキストと返信トークンは
+        // threadの出現順で割り当てる（VM実測2026-12-24）
+        var threadInfos: [(text: String?, token: String?)] = []
+        walk(json) { d in
+            guard let thread = dict(d["commentThreadRenderer"])
+            else { return }
+            var replyText: String?
+            if let viewReplies = findValue(
+                in: thread["replies"], key: "viewReplies") {
+                replyText = findText(in: viewReplies, key: "text")
+            }
+            threadInfos.append((replyText, repliesToken(in: thread)))
+        }
         walk(json) { d in
             guard let payload = dict(d["commentEntityPayload"]),
                   let comment = parseCommentEntity(payload),
                   !seen.contains(comment.id) else { return }
-            seen.insert(comment.id)
-            result.append(comment)
+            var item = comment
+            let index = result.count
+            if index < threadInfos.count {
+                if let replyText = threadInfos[index].text {
+                    item.replyCountText = replyText
+                }
+                item.repliesToken = threadInfos[index].token
+            }
+            seen.insert(item.id)
+            result.append(item)
         }
         return result
     }
@@ -2191,10 +2227,11 @@ enum ITParse {
            let contents = renderer["contents"] {
             var token: String?
             walk(contents) { d in
+                // WEBはcontinuationEndpoint配下、MWEBは
+                // button.command配下にcontinuationCommandが
+                // ある（VM実測2026-12-24）。どちらも拾う
                 guard token == nil,
-                      let item = dict(d["continuationItemRenderer"]),
-                      let endpoint = dict(item["continuationEndpoint"]),
-                      let command = dict(endpoint["continuationCommand"])
+                      let command = dict(d["continuationCommand"])
                 else { return }
                 token = string(command["token"])
             }
@@ -2217,7 +2254,10 @@ enum ITParse {
             text: text(r["contentText"]) ?? "",
             likeCountText: text(r["voteCount"]),
             publishedText: text(r["publishedTimeText"]),
-            replyCount: 0,
+            // MWEB形式は件数が数値で入る（viewRepliesの
+            // 件数テキストはMWEB応答に無い。VM実測2026-12-24）
+            replyCount: (r["replyCount"] as? NSNumber)?.intValue
+                ?? Int(string(r["replyCount"]) ?? "") ?? 0,
             replyParams: findText(in: r, key: "createReplyParams"),
             // 投稿主判定。authorCommentBadgeRendererは
             // MWEB／WEB実測では返らず、このBoolが正

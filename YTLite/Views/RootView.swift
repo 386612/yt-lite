@@ -114,6 +114,11 @@ struct RootView: View {
     /// （右のタブへは右へ、左のタブへは左へ）滑らせるため、
     /// 選択状態とは分けて保持する
     @State private var officialPillIndex = 0
+    /// 公式風タブバーのタップ確定の重複防止。タップは
+    /// Button、スライド確定はDragGestureで受けるため、
+    /// 小さく滑らせて離すと両方が同じタブで発火し得る
+    @State private var lastCustomTabTapIndex = -1
+    @State private var lastCustomTabTapAt = Date.distantPast
 
     /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
     /// 旧iOSでは通常のLiquid Glassフォールバックになる）
@@ -288,6 +293,13 @@ struct RootView: View {
     /// 再タップ最上部スクロール・＋の作成シート・Musicの
     /// 詳細閉じ／検索リセット／ライブラリ再取得を揃える
     private func customTabBarTap(_ index: Int) {
+        let now = Date()
+        if index == lastCustomTabTapIndex,
+           now.timeIntervalSince(lastCustomTabTapAt) < 0.25 {
+            return
+        }
+        lastCustomTabTapIndex = index
+        lastCustomTabTapAt = now
         if musicMode {
             // 詳細は閉じ、ライブラリは取り直す
             // （同じタブの再タップでも）。詳細が無く
@@ -503,6 +515,15 @@ struct RootView: View {
                 HStack(spacing: spacing) {
                     ForEach(Array(items.enumerated()),
                             id: \.offset) { index, item in
+                        // タップ確定は既存デザインと同じButtonで
+                        // 受ける。DragGestureのonEndedだけで受けると
+                        // スクロール中の再タップを取りこぼし、
+                        // 最上部へ戻らなかった。スライド確定は
+                        // 下の同時DragGestureが受け、重複は
+                        // customTabBarTap側で弾く
+                        Button {
+                            customTabBarTap(index)
+                        } label: {
                         customTabIcon(
                             index: index,
                             // 選択中は公式画像通り塗りアイコン
@@ -525,20 +546,14 @@ struct RootView: View {
                             .frame(maxWidth: .infinity)
                             .frame(height: 42)
                             .contentShape(Rectangle())
-                            .accessibilityElement()
-                            .accessibilityLabel(
-                                item.label.isEmpty
-                                    ? L("作成") : item.label)
-                            // Buttonをやめてバー全体の
-                            // ドラッグで受けるため、読み上げでは
-                            // ボタンとして選べるよう特性を付ける
-                            .accessibilityAddTraits(
-                                displaySelected == index
-                                    ? [.isButton, .isSelected]
-                                    : .isButton)
-                            .accessibilityAction {
-                                customTabBarTap(index)
-                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            item.label.isEmpty
+                                ? L("作成") : item.label)
+                        .accessibilityAddTraits(
+                            displaySelected == index
+                                ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 10)
@@ -547,7 +562,7 @@ struct RootView: View {
             }
             .frame(height: 50)
             .contentShape(Rectangle())
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         // タップ（ほぼ動かない）ではピルを
@@ -571,9 +586,12 @@ struct RootView: View {
                                       - firstCenter) / step)
                                         .rounded()), 0),
                             count - 1)
+                        let wasDragging = officialTabDragging
                         officialTabDragging = false
                         officialTabDragCenterX = nil
-                        if !cancelled {
+                        // ほぼ動かないタップはButton側で確定済み。
+                        // ここでは実際に滑らせた時だけ確定する
+                        if !cancelled, wasDragging {
                             // ＋は選択にならないためピルは
                             // 元のタブへ戻し、それ以外は確定先へ
                             // タブ順の方向に滑らせる

@@ -1315,10 +1315,10 @@ struct CommentRowView: View {
     /// 返信として表示中（返信件数・返信欄は出さない）
     var isReply: Bool = false
     var onSeek: ((Double) -> Void)? = nil
+    /// 吹き出し押下時。インライン返信欄は出さず、
+    /// 下部入力欄を返信モードにする（シート側が受ける）
+    var onReply: ((CommentItem) -> Void)? = nil
     @State private var liked = false
-    @State private var showReplyField = false
-    @State private var replyDraft = ""
-    @State private var replySent = false
     @State private var showReplies = false
     @State private var replies: [CommentItem] = []
     @State private var repliesNextToken: String?
@@ -1403,7 +1403,7 @@ struct CommentRowView: View {
                         Image(systemName: "hand.thumbsdown")
                         if !isReply {
                             Button {
-                                showReplyField.toggle()
+                                onReply?(comment)
                             } label: {
                                 Image(systemName: "text.bubble")
                             }
@@ -1445,30 +1445,6 @@ struct CommentRowView: View {
                     .foregroundColor(YTColor.secondaryText)
                     .padding(.top, 2)
                 }
-                if showReplyField && !preview {
-                    HStack(spacing: 8) {
-                        TextField(LK("返信を追加…"), text: $replyDraft)
-                            .font(.footnote)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(YTColor.surface)
-                            .cornerRadius(14)
-                        Button(L("送信")) {
-                            Task { await sendReply() }
-                        }
-                        .font(.footnote.bold())
-                        .foregroundColor(YTColor.primaryText)
-                        .disabled(replyDraft.trimmingCharacters(
-                            in: .whitespaces).isEmpty)
-                    }
-                    .padding(.top, 6)
-                }
-                if replySent {
-                    Text(verbatim: L("返信しました"))
-                        .font(.caption2)
-                        .foregroundColor(.green)
-                        .padding(.top, 4)
-                }
                 if showReplies {
                     if loadingReplies && replies.isEmpty {
                         ProgressView()
@@ -1504,7 +1480,14 @@ struct CommentRowView: View {
     }
 
     private var replyCountLabel: String? {
-        if let replyText = comment.replyCountText { return replyText }
+        if let replyText = comment.replyCountText {
+            // WEB entity形式は件数だけ（"795"）で来る
+            if !replyText.isEmpty,
+               replyText.allSatisfy({ $0.isNumber || $0 == "," }) {
+                return Lf("返信 %@ 件", replyText)
+            }
+            return replyText
+        }
         if comment.replyCount > 0 { return Lf("返信 %@ 件", "\(comment.replyCount)") }
         return nil
     }
@@ -1552,22 +1535,6 @@ struct CommentRowView: View {
         if translatedText != nil { showTranslated = true }
     }
 
-    private func sendReply() async {
-        let text = replyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        // replyParamsは認証済み応答にしか入らないため、
-        // 無ければvideoID＋親コメントIDから構築する
-        let params = comment.replyParams
-            ?? videoID.map {
-                InnerTubeData.constructedReplyParams(
-                    videoID: $0, parentID: comment.id)
-            }
-        guard !text.isEmpty, let params else { return }
-        if await api.postReply(params: params, text: text) {
-            replySent = true
-            replyDraft = ""
-            showReplyField = false
-        }
-    }
 }
 
 /// コメント翻訳（翻訳先は設定→表示で選択、デフォルト日本語）。
@@ -1762,6 +1729,11 @@ struct CommentsSheetView: View {
     /// 差し引く。通常動画はパネル下端が画面下端なので0になる
     @State private var panelBottomOffset: CGFloat = 0
     @State private var draft = ""
+    /// 返信モードの対象コメント。nilなら通常コメント。
+    /// 吹き出し押下で入り、キャンセル・送信成功で戻る
+    @State private var replyTarget: CommentItem?
+    @State private var replySent = false
+    @FocusState private var inputFocused: Bool
     @State private var posting = false
     @State private var postError: String?
     @State private var postedTexts: [String] = []
@@ -1871,7 +1843,13 @@ struct CommentsSheetView: View {
                     }
                     ForEach(displayedComments) { comment in
                         CommentRowView(comment: comment, videoID: videoID,
-                                       onSeek: onSeek)
+                                       onSeek: onSeek,
+                                       onReply: { target in
+                                           replyTarget = target
+                                           replySent = false
+                                           postError = nil
+                                           inputFocused = true
+                                       })
                             .onAppear {
                                 // 末尾付近で次ページを先読みする
                                 // （以前は初回ページだけでコメントが
@@ -1909,6 +1887,9 @@ struct CommentsSheetView: View {
                 }
                 .padding(16)
             }
+            // 一覧スクロールでキーボードを閉じる。入力途中の
+            // draftと返信モードは状態として保持される
+            .scrollDismissesKeyboard(.immediately)
             .onChange(of: sortNewest) { _, _ in
                 scrollProxy.scrollTo("commentsTop", anchor: .top)
             }
@@ -1932,9 +1913,45 @@ struct CommentsSheetView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
             }
+            if let replyTarget {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrowshape.turn.up.left")
+                        .font(.caption)
+                    Text(verbatim: Lf("%@への返信",
+                                      replyTarget.authorName))
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        self.replyTarget = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.bold())
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("キャンセル"))
+                }
+                .foregroundColor(YTColor.secondaryText)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+            }
+            if replySent {
+                Text(verbatim: L("返信しました"))
+                    .font(.caption)
+                    .foregroundColor(.green)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+            }
             HStack(spacing: 10) {
-                TextField(Settings.isLoggedIn ? L("コメントを追加…") : L("ログインするとコメントできます"),
+                TextField(Settings.isLoggedIn
+                          ? (replyTarget != nil ? L("返信を追加…")
+                             : L("コメントを追加…"))
+                          : L("ログインするとコメントできます"),
                           text: $draft)
+                    .focused($inputFocused)
                     .font(.subheadline)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -2179,6 +2196,31 @@ struct CommentsSheetView: View {
         guard !text.isEmpty else { return }
         posting = true
         postError = nil
+        // 返信モード: 既存の返信経路で送る
+        if let replyTarget {
+            // replyParamsは認証済み応答にしか入らないため、
+            // 無ければvideoID＋親コメントIDから構築する
+            let params = replyTarget.replyParams
+                ?? videoID.map {
+                    InnerTubeData.constructedReplyParams(
+                        videoID: $0, parentID: replyTarget.id)
+                }
+            guard let params else {
+                postError = L("コメント投稿用の情報を取得できませんでした。")
+                posting = false
+                return
+            }
+            if await api.postReply(params: params, text: text) {
+                draft = ""
+                self.replyTarget = nil
+                replySent = true
+            } else {
+                postError = L("投稿に失敗しました。ログイン状態を確認してください。")
+            }
+            posting = false
+            return
+        }
+        replySent = false
         // MWEB取得時は投稿パラメータが無いので、投稿時にだけWEBで取る
         var params = createCommentParams
         if params == nil, let videoID {

@@ -6,6 +6,7 @@ struct HomeView: View {
     /// 左上ロゴタップでMusic専用UIへ切り替える
     var onLogoTap: () -> Void = {}
     @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @State private var videos: [VideoItem] = FeedCache.load("home")
@@ -112,20 +113,34 @@ struct HomeView: View {
                         }
                         Task { await load(forceReplace: true) }
                     } label: {
-                        Text(verbatim: L(chip.name))
-                            .font(.footnote.bold())
-                            .foregroundColor(selectedChip == chip.name ? YTColor.background : YTColor.primaryText)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(selectedChip == chip.name
-                                        ? YTColor.primaryText
-                                        : YTColor.surface)
-                            .cornerRadius(8)
+                        chipLabel(chip.name)
                     }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+        }
+    }
+
+    /// カテゴリチップ。選択中だけリキッドグラスのカプセル背景を
+    /// 敷き、未選択は背景なしで文字のみ。既存デザイン・旧iOSでは
+    /// 選択中が従来の実色（primaryText）カプセルになる
+    @ViewBuilder
+    private func chipLabel(_ name: String) -> some View {
+        let selected = selectedChip == name
+        let label = Text(verbatim: L(name))
+            .font(.footnote.bold())
+            .foregroundColor(selected && !liquidGlass
+                             ? YTColor.background
+                             : YTColor.primaryText)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .contentShape(Capsule())
+        if selected {
+            label.ytGlassCapsule(fallback: YTColor.primaryText,
+                                 interactive: true)
+        } else {
+            label
         }
     }
 
@@ -182,6 +197,18 @@ struct HomeView: View {
                 } else {
                     withAnimation(.easeInOut(duration: 0.35)) {
                         proxy.scrollTo("home-top", anchor: .top)
+                    }
+                    // スクロールの慣性が残っていると1回目の
+                    // scrollToが打ち消されることがあるため、
+                    // 少し置いてもう一度寄せる（既に最上部なら
+                    // 見た目は変わらない）
+                    Task {
+                        try? await Task.sleep(
+                            nanoseconds: 300_000_000)
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo("home-top",
+                                           anchor: .top)
+                        }
                     }
                 }
             }
@@ -284,6 +311,7 @@ struct HomeView: View {
 struct YTLogoSearchBar: View {
     var onLogoTap: () -> Void = {}
     var onSearchTap: () -> Void = {}
+    @AppStorage(Settings.logoTextKey) private var logoText = ""
 
     var body: some View {
         HStack(spacing: 18) {
@@ -303,9 +331,10 @@ struct YTLogoSearchBar: View {
                             .foregroundColor(.white)
                             .offset(x: 1)
                     }
-                    Text("YTLite")
+                    Text(verbatim: Settings.logoText(logoText))
                         .font(.title3.bold())
                         .foregroundColor(YTColor.primaryText)
+                        .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }

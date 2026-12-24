@@ -2222,11 +2222,15 @@ final class PlayerController: ObservableObject {
     }
 
     var currentChapter: Chapter? {
+        chapter(at: currentTime)
+    }
+
+    func chapter(at time: Double) -> Chapter? {
         var lo = 0
         var hi = chapters.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if chapters[mid].start <= currentTime {
+            if chapters[mid].start <= time {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -4238,7 +4242,8 @@ struct PlayerGestureLayer: View {
 
 
 /// 公式方式シークバー：通常はつまみ無しの細い赤バー、
-/// ドラッグ中だけ白丸と太いバーになる。
+/// ドラッグ中だけ白丸と太いバーになる。ドラッグ中は白丸だけが
+/// 動き、赤バーは開始位置に残る（確定で赤バーが移動）。
 struct SeekBarView: View {
     @Binding var scrubValue: Double
     @Binding var isScrubbing: Bool
@@ -4265,13 +4270,39 @@ struct SeekBarView: View {
     /// 横ドラッグ判定時点の横移動量。判定までの移動分で
     /// シーク位置が一気に跳ばないよう差し引く
     @State private var dragStartOffset: CGFloat = 0
+    /// スライド中に今いるチャプター番号。節目を跨いだ時だけ
+    /// 軽く振動させるため、前回の番号を覚えておく
+    @State private var scrubChapterIndex: Int? = nil
+    @State private var chapterFeedback = UISelectionFeedbackGenerator()
+
+    /// 指定位置のチャプター番号（最初のチャプターより前は-1）
+    private func chapterIndex(at time: Double) -> Int {
+        var lo = 0
+        var hi = chapters.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if chapters[mid].start <= time {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo - 1
+    }
 
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let shown = isScrubbing ? scrubValue : currentTime
-            let fraction = duration > 0
-                ? min(max(shown / duration, 0), 1) : 0
+            // 赤バーはドラッグ開始位置に残し、白丸だけが
+            // スライド先（scrubValue）へ動く。元いた場所が
+            // 分かるようにするため。確定後はcurrentTimeが
+            // シーク先へ更新され、赤バーも移動する
+            let barTime = isScrubbing
+                ? (dragBaseTime ?? currentTime) : currentTime
+            let barFraction = duration > 0
+                ? min(max(barTime / duration, 0), 1) : 0
+            let knobFraction = duration > 0
+                ? min(max(scrubValue / duration, 0), 1) : 0
             // 枠沿いでは端が丸まらないよう矩形、通常はカプセル
             let barShape = flushBottom
                 ? AnyShape(Rectangle()) : AnyShape(Capsule())
@@ -4282,11 +4313,11 @@ struct SeekBarView: View {
                 // バッファ済み（公式の明るいグレー部分）
                 barShape
                     .fill(Color.white.opacity(0.6))
-                    .frame(width: width * min(max(bufferedFraction, fraction), 1),
+                    .frame(width: width * min(max(bufferedFraction, barFraction), 1),
                            height: isScrubbing ? 5 : 3)
                 barShape
                     .fill(YTColor.red)
-                    .frame(width: width * fraction,
+                    .frame(width: width * barFraction,
                            height: isScrubbing ? 5 : 3)
                 // チャプター区切り（公式のセグメント表示）
                 if duration > 0 {
@@ -4304,7 +4335,7 @@ struct SeekBarView: View {
                         // 枠沿い（flushBottom）はZStackが下端揃えのため、
                         // そのままだとつまみの中心がバーの中心より
                         // (14-5)/2=4.5pt上にずれる。バー中心に合わせる
-                        .offset(x: min(max(width * fraction - 7, 0),
+                        .offset(x: min(max(width * knobFraction - 7, 0),
                                        width - 14),
                                 y: flushBottom ? 4.5 : 0)
                 }
@@ -4347,6 +4378,9 @@ struct SeekBarView: View {
                             // 跳ばない公式方式）。以降は移動量だけ動く
                             dragBaseTime = min(max(currentTime, 0), duration)
                             scrubValue = dragBaseTime ?? 0
+                            scrubChapterIndex = chapterIndex(
+                                at: scrubValue)
+                            chapterFeedback.prepare()
                         }
                         isScrubbing = true
                         let delta = Double((value.translation.width
@@ -4354,17 +4388,32 @@ struct SeekBarView: View {
                             * duration
                         scrubValue = min(max((dragBaseTime ?? 0) + delta, 0),
                                          duration)
+                        // チャプターの節目を跨いだ時だけ軽く振動
+                        if !chapters.isEmpty {
+                            let index = chapterIndex(at: scrubValue)
+                            if let previous = scrubChapterIndex,
+                               index != previous {
+                                chapterFeedback.selectionChanged()
+                                chapterFeedback.prepare()
+                            }
+                            scrubChapterIndex = index
+                        }
                     }
                     .onEnded { _ in
                         let wasActive = dragActive
+                        // 確定を先に伝える：currentTimeがシーク先へ
+                        // 更新されてからスクラブ状態を解くことで、
+                        // 赤バーが開始位置からシーク先へ直接移る
+                        // （途中の再生位置へ一瞬跳ばない）
+                        if wasActive, duration > 0 {
+                            onSeek(scrubValue)
+                        }
                         dragActive = false
                         dragIgnored = false
                         dragStartOffset = 0
                         dragBaseTime = nil
+                        scrubChapterIndex = nil
                         isScrubbing = false
-                        // 縦プル・タップだけではシークしない
-                        guard wasActive, duration > 0 else { return }
-                        onSeek(scrubValue)
                     }
             )
             .animation(.easeOut(duration: 0.15), value: isScrubbing)
@@ -4423,11 +4472,17 @@ struct PlaybackTimeLabelView: View {
 struct CurrentChapterLabelView: View {
     @ObservedObject var controller: PlayerController
     @ObservedObject var clock: PlaybackClock
+    @ObservedObject var scrubState: ScrubState
+    var isScrubbing: Bool
 
     var body: some View {
-        // 位置更新で再評価されるよう明示的に読む
+        // 位置更新で再評価されるよう明示的に読む。
+        // スライド中は指先位置のチャプター名へ即時追従する
         let _ = clock.currentTime
-        if let chapter = controller.currentChapter {
+        let chapter = isScrubbing
+            ? controller.chapter(at: scrubState.value)
+            : controller.currentChapter
+        if let chapter {
             HStack {
                 Text(chapter.title)
                     .font(.caption.bold())
@@ -5465,7 +5520,9 @@ struct PlayerView: View {
                 Spacer()
 
                 CurrentChapterLabelView(controller: controller,
-                                        clock: controller.clock)
+                                        clock: controller.clock,
+                                        scrubState: scrubState,
+                                        isScrubbing: isScrubbing)
                 // 公式方式: 時間は左下、全画面矢印は右下。
                 // シークバーはこの列の中ではなく、枠の下端に沿わせて
                 // 全幅で置く（列と重ならないよう下に分ける）
@@ -5637,6 +5694,15 @@ struct PlayerView: View {
                         .allowsHitTesting(showControls
                                           && fullscreenOverlayPullOpacity >= 1)
                         Spacer()
+                        if !controller.chapters.isEmpty {
+                            CurrentChapterLabelView(
+                                controller: controller,
+                                clock: controller.clock,
+                                scrubState: scrubState,
+                                isScrubbing: isScrubbing)
+                                .opacity((showControls || isScrubbing)
+                                         ? fullscreenOverlayPullOpacity : 0)
+                        }
                         HStack(spacing: 8) {
                             PlaybackTimeLabelView(controller: controller,
                                                   clock: controller.clock,
