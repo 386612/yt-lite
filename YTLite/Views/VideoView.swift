@@ -109,6 +109,50 @@ private struct UnifiedPlayerView: View {
     }
 }
 
+/// コメント／チャットリプレイの横ページャ状態。
+/// VideoView本体の@Stateに置くと、ドラッグのたびに
+/// 動画ページ全体（タイトル・関連動画等）が再評価されるため、
+/// ずれを付けるモディファイアとインジケータだけが購読する
+/// （CommentPanelLayoutStateと同じ方式）
+@MainActor
+private final class CommentPagerState: ObservableObject {
+    @Published var page = 0 // 0=コメント 1=チャットリプレイ
+    @Published var drag: CGFloat = 0
+}
+
+/// ページャの横ずれ。isReplayCard側は1ページ分右に置く
+private struct CommentPagerOffsetModifier: ViewModifier {
+    @ObservedObject var pager: CommentPagerState
+    let width: CGFloat
+    let isReplayCard: Bool
+
+    func body(content: Content) -> some View {
+        let offset = -CGFloat(pager.page) * width + pager.drag
+            + (isReplayCard ? width : 0)
+        content.offset(x: offset)
+    }
+}
+
+/// 右上の丸印インジケータ（公式方式）。現在のページだけ
+/// 横長の丸になり、もう一方は小さい丸
+private struct CommentPagerIndicator: View {
+    @ObservedObject var pager: CommentPagerState
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<2, id: \.self) { page in
+                Capsule()
+                    .fill(page == pager.page
+                          ? YTColor.primaryText
+                          : YTColor.secondaryText.opacity(0.5))
+                    .frame(width: page == pager.page ? 16 : 6,
+                           height: 6)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: pager.page)
+    }
+}
+
 /// 動画ページ：上部プレーヤー固定＋下スクロール（公式の構成）
 struct VideoView: View {
     let video: VideoItem
@@ -148,8 +192,10 @@ struct VideoView: View {
     // （右上の丸印インジケータで現在位置を表示）
     @State private var liveChatIsReplay = false
     @State private var chatReplayShown = false
-    @State private var commentPagerPage = 0 // 0=コメント 1=チャットリプレイ
-    @State private var commentPagerDrag: CGFloat = 0
+    /// ページャ状態は購読しない形で持つ（@StateObjectにすると
+    /// ドラッグのたびに動画ページ全体が再評価される。
+    /// 購読はずれモディファイアとインジケータだけ）
+    @State private var commentPager = CommentPagerState()
     @State private var commentPagerWidth: CGFloat = 0
     @State private var commentPagerHeight: CGFloat = 0
     @State private var commentSwipeMoved = false
@@ -323,8 +369,8 @@ struct VideoView: View {
                         onHide: {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 chatReplayShown = false
-                                commentPagerPage = 0
-                                commentPagerDrag = 0
+                                commentPager.page = 0
+                                commentPager.drag = 0
                             }
                         })
                     .id("replay-" + liveChatContinuation)
@@ -685,24 +731,8 @@ struct VideoView: View {
     private func showChatReplay() {
         withAnimation(.easeInOut(duration: 0.25)) {
             chatReplayShown = true
-            commentPagerDrag = 0
+            commentPager.drag = 0
         }
-    }
-
-    /// 右上の丸印インジケータ（公式方式）。現在のページだけ
-    /// 横長の丸になり、もう一方は小さい丸
-    private var commentPagerIndicator: some View {
-        HStack(spacing: 5) {
-            ForEach(0..<2, id: \.self) { page in
-                Capsule()
-                    .fill(page == commentPagerPage
-                          ? YTColor.primaryText
-                          : YTColor.secondaryText.opacity(0.5))
-                    .frame(width: page == commentPagerPage ? 16 : 6,
-                           height: 6)
-            }
-        }
-        .animation(.easeInOut(duration: 0.2), value: commentPagerPage)
     }
 
     /// チャットリプレイ側のカード。コメントプレビューと
@@ -760,8 +790,9 @@ struct VideoView: View {
         if hasChatReplay {
             let width = commentPagerWidth > 0
                 ? commentPagerWidth : UIScreen.main.bounds.width
-            let offset = -CGFloat(commentPagerPage) * width
-                + commentPagerDrag
+            // 横ずれは専用モディファイアだけが購読する。
+            // ここでdragを読むとドラッグのたびに動画ページ
+            // 全体が再評価されてしまう
             ZStack(alignment: .topLeading) {
                 content()
                     .background {
@@ -776,13 +807,17 @@ struct VideoView: View {
                                 }
                         }
                     }
-                    .offset(x: offset)
+                    .modifier(CommentPagerOffsetModifier(
+                        pager: commentPager, width: width,
+                        isReplayCard: false))
                 chatReplayCard
-                    .offset(x: offset + width)
+                    .modifier(CommentPagerOffsetModifier(
+                        pager: commentPager, width: width,
+                        isReplayCard: true))
             }
             .clipped()
             .overlay(alignment: .topTrailing) {
-                commentPagerIndicator
+                CommentPagerIndicator(pager: commentPager)
                     .padding(.top, 24)
                     .padding(.trailing, 24)
             }
@@ -807,11 +842,11 @@ struct VideoView: View {
                         }
                         commentSwipeMoved = true
                         // 端のページでは外側へ引けないようにする
-                        if commentPagerPage == 0 {
-                            commentPagerDrag = min(
+                        if commentPager.page == 0 {
+                            commentPager.drag = min(
                                 0, max(-width, value.translation.width))
                         } else {
-                            commentPagerDrag = max(
+                            commentPager.drag = max(
                                 0, min(width, value.translation.width))
                         }
                     }
@@ -822,19 +857,19 @@ struct VideoView: View {
                         commentSwipeMoved = false
                         let threshold = width * 0.25
                         let predicted = value.predictedEndTranslation.width
-                        var target = commentPagerPage
-                        if commentPagerPage == 0,
+                        var target = commentPager.page
+                        if commentPager.page == 0,
                            value.translation.width < -threshold
                             || predicted < -width * 0.5 {
                             target = 1
-                        } else if commentPagerPage == 1,
+                        } else if commentPager.page == 1,
                                   value.translation.width > threshold
                                     || predicted > width * 0.5 {
                             target = 0
                         }
                         withAnimation(.easeInOut(duration: 0.25)) {
-                            commentPagerPage = target
-                            commentPagerDrag = 0
+                            commentPager.page = target
+                            commentPager.drag = 0
                         }
                     })
         } else {
@@ -968,9 +1003,9 @@ struct VideoView: View {
                        Date().timeIntervalSince(endedAt) < 0.35 {
                         return
                     }
-                    if commentPagerDrag != 0 {
+                    if commentPager.drag != 0 {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            commentPagerDrag = 0
+                            commentPager.drag = 0
                         }
                         return
                     }
@@ -1137,8 +1172,8 @@ struct VideoView: View {
         liveChatStartsWithTop = page.liveChatStartsWithTop
         liveChatIsReplay = page.liveChatIsReplay
         chatReplayShown = false
-        commentPagerPage = 0
-        commentPagerDrag = 0
+        commentPager.page = 0
+        commentPager.drag = 0
         // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
         let danmakuTask: Task<Void, Never>? = session.danmakuOn
             ? Task {
@@ -1654,6 +1689,36 @@ private final class CommentPanelLayoutState: ObservableObject {
     @Published var offset: CGFloat = 0
 }
 
+/// ライブチャットの最下部追従判定。スクロールのたびに
+/// 状態を更新して一覧全体を再評価しないよう、購読されない
+/// 保持物に置く（末尾センチネルの位置で判定する）
+@MainActor
+private final class LiveChatScrollTracker {
+    /// 最下部付近にいるか（新着で追従してよいか）
+    var isNearBottom = true
+    /// 一覧末尾・表示枠の下端（画面座標）
+    var contentBottomY: CGFloat = 0
+    var viewportBottomY: CGFloat = 0
+    /// 新着で内容が伸びた時刻。伸びた直後のセンチネル消失は
+    /// ユーザーが上へスクロールしたのではなく押し出された
+    /// だけなので、追従を切らない
+    var lastGrowthAt = Date.distantPast
+    /// 内容が伸びる直前に最下部付近にいたか。伸びた直後は
+    /// 末尾位置だけ見ると離れたように見えるため、追従判定は
+    /// こちらを使う
+    var wasNearBottomAtGrowth = true
+
+    /// 新着へ追従してよいか
+    var shouldFollow: Bool {
+        Date().timeIntervalSince(lastGrowthAt) < 1
+            ? wasNearBottomAtGrowth : isNearBottom
+    }
+
+    func update() {
+        isNearBottom = contentBottomY - viewportBottomY <= 80
+    }
+}
+
 private struct CommentPanelFrameModifier: ViewModifier {
     @ObservedObject var layout: CommentPanelLayoutState
     let defaultHeight: CGFloat?
@@ -1757,14 +1822,36 @@ struct CommentsSheetView: View {
         return ((sortedBase ?? comments) + extraComments)
             .filter { seen.insert($0.id).inserted }
     }
-    /// 表示分。絞り込み中は本文にタイムスタンプを含むものだけ
+    /// 表示分のキャッシュ。以前はbody評価のたびに重複除去と
+    /// タイムスタンプ判定（正規表現）を全件やり直しており、
+    /// 入力欄に1文字打つたびに走っていた。入力が変わった
+    /// 時だけrefreshDisplayedCacheで作り直す
+    @State private var displayedCache: [CommentItem] = []
+    @State private var displayedPostedCache: [String] = []
+    @State private var displayedCacheReady = false
+
+    private func refreshDisplayedCache() {
+        let all = allComments
+        displayedCache = timestampOnly
+            ? all.filter { LinkedTextView.hasTimestamp($0.text) }
+            : all
+        displayedPostedCache = timestampOnly
+            ? postedTexts.filter { LinkedTextView.hasTimestamp($0) }
+            : postedTexts
+        displayedCacheReady = true
+    }
+
+    /// 表示分。絞り込み中は本文にタイムスタンプを含むものだけ。
+    /// キャッシュ準備前（初回描画）だけその場で計算する
     private var displayedComments: [CommentItem] {
-        timestampOnly
+        if displayedCacheReady { return displayedCache }
+        return timestampOnly
             ? allComments.filter { LinkedTextView.hasTimestamp($0.text) }
             : allComments
     }
     private var displayedPostedTexts: [String] {
-        timestampOnly
+        if displayedCacheReady { return displayedPostedCache }
+        return timestampOnly
             ? postedTexts.filter { LinkedTextView.hasTimestamp($0) }
             : postedTexts
     }
@@ -2002,10 +2089,19 @@ struct CommentsSheetView: View {
                 keyboardHeight = height
             }
         }
-        .onAppear { if nextToken == nil { nextToken = continuation } }
+        .onAppear {
+            if nextToken == nil { nextToken = continuation }
+            refreshDisplayedCache()
+        }
         // ショート等、表示後にトークンが届く場合に追従する
         .onChange(of: continuation) { _, token in
             if nextToken == nil { nextToken = token }
+        }
+        // 親から初回分が差し替わった場合の追従
+        // （通常の追加・並び替え・絞り込みは各処理側で
+        // 即座に作り直す）
+        .onChange(of: comments) { _, _ in
+            refreshDisplayedCache()
         }
     }
 
@@ -2044,6 +2140,7 @@ struct CommentsSheetView: View {
     private var timestampChip: some View {
         Button {
             timestampOnly.toggle()
+            refreshDisplayedCache()
             if timestampOnly {
                 Task { await fillTimestampComments() }
             }
@@ -2111,6 +2208,7 @@ struct CommentsSheetView: View {
         }
         sortedBase = fetched.comments
         extraComments = []
+        refreshDisplayedCache()
         nextToken = fetched.continuation
         loadMoreFailed = false
         sortNewest = newest
@@ -2128,6 +2226,7 @@ struct CommentsSheetView: View {
             let known = Set(allComments.map(\.id))
             let added = fetched.comments.filter { !known.contains($0.id) }
             extraComments += added
+            refreshDisplayedCache()
             nextToken = (fetched.continuation == token || added.isEmpty)
                 ? nil : fetched.continuation
         } else {
@@ -2233,6 +2332,7 @@ struct CommentsSheetView: View {
         }
         if await api.postComment(params: params, text: text) {
             postedTexts.insert(text, at: 0)
+            refreshDisplayedCache()
             draft = ""
         } else {
             postError = L("投稿に失敗しました。ログイン状態を確認してください。")
@@ -2384,10 +2484,14 @@ struct LiveChatView: View {
     /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
     /// 隠し、最上部が一瞬見えてから下へ流れるのを防ぐ
     @State private var initialScrollDone = false
-    @State private var continuation: String?
+    /// 読書中（最下部から離れている間）に新着が来たか。
+    /// 「新着あり」ボタンの表示に使う
+    @State private var hasNewMessages = false
     @State private var modeToken: String?
     @State private var showingTop: Bool?
-    private let api = InnerTubeData()
+    /// 最下部追従の判定（購読されない保持物。スクロールで
+    /// 一覧全体を再評価しないため）
+    @State private var scrollTracker = LiveChatScrollTracker()
 
     private var canSwitchMode: Bool {
         topContinuation != nil && allContinuation != nil
@@ -2484,10 +2588,101 @@ struct LiveChatView: View {
                             chatRow(message)
                                 .id(message.id)
                         }
+                        // 末尾センチネル。表示枠の下端との距離で
+                        // 「最下部付近にいるか」を判定し、読書中に
+                        // 新着で最下部へ引き戻さないようにする
+                        Color.clear.frame(height: 1)
+                            .background {
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .onAppear {
+                                            scrollTracker
+                                                .contentBottomY =
+                                                geo.frame(in: .global)
+                                                    .maxY
+                                            scrollTracker.update()
+                                            hideNewButtonIfNearBottom()
+                                        }
+                                        .onChange(
+                                            of: geo.frame(in: .global)
+                                                .maxY
+                                        ) { _, maxY in
+                                            scrollTracker
+                                                .contentBottomY = maxY
+                                            scrollTracker.update()
+                                            hideNewButtonIfNearBottom()
+                                        }
+                                }
+                            }
+                            .onDisappear {
+                                // 新着で押し出された直後は切らない。
+                                // 上へ大きくスクロールして末尾が
+                                // 生成範囲外になった時だけ追従を切る
+                                if Date().timeIntervalSince(
+                                    scrollTracker.lastGrowthAt) > 0.6 {
+                                    scrollTracker.isNearBottom = false
+                                }
+                            }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                .background {
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                scrollTracker.viewportBottomY =
+                                    geo.frame(in: .global).maxY
+                                scrollTracker.update()
+                            }
+                            .onChange(
+                                of: geo.frame(in: .global).maxY
+                            ) { _, maxY in
+                                scrollTracker.viewportBottomY = maxY
+                                scrollTracker.update()
+                            }
+                    }
+                }
+                // 読書中に新着が来たら下部にボタンを出し、
+                // 押すと最下部へ戻る（公式方式）
+                .overlay(alignment: .bottom) {
+                    if hasNewMessages {
+                        Button {
+                            hasNewMessages = false
+                            scrollTracker.isNearBottom = true
+                            scrollTracker.wasNearBottomAtGrowth = true
+                            let target = isReplay
+                                ? (replayVisibleCount > 0
+                                   && replayVisibleCount
+                                       <= messages.count
+                                   ? messages[replayVisibleCount - 1].id
+                                   : nil)
+                                : messages.last?.id
+                            if let target {
+                                scrollToBottom(proxy, id: target)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(verbatim: L("新着あり"))
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.bold())
+                            }
+                            .font(.footnote.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(YTColor.blue, in: Capsule())
+                            .shadow(color: .black.opacity(0.3),
+                                    radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.bottom, 12)
+                        .transition(.move(edge: .bottom)
+                            .combined(with: .opacity))
+                    }
+                }
+                .animation(.easeInOut(duration: 0.2),
+                           value: hasNewMessages)
                 // 初回は最下部に置いてから見せる（最上部から
                 // アニメーションで下へ流れるのを防ぐ）。
                 // 取得中（表示件数0）の間はプレースホルダを見せる
@@ -2499,16 +2694,26 @@ struct LiveChatView: View {
                         // モード切替・リプレイのシークで空になったら
                         // 次の初回表示も最下部から始める
                         initialScrollDone = false
+                        hasNewMessages = false
+                        scrollTracker.isNearBottom = true
                         return
                     }
-                    if !isReplay, let last = messages.last {
+                    // 最下部付近にいる時だけ新着へ追従する。
+                    // 上へスクロールして読んでいる間は引き戻さない
+                    if !isReplay, let last = messages.last,
+                       !initialScrollDone
+                           || scrollTracker.shouldFollow {
                         scrollToBottom(proxy, id: last.id)
                     }
                 }
                 .onChange(of: replayVisibleCount) { _, count in
                     if count == 0 {
                         initialScrollDone = false
-                    } else if count <= messages.count {
+                        hasNewMessages = false
+                        scrollTracker.isNearBottom = true
+                    } else if count <= messages.count,
+                              !initialScrollDone
+                                  || scrollTracker.shouldFollow {
                         scrollToBottom(proxy, id: messages[count - 1].id)
                     }
                 }
@@ -2696,6 +2901,13 @@ struct LiveChatView: View {
         }
     }
 
+    /// 自分で最下部付近まで戻ったら「新着あり」を消す
+    private func hideNewButtonIfNearBottom() {
+        if hasNewMessages, scrollTracker.isNearBottom {
+            hasNewMessages = false
+        }
+    }
+
     private func switchMode(top: Bool) {
         guard let token = top ? topContinuation : allContinuation,
               token != (modeToken ?? initialContinuation) else {
@@ -2704,60 +2916,40 @@ struct LiveChatView: View {
         }
         showingTop = top
         messages = []
+        hasNewMessages = false
+        scrollTracker.isNearBottom = true
         modeToken = token
     }
 
     /// チャットリプレイ：再生位置に合わせてメッセージを表示する。
-    /// 取得は位置の少し先まで先読みし、シーク（前後への大きな
-    /// 移動）では初期トークン＋新しい位置で取り直す
+    /// 取得は弾幕と共有する（LiveChatReplayHub）。シーク時の
+    /// 取り直しはリセット通知で受け、こちらは表示件数の
+    /// 追従だけを回す
     private func pollReplay() async {
-        var token: String? = nil
-        var started = false
+        let playerRef = player
+        let id = LiveChatReplayHub.shared.subscribe(
+            initialToken: initialContinuation,
+            position: { playerRef?.currentTime ?? 0 }
+        ) { [self] batch, isReset in
+            if isReset {
+                messages = []
+                replayVisibleCount = 0
+                hasNewMessages = false
+            }
+            let known = Set(messages.map(\.id))
+            messages += batch.filter { !known.contains($0.id) }
+            messages.sort {
+                ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
+            }
+        }
         var lastPosition: Double = -1
-        var fetching = false
         while !Task.isCancelled {
             let position = player?.currentTime ?? 0
             let positionMs = Int64(max(position, 0) * 1000)
-            // シーク判定：後方へ戻った／取得済み範囲を大きく
-            // 超えて進んだ場合は取り直す
-            let bufferedEnd = messages.last?.offsetMs ?? 0
-            let seeked = lastPosition >= 0
-                && (position < lastPosition - 10
-                    || (position > lastPosition + 10
-                        && positionMs > bufferedEnd + 60_000))
-            if !started || seeked {
-                started = true
-                if seeked {
-                    messages = []
-                    replayVisibleCount = 0
-                }
-                let result = await api.liveChatReplay(
-                    continuation: initialContinuation,
-                    offsetMs: positionMs)
-                let known = Set(messages.map(\.id))
-                messages += result.messages.filter {
-                    !known.contains($0.id)
-                }
-                messages.sort {
-                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
-                }
-                token = result.continuation
-            } else if let current = token,
-                      bufferedEnd - positionMs < 15_000, !fetching {
-                // 先読みが残り15秒分を切ったら次の塊を取る
-                fetching = true
-                let result = await api.liveChatReplay(
-                    continuation: current, offsetMs: positionMs)
-                let known = Set(messages.map(\.id))
-                messages += result.messages.filter {
-                    !known.contains($0.id)
-                }
-                messages.sort {
-                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
-                }
-                token = result.continuation
-                fetching = false
-            }
+            // シークで表示分が跳ぶのは新着ではない
+            let seekJump = lastPosition >= 0
+                && abs(position - lastPosition) > 10
+            if seekJump { hasNewMessages = false }
             // 古い分は捨てる（後方シーク時は取り直すため問題ない）
             if messages.count > 600 {
                 let drop = messages.count - 600
@@ -2768,26 +2960,55 @@ struct LiveChatView: View {
                 ($0.offsetMs ?? 0) <= positionMs
             }.count
             if visible != replayVisibleCount {
+                if visible > replayVisibleCount {
+                    scrollTracker.wasNearBottomAtGrowth =
+                        scrollTracker.isNearBottom
+                    scrollTracker.lastGrowthAt = Date()
+                    if initialScrollDone, !seekJump,
+                       !scrollTracker.isNearBottom {
+                        hasNewMessages = true
+                    }
+                }
                 replayVisibleCount = visible
             }
             lastPosition = position
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
+        LiveChatReplayHub.shared.unsubscribe(
+            initialToken: initialContinuation, id: id)
     }
 
+    /// ライブチャット取得。弾幕と共有ポーリングする
+    /// （LiveChatHub）。同じ初期トークンなら取得は1本で、
+    /// 後から開いた場合は保持分が初回分として渡る
     private func poll(from start: String) async {
-        var token: String? = start
-        while !Task.isCancelled, let current = token {
-            let result = await api.liveChat(continuation: current)
+        let tracker = scrollTracker
+        let id = LiveChatHub.shared.subscribe(
+            initialToken: start
+        ) { [self] batch, _, _ in
+            // 新着で内容が伸びる前の追従状態と時刻を先に
+            // 記録する（末尾センチネルの押し出し消失や、
+            // 伸びた直後の距離判定と区別するため）
+            let wasNearBottom = tracker.isNearBottom
+            tracker.wasNearBottomAtGrowth = wasNearBottom
+            tracker.lastGrowthAt = Date()
             let known = Set(messages.map(\.id))
-            messages += result.messages.filter { !known.contains($0.id) }
+            let fresh = batch.filter { !known.contains($0.id) }
+            messages += fresh
+            // 読書中に新着が来たら「新着あり」を出す
+            if !fresh.isEmpty, initialScrollDone, !wasNearBottom {
+                hasNewMessages = true
+            }
             if messages.count > 300 {
                 messages = Array(messages.suffix(300))
             }
-            token = result.continuation
-            continuation = token
-            let wait = max(result.timeoutMs, 2000)
-            try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
         }
+        // タスクが生きている間だけ購読する。モード切替・
+        // パネルを閉じる等でタスクが終われば解除する
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        LiveChatHub.shared.unsubscribe(
+            initialToken: start, id: id)
     }
 }

@@ -27,20 +27,48 @@ enum SecureStore {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if let cached = cache[key] { return cached }
-        let value: String
-        if let stored = keychainRead(key), !stored.isEmpty {
-            value = stored
-            keychainPersisted.insert(key)
-        } else {
-            let legacy = UserDefaults.standard.string(forKey: key) ?? ""
-            if !legacy.isEmpty, keychainWrite(key, value: legacy) {
+        let (stored, status) = keychainRead(key)
+        // UserDefaults側に値がある場合は、Keychain書き込み
+        // 失敗時のフォールバック（新しい値）か、削除失敗時の
+        // 空文字マーカー（消したはずの値）のどちらか。
+        // Keychain側の古い値を優先すると、更新前のトークンや
+        // ログアウト済みトークンが再起動後に復活するため、
+        // 両方ある時はUserDefaults側を正として移行を試みる
+        if UserDefaults.standard.object(forKey: key) != nil {
+            let fallback =
+                UserDefaults.standard.string(forKey: key) ?? ""
+            if fallback.isEmpty {
+                // 削除マーカー。Keychain側の削除を再試行し、
+                // 消せたらマーカーも消す
+                if keychainDelete(key) {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+                keychainPersisted.remove(key)
+                cache[key] = ""
+                return ""
+            }
+            if keychainWrite(key, value: fallback) {
                 UserDefaults.standard.removeObject(forKey: key)
                 keychainPersisted.insert(key)
+            } else {
+                keychainPersisted.remove(key)
             }
-            value = legacy
+            cache[key] = fallback
+            return fallback
         }
-        cache[key] = value
-        return value
+        if let stored, !stored.isEmpty {
+            keychainPersisted.insert(key)
+            cache[key] = stored
+            return stored
+        }
+        // 「無い」以外の読み取り失敗（初回ロック解除前等）は
+        // 空文字をキャッシュしない。キャッシュすると、その
+        // セッション中ずっと未ログイン扱いになってしまう
+        if status != errSecItemNotFound, status != errSecSuccess {
+            return ""
+        }
+        cache[key] = ""
+        return ""
     }
 
     static func setString(_ value: String, forKey key: String) {
@@ -54,9 +82,15 @@ enum SecureStore {
         }
         cache[key] = value
         if value.isEmpty {
-            keychainDelete(key)
             keychainPersisted.remove(key)
-            UserDefaults.standard.removeObject(forKey: key)
+            if keychainDelete(key) {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else {
+                // 削除できなかった分が再起動後に復活しない
+                // よう、空文字マーカーを残す（読み取り時に
+                // 削除を再試行する）
+                UserDefaults.standard.set("", forKey: key)
+            }
             return
         }
         if keychainWrite(key, value: value) {
@@ -65,6 +99,11 @@ enum SecureStore {
         } else {
             keychainPersisted.remove(key)
             UserDefaults.standard.set(value, forKey: key)
+            // Keychain側に古い値が残っていると、再起動後に
+            // そちらが読まれて旧トークンが復活し得るため、
+            // 消せる分は消しておく（消せなくても読み取り側が
+            // UserDefaults側を優先する）
+            keychainDelete(key)
         }
     }
 
@@ -79,14 +118,20 @@ enum SecureStore {
         ]
     }
 
-    private static func keychainRead(_ key: String) -> String? {
+    /// 値とステータスを返す。「無い」（errSecItemNotFound）と
+    /// その他の失敗を区別するため（失敗を空文字として
+    /// キャッシュしない）
+    private static func keychainRead(
+        _ key: String) -> (value: String?, status: OSStatus) {
         var query = baseQuery(key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return (nil, status)
+        }
+        return (String(data: data, encoding: .utf8), status)
     }
 
     @discardableResult
@@ -100,7 +145,16 @@ enum SecureStore {
         var add = query
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let addStatus = SecItemAdd(add as CFDictionary, nil)
+        if addStatus == errSecSuccess { return true }
+        // 更新と追加の間に他経路が入れた場合は更新で上書きする
+        // （追加失敗のまま古い値が残るのを防ぐ）
+        if addStatus == errSecDuplicateItem {
+            return SecItemUpdate(query as CFDictionary,
+                                 update as CFDictionary)
+                == errSecSuccess
+        }
+        return false
     }
 
     @discardableResult

@@ -170,7 +170,10 @@ enum Format {
             ("day", 86400), ("week", 7 * 86400),
             ("month", 30 * 86400), ("year", 365 * 86400),
         ]
-        // 数字の直後に単位が来る箇所を探す（「配信開始: 3時間前」等も拾う）
+        // 数字の直後に単位＋相対接尾辞（前／ago）が来る箇所を
+        // 探す（「配信開始: 3時間前」等も拾う）。接尾辞を
+        // 必須にしないと「2024年1月1日」の「2024年」を
+        // 「2024年前」と誤読する
         var number = ""
         var index = text.startIndex
         while index < text.endIndex {
@@ -180,6 +183,16 @@ enum Format {
             } else if !number.isEmpty {
                 let rest = text[index...].drop(while: { $0 == " " })
                 for (unit, seconds) in units where rest.hasPrefix(unit) {
+                    var suffix = rest.dropFirst(unit.count)
+                        .drop(while: { $0 == " " })
+                    // 英語の複数形（"3 days ago"）
+                    if suffix.hasPrefix("s") {
+                        suffix = suffix.dropFirst()
+                            .drop(while: { $0 == " " })
+                    }
+                    guard suffix.hasPrefix("前")
+                        || suffix.lowercased().hasPrefix("ago")
+                    else { continue }
                     guard let value = Double(number) else { return nil }
                     return now.addingTimeInterval(-value * seconds)
                 }

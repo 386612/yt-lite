@@ -23,6 +23,261 @@ struct DanmakuComment: Identifiable {
     }
 }
 
+/// ライブチャットの共有ポーリング。
+/// 以前は弾幕とチャット欄（LiveChatView）が同じ継続
+/// トークンから別々にポーリングし、両方表示中は取得が
+/// 二重（最大30回/分×2）になっていた。初期トークンが
+/// 同じ購読者は1本のポーリングを共有し、後から参加した
+/// 購読者には保持分（直近300件）を初回分として渡す。
+/// トップ／すべての切替など初期トークンが違う場合は
+/// 別セッションになる。リプレイは下のLiveChatReplayHub
+@MainActor
+final class LiveChatHub {
+    static let shared = LiveChatHub()
+
+    /// (新着メッセージ, 初回分かどうか, 継続トークンが
+    /// 無くなって終了したかどうか)
+    typealias Handler = ([InnerTubeData.LiveChatMessage],
+                         Bool, Bool) -> Void
+
+    private final class Session {
+        var token: String?
+        var history: [InnerTubeData.LiveChatMessage] = []
+        var subscribers: [UUID: Handler] = [:]
+        var deliveredFirst = Set<UUID>()
+        var task: Task<Void, Never>?
+    }
+
+    private var sessions: [String: Session] = [:]
+    private let api = InnerTubeData()
+
+    private init() {}
+
+    func subscribe(initialToken: String,
+                   handler: @escaping Handler) -> UUID {
+        let id = UUID()
+        if let session = sessions[initialToken] {
+            session.subscribers[id] = handler
+            if !session.history.isEmpty {
+                session.deliveredFirst.insert(id)
+                handler(session.history, true, false)
+            }
+            return id
+        }
+        let session = Session()
+        session.token = initialToken
+        session.subscribers[id] = handler
+        sessions[initialToken] = session
+        session.task = Task { [weak self] in
+            await self?.poll(initialToken: initialToken,
+                             session: session)
+        }
+        return id
+    }
+
+    func unsubscribe(initialToken: String, id: UUID) {
+        guard let session = sessions[initialToken],
+              session.subscribers.removeValue(forKey: id) != nil
+        else { return }
+        session.deliveredFirst.remove(id)
+        if session.subscribers.isEmpty {
+            session.task?.cancel()
+            sessions.removeValue(forKey: initialToken)
+        }
+    }
+
+    private func poll(initialToken: String,
+                      session: Session) async {
+        while !Task.isCancelled, let current = session.token {
+            let result = await api.liveChat(continuation: current)
+            guard !Task.isCancelled else { return }
+            let known = Set(session.history.map(\.id))
+            session.history += result.messages.filter {
+                !known.contains($0.id)
+            }
+            if session.history.count > 300 {
+                session.history = Array(
+                    session.history.suffix(300))
+            }
+            session.token = result.continuation
+            let ended = result.continuation == nil
+            // 配信中に購読解除されても安全なよう写しを回す
+            for (id, handler) in Array(session.subscribers) {
+                let isFirst = !session.deliveredFirst.contains(id)
+                if !result.messages.isEmpty {
+                    session.deliveredFirst.insert(id)
+                }
+                handler(result.messages, isFirst, ended)
+            }
+            if ended {
+                // 取得失敗も配信終了も同じ形で返るため
+                // 区別できない。ここでポーリングを終える
+                // （購読者が残っていても、再表示時は
+                // 新しいセッションで取り直す）
+                if sessions[initialToken] === session {
+                    sessions.removeValue(forKey: initialToken)
+                }
+                return
+            }
+            // サーバー指定の間隔を尊重しつつ上下限を付ける
+            let waitMs = min(max(result.timeoutMs, 2000), 15000)
+            try? await Task.sleep(
+                nanoseconds: UInt64(waitMs) * 1_000_000)
+        }
+    }
+}
+
+/// チャットリプレイの共有取得。以前は弾幕とチャット欄
+/// （LiveChatView）が同じ初期トークンから別々に取得し、
+/// 両方表示中は取得が二重になっていた。購読者は再生位置
+/// の取得方法と受け取り口を渡し、取得は初期トークンごとに
+/// 1本だけ回す。シーク（前後への大きな移動）では初期
+/// トークン＋新しい位置で取り直し、購読者へリセットを
+/// 通知する。後から参加した購読者には保持分を渡す
+@MainActor
+final class LiveChatReplayHub {
+    static let shared = LiveChatReplayHub()
+
+    /// (新着メッセージ, リセットかどうか)。リセット時は
+    /// 購読者側の保持分を捨ててから受け取ること
+    typealias Handler = ([InnerTubeData.LiveChatMessage],
+                         Bool) -> Void
+
+    private final class Session {
+        var token: String?
+        var history: [InnerTubeData.LiveChatMessage] = []
+        var subscribers: [UUID: (position: () -> Double,
+                                  handler: Handler)] = [:]
+        var task: Task<Void, Never>?
+        var started = false
+        var lastPosition: Double = -1
+        var endDiagRecorded = false
+    }
+
+    private var sessions: [String: Session] = [:]
+    private let api = InnerTubeData()
+
+    private init() {}
+
+    func subscribe(initialToken: String,
+                   position: @escaping () -> Double,
+                   handler: @escaping Handler) -> UUID {
+        let id = UUID()
+        if let session = sessions[initialToken] {
+            session.subscribers[id] = (position, handler)
+            if !session.history.isEmpty {
+                handler(session.history, false)
+            }
+            return id
+        }
+        let session = Session()
+        session.subscribers[id] = (position, handler)
+        sessions[initialToken] = session
+        session.task = Task { [weak self] in
+            await self?.loop(initialToken: initialToken,
+                             session: session)
+        }
+        return id
+    }
+
+    func unsubscribe(initialToken: String, id: UUID) {
+        guard let session = sessions[initialToken],
+              session.subscribers.removeValue(forKey: id) != nil
+        else { return }
+        if session.subscribers.isEmpty {
+            session.task?.cancel()
+            sessions.removeValue(forKey: initialToken)
+        }
+    }
+
+    private func notify(_ session: Session,
+                        _ messages: [InnerTubeData.LiveChatMessage],
+                        reset: Bool) {
+        // 配信中に購読解除されても安全なよう写しを回す
+        for subscriber in Array(session.subscribers.values) {
+            subscriber.handler(messages, reset)
+        }
+    }
+
+    private func loop(initialToken: String,
+                      session: Session) async {
+        while !Task.isCancelled {
+            guard sessions[initialToken] === session,
+                  !session.subscribers.isEmpty else { return }
+            // 購読者は同じ再生位置を見る想定。ずれても
+            // 先行している方に合わせて先読みする
+            let position = session.subscribers.values
+                .map { $0.position() }.max() ?? 0
+            let positionMs = Int64(max(position, 0) * 1000)
+            let bufferedEnd = session.history.last?.offsetMs ?? 0
+            let seeked = session.lastPosition >= 0
+                && (position < session.lastPosition - 10
+                    || (position > session.lastPosition + 10
+                        && positionMs > bufferedEnd + 60_000))
+            if !session.started || seeked {
+                session.started = true
+                if seeked { session.endDiagRecorded = false }
+                let result = await api.liveChatReplay(
+                    continuation: initialToken,
+                    offsetMs: positionMs)
+                guard !Task.isCancelled,
+                      sessions[initialToken] === session
+                else { return }
+                var seen = Set<String>()
+                session.history = result.messages.filter {
+                    seen.insert($0.id).inserted
+                }.sorted {
+                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
+                }
+                session.token = result.continuation
+                recordEndDiagIfNeeded(session,
+                                      count: result.messages.count)
+                notify(session, session.history, reset: true)
+            } else if let current = session.token,
+                      bufferedEnd - positionMs < 15_000 {
+                // 先読みが残り15秒分を切ったら次の塊を取る
+                let result = await api.liveChatReplay(
+                    continuation: current, offsetMs: positionMs)
+                guard !Task.isCancelled,
+                      sessions[initialToken] === session
+                else { return }
+                let known = Set(session.history.map(\.id))
+                let fresh = result.messages.filter {
+                    !known.contains($0.id)
+                }
+                session.history += fresh
+                session.history.sort {
+                    ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
+                }
+                if session.history.count > 600 {
+                    session.history = Array(
+                        session.history.suffix(600))
+                }
+                session.token = result.continuation
+                recordEndDiagIfNeeded(session,
+                                      count: result.messages.count)
+                if !fresh.isEmpty {
+                    notify(session, fresh, reset: false)
+                }
+            }
+            session.lastPosition = position
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+    }
+
+    private func recordEndDiagIfNeeded(_ session: Session,
+                                       count: Int) {
+        guard session.token == nil, !session.endDiagRecorded
+        else { return }
+        session.endDiagRecorded = true
+        Diag.record(
+            Diag.liveChat,
+            "チャットリプレイ継続トークン無し"
+                + "（messages=\(count)件"
+                + "、取得失敗か末尾か区別不可）")
+    }
+}
+
 @MainActor
 final class DanmakuController: ObservableObject {
     @Published private(set) var comments: [DanmakuComment] = []
@@ -42,6 +297,10 @@ final class DanmakuController: ObservableObject {
     private var generation = 0
     private var pollTask: Task<Void, Never>?
     private var releaseTask: Task<Void, Never>?
+    /// ライブチャット共有ポーリングの購読（チャット欄と共有）
+    private var liveSubscription: (token: String, id: UUID)?
+    /// チャットリプレイ共有取得の購読（チャット欄と共有）
+    private var replaySubscription: (token: String, id: UUID)?
     /// ライブの流し始め位置・一時停止判定と、リプレイの
     /// 再生位置同期に使う
     private weak var player: PlayerController?
@@ -76,7 +335,9 @@ final class DanmakuController: ObservableObject {
         if loadedVideoID == videoID, loadedSource == source, source != .none {
             // 同じ取得元で取得済み／取得中。ただし停止後の
             // ライブ／リプレイはポーリングを再開する
-            if source == .timedComments || pollTask != nil { return }
+            if source == .timedComments || pollTask != nil
+                || liveSubscription != nil
+                || replaySubscription != nil { return }
         }
         generation += 1
         let gen = generation
@@ -173,6 +434,18 @@ final class DanmakuController: ObservableObject {
         pollTask = nil
         releaseTask?.cancel()
         releaseTask = nil
+        if let liveSubscription {
+            LiveChatHub.shared.unsubscribe(
+                initialToken: liveSubscription.token,
+                id: liveSubscription.id)
+            self.liveSubscription = nil
+        }
+        if let replaySubscription {
+            LiveChatReplayHub.shared.unsubscribe(
+                initialToken: replaySubscription.token,
+                id: replaySubscription.id)
+            self.replaySubscription = nil
+        }
     }
 
     /// チャット本文を弾幕用に整える（改行を潰し、長すぎる
@@ -196,38 +469,38 @@ final class DanmakuController: ObservableObject {
     private func startLive(continuation: String, videoID: String,
                            generation gen: Int) {
         isLoaded = true
-        pollTask = Task { [weak self] in
-            var token: String? = continuation
-            var firstBatch = true
-            while !Task.isCancelled, let current = token {
-                guard let self, self.generation == gen else { return }
-                if let player = self.player,
-                   player.currentVideoID != videoID {
-                    self.stop()
-                    return
-                }
-                let result = await self.api.liveChat(continuation: current)
-                guard !Task.isCancelled, self.generation == gen else { return }
-                self.enqueueLive(result.messages, firstBatch: firstBatch)
-                if result.continuation == nil {
-                    // 取得失敗も配信終了も同じ形（継続トークン
-                    // 無し）で返るため区別できない。ここで
-                    // ポーリングが無言停止する
-                    Diag.record(
-                        Diag.liveChat,
-                        "ライブチャット継続トークン無しで"
-                            + "ポーリング終了（初回=\(firstBatch)"
-                            + " messages=\(result.messages.count)件"
-                            + "、取得失敗か配信終了か区別不可）")
-                }
-                firstBatch = false
-                token = result.continuation
-                // サーバー指定の間隔を尊重しつつ上下限を付ける
-                let waitMs = min(max(result.timeoutMs, 2000), 15000)
-                try? await Task.sleep(
-                    nanoseconds: UInt64(waitMs) * 1_000_000)
+        // チャット欄と共有ポーリングする（両方表示中の
+        // 二重取得を止める）。後から参加した場合は保持分が
+        // 初回分として渡り、直近だけ流す従来処理に乗る
+        let id = LiveChatHub.shared.subscribe(
+            initialToken: continuation
+        ) { [weak self] messages, isFirst, ended in
+            guard let self, self.generation == gen else { return }
+            if let player = self.player,
+               player.currentVideoID != videoID {
+                self.stop()
+                return
+            }
+            self.enqueueLive(messages, firstBatch: isFirst)
+            if ended {
+                // 取得失敗も配信終了も同じ形（継続トークン
+                // 無し）で返るため区別できない。ここで
+                // ポーリングが無言停止する
+                Diag.record(
+                    Diag.liveChat,
+                    "ライブチャット継続トークン無しで"
+                        + "ポーリング終了（初回=\(isFirst)"
+                        + " messages=\(messages.count)件"
+                        + "、取得失敗か配信終了か区別不可）")
             }
         }
+        // 保持分の初回配信中に停止された場合は購読を残さない
+        guard generation == gen else {
+            LiveChatHub.shared.unsubscribe(
+                initialToken: continuation, id: id)
+            return
+        }
+        liveSubscription = (token: continuation, id: id)
         releaseTask = Task { [weak self] in
             await self?.releaseLoop(videoID: videoID, generation: gen)
         }
@@ -310,18 +583,35 @@ final class DanmakuController: ObservableObject {
 
     // MARK: チャットリプレイ
 
-    /// 再生位置の少し先まで先読みし、シーク（前後への大きな
-    /// 移動）では初期トークン＋新しい位置で取り直す。
-    /// チャット欄（LiveChatView）とは別に取得するため、
-    /// 両方表示中は取得が二重になる
+    /// 取得はチャット欄（LiveChatView）と共有する
+    /// （LiveChatReplayHub）。シーク時の取り直しは
+    /// リセット通知で受け、保持分を捨ててから取り込む
     private func startReplay(continuation: String, videoID: String,
                              generation gen: Int) {
         isLoaded = true
+        let id = LiveChatReplayHub.shared.subscribe(
+            initialToken: continuation,
+            position: { [weak self] in
+                self?.player?.currentTime ?? 0
+            }
+        ) { [weak self] messages, isReset in
+            guard let self, self.generation == gen else { return }
+            if isReset {
+                self.comments = []
+                self.seenMessageIDs = []
+            }
+            self.appendReplay(messages)
+        }
+        // 保持分の初回配信中に停止された場合は購読を残さない
+        guard generation == gen else {
+            LiveChatReplayHub.shared.unsubscribe(
+                initialToken: continuation, id: id)
+            return
+        }
+        replaySubscription = (token: continuation, id: id)
+        // 取得はハブ側。こちらは動画切替の検知と保持分の
+        // 掃除だけを回す
         pollTask = Task { [weak self] in
-            var token: String? = nil
-            var started = false
-            var lastPosition: Double = -1
-            var endDiagRecorded = false
             while !Task.isCancelled {
                 guard let self, self.generation == gen else { return }
                 if let player = self.player,
@@ -330,53 +620,6 @@ final class DanmakuController: ObservableObject {
                     return
                 }
                 let position = self.player?.currentTime ?? 0
-                let positionMs = Int64(max(position, 0) * 1000)
-                let bufferedEnd = self.comments.last?.time ?? 0
-                let seeked = lastPosition >= 0
-                    && (position < lastPosition - 10
-                        || (position > lastPosition + 10
-                            && position > bufferedEnd + 60))
-                if !started || seeked {
-                    started = true
-                    if seeked {
-                        self.comments = []
-                        self.seenMessageIDs = []
-                        endDiagRecorded = false
-                    }
-                    let result = await self.api.liveChatReplay(
-                        continuation: continuation, offsetMs: positionMs)
-                    guard !Task.isCancelled, self.generation == gen
-                    else { return }
-                    self.appendReplay(result.messages)
-                    token = result.continuation
-                    if token == nil, !endDiagRecorded {
-                        endDiagRecorded = true
-                        Diag.record(
-                            Diag.liveChat,
-                            "チャットリプレイ継続トークン無し"
-                                + "（開始/シーク時 messages="
-                                + "\(result.messages.count)件"
-                                + "、取得失敗か末尾か区別不可）")
-                    }
-                } else if let current = token,
-                          bufferedEnd - position < 15 {
-                    // 先読みが残り15秒分を切ったら次の塊を取る
-                    let result = await self.api.liveChatReplay(
-                        continuation: current, offsetMs: positionMs)
-                    guard !Task.isCancelled, self.generation == gen
-                    else { return }
-                    self.appendReplay(result.messages)
-                    token = result.continuation
-                    if token == nil, !endDiagRecorded {
-                        endDiagRecorded = true
-                        Diag.record(
-                            Diag.liveChat,
-                            "チャットリプレイ継続トークン無し"
-                                + "（先読み時 messages="
-                                + "\(result.messages.count)件"
-                                + "、取得失敗か末尾か区別不可）")
-                    }
-                }
                 if self.comments.count > 800 {
                     self.comments.removeAll { $0.time < position - 30 }
                     if self.comments.count > 800 {
@@ -384,7 +627,6 @@ final class DanmakuController: ObservableObject {
                             self.comments.count - 800)
                     }
                 }
-                lastPosition = position
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }

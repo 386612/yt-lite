@@ -170,9 +170,6 @@ enum AppNetwork {
 /// AVPlayerのランダムアクセス／HLS書き換え用で別物。
 ///
 /// 監査51対応:
-/// - 再開: 部分ファイルを決定的な名前で残し、次回取得
-///   （候補切替・再解決・アプリ再起動後）で同一形式と
-///   確認できた場合だけ続きから取る
 /// - チャンク再試行: 一時的な通信エラー／5xxは同じ
 ///   Rangeで最大3回まで試す（403半減・4xxは従来通り）
 /// - メモリ: チャンクは最大8MB区切りだが、本文は
@@ -181,7 +178,8 @@ enum AppNetwork {
 ///   メモリに載らない
 /// - キャンセル: チャンク取得中もisCurrent／タスク
 ///   キャンセルを監視し、無効化されたら取得中チャンク
-///   も止める（部分ファイルは再開用に残す）
+///   も止める。失敗・中断時は取得途中のファイルは
+///   捨て、次回は最初から取る（再開はしない）
 enum GoogleVideoFetcher {
     struct Result {
         var ok: Bool
@@ -190,44 +188,14 @@ enum GoogleVideoFetcher {
         var candidate: InnerTube.StreamCandidate
     }
 
-    /// 部分ファイルの同一性確認用。候補URL自体は署名・
-    /// 失効時刻が変わるため保存せず、形式（itag等）と
-    /// 全体長だけを残す
-    private struct PartialMeta: Codable {
-        var fingerprint: String
-        var totalBytes: Int64?
-    }
-
     private static let maxChunkBytes: Int64 = 8 * 1024 * 1024
     private static let maxChunkAttempts = 3
 
-    /// 再開用部分ファイル名（Downloads／MusicCacheの
-    /// 孤児掃除がこの命名を残す前提。変える場合は両方直す）
+    /// 取得中の一時ファイル名。完了したらdestinationへ
+    /// 移し、失敗・中断したら捨てる。再開用の旧メタ
+    /// （.partial.json）も次回取得時に一緒に掃除する
     static func partialFileName(for destination: URL) -> String {
         ".\(destination.lastPathComponent).partial"
-    }
-
-    static func partialMetaFileName(
-        for destination: URL) -> String {
-        partialFileName(for: destination) + ".json"
-    }
-
-    /// 候補の形式同一性。itag／idが取れない候補は
-    /// 同一性を保証できないため再開しない（nil）
-    private static func fingerprint(
-        _ candidate: InnerTube.StreamCandidate) -> String? {
-        let items = URLComponents(
-            url: candidate.url,
-            resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func value(_ name: String) -> String? {
-            items.first { $0.name == name }?.value
-        }
-        guard let itag = value("itag") ?? value("id") else {
-            return nil
-        }
-        let length = candidate.contentLength
-            .map(String.init) ?? "-"
-        return "itag=\(itag) clen=\(length)"
     }
 
     /// candidateをdestinationへ取得する。
@@ -259,13 +227,12 @@ enum GoogleVideoFetcher {
         let directory = destination.deletingLastPathComponent()
         let partialURL = directory.appendingPathComponent(
             partialFileName(for: destination))
+        // 再開用だった旧メタ。既存分は取得開始時に掃除する
         let metaURL = directory.appendingPathComponent(
-            partialMetaFileName(for: destination))
-        let fingerprintValue = fingerprint(candidate)
+            partialFileName(for: destination) + ".json")
 
         var offset: Int64 = 0
         var totalBytes: Int64? = nil
-        var resumedFrom: Int64 = 0
         var lastStatus: Int? = nil
         func detail(_ reason: String) -> String {
             "reason=\(reason) offset=\(offset)"
@@ -273,58 +240,24 @@ enum GoogleVideoFetcher {
                 + " chunk=\(chunkBytes)"
                 + " chunk半減=\(chunkHalvings)回"
                 + " chunk再試行=\(chunkRetries)回"
-                + " 再開=\(resumedFrom)"
-        }
-        func fail(_ reason: String, _ status: Int?) -> Result {
-            Result(ok: false, status: status,
-                   detail: detail(reason), candidate: candidate)
         }
         func discardPartial() {
             try? FileManager.default.removeItem(at: partialURL)
             try? FileManager.default.removeItem(at: metaURL)
         }
-        func writeMeta() {
-            guard let fingerprintValue else { return }
-            let meta = PartialMeta(fingerprint: fingerprintValue,
-                                   totalBytes: totalBytes)
-            if let data = try? JSONEncoder().encode(meta) {
-                try? data.write(to: metaURL, options: .atomic)
-            }
+        func fail(_ reason: String, _ status: Int?) -> Result {
+            // 失敗時は取得途中のファイルを残さない
+            discardPartial()
+            return Result(ok: false, status: status,
+                          detail: detail(reason),
+                          candidate: candidate)
         }
 
-        // 再開判定: 同一形式・全体長が矛盾せず、部分
-        // サイズが全体長以下なら続きから取る。それ以外は
-        // 捨てて最初から（混ざった形式を成功にしない）
-        var resume = false
-        if let fingerprintValue,
-           let metaData = try? Data(contentsOf: metaURL),
-           let meta = try? JSONDecoder()
-               .decode(PartialMeta.self, from: metaData),
-           meta.fingerprint == fingerprintValue {
-            let size = (try? FileManager.default
-                .attributesOfItem(atPath: partialURL.path)[.size]
-                as? Int) ?? 0
-            let metaTotal = meta.totalBytes
-            let lengthOK = candidate.contentLength == nil
-                || metaTotal == nil
-                || candidate.contentLength == metaTotal
-            if size > 0, lengthOK,
-               metaTotal == nil || Int64(size) <= (metaTotal ?? 0) {
-                resume = true
-                offset = Int64(size)
-                resumedFrom = offset
-                totalBytes = metaTotal
-                    ?? candidate.contentLength
-            }
-        }
-        if !resume {
-            discardPartial()
-            offset = 0
-            totalBytes = nil
-            FileManager.default.createFile(
-                atPath: partialURL.path, contents: nil)
-            writeMeta()
-        }
+        // 既存の途中ファイル（旧再開用含む）は掃除して
+        // 最初から取る
+        discardPartial()
+        FileManager.default.createFile(
+            atPath: partialURL.path, contents: nil)
         guard let handle = try? FileHandle(
             forUpdating: partialURL) else {
             return fail("write-file-handle", nil)
@@ -503,7 +436,6 @@ enum GoogleVideoFetcher {
                             }
                             totalBytes = declared
                             offset = declared
-                            writeMeta()
                             chunkDone = true
                             continue
                         }
@@ -525,8 +457,7 @@ enum GoogleVideoFetcher {
                         if let knownTotal = totalBytes,
                            let rangeTotal = range.total,
                            knownTotal != rangeTotal {
-                            // 別エンコードが混ざっている可能性。
-                            // 部分を捨て、次回最初から取り直す
+                            // 別エンコードが混ざっている可能性
                             discardPartial()
                             return fail(
                                 "content-range-total-mismatch",
@@ -534,7 +465,6 @@ enum GoogleVideoFetcher {
                         }
                         if totalBytes == nil {
                             totalBytes = range.total
-                            if totalBytes != nil { writeMeta() }
                         }
                         guard let knownTotal = totalBytes else {
                             return fail("total-unknown", status)
@@ -563,8 +493,6 @@ enum GoogleVideoFetcher {
            estimated > 0,
            abs(totalBytes - estimated)
                > max(1024 * 1024, estimated / 10) {
-            // 完了済み部分を残すと再開のたび同じ判定で
-            // 落ち続けるため捨てる
             discardPartial()
             return fail(
                 "estimated-mismatch estimated=\(estimated)",

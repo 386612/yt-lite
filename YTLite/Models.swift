@@ -53,40 +53,44 @@ enum Settings {
             newValue, forKey: accountAvatarURLKey) }
     }
 
+    /// 診断ラッパーのgetterは前置（時刻・版）なしの本文を
+    /// 返す。Diag.value（表示用・前置付き／未記録は「未取得」）
+    /// を返すと isEmpty・hasPrefix・contains・+= の判定が
+    /// 壊れるため。表示側はDiag.valueを直接使う
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
     static var accountDebug: String {
-        get { Diag.value(Diag.account) }
+        get { Diag.body(Diag.account) ?? "" }
         set { Diag.record(Diag.account, newValue) }
     }
 
     /// ホーム取得元の診断（TVおすすめか検索代替か。設定画面に表示）
     static var playbackDebug: String {
-        get { Diag.value(Diag.playback) }
+        get { Diag.body(Diag.playback) ?? "" }
         set { Diag.record(Diag.playback, newValue) }
     }
     static var homeDebug: String {
-        get { Diag.value(Diag.home) }
+        get { Diag.body(Diag.home) ?? "" }
         set { Diag.record(Diag.home, newValue) }
     }
 
     /// プレイリスト取得診断（ソースごとのHTTP状態・応答サイズ・
     /// 拾えた件数・renderer集計。タイトルやIDは含めない）
     static var playlistDebug: String {
-        get { Diag.value(Diag.playlist) }
+        get { Diag.body(Diag.playlist) ?? "" }
         set { Diag.record(Diag.playlist, newValue) }
     }
 
     /// Musicいいねした曲のTV文脈取得診断（デバイスコード
     /// ログイン時の試行結果。タイトル・IDは含めない）
     static var musicLikedDebug: String {
-        get { Diag.value(Diag.musicLiked) }
+        get { Diag.body(Diag.musicLiked) ?? "" }
         set { Diag.record(Diag.musicLiked, newValue) }
     }
 
     /// Music曲一覧取得診断（経路・ページ数・件数。
     /// タイトル・IDは含めない）
     static var musicTracksDebug: String {
-        get { Diag.value(Diag.musicTracks) }
+        get { Diag.body(Diag.musicTracks) ?? "" }
         set { Diag.record(Diag.musicTracks, newValue) }
     }
 
@@ -94,11 +98,11 @@ enum Settings {
     /// （候補形式・pot有無・HTTP状態・取得位置。
     /// タイトル・ID・トークン値は含めない）
     static var musicStreamDebug: String {
-        get { Diag.value(Diag.musicStream) }
+        get { Diag.body(Diag.musicStream) ?? "" }
         set { Diag.record(Diag.musicStream, newValue) }
     }
     static var musicCacheDebug: String {
-        get { Diag.value(Diag.musicCache) }
+        get { Diag.body(Diag.musicCache) ?? "" }
         set { Diag.record(Diag.musicCache, newValue) }
     }
 
@@ -1117,6 +1121,13 @@ enum LocalWatchHistory {
     /// 件数の二乗で重くなる。初回だけデコードし、書き込みで更新する
     private static var cache: [WatchRecord]?
     private static let cacheLock = NSLock()
+    /// 遅延保存の世代と予約有無。再生のたびの全件JSON
+    /// （最大500件）保存をまとめ、最後の記録から2秒後に
+    /// 書く。前面を離れる時も書き切るため、失われるのは
+    /// 強制終了・クラッシュ直前の記録だけ。消去は即時保存
+    private static var persistGeneration = 0
+    private static var persistPending = false
+    private static var resignObserverRegistered = false
 
     static var records: [WatchRecord] {
         get {
@@ -1146,6 +1157,10 @@ enum LocalWatchHistory {
             let head = Array(newValue.prefix(500))
             cacheLock.lock()
             cache = head
+            // 即時保存が遅延保存を追い越す。世代を進めて
+            // 予約中の古い内容が後から書かれないようにする
+            persistGeneration += 1
+            persistPending = false
             cacheLock.unlock()
             if let data = try? JSONEncoder().encode(head) {
                 UserDefaults.standard.set(data, forKey: key)
@@ -1159,7 +1174,56 @@ enum LocalWatchHistory {
         var list = records.filter { $0.video.id != video.id }
         list.insert(WatchRecord(video: video, watchedAt: Date(),
                                 isShort: isShort), at: 0)
-        records = list
+        // 読み取りキャッシュは即時更新し、永続化だけ遅らせる
+        // （画面表示は従来通り即座に新しい履歴になる）
+        let head = Array(list.prefix(500))
+        cacheLock.lock()
+        cache = head
+        persistGeneration += 1
+        let generation = persistGeneration
+        persistPending = true
+        let needsObserver = !resignObserverRegistered
+        resignObserverRegistered = true
+        cacheLock.unlock()
+        if needsObserver {
+            // UIKitをimportしないため通知名の文字列で登録する
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name(
+                    "UIApplicationWillResignActiveNotification"),
+                object: nil, queue: nil) { _ in
+                flushPendingPersist()
+            }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            flushPendingPersist(generation: generation)
+        }
+    }
+
+    /// 予約中の遅延保存を書き切る。世代指定時は、その後に
+    /// 新しい記録・消去が入っていたら何もしない
+    private static func flushPendingPersist(
+        generation: Int? = nil) {
+        cacheLock.lock()
+        guard persistPending,
+              generation == nil
+                || generation == persistGeneration,
+              let snapshot = cache else {
+            cacheLock.unlock()
+            return
+        }
+        persistPending = false
+        let currentGeneration = persistGeneration
+        cacheLock.unlock()
+        guard let data = try? JSONEncoder().encode(snapshot)
+        else { return }
+        cacheLock.lock()
+        // エンコード中に消去・新しい記録が入っていたら、
+        // 古い内容で上書きしない（新しい側が書き切る）
+        if currentGeneration == persistGeneration {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+        cacheLock.unlock()
     }
 
     static func clear() {

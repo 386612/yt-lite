@@ -1,6 +1,23 @@
 import SwiftUI
 import UIKit
 
+/// プロフィール部分（バナー〜登録ボタン）の自然な高さ（畳み量の上限）
+private struct ChannelHeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// 動画一覧先頭アンカーのスクロール内位置。
+/// プル時は正、スクロールで上へ行くと負になる
+private struct ChannelScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 /// チャンネルページ：バナー＋アイコン＋名前＋登録者数＋タブ（ホーム/動画/ショート/ライブ/再生リスト）
 struct ChannelView: View {
     let channelID: String
@@ -31,25 +48,86 @@ struct ChannelView: View {
     /// タブ切替・再読み込みの世代。古い取得が後から
     /// 届いて今のタブの一覧を上書きしないようにする
     @State private var loadGeneration = 0
+    /// タブごとの取得済み一覧（ライブ以外）。タブを切り替えて
+    /// 戻った時に取り直さない。ライブは状態が変わるため保持せず、
+    /// 開くたび取得する
+    private struct TabCache {
+        var videos: [VideoItem] = []
+        var playlists: [PlaylistItem] = []
+        var continuation: String?
+        var playlistContinuations: [String] = []
+        var seenContinuationTokens: Set<String> = []
+    }
+    @State private var tabCaches: [ChannelTab: TabCache] = [:]
+    /// プロフィール部分の畳み用（登録チャンネルと同じ方式）。
+    /// タブ行は畳まず固定し、一覧だけスクロール＋プル更新の
+    /// 対象にする。プル時は一覧だけ下がり、くるくるが
+    /// タブと動画の間に出る
+    @State private var headerHeight: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
+
+    private var headerCollapse: CGFloat {
+        guard headerHeight > 0 else { return 0 }
+        return min(max(-scrollOffset, 0), headerHeight)
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if let channel {
-                    header(channel)
-                    tabContent
-                } else if isLoading {
-                    ProgressView().tint(YTColor.primaryText)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 80)
-                } else if let errorMessage {
-                    ErrorStateView(message: errorMessage) {
-                        Task { await load(tab: selectedTab) }
+        VStack(alignment: .leading, spacing: 0) {
+            if let channel {
+                collapsibleHeader(channel)
+                tabRow
+                Divider().background(YTColor.divider)
+                ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Color.clear.frame(height: 1)
+                            .id("channel-top")
+                            .background {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: ChannelScrollOffsetKey.self,
+                                        value: geo.frame(
+                                            in: .named("channelScroll")).minY)
+                                }
+                            }
+                        tabContent
                     }
-                    .padding(.top, 80)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // 一覧が短くてもプル更新できるよう、
+                    // 最低でも表示領域の高さにする
+                    .containerRelativeFrame(.vertical, alignment: .top)
                 }
+                .coordinateSpace(name: "channelScroll")
+                .onPreferenceChange(ChannelScrollOffsetKey.self) {
+                    // 畳みに効く範囲へ丸め、実質変わらない時は
+                    // 状態を更新しない（登録チャンネルと同じ）
+                    let clamped = headerHeight > 0
+                        ? min(max($0, -headerHeight), 0)
+                        : $0
+                    if abs(clamped - scrollOffset) > 0.5
+                        || clamped == 0
+                        || clamped == -headerHeight {
+                        scrollOffset = clamped
+                    }
+                }
+                // プル更新。くるくるはタブと動画の間に出る
+                .refreshable { await refresh() }
+                .onChange(of: selectedTab) { _, _ in
+                    proxy.scrollTo("channel-top", anchor: .top)
+                }
+                }
+            } else if isLoading {
+                ProgressView().tint(YTColor.primaryText)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 80)
+                Spacer(minLength: 0)
+            } else if let errorMessage {
+                ErrorStateView(message: errorMessage) {
+                    Task { await load(tab: selectedTab) }
+                }
+                .padding(.top, 80)
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(YTColor.background)
         // 本家同様、上部にすりガラスのヘッダーバーを置く。
@@ -121,7 +199,10 @@ struct ChannelView: View {
         .buttonStyle(.plain)
     }
 
-    private func header(_ channel: ChannelItem) -> some View {
+    /// バナー〜登録ボタン。スクロール量に応じて上へ畳む。
+    /// 内側は自然な高さのまま固定し、外側の高さだけを
+    /// 縮めてクリップするので中身が圧縮されない
+    private func collapsibleHeader(_ channel: ChannelItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // バナー（AsyncImageのfillは画像の実寸で横に広がり、
             // ページ全体が画面幅を超えて左右が切れるため固定枠＋オーバーレイ）
@@ -176,7 +257,40 @@ struct ChannelView: View {
                 Task { await toggleSubscribe() }
             }
             .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .offset(y: -headerCollapse)
+        .background {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: ChannelHeaderHeightKey.self,
+                    value: geo.size.height)
+            }
+        }
+        .frame(height: headerHeight > 0
+               ? headerHeight - headerCollapse
+               : nil,
+               alignment: .top)
+        .clipped()
+        .opacity(headerHeight > 0
+                 ? Double(1 - headerCollapse / headerHeight)
+                 : 1)
+        .allowsHitTesting(headerCollapse < headerHeight)
+        .onPreferenceChange(ChannelHeaderHeightKey.self) {
+            guard $0 > 0, $0 != headerHeight else { return }
+            let wasCollapsed = headerHeight > 0
+                && scrollOffset <= -headerHeight
+            headerHeight = $0
+            scrollOffset = wasCollapsed
+                ? -$0
+                : min(max(scrollOffset, -$0), 0)
+        }
+    }
 
+    /// タブ行（畳まず固定）
+    private var tabRow: some View {
+        VStack(alignment: .leading, spacing: 0) {
             // タブ（公式の ホーム/動画/ショート/ライブ/再生リスト）
             // 当たり判定は文字の大きさだけだと押しにくく、真下の
             // 動画を押してしまうため、見た目の間隔は保ったまま
@@ -185,9 +299,7 @@ struct ChannelView: View {
                 HStack(spacing: 6) {
                     ForEach(ChannelTab.allCases, id: \.self) { tab in
                         Button {
-                            guard tab != selectedTab else { return }
-                            selectedTab = tab
-                            Task { await load(tab: tab) }
+                            switchTab(tab)
                         } label: {
                             Text(verbatim: L(tab.rawValue))
                                 .font(.subheadline.bold())
@@ -211,8 +323,6 @@ struct ChannelView: View {
                 }
                 .padding(.horizontal, 4)
             }
-
-            Divider().background(YTColor.divider)
         }
     }
 
@@ -344,6 +454,51 @@ struct ChannelView: View {
         actionBusy = false
     }
 
+    /// 現在タブの一覧を保持する（ライブ以外）
+    private func saveCurrentTabCache() {
+        guard selectedTab != .live else { return }
+        tabCaches[selectedTab] = TabCache(
+            videos: videos,
+            playlists: playlists,
+            continuation: continuation,
+            playlistContinuations: playlistContinuations,
+            seenContinuationTokens: seenContinuationTokens)
+    }
+
+    private func switchTab(_ tab: ChannelTab) {
+        guard tab != selectedTab else { return }
+        saveCurrentTabCache()
+        selectedTab = tab
+        if tab != .live, let cache = tabCaches[tab] {
+            // 取得済みタブは取り直さず保持分を表示する。
+            // 進行中の取得が後から届いて上書きしないよう
+            // 世代を進める
+            loadGeneration += 1
+            videos = cache.videos
+            playlists = cache.playlists
+            continuation = cache.continuation
+            playlistContinuations = cache.playlistContinuations
+            seenContinuationTokens = cache.seenContinuationTokens
+            isLoading = false
+            isLoadingMore = false
+            errorMessage = nil
+        } else {
+            // 未取得タブ（ライブ含む）は前タブの一覧を
+            // 見せたままにせず、読み込み表示にする
+            videos = []
+            playlists = []
+            continuation = nil
+            playlistContinuations = []
+            seenContinuationTokens = []
+            Task { await load(tab: tab) }
+        }
+    }
+
+    /// プル更新。現在タブを取り直し、保持分も更新する
+    private func refresh() async {
+        await load(tab: selectedTab)
+    }
+
     private func load(tab: ChannelTab) async {
         // 不正なIDでbrowseすると400になるため、ここで止める
         guard ITParse.isValidChannelID(channelID) else {
@@ -402,6 +557,9 @@ struct ChannelView: View {
             playlists = page.playlists
             continuation = page.continuation
             playlistContinuations = page.playlistContinuations
+            if tab == selectedTab {
+                saveCurrentTabCache()
+            }
             if channel == nil {
                 errorMessage = L("チャンネル情報を取得できませんでした。")
             }
@@ -430,6 +588,8 @@ struct ChannelView: View {
             // 古い追加読み込みの終了で戻さない
             if generation == loadGeneration {
                 isLoadingMore = false
+                // 続き読み込み分もタブ保持へ反映する
+                saveCurrentTabCache()
             }
         }
         // 新規追加が無いページが続いても末尾表示で止まらない

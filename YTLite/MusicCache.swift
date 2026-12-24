@@ -53,7 +53,27 @@ final class MusicCacheStore: ObservableObject {
 
     @Published private(set) var items: [Item] = [] {
         didSet {
-            rebuildArtworkLookup()
+            // 最終再生時刻・実長だけの更新（再生のたび）で
+            // アートワーク引き当て表を全件作り直さない。
+            // 曲の並びとアートワーク関連が同じなら表も同じ
+            let artworkUnchanged = oldValue.count == items.count
+                && zip(oldValue, items).allSatisfy {
+                    $0.id == $1.id
+                        && $0.thumbnailURL == $1.thumbnailURL
+                        && $0.artworkFileName
+                            == $1.artworkFileName
+                        && $0.artworkQuality
+                            == $1.artworkQuality
+                }
+            if !artworkUnchanged {
+                rebuildArtworkLookup()
+            }
+            if oldValue.count != items.count
+                || !zip(oldValue, items).allSatisfy({
+                    $0.id == $1.id
+                }) {
+                rebuildItemIndex()
+            }
             // 「オフライン」の有無が変わった時だけ
             // Siri／ショートカットの候補へ反映する
             // （曲数だけの変化で毎回取り直させると、
@@ -132,6 +152,15 @@ final class MusicCacheStore: ObservableObject {
     private var artworkByRemoteKey:
         [String: (fileName: String, quality: Int)] = [:]
 
+    /// 曲ID→items内の位置。保存済み判定は曲行の描画や
+    /// キュー走査で繰り返し呼ばれるため、線形探索にしない
+    private var itemIndexByID: [String: Int] = [:]
+
+    /// 遅延保存（最終再生時刻・実長・アートワーク補完）の
+    /// 予約。短時間の連続更新を1回の全件JSON保存へまとめる
+    private var persistItemsTask: Task<Void, Never>?
+    private var persistItemsPendingSince: Date?
+
     private let itemsKey = "ytlite.musicCache.items"
     private let membershipsKey = "ytlite.musicCache.playlists"
     private let titlesKey = "ytlite.musicCache.playlistTitles"
@@ -197,7 +226,21 @@ final class MusicCacheStore: ObservableObject {
         }
         rebuildTrackIDSet()
         rebuildArtworkLookup()
+        rebuildItemIndex()
         backfillDurations()
+        // 遅延保存分はアプリが前面を離れる時に書き切る
+        // （強制終了・クラッシュ時だけ直近分が残らない）
+        NotificationCenter.default.addObserver(
+            forName: UIApplication
+                .willResignActiveNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.persistItemsTask != nil
+                else { return }
+                self.persistItems()
+            }
+        }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let offline = path.status == .unsatisfied
             Task { @MainActor [weak self] in
@@ -220,9 +263,8 @@ final class MusicCacheStore: ObservableObject {
 
     /// 記録から参照されていないファイル（取得途中・
     /// 削除途中で終了した.m4a／アートワーク／部分取得の
-    /// 残骸）を掃除し、容量管理と実ファイルを一致させる。
-    /// ただし再開用部分ファイル（GoogleVideoFetcher）は
-    /// 7日以内なら残し、次回取得で続きから取る
+    /// 残骸、旧再開用の途中ファイル含む）を掃除し、
+    /// 容量管理と実ファイルを一致させる
     private func cleanupOrphanFiles() {
         var referenced = Set(items.map(\.fileName))
         referenced.formUnion(items.compactMap(\.artworkFileName))
@@ -231,55 +273,7 @@ final class MusicCacheStore: ObservableObject {
         else { return }
         for name in names where !referenced.contains(name) {
             let url = directory.appendingPathComponent(name)
-            if Self.isFreshPartialFile(name: name, url: url) {
-                continue
-            }
             try? FileManager.default.removeItem(at: url)
-        }
-    }
-
-    /// 再開用部分ファイル（.partial／.partial.json）で、
-    /// 更新から7日以内か
-    private static func isFreshPartialFile(
-        name: String, url: URL) -> Bool {
-        guard name.hasPrefix("."),
-              name.hasSuffix(".partial")
-                  || name.hasSuffix(".partial.json")
-        else { return false }
-        let attributes = try? FileManager.default
-            .attributesOfItem(atPath: url.path)
-        guard let modified = attributes?[
-            .modificationDate] as? Date
-        else { return false }
-        return Date().timeIntervalSince(modified)
-            < 7 * 24 * 60 * 60
-    }
-
-    /// 再開用部分ファイルを消す（明示削除・全削除用。
-    /// 孤児掃除では7日以内のものを残すため別に用意）
-    private func removePartialFiles(fileName: String? = nil) {
-        let names: [String]
-        if let fileName {
-            let destination = directory
-                .appendingPathComponent(fileName)
-            names = [
-                GoogleVideoFetcher.partialFileName(
-                    for: destination),
-                GoogleVideoFetcher.partialMetaFileName(
-                    for: destination),
-            ]
-        } else {
-            names = (try? FileManager.default
-                .contentsOfDirectory(atPath: directory.path))?
-                .filter {
-                    $0.hasPrefix(".")
-                        && ($0.hasSuffix(".partial")
-                            || $0.hasSuffix(".partial.json"))
-                } ?? []
-        }
-        for name in names {
-            try? FileManager.default.removeItem(
-                at: directory.appendingPathComponent(name))
         }
     }
 
@@ -351,7 +345,7 @@ final class MusicCacheStore: ObservableObject {
                    self.items[index].durationSeconds == nil {
                     self.items[index].durationSeconds =
                         Int(seconds.rounded())
-                    self.persistItems()
+                    self.persistItemsDebounced()
                 }
             }
         }
@@ -370,16 +364,28 @@ final class MusicCacheStore: ObservableObject {
     /// 曲情報側で分かった実長を覚える（補正表示用）
     func recordDuration(videoID: String, seconds: Int) {
         guard seconds > 0,
-              let index = items.firstIndex(
-                  where: { $0.id == videoID }),
+              let index = itemIndexByID[videoID],
+              items.indices.contains(index),
               items[index].durationSeconds != seconds
         else { return }
         items[index].durationSeconds = seconds
-        persistItems()
+        persistItemsDebounced()
     }
 
     func durationSeconds(for videoID: String) -> Int? {
-        items.first { $0.id == videoID }?.durationSeconds
+        guard let index = itemIndexByID[videoID],
+              items.indices.contains(index) else { return nil }
+        return items[index].durationSeconds
+    }
+
+    private func rebuildItemIndex() {
+        var index: [String: Int] = [:]
+        index.reserveCapacity(items.count)
+        for (offset, item) in items.enumerated()
+        where index[item.id] == nil {
+            index[item.id] = offset
+        }
+        itemIndexByID = index
     }
 
     private var directory: URL {
@@ -398,7 +404,7 @@ final class MusicCacheStore: ObservableObject {
     }
 
     func isCached(_ videoID: String) -> Bool {
-        items.contains { $0.id == videoID }
+        itemIndexByID[videoID] != nil
     }
 
     func isPlaylistTrack(_ videoID: String) -> Bool {
@@ -434,6 +440,8 @@ final class MusicCacheStore: ObservableObject {
     /// Musicライブラリのプレイリスト選択からの除外指定（保存される）
     func setCacheExcluded(_ excluded: Bool, browseID: String) {
         let id = Self.canonicalPlaylistID(browseID)
+        guard cacheExcludedPlaylistIDs.contains(id) != excluded
+        else { return }
         if excluded {
             cacheExcludedPlaylistIDs.insert(id)
         } else {
@@ -520,8 +528,10 @@ final class MusicCacheStore: ObservableObject {
     /// キャッシュ済みなら再生用ファイルURLを返す
     func fileURL(for videoID: String) -> URL? {
         guard Settings.musicCacheEnabled,
-              let item = items.first(where: { $0.id == videoID })
+              let index = itemIndexByID[videoID],
+              items.indices.contains(index)
         else { return nil }
+        let item = items[index]
         let url = directory.appendingPathComponent(item.fileName)
         return FileManager.default.fileExists(atPath: url.path)
             ? url : nil
@@ -572,9 +582,10 @@ final class MusicCacheStore: ObservableObject {
     /// 曲IDから保存済みアートワークを引く
     func artworkFileURL(
         forVideoID videoID: String) -> (url: URL, quality: Int)? {
-        guard let item = items.first(where: { $0.id == videoID })
+        guard let index = itemIndexByID[videoID],
+              items.indices.contains(index)
         else { return nil }
-        return artworkFileURL(for: item)
+        return artworkFileURL(for: items[index])
     }
 
     /// 表示用サムネイルURL。保存済みアートワークがあれば
@@ -650,21 +661,37 @@ final class MusicCacheStore: ObservableObject {
         for trackID in trackIDs where seen.insert(trackID).inserted {
             merged.append(trackID)
         }
-        memberships[id] = Array(merged.prefix(1000))
-        if !title.isEmpty {
+        let newMembership = Array(merged.prefix(1000))
+        let membershipChanged = memberships[id] != newMembership
+        if membershipChanged {
+            memberships[id] = newMembership
+            rebuildTrackIDSet()
+        }
+        var titleChanged = false
+        if !title.isEmpty, playlistTitles[id] != title {
             playlistTitles[id] = title
+            titleChanged = true
         }
-        rebuildTrackIDSet()
-        // 既存キャッシュの所属表示も追いつかせる
+        // 既存キャッシュの所属表示も追いつかせる。
+        // 要素ごとに代入するとdidSetの全件確認が件数分
+        // 走るため、まとめて1回だけ代入する
         var changed = false
-        for index in items.indices
-        where trackIDs.contains(items[index].id)
-            && !title.isEmpty
-            && !items[index].playlistTitles.contains(title) {
-            items[index].playlistTitles.append(title)
-            changed = true
+        if !title.isEmpty {
+            let trackIDSet = Set(trackIDs)
+            var updated = items
+            for index in updated.indices
+            where trackIDSet.contains(updated[index].id)
+                && !updated[index].playlistTitles.contains(title) {
+                updated[index].playlistTitles.append(title)
+                changed = true
+            }
+            if changed { items = updated }
         }
-        persistMemberships()
+        // 変化が無い再登録（プレイリストを開くたび等）では
+        // 全件JSON保存を繰り返さない
+        if membershipChanged || titleChanged {
+            persistMemberships()
+        }
         if changed { persistItems() }
     }
 
@@ -1264,8 +1291,10 @@ final class MusicCacheStore: ObservableObject {
         "\(videoID)-\(quality).artwork"
     }
 
-    /// アートワーク未保存・設定画質と違う保存済み曲を補う。
-    /// 旧キャッシュ分と画質設定変更分が対象。取得は直列で、
+    /// アートワーク未保存・保存画質が設定画質より低い
+    /// 保存済み曲を補う。画質設定を下げた時は保存済みの
+    /// 高い画質をそのまま残し、取り直さない（上げる時は
+    /// 従来通り取り直す）。取得は直列で、
     /// 失敗した曲はセッション内では繰り返さない
     /// （オンライン復帰時に再試行する）
     func refreshArtworkIfNeeded() {
@@ -1282,7 +1311,7 @@ final class MusicCacheStore: ObservableObject {
         let targets = items.filter { item in
             guard item.thumbnailURL != nil else { return false }
             let needsArtwork = item.artworkFileName == nil
-                || item.artworkQuality != quality
+                || (item.artworkQuality ?? 0) < quality
                 || artworkFileURL(for: item) == nil
             guard needsArtwork else { return false }
             return !artworkAttempted.contains(
@@ -1354,16 +1383,22 @@ final class MusicCacheStore: ObservableObject {
                 }
                 let oldArtwork = self.items[currentIndex]
                     .artworkFileName
-                self.items[currentIndex].artworkFileName = name
-                self.items[currentIndex].artworkBytes =
+                // 3項目をまとめて1回だけ代入する
+                // （didSetの全件確認を3回走らせない）
+                var updatedItem = self.items[currentIndex]
+                updatedItem.artworkFileName = name
+                updatedItem.artworkBytes =
                     self.fileSize(at: artworkURL)
-                self.items[currentIndex].artworkQuality = quality
+                updatedItem.artworkQuality = quality
+                self.items[currentIndex] = updatedItem
                 if let oldArtwork, oldArtwork != name {
                     try? FileManager.default.removeItem(
                         at: self.directory
                             .appendingPathComponent(oldArtwork))
                 }
-                self.persistItems()
+                // 全件取り直し中は1曲ごとに全件JSONを書かず
+                // まとめる（完了時に書き切る）
+                self.persistItemsDebounced()
                 // アートワーク分も上限に含める
                 self.enforceLimit()
             }
@@ -1373,6 +1408,9 @@ final class MusicCacheStore: ObservableObject {
             // 間に画質変更（メインスレッド）が割り込まない
             if Settings.musicArtworkQuality != quality {
                 qualityChanged = true
+            }
+            if self.persistItemsTask != nil {
+                self.persistItems()
             }
             self.artworkRefreshTask = nil
             let shouldRerun = qualityChanged
@@ -1452,16 +1490,20 @@ final class MusicCacheStore: ObservableObject {
     /// キャッシュ再生した曲の最終再生時刻を更新する
     /// （上限超過時に古い順で消す判定用）
     func touch(_ videoID: String) {
-        guard let index = items.firstIndex(where: { $0.id == videoID })
+        guard let index = itemIndexByID[videoID],
+              items.indices.contains(index)
         else { return }
         items[index].lastPlayedAt = Date()
-        persistItems()
+        persistItemsDebounced()
     }
 
     /// 上限超過分を、最後に再生したのが古い順に消す
     func enforceLimit() {
         let limit = Settings.musicCacheLimitBytes
-        guard totalBytes > limit else { return }
+        // 合計は1回だけ数え、消した分を引いていく
+        // （削除のたびに全件を数え直さない）
+        var total = totalBytes
+        guard total > limit else { return }
         var removed = false
         // 1曲だけで上限を超える曲は、他曲を全部消しても
         // 上限内に収まらないため、その曲自体を先に消す
@@ -1471,10 +1513,11 @@ final class MusicCacheStore: ObservableObject {
             && item.bytes + (item.artworkBytes ?? 0) > limit {
             if removeFiles(of: item) {
                 items.removeAll { $0.id == item.id }
+                total -= item.bytes + (item.artworkBytes ?? 0)
                 removed = true
             }
         }
-        if totalBytes > limit {
+        if total > limit {
             // 再生中の曲だけで上限を超えている場合は、
             // 他曲を消しても収まらないため何も消さない
             let protectedBytes = items
@@ -1486,9 +1529,11 @@ final class MusicCacheStore: ObservableObject {
                 let evictable = items
                     .filter { $0.id != protectedID }
                     .sorted { $0.lastPlayedAt < $1.lastPlayedAt }
-                for item in evictable where totalBytes > limit {
+                for item in evictable where total > limit {
                     if removeFiles(of: item) {
                         items.removeAll { $0.id == item.id }
+                        total -= item.bytes
+                            + (item.artworkBytes ?? 0)
                         removed = true
                     }
                 }
@@ -1541,7 +1586,6 @@ final class MusicCacheStore: ObservableObject {
             lastError = L("削除できませんでした。")
             return
         }
-        removePartialFiles(fileName: item.fileName)
         items.removeAll { $0.id == item.id }
         persistItems()
     }
@@ -1550,9 +1594,6 @@ final class MusicCacheStore: ObservableObject {
     /// 取得中の場合も、完了後に復活しないよう無効化する
     func delete(videoID: String) {
         itemGenerations[videoID, default: 0] += 1
-        // 取得中だけ（未保存）の手動削除でも、再開用
-        // 部分ファイルを残さない
-        removePartialFiles(fileName: "\(videoID).m4a")
         guard let item = items.first(where: { $0.id == videoID })
         else { return }
         // delete(_:)側でも世代を進めるが、二重に進んでも
@@ -1577,11 +1618,8 @@ final class MusicCacheStore: ObservableObject {
             lastError = L("削除できませんでした。")
         }
         persistItems()
-        // 全削除は空き容量を戻す意図のため再開用部分
-        // ファイルも残さない。部分取得等の残骸も掃除する
-        // （再生中の曲のファイルは記録が残るため
-        // 掃除対象にならない）
-        removePartialFiles()
+        // 部分取得等の残骸も掃除する（再生中の曲の
+        // ファイルは記録が残るため掃除対象にならない）
         cleanupOrphanFiles()
     }
 
@@ -1604,9 +1642,36 @@ final class MusicCacheStore: ObservableObject {
                      ?? values?.fileSize ?? 0)
     }
 
+    /// 即時保存。保存・削除等の確定操作はこちらを使い、
+    /// 予約中の遅延保存は取り消す（古い内容で上書きしない）
     private func persistItems() {
+        persistItemsTask?.cancel()
+        persistItemsTask = nil
+        persistItemsPendingSince = nil
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: itemsKey)
+        }
+    }
+
+    /// 遅延保存。最終再生時刻・実長・アートワーク補完の
+    /// ような、直近分が失われても次回補える更新用。
+    /// 最後の更新から2秒後、遅くとも最初の予約から
+    /// 10秒後にまとめて書く。前面を離れる時も書き切る
+    private func persistItemsDebounced() {
+        let now = Date()
+        if persistItemsPendingSince == nil {
+            persistItemsPendingSince = now
+        }
+        if let since = persistItemsPendingSince,
+           now.timeIntervalSince(since) >= 10 {
+            persistItems()
+            return
+        }
+        persistItemsTask?.cancel()
+        persistItemsTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.persistItems()
         }
     }
 

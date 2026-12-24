@@ -121,9 +121,8 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// 記録から参照されていないファイル（取得途中で終了した残骸）を掃除する。
-    /// ただし再開用部分ファイル（GoogleVideoFetcher）は
-    /// 7日以内なら残し、次回ダウンロードで続きから取る
+    /// 記録から参照されていないファイル（取得途中で終了した残骸、
+    /// 旧再開用の途中ファイル含む）を掃除する
     private func cleanupOrphanFiles() {
         let referenced = Set(items.map(\.fileName))
         guard let names = try? FileManager.default
@@ -131,69 +130,8 @@ final class DownloadManager: ObservableObject {
         else { return }
         for name in names where !referenced.contains(name) {
             let url = directory.appendingPathComponent(name)
-            if Self.isFreshPartialFile(name: name, url: url) {
-                continue
-            }
             try? FileManager.default.removeItem(at: url)
         }
-    }
-
-    /// 再開用部分ファイル（.partial／.partial.json）で、
-    /// 更新から7日以内か
-    private static func isFreshPartialFile(
-        name: String, url: URL) -> Bool {
-        guard name.hasPrefix("."),
-              name.hasSuffix(".partial")
-                  || name.hasSuffix(".partial.json")
-        else { return false }
-        let attributes = try? FileManager.default
-            .attributesOfItem(atPath: url.path)
-        guard let modified = attributes?[
-            .modificationDate] as? Date
-        else { return false }
-        return Date().timeIntervalSince(modified)
-            < 7 * 24 * 60 * 60
-    }
-
-    /// 再開用部分ファイルを消す（明示削除・全削除用。
-    /// 孤児掃除では7日以内のものを残すため別に用意）
-    private func removePartialFiles(fileName: String? = nil) {
-        let names: [String]
-        if let fileName {
-            let destination = directory
-                .appendingPathComponent(fileName)
-            names = [
-                GoogleVideoFetcher.partialFileName(
-                    for: destination),
-                GoogleVideoFetcher.partialMetaFileName(
-                    for: destination),
-            ]
-        } else {
-            names = (try? FileManager.default
-                .contentsOfDirectory(atPath: directory.path))?
-                .filter {
-                    $0.hasPrefix(".")
-                        && ($0.hasSuffix(".partial")
-                            || $0.hasSuffix(".partial.json"))
-                } ?? []
-        }
-        for name in names {
-            try? FileManager.default.removeItem(
-                at: directory.appendingPathComponent(name))
-        }
-    }
-
-    /// googlevideo候補URLの失効時刻（expire=）を過ぎて
-    /// いる／間近か
-    nonisolated static func isExpiredCandidateURL(
-        _ url: URL) -> Bool {
-        guard let components = URLComponents(
-                  url: url, resolvingAgainstBaseURL: false),
-              let expireText = components.queryItems?
-                  .first(where: { $0.name == "expire" })?.value,
-              let expire = TimeInterval(expireText)
-        else { return false }
-        return expire < Date().timeIntervalSince1970 + 60
     }
 
     private func isCurrent(videoID: String,
@@ -495,7 +433,6 @@ final class DownloadManager: ObservableObject {
             }
         }
         items.removeAll { $0.id == item.id }
-        removePartialFiles(fileName: item.fileName)
         persist()
     }
 
@@ -527,9 +464,6 @@ final class DownloadManager: ObservableObject {
             lastError = L("削除できませんでした。")
         }
         persist()
-        // 全削除は空き容量を戻す意図のため、再開用
-        // 部分ファイルも残さない
-        removePartialFiles()
         cleanupOrphanFiles()
     }
 

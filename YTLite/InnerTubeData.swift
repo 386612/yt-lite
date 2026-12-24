@@ -145,6 +145,9 @@ struct InnerTubeData {
                         line: "home: TV取得\(tvPage.videos.count)件"
                             + " 有効0件→検索代替")
                 } catch {
+                    // キャンセルで検索代替へ落とすと取得元の
+                    // 記録まで汚れるため、そのまま投げる
+                    if error is CancellationError { throw error }
                     Self.recordDiagLine(
                         key: Diag.data, label: "home:fallback",
                         line: "home: TV取得失敗"
@@ -186,7 +189,7 @@ struct InnerTubeData {
                 line: "browse:FEsubscriptions: 未ログインで中止")
             throw APIError.loginRequired
         }
-        return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
+        return try await feed(browseID: "FEsubscriptions", continuation: continuation, authenticated: true, forceRefresh: forceRefresh, cacheScope: "subscriptions")
     }
 
     func history(continuation: String? = nil,
@@ -200,7 +203,7 @@ struct InnerTubeData {
         return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
     }
 
-    private func feed(browseID: String, continuation: String?, authenticated: Bool = false, forceRefresh: Bool = false) async throws -> FeedPage {
+    private func feed(browseID: String, continuation: String?, authenticated: Bool = false, forceRefresh: Bool = false, cacheScope: String? = nil) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -208,7 +211,8 @@ struct InnerTubeData {
             body["browseId"] = browseID
         }
         let json = try await post("browse", body: body, authenticated: authenticated,
-                                  forceRefresh: forceRefresh)
+                                  forceRefresh: forceRefresh,
+                                  cacheScope: cacheScope)
         let parsed = ITParse.feedVideos(in: json)
         // サーバー視聴進捗％がTV応答に含まれるかの実機確認用
         let progressCount = parsed.videos.filter {
@@ -269,8 +273,43 @@ struct InnerTubeData {
     /// 初期状態はゲスト表示になる（登録状態はFEchannels照合）。
     /// createCommentParamsはMWEB応答に無いため、投稿時に
     /// createCommentParams(videoID:) で遅延取得する
+    /// MWEB形状不足でWEBへ落ちた動画の経路記憶（videoID→期限）。
+    /// ライブ／終了済みライブ／コメント無効は再訪でもMWEBが
+    /// 足りないため、期限内はMWEB（約59KB）を捨てずWEB直行
+    /// する。WEB応答はMWEBの上位集合なので、状態が変わって
+    /// いても表示は壊れず重くなるだけ。通信失敗では覚えない
+    private static let watchRouteLock = NSLock()
+    private static var watchWebOnlyUntil: [String: Date] = [:]
+
+    private static func isWatchWebOnly(videoID: String) -> Bool {
+        watchRouteLock.lock(); defer { watchRouteLock.unlock() }
+        guard let until = watchWebOnlyUntil[videoID] else {
+            return false
+        }
+        if until > Date() { return true }
+        watchWebOnlyUntil[videoID] = nil
+        return false
+    }
+
+    private static func rememberWatchWebOnly(videoID: String) {
+        watchRouteLock.lock(); defer { watchRouteLock.unlock() }
+        let now = Date()
+        watchWebOnlyUntil = watchWebOnlyUntil.filter {
+            $0.value > now
+        }
+        watchWebOnlyUntil[videoID] =
+            now.addingTimeInterval(30 * 60)
+        while watchWebOnlyUntil.count > 64 {
+            guard let oldest = watchWebOnlyUntil
+                .min(by: { $0.value < $1.value })?.key
+            else { break }
+            watchWebOnlyUntil[oldest] = nil
+        }
+    }
+
     func watch(videoID: String) async throws -> WatchPage {
         var mwebPage: WatchPage?
+        if !Self.isWatchWebOnly(videoID: videoID) {
         do {
             let json = try await post("next", body: ["videoId": videoID],
                                       lightweight: true,
@@ -304,6 +343,7 @@ struct InnerTubeData {
                     && page.commentsContinuation != nil) {
                 return page
             }
+            Self.rememberWatchWebOnly(videoID: videoID)
             Self.recordDiagLine(
                 key: Diag.data, label: "watch:fallback",
                 line: "watch: MWEB形状不足→WEB"
@@ -313,10 +353,12 @@ struct InnerTubeData {
                     + " comments有無=\(page.commentsContinuation != nil)"
                     + " live=\(looksLive) endedLive=\(looksEndedLive)")
         } catch {
+            if error is CancellationError { throw error }
             Self.recordDiagLine(
                 key: Diag.data, label: "watch:fallback",
                 line: "watch: MWEB取得失敗"
                     + " \(Self.diagErrorText(error))→WEB")
+        }
         }
         let json = try await post("next", body: ["videoId": videoID],
                                   diagName: "watch:web")
@@ -345,42 +387,25 @@ struct InnerTubeData {
         return page
     }
 
-    /// コメント投稿用パラメータの遅延取得。
+    /// コメント投稿用パラメータの構築。
     /// createCommentParamsは認証済みコメント欄
     /// （commentsHeaderRenderer.createRenderer.
     /// commentSimpleboxRenderer）にだけ入るため、WEBゲスト
     /// 応答には含まれない（実機で取得失敗を確認）。
-    /// まずWEBゲスト応答を探し、無ければvideoIDから
-    /// protobuf形式で構築する。構築形式はYouTube.jsの
+    /// 以前は毎回WEB next（約115KB wire）を取得して捨てて
+    /// いたため、取得せずvideoIDからprotobuf形式で直接
+    /// 構築する。構築形式はYouTube.jsの
     /// encodeCommentParams準拠:
     /// CreateCommentParams{video_id=2, params{index=1}=5,
     /// number=10}、index=0、number=7、base64を
     /// percent-encodeした文字列。投稿自体はTV＋OAuth。
     func createCommentParams(videoID: String) async -> String? {
-        do {
-            let json = try await post(
-                "next", body: ["videoId": videoID],
-                diagName: "watch:commentParams")
-            if let params = ITParse.findText(
-                in: json, key: "createCommentParams") {
-                Self.recordDiagLine(
-                    key: Diag.write, label: "commentParams",
-                    line: "commentParams: route=WEBゲスト応答")
-                return params
-            }
-        } catch {
-            Self.recordDiagLine(
-                key: Diag.write, label: "commentParams",
-                line: "commentParams: WEB取得失敗"
-                    + " \(Self.diagErrorText(error))"
-                    + "→構築へ")
-        }
         let constructed = Self.constructedCommentParams(
             videoID: videoID)
         Self.recordDiagLine(
             key: Diag.write, label: "commentParams",
             line: "commentParams: route=構築"
-                + "（応答に無し・protobuf生成）")
+                + "（protobuf生成・取得なし）")
         return constructed
     }
 
@@ -517,6 +542,7 @@ struct InnerTubeData {
                 key: Diag.data, label: "comments:fallback",
                 line: "comments: MWEB解析0件→WEB")
         } catch {
+            if error is CancellationError { throw error }
             Self.recordDiagLine(
                 key: Diag.data, label: "comments:fallback",
                 line: "comments: MWEB取得失敗"
@@ -895,7 +921,8 @@ struct InnerTubeData {
                       forceRefresh: Bool = false,
                       diagnosticLabel: String? = nil,
                       diagName: String? = nil,
-                      resultTTL: (([String: Any]) -> TimeInterval)? = nil) async throws -> [String: Any] {
+                      resultTTL: (([String: Any]) -> TimeInterval)? = nil,
+                      cacheScope: String? = nil) async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
@@ -918,23 +945,44 @@ struct InnerTubeData {
         // アカウント状態をキーに含める。含めないとログイン／
         // ログアウト／切替直後も最大TTL（guide・account_menuは
         // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
-        let key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|"
+        var key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|"
             + String(data: bodyData, encoding: .utf8)!
-        // プル更新時はキャッシュを読まず取り直す。取得結果は
-        // 下でキャッシュへ書き戻すので、直後の通常表示も
-        // 古い応答に戻らない。判定と取得中登録はResponseCache
+        // 世代スコープ付き取得（いいね全件・プレイリスト詳細・
+        // 登録フィード等）は世代をキーへ含める。continuation
+        // 取得のキーはトークンのみで対象を特定できないため、
+        // 書き込み時に世代を進めて続きページごと孤児化する
+        if let cacheScope {
+            key += "|gen:\(cacheScope)=\(Self.cacheGeneration(cacheScope))"
+        }
+        // プル更新時はキャッシュを読まず、取得中へも合流せず
+        // 新規取得する（合流するとプル前の結果が返るため）。
+        // 通常取得は取得中へ合流して二重取得しない。取得結果は
+        // タスク自身がキャッシュへ書き戻すので、直後の通常表示
+        // も古い応答に戻らない。判定と取得中登録はResponseCache
         // 側で原的に行い、同時呼び出しで取得が二重化したり、
         // 古い取得が新しいキャッシュを上書きしたりしない
         switch ResponseCache.shared.begin(
             key, forceRefresh: forceRefresh,
-            makeTask: {
+            makeTask: { id in
                 Task<[String: Any], Error> {
-                    try await performPost(
-                        endpoint, body: body,
-                        authenticated: authenticated,
-                        lightweight: lightweight,
-                        diagnosticLabel: diagnosticLabel,
-                        diagName: diagName)
+                    do {
+                        let json = try await performPost(
+                            endpoint, body: body,
+                            authenticated: authenticated,
+                            lightweight: lightweight,
+                            diagnosticLabel: diagnosticLabel,
+                            diagName: diagName)
+                        // 空結果だけ短いTTLにする等の判定を
+                        // 呼び出し側に任せる（空のまま
+                        // 120〜600秒固定されないため）
+                        ResponseCache.shared.finish(
+                            key, id: id, json: json,
+                            ttl: resultTTL?(json) ?? ttl)
+                        return json
+                    } catch {
+                        ResponseCache.shared.fail(key, id: id)
+                        throw error
+                    }
                 }
             }) {
         case .hit(let json):
@@ -948,27 +996,68 @@ struct InnerTubeData {
                     + " ttl=\(Int(ttl))s",
                 minInterval: 5)
             return json
-        case .join(let task):
-            // 取得中タスクへの合流。結果の成否はowner側の
+        case .join(let id, let task):
+            // 取得中タスクへの合流。結果の成否は取得タスク側の
             // performPostが記録する
             Self.recordDiagLine(
                 key: Diag.data, label: diagLabel,
                 line: "\(diagLabel): cache=join",
                 minInterval: 5)
-            return try await task.value
+            return try await Self.awaitShared(
+                task, key: key, id: id)
         case .owner(let id, let task):
-            do {
-                let json = try await task.value
-                // 空結果だけ短いTTLにする等の判定を呼び出し側に
-                // 任せる（空のまま120〜600秒固定されないため）
-                ResponseCache.shared.finish(
-                    key, id: id, json: json,
-                    ttl: resultTTL?(json) ?? ttl)
-                return json
-            } catch {
-                ResponseCache.shared.fail(key, id: id)
-                throw error
+            return try await Self.awaitShared(
+                task, key: key, id: id)
+        }
+    }
+
+    /// 共有取得タスクを待つ。呼び出し元がキャンセルされたら
+    /// 待つのをやめて即座に投げ、待ち手から離れる（最後の
+    /// 待ち手ならResponseCacheが取得自体を止める）。
+    /// 非構造化Taskのvalueを直接待つと、呼び出し元の
+    /// キャンセルでは目覚めず取得が完走してしまう
+    private static func awaitShared(
+        _ task: Task<[String: Any], Error>,
+        key: String, id: UUID) async throws -> [String: Any] {
+        defer { ResponseCache.shared.leave(key, id: id) }
+        final class Box {
+            let lock = NSLock()
+            var continuation:
+                CheckedContinuation<[String: Any], Error>?
+            var result: Result<[String: Any], Error>?
+            func resume(
+                with result: Result<[String: Any], Error>) {
+                lock.lock()
+                if self.result != nil {
+                    lock.unlock()
+                    return
+                }
+                self.result = result
+                let continuation = self.continuation
+                self.continuation = nil
+                lock.unlock()
+                continuation?.resume(with: result)
             }
+        }
+        let box = Box()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<
+                    [String: Any], Error>) in
+                box.lock.lock()
+                if let result = box.result {
+                    box.lock.unlock()
+                    continuation.resume(with: result)
+                    return
+                }
+                box.continuation = continuation
+                box.lock.unlock()
+                Task {
+                    box.resume(with: await task.result)
+                }
+            }
+        } onCancel: {
+            box.resume(with: .failure(CancellationError()))
         }
     }
 
@@ -1096,6 +1185,12 @@ struct InnerTubeData {
             (data, response, json) = try await InnerTubeTransport
                 .sendJSON(request)
         } catch {
+            // キャンセル（画面遷移で待ち手が全員離れた等）は
+            // 取得失敗として記録せず、そのまま投げる
+            if error is CancellationError
+                || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             Self.recordPostMeta(diagnosticLabel, PostMeta(
                 status: 0, bytes: 0, context: contextName,
                 authApplied: authApplied))
@@ -2341,6 +2436,8 @@ extension InnerTubeData {
         request.setValue(
             InnerTubeTransport.Profile.webData.userAgent,
             forHTTPHeaderField: "User-Agent")
+        request.setValue("gzip, deflate, br",
+                         forHTTPHeaderField: "Accept-Encoding")
         guard let (data, response) = try? await AppNetwork.session
                 .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -2496,7 +2593,8 @@ extension InnerTubeData {
                 let json = try await post(
                     "browse", body: body, authenticated: false,
                     forceRefresh: forceRefresh,
-                    diagName: diagName)
+                    diagName: diagName,
+                    cacheScope: "playlist:\(bareID)")
                 let parsed = ITParse.feedVideos(in: json)
                 if !parsed.videos.isEmpty {
                     return FeedPage(
@@ -2507,13 +2605,15 @@ extension InnerTubeData {
                     videos: parsed.videos,
                     continuation: parsed.continuation)
             } catch {
+                if error is CancellationError { throw error }
                 if !OAuth.isLoggedIn { throw error }
             }
             if OAuth.isLoggedIn {
                 let json = try await post(
                     "browse", body: body, authenticated: true,
                     forceRefresh: forceRefresh,
-                    diagName: diagName)
+                    diagName: diagName,
+                    cacheScope: "playlist:\(bareID)")
                 let parsed = ITParse.feedVideos(in: json)
                 if parsed.videos.isEmpty {
                     Self.recordDataZero(
@@ -2533,7 +2633,8 @@ extension InnerTubeData {
         let json = try await post(
             "browse", body: body, authenticated: needsAuth,
             forceRefresh: forceRefresh,
-            diagName: diagName)
+            diagName: diagName,
+            cacheScope: "playlist:\(bareID)")
         let parsed = ITParse.feedVideos(in: json)
         if parsed.videos.isEmpty {
             Self.recordDataZero(
@@ -2626,6 +2727,44 @@ extension InnerTubeData {
         return !failed
     }
 
+    /// 書き込み後、関係する応答キャッシュだけ無効化する。
+    /// 以前は全破棄（無関係な画面まで再取得）か破棄なし
+    /// （最大120〜600秒変更前が残る）が混在していた。
+    /// キーは scope|endpoint|認証|軽量|bodyJSON の形で、
+    /// browseIdはbody内のJSON文字列で照合する。
+    /// continuation取得のキーはトークンのみで対象を特定
+    /// できないため残る（続きページは初回ページ再取得後の
+    /// 新トークンで辿るため実害は小さい）
+    private static func invalidateBrowse(_ browseIDs: [String]) {
+        ResponseCache.shared.invalidate { key in
+            browseIDs.contains {
+                key.contains("\"browseId\":\"\($0)\"")
+            }
+        }
+    }
+
+    private static let cacheGenerationLock = NSLock()
+    private static var cacheGenerations: [String: Int] = [:]
+
+    private static func cacheGeneration(_ scope: String) -> Int {
+        cacheGenerationLock.lock(); defer { cacheGenerationLock.unlock() }
+        return cacheGenerations[scope] ?? 0
+    }
+
+    private static func bumpCacheGeneration(_ scope: String) {
+        cacheGenerationLock.lock(); defer { cacheGenerationLock.unlock() }
+        cacheGenerations[scope] =
+            (cacheGenerations[scope] ?? 0) + 1
+    }
+
+    private static func invalidateEndpoint(_ endpoint: String) {
+        ResponseCache.shared.invalidate { key in
+            let parts = key.split(separator: "|", maxSplits: 5)
+            return parts.count > 2
+                && parts[2] == Substring(endpoint)
+        }
+    }
+
     /// いいね/低評価/取り消し。成功したら true。
     func rate(videoID: String, action: RateAction) async -> Bool {
         let actionName: String
@@ -2651,8 +2790,14 @@ extension InnerTubeData {
             authenticated: true,
             diagName: actionName) else { return false }
         if !Self.writeSucceeded(json) { return false }
-        // 一覧の応答キャッシュ（120秒）に変更前が残らないように
-        ResponseCache.shared.clearAll()
+        // いいね一覧（動画／Music）とguideの件数だけ無効化。
+        // Music「いいねした曲」全件キャッシュ（120秒）も
+        // ここで消えるため、ハート直後の再訪で反映される
+        Self.invalidateBrowse(
+            ["VLLL", "VLLM", "FEmusic_liked_videos"])
+        Self.invalidateEndpoint("guide")
+        Self.bumpCacheGeneration("liked")
+        Self.bumpCacheGeneration("playlist:LL")
         return true
     }
 
@@ -2678,9 +2823,16 @@ extension InnerTubeData {
             authenticated: true, diagName: actionName)
         else { return false }
         let ok = Self.writeSucceeded(json)
-        // 応答キャッシュ（チャンネル/動画ページ最大180秒）に
-        // 変更前の登録状態が残らないようにする
-        if ok { ResponseCache.shared.clearAll() }
+        if ok {
+            // 登録一覧・登録フィード・当該チャンネル・guide
+            // だけ無効化し、照合用ID集合も即時更新する
+            Self.invalidateBrowse(
+                ["FEchannels", "FEsubscriptions", channelID])
+            Self.invalidateEndpoint("guide")
+            Self.bumpCacheGeneration("subscriptions")
+            Self.updateSubscribedIDs(
+                channelID: channelID, subscribed: subscribed)
+        }
         return ok
     }
 
@@ -2689,11 +2841,53 @@ extension InnerTubeData {
     /// よって登録済みでも false になることがあるため、チャンネル
     /// ページ・動画ページの表示を一覧で補正する。タイトルが取れず
     /// 一覧表示から除かれる項目もIDだけで照合する。取得失敗時は nil
+    /// 登録チャンネルID集合の保持（照合用）。応答キャッシュ
+    /// （120秒）がLRUで追い出されても、動画／チャンネルを
+    /// 開くたびFEchannels全件を取り直さないためのもの。
+    /// 鮮度は応答キャッシュと同じ120秒で、登録／解除の
+    /// 書き込み成功時は即時更新する。アカウント切替は
+    /// loginScopeで分ける
+    private static let subscribedIDsLock = NSLock()
+    private static var subscribedIDsCache:
+        (scope: String, expires: Date, ids: Set<String>)?
+
+    private static func cachedSubscribedIDs() -> Set<String>? {
+        subscribedIDsLock.lock(); defer { subscribedIDsLock.unlock() }
+        guard let cache = subscribedIDsCache,
+              cache.scope == Auth.loginScope,
+              cache.expires > Date() else { return nil }
+        return cache.ids
+    }
+
+    private static func storeSubscribedIDs(_ ids: Set<String>) {
+        subscribedIDsLock.lock(); defer { subscribedIDsLock.unlock() }
+        subscribedIDsCache = (Auth.loginScope,
+                              Date().addingTimeInterval(120), ids)
+    }
+
+    private static func updateSubscribedIDs(
+        channelID: String, subscribed: Bool) {
+        subscribedIDsLock.lock(); defer { subscribedIDsLock.unlock() }
+        guard var cache = subscribedIDsCache,
+              cache.scope == Auth.loginScope else { return }
+        if subscribed {
+            cache.ids.insert(channelID)
+        } else {
+            cache.ids.remove(channelID)
+        }
+        subscribedIDsCache = cache
+    }
+
     func subscriptionState(channelID: String) async -> Bool? {
         guard OAuth.isLoggedIn, !channelID.isEmpty else { return nil }
+        if let ids = Self.cachedSubscribedIDs() {
+            return ids.contains(channelID)
+        }
         guard let channels = try? await subscribedChannels(
             includeTitleless: true) else { return nil }
-        return channels.contains { $0.id == channelID }
+        let ids = Set(channels.map(\.id))
+        Self.storeSubscribedIDs(ids)
+        return ids.contains(channelID)
     }
 
     /// プレイリスト編集（edit_playlist）共通経路。
@@ -2717,8 +2911,17 @@ extension InnerTubeData {
             return false
         }
         if !Self.writeSucceeded(json) { return false }
-        // 一覧の応答キャッシュ（120秒）に変更前が残らないように
-        ResponseCache.shared.clearAll()
+        // 当該プレイリスト詳細（続きページ含む）と一覧だけ
+        // 無効化する
+        let playlistID = body["playlistId"] as? String ?? ""
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        Self.invalidateBrowse(
+            ["FElibrary", "FEplaylist_aggregation",
+             "VL" + bareID])
+        Self.invalidateEndpoint("guide")
+        Self.bumpCacheGeneration("playlist:\(bareID)")
+        Self.bumpCacheGeneration("myPlaylists")
         return true
     }
 
@@ -2748,9 +2951,15 @@ extension InnerTubeData {
         async -> (channelID: String, channelTitle: String)? {
         let oembed = "https://www.youtube.com/oembed?url="
             + "https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D\(videoID)&format=json"
-        guard let url = URL(string: oembed),
-              let (data, _) = try? await AppNetwork.session.data(
-                  for: AppNetwork.request(url: url)),
+        guard let url = URL(string: oembed) else { return nil }
+        var oembedRequest = AppNetwork.request(url: url)
+        oembedRequest.timeoutInterval =
+            InnerTubeTransport.defaultTimeout
+        oembedRequest.setValue(
+            "gzip, deflate, br",
+            forHTTPHeaderField: "Accept-Encoding")
+        guard let (data, _) = try? await AppNetwork.session.data(
+                  for: oembedRequest),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let authorURL = json["author_url"] as? String,
               let resolved = try? await post("navigation/resolve_url",
@@ -2775,9 +2984,11 @@ extension InnerTubeData {
     // MARK: 再生リスト作成・編集 / 登録チャンネル一覧 / コメント投稿 / ライブチャット
 
     /// TVHTML5＋OAuth Bearerでbrowseする（Music「いいねした
-    /// 曲」をデバイスコードログイン時にも出せるかの試行用）。
-    /// post(authenticated: true) はOAuthがあればTV文脈になる。
-    /// 空応答を120秒キャッシュしないようキャッシュは切る
+    /// 曲」用）。post(authenticated: true) はOAuthがあれば
+    /// TV文脈になる。タブ切替のたび全件（最大20ページ）を
+    /// 取り直さないよう120秒キャッシュし、いいね／ハート
+    /// 書き込み時は世代を進めて全ページ無効化する。
+    /// 空応答だけ15秒にし、認証不成立の空で固定しない
     func tvBrowse(browseID: String,
                   params: String? = nil,
                   continuation: String? = nil)
@@ -2795,8 +3006,13 @@ extension InnerTubeData {
         }
         return try await post(
             "browse", body: body,
-            authenticated: true, cacheTTL: 0,
-            diagnosticLabel: "browse:\(browseID):tv")
+            authenticated: true,
+            diagnosticLabel: "browse:\(browseID):tv",
+            resultTTL: { json in
+                ITParse.feedVideos(in: json).videos.isEmpty
+                    ? 15 : 120
+            },
+            cacheScope: "liked")
     }
 
     /// 自分の再生リスト一覧（ライブラリ）。
@@ -3073,7 +3289,8 @@ extension InnerTubeData {
                     ITParse.playlists(
                         in: json, genericScan: true)
                         .isEmpty ? 15 : 120
-                })
+                },
+                cacheScope: "myPlaylists")
         } catch {
             return ([], false, Self.playlistDiagnostic(
                 source: sourceName,
@@ -3103,7 +3320,8 @@ extension InnerTubeData {
                         ITParse.playlists(
                             in: json, genericScan: true)
                             .isEmpty ? 15 : 120
-                    })
+                    },
+                    cacheScope: "myPlaylists")
             } catch {
                 // continuation途中失敗は部分取得として返す
                 // （従来は無言で打ち切られ、全件取れた形と
@@ -3163,6 +3381,12 @@ extension InnerTubeData {
                 line: "createPlaylist: HTTP成功だが応答に"
                     + "playlistId無し（形状不一致か拒否）")
         }
+        // 一覧だけ無効化する（以前は破棄なしで、作成した
+        // プレイリストが最大120秒一覧に出なかった）
+        Self.invalidateBrowse(
+            ["FElibrary", "FEplaylist_aggregation"])
+        Self.invalidateEndpoint("guide")
+        Self.bumpCacheGeneration("myPlaylists")
         return true
     }
 
@@ -3204,10 +3428,9 @@ extension InnerTubeData {
         if bareID == "LL" {
             // いいね取り消しもプレイリスト編集として
             // TVHTML5＋OAuth固定にする
-            let ok = await rate(
+            // 無効化はrate側（いいね一覧＋世代）で行う
+            return await rate(
                 videoID: video.id, action: .remove)
-            if ok { ResponseCache.shared.clearAll() }
-            return ok
         }
         let action: [String: Any]
         if let setVideoID = video.playlistSetVideoID, !setVideoID.isEmpty {
@@ -3268,7 +3491,11 @@ extension InnerTubeData {
             "comment/create_comment", body: body,
             authenticated: true, diagName: "postComment")
         else { return false }
-        return Self.writeSucceeded(json)
+        let ok = Self.writeSucceeded(json)
+        // コメント一覧（next継続取得）だけ無効化し、投稿が
+        // 最大180秒出ない状態を避ける
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
     }
 
     /// コメント返信
@@ -3287,7 +3514,9 @@ extension InnerTubeData {
             "comment/create_comment_reply", body: body,
             authenticated: true, diagName: "postReply")
         else { return false }
-        return Self.writeSucceeded(json)
+        let ok = Self.writeSucceeded(json)
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
     }
 
     /// コメントいいね
@@ -3303,7 +3532,9 @@ extension InnerTubeData {
             "like/like", body: body,
             authenticated: true, diagName: "likeComment")
         else { return false }
-        return Self.writeSucceeded(json)
+        let ok = Self.writeSucceeded(json)
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
     }
 
     struct LiveChatMessage: Identifiable, Hashable {
@@ -4535,21 +4766,26 @@ extension ITParse {
 
 /// InnerTube読み取り応答の短時間メモリキャッシュ＋同時重複リクエスト合流。
 /// 応答は展開後1MB級でオブジェクト化すると数MB級になり得るため
-/// 件数を絞る（最大12件、古いものから破棄）。
+/// 件数を絞る（最大12件、最近使われていないものから破棄＝LRU）。
 final class ResponseCache {
     static let shared = ResponseCache()
     private let lock = NSLock()
     private var entries: [String: (expires: Date, json: [String: Any])] = [:]
+    /// LRU順（先頭が最も長く使われていない）。ヒットでも末尾へ移す
     private var order: [String] = []
-    /// 取得中タスクは世代ID付きで保持する。forceRefreshや
-    /// clearAllで置き換えられた古い取得が後から完了しても、
-    /// 世代が合わなければキャッシュへ書き戻さない
+    /// 取得中タスクは世代ID付きで保持する。無効化や
+    /// clearAllで外された古い取得が後から完了しても、
+    /// 世代が合わなければキャッシュへ書き戻さない。
+    /// waitersは結果を待っている呼び出し元の数で、全員が
+    /// 離れた（画面遷移等でキャンセルされた）ら取得自体を
+    /// 止める。合流者が残っている間は止めない
     private var tasks: [String: (id: UUID,
-                                 task: Task<[String: Any], Error>)] = [:]
+                                 task: Task<[String: Any], Error>,
+                                 waiters: Int)] = [:]
 
     enum Begin {
         case hit([String: Any])
-        case join(Task<[String: Any], Error>)
+        case join(UUID, Task<[String: Any], Error>)
         case owner(UUID, Task<[String: Any], Error>)
     }
 
@@ -4557,26 +4793,68 @@ final class ResponseCache {
     /// 1回のロックで決める。参照と登録が分かれていると
     /// 同時呼び出しで同じ取得が二重に走り、後から終わった
     /// 古い方が新しいキャッシュを上書きし得る。
+    /// forceRefresh（プル更新）時は取得中へ合流せず新規取得
+    /// する（合流するとプル前の取得結果が返り、更新したのに
+    /// 古いままに見えるため）。通常取得の合流は維持する。
+    /// 合流しなかった旧取得は登録を外れて孤児化し、待って
+    /// いる呼び出し元へは結果を返すが、完了しても世代不一致
+    /// でキャッシュへ書き戻さない（invalidateと同じ扱い）。
+    /// 書き込み前の取得へ合流しないよう、書き込み時は
+    /// invalidateで登録を外す。
     /// makeTaskは新規取得が確定した時だけロック内で呼ばれる
     /// （Task生成自体は即時実行ではなく、取得本体は
-    /// ResponseCacheへ触れないためロック保持で詰まらない）
+    /// ResponseCacheへ触れないためロック保持で詰まらない）。
+    /// 世代IDを渡すのは、取得タスク自身が完了時に
+    /// finish／failでキャッシュへ書き戻すため（ownerが
+    /// 先に離れても合流者のために書き戻しが要る）
     func begin(_ key: String, forceRefresh: Bool,
-               makeTask: () -> Task<[String: Any], Error>) -> Begin {
+               makeTask: (UUID) -> Task<[String: Any], Error>)
+        -> Begin {
         lock.lock(); defer { lock.unlock() }
-        if !forceRefresh {
-            if let entry = entries[key] {
-                if entry.expires > Date() { return .hit(entry.json) }
-                entries[key] = nil
+        if !forceRefresh, let entry = entries[key] {
+            if entry.expires > Date() {
+                // LRU: ヒットしたものを最近使用へ移す
                 order.removeAll { $0 == key }
+                order.append(key)
+                return .hit(entry.json)
             }
-            if let inFlight = tasks[key] {
-                return .join(inFlight.task)
-            }
+            entries[key] = nil
+            order.removeAll { $0 == key }
         }
+        if !forceRefresh, var inFlight = tasks[key] {
+            inFlight.waiters += 1
+            tasks[key] = inFlight
+            return .join(inFlight.id, inFlight.task)
+        }
+        // forceRefresh時は取得中があっても合流せず、登録を
+        // 新規取得へ差し替える。旧取得は孤児化するが、待って
+        // いる呼び出し元はそのまま結果を受け取る
         let id = UUID()
-        let task = makeTask()
-        tasks[key] = (id, task)
+        let task = makeTask(id)
+        tasks[key] = (id, task, 1)
         return .owner(id, task)
+    }
+
+    /// 待ち手が1人離れた。最後の1人なら取得を止める
+    /// （誰も結果を使わない取得を完走させない）。
+    /// 完了済み・無効化済み（世代不一致）は何もしない
+    func leave(_ key: String, id: UUID) {
+        lock.lock()
+        guard var inFlight = tasks[key],
+              inFlight.id == id else {
+            lock.unlock()
+            return
+        }
+        inFlight.waiters -= 1
+        if inFlight.waiters > 0 {
+            tasks[key] = inFlight
+            lock.unlock()
+            return
+        }
+        tasks[key] = nil
+        let task = inFlight.task
+        lock.unlock()
+        task.cancel()
     }
 
     func finish(_ key: String, id: UUID,
@@ -4598,16 +4876,32 @@ final class ResponseCache {
         tasks[key] = nil
     }
 
-    func clearAll() {
+    /// 条件に合うキャッシュだけ無効化する（書き込み後の
+    /// 選択的無効化）。取得中の登録も外し、書き込み前の
+    /// 取得へ後続が合流したり、その完了で古い応答が
+    /// キャッシュへ復活したりしないようにする。取得自体は
+    /// 止めない（既に待っている呼び出し元は結果を受け取る）
+    func invalidate(where matches: (String) -> Bool) {
         lock.lock(); defer { lock.unlock() }
+        for key in entries.keys.filter(matches) {
+            entries[key] = nil
+        }
+        order.removeAll { entries[$0] == nil }
+        for key in tasks.keys.filter(matches) {
+            tasks[key] = nil
+        }
+    }
+
+    /// 全破棄＋取得中も停止する（ストレージ管理の手動
+    /// クリア用。書き込み後はinvalidateを使う）
+    func clearAll() {
+        lock.lock()
         entries.removeAll()
         order.removeAll()
-        // 取得中も外す。外さないと書き込み後の再取得が
-        // 書き込み前の取得へ合流したり、その完了で
-        // 古い応答がキャッシュへ復活したりする。
-        // 既に合流済みの呼び出し元はタスク参照を持つので
-        // 結果自体は従来通り受け取る
+        let inFlight = tasks.values.map(\.task)
         tasks.removeAll()
+        lock.unlock()
+        for task in inFlight { task.cancel() }
     }
 
     /// ストレージ管理用

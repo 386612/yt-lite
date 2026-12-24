@@ -122,18 +122,21 @@ final class NowPlayingCenter {
                 canNext: Bool, canPrevious: Bool,
                 canSeek: Bool, force: Bool = false) {
         configureIfNeeded()
-        // オフライン曲の保存済みアートワークがあれば
-        // ロック画面等でもそれを使う（保存画質が512pxに
-        // 足りない場合だけオンライン時にリモートを使う）
-        let effectiveArtworkURL: URL? = {
-            guard isMusic,
-                  let local = MusicCacheStore.shared
-                      .artworkFileURL(forVideoID: videoID),
-                  MusicCacheStore.shared.isOffline
-                      || local.quality >= 512
-            else { return artworkURL }
-            return local.url
-        }()
+        // Musicは設定画質（256/544/720/1080）に合わせる。
+        // 以前は固定512pxで、設定を下げても通信量が減らず、
+        // 上げてもロック画面等が粗いままだった。設定画質の
+        // 分は再生画面とキャッシュを共有できる場合もある。
+        // 通常動画のサムネイルは従来通り512px。
+        // 画質は署名にも入れ、再生中に設定を変えたら追従する
+        let artworkSize = isMusic
+            ? Settings.musicArtworkQuality : 512
+        // 署名は保存済みアートワーク解決の前に作る。
+        // 位置監視（0.25秒ごと）で毎回MusicCacheの線形探索＋
+        // fileExistsを走らせないため。署名には入力URLと
+        // オフライン状態だけ入れ、保存済みアートワークの
+        // 出現／消滅は次の状態変化（再生・一時停止・曲替等）
+        // で拾う（同じ画像のため表示は変わらない）。
+        // オフライン切替だけは署名に入れて即座に拾う
         let signature = [
             videoID, title, artist,
             isMusic ? "music" : "video",
@@ -141,7 +144,10 @@ final class NowPlayingCenter {
             isPlaying ? "playing" : "paused",
             String(format: "%.2f", rate),
             String(format: "%.1f", duration),
-            effectiveArtworkURL?.absoluteString ?? "",
+            artworkURL?.absoluteString ?? "",
+            String(artworkSize),
+            isMusic && MusicCacheStore.shared.isOffline
+                ? "offline" : "online",
             canNext ? "next" : "-",
             canPrevious ? "prev" : "-",
             canSeek ? "seek" : "-",
@@ -153,6 +159,18 @@ final class NowPlayingCenter {
                 + Date().timeIntervalSince(lastUpdateAt) * lastRate
             if abs(elapsed - predicted) <= 2 { return }
         }
+        // オフライン曲の保存済みアートワークがあれば
+        // ロック画面等でもそれを使う（保存画質が設定画質に
+        // 足りない場合だけオンライン時にリモートを使う）
+        let effectiveArtworkURL: URL? = {
+            guard isMusic,
+                  let local = MusicCacheStore.shared
+                      .artworkFileURL(forVideoID: videoID),
+                  MusicCacheStore.shared.isOffline
+                      || local.quality >= artworkSize
+            else { return artworkURL }
+            return local.url
+        }()
         lastSignature = signature
         lastElapsed = elapsed
         lastRate = isPlaying ? rate : 0
@@ -188,6 +206,7 @@ final class NowPlayingCenter {
         // （一時停止のたびに画像が消えて戻るのを防ぐ）
         let artworkKey = effectiveArtworkURL.map {
             videoID + "|" + $0.absoluteString
+                + "|" + String(artworkSize)
         }
         if let artworkKey, artworkKey == cachedArtworkKey,
            let cachedArtwork {
@@ -198,15 +217,16 @@ final class NowPlayingCenter {
         center.playbackState = isPlaying ? .playing : .paused
 
         // アートワークは後から差し込む（表示を待たせない）。
-        // Musicの小さい寸法指定URLは512pxへ寄せて取り直す
+        // Musicの小さい寸法指定URLは設定画質へ寄せて取り直す
         guard let effectiveArtworkURL, let artworkKey,
               artworkKey != cachedArtworkKey else { return }
         artworkGeneration += 1
         let generation = artworkGeneration
-        let fetchURL = Self.artworkFetchURL(effectiveArtworkURL)
+        let fetchURL = Self.artworkFetchURL(
+            effectiveArtworkURL, size: artworkSize)
         Task { [weak self] in
             guard let image = await ImageCache.shared.image(
-                for: fetchURL, maxPixelSize: 512,
+                for: fetchURL, maxPixelSize: artworkSize,
                 cropsBlackBars: isMusic) else { return }
             guard let self, generation == self.artworkGeneration
             else { return }
@@ -244,10 +264,11 @@ final class NowPlayingCenter {
         commands.seekBackwardCommand.isEnabled = false
     }
 
-    /// Musicの小さい寸法指定URLを512pxへ寄せる
+    /// Musicの小さい寸法指定URLを指定画質へ寄せる
     /// （書き換え自体はMusicArtworkURL共通。
     /// 保存済みアートワークのローカルファイルはそのまま）
-    private static func artworkFetchURL(_ url: URL) -> URL {
-        MusicArtworkURL.transform(url, size: 512)
+    private static func artworkFetchURL(_ url: URL,
+                                        size: Int) -> URL {
+        MusicArtworkURL.transform(url, size: size)
     }
 }

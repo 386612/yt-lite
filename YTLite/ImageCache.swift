@@ -110,6 +110,18 @@ final class ImageCache {
     // デコードしてメモリを浪費しないため）
     private let cache = NSCache<NSString, UIImage>()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    /// 取得失敗の負キャッシュ（キー→再試行可能時刻）。
+    /// 以前は失敗を覚えず、カードが表示されるたびに最大3候補
+    /// （maxres→sd→hq）のリクエストを繰り返していた。
+    /// 恒久的失敗（404・代替小画像・デコード失敗）は長く、
+    /// 通信エラーは短く抑える
+    private var failures: [String: Date] = [:]
+    /// 寸法違いの二重保持を避けるための既知寸法一覧。
+    /// 大きい寸法があれば小さい表示でも流用し、大きい寸法を
+    /// 保存したら小さい寸法の分は捨てる
+    private static let knownSizes =
+        [128, 256, 258, 360, 480, 512, 544, 640, 720, 1024,
+         1080, 1280]
     /// デコード済み画像キャッシュの上限（32MB）
     static let byteLimit = 32 * 1024 * 1024
     private let lock = NSLock()
@@ -158,6 +170,7 @@ final class ImageCache {
         lock.lock()
         generation += 1
         currentBytes = 0
+        failures = [:]
         lock.unlock()
         cache.removeAllObjects()
     }
@@ -206,20 +219,24 @@ final class ImageCache {
             return hit
         }
         // 小さい表示で大きい画像が既にあればそれを使う
-        // （取り直すより速く、メモリも既に払い済み）
-        if maxPixelSize < 1280,
-           let hit = cache.object(
-               forKey: key(url, 1280, cropsBlackBars: crops)),
-           reusable(hit, for: maxPixelSize,
-                    cropsBlackBars: crops) {
-            return hit
+        // （取り直すより速く、メモリも既に払い済み）。
+        // 以前は1280px分だけ見ていたため、720px取得済みでも
+        // 480px表示で取り直して寸法違いを二重に持っていた。
+        // 要求寸法に一番近い大きい寸法から探す
+        for size in Self.knownSizes where size > maxPixelSize {
+            if let hit = cache.object(
+                forKey: key(url, size, cropsBlackBars: crops)),
+               reusable(hit, for: maxPixelSize,
+                        cropsBlackBars: crops) {
+                return hit
+            }
         }
         // 下敷き表示では、カード用に小さい寸法で取得済みの
         // 画像でも即座に出す方が真っ黒よりよい。呼び出し側は
         // 必要なら後から本来の寸法を取り直す
         if allowSmaller {
-            for size in [1024, 720, 640, 512, 480, 360, 256, 128]
-            where size != maxPixelSize {
+            for size in Self.knownSizes.reversed()
+            where size < maxPixelSize {
                 if let hit = cache.object(
                     forKey: key(url, size, cropsBlackBars: crops)),
                    reusable(hit, for: maxPixelSize,
@@ -240,6 +257,12 @@ final class ImageCache {
         let cacheKey = key(url, maxPixelSize,
                            cropsBlackBars: crops) as String
         lock.lock()
+        if let retryAfter = failures[cacheKey],
+           retryAfter > Date() {
+            // 負キャッシュ期間中は表示のたびに再試行しない
+            lock.unlock()
+            return nil
+        }
         if let task = inFlight[cacheKey] {
             lock.unlock()
             return await task.value
@@ -327,6 +350,10 @@ final class ImageCache {
             }
             var image: UIImage? = nil
             var lastFailure = "候補なし"
+            // 負キャッシュの長さ。候補ごとに上書きし、
+            // 最後の候補の性質で決める（恒久的失敗は長く、
+            // 通信エラーは短く）
+            var failureRetry: TimeInterval = 60
             for candidate in urls {
                 // オフライン曲の保存済みアートワーク等の
                 // ローカルファイルは直接読む（URLSessionの
@@ -336,6 +363,8 @@ final class ImageCache {
                     data = try? Data(contentsOf: candidate)
                     if data == nil {
                         lastFailure = "ローカルファイル読込失敗"
+                        // 後から保存される場合があるため短く
+                        failureRetry = 30
                     }
                 } else {
                     var request = AppNetwork.request(url: candidate)
@@ -350,18 +379,27 @@ final class ImageCache {
                         } else {
                             data = nil
                             lastFailure = "HTTP \(status ?? -1)"
+                            // 404/410はその寸法が無い恒久的失敗
+                            failureRetry = (status == 404
+                                            || status == 410)
+                                ? 600 : 60
                         }
                     } catch {
                         data = nil
                         let nsError = error as NSError
                         lastFailure = "通信エラー "
                             + "\(nsError.domain) \(nsError.code)"
+                        failureRetry = 30
                     }
                 }
                 guard let data,
                       let decoded = Self.decode(data, maxPixelSize: maxPixelSize,
                                           cropsBlackBars: crops) else {
-                    if data != nil { lastFailure = "デコード失敗" }
+                    if data != nil {
+                        lastFailure = "デコード失敗"
+                        // 途中で切れた取得の可能性もあるため中間
+                        failureRetry = 120
+                    }
                     continue
                 }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
@@ -371,14 +409,31 @@ final class ImageCache {
                    decoded.size.width < 320 {
                     lastFailure = "代替小画像を棄却"
                         + "（幅\(Int(decoded.size.width))px）"
+                    // その寸法が無い動画の代替画像は恒久的
+                    failureRetry = 600
                     continue
                 }
                 image = decoded
                 break
             }
             guard let image else {
-                // 全候補失敗。表示側はプレースホルダのまま
-                // 無言で終わるため理由を残す（URLは含めない）
+                // 全候補失敗。負キャッシュに入れ、期間中は
+                // 表示のたびの再試行を止める（clearを挟んだ
+                // 場合は消去後の再試行を妨げないよう入れない）
+                lock.lock()
+                if generation == startGeneration {
+                    if failures.count > 500 {
+                        let now = Date()
+                        failures = failures.filter {
+                            $0.value > now
+                        }
+                    }
+                    failures[cacheKey] = Date()
+                        .addingTimeInterval(failureRetry)
+                }
+                lock.unlock()
+                // 表示側はプレースホルダのまま無言で終わる
+                // ため理由を残す（URLは含めない）
                 Self.recordImageFailure(
                     host: url.host ?? "?", size: maxPixelSize,
                     candidates: urls.count, reason: lastFailure)
@@ -391,11 +446,22 @@ final class ImageCache {
                 * (image.cgImage?.height ?? 0)
             lock.lock()
             if generation == startGeneration {
+                failures.removeValue(forKey: cacheKey)
                 cache.setObject(
                     image,
                     forKey: key(url, maxPixelSize,
                                 cropsBlackBars: crops),
                     cost: max(cost, 1))
+                // 小さい寸法の分は大きい寸法で流用できるため
+                // 捨て、同じ画像を寸法違いで二重に持たない
+                // （大きい寸法が上限で追い出された場合は
+                // 次回表示時に取り直す）
+                for size in Self.knownSizes
+                where size < maxPixelSize {
+                    cache.removeObject(
+                        forKey: key(url, size,
+                                    cropsBlackBars: crops))
+                }
                 currentBytes = min(currentBytes + max(cost, 1),
                                    Self.byteLimit)
             }
@@ -677,7 +743,9 @@ struct CachedImage: View {
 }
 
 /// チャンネルID→アバターURLの解決とキャッシュ（tile形式はアバターを持たないため）
-/// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時8件まで並列。
+/// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時4件まで並列。
+/// 失敗は再起動まで固定せず、一定時間後に再試行できる。
+/// 上限トリムは任意順でなく最近使った順（LRU）で落とす
 @MainActor
 final class AvatarStore: ObservableObject {
     static let shared = AvatarStore()
@@ -686,8 +754,15 @@ final class AvatarStore: ObservableObject {
     @Published private(set) var channelIDByVideo: [String: String] = [:]
     /// 動画ID→チャンネル名（ショート項目は名前を持たないため、永続化）
     @Published private(set) var channelTitleByVideo: [String: String] = [:]
-    private var requested = Set<String>()
-    private var requestedVideos = Set<String>()
+    /// 解決失敗の時刻。再試行はfailureRetryInterval経過後
+    /// （以前は試行済み固定で再起動まで空白のままだった）
+    private var failedAt: [String: Date] = [:]
+    private var failedVideosAt: [String: Date] = [:]
+    private static let failureRetryInterval: TimeInterval = 300
+    /// LRU順（古い順）。上限トリムで先頭から落とす。
+    /// urls分は永続化し、再起動後も順序を保つ
+    private var urlOrder: [String] = []
+    private var videoOrder: [String] = []
     /// 取得中（キュー待ち含む）。完了待ちのカードを個別に起こすため
     private var pending = Set<String>()
     private var pendingVideos = Set<String>()
@@ -695,6 +770,10 @@ final class AvatarStore: ObservableObject {
     private var videoWaiters: [String: [CheckedContinuation<String?, Never>]] = [:]
     private var queue: [String] = []
     private var activeCount = 0
+    /// 動画→チャンネル解決（oEmbed＋resolve_urlの2リクエスト）も
+    /// 無制限並列にせず同じ上限でキューする
+    private var videoQueue: [String] = []
+    private var activeVideoCount = 0
     private let maxConcurrent = 4
     private var persistTask: Task<Void, Never>?
     /// clearAllの世代。取得中の結果を消去後に書き戻して
@@ -703,9 +782,9 @@ final class AvatarStore: ObservableObject {
     private var generation = 0
     /// 保持件数の上限（永続化分も同じ）
     private static let entryLimit = 1000
-    /// 試行済み記録の上限。超えたら取得中でない分を捨て、
-    /// その分は次回表示時に再試行できるようにする
-    private static let requestedLimit = 2000
+    /// 失敗記録の上限。超えたら古い分を捨て、その分は
+    /// 次回表示時に再試行できるようにする
+    private static let failureLimit = 2000
     /// 取得待ちキューの上限。超えた分は記録せず、
     /// 次回表示時のrequestで取り直す
     private static let queueLimit = 200
@@ -717,16 +796,27 @@ final class AvatarStore: ObservableObject {
 
     private static let videoChannelKey = "ytlite.videoChannelIDs"
     private static let videoChannelTitleKey = "ytlite.videoChannelTitles"
+    private static let urlOrderKey = "ytlite.avatarURLOrder"
 
     init() {
-        // 旧版で上限を超えて保存されていた分も読み込み時に収める
+        // 旧版で上限を超えて保存されていた分も読み込み時に収める。
+        // LRU順が保存されていれば新しい方を残す
         if let saved = UserDefaults.standard.dictionary(forKey: Self.defaultsKey)
             as? [String: String] {
+            let all = saved.compactMapValues { URL(string: $0) }
+            let savedOrder = UserDefaults.standard
+                .stringArray(forKey: Self.urlOrderKey) ?? []
+            var order = savedOrder.filter { all[$0] != nil }
+            let known = Set(order)
+            order += all.keys.filter { !known.contains($0) }
+            if order.count > Self.entryLimit {
+                order = Array(order.suffix(Self.entryLimit))
+            }
+            urlOrder = order
             urls = Dictionary(
-                uniqueKeysWithValues: saved
-                    .compactMapValues { URL(string: $0) }
-                    .prefix(Self.entryLimit)
-                    .map { ($0.key, $0.value) })
+                uniqueKeysWithValues: order.compactMap { id in
+                    all[id].map { (id, $0) }
+                })
         }
         if let saved = UserDefaults.standard.dictionary(forKey: Self.videoChannelKey)
             as? [String: String] {
@@ -734,6 +824,7 @@ final class AvatarStore: ObservableObject {
                 uniqueKeysWithValues: saved
                     .prefix(Self.entryLimit)
                     .map { ($0.key, $0.value) })
+            videoOrder = Array(channelIDByVideo.keys)
         }
         if let saved = UserDefaults.standard.dictionary(
             forKey: Self.videoChannelTitleKey) as? [String: String] {
@@ -744,40 +835,61 @@ final class AvatarStore: ObservableObject {
         }
     }
 
-    /// 新規キーを入れる前に上限内へ収める。落とした分は
-    /// 試行済み記録も消し、次回表示時に取り直せるようにする
-    /// （記録が残ると二度と取得されず空白のままになる）
+    /// LRU順の末尾（最新）へ移す
+    private func touchURL(_ channelID: String) {
+        if let index = urlOrder.firstIndex(of: channelID) {
+            urlOrder.remove(at: index)
+        }
+        urlOrder.append(channelID)
+    }
+
+    private func touchVideo(_ videoID: String) {
+        if let index = videoOrder.firstIndex(of: videoID) {
+            videoOrder.remove(at: index)
+        }
+        videoOrder.append(videoID)
+    }
+
+    /// 新規キーを入れる前に上限内へ収める。落とすのは
+    /// 最も長く使われていない分（LRU）から。落とした分は
+    /// 次回表示時に取り直せる（失敗記録は成功分には無い）
     private func trimURLsForInsert(_ channelID: String) {
         guard urls[channelID] == nil else { return }
         while urls.count >= Self.entryLimit,
-              let evict = urls.keys.first(where: {
+              let evict = urlOrder.first(where: {
+                  urls[$0] != nil && !pending.contains($0)
+              }) ?? urls.keys.first(where: {
                   !pending.contains($0)
               }) {
             urls.removeValue(forKey: evict)
-            requested.remove(evict)
+            urlOrder.removeAll { $0 == evict }
         }
     }
 
     private func trimVideoMapsForInsert(_ videoID: String) {
         if channelIDByVideo[videoID] == nil {
             while channelIDByVideo.count >= Self.entryLimit,
-                  let evict = channelIDByVideo.keys.first(where: {
+                  let evict = videoOrder.first(where: {
+                      channelIDByVideo[$0] != nil
+                          && !pendingVideos.contains($0)
+                  }) ?? channelIDByVideo.keys.first(where: {
                       !pendingVideos.contains($0)
                   }) {
                 channelIDByVideo.removeValue(forKey: evict)
                 channelTitleByVideo.removeValue(forKey: evict)
-                requestedVideos.remove(evict)
+                videoOrder.removeAll { $0 == evict }
             }
         }
         while channelTitleByVideo.count >= Self.entryLimit,
-              let evict = channelTitleByVideo.keys.first {
+              let evict = videoOrder.first(where: {
+                  channelTitleByVideo[$0] != nil
+              }) ?? channelTitleByVideo.keys.first {
             channelTitleByVideo.removeValue(forKey: evict)
         }
     }
 
-    /// 解決失敗はrequestedに残りセッション内では再試行
-    /// されない（試行済み固定）。理由を診断へ残すが、
-    /// フィード表示で連続し得るため30秒に1回へ間引く
+    /// 解決失敗は一定時間後に再試行できる。理由を診断へ
+    /// 残すが、フィード表示で連続し得るため30秒に1回へ間引く
     private func recordAvatarFailure(_ reason: String) {
         guard Date().timeIntervalSince(lastDiagAt) > 30 else {
             suppressedDiagCount += 1
@@ -785,10 +897,37 @@ final class AvatarStore: ObservableObject {
         }
         Diag.record(
             Diag.dearrow,
-            "\(reason)（試行済み固定、間引き中"
-                + "\(suppressedDiagCount)件）")
+            "\(reason)（\(Int(Self.failureRetryInterval))秒後に"
+                + "再試行可、間引き中\(suppressedDiagCount)件）")
         lastDiagAt = Date()
         suppressedDiagCount = 0
+    }
+
+    /// 既に分かっているアバターURLを種付けする。
+    /// FEchannels（登録チャンネル一覧）の応答にはアバターが
+    /// 含まれているのに、種付けされず表示のたびに
+    /// チャンネルbrowse（約25KB/件）をしていた分を止める。
+    /// 呼び出し側が一覧取得のたびに渡す想定
+    func seed(_ pairs: [(channelID: String, avatarURL: URL)]) {
+        var changed = false
+        for pair in pairs
+        where ITParse.isValidChannelID(pair.channelID) {
+            let url = smallAvatarURL(pair.avatarURL)
+                ?? pair.avatarURL
+            if urls[pair.channelID] != url {
+                trimURLsForInsert(pair.channelID)
+                urls[pair.channelID] = url
+                changed = true
+            }
+            touchURL(pair.channelID)
+            failedAt.removeValue(forKey: pair.channelID)
+            let waiters = avatarWaiters
+                .removeValue(forKey: pair.channelID) ?? []
+            for waiter in waiters {
+                waiter.resume(returning: url)
+            }
+        }
+        if changed { schedulePersist() }
     }
 
     /// カード用: channelIDが空なら動画IDから解決してアバターまで取る
@@ -810,6 +949,7 @@ final class AvatarStore: ObservableObject {
         if ITParse.isValidChannelID(channelID) {
             resolvedID = channelID
         } else if let known = channelIDByVideo[videoID] {
+            touchVideo(videoID)
             resolvedID = known
         } else {
             resolvedID = await channelIDAwait(videoID: videoID)
@@ -820,48 +960,86 @@ final class AvatarStore: ObservableObject {
     }
 
     private func channelIDAwait(videoID: String) async -> String? {
-        if let known = channelIDByVideo[videoID] { return known }
-        if requestedVideos.contains(videoID) {
-            // 取得中でなければ前回失敗（セッション内では再試行しない）
-            guard pendingVideos.contains(videoID) else { return nil }
+        if let known = channelIDByVideo[videoID] {
+            touchVideo(videoID)
+            return known
+        }
+        if pendingVideos.contains(videoID) {
             return await withCheckedContinuation { continuation in
                 videoWaiters[videoID, default: []].append(continuation)
             }
         }
-        if requestedVideos.count >= Self.requestedLimit {
-            requestedVideos = requestedVideos
-                .intersection(pendingVideos)
+        // 前回失敗から一定時間は再試行しない（過ぎれば再試行可）
+        if let failed = failedVideosAt[videoID],
+           Date().timeIntervalSince(failed)
+               < Self.failureRetryInterval {
+            return nil
         }
-        requestedVideos.insert(videoID)
+        // キュー溢れ分は記録せず、次回表示時に取り直す
+        guard videoQueue.count < Self.queueLimit else { return nil }
         pendingVideos.insert(videoID)
-        let startGeneration = generation
-        Task {
-            let info = await api.channelInfo(forVideo: videoID)
-            // clearAllを挟んだら結果を書き戻さない。
-            // 待ち手はclearAll側で起こし済みで、消去後に
-            // 付いた新しい待ち手は新しい取得が起こす
-            guard generation == startGeneration else { return }
-            pendingVideos.remove(videoID)
-            if let info {
-                trimVideoMapsForInsert(videoID)
-                channelIDByVideo[videoID] = info.channelID
-                if !info.channelTitle.isEmpty {
-                    channelTitleByVideo[videoID] = info.channelTitle
-                }
-                schedulePersist()
-            } else {
-                recordAvatarFailure("動画→チャンネル解決失敗")
-            }
-            let waiters = videoWaiters.removeValue(forKey: videoID) ?? []
-            for waiter in waiters { waiter.resume(returning: info?.channelID) }
-        }
+        videoQueue.append(videoID)
+        // 待ち手を先に登録してから開始する（開始直後の完了で
+        // 起こし漏らさないため）
         return await withCheckedContinuation { continuation in
             videoWaiters[videoID, default: []].append(continuation)
+            pumpVideos()
+        }
+    }
+
+    /// 動画→チャンネル解決の並列上限付き実行。
+    /// 以前はカードごとに無制限並列でoEmbed＋resolve_urlの
+    /// 2リクエストを出していた
+    private func pumpVideos() {
+        while activeVideoCount < maxConcurrent,
+              !videoQueue.isEmpty {
+            let videoID = videoQueue.removeFirst()
+            activeVideoCount += 1
+            let startGeneration = generation
+            Task {
+                let info = await api.channelInfo(forVideo: videoID)
+                activeVideoCount -= 1
+                // clearAllを挟んだら結果を書き戻さない。
+                // 待ち手はclearAll側で起こし済みで、消去後に
+                // 付いた新しい待ち手は新しい取得が起こす
+                if generation == startGeneration {
+                    pendingVideos.remove(videoID)
+                    if let info {
+                        failedVideosAt.removeValue(forKey: videoID)
+                        trimVideoMapsForInsert(videoID)
+                        channelIDByVideo[videoID] = info.channelID
+                        if !info.channelTitle.isEmpty {
+                            channelTitleByVideo[videoID] =
+                                info.channelTitle
+                        }
+                        touchVideo(videoID)
+                        schedulePersist()
+                    } else {
+                        if failedVideosAt.count
+                            >= Self.failureLimit {
+                            failedVideosAt = [:]
+                        }
+                        failedVideosAt[videoID] = Date()
+                        recordAvatarFailure(
+                            "動画→チャンネル解決失敗")
+                    }
+                    let waiters = videoWaiters
+                        .removeValue(forKey: videoID) ?? []
+                    for waiter in waiters {
+                        waiter.resume(
+                            returning: info?.channelID)
+                    }
+                }
+                pumpVideos()
+            }
         }
     }
 
     private func avatarURLAwait(_ channelID: String) async -> URL? {
-        if let url = urls[channelID] { return url }
+        if let url = urls[channelID] {
+            touchURL(channelID)
+            return url
+        }
         request(channelID)
         guard pending.contains(channelID) else { return nil }
         return await withCheckedContinuation { continuation in
@@ -885,13 +1063,16 @@ final class AvatarStore: ObservableObject {
         urls = [:]
         channelIDByVideo = [:]
         channelTitleByVideo = [:]
-        requested = []
-        requestedVideos = []
+        failedAt = [:]
+        failedVideosAt = [:]
+        urlOrder = []
+        videoOrder = []
         // 取得待ち・待ち手も解除する。待ち手を起こさないと
         // カード側のawaitが終わらないまま残る。取得中の
         // 通信自体は止められないが、世代が変わるため
         // 完了しても書き戻されない
         queue = []
+        videoQueue = []
         pending = []
         pendingVideos = []
         let avatarWaiters = self.avatarWaiters
@@ -905,6 +1086,7 @@ final class AvatarStore: ObservableObject {
             for waiter in waiters { waiter.resume(returning: nil) }
         }
         UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.urlOrderKey)
         UserDefaults.standard.removeObject(forKey: Self.videoChannelKey)
         UserDefaults.standard.removeObject(forKey: Self.videoChannelTitleKey)
     }
@@ -914,13 +1096,20 @@ final class AvatarStore: ObservableObject {
     }
 
     func request(_ channelID: String) {
-        guard ITParse.isValidChannelID(channelID), urls[channelID] == nil,
-              !requested.contains(channelID),
-              queue.count < Self.queueLimit else { return }
-        if requested.count >= Self.requestedLimit {
-            requested = requested.intersection(pending)
+        guard ITParse.isValidChannelID(channelID) else { return }
+        if urls[channelID] != nil {
+            // 表示された分はLRU順を更新する（onAppear経由）
+            touchURL(channelID)
+            return
         }
-        requested.insert(channelID)
+        guard !pending.contains(channelID),
+              queue.count < Self.queueLimit else { return }
+        // 前回失敗から一定時間は再試行しない
+        if let failed = failedAt[channelID],
+           Date().timeIntervalSince(failed)
+               < Self.failureRetryInterval {
+            return
+        }
         pending.insert(channelID)
         queue.append(channelID)
         pump()
@@ -936,7 +1125,7 @@ final class AvatarStore: ObservableObject {
         for id in channelIDs {
             guard count < 6 else { break }
             guard ITParse.isValidChannelID(id), urls[id] == nil,
-                  !requested.contains(id), seen.insert(id).inserted
+                  !pending.contains(id), seen.insert(id).inserted
             else { continue }
             request(id)
             count += 1
@@ -957,10 +1146,18 @@ final class AvatarStore: ObservableObject {
                 if generation == startGeneration {
                     pending.remove(channelID)
                     if let url {
+                        failedAt.removeValue(forKey: channelID)
                         trimURLsForInsert(channelID)
                         urls[channelID] = url
+                        touchURL(channelID)
                         schedulePersist()
-                    } else {
+                    } else if urls[channelID] == nil {
+                        // 種付けで既に入っている場合は失敗記録を
+                        // 付けない（表示は種付け分で足りる）
+                        if failedAt.count >= Self.failureLimit {
+                            failedAt = [:]
+                        }
+                        failedAt[channelID] = Date()
                         recordAvatarFailure("アバターURL解決失敗")
                     }
                     let waiters = avatarWaiters
@@ -986,19 +1183,35 @@ final class AvatarStore: ObservableObject {
         persistTask = Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled else { return }
-            if urls.count > Self.entryLimit {
-                urls = Dictionary(uniqueKeysWithValues: Array(urls.prefix(Self.entryLimit)))
+            // 上限超過分はLRU順の古い方から落とす
+            // （以前は辞書の任意順で落としていた）
+            urlOrder = urlOrder.filter { urls[$0] != nil }
+            while urls.count > Self.entryLimit,
+                  let evict = urlOrder.first {
+                urlOrder.removeFirst()
+                urls.removeValue(forKey: evict)
             }
-            if channelIDByVideo.count > Self.entryLimit {
-                channelIDByVideo = Dictionary(
-                    uniqueKeysWithValues: Array(channelIDByVideo.prefix(Self.entryLimit)))
+            videoOrder = videoOrder.filter {
+                channelIDByVideo[$0] != nil
+                    || channelTitleByVideo[$0] != nil
             }
-            if channelTitleByVideo.count > Self.entryLimit {
-                channelTitleByVideo = Dictionary(
-                    uniqueKeysWithValues: Array(channelTitleByVideo.prefix(Self.entryLimit)))
+            while channelIDByVideo.count > Self.entryLimit,
+                  let evict = videoOrder.first(where: {
+                      channelIDByVideo[$0] != nil
+                  }) {
+                channelIDByVideo.removeValue(forKey: evict)
+                channelTitleByVideo.removeValue(forKey: evict)
+            }
+            while channelTitleByVideo.count > Self.entryLimit,
+                  let evict = videoOrder.first(where: {
+                      channelTitleByVideo[$0] != nil
+                  }) {
+                channelTitleByVideo.removeValue(forKey: evict)
             }
             UserDefaults.standard.set(urls.mapValues { $0.absoluteString },
                                       forKey: Self.defaultsKey)
+            UserDefaults.standard.set(urlOrder,
+                                      forKey: Self.urlOrderKey)
             UserDefaults.standard.set(channelIDByVideo,
                                       forKey: Self.videoChannelKey)
             UserDefaults.standard.set(channelTitleByVideo,

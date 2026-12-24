@@ -130,7 +130,11 @@ struct SubscriptionsView: View {
     @State private var channelLoadFailed: Set<String> = []
     @ObservedObject private var avatarStore = AvatarStore.shared
     /// アバター行＋チップ行の畳み用。自然な高さと、
-    /// 動画一覧のスクロール量（先頭アンカー位置）
+    /// 動画一覧のスクロール量（先頭アンカー位置）。
+    /// offsetは畳みに効く範囲（-高さ〜0）へ丸めて保持する。
+    /// 生の位置を保持すると畳み切った後・プル中も毎フレーム
+    /// 状態が変わり、画面全体（絞り込み・アバター行等）が
+    /// 再計算され続けるため
     @State private var subsHeaderHeight: CGFloat = 0
     @State private var subsScrollOffset: CGFloat = 0
 
@@ -226,8 +230,9 @@ struct SubscriptionsView: View {
                 + videos.filter { $0.channelID == selectedChannelID })
                 .filter { seen.insert($0.id).inserted }
         }
-        // 手元データでの絞り込み
-        let watchedIDs = Set(LocalWatchHistory.records.map(\.video.id))
+        // 手元データでの絞り込み（視聴済みIDの集合は
+        // 「未視聴」の時だけ作る。履歴500件分の集合構築を
+        // 他の絞り込み・再描画のたびに繰り返さない）
         func isShort(_ video: VideoItem) -> Bool {
             !video.isLive && (video.durationSeconds ?? .max) <= 180
         }
@@ -260,6 +265,8 @@ struct SubscriptionsView: View {
                 return percent > 0 && percent < 95
             }
         case "未視聴":
+            let watchedIDs = Set(
+                LocalWatchHistory.records.map(\.video.id))
             return result.filter { !watchedIDs.contains($0.id) }
         default: return result
         }
@@ -470,7 +477,18 @@ struct SubscriptionsView: View {
                 .allowsHitTesting(
                     subsHeaderCollapse < subsHeaderHeight)
                 .onPreferenceChange(SubsHeaderHeightKey.self) {
-                    if $0 > 0 { subsHeaderHeight = $0 }
+                    guard $0 > 0, $0 != subsHeaderHeight
+                    else { return }
+                    // 畳み切っていた場合は新しい高さでも
+                    // 畳み切ったままにする（高さが増えた時に
+                    // 一部だけ再表示されないように）。高さが
+                    // 分かる前にスクロールしていた分もここで丸める
+                    let wasCollapsed = subsHeaderHeight > 0
+                        && subsScrollOffset <= -subsHeaderHeight
+                    subsHeaderHeight = $0
+                    subsScrollOffset = wasCollapsed
+                        ? -$0
+                        : min(max(subsScrollOffset, -$0), 0)
                 }
             ScrollViewReader { proxy in
             ScrollView {
@@ -559,7 +577,19 @@ struct SubscriptionsView: View {
             }
             .coordinateSpace(name: "subsScroll")
             .onPreferenceChange(SubsScrollOffsetKey.self) {
-                subsScrollOffset = $0
+                // 畳みに効く範囲へ丸め、実質変わらない時は
+                // 状態を更新しない。畳み切った後のスクロールと
+                // プル中はここで止まり、画面全体の再計算が
+                // 毎フレーム走らなくなる（畳み量自体は従来通り）
+                let clamped = subsHeaderHeight > 0
+                    ? min(max($0, -subsHeaderHeight), 0)
+                    : $0
+                // 両端（完全表示・完全畳み）は誤差なく合わせる
+                if abs(clamped - subsScrollOffset) > 0.5
+                    || clamped == 0
+                    || clamped == -subsHeaderHeight {
+                    subsScrollOffset = clamped
+                }
             }
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
 /// 左上のロゴタップで通常UIへ戻る。
@@ -43,8 +44,25 @@ final class MusicNavigationState: ObservableObject {
 
 /// Musicホームの棚
 final class MusicHomeState: ObservableObject {
-    @Published var shelves: [MusicShelf] = []
-    @Published var extraShelves: [MusicShelf] = []
+    @Published var shelves: [MusicShelf] = [] {
+        didSet { shelvesVersion += 1 }
+    }
+    @Published var extraShelves: [MusicShelf] = [] {
+        didSet { shelvesVersion += 1 }
+    }
+    /// 棚の世代。クイックピック等の派生計算キャッシュの
+    /// 無効化判定用（表示には使わないため購読対象外）
+    private(set) var shelvesVersion = 0
+    /// クイックピック派生計算のキャッシュ（ホーム曲一覧・
+    /// クイックピック・所有曲ID集合）。body評価のたびに
+    /// 所有曲全件（千件規模）の集合構築を十数回繰り返さない
+    /// ため、棚と所有曲の世代が変わった時だけ作り直す。
+    /// 購読対象外（中身の変化で再描画させない）
+    var cachedHomeSongs: [MusicItem] = []
+    var cachedQuickPicks: [MusicItem] = []
+    var cachedOwnedTrackIDs: Set<String> = []
+    var cachedShelvesVersion = -1
+    var cachedOwnTracksVersion = -1
     @Published var loadingExtraShelfTitles: Set<String> = []
     @Published var extraShelfErrors: [String: String] = [:]
     @Published var isLoadingHome: Bool = false
@@ -114,7 +132,12 @@ final class MusicLibraryState: ObservableObject {
     /// クイックピックから既に持っている曲を除くため。
     /// プレイリストID→曲ID一覧で、端末に保存して
     /// 起動直後から除外に使う（loadLibraryで更新）
-    @Published var ownPlaylistTrackIDs: [String: [String]] = [:]
+    @Published var ownPlaylistTrackIDs: [String: [String]] = [:] {
+        didSet { ownTracksVersion += 1 }
+    }
+    /// 所有曲一覧の世代（クイックピック計算キャッシュの
+    /// 無効化判定用。購読対象外）
+    private(set) var ownTracksVersion = 0
     @Published var isLoadingLibrary: Bool = false
 }
 
@@ -263,8 +286,7 @@ final class MusicState {
 /// Music画面の入口。担当部分ごとに必要な状態グループ
 /// だけを購読する（検索入力でホームやRootが、
 /// 再生画面プルでタブ中身が再評価されないように）。
-/// 購読はMusicObserveモディファイアの連鎖で表し、
-/// 担当部分ごとに連鎖の組み合わせを変える
+/// 購読はMusicHostが担当部分ごとの組み合わせで受ける
 struct MusicView: View {
     @Binding var isPresented: Bool
     let player: PlayerController
@@ -282,95 +304,105 @@ struct MusicView: View {
         case all
     }
 
-    private var content: MusicViewContent {
-        MusicViewContent(isPresented: $isPresented,
-                         player: player, state: state, part: part)
-    }
-
-    var body: some View {
+    /// 担当部分が購読する状態グループの変更通知
+    private var publishers: [AnyPublisher<Void, Never>] {
+        let objects: [ObservableObjectPublisher]
         switch part {
         case .tab(let index):
             switch index {
             case 1:
-                // 探すタブの購読範囲（ホーム・再生画面・波形・歌詞は
+                // 探すタブ（ホーム・再生画面・波形・歌詞は
                 // 購読しない。詳細表示がライブラリ情報を見るため
                 // libraryも含める）
-                content
-                    .musicObserving(state.nav)
-                    .musicObserving(state.search)
-                    .musicObserving(state.library)
-                    .musicObserving(state.queueState)
+                objects = [state.nav.objectWillChange,
+                           state.search.objectWillChange,
+                           state.library.objectWillChange,
+                           state.queueState.objectWillChange]
             case 2:
-                // ライブラリタブの購読範囲（ホーム・検索・再生画面・
+                // ライブラリタブ（ホーム・検索・再生画面・
                 // 波形・歌詞は購読しない。棚開閉は専用グループを
                 // 購読する）
-                content
-                    .musicObserving(state.nav)
-                    .musicObserving(state.shelfExpansion)
-                    .musicObserving(state.library)
-                    .musicObserving(state.queueState)
+                objects = [state.nav.objectWillChange,
+                           state.shelfExpansion.objectWillChange,
+                           state.library.objectWillChange,
+                           state.queueState.objectWillChange]
             default:
-                // ホームタブの購読範囲（検索・再生画面・波形・
-                // 歌詞は購読しない）
-                content
-                    .musicObserving(state.nav)
-                    .musicObserving(state.home)
-                    .musicObserving(state.shelfExpansion)
-                    .musicObserving(state.library)
-                    .musicObserving(state.queueState)
+                // ホームタブ（検索・再生画面・波形・歌詞は
+                // 購読しない）
+                objects = [state.nav.objectWillChange,
+                           state.home.objectWillChange,
+                           state.shelfExpansion.objectWillChange,
+                           state.library.objectWillChange,
+                           state.queueState.objectWillChange]
             }
         case .chrome:
-            // 再生バー／再生画面オーバーレイの購読範囲（検索は
-            // 購読しない。設定シートを閉じた時の再取得判定でhome、
+            // 再生バー／再生画面オーバーレイ（検索は購読しない。
+            // 設定シートを閉じた時の再取得判定でhome、
             // キュー・保存先でlibraryも見る）
-            content
-                .musicObserving(state.nav)
-                .musicObserving(state.home)
-                .musicObserving(state.library)
-                .musicObserving(state.queueState)
-                .musicObserving(state.nowPlaying)
-                .musicObserving(state.chrome)
-                .musicObserving(state.waveform)
-                .musicObserving(state.lyricsState)
+            objects = [state.nav.objectWillChange,
+                       state.home.objectWillChange,
+                       state.library.objectWillChange,
+                       state.queueState.objectWillChange,
+                       state.nowPlaying.objectWillChange,
+                       state.chrome.objectWillChange,
+                       state.waveform.objectWillChange,
+                       state.lyricsState.objectWillChange]
         case .all:
             // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
             // 一つの画面で全部表示するため全グループを購読する
-            content
-                .musicObserving(state.nav)
-                .musicObserving(state.home)
-                .musicObserving(state.shelfExpansion)
-                .musicObserving(state.search)
-                .musicObserving(state.library)
-                .musicObserving(state.queueState)
-                .musicObserving(state.nowPlaying)
-                .musicObserving(state.chrome)
-                .musicObserving(state.waveform)
-                .musicObserving(state.lyricsState)
+            objects = [state.nav.objectWillChange,
+                       state.home.objectWillChange,
+                       state.shelfExpansion.objectWillChange,
+                       state.search.objectWillChange,
+                       state.library.objectWillChange,
+                       state.queueState.objectWillChange,
+                       state.nowPlaying.objectWillChange,
+                       state.chrome.objectWillChange,
+                       state.waveform.objectWillChange,
+                       state.lyricsState.objectWillChange]
+        }
+        return objects.map { $0.eraseToAnyPublisher() }
+    }
+
+    var body: some View {
+        MusicHost(publishers: publishers) {
+            MusicViewContent(isPresented: $isPresented,
+                             player: player, state: state,
+                             part: part)
         }
     }
 }
 
-/// 状態グループ1つを購読するだけのモディファイア。
-/// 中身は読まず、変更で再評価させるためだけに持つ
-/// （従来のホスト5種と同じ仕組みで、連鎖の組み合わせが
-/// 担当部分ごとの購読範囲になる）
-private struct MusicObserve<O: ObservableObject>: ViewModifier {
-    @ObservedObject private var object: O
+/// 状態グループの変更で中身を作り直すホスト。
+/// 以前は@ObservedObjectを持つViewModifierの連鎖で
+/// 購読していたが、モディファイアへ渡された中身は
+/// 入力が同じだとSwiftUIが再評価を省くため、状態が
+/// 変わっても画面へ反映されなかった（ホーム取得が
+/// 終わっても骨組みのまま、歯車を押しても設定シートが
+/// 開かず、YTLiteへ切り替えると開く、実機報告
+/// 2026-12-24）。中身はこのホストのbodyの中で作る
+/// （従来のホスト5種と同じ形で、組み合わせだけを
+/// 呼び出し側から渡す）
+private struct MusicHost<Content: View>: View {
+    private let publisher: AnyPublisher<Void, Never>
+    private let content: () -> Content
+    @State private var tick = 0
 
-    init(_ object: O) {
-        _object = ObservedObject(wrappedValue: object)
+    init(publishers: [AnyPublisher<Void, Never>],
+         @ViewBuilder content: @escaping () -> Content) {
+        publisher = Publishers.MergeMany(publishers)
+            .eraseToAnyPublisher()
+        self.content = content
     }
 
-    func body(content: Content) -> some View {
-        content
-    }
-}
-
-private extension View {
-    func musicObserving<O: ObservableObject>(
-        _ object: O
-    ) -> some View {
-        modifier(MusicObserve(object))
+    var body: some View {
+        // tickを読むことで変更通知のたびにこのbodyが
+        // 再評価され、中身が作り直される
+        let _ = tick
+        content()
+            .onReceive(publisher) { _ in
+                tick &+= 1
+            }
     }
 }
 
@@ -1603,17 +1635,20 @@ private struct MusicViewContent: View {
             }
             Spacer()
         } else {
+            // クイックピック等の派生計算は世代キャッシュから
+            // 1回だけ引く（棚・所有曲が変わった時だけ作り直す）
+            let derived = homeDerived
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
-                    greetingHeader
+                    greetingHeader(homeSongs: derived.songs)
                     // 個人向けホームに本物のクイックピック棚が
                     // ある時は、合成したものと重ねない
-                    if !quickPicks.isEmpty,
+                    if !derived.picks.isEmpty,
                        !shelves.contains(where: {
                            $0.title.contains("クイック")
                                || $0.title.contains("Quick")
                        }) {
-                        quickPicksSection
+                        quickPicksSection(derived.picks)
                     }
                     if !visibleMyPlaylists.isEmpty {
                         myPlaylistsShelf
@@ -1628,10 +1663,12 @@ private struct MusicViewContent: View {
                         // リスト内の曲を除き、残らなければ出さない
                         if !isQuickPicksShelf(shelf)
                             || !excludingOwnPlaylistTracks(
-                                shelf.items).isEmpty {
+                                shelf.items,
+                                owned: derived.owned).isEmpty {
                             shelfSection(
                                 shelf, large: index == 0,
-                                collapsible: !isQuickPicksShelf(shelf))
+                                collapsible: !isQuickPicksShelf(shelf),
+                                ownedTrackIDs: derived.owned)
                         }
                     }
                     ForEach(extraShelfSpecs) { spec in
@@ -1646,9 +1683,38 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// ホーム派生計算（曲一覧・クイックピック・所有曲集合）。
+    /// 棚か所有曲一覧の世代が進んだ時だけ作り直し、それ以外は
+    /// キャッシュを返す。以前はbody評価のたびに所有曲全件の
+    /// 集合構築がクイックピック参照箇所（行ごと含む）ごとに
+    /// 走っていた。結果は従来の計算と同一
+    private var homeDerived: (songs: [MusicItem],
+                              picks: [MusicItem],
+                              owned: Set<String>) {
+        let home = state.home
+        let shelvesVersion = home.shelvesVersion
+        let ownVersion = state.library.ownTracksVersion
+        if home.cachedShelvesVersion == shelvesVersion,
+           home.cachedOwnTracksVersion == ownVersion {
+            return (home.cachedHomeSongs, home.cachedQuickPicks,
+                    home.cachedOwnedTrackIDs)
+        }
+        let songs = computeHomeSongs()
+        let owned = Set(ownPlaylistTrackIDs.values.flatMap { $0 })
+        let picks = Array(
+            excludingOwnPlaylistTracks(songs, owned: owned)
+                .prefix(6))
+        home.cachedHomeSongs = songs
+        home.cachedQuickPicks = picks
+        home.cachedOwnedTrackIDs = owned
+        home.cachedShelvesVersion = shelvesVersion
+        home.cachedOwnTracksVersion = ownVersion
+        return (songs, picks, owned)
+    }
+
     /// ホームに並んでいる曲（棚＋追加棚から重複を除いたもの）。
     /// クイックピックと一括シャッフル再生に使う
-    private var homeSongs: [MusicItem] {
+    private func computeHomeSongs() -> [MusicItem] {
         var seen = Set<String>()
         var songs: [MusicItem] = []
         for shelf in shelves + extraShelves {
@@ -1665,17 +1731,13 @@ private struct MusicViewContent: View {
     /// 除く。クイックピックは既に持っている曲ではなく
     /// 個人向けの新しい曲を出すため
     private func excludingOwnPlaylistTracks(
-        _ items: [MusicItem]) -> [MusicItem] {
-        let owned = Set(ownPlaylistTrackIDs.values.flatMap { $0 })
+        _ items: [MusicItem],
+        owned: Set<String>) -> [MusicItem] {
         guard !owned.isEmpty else { return items }
         return items.filter { item in
             guard let videoID = item.videoID else { return true }
             return !owned.contains(videoID)
         }
-    }
-
-    private var quickPicks: [MusicItem] {
-        Array(excludingOwnPlaylistTracks(homeSongs).prefix(6))
     }
 
     /// 公式ホーム側のクイックピック棚か（折りたたみの例外）
@@ -1684,7 +1746,8 @@ private struct MusicViewContent: View {
             || shelf.title.contains("Quick")
     }
 
-    private var greetingHeader: some View {
+    private func greetingHeader(
+        homeSongs: [MusicItem]) -> some View {
         let hour = Calendar.current.component(.hour, from: Date())
         let greeting: String
         switch hour {
@@ -1722,7 +1785,8 @@ private struct MusicViewContent: View {
         .padding(.horizontal, 14)
     }
 
-    private var quickPicksSection: some View {
+    private func quickPicksSection(
+        _ quickPicks: [MusicItem]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Text(verbatim: L("クイックピック"))
@@ -1834,12 +1898,14 @@ private struct MusicViewContent: View {
     /// 従来通り開いたまま
     private func shelfSection(_ shelf: MusicShelf,
                               large: Bool,
-                              collapsible: Bool = false)
+                              collapsible: Bool = false,
+                              ownedTrackIDs: Set<String> = [])
         -> some View {
         // 公式クイックピック棚だけ、自分のプレイリスト内の
         // 曲を除いて表示・再生する（他の棚は従来通り）
         let items = isQuickPicksShelf(shelf)
-            ? excludingOwnPlaylistTracks(shelf.items)
+            ? excludingOwnPlaylistTracks(shelf.items,
+                                         owned: ownedTrackIDs)
             : shelf.items
         let songs = items.filter { $0.videoID != nil }
         // 同名の棚が並んでも別々に開閉できるよう、先頭の

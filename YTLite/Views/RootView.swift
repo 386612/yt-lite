@@ -37,56 +37,6 @@ struct RootView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.officialLiquidGlassKey)
     private var officialLiquidGlass = false
-    // 公式風タブバー実験設定（設定→その他→実験）。
-    // AppStorageで直接監視し、変更を即時反映する
-    @AppStorage(Settings.officialTabDarkTintKey)
-    private var officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
-    @AppStorage(Settings.officialTabDarkGlossTopKey)
-    private var officialTabDarkGlossTop = YTExperimentDefaults.officialTabDarkGlossTop
-    @AppStorage(Settings.officialTabDarkGlossMiddleKey)
-    private var officialTabDarkGlossMiddle = YTExperimentDefaults.officialTabDarkGlossMiddle
-    @AppStorage(Settings.officialTabDarkGlossBottomKey)
-    private var officialTabDarkGlossBottom = YTExperimentDefaults.officialTabDarkGlossBottom
-    @AppStorage(Settings.officialTabDarkRimTopKey)
-    private var officialTabDarkRimTop = YTExperimentDefaults.officialTabDarkRimTop
-    @AppStorage(Settings.officialTabDarkRimMiddleKey)
-    private var officialTabDarkRimMiddle = YTExperimentDefaults.officialTabDarkRimMiddle
-    @AppStorage(Settings.officialTabDarkRimBottomKey)
-    private var officialTabDarkRimBottom = YTExperimentDefaults.officialTabDarkRimBottom
-    @AppStorage(Settings.officialTabDarkPillKey)
-    private var officialTabDarkPill = YTExperimentDefaults.officialTabDarkPill
-    @AppStorage(Settings.officialTabDarkPillRimKey)
-    private var officialTabDarkPillRim = YTExperimentDefaults.officialTabDarkPillRim
-    @AppStorage(Settings.officialTabDarkShadowKey)
-    private var officialTabDarkShadow = YTExperimentDefaults.officialTabDarkShadow
-    @AppStorage(Settings.officialTabLightTintKey)
-    private var officialTabLightTint = YTExperimentDefaults.officialTabLightTint
-    @AppStorage(Settings.officialTabLightGlossTopKey)
-    private var officialTabLightGlossTop = YTExperimentDefaults.officialTabLightGlossTop
-    @AppStorage(Settings.officialTabLightGlossMiddleKey)
-    private var officialTabLightGlossMiddle = YTExperimentDefaults.officialTabLightGlossMiddle
-    @AppStorage(Settings.officialTabLightGlossBottomKey)
-    private var officialTabLightGlossBottom = YTExperimentDefaults.officialTabLightGlossBottom
-    @AppStorage(Settings.officialTabLightRimTopKey)
-    private var officialTabLightRimTop = YTExperimentDefaults.officialTabLightRimTop
-    @AppStorage(Settings.officialTabLightRimMiddleKey)
-    private var officialTabLightRimMiddle = YTExperimentDefaults.officialTabLightRimMiddle
-    @AppStorage(Settings.officialTabLightRimBottomKey)
-    private var officialTabLightRimBottom = YTExperimentDefaults.officialTabLightRimBottom
-    @AppStorage(Settings.officialTabLightPillKey)
-    private var officialTabLightPill = YTExperimentDefaults.officialTabLightPill
-    @AppStorage(Settings.officialTabLightPillRimKey)
-    private var officialTabLightPillRim = YTExperimentDefaults.officialTabLightPillRim
-    @AppStorage(Settings.officialTabLightShadowKey)
-    private var officialTabLightShadow = YTExperimentDefaults.officialTabLightShadow
-    @AppStorage(Settings.officialTabSaturationKey)
-    private var officialTabSaturation = YTExperimentDefaults.officialTabSaturation
-    @AppStorage(Settings.officialTabRimWidthKey)
-    private var officialTabRimWidth = YTExperimentDefaults.officialTabRimWidth
-    @AppStorage(Settings.officialTabPillRimWidthKey)
-    private var officialTabPillRimWidth = YTExperimentDefaults.officialTabPillRimWidth
-    @AppStorage(Settings.officialTabInactiveIconOpacityKey)
-    private var officialTabInactiveIconOpacity = YTExperimentDefaults.officialTabInactiveIconOpacity
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -102,18 +52,6 @@ struct RootView: View {
     /// 自前タブバー（従来型／公式風）の実測高さ
     /// （ショート画面・マイページ・ミニプレーヤーの下端余白に使う）
     @State private var customTabBarHeight: CGFloat = 42
-    /// 公式風タブバーを指で押さえている／横スライド中か。
-    /// 選択ピルが指位置へ追従し、離した位置のタブで確定する
-    @State private var officialTabDragging = false
-    /// スライド中の選択ピル中心x（バー内座標）。nilなら
-    /// 選択中タブの中心に置く
-    @State private var officialTabDragCenterX: CGFloat?
-    /// 公式風タブバーの選択ピルが今置かれているタブ。
-    /// 画面の中身はスライドさせず即時切替にし、ピルだけを
-    /// 旧タブ位置から新タブ位置へタブ順の方向
-    /// （右のタブへは右へ、左のタブへは左へ）滑らせるため、
-    /// 選択状態とは分けて保持する
-    @State private var officialPillIndex = 0
     /// 公式風タブバーのタップ確定の重複防止。タップは
     /// Button、スライド確定はDragGestureで受けるため、
     /// 小さく滑らせて離すと両方が同じタブで発火し得る
@@ -339,292 +277,22 @@ struct RootView: View {
     /// 縁は画像通り細く薄いリムライトだけにし、白枠に
     /// 見える強いストロークは付けない。選択ピルも縁なしの
     /// 明るい面にする
-    /// 実験設定の値を表示範囲内へ収める（保存値が範囲外でも
-    /// 色や線幅が破綻しないようにする）
-    private func officialTabValue(_ value: Double,
-                                  _ range: ClosedRange<Double>)
-        -> Double {
-        min(max(value, range.lowerBound), range.upperBound)
-    }
-
+    /// 公式風タブバー本体はOfficialTabBarViewへ切り出す。
+    /// ドラッグ状態・実験設定をRootViewの@State/@AppStorageに
+    /// 置くと、指追従のたびにRoot全体（タブ中身含む）が
+    /// 再評価されるため、購読範囲をバー自体に閉じる
     private var officialTabBar: some View {
-        let items = customTabBarItems
-        let dark = colorScheme == .dark
         // ＋（index 2）は選択状態にならない（作成シートを
         // 開いて元のタブへ戻る）ため、ピルは元のタブに置く
         let displaySelected = !musicMode
             && customTabBarSelected == 2
             ? previousTab : customTabBarSelected
-        return GeometryReader { geo in
-            let count = max(items.count, 1)
-            let spacing: CGFloat = 2
-            let itemWidth = (geo.size.width - 20
-                - spacing * CGFloat(count - 1))
-                / CGFloat(count)
-            let step = itemWidth + spacing
-            let firstCenter = 10 + itemWidth / 2
-            let lastCenter = firstCenter
-                + step * CGFloat(count - 1)
-            // ピル位置は選択状態でなくofficialPillIndexで
-            // 決める。選択切替はアニメーション無し（画面を
-            // スライドさせない）でも、ピルだけ旧位置から
-            // 新位置へタブ順の方向に滑る
-            let pillIndex = min(max(officialPillIndex, 0),
-                                count - 1)
-            let pillCenterX = officialTabDragCenterX
-                ?? (firstCenter
-                    + step * CGFloat(pillIndex))
-            // 指位置に一番近いタブ（スライド中の強調と
-            // 離した時の確定先）
-            let nearestIndex = min(
-                max(Int(((pillCenterX - firstCenter) / step)
-                            .rounded()), 0),
-                count - 1)
-            let activeIndex = officialTabDragging
-                ? nearestIndex : displaySelected
-            ZStack {
-                // ガラス面＋光沢。アイコンの下に敷くため、
-                // 光沢グラデーションでアイコンが洗われない
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .ytGlassCapsule(
-                        fallback: Color.black.opacity(0.45),
-                        interactive: true,
-                        officialTabBar: true,
-                        officialTabBarTintOpacity:
-                            officialTabValue(
-                                dark ? officialTabDarkTint
-                                     : officialTabLightTint,
-                                0...0.9))
-                    .saturation(officialTabValue(
-                        officialTabSaturation, 0.5...2))
-                    // 乗算の薄いグレーを重ねたらバー全体が
-                    // 真っ白になった（ガラスの背景ぼかしは
-                    // 同じ合成グループに無く、乗算先が背景に
-                    // ならなかった）ため外した。暗くするのは
-                    // clearガラス＋tintだけに任せる
-                    .overlay {
-                        Capsule().fill(LinearGradient(
-                            stops: [
-                                .init(color: Color.white.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkGlossTop
-                                              : officialTabLightGlossTop,
-                                              0...0.5)),
-                                      location: 0),
-                                .init(color: Color.white.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkGlossMiddle
-                                              : officialTabLightGlossMiddle,
-                                              0...0.5)),
-                                      location: 0.30),
-                                .init(color: Color.clear,
-                                      location: 0.60),
-                                .init(color: Color.black.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkGlossBottom
-                                              : officialTabLightGlossBottom,
-                                              0...0.5)),
-                                      location: 1),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom))
-                    }
-                    .overlay {
-                        // 縁ハイライト（リムライト）。画像通り
-                        // 細く薄くし、白枠に見せない
-                        Capsule().stroke(LinearGradient(
-                            stops: [
-                                .init(color: Color.white.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkRimTop
-                                              : officialTabLightRimTop,
-                                              0...0.9)),
-                                      location: 0),
-                                .init(color: Color.white.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkRimMiddle
-                                              : officialTabLightRimMiddle,
-                                              0...0.9)),
-                                      location: 0.45),
-                                .init(color: Color.white.opacity(
-                                          officialTabValue(
-                                              dark
-                                              ? officialTabDarkRimBottom
-                                              : officialTabLightRimBottom,
-                                              0...0.9)),
-                                      location: 1),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom),
-                            lineWidth: CGFloat(
-                                officialTabValue(
-                                    officialTabRimWidth, 0...3)))
-                    }
-                    .shadow(
-                        color: Color.black.opacity(
-                            officialTabValue(
-                                dark ? officialTabDarkShadow
-                                     : officialTabLightShadow,
-                                0...0.6)),
-                        radius: 10, y: 3)
-                // 選択ピル。スライド中は指中心へそのまま
-                // 追従し、少しだけ膨らむ。離すと確定先の
-                // 中心へバネで収まる
-                Capsule()
-                    .fill(dark
-                          ? Color.white.opacity(
-                              officialTabValue(
-                                  officialTabDarkPill, 0...0.5))
-                          : Color.black.opacity(
-                              officialTabValue(
-                                  officialTabLightPill, 0...0.5)))
-                    .overlay {
-                        Capsule().stroke(
-                            Color.white.opacity(
-                                officialTabValue(
-                                    dark
-                                    ? officialTabDarkPillRim
-                                    : officialTabLightPillRim,
-                                    0...0.5)),
-                            lineWidth: CGFloat(
-                                officialTabValue(
-                                    officialTabPillRimWidth,
-                                    0...3)))
-                    }
-                    .frame(width: min(step * 1.16, 104),
-                           height: 44)
-                    .scaleEffect(
-                        x: officialTabDragging ? 1.03 : 1,
-                        y: officialTabDragging ? 1.05 : 1)
-                    .offset(x: pillCenterX - geo.size.width / 2)
-                    .animation(
-                        officialTabDragging
-                            ? Animation?.none
-                            : Animation.spring(
-                                response: 0.35,
-                                dampingFraction: 0.85),
-                        value: pillCenterX)
-                    .allowsHitTesting(false)
-                HStack(spacing: spacing) {
-                    ForEach(Array(items.enumerated()),
-                            id: \.offset) { index, item in
-                        // タップ確定は既存デザインと同じButtonで
-                        // 受ける。DragGestureのonEndedだけで受けると
-                        // スクロール中の再タップを取りこぼし、
-                        // 最上部へ戻らなかった。スライド確定は
-                        // 下の同時DragGestureが受け、重複は
-                        // customTabBarTap側で弾く
-                        Button {
-                            customTabBarTap(index)
-                        } label: {
-                        customTabIcon(
-                            index: index,
-                            // 選択中は公式画像通り塗りアイコン
-                            icon: !musicMode
-                                && activeIndex == index
-                                && index != 2
-                                ? item.icon + ".fill"
-                                : item.icon,
-                            iconSize: !musicMode && index == 2
-                                ? 25 : 20,
-                            avatarSize: 27, weight: .medium)
-                            .foregroundColor(
-                                dark ? Color.white
-                                     : YTColor.primaryText)
-                            .opacity(activeIndex == index
-                                     ? 1
-                                     : officialTabValue(
-                                         officialTabInactiveIconOpacity,
-                                         0...1))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 42)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(
-                            item.label.isEmpty
-                                ? L("作成") : item.label)
-                        .accessibilityAddTraits(
-                            displaySelected == index
-                                ? .isSelected : [])
-                    }
-                }
-                .padding(.horizontal, 10)
-                .animation(.easeInOut(duration: 0.15),
-                           value: activeIndex)
-            }
-            .frame(height: 50)
-            .contentShape(Rectangle())
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        // タップ（ほぼ動かない）ではピルを
-                        // 指位置へ飛ばさない。離した時に旧タブ
-                        // 位置から確定先へ滑らせる。実際に
-                        // 横へ動かした時だけ指に追従する
-                        guard abs(value.translation.width) > 6
-                        else { return }
-                        officialTabDragging = true
-                        officialTabDragCenterX = min(
-                            max(value.location.x, firstCenter),
-                            lastCenter)
-                    }
-                    .onEnded { value in
-                        // バーから大きく外れて離したら
-                        // 確定せず、ピルは元のタブへ戻る
-                        let cancelled = value.location.y < -24
-                            || value.location.y > 74
-                        let index = min(
-                            max(Int(((value.location.x
-                                      - firstCenter) / step)
-                                        .rounded()), 0),
-                            count - 1)
-                        let wasDragging = officialTabDragging
-                        officialTabDragging = false
-                        officialTabDragCenterX = nil
-                        // ほぼ動かないタップはButton側で確定済み。
-                        // ここでは実際に滑らせた時だけ確定する
-                        if !cancelled, wasDragging {
-                            // ＋は選択にならないためピルは
-                            // 元のタブへ戻し、それ以外は確定先へ
-                            // タブ順の方向に滑らせる
-                            let target = !musicMode && index == 2
-                                ? displaySelected : index
-                            withAnimation(.spring(
-                                response: 0.35,
-                                dampingFraction: 0.85)) {
-                                officialPillIndex = target
-                            }
-                            customTabBarTap(index)
-                        }
-                    })
-        }
-        .frame(height: 50)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 4)
-        // Music切替で項目数が変わるため、スライド状態は
-        // 持ち越さず、ピルは切替先の選択位置へ置き直す
-        .onChange(of: musicMode) { _, _ in
-            officialTabDragging = false
-            officialTabDragCenterX = nil
-            officialPillIndex = displaySelected
-        }
-        // バー以外の経路（システムタブバー等）で選択が
-        // 変わった時も、ピルを旧位置から新位置へ滑らせる
-        .onChange(of: displaySelected) { _, newValue in
-            guard officialPillIndex != newValue else { return }
-            withAnimation(.spring(response: 0.35,
-                                  dampingFraction: 0.85)) {
-                officialPillIndex = newValue
-            }
-        }
+        return OfficialTabBarView(
+            items: customTabBarItems,
+            musicMode: musicMode,
+            displaySelected: displaySelected,
+            accountAvatarURL: accountAvatarURL,
+            onTap: { customTabBarTap($0) })
     }
 
     /// 既存デザイン用の従来型タブバー（全幅）。
@@ -1421,4 +1089,392 @@ private struct TabBarTitleHider: UIViewRepresentable {
         }
         return nil
     }
+}
+
+/// 公式風Liquid Glassタブバー本体。ドラッグ状態と実験設定の
+/// 購読をこのビューに閉じ、指追従・設定変更でRootView全体
+/// （タブ中身含む）が再評価されないようにする
+private struct OfficialTabBarView: View {
+    let items: [(icon: String, label: String)]
+    let musicMode: Bool
+    let displaySelected: Int
+    let accountAvatarURL: URL?
+    let onTap: (Int) -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    // 公式風タブバー実験設定（設定→その他→実験）。
+    // AppStorageで直接監視し、変更を即時反映する
+    @AppStorage(Settings.officialTabDarkTintKey)
+    private var officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
+    @AppStorage(Settings.officialTabDarkGlossTopKey)
+    private var officialTabDarkGlossTop = YTExperimentDefaults.officialTabDarkGlossTop
+    @AppStorage(Settings.officialTabDarkGlossMiddleKey)
+    private var officialTabDarkGlossMiddle = YTExperimentDefaults.officialTabDarkGlossMiddle
+    @AppStorage(Settings.officialTabDarkGlossBottomKey)
+    private var officialTabDarkGlossBottom = YTExperimentDefaults.officialTabDarkGlossBottom
+    @AppStorage(Settings.officialTabDarkRimTopKey)
+    private var officialTabDarkRimTop = YTExperimentDefaults.officialTabDarkRimTop
+    @AppStorage(Settings.officialTabDarkRimMiddleKey)
+    private var officialTabDarkRimMiddle = YTExperimentDefaults.officialTabDarkRimMiddle
+    @AppStorage(Settings.officialTabDarkRimBottomKey)
+    private var officialTabDarkRimBottom = YTExperimentDefaults.officialTabDarkRimBottom
+    @AppStorage(Settings.officialTabDarkPillKey)
+    private var officialTabDarkPill = YTExperimentDefaults.officialTabDarkPill
+    @AppStorage(Settings.officialTabDarkPillRimKey)
+    private var officialTabDarkPillRim = YTExperimentDefaults.officialTabDarkPillRim
+    @AppStorage(Settings.officialTabDarkShadowKey)
+    private var officialTabDarkShadow = YTExperimentDefaults.officialTabDarkShadow
+    @AppStorage(Settings.officialTabLightTintKey)
+    private var officialTabLightTint = YTExperimentDefaults.officialTabLightTint
+    @AppStorage(Settings.officialTabLightGlossTopKey)
+    private var officialTabLightGlossTop = YTExperimentDefaults.officialTabLightGlossTop
+    @AppStorage(Settings.officialTabLightGlossMiddleKey)
+    private var officialTabLightGlossMiddle = YTExperimentDefaults.officialTabLightGlossMiddle
+    @AppStorage(Settings.officialTabLightGlossBottomKey)
+    private var officialTabLightGlossBottom = YTExperimentDefaults.officialTabLightGlossBottom
+    @AppStorage(Settings.officialTabLightRimTopKey)
+    private var officialTabLightRimTop = YTExperimentDefaults.officialTabLightRimTop
+    @AppStorage(Settings.officialTabLightRimMiddleKey)
+    private var officialTabLightRimMiddle = YTExperimentDefaults.officialTabLightRimMiddle
+    @AppStorage(Settings.officialTabLightRimBottomKey)
+    private var officialTabLightRimBottom = YTExperimentDefaults.officialTabLightRimBottom
+    @AppStorage(Settings.officialTabLightPillKey)
+    private var officialTabLightPill = YTExperimentDefaults.officialTabLightPill
+    @AppStorage(Settings.officialTabLightPillRimKey)
+    private var officialTabLightPillRim = YTExperimentDefaults.officialTabLightPillRim
+    @AppStorage(Settings.officialTabLightShadowKey)
+    private var officialTabLightShadow = YTExperimentDefaults.officialTabLightShadow
+    @AppStorage(Settings.officialTabSaturationKey)
+    private var officialTabSaturation = YTExperimentDefaults.officialTabSaturation
+    @AppStorage(Settings.officialTabRimWidthKey)
+    private var officialTabRimWidth = YTExperimentDefaults.officialTabRimWidth
+    @AppStorage(Settings.officialTabPillRimWidthKey)
+    private var officialTabPillRimWidth = YTExperimentDefaults.officialTabPillRimWidth
+    @AppStorage(Settings.officialTabInactiveIconOpacityKey)
+    private var officialTabInactiveIconOpacity = YTExperimentDefaults.officialTabInactiveIconOpacity
+    /// 公式風タブバーを指で押さえている／横スライド中か。
+    /// 選択ピルが指位置へ追従し、離した位置のタブで確定する
+    @State private var officialTabDragging = false
+    /// スライド中の選択ピル中心x（バー内座標）。nilなら
+    /// 選択中タブの中心に置く
+    @State private var officialTabDragCenterX: CGFloat?
+    /// 公式風タブバーの選択ピルが今置かれているタブ。
+    /// 画面の中身はスライドさせず即時切替にし、ピルだけを
+    /// 旧タブ位置から新タブ位置へタブ順の方向
+    /// （右のタブへは右へ、左のタブへは左へ）滑らせるため、
+    /// 選択状態とは分けて保持する
+    @State private var officialPillIndex = 0
+
+    init(items: [(icon: String, label: String)],
+         musicMode: Bool,
+         displaySelected: Int,
+         accountAvatarURL: URL?,
+         onTap: @escaping (Int) -> Void) {
+        self.items = items
+        self.musicMode = musicMode
+        self.displaySelected = displaySelected
+        self.accountAvatarURL = accountAvatarURL
+        self.onTap = onTap
+        // バーが作り直された時（デザイン切替等）もピルを
+        // 現在の選択位置から始める
+        _officialPillIndex = State(initialValue: displaySelected)
+    }
+
+    /// バーのアイコン。マイページだけアカウントアイコンに
+    /// 替え、未ログイン・未取得時は人物アイコンに戻す
+    @ViewBuilder
+    private func tabIcon(index: Int, icon: String,
+                         iconSize: CGFloat,
+                         avatarSize: CGFloat,
+                         weight: Font.Weight = .regular)
+        -> some View {
+        if !musicMode, index == 4, let url = accountAvatarURL {
+            AvatarView(url: url, size: avatarSize)
+        } else {
+            Image(systemName: icon)
+                .font(.system(size: iconSize, weight: weight))
+        }
+    }
+
+    /// 実験設定の値を表示範囲内へ収める（保存値が範囲外でも
+    /// 色や線幅が破綻しないようにする）
+    private func officialTabValue(_ value: Double,
+                                  _ range: ClosedRange<Double>)
+        -> Double {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        return GeometryReader { geo in
+            let count = max(items.count, 1)
+            let spacing: CGFloat = 2
+            let itemWidth = (geo.size.width - 20
+                - spacing * CGFloat(count - 1))
+                / CGFloat(count)
+            let step = itemWidth + spacing
+            let firstCenter = 10 + itemWidth / 2
+            let lastCenter = firstCenter
+                + step * CGFloat(count - 1)
+            // ピル位置は選択状態でなくofficialPillIndexで
+            // 決める。選択切替はアニメーション無し（画面を
+            // スライドさせない）でも、ピルだけ旧位置から
+            // 新位置へタブ順の方向に滑る
+            let pillIndex = min(max(officialPillIndex, 0),
+                                count - 1)
+            let pillCenterX = officialTabDragCenterX
+                ?? (firstCenter
+                    + step * CGFloat(pillIndex))
+            // 指位置に一番近いタブ（スライド中の強調と
+            // 離した時の確定先）
+            let nearestIndex = min(
+                max(Int(((pillCenterX - firstCenter) / step)
+                            .rounded()), 0),
+                count - 1)
+            let activeIndex = officialTabDragging
+                ? nearestIndex : displaySelected
+            ZStack {
+                // ガラス面＋光沢。アイコンの下に敷くため、
+                // 光沢グラデーションでアイコンが洗われない
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .ytGlassCapsule(
+                        fallback: Color.black.opacity(0.45),
+                        interactive: true,
+                        officialTabBar: true,
+                        officialTabBarTintOpacity:
+                            officialTabValue(
+                                dark ? officialTabDarkTint
+                                     : officialTabLightTint,
+                                0...0.9))
+                    .saturation(officialTabValue(
+                        officialTabSaturation, 0.5...2))
+                    // 乗算の薄いグレーを重ねたらバー全体が
+                    // 真っ白になった（ガラスの背景ぼかしは
+                    // 同じ合成グループに無く、乗算先が背景に
+                    // ならなかった）ため外した。暗くするのは
+                    // clearガラス＋tintだけに任せる
+                    .overlay {
+                        Capsule().fill(LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossTop
+                                              : officialTabLightGlossTop,
+                                              0...0.5)),
+                                      location: 0),
+                                .init(color: Color.white.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossMiddle
+                                              : officialTabLightGlossMiddle,
+                                              0...0.5)),
+                                      location: 0.30),
+                                .init(color: Color.clear,
+                                      location: 0.60),
+                                .init(color: Color.black.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkGlossBottom
+                                              : officialTabLightGlossBottom,
+                                              0...0.5)),
+                                      location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom))
+                    }
+                    .overlay {
+                        // 縁ハイライト（リムライト）。画像通り
+                        // 細く薄くし、白枠に見せない
+                        Capsule().stroke(LinearGradient(
+                            stops: [
+                                .init(color: Color.white.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimTop
+                                              : officialTabLightRimTop,
+                                              0...0.9)),
+                                      location: 0),
+                                .init(color: Color.white.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimMiddle
+                                              : officialTabLightRimMiddle,
+                                              0...0.9)),
+                                      location: 0.45),
+                                .init(color: Color.white.opacity(
+                                          officialTabValue(
+                                              dark
+                                              ? officialTabDarkRimBottom
+                                              : officialTabLightRimBottom,
+                                              0...0.9)),
+                                      location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom),
+                            lineWidth: CGFloat(
+                                officialTabValue(
+                                    officialTabRimWidth, 0...3)))
+                    }
+                    .shadow(
+                        color: Color.black.opacity(
+                            officialTabValue(
+                                dark ? officialTabDarkShadow
+                                     : officialTabLightShadow,
+                                0...0.6)),
+                        radius: 10, y: 3)
+                // 選択ピル。スライド中は指中心へそのまま
+                // 追従し、少しだけ膨らむ。離すと確定先の
+                // 中心へバネで収まる
+                Capsule()
+                    .fill(dark
+                          ? Color.white.opacity(
+                              officialTabValue(
+                                  officialTabDarkPill, 0...0.5))
+                          : Color.black.opacity(
+                              officialTabValue(
+                                  officialTabLightPill, 0...0.5)))
+                    .overlay {
+                        Capsule().stroke(
+                            Color.white.opacity(
+                                officialTabValue(
+                                    dark
+                                    ? officialTabDarkPillRim
+                                    : officialTabLightPillRim,
+                                    0...0.5)),
+                            lineWidth: CGFloat(
+                                officialTabValue(
+                                    officialTabPillRimWidth,
+                                    0...3)))
+                    }
+                    .frame(width: min(step * 1.16, 104),
+                           height: 44)
+                    .scaleEffect(
+                        x: officialTabDragging ? 1.03 : 1,
+                        y: officialTabDragging ? 1.05 : 1)
+                    .offset(x: pillCenterX - geo.size.width / 2)
+                    .animation(
+                        officialTabDragging
+                            ? Animation?.none
+                            : Animation.spring(
+                                response: 0.35,
+                                dampingFraction: 0.85),
+                        value: pillCenterX)
+                    .allowsHitTesting(false)
+                HStack(spacing: spacing) {
+                    ForEach(Array(items.enumerated()),
+                            id: \.offset) { index, item in
+                        // タップ確定は既存デザインと同じButtonで
+                        // 受ける。DragGestureのonEndedだけで受けると
+                        // スクロール中の再タップを取りこぼし、
+                        // 最上部へ戻らなかった。スライド確定は
+                        // 下の同時DragGestureが受け、重複は
+                        // タップ処理側で弾く
+                        Button {
+                            onTap(index)
+                        } label: {
+                        tabIcon(
+                            index: index,
+                            // 選択中は公式画像通り塗りアイコン
+                            icon: !musicMode
+                                && activeIndex == index
+                                && index != 2
+                                ? item.icon + ".fill"
+                                : item.icon,
+                            iconSize: !musicMode && index == 2
+                                ? 25 : 20,
+                            avatarSize: 27, weight: .medium)
+                            .foregroundColor(
+                                dark ? Color.white
+                                     : YTColor.primaryText)
+                            .opacity(activeIndex == index
+                                     ? 1
+                                     : officialTabValue(
+                                         officialTabInactiveIconOpacity,
+                                         0...1))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(
+                            item.label.isEmpty
+                                ? L("作成") : item.label)
+                        .accessibilityAddTraits(
+                            displaySelected == index
+                                ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 10)
+                .animation(.easeInOut(duration: 0.15),
+                           value: activeIndex)
+            }
+            .frame(height: 50)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        // タップ（ほぼ動かない）ではピルを
+                        // 指位置へ飛ばさない。離した時に旧タブ
+                        // 位置から確定先へ滑らせる。実際に
+                        // 横へ動かした時だけ指に追従する
+                        guard abs(value.translation.width) > 6
+                        else { return }
+                        officialTabDragging = true
+                        officialTabDragCenterX = min(
+                            max(value.location.x, firstCenter),
+                            lastCenter)
+                    }
+                    .onEnded { value in
+                        // バーから大きく外れて離したら
+                        // 確定せず、ピルは元のタブへ戻る
+                        let cancelled = value.location.y < -24
+                            || value.location.y > 74
+                        let index = min(
+                            max(Int(((value.location.x
+                                      - firstCenter) / step)
+                                        .rounded()), 0),
+                            count - 1)
+                        let wasDragging = officialTabDragging
+                        officialTabDragging = false
+                        officialTabDragCenterX = nil
+                        // ほぼ動かないタップはButton側で確定済み。
+                        // ここでは実際に滑らせた時だけ確定する
+                        if !cancelled, wasDragging {
+                            // ＋は選択にならないためピルは
+                            // 元のタブへ戻し、それ以外は確定先へ
+                            // タブ順の方向に滑らせる
+                            let target = !musicMode && index == 2
+                                ? displaySelected : index
+                            withAnimation(.spring(
+                                response: 0.35,
+                                dampingFraction: 0.85)) {
+                                officialPillIndex = target
+                            }
+                            onTap(index)
+                        }
+                    })
+        }
+        .frame(height: 50)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
+        // Music切替で項目数が変わるため、スライド状態は
+        // 持ち越さず、ピルは切替先の選択位置へ置き直す
+        .onChange(of: musicMode) { _, _ in
+            officialTabDragging = false
+            officialTabDragCenterX = nil
+            officialPillIndex = displaySelected
+        }
+        // バー以外の経路（システムタブバー等）で選択が
+        // 変わった時も、ピルを旧位置から新位置へ滑らせる
+        .onChange(of: displaySelected) { _, newValue in
+            guard officialPillIndex != newValue else { return }
+            withAnimation(.spring(response: 0.35,
+                                  dampingFraction: 0.85)) {
+                officialPillIndex = newValue
+            }
+        }
+    }
+
 }

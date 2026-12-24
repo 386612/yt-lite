@@ -118,6 +118,11 @@ struct SearchView: View {
                 .ignoresSafeArea()
         }
         .onAppear {
+            // 音声検索終了時、自アプリ再生中だけセッションを
+            // 有効化したままにし、それ以外は他アプリ再開を通知
+            voice.shouldKeepSessionActive = { [session] in
+                session.player.isPlaybackActive
+            }
             if !didAutoFocus {
                 didAutoFocus = true
                 fieldFocused = true

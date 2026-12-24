@@ -1535,6 +1535,8 @@ enum InnerTube {
                          forHTTPHeaderField: "User-Agent")
         request.setValue("ja-JP,ja;q=0.9",
                          forHTTPHeaderField: "Accept-Language")
+        request.setValue("gzip, deflate, br",
+                         forHTTPHeaderField: "Accept-Encoding")
         guard let (data, response) = try? await AppNetwork.session
                 .data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
@@ -2218,11 +2220,16 @@ enum InnerTube {
                 "字幕取得失敗: \(trackLabel) 理由=URL作成失敗")
             return []
         }
+        var request = AppNetwork.request(url: url)
+        request.timeoutInterval =
+            InnerTubeTransport.defaultTimeout
+        request.setValue("gzip, deflate, br",
+                         forHTTPHeaderField: "Accept-Encoding")
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await AppNetwork.session.data(
-                for: AppNetwork.request(url: url))
+                for: request)
         } catch {
             // キャンセル（動画切替等）は取得失敗として
             // 記録せず、直前の実結果を残す

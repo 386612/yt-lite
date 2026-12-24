@@ -30,6 +30,16 @@ final class ScrubState: ObservableObject {
     @Published var value: Double = 0
 }
 
+/// 現在の字幕行だけを持つ小さな購読単位。PlayerControllerの
+/// @Publishedに置くと字幕が切り替わるたびにコントローラー
+/// 購読者全員（プレーヤー全体・ミニプレーヤー・動画ページ）が
+/// 再評価されるため、字幕オーバーレイだけがこれを購読する
+/// （PlaybackClock／ScrubStateと同じ分離）
+@MainActor
+final class CaptionState: ObservableObject {
+    @Published var text: String? = nil
+}
+
 typealias Player = PlayerController
 
 /// AVPlayer の薄いラッパー。再生URL解決（InnerTube）から再生まで。
@@ -153,7 +163,13 @@ final class PlayerController: ObservableObject {
     /// player応答adaptiveFormatsの音声トラック表示名（言語コード別）
     private var audioTrackInfoByLanguage:
         [String: InnerTube.AudioTrackInfo] = [:]
-    @Published var currentCaption: String? = nil
+    let captionState = CaptionState()
+    /// 字幕行の実体はcaptionState側（購読範囲を絞るため）。
+    /// ここはコントローラー内部の読み書き用の転送だけ
+    var currentCaption: String? {
+        get { captionState.text }
+        set { captionState.text = newValue }
+    }
     @Published var chapters: [Chapter] = []
     @Published var ended = false
     @Published var premiereDate: Date? = nil
@@ -1728,8 +1744,15 @@ final class PlayerController: ObservableObject {
             var lastPosition: Double? = nil
             var lastAdvanceAt = Date()
             var lastRetryAt = Date.distantPast
+            // 確認間隔は状態で変える。位置が進んでいる間は
+            // 1秒、一時停止中は2秒に落とし、無進捗を数えて
+            // いる間だけ従来の0.5秒で見る（再開直後の
+            // 数え始めが最大2秒遅れる代わりに、常時0.5秒
+            // 起床し続けない。4秒再開試行・10秒落下の
+            // 閾値自体は変えない）
+            var interval: UInt64 = 500_000_000
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: interval)
                 guard let self, !Task.isCancelled,
                       generation == self.loadGeneration,
                       currentAttemptGeneration == self.attemptGeneration,
@@ -1749,6 +1772,8 @@ final class PlayerController: ObservableObject {
                 else {
                     lastPosition = position.isFinite ? position : nil
                     lastAdvanceAt = now
+                    interval = self.wantsToPlay
+                        ? 500_000_000 : 2_000_000_000
                     continue
                 }
                 // Shortsのループ等で位置が頭へ戻ったら数え直す
@@ -1756,19 +1781,24 @@ final class PlayerController: ObservableObject {
                 if let last = lastPosition, position < last - 1 {
                     lastPosition = position
                     lastAdvanceAt = now
+                    interval = 1_000_000_000
                     continue
                 }
                 if let last = lastPosition,
                    position > last + 0.25 {
                     lastPosition = position
                     lastAdvanceAt = now
+                    interval = 1_000_000_000
                     continue
                 }
                 if lastPosition == nil {
                     lastPosition = position
                     lastAdvanceAt = now
+                    interval = 1_000_000_000
                     continue
                 }
+                // 無進捗を数えている間は0.5秒間隔に戻す
+                interval = 500_000_000
                 let frozen = now.timeIntervalSince(lastAdvanceAt)
                 if frozen >= 10 {
                     if attemptIndex + 1 < self.attempts.count {
@@ -3113,15 +3143,39 @@ final class PlayerController: ObservableObject {
         seekResumeTask?.cancel()
         seekResumeTask = nil
         pendingSeekTarget = nil
+        pendingResumeTime = 0
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
         prefetchTask?.cancel()
+        prefetchTask = nil
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
+        uncapTask?.cancel()
+        uncapTask = nil
+        skipNoticeTask?.cancel()
+        skipNoticeTask = nil
+        skipNotice = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        // プロキシ側のvariant先読み・応答キャッシュ（最大4MB）
+        // も止めて捨てる（閉じた後も取得が続いて帯域と
+        // メモリを使い続けていた）
+        StreamProxyLoader.cancelPrefetches()
+        streamLoader = nil
         candidates = []
+        attempts = []
+        candidateIndex = 0
+        currentStreamCandidate = nil
+        qualities = []
+        chapters = []
+        sponsorSegments = []
+        captionTracks = []
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = nil
+        premiereDate = nil
+        isUpcoming = false
         hdrAvailable = false
         hdrActiveHeight = nil
         vp9Failed = false
@@ -3144,8 +3198,13 @@ final class PlayerController: ObservableObject {
         expectedDuration = 0
         pendingExpectedDuration = 0
         duration = 0
+        currentTime = 0
+        bufferedFraction = 0
         isPlaying = false
+        isLoading = false
         isBuffering = false
+        playbackStarted = false
+        ended = false
         errorMessage = nil
     }
 }
@@ -3584,6 +3643,9 @@ final class PlaybackSession: NSObject, ObservableObject,
             _ = ThumbnailFrameStore.shared.consume(for: video.id)
         }
         closeTask?.cancel()
+        // 消去フェード中に開き直した場合、close()側で
+        // 一時停止したままになるため、同じ動画なら再生へ戻す
+        let wasMiniClosing = miniClosing
         miniClosing = false
         // Music再生で切ったSponsorBlockを通常動画では戻す
         player.sponsorBlockEnabled = true
@@ -3601,6 +3663,14 @@ final class PlaybackSession: NSObject, ObservableObject,
         } else if player.currentVideoID == nil || wasMusicTrack
                     || player.currentAudioOnly {
             player.load(videoID: video.id)
+        } else if wasMiniClosing {
+            // エラーで止まっていた場合は再生でなく読み直す
+            // （従来はstop済みで開き直しが再読み込みだった）
+            if player.errorMessage != nil {
+                player.load(videoID: video.id)
+            } else {
+                player.play()
+            }
         }
         minimizeTask?.cancel()
         isMinimizing = false
@@ -3754,7 +3824,11 @@ final class PlaybackSession: NSObject, ObservableObject,
         // アニメーションの余地が無く、いきなり消えて見えていた。
         // ドラッグ消去時は既に薄れている所から更に薄れる
         if showsMiniPlayer, !miniClosing {
-            player.stop()
+            // フェード中は一時停止だけにする。先にstop()すると
+            // アイテムが外れて最終フレームが消え、薄れる間
+            // ミニプレーヤーが真っ黒になっていた。音は即止め、
+            // 後始末（stop）はフェード完了後のfinishCloseで行う
+            player.pause()
             withAnimation(.easeOut(duration: 0.25)) {
                 miniClosing = true
             }
@@ -4806,6 +4880,36 @@ struct CenterPlayButton: View {
     }
 }
 
+/// 字幕オーバーレイ。CaptionStateだけを購読し、字幕行の
+/// 切替でPlayerView全体が再評価されないようにする
+struct CaptionOverlayView: View {
+    @ObservedObject var captionState: CaptionState
+    var isFullscreenMode: Bool
+    var showControls: Bool
+
+    var body: some View {
+        if let caption = captionState.text {
+            VStack {
+                Spacer()
+                Text(caption)
+                    .font(isFullscreenMode
+                          ? .headline.bold() : .subheadline.bold())
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, isFullscreenMode ? 10 : 8)
+                    .padding(.vertical, isFullscreenMode ? 4 : 3)
+                    .background(Color.black.opacity(0.75))
+                    .cornerRadius(4)
+                    .padding(.horizontal, isFullscreenMode ? 32 : 16)
+                    .padding(.bottom, showControls
+                             ? (isFullscreenMode ? 56 : 62)
+                             : (isFullscreenMode ? 16 : 12))
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
 /// インライン／横全画面共通の単一プレーヤー＋コントロール
 /// （公式寄せ：中央再生、右上設定、下部シーク＋全画面）。
 /// 枠の大きさ・位置は親（VideoView）が決め、全画面時は同じ
@@ -5107,26 +5211,12 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            // 字幕
-            if let caption = controller.currentCaption {
-                VStack {
-                    Spacer()
-                    Text(caption)
-                        .font(isFullscreenMode
-                              ? .headline.bold() : .subheadline.bold())
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, isFullscreenMode ? 10 : 8)
-                        .padding(.vertical, isFullscreenMode ? 4 : 3)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(4)
-                        .padding(.horizontal, isFullscreenMode ? 32 : 16)
-                        .padding(.bottom, showControls
-                                 ? (isFullscreenMode ? 56 : 62)
-                                 : (isFullscreenMode ? 16 : 12))
-                }
-                .allowsHitTesting(false)
-            }
+            // 字幕（CaptionStateだけを購読する子ビュー。
+            // 字幕切替でプレーヤー全体を再評価しない）
+            CaptionOverlayView(
+                captionState: controller.captionState,
+                isFullscreenMode: isFullscreenMode,
+                showControls: showControls)
 
             // プレミア待機画面（インラインのみ）
             if !isFullscreenMode, controller.isUpcoming {
@@ -5974,7 +6064,9 @@ struct PlayerView: View {
                 Spacer()
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 16) {
+                    // 全カード（1024pxサムネイル含む）を一度に
+                    // 構築せず、表示範囲に入った分だけ作る
+                    LazyHStack(alignment: .top, spacing: 16) {
                         ForEach(session.upNext) { next in
                             upNextCard(next, width: cardWidth)
                         }
@@ -6617,6 +6709,9 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let cacheKey: String
         let userAgent: String
         weak var loader: StreamProxyLoader?
+        /// 開始時点の先読み世代。stop()で世代が進んだ後の
+        /// 完了では、閉じた動画のvariant先読みを再開しない
+        let generation: Int
         var playlistData = Data()
         var mimeType: String?
     }
@@ -6651,6 +6746,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let url: URL
         let userAgent: String
         let task: URLSessionDataTask
+        var generation: Int
         var data = Data()
         var mimeType: String?
         var failed = false
@@ -6659,6 +6755,27 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private static var responseCache: [String: CachedResponse] = [:]
     private static var prefetches: [Int: Prefetch] = [:]
     private static var prefetchByKey: [String: Int] = [:]
+    /// 先読み世代。stop()で進め、旧世代の完了処理が
+    /// キャッシュ格納・variant先読み連鎖をしないようにする
+    /// （Self.queue上でのみ読み書きする）
+    private static var prefetchGeneration = 0
+
+    /// 再生停止時の後始末。相乗り要求の無い先読みは止め、
+    /// 応答キャッシュは捨てる。相乗り中の取得は要求側の
+    /// 完了処理を壊さないよう止めないが、世代を進めるため
+    /// 完了してもキャッシュ格納・次段先読みはしない
+    static func cancelPrefetches() {
+        queue.async {
+            Self.prefetchGeneration += 1
+            Self.responseCache = [:]
+            for (id, prefetch) in Self.prefetches
+            where prefetch.waiters.isEmpty {
+                prefetch.task.cancel()
+                Self.prefetches[id] = nil
+                Self.prefetchByKey[prefetch.cacheKey] = nil
+            }
+        }
+    }
     /// 先読みの上限。variant最大8＋音声最大2を想定し、進行中は
     /// 10本まで。完了分も件数・合計サイズで頭打ちにし、期限切れは
     /// 次の先読み開始・格納時に掃除する（未使用分を無制限に
@@ -6791,6 +6908,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         // 先読みが失敗したら通常取得へ落とす
         if let taskID = Self.prefetchByKey[cacheKey],
            var prefetch = Self.prefetches[taskID] {
+            // 停止前に始まった先読みへ新しい要求が相乗る
+            // 場合（同じ動画の開き直し）は現世代として扱い、
+            // 完了後の次段先読みも通常通り行う
+            prefetch.generation = Self.prefetchGeneration
             prefetch.waiters.append(Waiter(
                 loadingRequest: loadingRequest, url: url,
                 cacheKey: cacheKey, userAgent: userAgent,
@@ -6822,7 +6943,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         pending[task.taskIdentifier] = Pending(
             loadingRequest: loadingRequest, task: task,
             url: url, cacheKey: cacheKey,
-            userAgent: userAgent, loader: loader)
+            userAgent: userAgent, loader: loader,
+            generation: prefetchGeneration)
         task.resume()
     }
 
@@ -7089,7 +7211,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
 
     // MARK: 先読みの開始とプレイリスト解析（Self.queue上でのみ呼ぶ）
 
-    private static func startPrefetch(url: URL, userAgent: String) {
+    private static func startPrefetch(url: URL, userAgent: String,
+                                      generation: Int) {
         let cacheKey = url.absoluteString
         pruneResponseCache()
         guard responseCache[cacheKey] == nil,
@@ -7101,7 +7224,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         let task = session.dataTask(with: request)
         prefetches[task.taskIdentifier] = Prefetch(
             cacheKey: cacheKey, url: url,
-            userAgent: userAgent, task: task)
+            userAgent: userAgent, task: task,
+            generation: generation)
         prefetchByKey[cacheKey] = task.taskIdentifier
         task.resume()
     }
@@ -7112,7 +7236,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     private static func prefetchVariants(
         masterText: String, baseURL: URL,
         userAgent: String,
-        hlsSelection: HLSVariantSelection? = nil) {
+        hlsSelection: HLSVariantSelection? = nil,
+        generation: Int) {
         var variants: [(url: URL, bandwidth: Int, height: Int?)] = []
         var audioURLs: [URL] = []
         var pendingBandwidth: Int? = nil
@@ -7165,16 +7290,20 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
             ($0.url == chosen?.url ? 0 : 1) < ($1.url == chosen?.url ? 0 : 1)
         }
         if let first = ordered.first {
-            startPrefetch(url: first.url, userAgent: userAgent)
+            startPrefetch(url: first.url, userAgent: userAgent,
+                          generation: generation)
         }
         if let firstAudio = audioURLs.first {
-            startPrefetch(url: firstAudio, userAgent: userAgent)
+            startPrefetch(url: firstAudio, userAgent: userAgent,
+                          generation: generation)
         }
         for variant in ordered.dropFirst().prefix(7) {
-            startPrefetch(url: variant.url, userAgent: userAgent)
+            startPrefetch(url: variant.url, userAgent: userAgent,
+                          generation: generation)
         }
         for audioURL in audioURLs.dropFirst().prefix(1) {
-            startPrefetch(url: audioURL, userAgent: userAgent)
+            startPrefetch(url: audioURL, userAgent: userAgent,
+                          generation: generation)
         }
     }
 
@@ -7193,8 +7322,13 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         playlistText: String, baseURL: URL,
         userAgent: String, keepingKey: String?,
         hlsSelection: HLSVariantSelection? = nil,
-        excludeHDRVariants: Bool = false) {
-        guard playlistText.contains("#EXT-X-STREAM-INF") else { return }
+        excludeHDRVariants: Bool = false,
+        generation: Int) {
+        // stop()前の取得が遅れて完了した場合、閉じた動画の
+        // 先読みを再開したり、新しい再生の先読みを
+        // 掃除したりしない
+        guard generation == prefetchGeneration,
+              playlistText.contains("#EXT-X-STREAM-INF") else { return }
         // 別動画のマスターが来たら古い先読みは捨てる。
         // 進行中も、実際の要求が相乗りしていない分は止める
         // （相乗り中は再生に必要な取得なので止めない）
@@ -7227,7 +7361,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         }
         prefetchVariants(masterText: masterText, baseURL: baseURL,
                          userAgent: userAgent,
-                         hlsSelection: hlsSelection)
+                         hlsSelection: hlsSelection,
+                         generation: generation)
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
@@ -7338,15 +7473,29 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         if let prefetch = Self.prefetches.removeValue(
             forKey: task.taskIdentifier) {
             Self.prefetchByKey[prefetch.cacheKey] = nil
+            let isCurrentGeneration =
+                prefetch.generation == Self.prefetchGeneration
             guard error == nil, !prefetch.failed,
                   !prefetch.data.isEmpty else {
-                // 先読み失敗: 相乗りしていた要求は通常取得へ
+                // 先読み失敗: 相乗りしていた要求は通常取得へ。
+                // stop()前の要求は閉じた再生のものなので
+                // 取り直さず、失敗として閉じる
                 for waiter in prefetch.waiters {
-                    Self.startFetch(
-                        loadingRequest: waiter.loadingRequest,
-                        url: waiter.url, cacheKey: waiter.cacheKey,
-                        userAgent: waiter.userAgent,
-                        loader: waiter.loader)
+                    if isCurrentGeneration {
+                        Self.startFetch(
+                            loadingRequest: waiter.loadingRequest,
+                            url: waiter.url,
+                            cacheKey: waiter.cacheKey,
+                            userAgent: waiter.userAgent,
+                            loader: waiter.loader)
+                    } else {
+                        waiter.loadingRequest.finishLoading(
+                            with: error ?? NSError(
+                                domain: "YTLiteStream", code: -4,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Playback stopped"]))
+                    }
                 }
                 return
             }
@@ -7359,8 +7508,10 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 : (!isVOD ? 15 : 600)
             if prefetch.waiters.isEmpty {
                 // 合計上限より大きい1件は抱えない。格納後に
-                // 期限切れ・古い分から掃除して上限内に収める
-                if prefetch.data.count
+                // 期限切れ・古い分から掃除して上限内に収める。
+                // stop()前の先読みは格納しない
+                if isCurrentGeneration,
+                   prefetch.data.count
                     <= Self.maxCachedPrefetchBytes {
                     Self.responseCache[prefetch.cacheKey] =
                         CachedResponse(
@@ -7382,12 +7533,19 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                                        waiter.loader?
                                            .excludeHDRVariants
                                            ?? false)
-                    } else {
+                    } else if isCurrentGeneration {
                         Self.startFetch(
                             loadingRequest: waiter.loadingRequest,
                             url: waiter.url, cacheKey: waiter.cacheKey,
                             userAgent: waiter.userAgent,
                             loader: waiter.loader)
+                    } else {
+                        waiter.loadingRequest.finishLoading(
+                            with: NSError(
+                                domain: "YTLiteStream", code: -4,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Playback stopped"]))
                     }
                 }
             }
@@ -7401,7 +7559,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     excludeHDRVariants: prefetch.waiters
                         .contains {
                             $0.loader?.excludeHDRVariants == true
-                        })
+                        },
+                    generation: prefetch.generation)
             }
             return
         }
@@ -7427,7 +7586,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 keepingKey: nil,
                 hlsSelection: entry.loader?.hlsSelection,
                 excludeHDRVariants:
-                    entry.loader?.excludeHDRVariants ?? false)
+                    entry.loader?.excludeHDRVariants ?? false,
+                generation: entry.generation)
         }
     }
 }

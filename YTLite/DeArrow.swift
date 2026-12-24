@@ -23,7 +23,14 @@ final class DeArrowStore: ObservableObject {
     }
 
     @Published private(set) var entries: [String: Entry] = [:]
+    /// 取得中・キュー待ちの分だけ。完了で外れる
     private var requested = Set<String>()
+    /// 取得失敗の時刻。一定時間後に再試行できる
+    /// （以前は試行済み固定で再起動まで再取得されなかった）
+    private var failedAt: [String: Date] = [:]
+    private static let failureRetryInterval: TimeInterval = 300
+    /// clearAllの世代。取得中の結果を消去後に書き戻さないため
+    private var generation = 0
     private var pending = Set<String>()
     private var waiters: [String: [CheckedContinuation<Entry?, Never>]] = [:]
     private var queue: [String] = []
@@ -41,7 +48,16 @@ final class DeArrowStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
            let decoded = try? JSONDecoder().decode([String: Entry].self,
                                                    from: data) {
-            entries = decoded
+            // 旧版で上限を超えて保存されていた分は古い方から落とす
+            if decoded.count > 1000 {
+                let sorted = decoded.sorted {
+                    $0.value.fetchedAt > $1.value.fetchedAt
+                }
+                entries = Dictionary(
+                    uniqueKeysWithValues: Array(sorted.prefix(1000)))
+            } else {
+                entries = decoded
+            }
         }
     }
 
@@ -74,6 +90,12 @@ final class DeArrowStore: ObservableObject {
            Date().timeIntervalSince(entry.fetchedAt) < Self.ttl {
             return
         }
+        // 前回失敗から一定時間は再試行しない
+        if let failed = failedAt[videoID],
+           Date().timeIntervalSince(failed)
+               < Self.failureRetryInterval {
+            return
+        }
         requested.insert(videoID)
         pending.insert(videoID)
         queue.append(videoID)
@@ -81,20 +103,22 @@ final class DeArrowStore: ObservableObject {
         // 取得を無駄にしない）。待っているカードはnilで起こす
         while queue.count > 24 {
             let dropped = queue.removeFirst()
-            // 破棄分はrequestedに残るためセッション内では
-            // 再試行されない。高速スクロールで連続するため
-            // 記録は30秒に1回へ間引く
+            // 破棄分は記録を残さず、再表示時に取り直せる
+            // ようにする（以前は試行済み固定で再起動まで
+            // 取得されなかった）。高速スクロールで連続する
+            // ため記録は30秒に1回へ間引く
             if Date().timeIntervalSince(lastDropDiagAt) > 30 {
                 Diag.record(
                     Diag.dearrow,
                     "DeArrow取得をキュー溢れで破棄"
-                        + "（待ち24件超、セッション内再試行なし"
+                        + "（待ち24件超、再表示時に再試行"
                         + "、間引き中\(suppressedDropCount)件）")
                 lastDropDiagAt = Date()
                 suppressedDropCount = 0
             } else {
                 suppressedDropCount += 1
             }
+            requested.remove(dropped)
             pending.remove(dropped)
             let droppedWaiters = waiters.removeValue(forKey: dropped) ?? []
             for waiter in droppedWaiters {
@@ -122,17 +146,32 @@ final class DeArrowStore: ObservableObject {
         while activeCount < maxConcurrent, !queue.isEmpty {
             let videoID = queue.removeFirst()
             activeCount += 1
+            let startGeneration = generation
             Task {
                 let entry = await Self.fetch(videoID)
                 activeCount -= 1
-                pending.remove(videoID)
-                if let entry {
-                    entries[videoID] = entry
-                    schedulePersist()
-                }
-                let pendingWaiters = waiters.removeValue(forKey: videoID) ?? []
-                for waiter in pendingWaiters {
-                    waiter.resume(returning: entry ?? entries[videoID])
+                // clearAllを挟んだら書き戻さず、消去後の
+                // 新しい待ち手も起こさない（待ち手はclearAll
+                // 側で起こし済み）
+                if generation == startGeneration {
+                    requested.remove(videoID)
+                    pending.remove(videoID)
+                    if let entry {
+                        failedAt.removeValue(forKey: videoID)
+                        entries[videoID] = entry
+                        schedulePersist()
+                    } else {
+                        if failedAt.count >= 2000 {
+                            failedAt = [:]
+                        }
+                        failedAt[videoID] = Date()
+                    }
+                    let pendingWaiters = waiters
+                        .removeValue(forKey: videoID) ?? []
+                    for waiter in pendingWaiters {
+                        waiter.resume(
+                            returning: entry ?? entries[videoID])
+                    }
                 }
                 // 次の取得を先に開始する。サムネイル先読みの完了待ちで
                 // キューが止まると、並列枠が空いたままになる
@@ -171,11 +210,24 @@ final class DeArrowStore: ObservableObject {
         }
     }
 
-    /// ストレージ管理用: 永続キャッシュを消す（次回表示時に再取得）
+    /// ストレージ管理用: 永続キャッシュを消す（次回表示時に再取得）。
+    /// 取得待ち・待ち手も解除する（以前はキューが残り、
+    /// 消去直後に取得完了分が書き戻されて復活していた）
     func clearAll() {
         persistTask?.cancel()
+        generation += 1
         entries = [:]
         requested = []
+        failedAt = [:]
+        queue = []
+        pending = []
+        let waiters = self.waiters
+        self.waiters = [:]
+        for pendingWaiters in waiters.values {
+            for waiter in pendingWaiters {
+                waiter.resume(returning: nil)
+            }
+        }
         UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
     }
 
@@ -198,9 +250,8 @@ final class DeArrowStore: ObservableObject {
         var thumbnails: [Thumbnail]
     }
 
-    /// 404は「候補なし」として空エントリを返す。通信失敗はnil。
-    /// nilでもrequestedに残るため、セッション内では再試行
-    /// されない（試行済み固定）。失敗理由を診断へ残す
+    /// 404は「候補なし」として空エントリを返す。通信失敗はnilで、
+    /// 300秒後に再試行できる。失敗理由を診断へ残す
     /// （404は正常なので記録しない）
     private static func fetch(_ videoID: String) async -> Entry? {
         guard let url = URL(string:
@@ -208,7 +259,7 @@ final class DeArrowStore: ObservableObject {
         else {
             Diag.record(Diag.dearrow,
                         "DeArrow取得失敗: URL生成失敗"
-                            + "（試行済み固定）")
+                            + "（300秒後に再試行可）")
             return nil
         }
         var request = AppNetwork.request(url: url)
@@ -222,7 +273,7 @@ final class DeArrowStore: ObservableObject {
             else {
                 Diag.record(Diag.dearrow,
                             "DeArrow取得失敗: HTTP応答でない"
-                                + "（試行済み固定）")
+                                + "（300秒後に再試行可）")
                 return nil
             }
             data = loaded
@@ -233,7 +284,7 @@ final class DeArrowStore: ObservableObject {
                 Diag.dearrow,
                 "DeArrow取得失敗: 通信エラー "
                     + "\(nsError.domain) \(nsError.code)"
-                    + "（試行済み固定）")
+                    + "（300秒後に再試行可）")
             return nil
         }
         if http.statusCode == 404 {
@@ -243,7 +294,7 @@ final class DeArrowStore: ObservableObject {
             Diag.record(
                 Diag.dearrow,
                 "DeArrow取得失敗: HTTP \(http.statusCode)"
-                    + "（試行済み固定）")
+                    + "（300秒後に再試行可）")
             return nil
         }
         guard let branding = try? JSONDecoder()
@@ -251,7 +302,7 @@ final class DeArrowStore: ObservableObject {
         else {
             Diag.record(Diag.dearrow,
                         "DeArrow取得失敗: HTTP 200だが"
-                            + "JSON解析失敗（試行済み固定）")
+                            + "JSON解析失敗（300秒後に再試行可）")
             return nil
         }
         return Entry(title: pickTitle(branding.titles),
