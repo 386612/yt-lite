@@ -12,12 +12,13 @@ import SwiftUI
 /// ヘッダーの自然な高さ。画面名で区別する
 /// （登録タブの上にチャンネルページが重なるため）
 private struct CollapsingHeaderHeightKey: PreferenceKey {
-    struct Value: Equatable {
+    struct Entry: Equatable {
         var name: String
         var height: CGFloat
     }
-    static var defaultValue: Value? = nil
-    static func reduce(value: inout Value?, nextValue: () -> Value?) {
+    typealias Value = Entry?
+    static var defaultValue: Value = nil
+    static func reduce(value: inout Value, nextValue: () -> Value) {
         if let next = nextValue() {
             value = next
         }
@@ -27,12 +28,13 @@ private struct CollapsingHeaderHeightKey: PreferenceKey {
 /// 一覧先頭アンカーのスクロール内位置。プル時は正、
 /// スクロールで上へ行くと負になる
 private struct CollapsingHeaderOffsetKey: PreferenceKey {
-    struct Value: Equatable {
+    struct Entry: Equatable {
         var name: String
         var offset: CGFloat
     }
-    static var defaultValue: Value? = nil
-    static func reduce(value: inout Value?, nextValue: () -> Value?) {
+    typealias Value = Entry?
+    static var defaultValue: Value = nil
+    static func reduce(value: inout Value, nextValue: () -> Value) {
         if let next = nextValue() {
             value = next
         }
