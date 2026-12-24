@@ -169,6 +169,20 @@ jobs:
           if [ -z "$NOTES" ]; then
             NOTES=$(gh api "repos/$REPO/commits/$SHA" --jq .commit.message)
           fi
+          # 前回成功ビルド以降のコミット説明を全部集める。
+          # 失敗ビルド分の変更も今回のソースに入っているため、
+          # 先頭コミットだけだと説明から漏れる
+          PREV_SHA=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?status=success&per_page=30" \
+            --jq "[.workflow_runs[] | select(.head_sha != \"$SHA\")] | first | .head_sha // empty" \
+            2>/dev/null || true)
+          if [ -n "$PREV_SHA" ]; then
+            RANGE_NOTES=$(gh api "repos/$REPO/compare/$PREV_SHA...$SHA" \
+              --jq '[.commits[].commit.message] | join("\n\n")' \
+              2>/dev/null || true)
+            if [ -n "$RANGE_NOTES" ]; then
+              NOTES="$RANGE_NOTES"
+            fi
+          fi
           export NOTES
           python3 - <<'PY'
           import json, os, re
