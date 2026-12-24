@@ -249,7 +249,7 @@ jobs:
               "localizedDescription": notes,
               "downloadURL": download_url,
               "size": size,
-              "minOSVersion": "17.0",
+              "minOSVersion": "18.0",
           })
           # 旧AltStore形式の併記フィールドも揃える
           app.update({
