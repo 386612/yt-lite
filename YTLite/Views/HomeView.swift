@@ -192,7 +192,8 @@ struct HomeView: View {
                     Color.clear.frame(height: 1).id("home-top")
                     ForEach(videos) { video in
                         VideoCardView(video: video,
-                                      onVideoTap: { session.open(video) }) { channelID in
+                                      onVideoTap: { session.open(video) },
+                                      onLiveVideoTap: { session.open($0) }) { channelID in
                             path.append(.channel(channelID))
                         }
                         .onAppear {

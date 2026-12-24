@@ -29,6 +29,7 @@ struct VideoCardView: View {
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     private var compact: Bool { feedDensity == "compact" }
     var onVideoTap: (() -> Void)? = nil
+    var onLiveVideoTap: ((VideoItem) -> Void)? = nil
     var onChannelTap: ((String) -> Void)? = nil
     // ストア全体を購読すると1件届くたび全カードが再描画されるため、
     // 自分の分だけを個別に待って @State に持つ
@@ -39,9 +40,11 @@ struct VideoCardView: View {
     @State private var showSaveSheet = false
 
     init(video: VideoItem, onVideoTap: (() -> Void)? = nil,
+         onLiveVideoTap: ((VideoItem) -> Void)? = nil,
          onChannelTap: ((String) -> Void)? = nil) {
         self.video = video
         self.onVideoTap = onVideoTap
+        self.onLiveVideoTap = onLiveVideoTap
         self.onChannelTap = onChannelTap
         _dearrowTitle = State(initialValue: DeArrowStore.shared.title(for: video.id))
         _dearrowThumbnail = State(
@@ -74,6 +77,10 @@ struct VideoCardView: View {
                 .presentationDragIndicator(.visible)
         }
         .task(id: video.id) {
+            if video.isLive {
+                LiveChannelStore.shared.markLive(
+                    video.channelID, video: video)
+            }
             async let dearrowEntry = DeArrowStore.shared.entry(for: video.id)
             // アバターもIDも揃っているカードは解決取得をしない
             if avatarURL == nil || !ITParse.isValidChannelID(resolvedChannelID),
@@ -136,8 +143,16 @@ struct VideoCardView: View {
     private var infoRow: some View {
         HStack(alignment: .top, spacing: 12) {
             Button {
-                // 不正なIDで遷移すると400になるため、有効な場合のみ
-                if ITParse.isValidChannelID(resolvedChannelID) {
+                // 赤縁（ライブ中）は公式同様ライブ配信へ直接。
+                // それ以外はチャンネルページへ
+                if let live = LiveChannelStore.shared
+                    .liveVideos[resolvedChannelID],
+                   let onLiveVideoTap {
+                    onLiveVideoTap(live)
+                } else if video.isLive {
+                    onVideoTap?()
+                } else if ITParse.isValidChannelID(
+                    resolvedChannelID) {
                     onChannelTap?(resolvedChannelID)
                 }
             } label: {
@@ -145,11 +160,12 @@ struct VideoCardView: View {
                     url: avatarURL,
                     size: compact ? 28 : 36,
                     initial: video.channelTitle,
-                    isLive: video.isLive
+                    isLive: video.isLive,
+                    channelID: resolvedChannelID
                 )
             }
             .buttonStyle(.plain)
-            .disabled(onChannelTap == nil)
+            .disabled(onChannelTap == nil && onLiveVideoTap == nil)
 
             Button {
                 recordThumbnailFrame()

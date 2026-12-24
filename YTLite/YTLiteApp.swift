@@ -84,8 +84,6 @@ struct YTLiteApp: App {
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    @AppStorage(Settings.officialLiquidGlassKey)
-    private var officialLiquidGlass = false
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
     @AppStorage(Settings.appLanguageKey) private var appLanguage = "ja"
@@ -97,8 +95,7 @@ struct YTLiteApp: App {
     /// バーにならないため0
     private var customTabBarBottomInset: CGFloat {
         #if compiler(>=6.2)
-        if liquidGlass, officialLiquidGlass,
-           #available(iOS 26.0, *) {
+        if liquidGlass, #available(iOS 26.0, *) {
             return 54
         }
         #endif
@@ -109,8 +106,6 @@ struct YTLiteApp: App {
         WindowGroup {
             RootView()
                 .environment(\.ytLiquidGlass, liquidGlass)
-                .environment(\.ytOfficialLiquidGlass,
-                             liquidGlass && officialLiquidGlass)
                 .environment(\.ytCustomTabBarBottomInset,
                              customTabBarBottomInset)
                 .environment(\.ytLiquidGlassTransparency,

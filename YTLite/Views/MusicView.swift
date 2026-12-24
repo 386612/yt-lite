@@ -703,7 +703,6 @@ private struct MusicViewContent: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
-    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
@@ -1561,8 +1560,7 @@ private struct MusicViewContent: View {
         // iOS 17（.all）はシステムバーではなく従来型バー
         if isAllPart { return false }
         #if compiler(>=6.2)
-        if (!liquidGlass || officialGlass),
-           #available(iOS 26.0, *) {
+        if #available(iOS 26.0, *) {
             return false
         }
         #endif
@@ -1577,7 +1575,7 @@ private struct MusicViewContent: View {
     private var tabBarFootprint: CGFloat {
         if useFloatingTabBar { return 44 }
         #if compiler(>=6.2)
-        if officialGlass, #available(iOS 26.0, *) {
+        if liquidGlass, #available(iOS 26.0, *) {
             return 54
         }
         #endif
@@ -3647,7 +3645,7 @@ private struct MusicViewContent: View {
                         if showLyrics {
                             // 白い角丸からアイコン形をくり抜く
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(.ultraThinMaterial)
+                                .fill(Color.white)
                                 .frame(width: 32, height: 32)
                                 .overlay {
                                     Image(systemName: "quote.bubble")
@@ -5933,11 +5931,11 @@ private struct SkipTrianglesView: View {
 
     var body: some View {
         ZStack {
-            triangle(offset: -direction * 33 + direction * 22 * phase,
+            triangle(offset: -direction * 27 + direction * 18 * phase,
                      opacity: max(0, (phase - 0.33) / 0.67))
-            triangle(offset: -direction * 11 + direction * 22 * phase,
+            triangle(offset: -direction * 9 + direction * 18 * phase,
                      opacity: 1)
-            triangle(offset: direction * 11 + direction * 22 * phase,
+            triangle(offset: direction * 9 + direction * 18 * phase,
                      opacity: 1 - min(phase * 4, 1))
         }
         .frame(width: 56, height: 36)
@@ -6016,8 +6014,12 @@ private struct MusicSeekBar: View {
                                height: scrubbing != nil ? 12 : 7)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .animation(.easeOut(duration: 0.15),
+                .animation(.spring(response: 0.35,
+                                   dampingFraction: 0.85),
                            value: scrubbing != nil)
+                .animation(scrubbing == nil
+                           ? .linear(duration: 0.25) : nil,
+                           value: fraction)
                 .contentShape(Rectangle())
                 // simultaneous: 親の下プル（閉じる）と方向で分ける。
                 // 横判定ならシーク、縦判定ならプル側が動く
@@ -6350,6 +6352,16 @@ private struct SyncedLyricsView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
+            }
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.08),
+                        .init(color: .black, location: 0.92),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8)

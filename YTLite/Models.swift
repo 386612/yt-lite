@@ -278,14 +278,6 @@ enum Settings {
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
 
-    /// 公式風Liquid Glass（trueの時はliquidGlassKeyもtrueとして
-    /// 扱い、デザイン選択肢は「Liquid Glass／公式風Liquid Glass／
-    /// 既存」の3つ。公式タブバー画像に寄せて、自前タブバーを
-    /// 黒く濃い浮遊カプセルにし、自前ガラス面のtintも揃える。
-    /// 透明感ピッカーは通常のLiquid Glassだけに効く）
-    static let officialLiquidGlassKey =
-        "ytlite.officialLiquidGlass"
-
     /// Liquid Glassの透明感（"standard"=regular＋黒0.3 tint、
     /// "black015"=黒0.15、"black01"=黒0.1、"none"=regularで
     /// tintなし、"clear"=clear。デフォルトは従来のstandard。

@@ -197,7 +197,8 @@ struct ChannelView: View {
                 .padding(.horizontal, 12)
 
             HStack(alignment: .top, spacing: 14) {
-                AvatarView(url: channel.avatarURL, size: 72)
+                AvatarView(url: channel.avatarURL, size: 72,
+                           channelID: channel.id)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(channel.title)
@@ -396,8 +397,10 @@ struct ChannelView: View {
             } else {
                 LazyVStack(spacing: 6) {
                     ForEach(videos) { video in
-                        VideoCardView(video: video,
-                                      onVideoTap: { session.open(video) })
+                        VideoCardView(
+                            video: video,
+                            onVideoTap: { session.open(video) },
+                            onLiveVideoTap: { session.open($0) })
                             .onAppear {
                                 if video.id == videos.last?.id {
                                     Task { await loadMore() }

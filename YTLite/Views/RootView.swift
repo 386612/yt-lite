@@ -35,8 +35,6 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    @AppStorage(Settings.officialLiquidGlassKey)
-    private var officialLiquidGlass = false
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -58,12 +56,11 @@ struct RootView: View {
     @State private var lastCustomTabTapIndex = -1
     @State private var lastCustomTabTapAt = Date.distantPast
 
-    /// 公式風Liquid Glassが実際に使えるか（iOS 26のみ。
-    /// 旧iOSでは通常のLiquid Glassフォールバックになる）
+    /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
+    /// iOS 26のみ。タブバー以外は通常のLiquid Glass）
     private var useOfficialTabBar: Bool {
         #if compiler(>=6.2)
-        if liquidGlass, officialLiquidGlass,
-           #available(iOS 26.0, *) {
+        if liquidGlass, #available(iOS 26.0, *) {
             return true
         }
         #endif

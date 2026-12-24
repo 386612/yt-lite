@@ -438,7 +438,8 @@ struct SubscriptionsView: View {
                     let tailIDs = Set(filtered.suffix(5).map(\.id))
                     ForEach(filtered) { video in
                         VideoCardView(video: video,
-                                      onVideoTap: { session.open(video) }) { channelID in
+                                      onVideoTap: { session.open(video) },
+                                      onLiveVideoTap: { session.open($0) }) { channelID in
                             path.append(.channel(channelID))
                         }
                         .onAppear {
@@ -849,6 +850,12 @@ struct SubscriptionsView: View {
         // 失敗したチャンネルは既存分を上書きしない
         for (channelID, live) in collected {
             channelLiveVideos[channelID] = live
+            if live.isEmpty {
+                LiveChannelStore.shared.markNotLive(channelID)
+            } else {
+                LiveChannelStore.shared.markLive(
+                    channelID, video: live.first)
+            }
         }
         liveSweepAt = Date()
     }
@@ -888,6 +895,13 @@ struct SubscriptionsView: View {
         }
         channelLiveVideos[channelID] = (livePage?.videos ?? [])
             .filter(\.isLive)
+        if channelLiveVideos[channelID]?.isEmpty == false {
+            LiveChannelStore.shared.markLive(
+                channelID,
+                video: channelLiveVideos[channelID]?.first)
+        } else if livePage != nil {
+            LiveChannelStore.shared.markNotLive(channelID)
+        }
         trimChannelCache(keeping: channelID)
     }
 
@@ -2275,33 +2289,16 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    @AppStorage(Settings.officialLiquidGlassKey)
-    private var officialLiquidGlass = false
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
 
-    /// デザイン選択肢。保存は従来のliquidGlass Bool＋
-    /// 公式風フラグの組み合わせで、既存ユーザーの設定を
-    /// そのまま引き継ぐ
+    /// デザイン選択肢はLiquid Glass／既存の2つ。
+    /// Liquid Glass時はタブバーだけ公式風の自前浮遊
+    /// カプセルになり、他は通常のLiquid Glass
     private var designSelection: Binding<String> {
         Binding(
-            get: {
-                if !liquidGlass { return "classic" }
-                return officialLiquidGlass ? "official" : "liquid"
-            },
-            set: { value in
-                switch value {
-                case "official":
-                    liquidGlass = true
-                    officialLiquidGlass = true
-                case "classic":
-                    liquidGlass = false
-                    officialLiquidGlass = false
-                default:
-                    liquidGlass = true
-                    officialLiquidGlass = false
-                }
-            })
+            get: { liquidGlass ? "liquid" : "classic" },
+            set: { liquidGlass = $0 != "classic" })
     }
     @AppStorage(Settings.logoTextKey) private var logoText = ""
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
@@ -2538,8 +2535,6 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
         .animation(.easeInOut(duration: 0.2), value: liquidGlass)
-        .animation(.easeInOut(duration: 0.2),
-                   value: officialLiquidGlass)
         .scrollContentBackground(.hidden)
         .background(YTColor.background)
         .tint(YTColor.blue)
@@ -2773,6 +2768,7 @@ struct SettingsSheetView: View {
             } footer: {
                 Text(verbatim: L("初期値と違う項目だけをコピーします。"))
             }
+            if liquidGlass {
             Section {
                 OfficialTabBarValueRow(
                     title: L("黒tint濃さ"),
@@ -2829,7 +2825,7 @@ struct SettingsSheetView: View {
             } header: {
                 Text(verbatim: L("公式風タブバー（ダーク）"))
             } footer: {
-                Text(verbatim: L("公式風Liquid Glassのタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
+                Text(verbatim: L("Liquid Glass時のタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
             }
             Section {
                 OfficialTabBarValueRow(
@@ -2913,6 +2909,7 @@ struct SettingsSheetView: View {
                     range: 0...1, step: 0.01)
             } header: {
                 Text(verbatim: L("公式風タブバー（共通）"))
+            }
             }
             Section {
                 OfficialTabBarValueRow(
@@ -3006,9 +3003,11 @@ struct SettingsSheetView: View {
                 Text(verbatim: L("中心X・中心Yはマイページ先頭からの位置（pt）。初期値はアカウントアイコンの中心。"))
             }
             Section {
-                Button(L("公式風タブバーを初期値に戻す"),
-                       role: .destructive) {
-                    resetOfficialTabBarValues()
+                if liquidGlass {
+                    Button(L("公式風タブバーを初期値に戻す"),
+                           role: .destructive) {
+                        resetOfficialTabBarValues()
+                    }
                 }
                 Button(L("マイページグラデーションを初期値に戻す"),
                        role: .destructive) {
@@ -3439,13 +3438,9 @@ struct SettingsSheetView: View {
                 }
                 Picker(LK("デザイン"), selection: designSelection) {
                     Text("Liquid Glass").tag("liquid")
-                    Text(verbatim: L("公式風Liquid Glass"))
-                        .tag("official")
                     Text(verbatim: L("既存")).tag("classic")
                 }
-                // 透明感は通常Liquid Glassだけ。公式風は公式
-                // タブバー寄りの濃さに固定して質感を揃える
-                if liquidGlass, !officialLiquidGlass {
+                if liquidGlass {
                     Picker(LK("Liquid Glass透明感"),
                            selection: $liquidGlassTransparency) {
                         Text(verbatim: L("標準（黒0.3）")).tag("standard")

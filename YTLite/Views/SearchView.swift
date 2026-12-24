@@ -240,6 +240,10 @@ struct SearchView: View {
                                           onVideoTap: {
                                               close()
                                               session.open(video)
+                                          },
+                                          onLiveVideoTap: {
+                                              close()
+                                              session.open($0)
                                           }) { channelID in
                                 close()
                                 path.append(.channel(channelID))

@@ -165,20 +165,6 @@ extension EnvironmentValues {
     }
 }
 
-/// 公式風Liquid Glassかどうか。trueの時は透明感設定より
-/// 公式タブバー画像寄りの濃いtintを優先し、自前ガラス面の
-/// 質感をタブバーと揃える
-private struct YTOfficialLiquidGlassKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var ytOfficialLiquidGlass: Bool {
-        get { self[YTOfficialLiquidGlassKey.self] }
-        set { self[YTOfficialLiquidGlassKey.self] = newValue }
-    }
-}
-
 /// 公式風タブバー（自前浮遊カプセル）の占有高さ。
 /// スクロール末尾がバーの後ろに隠れないよう、各画面が
 /// 末尾余白へ足す。通常／既存デザインでは0
@@ -198,7 +184,6 @@ extension EnvironmentValues {
 /// regular＋黒0.3 tintに戻す
 @available(iOS 26.0, *)
 private func ytGlass(transparency: String,
-                     official: Bool = false,
                      dark: Bool = true,
                      interactive: Bool = false,
                      officialTabBar: Bool = false,
@@ -218,14 +203,6 @@ private func ytGlass(transparency: String,
                        officialTabBarTintOpacity)
                  : Color.white.opacity(
                        officialTabBarTintOpacity))
-        return interactive ? glass.interactive() : glass
-    }
-    // 公式風は透明感設定を使わず、公式タブバー画像のように
-    // 背景がうっすら透ける濃い面にする。ライトでは白寄り
-    if official {
-        let glass = Glass.regular.tint(
-            dark ? Color.black.opacity(0.62)
-                 : Color.white.opacity(0.62))
         return interactive ? glass.interactive() : glass
     }
     let glass: Glass
@@ -457,7 +434,6 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
-    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
@@ -469,7 +445,6 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
                     .frame(width: size, height: size)
                     .glassEffect(
                         ytGlass(transparency: transparency,
-                                official: officialGlass,
                                 dark: colorScheme == .dark,
                                 interactive: true),
                         in: Circle())
@@ -516,7 +491,6 @@ private struct YTGlassCircleModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
-    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
@@ -525,7 +499,6 @@ private struct YTGlassCircleModifier: ViewModifier {
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
                 ytGlass(transparency: transparency,
-                        official: officialGlass,
                         dark: colorScheme == .dark,
                         interactive: interactive),
                 in: Circle())
@@ -547,7 +520,6 @@ private struct YTGlassCapsuleModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
-    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
@@ -556,7 +528,6 @@ private struct YTGlassCapsuleModifier: ViewModifier {
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
                 ytGlass(transparency: transparency,
-                        official: officialGlass,
                         dark: colorScheme == .dark,
                         interactive: interactive,
                         officialTabBar: officialTabBar,
@@ -578,7 +549,6 @@ private struct YTGlassRoundedModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
-    @Environment(\.ytOfficialLiquidGlass) private var officialGlass
     @Environment(\.colorScheme) private var colorScheme
 
     @ViewBuilder
@@ -587,7 +557,6 @@ private struct YTGlassRoundedModifier: ViewModifier {
         if liquidGlass, #available(iOS 26.0, *) {
             content.glassEffect(
                 ytGlass(transparency: transparency,
-                        official: officialGlass,
                         dark: colorScheme == .dark),
                 in: RoundedRectangle(cornerRadius: radius))
         } else {
@@ -658,12 +627,39 @@ struct YTHideSystemTabBar: ViewModifier {
 }
 
 /// 円形アバター（読み込み中はグレー円）
+/// ライブ中と分かったチャンネルIDの共有記録。公式同様、
+/// 赤縁は動画単位ではなくチャンネル単位で付けるため、
+/// どこかでライブ中と分かったら他画面のカードにも反映する
+final class LiveChannelStore: ObservableObject {
+    static let shared = LiveChannelStore()
+    @Published private(set) var liveChannelIDs: Set<String> = []
+    /// チャンネルID→ライブ配信の動画（赤縁タップで開く用）
+    private(set) var liveVideos: [String: VideoItem] = [:]
+
+    func markLive(_ channelID: String,
+                  video: VideoItem? = nil) {
+        guard !channelID.isEmpty else { return }
+        if let video { liveVideos[channelID] = video }
+        if !liveChannelIDs.contains(channelID) {
+            liveChannelIDs.insert(channelID)
+        }
+    }
+
+    func markNotLive(_ channelID: String) {
+        liveChannelIDs.remove(channelID)
+        liveVideos.removeValue(forKey: channelID)
+    }
+}
+
 struct AvatarView: View {
     let url: URL?
     var size: CGFloat = 36
     var initial: String? = nil
     /// ライブ中は公式同様、アイコンの少し外側に赤い縁を付ける
     var isLive: Bool = false
+    /// チャンネル単位のライブ判定用（分かっている場合）
+    var channelID: String = ""
+    @ObservedObject private var liveStore = LiveChannelStore.shared
 
     private var maxPixelSize: Int { size > 64 ? 256 : 128 }
 
@@ -694,10 +690,24 @@ struct AvatarView: View {
         .clipShape(Circle())
         // レイアウトをずらさないよう、縁は枠の外側へ重ねるだけにする
         .overlay {
-            if isLive {
+            if isLive || liveStore.liveChannelIDs.contains(channelID) {
                 Circle()
                     .stroke(Color.red, lineWidth: max(2, size * 0.055))
                     .frame(width: size + 6, height: size + 6)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if isLive || liveStore.liveChannelIDs.contains(channelID) {
+                Text(verbatim: L("ライブ"))
+                    .font(.system(size: max(7, size * 0.22),
+                                  weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 3)
+                    .background(Color.red)
+                    .cornerRadius(2)
+                    .offset(y: size * 0.08)
             }
         }
     }

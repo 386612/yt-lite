@@ -267,7 +267,8 @@ struct VideoView: View {
                             Color.clear.frame(height: 4)
                             ForEach(upNext) { next in
                                 VideoCardView(video: next,
-                                              onVideoTap: { session.open(next) }) { channelID in
+                                              onVideoTap: { session.open(next) },
+                                              onLiveVideoTap: { session.open($0) }) { channelID in
                                     path.append(.channel(channelID))
                                 }
                                 .padding(.top, 6)
@@ -568,13 +569,21 @@ struct VideoView: View {
     private var channelRow: some View {
         HStack(spacing: 10) {
             Button {
-                if ITParse.isValidChannelID(current.channelID) {
+                // ライブ中は公式同様そのままライブへ切り替える
+                if let live = LiveChannelStore.shared
+                    .liveVideos[current.channelID],
+                   live.id != current.id {
+                    session.open(live)
+                } else if ITParse.isValidChannelID(
+                    current.channelID) {
                     path.append(.channel(current.channelID))
                 }
             } label: {
                 HStack(spacing: 10) {
                     AvatarView(url: channel?.avatarURL ?? current.channelAvatarURL,
-                               size: 36)
+                               size: 36,
+                               isLive: current.isLive,
+                               channelID: current.channelID)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(current.channelTitle)
                             .font(.subheadline.bold())
