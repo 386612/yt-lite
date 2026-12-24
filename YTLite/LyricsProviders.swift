@@ -494,11 +494,12 @@ extension MusicAPI {
         return decodeHTMLEntities(text)
     }
 
-    /// TTML（Apple Music形式）の行単位パース。単語時刻は
-    /// 表示側の文字追従推定に任せ、行の開始時刻と本文だけ使う
+    /// TTML（Apple Music形式）のパース。spanのbegin/endが
+    /// あれば単語時刻として拾う
     static func parseTTML(_ ttml: String) -> [SyncedLyricLine] {
         guard let regex = try? NSRegularExpression(
-            pattern: "<p\\s[^>]*?begin=\"([^\"]+)\"[^>]*>(.*?)</p>",
+            pattern: "<p\\b[^>]*?\\bbegin=[\"']([^\"']+)[\"']"
+                + "[^>]*>(.*?)</p>",
             options: [.dotMatchesLineSeparators])
         else { return [] }
         let ns = ttml as NSString
@@ -509,13 +510,45 @@ extension MusicAPI {
             guard let time = parseTTMLTime(
                 ns.substring(with: match.range(at: 1)))
             else { continue }
-            let body = stripHTMLTags(
-                ns.substring(with: match.range(at: 2)))
+            let rawBody = ns.substring(with: match.range(at: 2))
+            let body = stripHTMLTags(rawBody)
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
+            var words: [SyncedLyricWord] = []
+            if let spanRegex = try? NSRegularExpression(
+                pattern: "<span\\b[^>]*?\\bbegin=[\"']"
+                    + "([^\"']+)[\"'][^>]*?"
+                    + "(?:\\bend=[\"']([^\"']+)[\"'])?[^>]*>"
+                    + "(.*?)</span>",
+                options: [.dotMatchesLineSeparators]) {
+                let bodyNS = rawBody as NSString
+                for span in spanRegex.matches(
+                    in: rawBody,
+                    range: NSRange(location: 0,
+                                   length: bodyNS.length)) {
+                    guard let begin = parseTTMLTime(
+                        bodyNS.substring(
+                            with: span.range(at: 1)))
+                    else { continue }
+                    let end = span.range(at: 2).location
+                        != NSNotFound
+                        ? parseTTMLTime(bodyNS.substring(
+                            with: span.range(at: 2)))
+                        : nil
+                    let text = stripHTMLTags(
+                        bodyNS.substring(with: span.range(at: 3)))
+                    if !text.isEmpty {
+                        words.append(SyncedLyricWord(
+                            time: begin,
+                            end: end ?? begin + 0.4,
+                            text: text))
+                    }
+                }
+            }
             lines.append(SyncedLyricLine(id: lines.count,
-                                         time: time, text: body))
+                                         time: time, text: body,
+                                         words: words))
         }
         return lines
     }
@@ -538,10 +571,9 @@ extension MusicAPI {
         let trimmed = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.contains("<tt") || trimmed.contains("<p ") {
-            if let result = syncedLyricsResult(parseTTML(trimmed),
-                                               footer: footer) {
-                return result
-            }
+            // TTMLをプレーン本文として表示しない
+            return syncedLyricsResult(parseTTML(trimmed),
+                                      footer: footer)
         }
         if let result = syncedLyricsResult(parseLRC(trimmed),
                                            footer: footer) {
@@ -825,9 +857,25 @@ extension MusicAPI {
                     time = Self.lyricsTimeValue(first, query: query)
                 }
                 guard let time else { continue }
+                var words: [SyncedLyricWord] = []
+                for syllable in syllables {
+                    guard let wordTime = Self.lyricsTimeValue(
+                            syllable, query: query),
+                          let wordText =
+                            syllable["text"] as? String,
+                          !wordText.isEmpty else { continue }
+                    words.append(SyncedLyricWord(
+                        time: wordTime, end: wordTime + 0.4,
+                        text: wordText))
+                }
+                for index in words.indices
+                where index + 1 < words.count {
+                    words[index].end = words[index + 1].time
+                }
                 lines.append(SyncedLyricLine(id: lines.count,
                                              time: time,
-                                             text: text))
+                                             text: text,
+                                             words: words))
             }
             if let result = Self.syncedLyricsResult(
                 lines, footer: L("同期歌詞: LyricsPlus")) {

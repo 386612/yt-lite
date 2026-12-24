@@ -196,6 +196,7 @@ final class MusicChromeState: ObservableObject {
     /// 更新しないため）。表示には使わないので購読対象外
     var settingsLoginScope: String?
     @Published var showQueue: Bool = false
+    @Published var showWaveformSettings: Bool = false
     @Published var saveTarget: VideoItem?
     @Published var toast: String?
     @Published var sleepMinutes: Int = 0
@@ -933,6 +934,10 @@ private struct MusicViewContent: View {
         get { state.chrome.showQueue }
         nonmutating set { state.chrome.showQueue = newValue }
     }
+    private var showWaveformSettings: Bool {
+        get { state.chrome.showWaveformSettings }
+        nonmutating set { state.chrome.showWaveformSettings = newValue }
+    }
     private var saveTarget: VideoItem? {
         get { state.chrome.saveTarget }
         nonmutating set { state.chrome.saveTarget = newValue }
@@ -1358,6 +1363,11 @@ private struct MusicViewContent: View {
         .sheet(isPresented: Binding(
             get: { showQueue },
             set: { showQueue = $0 })) { queueView }
+        .sheet(isPresented: Binding(
+            get: { showWaveformSettings },
+            set: { showWaveformSettings = $0 })) {
+            waveformSettingsView
+        }
         .sheet(isPresented: Binding(
             get: { showLyricsProviderPicker },
             set: { showLyricsProviderPicker = $0 }),
@@ -4104,91 +4114,7 @@ private struct MusicViewContent: View {
     /// 棒／膜の時のアートワークのオン／オフ、棒／膜の
     /// レインボーをすぐ変えられる
     private var waveformChip: some View {
-        Menu {
-            ForEach(MusicWaveformStyle.allCases, id: \.self) { style in
-                Button {
-                    setWaveformStyle(style)
-                } label: {
-                    if waveformStyle == style {
-                        Label(style.label, systemImage: "checkmark")
-                    } else {
-                        Text(style.label)
-                    }
-                }
-            }
-            Divider()
-            Toggle(LK("アートワーク"), isOn: Binding(
-                get: { waveformArtworkOn },
-                set: { setWaveformArtworkOn($0) }))
-            Menu(L("アートワーク位置")) {
-                ForEach(WaveformArtworkPosition.allCases,
-                        id: \.self) { position in
-                    Button {
-                        setArtworkPosition(position)
-                    } label: {
-                        if artworkPosition == position {
-                            Label(position.label,
-                                  systemImage: "checkmark")
-                        } else {
-                            Text(position.label)
-                        }
-                    }
-                }
-            }
-            Toggle(LK("棒レインボー"), isOn: Binding(
-                get: { waveformRainbowOn },
-                set: { setWaveformRainbowOn($0) }))
-            Toggle(LK("膜レインボー"), isOn: Binding(
-                get: { membraneRainbowOn },
-                set: { setMembraneRainbowOn($0) }))
-            Divider()
-            // 膜の負荷設定。下げるほど軽くなる
-            Menu(L("膜の粒子数")) {
-                ForEach(MembraneParticleLevel.allCases,
-                        id: \.self) { level in
-                    Button {
-                        setMembraneParticles(level)
-                    } label: {
-                        if membraneParticles == level {
-                            Label(level.label,
-                                  systemImage: "checkmark")
-                        } else {
-                            Text(level.label)
-                        }
-                    }
-                }
-            }
-            Menu(L("膜の解像度")) {
-                ForEach(MembraneResolutionLevel.allCases,
-                        id: \.self) { level in
-                    Button {
-                        setMembraneResolution(level)
-                    } label: {
-                        if membraneResolution == level {
-                            Label(level.label,
-                                  systemImage: "checkmark")
-                        } else {
-                            Text(level.label)
-                        }
-                    }
-                }
-            }
-            Menu(L("膜のfps")) {
-                ForEach(MembraneFPSLevel.allCases,
-                        id: \.self) { level in
-                    Button {
-                        setMembraneFPS(level)
-                    } label: {
-                        if membraneFPS == level {
-                            Label(level.label,
-                                  systemImage: "checkmark")
-                        } else {
-                            Text(level.label)
-                        }
-                    }
-                }
-            }
-        } label: {
+        Button { showWaveformSettings = true } label: {
             HStack(spacing: 3) {
                 Image(systemName: "waveform")
                     .font(.system(size: 10, weight: .semibold))
@@ -4205,7 +4131,87 @@ private struct MusicViewContent: View {
             .clipShape(Capsule())
             .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel(LK("波形表示を変更"))
+    }
+
+    private var waveformSettingsView: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    ForEach(MusicWaveformStyle.allCases,
+                            id: \.self) { style in
+                        Button { setWaveformStyle(style) } label: {
+                            HStack {
+                                Text(style.label)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                if waveformStyle == style {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(YTColor.red)
+                                }
+                            }
+                        }
+                    }
+                }
+                Section {
+                    Toggle(LK("アートワーク"), isOn: Binding(
+                        get: { waveformArtworkOn },
+                        set: { setWaveformArtworkOn($0) }))
+                    Picker(L("アートワーク位置"), selection: Binding(
+                        get: { artworkPosition },
+                        set: { setArtworkPosition($0) })) {
+                        ForEach(WaveformArtworkPosition.allCases,
+                                id: \.self) { position in
+                            Text(position.label).tag(position)
+                        }
+                    }
+                    Toggle(LK("棒レインボー"), isOn: Binding(
+                        get: { waveformRainbowOn },
+                        set: { setWaveformRainbowOn($0) }))
+                    Toggle(LK("膜レインボー"), isOn: Binding(
+                        get: { membraneRainbowOn },
+                        set: { setMembraneRainbowOn($0) }))
+                }
+                Section {
+                    Picker(L("膜の粒子数"), selection: Binding(
+                        get: { membraneParticles },
+                        set: { setMembraneParticles($0) })) {
+                        ForEach(MembraneParticleLevel.allCases,
+                                id: \.self) { level in
+                            Text(level.label).tag(level)
+                        }
+                    }
+                    Picker(L("膜の解像度"), selection: Binding(
+                        get: { membraneResolution },
+                        set: { setMembraneResolution($0) })) {
+                        ForEach(MembraneResolutionLevel.allCases,
+                                id: \.self) { level in
+                            Text(level.label).tag(level)
+                        }
+                    }
+                    Picker(L("膜のfps"), selection: Binding(
+                        get: { membraneFPS },
+                        set: { setMembraneFPS($0) })) {
+                        ForEach(MembraneFPSLevel.allCases,
+                                id: \.self) { level in
+                            Text(level.label).tag(level)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(LK("波形"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("閉じる")) {
+                        showWaveformSettings = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private static let waveformStyleKey = "ytlite.musicWaveformStyle"
@@ -4334,11 +4340,11 @@ private struct MusicViewContent: View {
                             get: { lyricsWordSyncOn },
                             set: { setLyricsWordSyncOn($0) })) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: L("単語同期"))
+                                Text(verbatim: L("推定で単語同期"))
                                     .foregroundColor(.white)
                                 Text(lyricsWordSyncOn
-                                     ? L("文字ごとに色を進める")
-                                     : L("オフ：プレーン／行同期で表示"))
+                                     ? L("単語時刻が無い行は推定で色を進める")
+                                     : L("オフ：単語時刻がある行だけ文字追従"))
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
@@ -5936,7 +5942,7 @@ private struct SkipTrianglesView: View {
             triangle(offset: -direction * 9 + direction * 18 * phase,
                      opacity: 1)
             triangle(offset: direction * 9 + direction * 18 * phase,
-                     opacity: 1 - min(phase * 4, 1))
+                     opacity: 1 - min(phase * 8, 1))
         }
         .frame(width: 56, height: 36)
         .onChange(of: trigger) {
@@ -6017,8 +6023,8 @@ private struct MusicSeekBar: View {
                 .animation(.spring(response: 0.35,
                                    dampingFraction: 0.85),
                            value: scrubbing != nil)
-                .animation(scrubbing == nil
-                           ? .linear(duration: 0.25) : nil,
+                .animation(.linear(duration: scrubbing == nil
+                                   ? 0.25 : 0.08),
                            value: fraction)
                 .contentShape(Rectangle())
                 // simultaneous: 親の下プル（閉じる）と方向で分ける。
@@ -6247,10 +6253,18 @@ struct MusicItem: Identifiable, Hashable, Codable {
     }
 }
 
+struct SyncedLyricWord {
+    var time: Double
+    var end: Double
+    var text: String
+}
+
 struct SyncedLyricLine: Identifiable {
     var id: Int
     var time: Double
     var text: String
+    /// 提供先が単語／音節時刻を持つ場合だけ入る
+    var words: [SyncedLyricWord] = []
 }
 
 struct MusicLyrics {
@@ -6314,11 +6328,13 @@ private struct SyncedLyricsView: View {
                     ForEach(lines) { line in
                         let isCurrent = line.id == currentIndex
                         Group {
-                            if isCurrent, wordSyncOn,
+                            if isCurrent,
+                               wordSyncOn || !line.words.isEmpty,
                                !line.text.isEmpty {
                                 KaraokeLyricLineView(
                                     player: player,
                                     text: line.text,
+                                    words: line.words.map { SyncedLyricWord(time: $0.time - offset, end: $0.end - offset, text: $0.text) },
                                     start: line.time - offset,
                                     end: (line.id + 1 < lines.count
                                         ? lines[line.id + 1].time
@@ -6394,6 +6410,7 @@ private struct KaraokeLyricLineView: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
     let text: String
+    var words: [SyncedLyricWord] = []
     let start: Double
     let end: Double
     /// 文字と重みの累積は行ごとに一度だけ求める。
@@ -6408,10 +6425,12 @@ private struct KaraokeLyricLineView: View {
     @State private var anchorRate: Double = 1
 
     init(player: PlayerController, text: String,
+         words: [SyncedLyricWord] = [],
          start: Double, end: Double) {
         self.player = player
         _clock = ObservedObject(wrappedValue: player.clock)
         self.text = text
+        self.words = words
         self.start = start
         self.end = end
         let characters = Array(text)
@@ -6468,22 +6487,46 @@ private struct KaraokeLyricLineView: View {
             + date.timeIntervalSince(anchorWall) * anchorRate
     }
 
-    /// 空白・句読点は短く、通常の文字は1として重み付けする
+    /// 文字種で重み付けする。拗音・促音は短く、長音は
+    /// 長く、漢字は読みが複数音になりやすいので少し重く
     private static func weight(of character: Character) -> Double {
-        if character.isWhitespace { return 0.4 }
+        if character.isWhitespace { return 0.35 }
         if "。、！？!?.,…・「」『』（）()".contains(character) {
-            return 0.4
+            return 0.3
+        }
+        if "ぁぃぅぇぉゃゅょっァィゥェォャュョッ".contains(character) {
+            return 0.55
+        }
+        if character == "ー" { return 1.25 }
+        if character.unicodeScalars.contains(where: {
+            (0x4E00...0x9FFF).contains($0.value)
+        }) {
+            return 1.2
         }
         return 1
     }
 
     private func attributed(at now: Double) -> AttributedString {
+        // 提供先の単語時刻がある行は推定せずそのまま使う
+        if !words.isEmpty {
+            var result = AttributedString()
+            for word in words {
+                var part = AttributedString(word.text)
+                let span = max(word.end - word.time, 0.05)
+                let progress = min(
+                    max((now - word.time) / span, 0), 1)
+                part.foregroundColor = Color.white.opacity(
+                    0.45 + 0.55 * progress)
+                result += part
+            }
+            return result
+        }
         guard totalWeight > 0 else { return AttributedString(text) }
         // 次行まで間奏等で長く空く行は、文字数から見た上限で
         // 歌い終わらせる（無音区間を色が這い続けないように）。
         // 上限より短い行は次行開始までの実時間で割る
         let span = max(end - start, 0.1)
-        let duration = min(span, max(1.2, totalWeight * 0.4))
+        let duration = min(span, max(1.0, totalWeight * 0.34))
         let progress = min(max((now - start) / duration, 0), 1)
         let filled = progress * totalWeight
         // 色は「歌い終わり=白」「境界の1文字=進んだ分だけ濃く」
@@ -7071,7 +7114,7 @@ struct MusicAPI {
     /// LRC形式（[mm:ss.xx] 本文）をパースする。
     /// 1行に複数タイムスタンプがある形式にも対応
     static func parseLRC(_ text: String) -> [SyncedLyricLine] {
-        var entries: [(Double, String)] = []
+        var entries: [(Double, String, [SyncedLyricWord])] = []
         // [offset:+500]（ミリ秒、正で歌詞を早める）の全体ずらし
         var offset = 0.0
         for rawLine in text.components(separatedBy: "\n") {
@@ -7095,23 +7138,60 @@ struct MusicAPI {
                 rest = rest[rest.index(after: close)...]
             }
             guard !times.isEmpty else { continue }
-            // 拡張LRCの単語時刻タグ<mm:ss.xx>は表示から除く
-            var body = String(rest)
-            while let open = body.firstIndex(of: "<"),
-                  let close = body.firstIndex(of: ">"),
+            // 拡張LRCの単語時刻タグ<mm:ss.xx>を単語時刻として拾う
+            var body = ""
+            var words: [SyncedLyricWord] = []
+            var remaining = String(rest)
+            var pendingTime: Double? = times.first
+            while let open = remaining.firstIndex(of: "<"),
+                  let close = remaining.firstIndex(of: ">"),
                   open < close {
-                body.removeSubrange(open...close)
+                let chunk = String(remaining[..<open])
+                if let pendingTime, !chunk.isEmpty {
+                    words.append(SyncedLyricWord(
+                        time: pendingTime, end: pendingTime,
+                        text: chunk))
+                }
+                body += chunk
+                let tag = remaining[
+                    remaining.index(after: open)..<close]
+                let parts = tag.split(separator: ":")
+                if parts.count == 2,
+                   let minutes = Double(parts[0]),
+                   let seconds = Double(parts[1]) {
+                    pendingTime = minutes * 60 + seconds
+                }
+                remaining = String(
+                    remaining[remaining.index(after: close)...])
             }
+            if let pendingTime, !remaining.isEmpty {
+                words.append(SyncedLyricWord(
+                    time: pendingTime, end: pendingTime,
+                    text: remaining))
+            }
+            body += remaining
             body = body.trimmingCharacters(in: .whitespaces)
+            for index in words.indices {
+                words[index].end = index + 1 < words.count
+                    ? words[index + 1].time
+                    : words[index].time + 0.4
+            }
             for time in times {
-                entries.append((time, body))
+                entries.append((time, body, words))
             }
         }
         entries.sort { $0.0 < $1.0 }
         return entries.enumerated().map { index, entry in
-            SyncedLyricLine(id: index,
-                            time: max(entry.0 - offset, 0),
-                            text: entry.1)
+            SyncedLyricLine(
+                id: index,
+                time: max(entry.0 - offset, 0),
+                text: entry.1,
+                words: entry.2.map {
+                    SyncedLyricWord(
+                        time: max($0.time - offset, 0),
+                        end: max($0.end - offset, 0),
+                        text: $0.text)
+                })
         }
     }
 

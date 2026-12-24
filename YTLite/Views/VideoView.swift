@@ -437,6 +437,14 @@ struct VideoView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
+        .onAppear {
+            if session.liveChatOpenVideoID == video.id {
+                showLiveChatSheet = true
+            }
+        }
+        .onChange(of: showLiveChatSheet) { _, shown in
+            session.liveChatOpenVideoID = shown ? video.id : nil
+        }
         .task {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
@@ -888,8 +896,10 @@ struct VideoView: View {
 
     @ViewBuilder
     private var commentsBlock: some View {
-        if liveChatContinuation != nil, !liveChatIsReplay,
-           current.isLive || (comments.isEmpty && !commentsLoading) {
+        if !liveChatIsReplay,
+           current.isLive
+            || (liveChatContinuation != nil
+                && comments.isEmpty && !commentsLoading) {
             // ライブ中はコメント専用スペースが「ライブ」になり、
             // 押すとコメントと同じパネルでチャットが開く。
             // 開くまではチャットの取得もしない。
@@ -1179,11 +1189,14 @@ struct VideoView: View {
         commentsSortTokens = page.commentsSortTokens
         timedToken = page.commentsTimedContinuation
         createCommentParams = page.createCommentParams
-        liveChatContinuation = page.liveChatContinuation
-        liveChatTopContinuation = page.liveChatTopContinuation
-        liveChatAllContinuation = page.liveChatAllContinuation
-        liveChatStartsWithTop = page.liveChatStartsWithTop
-        liveChatIsReplay = page.liveChatIsReplay
+        // 応答にチャット情報が無い回でも、取得済みなら消さない
+        if page.liveChatContinuation != nil {
+            liveChatContinuation = page.liveChatContinuation
+            liveChatTopContinuation = page.liveChatTopContinuation
+            liveChatAllContinuation = page.liveChatAllContinuation
+            liveChatStartsWithTop = page.liveChatStartsWithTop
+            liveChatIsReplay = page.liveChatIsReplay
+        }
         chatReplayShown = false
         commentPager.page = 0
         commentPager.drag = 0

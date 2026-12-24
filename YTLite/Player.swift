@@ -3315,6 +3315,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// open() の呼び出し回数。動画ページ上の自前スタック（チャンネル等）が
     /// 動画選択を検知して自分を閉じるために使う
     @Published var openCounter = 0
+    /// ライブチャットを開いていた動画（ミニ復帰時に戻す）
+    var liveChatOpenVideoID: String?
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
@@ -3691,6 +3693,20 @@ final class PlaybackSession: NSObject, ObservableObject,
                 guard let self, self.presentedVideo?.id == video.id else { return }
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
                     self.pageDragProgress = 0
+                }
+            }
+            // 拡大アニメーションが途中で止まると下部一覧だけ
+            // 透明のまま残るため、完了後に進行度を確定させる
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.8) { [weak self] in
+                guard let self,
+                      self.presentedVideo?.id == video.id,
+                      !self.isMinimizing else { return }
+                if self.pageDragProgress != 0 {
+                    self.pageDragProgress = 0
+                }
+                if self.openProgress != 1 {
+                    self.openProgress = 1
                 }
             }
         } else if !fromMini, !wasPresented,

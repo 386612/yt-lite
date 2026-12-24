@@ -65,7 +65,8 @@ enum Format {
         }
         if let value = parseJapaneseCount(text),
            text.contains("視聴") || text.contains("回")
-            || text.hasSuffix("万") || text.hasSuffix("億") {
+            || text.contains("万") || text.contains("億")
+            || text.allSatisfy({ $0.isNumber || $0 == "," }) {
             return viewCountText(value)
         }
         return text

@@ -699,7 +699,7 @@ struct AvatarView: View {
         .overlay(alignment: .bottom) {
             if isLive || liveStore.liveChannelIDs.contains(channelID) {
                 Text(verbatim: L("ライブ"))
-                    .font(.system(size: max(7, size * 0.22),
+                    .font(.system(size: max(9, size * 0.3),
                                   weight: .bold))
                     .foregroundColor(.white)
                     .lineLimit(1)

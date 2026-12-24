@@ -1757,7 +1757,8 @@ enum ITParse {
         }
         let metaLine = splitParts.joined(separator: " ")
         let tileViewText = splitParts.first {
-            $0.contains("回視聴") || $0.contains("視聴中")
+            $0.contains("視聴") || $0.contains("回")
+                || $0.hasSuffix("万") || $0.hasSuffix("億")
         }
         let tilePublishedText = splitParts.first {
             $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
@@ -1804,13 +1805,23 @@ enum ITParse {
         for part in parts where part != title && !uniqueParts.contains(part) {
             uniqueParts.append(part)
         }
-        let viewText = uniqueParts.first { $0.contains("回視聴") || $0.contains("視聴中") }
-        let publishedText = uniqueParts.first {
+        // 部品が結合されている形式にも対応する
+        let splitParts = uniqueParts.flatMap {
+            $0.components(
+                separatedBy: CharacterSet(charactersIn: "•・"))
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        let viewText = splitParts.first {
+            $0.contains("視聴") || $0.contains("回")
+                || $0.hasSuffix("万") || $0.hasSuffix("億")
+        }
+        let publishedText = splitParts.first {
             $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
         }
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない
-        let channelTitle = uniqueParts.first {
+        let channelTitle = splitParts.first {
             $0 != viewText && $0 != publishedText && !isSeparatorOnly($0)
         } ?? ""
 
