@@ -154,6 +154,9 @@ final class MusicQueueState: ObservableObject {
     var queueSourceBrowseIDs: [String?] = []
     @Published var queueIndex: Int = 0
     @Published var shuffleOn: Bool = false
+    /// シャッフル前のキューの並び（オフで戻す用）
+    var queueBeforeShuffle: [VideoItem]?
+    var queueSourcesBeforeShuffle: [String?]?
     @Published var repeatMode: Int = 0
     @Published var likedIDs: Set<String> = []
 }
@@ -180,6 +183,8 @@ final class MusicNowPlayingState: ObservableObject {
     @Published var artworkAspects: [String: Double] = [:]
     @Published var artworkHighRes: Bool = false
     @Published var nowPlayingPullLocked: Bool?
+    @Published var skipPreviousTrigger: Int = 0
+    @Published var skipNextTrigger: Int = 0
 }
 
 /// シート・トースト・スリープタイマー等、オーバーレイ側の状態
@@ -3565,57 +3570,61 @@ private struct MusicViewContent: View {
             }
             .padding(.horizontal, 28)
 
-            MusicSeekBar(player: player,
+            MusicSeekBar(player: player, trackID: track.id,
                          fallbackDuration: track.durationSeconds
                              .map(Double.init) ?? 0)
+                // 曲切替時に前曲の位置で伸びないよう作り直す
+                .id(track.id)
                 .padding(.horizontal, 24)
                 .padding(.top, 18)
 
             HStack(spacing: 0) {
                 Button {
-                    shuffleOn.toggle()
+                    state.nowPlaying.skipPreviousTrigger += 1
+                    playPrevious()
                 } label: {
-                    Image(systemName: "shuffle")
-                        .foregroundColor(shuffleOn ? YTColor.red : .gray)
-                        .frame(maxWidth: .infinity)
-                }
-                .accessibilityLabel(L("シャッフル"))
-                Button { playPrevious() } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.title).foregroundColor(.white)
+                    SkipTrianglesView(
+                        direction: -1,
+                        trigger: state.nowPlaying
+                            .skipPreviousTrigger)
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("前の曲"))
                 Button {
                     player.togglePlayPause()
                 } label: {
-                    Image(systemName: player.isPlaying
-                          ? "pause.fill" : "play.fill")
-                        .font(.system(size: 54))
-                        .foregroundColor(.white)
-                        .frame(width: 68, height: 68)
+                    ZStack {
+                        Image(systemName: "play.fill")
+                            .opacity(player.isPlaying ? 0 : 1)
+                            .scaleEffect(player.isPlaying
+                                         ? 0.85 : 1)
+                        Image(systemName: "pause.fill")
+                            .opacity(player.isPlaying ? 1 : 0)
+                            .scaleEffect(player.isPlaying
+                                         ? 1 : 0.85)
+                    }
+                    .font(.system(size: 54))
+                    .foregroundColor(.white)
+                    .frame(width: 68, height: 68)
+                    .animation(.easeInOut(duration: 0.25),
+                               value: player.isPlaying)
                     .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(
                     L(player.isPlaying ? "一時停止" : "再生"))
-                Button { playNext(auto: false) } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.title).foregroundColor(.white)
+                Button {
+                    state.nowPlaying.skipNextTrigger += 1
+                    playNext(auto: false)
+                } label: {
+                    SkipTrianglesView(
+                        direction: 1,
+                        trigger: state.nowPlaying
+                            .skipNextTrigger)
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("次の曲"))
-                Button {
-                    repeatMode = (repeatMode + 1) % 3
-                } label: {
-                    Image(systemName: repeatMode == 2
-                          ? "repeat.1" : "repeat")
-                        .foregroundColor(repeatMode == 0
-                                         ? .gray : YTColor.red)
-                        .frame(maxWidth: .infinity)
-                }
-                .accessibilityLabel(L("リピート"))
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 24)
             .padding(.vertical, 22)
 
             if let error = player.errorMessage {
@@ -3625,7 +3634,7 @@ private struct MusicViewContent: View {
                     .padding(.horizontal, 24)
                     .padding(.bottom, 10)
             }
-            HStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
                 Button {
                     // アートワークレイヤーの挿入・取り外しを
                     // フェードで切り替える
@@ -3634,9 +3643,23 @@ private struct MusicViewContent: View {
                     }
                     if showLyrics { loadLyrics(track) }
                 } label: {
-                    Image(systemName: "quote.bubble")
-                        .foregroundColor(showLyrics ? YTColor.red : .gray)
-                        .frame(maxWidth: .infinity)
+                    ZStack {
+                        if showLyrics {
+                            // 白い角丸からアイコン形をくり抜く
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(.ultraThinMaterial)
+                                .frame(width: 32, height: 32)
+                                .overlay {
+                                    Image(systemName: "quote.bubble")
+                                        .blendMode(.destinationOut)
+                                }
+                                .compositingGroup()
+                        } else {
+                            Image(systemName: "quote.bubble")
+                                .foregroundColor(.gray)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 28)
                 }
                 .accessibilityLabel(L("歌詞"))
                 // AirPlay／出力先（イヤホン接続時は
@@ -3646,7 +3669,7 @@ private struct MusicViewContent: View {
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 28)
                 }
                 .accessibilityLabel(L("キュー"))
             }
@@ -4609,6 +4632,64 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// シャッフル切替でキューの残りをその場で並び替える。
+    /// 現在の曲より前は触らない。オフではシャッフル前の
+    /// 並び（プレイリストのデフォルト順）に戻す
+    private func toggleShuffleReorderingQueue() {
+        shuffleOn.toggle()
+        if !shuffleOn {
+            restoreQueueBeforeShuffle()
+            return
+        }
+        if state.queueState.queueBeforeShuffle == nil {
+            state.queueState.queueBeforeShuffle = queue
+            state.queueState.queueSourcesBeforeShuffle =
+                queueSourceBrowseIDs
+        }
+        guard queue.count > queueIndex + 2 else { return }
+        withAnimation(.easeInOut(duration: 0.3)) {
+            var indices = Array((queueIndex + 1)..<queue.count)
+            indices.shuffle()
+            let oldQueue = queue
+            let oldSources = queueSourceBrowseIDs
+            for (offset, sourceIndex) in indices.enumerated() {
+                queue[queueIndex + 1 + offset] =
+                    oldQueue[sourceIndex]
+                if oldSources.indices.contains(sourceIndex),
+                   queueSourceBrowseIDs.indices.contains(
+                       queueIndex + 1 + offset) {
+                    queueSourceBrowseIDs[
+                        queueIndex + 1 + offset] =
+                        oldSources[sourceIndex]
+                }
+            }
+        }
+    }
+
+    private func restoreQueueBeforeShuffle() {
+        guard let saved = state.queueState.queueBeforeShuffle,
+              saved.count == queue.count,
+              Set(saved.map(\.id)) == Set(queue.map(\.id))
+        else { return }
+        let currentID = queue.indices.contains(queueIndex)
+            ? queue[queueIndex].id : nil
+        withAnimation(.easeInOut(duration: 0.3)) {
+            queue = saved
+            if let sources =
+                state.queueState.queueSourcesBeforeShuffle,
+               sources.count == saved.count {
+                queueSourceBrowseIDs = sources
+            }
+            if let currentID,
+               let index = saved.firstIndex(
+                   where: { $0.id == currentID }) {
+                queueIndex = index
+            }
+        }
+        state.queueState.queueBeforeShuffle = nil
+        state.queueState.queueSourcesBeforeShuffle = nil
+    }
+
     private var queueView: some View {
         NavigationStack {
             List {
@@ -4654,12 +4735,34 @@ private struct MusicViewContent: View {
             .navigationTitle(LK("キュー"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        toggleShuffleReorderingQueue()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .foregroundColor(shuffleOn
+                                             ? YTColor.red : .gray)
+                    }
+                    .accessibilityLabel(L("シャッフル"))
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        repeatMode = (repeatMode + 1) % 3
+                    } label: {
+                        Image(systemName: repeatMode == 2
+                              ? "repeat.1" : "repeat")
+                            .foregroundColor(repeatMode == 0
+                                             ? .gray : YTColor.red)
+                    }
+                    .accessibilityLabel(L("リピート"))
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L("閉じる")) { showQueue = false }
                 }
             }
         }
         .preferredColorScheme(.dark)
+        .ytSheetBackground()
     }
 
     private func showToast(_ message: String) {
@@ -5803,7 +5906,7 @@ private struct MusicBarProgress: View {
             let ratio = player.duration > 0
                 ? min(max(clock.currentTime / player.duration, 0), 1) : 0
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.25))
+                Capsule().fill(.ultraThinMaterial)
                 Capsule().fill(YTColor.red)
                     .frame(width: geo.size.width * ratio)
             }
@@ -5821,19 +5924,66 @@ private struct MusicBarProgress: View {
 /// タップした位置・ドラッグした位置へそのままシークする
 /// （Music方式。動画ページの相対シークとは別）。
 /// 縦方向が勝ったドラッグは無視して下プルで閉じる側に任せる
+/// スキップボタン。二つの三角が進行方向へ流れ、端が
+/// 早く消えて内側から新しい三角が出てくる
+private struct SkipTrianglesView: View {
+    var direction: CGFloat
+    var trigger: Int
+    @State private var phase: CGFloat = 0
+
+    var body: some View {
+        ZStack {
+            triangle(offset: -direction * 33 + direction * 22 * phase,
+                     opacity: max(0, (phase - 0.33) / 0.67))
+            triangle(offset: -direction * 11 + direction * 22 * phase,
+                     opacity: 1)
+            triangle(offset: direction * 11 + direction * 22 * phase,
+                     opacity: 1 - min(phase * 4, 1))
+        }
+        .frame(width: 56, height: 36)
+        .onChange(of: trigger) {
+            phase = 0
+            withAnimation(.easeOut(duration: 0.45)) {
+                phase = 1
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 470_000_000)
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { phase = 0 }
+            }
+        }
+    }
+
+    private func triangle(offset: CGFloat,
+                          opacity: CGFloat) -> some View {
+        Image(systemName: direction > 0
+              ? "play.fill" : "play.fill")
+            .font(.system(size: 24))
+            .foregroundColor(.white)
+            .rotationEffect(.degrees(direction > 0 ? 0 : 180))
+            .offset(x: offset)
+            .opacity(Double(opacity))
+    }
+}
+
 private struct MusicSeekBar: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
     /// player.durationが取れない時の曲の長さ（秒）
     var fallbackDuration: Double = 0
+    var trackID: String = ""
     @State private var scrubbing: Double?
     /// 横ドラッグと判定してシーク中か
     @State private var dragActive = false
     /// 縦ドラッグと判定して無視中か（離すまでシークしない）
     @State private var dragIgnored = false
 
-    init(player: PlayerController, fallbackDuration: Double = 0) {
+    init(player: PlayerController, trackID: String = "",
+         fallbackDuration: Double = 0) {
         self.player = player
+        self.trackID = trackID
         self.fallbackDuration = fallbackDuration
         _clock = ObservedObject(wrappedValue: player.clock)
     }
@@ -5841,26 +5991,33 @@ private struct MusicSeekBar: View {
     var body: some View {
         let duration = player.duration > 0
             ? player.duration : max(fallbackDuration, 0)
+        // 曲切替直後はclockが前曲の位置のままなので、
+        // 今の曲と一致する時だけ位置を使う
+        let clockTime = player.currentVideoID == trackID
+            ? clock.currentTime : 0
         let position = scrubbing
-            ?? (duration > 0 ? min(clock.currentTime, duration)
-                             : clock.currentTime)
+            ?? (duration > 0 ? min(clockTime, duration)
+                             : clockTime)
         let fraction = duration > 0
             ? min(max(position / duration, 0), 1) : 0
         VStack(spacing: 4) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.25))
-                        .frame(height: 7)
+                    Capsule().fill(.ultraThinMaterial)
+                        .frame(height: scrubbing != nil ? 12 : 7)
                     // 読み込み済み区間は薄い白
                     Capsule().fill(Color.white.opacity(0.18))
                         .frame(width: width * min(
                             max(max(clock.bufferedFraction, fraction), 0),
-                            1), height: 7)
+                            1), height: scrubbing != nil ? 12 : 7)
                     Capsule().fill(Color.white)
-                        .frame(width: width * fraction, height: 7)
+                        .frame(width: width * fraction,
+                               height: scrubbing != nil ? 12 : 7)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(.easeOut(duration: 0.15),
+                           value: scrubbing != nil)
                 .contentShape(Rectangle())
                 // simultaneous: 親の下プル（閉じる）と方向で分ける。
                 // 横判定ならシーク、縦判定ならプル側が動く
@@ -5934,7 +6091,7 @@ private struct AirPlayRouteView: View {
         // Audio Pipelineシート
         VStack(spacing: 2) {
             RoutePickerRepresentable()
-                .frame(width: 36, height: 28)
+                .frame(width: 32, height: 32)
             if !routeName.isEmpty {
                 Text(routeName)
                     .font(.caption2)
