@@ -212,7 +212,8 @@ struct InnerTubeData {
             let json = try await post(
                 "notification/get_notification_menu",
                 body: [:],
-                authenticated: true, forceRefresh: true)
+                authenticated: true, forceRefresh: true,
+                webAuthenticated: true)
             var rendererCount = 0
             var videoCount = 0
             ITParse.walk(json) { d in
@@ -995,7 +996,9 @@ struct InnerTubeData {
                       diagnosticLabel: String? = nil,
                       diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
-                      cacheScope: String? = nil) async throws -> [String: Any] {
+                      cacheScope: String? = nil,
+                      webAuthenticated: Bool = false)
+        async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
@@ -1009,7 +1012,8 @@ struct InnerTubeData {
                                          authenticated: authenticated,
                                          lightweight: lightweight,
                                          diagnosticLabel: diagnosticLabel,
-                                         diagName: diagName)
+                                         diagName: diagName,
+                                         webAuthenticated: webAuthenticated)
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1138,7 +1142,9 @@ struct InnerTubeData {
                              authenticated: Bool = false,
                              lightweight: Bool = false,
                              diagnosticLabel: String? = nil,
-                             diagName: String? = nil) async throws -> [String: Any] {
+                             diagName: String? = nil,
+                             webAuthenticated: Bool = false)
+        async throws -> [String: Any] {
         let diagStartedAt = Date()
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1148,8 +1154,10 @@ struct InnerTubeData {
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
         let useTV = hasOAuth && authenticated
+            && !webAuthenticated
         // 書き込みはTVHTML5＋OAuth固定。未ログインでは送らない
-        if Self.isWriteEndpoint(endpoint), !useTV {
+        if Self.isWriteEndpoint(endpoint), !useTV,
+            !webAuthenticated {
             Self.recordWriteGuard(
                 action: diagLabel,
                 reason: "デバイスコード未ログイン")
@@ -1178,7 +1186,7 @@ struct InnerTubeData {
             url: url, profile: profile, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
-        if useTV {
+        if useTV || webAuthenticated {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
             // 同じOAuthが2台に見えないようにする
@@ -1662,6 +1670,20 @@ enum ITParse {
         }
     }
 
+    /// 形式ごとに欠けるメタ表記の共通フォールバック
+    private static func fallbackMetaText(
+        in node: Any?, matching: (String) -> Bool) -> String? {
+        var found: String?
+        walk(node) { d in
+            for value in d.values {
+                if let t = string(value), matching(t) {
+                    found = t
+                }
+            }
+        }
+        return found
+    }
+
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
         // MWEB形式は title ではなく headline
@@ -1678,7 +1700,12 @@ enum ITParse {
             ?? findValue(in: r["channelThumbnail"], key: "thumbnail")
             ?? r["channelThumbnail"]
         let durationText = text(r["lengthText"])
-        let viewText = text(r["viewCountText"]) ?? text(r["shortViewCountText"])
+        var viewText = text(r["viewCountText"]) ?? text(r["shortViewCountText"])
+        if viewText == nil {
+            viewText = fallbackMetaText(in: r) {
+                $0.contains("回視聴") || $0.contains("視聴中")
+            }
+        }
 
         var isLive = false
         for badge in array(r["badges"]) {
@@ -1770,14 +1797,36 @@ enum ITParse {
                 .filter { !$0.isEmpty }
         }
         let metaLine = splitParts.joined(separator: " ")
-        let tileViewText = splitParts.first {
+        var tileViewText = splitParts.first {
             $0.contains("視聴") || $0.contains("回")
                 || $0.hasSuffix("万") || $0.hasSuffix("億")
         }
-        let tilePublishedText = splitParts.first {
+        if tileViewText == nil {
+            tileViewText = fallbackMetaText(in: r) {
+                $0.contains("回視聴") || $0.contains("視聴中")
+            }
+        }
+        var tilePublishedText = splitParts.first {
             $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
         }
-        let durationText = findText(in: header["thumbnailOverlays"], key: "simpleText")
+        if tilePublishedText == nil {
+            tilePublishedText = fallbackMetaText(in: r) {
+                $0.hasSuffix("前") && $0.count <= 12
+            }
+        }
+        var durationText = findText(in: header["thumbnailOverlays"], key: "simpleText")
+        if durationText == nil || parseDurationText(durationText) == nil {
+            walk(header) { d in
+                for value in d.values {
+                    if let t = string(value) ?? text(value),
+                       parseDurationText(t.trimmingCharacters(
+                           in: .whitespaces)) != nil {
+                        durationText = t.trimmingCharacters(
+                            in: .whitespaces)
+                    }
+                }
+            }
+        }
         let isLive = metaLine.contains("視聴中")
             || (findText(in: header["thumbnailOverlays"], key: "style") == "LIVE")
         return VideoItem(
@@ -1826,12 +1875,22 @@ enum ITParse {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
         }
-        let viewText = splitParts.first {
+        var viewText = splitParts.first {
             $0.contains("視聴") || $0.contains("回")
                 || $0.hasSuffix("万") || $0.hasSuffix("億")
         }
-        let publishedText = splitParts.first {
+        if viewText == nil {
+            viewText = fallbackMetaText(in: r) {
+                $0.contains("回視聴") || $0.contains("視聴中")
+            }
+        }
+        var publishedText = splitParts.first {
             $0.hasSuffix("前") || $0.contains("配信") || $0.contains("公開")
+        }
+        if publishedText == nil {
+            publishedText = fallbackMetaText(in: r) {
+                $0.hasSuffix("前") && $0.count <= 12
+            }
         }
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない
@@ -3583,7 +3642,8 @@ extension InnerTubeData {
         guard let json = try? await post(
             "playlist/create", body: body,
             authenticated: true,
-            diagName: "createPlaylist") else { return false }
+            diagName: "createPlaylist",
+            webAuthenticated: true) else { return false }
         if !Self.writeSucceeded(json) { return false }
         if ITParse.findText(in: json, key: "playlistId") == nil {
             Self.recordDiagLine(

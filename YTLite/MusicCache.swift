@@ -293,13 +293,8 @@ final class MusicCacheStore: ObservableObject {
     private func cleanupOrphanFiles() {
         var referenced = Set(items.map(\.fileName))
         referenced.formUnion(items.compactMap(\.artworkFileName))
-        guard let names = try? FileManager.default
-            .contentsOfDirectory(atPath: directory.path)
-        else { return }
-        for name in names where !referenced.contains(name) {
-            let url = directory.appendingPathComponent(name)
-            try? FileManager.default.removeItem(at: url)
-        }
+        OrphanFileCleanup.run(directory: directory,
+                              referenced: referenced)
     }
 
     private func isCurrent(videoID: String, token: UUID,

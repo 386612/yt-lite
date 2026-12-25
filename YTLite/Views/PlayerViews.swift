@@ -1009,6 +1009,8 @@ final class PlaybackSession: NSObject, ObservableObject,
 struct PlayerLayerView: UIViewRepresentable {
     let player: AVPlayer
     var zoomed: Bool = false
+    /// 遷移・ミニ中は描画倍率を落とす（取得画質は変えない）
+    var reducedRenderScale: Bool = false
     var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
     func makeUIView(context: Context) -> PlayerUIView {
@@ -1036,6 +1038,10 @@ struct PlayerLayerView: UIViewRepresentable {
             ? .resizeAspectFill : .resizeAspect
         if uiView.playerLayer.videoGravity != gravity {
             uiView.playerLayer.videoGravity = gravity
+        }
+        let scale: CGFloat = reducedRenderScale ? 1 : 3
+        if uiView.playerLayer.contentsScale != scale {
+            uiView.playerLayer.contentsScale = scale
         }
     }
 
@@ -1828,7 +1834,8 @@ struct PlayerView: View {
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
-            PlayerLayerView(player: controller.player, zoomed: zoomed) { layer in
+            PlayerLayerView(player: controller.player, zoomed: zoomed,
+                            reducedRenderScale: dragProgress > 0) { layer in
                 playerLayer = layer
                 session.registerPiPLayer(layer)
             }
@@ -1941,7 +1948,7 @@ struct PlayerView: View {
             .padding(.bottom, showControls
                      ? (isFullscreenMode ? 56 : 54) : 0)
 
-            if session.danmakuOn {
+            if session.danmakuOn, dragProgress == 0 {
                 DanmakuOverlayView(danmaku: session.danmaku,
                                    player: controller,
                                    clock: controller.clock)
@@ -2415,9 +2422,7 @@ struct PlayerView: View {
 
     private var playerOffsetY: CGFloat {
         let screen = UIScreen.main.bounds
-        let safe = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
-            .first?.safeAreaInsets ?? .zero
+        let safe = windowSafeInsets
         // scaleEffect(anchor:.top)なので上端基準。定位置は
         // RootViewの実測フレームを使う（計算値の58pt固定だと
         // 自前タブバー分だけ着地が下へずれ、タブバーに侵入して
@@ -2445,10 +2450,14 @@ struct PlayerView: View {
 
     /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
     private var windowSafeInsets: UIEdgeInsets {
+        Self.cachedSafeInsets
+    }
+
+    private static var cachedSafeInsets: UIEdgeInsets = {
         UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets ?? .zero
-    }
+    }()
 
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
@@ -3074,7 +3083,8 @@ struct MiniPlayerView: View {
                                     .clipped()
                                     .transition(.opacity)
                             }
-                            PlayerLayerView(player: controller.player) { layer in
+                            PlayerLayerView(player: controller.player,
+                                            reducedRenderScale: true) { layer in
                                 session.registerPiPLayer(layer)
                             }
                         }

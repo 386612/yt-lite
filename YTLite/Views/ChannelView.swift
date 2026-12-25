@@ -463,9 +463,20 @@ struct ChannelView: View {
 
     private func homeVideoCard(_ video: VideoItem) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack {
+            ZStack(alignment: .bottomTrailing) {
                 Rectangle().fill(YTColor.placeholder)
                 CachedImage(url: video.thumbnailURL, maxPixelSize: 640)
+                if let duration = video.durationText
+                    ?? Format.duration(video.durationSeconds) {
+                    Text(duration)
+                        .font(.caption2.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.75))
+                        .cornerRadius(4)
+                        .padding(5)
+                }
             }
             .frame(width: 240, height: 135)
             .clipped()
@@ -475,9 +486,14 @@ struct ChannelView: View {
                 .foregroundColor(YTColor.primaryText)
                 .lineLimit(2)
                 .frame(width: 240, alignment: .leading)
-            if let views = Format.normalizeViewCountText(
-                video.viewCountText) {
-                Text(views)
+            let meta = [Format.normalizeViewCountText(
+                            video.viewCountText),
+                        Format.normalizePublishedText(
+                            video.publishedText)
+                            ?? Format.relativeTime(video.publishedAt)]
+                .compactMap { $0 }.joined(separator: "  ")
+            if !meta.isEmpty {
+                Text(meta)
                     .font(.caption2)
                     .foregroundColor(YTColor.secondaryText)
             }

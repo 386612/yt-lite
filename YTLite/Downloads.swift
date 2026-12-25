@@ -140,14 +140,9 @@ final class DownloadManager: ObservableObject {
     /// 記録から参照されていないファイル（取得途中で終了した残骸、
     /// 旧再開用の途中ファイル含む）を掃除する
     private func cleanupOrphanFiles() {
-        let referenced = Set(items.map(\.fileName))
-        guard let names = try? FileManager.default
-            .contentsOfDirectory(atPath: directory.path)
-        else { return }
-        for name in names where !referenced.contains(name) {
-            let url = directory.appendingPathComponent(name)
-            try? FileManager.default.removeItem(at: url)
-        }
+        OrphanFileCleanup.run(
+            directory: directory,
+            referenced: Set(items.map(\.fileName)))
     }
 
     /// googlevideo候補URLの失効時刻（expire=）を過ぎて
@@ -500,6 +495,20 @@ final class DownloadManager: ObservableObject {
     private func persist() {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
+
+/// 記録から参照されていないファイルの掃除（共通）
+enum OrphanFileCleanup {
+    static func run(directory: URL, referenced: Set<String>) {
+        guard let names = try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path)
+        else { return }
+        for name in names where !referenced.contains(name) {
+            let url = directory.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }
