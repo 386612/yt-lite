@@ -4195,8 +4195,9 @@ extension InnerTubeData {
             }
         }
         for i in messages.indices {
+            let id = messages[i].id
             messages[i].superChat?.tickerDurationSec =
-                tickerDurations[messages[i].id]
+                tickerDurations[id]
         }
         var next: String?
         if let contents = ITParse.dict(json["continuationContents"]),
