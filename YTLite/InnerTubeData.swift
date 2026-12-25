@@ -207,14 +207,14 @@ struct InnerTubeData {
             return L("ログインが必要です。マイページからログインしてください。")
         }
         do {
-            // browseのFEnotifications_inboxもMWEB＋OAuthも
-            // HTTP 400（TV発行トークンはTV文脈とだけ組める）。
-            // 通知メニュー専用エンドポイントをTV＋OAuthで試す
+            // MWEB＋OAuthは400 INVALID_ARGUMENT、TV＋OAuthは
+            // 400 FAILED_PRECONDITION。WEB＋OAuthで試す
             let json = try await post(
                 "notification/get_notification_menu",
                 body: ["notificationsMenuRequestType":
                        "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX"],
-                authenticated: true, forceRefresh: true)
+                authenticated: true, forceRefresh: true,
+                authProfile: .webData)
             var rendererCount = 0
             var videoCount = 0
             ITParse.walk(json) { d in
@@ -998,7 +998,8 @@ struct InnerTubeData {
                       diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
                       cacheScope: String? = nil,
-                      mwebAuthenticated: Bool = false)
+                      mwebAuthenticated: Bool = false,
+                      authProfile: InnerTubeTransport.Profile? = nil)
         async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -1014,7 +1015,8 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName,
-                                         mwebAuthenticated: mwebAuthenticated)
+                                         mwebAuthenticated: mwebAuthenticated,
+                                         authProfile: authProfile)
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1144,7 +1146,8 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil,
-                             mwebAuthenticated: Bool = false)
+                             mwebAuthenticated: Bool = false,
+                             authProfile: InnerTubeTransport.Profile? = nil)
         async throws -> [String: Any] {
         let diagStartedAt = Date()
         let diagLabel = diagName
@@ -1155,10 +1158,10 @@ struct InnerTubeData {
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
         let useTV = hasOAuth && authenticated
-            && !mwebAuthenticated
+            && !mwebAuthenticated && authProfile == nil
         // 書き込みはTVHTML5＋OAuth固定。未ログインでは送らない
         if Self.isWriteEndpoint(endpoint), !useTV,
-            !mwebAuthenticated {
+            !mwebAuthenticated, authProfile == nil {
             Self.recordWriteGuard(
                 action: diagLabel,
                 reason: "デバイスコード未ログイン")
@@ -1172,13 +1175,17 @@ struct InnerTubeData {
         // 経路選択だけここで行い、定義・ヘッダー・context・
         // visitorData対・圧縮・タイムアウト（15秒。以前は
         // 未設定で既定60秒だった）はtransportに任せる
+        // WEB_REMIXはmusic.youtube.com宛て、それ以外はwww
+        let host = authProfile == .webRemix
+            ? "music.youtube.com" : "www.youtube.com"
         guard let url = URL(
-            string: "https://www.youtube.com/youtubei/v1/\(endpoint)")
+            string: "https://\(host)/youtubei/v1/\(endpoint)")
         else {
             throw APIError.badResponse
         }
         let profile: InnerTubeTransport.Profile =
-            useMWEB ? .mweb : (useTV ? .tv : .webData)
+            authProfile
+            ?? (useMWEB ? .mweb : (useTV ? .tv : .webData))
         // MWEB／WEB読み取りはゲスト固定でゲスト用visitorData
         // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
@@ -1188,7 +1195,7 @@ struct InnerTubeData {
             url: url, profile: profile, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
-        if useTV || mwebAuthenticated {
+        if useTV || mwebAuthenticated || authProfile != nil {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
             // 同じOAuthが2台に見えないようにする
@@ -1208,7 +1215,7 @@ struct InnerTubeData {
                 + " http=\(http) \(bytes / 1024)KB"
                 + " ctx=\(contextName)"
                 + (Self.isWriteEndpoint(endpoint)
-                   ? " route=TVHTML5+OAuth" : "")
+                   ? " route=\(contextName)+OAuth" : "")
                 + " auth=\(authApplied ? "yes" : "no")"
                 + (authenticated && !authApplied
                    ? "（認証要求だが未適用）" : "")
@@ -3638,26 +3645,29 @@ extension InnerTubeData {
             json: firstJSON, extra: "pages=\(pages)"))
     }
 
-    /// 再生リスト新規作成（動画を1件入れて作る）
-    func createPlaylist(title: String, videoID: String) async -> Bool {
+    /// 再生リスト新規作成（videoIDがあれば1件入れて作る）
+    func createPlaylist(title: String,
+                        videoID: String? = nil) async -> Bool {
         guard OAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "createPlaylist",
                 reason: "デバイスコード未ログイン")
             return false
         }
-        // プレイリスト作成はTVHTML5＋OAuth固定
-        // （TVで通るかは実機未確認）
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "title": title,
             "privacyStatus": "PRIVATE",
-            "videoIds": [videoID],
         ]
-        // MWEB＋OAuthはHTTP 400だったためTV＋OAuthで送る
+        if let videoID, !videoID.isEmpty {
+            body["videoIds"] = [videoID]
+        }
+        // MWEB＋OAuthは400 INVALID_ARGUMENT、TV＋OAuthは
+        // 400 FAILED_PRECONDITION。WEB_REMIX＋OAuthで試す
         guard let json = try? await post(
             "playlist/create", body: body,
             authenticated: true,
-            diagName: "createPlaylist") else { return false }
+            diagName: "createPlaylist",
+            authProfile: .webRemix) else { return false }
         if !Self.writeSucceeded(json) { return false }
         if ITParse.findText(in: json, key: "playlistId") == nil {
             Self.recordDiagLine(
@@ -4024,54 +4034,8 @@ extension InnerTubeData {
     func account(forceRefresh: Bool = false) async -> AccountInfo? {
         guard Settings.isLoggedIn else { return nil }
         var debug: [String] = []
-        // 1) account_menu（TV文脈認証）。応答キャッシュは
-        // 600秒あるため、プル更新時はforceRefreshで取り直す。
-        // 空bodyだとHTTP 400 INVALID_ARGUMENTだったため
-        // リクエスト種別を付ける（それでも駄目ならguideで補う）
-        if let json = try? await post(
-            "account/account_menu",
-            body: ["accountMenuRequestType":
-                   "ACCOUNT_MENU_REQUEST_TYPE_CHANNEL_SWITCHER"],
-            authenticated: true,
-            forceRefresh: forceRefresh) {
-            let info = ITParse.account(in: json)
-            // keysは名前・アイコンが欠けた時だけ
-            let menuKeys = (info?.name.isEmpty != false
-                            || info?.avatarURL == nil)
-                ? " keys=[" + json.keys.sorted().prefix(8)
-                    .joined(separator: ",") + "]"
-                : ""
-            debug.append(Lf("menu: 名前%@", "\(info?.name.isEmpty == false ? L("有") : L("無"))")
-                         + Lf(" アイコン%@", "\(info?.avatarURL != nil ? L("有") : L("無"))")
-                         + menuKeys)
-            if let info, info.avatarURL != nil {
-                Settings.accountAvatarURL =
-                    info.avatarURL?.absoluteString ?? ""
-                Settings.accountDebug = debug.joined(separator: " / ")
-                return info
-            }
-            // 名前だけ取れた場合は guide でアイコンを補う
-            if let info {
-                if let guideInfo = await accountFromGuide(
-                    debug: &debug, forceRefresh: forceRefresh),
-                   guideInfo.avatarURL != nil {
-                    Settings.accountAvatarURL =
-                        guideInfo.avatarURL?.absoluteString ?? ""
-                    Settings.accountDebug = debug.joined(separator: " / ")
-                    return AccountInfo(name: info.name,
-                                       handle: info.handle ?? guideInfo.handle,
-                                       avatarURL: guideInfo.avatarURL)
-                }
-                // アイコンが取れなかったアカウントでは、前の
-                // アカウントのアイコンをタブに残さない
-                Settings.accountAvatarURL = ""
-                Settings.accountDebug = debug.joined(separator: " / ")
-                return info
-            }
-        } else {
-            debug.append(L("menu: 取得失敗"))
-        }
-        // 2) guide（認証あり）
+        // account/account_menuはTV文脈では種別を付けても
+        // HTTP 400 INVALID_ARGUMENTのため使わず、guideで取る
         if let info = await accountFromGuide(debug: &debug,
                                              forceRefresh: forceRefresh) {
             Settings.accountAvatarURL =

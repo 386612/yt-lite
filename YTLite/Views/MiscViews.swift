@@ -50,6 +50,10 @@ private struct SettingsInfoButton: View {
 struct CreateSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var alertMessage: String?
+    @State private var showPlaylistForm = false
+    @State private var playlistTitle = ""
+    @State private var creatingPlaylist = false
+    private let api = InnerTubeData()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -64,7 +68,11 @@ struct CreateSheetView: View {
             createRow(icon: "arrow.up.circle", label: L("動画をアップロード"))
             createRow(icon: "dot.radiowaves.left.and.right", label: L("ライブ配信を開始"))
             createRow(icon: "square.and.pencil", label: L("投稿を作成"))
-            createRow(icon: "list.bullet.rectangle", label: L("再生リストを作成"))
+            createRow(icon: "list.bullet.rectangle",
+                      label: L("再生リストを作成")) {
+                playlistTitle = ""
+                showPlaylistForm = true
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -77,11 +85,35 @@ struct CreateSheetView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+        .alert(L("再生リストを作成"), isPresented: $showPlaylistForm) {
+            TextField(L("タイトル"), text: $playlistTitle)
+            Button(L("キャンセル"), role: .cancel) {}
+            Button(L("作成")) {
+                let title = playlistTitle.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !title.isEmpty, !creatingPlaylist else { return }
+                creatingPlaylist = true
+                Task {
+                    let ok = await api.createPlaylist(title: title)
+                    creatingPlaylist = false
+                    if ok {
+                        dismiss()
+                    } else {
+                        alertMessage = L("再生リストの作成に失敗しました。")
+                    }
+                }
+            }
+        }
     }
 
-    private func createRow(icon: String, label: String) -> some View {
+    private func createRow(icon: String, label: String,
+                           action: (() -> Void)? = nil) -> some View {
         Button {
-            alertMessage = Lf("「%@」は未対応です。", "\(label)")
+            if let action {
+                action()
+            } else {
+                alertMessage = Lf("「%@」は未対応です。", "\(label)")
+            }
         } label: {
             HStack(spacing: 18) {
                 Image(systemName: icon)

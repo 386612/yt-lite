@@ -6491,6 +6491,9 @@ private struct SwitchingArtworkImage: View {
         }
         .frame(width: width, height: height)
         .clipped()
+        .animation(.spring(response: 0.45,
+                           dampingFraction: 0.88),
+                   value: phase)
         .onChange(of: trackID) { _, newID in
             if style == "existing" {
                 shownID = newID
@@ -6502,9 +6505,15 @@ private struct SwitchingArtworkImage: View {
             previousURL = shownURL
             shownID = newID
             shownURL = url
-            phase = false
-            withAnimation(.spring(response: 0.45,
-                                  dampingFraction: 0.88)) {
+            withTransaction(Transaction(animation: nil)) {
+                phase = false
+            }
+            // withAnimationだと同じ曲切替で背景のフェードにも
+            // 混ざるため、phaseの変化だけにアニメーションを付ける。
+            // falseを一度描画してからtrueにしないと、同じ更新で
+            // 相殺されてアニメーションが始まらない
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.02) {
                 phase = true
             }
             Task { @MainActor in
@@ -6555,6 +6564,7 @@ private struct MusicPlayerBackground: View {
                 .opacity(fadeIn ? 0.8 : 0)
             Color.black.opacity(0.35)
         }
+        .animation(.easeInOut(duration: 0.6), value: fadeIn)
         .ignoresSafeArea()
         .onChange(of: trackID) { _, newID in
             let newURL = url
@@ -6580,8 +6590,11 @@ private struct MusicPlayerBackground: View {
         previousURL = shownURL
         shownID = newID
         shownURL = newURL
-        fadeIn = false
-        withAnimation(.easeInOut(duration: 0.6)) {
+        withTransaction(Transaction(animation: nil)) {
+            fadeIn = false
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 0.02) {
             fadeIn = true
         }
         // フェード後は前曲レイヤーを外して

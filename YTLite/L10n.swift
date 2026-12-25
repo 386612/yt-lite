@@ -245,6 +245,7 @@ enum L10n {
         "スポンサー": "Sponsor",
         "スポーツ": "Sports",
         "スリープタイマーをオフにしました": "Sleep timer turned off",
+        "タイトル": "Title",
         "タイプ": "Type",
         "タイミング": "Timing",
         "タイ語": "Thai",
