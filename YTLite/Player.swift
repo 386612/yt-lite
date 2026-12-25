@@ -1409,7 +1409,9 @@ final class PlayerController: ObservableObject {
             handleItemFailed(item: item, attempt: attempt,
                              autoplay: autoplay, generation: generation)
             return
-        } else if autoplay, wantsToPlay {
+        } else if autoplay, wantsToPlay, !currentAudioOnly {
+            // Musicはready後の開始遅延で冒頭を守るため、
+            // 準備前の再生開始はしない
             play()
         }
         // 途中での候補切替（再生開始後）ならバッファ待ちを表示し、
@@ -1467,6 +1469,7 @@ final class PlayerController: ObservableObject {
             effectiveProxied(attempt) ? L("中継") : L("直接"),
             resolveTiming)
         errorMessage = nil
+        let resumed = pendingResumeTime > 0
         if pendingResumeTime > 0 {
             // 取得経路の切替・再読み込みで頭に戻らないよう位置を復帰
             let resume = pendingResumeTime
@@ -1477,7 +1480,22 @@ final class PlayerController: ObservableObject {
         // 失われることがある（automaticallyWaits=false時）。
         // 準備完了時点で再生意図があれば確実に開始する
         if wantsToPlay, player.rate == 0 {
-            play()
+            if currentAudioOnly, !resumed {
+                // 曲冒頭が音声経路の立ち上がりに食われない
+                // よう、開始だけ少し遅らせる
+                Task { [weak self] in
+                    try? await Task.sleep(
+                        nanoseconds: 250_000_000)
+                    guard let self,
+                          generation == self.loadGeneration,
+                          item === self.player.currentItem,
+                          self.wantsToPlay,
+                          self.player.rate == 0 else { return }
+                    self.play()
+                }
+            } else {
+                play()
+            }
         }
         // ビットレート上限とバッファ拡大は再生開始から
         // 少し置いてから。準備完了直後に上限を外すと

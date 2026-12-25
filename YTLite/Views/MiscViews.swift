@@ -354,7 +354,14 @@ struct SubscriptionsView: View {
             result.append((item.id, item.title, item.avatarURL,
                            liveIDs.contains(item.id)))
         }
-        return result
+        // フィード出現順は厳密な新着順ではないため、
+        // 各チャンネルの最新動画時刻で並べ替える。
+        // 時刻が無いチャンネルは元の順序のまま後ろへ
+        let latest = latestPublishedAtByChannel
+        return result.sorted {
+            (latest[$0.id] ?? .distantPast)
+                > (latest[$1.id] ?? .distantPast)
+        }
     }
 
     /// 最下部で続きを読み込めるか（選択チャンネルの続き優先）
@@ -836,6 +843,16 @@ struct SubscriptionsView: View {
             }
             allChannels = channels
             allChannelsLoaded = true
+            // アバター行が名前順になる原因切り分け用。
+            // フィード側チャンネルが一覧と照合できているか
+            let listedIDs = Set(channels.map(\.id))
+            Diag.record(
+                Diag.data,
+                "subsAvatar: videos=\(videos.count)"
+                    + " channelID有=\(videos.filter { !$0.channelID.isEmpty }.count)"
+                    + " feedChannels=\(feedChannels.count)"
+                    + " 一覧一致=\(feedChannels.filter { listedIDs.contains($0.id) }.count)"
+                    + " 一覧=\(channels.count)")
             avatarStore.seedFromChannels(channels)
             // 選択中チャンネルが登録一覧に無ければ絞り込みを外す
             // （アイコンが消えたまま絞り込みだけ残らないように）
@@ -2687,9 +2704,8 @@ struct SettingsSheetView: View {
 
     private func infoHeader(_ title: String,
                             _ message: String) -> some View {
-        HStack {
+        HStack(spacing: 2) {
             Text(verbatim: title)
-            Spacer()
             SettingsInfoButton {
                 settingsInfo = SettingsInfo(title: title,
                                             message: message)
@@ -3568,12 +3584,14 @@ struct SettingsSheetView: View {
                         Settings.autoPiP = value
                     }
             }
-            HStack {
-                Toggle(LK("他アプリと同時再生"), isOn: $mixWithOthers)
-                SettingsInfoButton {
+            Toggle(isOn: $mixWithOthers) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("他アプリと同時再生"))
+                    SettingsInfoButton {
                     settingsInfo = SettingsInfo(
                         title: L("他アプリと同時再生"),
                         message: L("ONにすると他アプリの音声と同時に再生できるが、ロック画面やコントロールセンターのNowPlaying表示とリモコン操作が出なくなる。"))
+                    }
                 }
             }
                 .onChange(of: mixWithOthers) { _, value in
@@ -4352,9 +4370,8 @@ struct LyricsProviderSettingsView: View {
                     Settings.lyricsProviderOrder = providers
                 }
             } header: {
-                HStack {
+                HStack(spacing: 2) {
                     Text(verbatim: L("歌詞の取得順"))
-                    Spacer()
                     SettingsInfoButton { showInfo = true }
                 }
             }

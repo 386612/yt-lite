@@ -1273,9 +1273,7 @@ private struct MusicViewContent: View {
                 // 完了で立つnowPlayingExpandedSettledで判定する。
                 // 棒は軽いので従来通り遷移中も出す
                 if waveformStyle != .off, !showLyrics,
-                   fullArtworkFrame != .zero,
-                   waveformStyle != .membrane
-                       || nowPlayingExpandedSettled {
+                   fullArtworkFrame != .zero {
                     CircularWaveformView(
                         style: waveformStyle,
                         color: waveformColor(track),
@@ -1320,8 +1318,17 @@ private struct MusicViewContent: View {
                                    * 1.42)
                         .position(x: fullArtworkFrame.midX,
                                   y: fullArtworkFrame.midY)
-                        .opacity(min(max(
-                            (nowPlayingProgress - 0.6) / 0.4, 0), 1))
+                        // 膜は取り外し遷移だと描画停止と同時に
+                        // 消えてしまうため、常駐させて透明度で
+                        // フェードする
+                        .opacity(waveformStyle == .membrane
+                                 && !nowPlayingExpandedSettled
+                                 ? 0
+                                 : min(max(
+                                     (nowPlayingProgress - 0.6)
+                                         / 0.4, 0), 1))
+                        .animation(.easeInOut(duration: 0.3),
+                                   value: nowPlayingExpandedSettled)
                         // 曲が変わる／抽出が終わると波形の色も
                         // 背景と同じ速さで滑らかに移る
                         .animation(.easeInOut(duration: 0.6),
@@ -4274,20 +4281,15 @@ private struct MusicViewContent: View {
         NavigationStack {
             Form {
                 Section {
-                    ForEach(MusicWaveformStyle.allCases,
-                            id: \.self) { style in
-                        Button { setWaveformStyle(style) } label: {
-                            HStack {
-                                Text(style.label)
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                if waveformStyle == style {
-                                    Image(systemName: "checkmark")
-                                        .foregroundColor(YTColor.red)
-                                }
-                            }
+                    Picker(LK("波形"), selection: Binding(
+                        get: { waveformStyle },
+                        set: { setWaveformStyle($0) })) {
+                        ForEach(MusicWaveformStyle.allCases,
+                                id: \.self) { style in
+                            Text(style.label).tag(style)
                         }
                     }
+                    .pickerStyle(.segmented)
                 }
                 Section {
                     Toggle(LK("アートワーク"), isOn: Binding(
@@ -4865,6 +4867,7 @@ private struct MusicViewContent: View {
 
     private var queueView: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 ForEach(Array(queue.enumerated()), id: \.offset) { index, video in
                     Button {
@@ -4914,9 +4917,11 @@ private struct MusicViewContent: View {
                     set: { state.chrome.queueScrollID = $0 }),
                 anchor: .center)
             .onChange(of: queueIndex) { _, newIndex in
-                // 開いてる間に曲が進んだら追従する
+                // 開いてる間に曲が進んだら追従する。
+                // scrollPositionの書き換えだけでは
+                // 動かなかったためproxyで直接スクロール
                 withAnimation(.easeInOut(duration: 0.35)) {
-                    state.chrome.queueScrollID = newIndex
+                    proxy.scrollTo(newIndex, anchor: .center)
                 }
             }
             .navigationTitle(LK("キュー"))
@@ -4946,6 +4951,7 @@ private struct MusicViewContent: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L("閉じる")) { showQueue = false }
                 }
+            }
             }
         }
         .preferredColorScheme(.dark)
@@ -6611,6 +6617,44 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             view.backCard.alpha = 1
             view.backCard.transform = .identity
             view.frontImageView.image = syncImage()
+            if view.frontImageView.image != nil
+                || style == "existing" {
+                animateSwitch(view)
+            } else {
+                // 届くまでは前曲を出したまま待つ
+                view.frontCard.alpha = 0
+            }
+            // 画像が未取得なら、届いてからアニメーションする。
+            // 先に動かすと空のカードがフェードして、
+            // 画像到着時に即時表示になる
+            load(into: view.frontImageView,
+                 coordinator: coordinator,
+                 generation: generation, view: view)
+            return
+        }
+        if coordinator.shownURL != url {
+            // 同じ曲で画質だけ変わった時はアニメーションなし
+            coordinator.shownURL = url
+            coordinator.generation += 1
+            load(into: view.frontImageView,
+                 coordinator: coordinator,
+                 generation: coordinator.generation)
+        }
+    }
+
+    private func animateSwitch(_ view: ArtworkSwitchUIView) {
+        // SwiftUIの更新トランザクション内でUIView.animateを
+        // 始めるとアニメーションが無効化され即時適用になる
+        // ことがあるため、次ランループで始める
+        guard style != "existing" else {
+            view.bringSubviewToFront(view.frontCard)
+            view.frontCard.alpha = 1
+            view.frontCard.transform = .identity
+            view.backCard.alpha = 0
+            return
+        }
+        view.frontCard.alpha = 0
+        DispatchQueue.main.async { [self] in
             if style == "existing" {
                 view.bringSubviewToFront(view.frontCard)
                 view.frontCard.alpha = 1
@@ -6680,18 +6724,6 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
                         animations: animations)
                 }
             }
-            load(into: view.frontImageView,
-                 coordinator: coordinator,
-                 generation: generation)
-            return
-        }
-        if coordinator.shownURL != url {
-            // 同じ曲で画質だけ変わった時はアニメーションなし
-            coordinator.shownURL = url
-            coordinator.generation += 1
-            load(into: view.frontImageView,
-                 coordinator: coordinator,
-                 generation: coordinator.generation)
         }
     }
 
@@ -6712,7 +6744,8 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
 
     private func load(into imageView: UIImageView,
                       coordinator: Coordinator,
-                      generation: Int? = nil) {
+                      generation: Int? = nil,
+                      view: ArtworkSwitchUIView? = nil) {
         if let image = syncImage(),
            imageView.image == nil {
             imageView.image = image
@@ -6726,6 +6759,10 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
                   coordinator.generation == generation
             else { return }
             imageView.image = image
+            if let view, view.backCard.alpha > 0,
+               view.frontCard.alpha < 1 {
+                animateSwitch(view)
+            }
         }
     }
 }

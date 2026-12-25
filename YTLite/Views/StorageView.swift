@@ -655,28 +655,32 @@ struct StorageManagementView: View {
             }
             .buttonStyle(.plain)
             storageDivider().padding(.leading, 21)
-            HStack(spacing: 0) {
-                breakdownRow(color: StoragePalette.other,
-                             title: L("その他"),
-                             subtitle: nil,
-                             bytes: snapshot?.otherTotal ?? 0,
-                             chevron: false)
-                InfoButton {
-                    info = StorageInfo(
-                        title: L("その他"),
-                        message: L("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。"))
-                }
-            }
+            breakdownRow(color: StoragePalette.other,
+                         title: L("その他"),
+                         subtitle: nil,
+                         bytes: snapshot?.otherTotal ?? 0,
+                         chevron: false,
+                         info: {
+                             info = StorageInfo(
+                                 title: L("その他"),
+                                 message: L("その他ドキュメント／その他ライブラリには設定・ログイン情報が含まれるため、ここでは削除できない。"))
+                         })
         }
     }
 
     private func breakdownRow(color: Color, title: String,
                               subtitle: String?, bytes: Int64,
-                              chevron: Bool) -> some View {
+                              chevron: Bool,
+                              info: (() -> Void)? = nil) -> some View {
         HStack(spacing: 12) {
             Circle().fill(color).frame(width: 9, height: 9)
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).foregroundColor(YTColor.primaryText)
+                HStack(spacing: 2) {
+                    Text(title).foregroundColor(YTColor.primaryText)
+                    if let info {
+                        InfoButton(action: info)
+                    }
+                }
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
@@ -817,7 +821,6 @@ struct StorageManagementView: View {
                 }
                 .disabled(busy)
                 .padding(.vertical, 12)
-                Spacer()
                 InfoButton {
                     info = StorageInfo(
                         title: L("キャッシュをすべてクリア"),
