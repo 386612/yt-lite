@@ -373,13 +373,7 @@ struct VideoView: View {
                         maxHeight: panelHeight,
                         onHide: {
                             withAnimation(.easeInOut(duration: 0.25)) {
-                                if current.isLive, liveChatContinuation == nil,
-           retry < 3 {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            await loadDetails(retry: retry + 1)
-            return
-        }
-        chatReplayShown = false
+                                chatReplayShown = false
                                 commentPager.page = 0
                                 commentPager.drag = 0
                             }
@@ -1249,6 +1243,13 @@ struct VideoView: View {
             if page.liveChatSendParams != nil {
                 liveChatSendParams = page.liveChatSendParams
             }
+        }
+        // ライブなのにチャット情報が無い応答は、少し待って
+        // 取り直す（最大3回）
+        if current.isLive, liveChatContinuation == nil, retry < 3 {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await loadDetails(retry: retry + 1)
+            return
         }
         chatReplayShown = false
         commentPager.page = 0
@@ -2711,7 +2712,6 @@ struct LiveChatView: View {
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
-                }
                 if let onHide {
                     Button {
                         onHide()
