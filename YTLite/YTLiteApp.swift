@@ -79,7 +79,9 @@ struct YTLiteApp: App {
         // バックグラウンド再生用。Info.plist の UIBackgroundModes=audio と対。
         // 有効化（setActive）は再生開始時まで遅らせる。起動時に有効化すると
         // 他アプリで再生中の音楽を止めてしまうため。
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: .moviePlayback,
+            options: Settings.mixWithOthers ? [.mixWithOthers] : [])
     }
 
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"

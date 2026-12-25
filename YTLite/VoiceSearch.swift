@@ -154,7 +154,9 @@ final class VoiceSearchController: ObservableObject {
         guard sessionChanged else { return }
         sessionChanged = false
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setCategory(
+            .playback, mode: .moviePlayback,
+            options: Settings.mixWithOthers ? [.mixWithOthers] : [])
         if shouldKeepSessionActive() {
             try? session.setActive(true)
         } else {

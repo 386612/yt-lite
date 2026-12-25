@@ -894,7 +894,9 @@ final class PlayerController: ObservableObject {
 
     private func scheduleWatchHistoryReport(videoID: String) {
         // ローカルファイル再生は従来通りサーバー履歴に送らない
-        guard !trackingReported, currentFileURL == nil else { return }
+        // Music再生はサーバー履歴に送らない
+        guard !trackingReported, currentFileURL == nil,
+              !currentAudioOnly else { return }
         trackingTask?.cancel()
         trackingTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -949,7 +951,8 @@ final class PlayerController: ObservableObject {
 
     /// 視聴位置の記録を送る（30秒ごと／一時停止／終了／切替時）
     private func reportWatchtime(isFinal: Bool) {
-        guard trackingReported, let tracking else { return }
+        guard trackingReported, let tracking,
+              !currentAudioOnly else { return }
         let position = duration > 0 ? min(currentTime, duration) : currentTime
         guard position > 0,
               abs(position - lastWatchtimePosition) >= 1 || !isFinal

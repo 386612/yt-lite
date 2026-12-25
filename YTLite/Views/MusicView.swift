@@ -708,6 +708,8 @@ private struct MusicViewContent: View {
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
     /// 再生画面アートワークの画質（設定→表示、長辺px）
+    @AppStorage(Settings.musicCacheEnabledKey)
+    private var musicCacheEnabled = true
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
     /// アートワーク移動アニメーション（設定→表示）。
@@ -2759,8 +2761,10 @@ private struct MusicViewContent: View {
             }
             .buttonStyle(.plain)
             if isEditingPlaylists {
-                playlistCacheCheck(
-                    browseID: Self.likedPlaylistID)
+                if musicCacheEnabled {
+                    playlistCacheCheck(
+                        browseID: Self.likedPlaylistID)
+                }
                 playlistVisibilityCheck(
                     id: Self.likedPlaylistID)
                 playlistMoveButtons(id: Self.likedPlaylistID,
@@ -2909,8 +2913,10 @@ private struct MusicViewContent: View {
                                     }
                                     .buttonStyle(.plain)
                                     if isEditingPlaylists {
-                                        playlistCacheCheck(
-                                            browseID: playlist.id)
+                                        if musicCacheEnabled {
+                                            playlistCacheCheck(
+                                                browseID: playlist.id)
+                                        }
                                         playlistVisibilityCheck(
                                             id: playlist.id)
                                         playlistMoveButtons(

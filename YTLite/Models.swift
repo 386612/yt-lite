@@ -577,6 +577,15 @@ enum Settings {
         }
     }
 
+    /// 他アプリと同時再生（デフォルトON）
+    static var mixWithOthers: Bool {
+        get {
+            UserDefaults.standard.object(forKey: "ytlite.mixWithOthers") == nil
+                || UserDefaults.standard.bool(forKey: "ytlite.mixWithOthers")
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.mixWithOthers") }
+    }
+
     /// ホームに戻った時の自動PiP（デフォルトON）
     static var autoPiP: Bool {
         get {

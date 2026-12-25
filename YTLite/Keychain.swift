@@ -22,6 +22,13 @@ enum SecureStore {
     /// 従来通りKeychainへの移行を試す）
     private static var keychainPersisted: Set<String> = []
     private static let cacheLock = NSLock()
+    /// UserDefaults書き込みの直列化用。cacheLock保持下で
+    /// UserDefaultsを書くと、変更通知を受けたSwiftUI側が
+    /// 描画ロック待ちになり、描画中のメイン側がcacheLock
+    /// 待ちになる循環デッドロックが起きる（実機ログで確認）。
+    /// 書き込み順序はこのロックで保ち、cacheLockは
+    /// UserDefaults操作の前に離す
+    private static let defaultsLock = NSLock()
 
     static func string(forKey key: String) -> String {
         cacheLock.lock()
@@ -41,14 +48,22 @@ enum SecureStore {
                 // 削除マーカー。Keychain側の削除を再試行し、
                 // 消せたらマーカーも消す
                 if keychainDelete(key) {
-                    UserDefaults.standard.removeObject(forKey: key)
+                    // cacheLock保持下で書くとSwiftUI側と
+                    // 循環待ちになるためメインへ逃がす
+                    DispatchQueue.main.async {
+                        UserDefaults.standard
+                            .removeObject(forKey: key)
+                    }
                 }
                 keychainPersisted.remove(key)
                 cache[key] = ""
                 return ""
             }
             if keychainWrite(key, value: fallback) {
-                UserDefaults.standard.removeObject(forKey: key)
+                DispatchQueue.main.async {
+                    UserDefaults.standard
+                        .removeObject(forKey: key)
+                }
                 keychainPersisted.insert(key)
             } else {
                 keychainPersisted.remove(key)
@@ -72,18 +87,22 @@ enum SecureStore {
     }
 
     static func setString(_ value: String, forKey key: String) {
+        defaultsLock.lock()
+        defer { defaultsLock.unlock() }
         cacheLock.lock()
-        defer { cacheLock.unlock() }
         // 同じ値がKeychainに保存済みなら書き直さない
         // （refresh tokenが更新応答で同値のまま返る場合等）
         if !value.isEmpty, cache[key] == value,
            keychainPersisted.contains(key) {
+            cacheLock.unlock()
             return
         }
         cache[key] = value
         if value.isEmpty {
             keychainPersisted.remove(key)
-            if keychainDelete(key) {
+            let deleted = keychainDelete(key)
+            cacheLock.unlock()
+            if deleted {
                 UserDefaults.standard.removeObject(forKey: key)
             } else {
                 // 削除できなかった分が再起動後に復活しない
@@ -95,9 +114,11 @@ enum SecureStore {
         }
         if keychainWrite(key, value: value) {
             keychainPersisted.insert(key)
+            cacheLock.unlock()
             UserDefaults.standard.removeObject(forKey: key)
         } else {
             keychainPersisted.remove(key)
+            cacheLock.unlock()
             UserDefaults.standard.set(value, forKey: key)
             // Keychain側に古い値が残っていると、再起動後に
             // そちらが読まれて旧トークンが復活し得るため、

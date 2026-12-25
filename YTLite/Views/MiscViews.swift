@@ -1,5 +1,28 @@
 import SwiftUI
 import UIKit
+import AVFoundation
+
+/// 設定の説明文。常時出さずⓘからシートで出す
+private struct SettingsInfo: Identifiable {
+    var title: String
+    var message: String
+    var id: String { title + message }
+}
+
+private struct SettingsInfoButton: View {
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "info.circle")
+                .font(.footnote)
+                .foregroundColor(YTColor.secondaryText.opacity(0.55))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L("詳細"))
+    }
+}
 
 // MARK: - 作成シート（＋ボタン、公式方式）
 
@@ -2196,15 +2219,18 @@ private struct OfficialTabBarValueRow: View {
     var range: ClosedRange<Double>
     var step: Double
     @State private var text = ""
+    @State private var draft: Double?
     @FocusState private var focused: Bool
 
+    /// スライド中は下書きだけ動かし、止めた時に保存・反映する
+    /// （連続したUserDefaults書き込みと再描画を避ける）
     private var clampedValue: Binding<Double> {
         Binding(
             get: {
-                min(max(value, range.lowerBound),
+                min(max(draft ?? value, range.lowerBound),
                     range.upperBound)
             },
-            set: { value = $0 })
+            set: { draft = $0 })
     }
 
     var body: some View {
@@ -2228,7 +2254,13 @@ private struct OfficialTabBarValueRow: View {
                     .accessibilityLabel(title)
                     .onSubmit { commit() }
             }
-            Slider(value: clampedValue, in: range, step: step)
+            Slider(value: clampedValue, in: range, step: step) {
+                editing in
+                if !editing, let draft {
+                    value = draft
+                    self.draft = nil
+                }
+            }
         }
         .onAppear { text = formatted(value) }
         .onChange(of: value) { _, newValue in
@@ -2268,6 +2300,7 @@ struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var oauthLoggedIn = OAuth.isLoggedIn
+    @State private var accountInfo: AccountInfo?
     @State private var deviceCode: OAuth.DeviceCode?
     @State private var loginError: String?
     @State private var loginTask: Task<Void, Never>?
@@ -2279,6 +2312,7 @@ struct SettingsSheetView: View {
     @State private var autoplayNext = Settings.autoplayNext
     @State private var backgroundPlayback = Settings.backgroundPlayback
     @State private var autoPiP = Settings.autoPiP
+    @State private var mixWithOthers = Settings.mixWithOthers
     @State private var captionsDefault = Settings.captionsDefault
     @State private var danmakuDefault = Settings.danmakuEnabled
     @State private var danmakuFontSize = Settings.danmakuFontSize
@@ -2456,6 +2490,7 @@ struct SettingsSheetView: View {
         YTExperimentDefaults.myPageGradientSaturation
     @State private var storageSizeText = ""
     @State private var doneMessage: String?
+    @State private var settingsInfo: SettingsInfo?
     @State private var playlistDebug = Settings.playlistDebug
     @State private var playlistDebugLoading = false
     // 診断クリア後の再描画用
@@ -2482,6 +2517,7 @@ struct SettingsSheetView: View {
                     NavigationLink(L("再生")) { playbackPage }
                     NavigationLink(L("表示")) { displayPage }
                     NavigationLink(L("ショート")) { shortsPage }
+                    NavigationLink(L("音楽")) { musicPage }
                     NavigationLink(L("その他")) { otherPage }
                 }
                 Section {
@@ -2507,6 +2543,38 @@ struct SettingsSheetView: View {
             loginTask?.cancel()
             loginTask = nil
         }
+        .sheet(item: $settingsInfo) { info in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(info.title)
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    Spacer()
+                    Button(L("閉じる")) { settingsInfo = nil }
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(info.message)
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.secondaryText)
+                Spacer()
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .presentationDetents([.medium])
+            .ytSheetBackground()
+        }
+    }
+
+    private func infoHeader(_ title: String,
+                            _ message: String) -> some View {
+        HStack {
+            Text(verbatim: title)
+            Spacer()
+            SettingsInfoButton {
+                settingsInfo = SettingsInfo(title: title,
+                                            message: message)
+            }
+        }
     }
 
     // MARK: カテゴリ別ページ
@@ -2514,7 +2582,6 @@ struct SettingsSheetView: View {
     private var playbackPage: some View {
         Form {
             playbackSection
-            lyricsSection
             danmakuSection
             botSection
         }
@@ -2555,13 +2622,29 @@ struct SettingsSheetView: View {
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
+    private var musicPage: some View {
+        Form {
+            musicSection
+            Section {
+                NavigationLink(L("リンクから追加したプレイリスト")) {
+                    linkedPlaylistsPage
+                }
+            }
+            lyricsSection
+            musicArtworkSection
+        }
+        .scrollContentBackground(.hidden)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("音楽"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
     private var otherPage: some View {
         Form {
             Section {
                 NavigationLink(L("実験")) { experimentPage }
-                NavigationLink(L("リンクから追加したプレイリスト")) {
-                    linkedPlaylistsPage
-                }
             }
             downloadSection
             historySection
@@ -2639,8 +2722,9 @@ struct SettingsSheetView: View {
                         .font(.caption)
                         .foregroundColor(.red)
                 }
-            } footer: {
-                Text(verbatim: L("共有リンクのlist=のIDだけを覚えます。追加したプレイリストはマイページとMusicライブラリの一覧に並びます。"))
+            } header: {
+                infoHeader(L("リンクから追加したプレイリスト"),
+                           L("共有リンクのlist=のIDだけを覚えます。追加したプレイリストはマイページとMusicライブラリの一覧に並びます。"))
             }
             Section {
                 if linkedPlaylists.isEmpty {
@@ -2765,8 +2849,9 @@ struct SettingsSheetView: View {
                     }
                 }
                 .disabled(experimentChangedCount == 0)
-            } footer: {
-                Text(verbatim: L("初期値と違う項目だけをコピーします。"))
+            } header: {
+                infoHeader(L("実験"),
+                           L("初期値と違う項目だけをコピーします。"))
             }
             if liquidGlass {
             Section {
@@ -2823,9 +2908,7 @@ struct SettingsSheetView: View {
                     defaultValue: YTExperimentDefaults.officialTabDarkShadow,
                     range: 0...0.6, step: 0.01)
             } header: {
-                Text(verbatim: L("公式風タブバー（ダーク）"))
-            } footer: {
-                Text(verbatim: L("Liquid Glass時のタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
+                infoHeader(L("公式風タブバー（ダーク）"), L("Liquid Glass時のタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
             }
             Section {
                 OfficialTabBarValueRow(
@@ -2928,9 +3011,7 @@ struct SettingsSheetView: View {
                     defaultValue: YTExperimentDefaults.myPageGradientDarkOuter,
                     range: 0...1, step: 0.01)
             } header: {
-                Text(verbatim: L("マイページグラデーション（ダーク）"))
-            } footer: {
-                Text(verbatim: L("アカウントアイコンの代表色を使う放射グラデーション。値は保存され、変更はすぐ反映される。"))
+                infoHeader(L("マイページグラデーション（ダーク）"), L("アカウントアイコンの代表色を使う放射グラデーション。値は保存され、変更はすぐ反映される。"))
             }
             Section {
                 OfficialTabBarValueRow(
@@ -2998,9 +3079,7 @@ struct SettingsSheetView: View {
                     defaultValue: YTExperimentDefaults.myPageGradientSaturation,
                     range: 0...2, step: 0.01)
             } header: {
-                Text(verbatim: L("マイページグラデーション（共通）"))
-            } footer: {
-                Text(verbatim: L("中心X・中心Yはマイページ先頭からの位置（pt）。初期値はアカウントアイコンの中心。"))
+                infoHeader(L("マイページグラデーション（共通）"), L("中心X・中心Yはマイページ先頭からの位置（pt）。初期値はアカウントアイコンの中心。"))
             }
             Section {
                 if liquidGlass {
@@ -3268,6 +3347,11 @@ struct SettingsSheetView: View {
         .navigationTitle(LK("アカウント"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .task {
+            if oauthLoggedIn {
+                accountInfo = await InnerTubeData().account()
+            }
+        }
     }
 
     // MARK: bot対策
@@ -3283,9 +3367,7 @@ struct SettingsSheetView: View {
                     Settings.cooldownEnabled = value
                 }
         } header: {
-            Text(verbatim: L("bot対策"))
-        } footer: {
-            Text(verbatim: L("bot判定されにくくするための仕組み。OFFにすると再生開始は速くなる場合があるが、判定されやすくなる。"))
+            infoHeader(L("bot対策"), L("bot判定されにくくするための仕組み。OFFにすると再生開始は速くなる場合があるが、判定されやすくなる。"))
         }
     }
 
@@ -3300,12 +3382,6 @@ struct SettingsSheetView: View {
             }
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
-            }
-            Picker(LK("Music音質"), selection: $musicAudioQuality) {
-                Text(verbatim: L("最高")).tag(0)
-                Text(verbatim: L("256kbps以下")).tag(256)
-                Text(verbatim: L("128kbps以下")).tag(128)
-                Text(verbatim: L("64kbps以下")).tag(64)
             }
             .onChange(of: musicAudioQuality) { _, value in
                 Settings.musicAudioQualityKbps = value
@@ -3332,11 +3408,55 @@ struct SettingsSheetView: View {
                         Settings.autoPiP = value
                     }
             }
+            Toggle(LK("他アプリと同時再生"), isOn: $mixWithOthers)
+                .onChange(of: mixWithOthers) { _, value in
+                    Settings.mixWithOthers = value
+                    try? AVAudioSession.sharedInstance().setCategory(
+                        .playback, mode: .moviePlayback,
+                        options: value ? [.mixWithOthers] : [])
+                }
             Toggle(LK("字幕"), isOn: $captionsDefault)
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
                 }
         }
+    }
+
+    // MARK: 音楽
+
+    private var musicSection: some View {
+        Section(LK("音楽")) {
+            Picker(LK("Music音質"), selection: $musicAudioQuality) {
+                Text(verbatim: L("最高")).tag(0)
+                Text(verbatim: L("256kbps以下")).tag(256)
+                Text(verbatim: L("128kbps以下")).tag(128)
+                Text(verbatim: L("64kbps以下")).tag(64)
+            }
+        }
+    }
+
+    private var musicArtworkSection: some View {
+            Section(LK("Musicアートワーク")) {
+                Picker(LK("Musicアートワーク画質"),
+                       selection: $musicArtworkQuality) {
+                    Text("256px").tag(256)
+                    Text("544px").tag(544)
+                    Text("720px").tag(720)
+                    Text("1080px").tag(1080)
+                }
+                .onChange(of: musicArtworkQuality) { _, _ in
+                    // オフライン曲の保存済みアートワークも
+                    // 新しい設定画質で取り直す
+                    MusicCacheStore.shared.refreshArtworkIfNeeded()
+                }
+                // 横長サムネ等は正方形枠へ中央切り抜きせず、
+                // 再生画面の枠自体を画像の縦横比にする
+                // （表示だけの切り替えでキャッシュは増えない）
+                Toggle(LK("画像比率に合わせる"),
+                       isOn: $musicArtworkMatchAspect)
+                Toggle(LK("Musicアートワークアニメーション"),
+                       isOn: $musicArtworkAnimation)
+            }
     }
 
     // MARK: 歌詞
@@ -3349,9 +3469,7 @@ struct SettingsSheetView: View {
                 Text(verbatim: L("歌詞の取得順"))
             }
         } header: {
-            Text(verbatim: L("歌詞"))
-        } footer: {
-            Text(verbatim: L("Musicの歌詞をどの提供元から取るかの順番と有効/無効。"))
+            infoHeader(L("歌詞"), L("Musicの歌詞をどの提供元から取るかの順番と有効/無効。"))
         }
     }
 
@@ -3414,11 +3532,8 @@ struct SettingsSheetView: View {
                     }
             }
         } header: {
-            Text(verbatim: L("弾幕"))
-        } footer: {
-            if danmakuDefault {
-                Text(verbatim: L("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。ライブ／チャットリプレイでも流れ、ライブは一気に流れないよう少しずつ表示する。"))
-            }
+            infoHeader(L("弾幕"),
+                       L("表示時間はコメントが画面を横切る時間。60fpsは滑らかだが描画負荷が増える。ライブ／チャットリプレイでも流れ、ライブは一気に流れないよう少しずつ表示する。"))
         }
     }
 
@@ -3494,27 +3609,6 @@ struct SettingsSheetView: View {
                     Text("YTLite").tag("ytlite")
                     Text("Music").tag("music")
                 }
-            }
-            Section(LK("Musicアートワーク")) {
-                Picker(LK("Musicアートワーク画質"),
-                       selection: $musicArtworkQuality) {
-                    Text("256px").tag(256)
-                    Text("544px").tag(544)
-                    Text("720px").tag(720)
-                    Text("1080px").tag(1080)
-                }
-                .onChange(of: musicArtworkQuality) { _, _ in
-                    // オフライン曲の保存済みアートワークも
-                    // 新しい設定画質で取り直す
-                    MusicCacheStore.shared.refreshArtworkIfNeeded()
-                }
-                // 横長サムネ等は正方形枠へ中央切り抜きせず、
-                // 再生画面の枠自体を画像の縦横比にする
-                // （表示だけの切り替えでキャッシュは増えない）
-                Toggle(LK("画像比率に合わせる"),
-                       isOn: $musicArtworkMatchAspect)
-                Toggle(LK("Musicアートワークアニメーション"),
-                       isOn: $musicArtworkAnimation)
             }
             Section(LK("言語")) {
                 Picker(LK("言語"), selection: $appLanguage) {
@@ -3616,9 +3710,7 @@ struct SettingsSheetView: View {
               .padding(.leading, 16)
             }
         } header: {
-            Text("DeArrow・SponsorBlock")
-        } footer: {
-            Text(verbatim: L("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。"))
+            infoHeader("DeArrow・SponsorBlock", L("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。"))
         }
     }
 
@@ -3642,9 +3734,7 @@ struct SettingsSheetView: View {
                 }
             }
         } header: {
-            Text(verbatim: L("ダウンロード"))
-        } footer: {
-            Text(verbatim: L("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声とアートワーク（設定画質）を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。"))
+            infoHeader(L("ダウンロード"), L("Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声とアートワーク（設定画質）を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。"))
         }
     }
 
@@ -3668,9 +3758,7 @@ struct SettingsSheetView: View {
                 doneMessage = L("検索履歴をクリアしました。")
             }
         } header: {
-            Text(verbatim: L("履歴とプライバシー"))
-        } footer: {
-            Text(verbatim: L("サーバー履歴はデバイスコードログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。"))
+            infoHeader(L("履歴とプライバシー"), L("サーバー履歴はデバイスコードログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。Musicの再生はサーバー履歴にもローカル履歴にも送らない。"))
         }
     }
 
@@ -3749,9 +3837,7 @@ struct SettingsSheetView: View {
             }
             .disabled(playlistDebugLoading)
         } header: {
-            Text(verbatim: L("診断"))
-        } footer: {
-            Text(verbatim: L("通信量HUDは指で移動できる。端末全体の通信量のため他アプリ分も混ざるが、加算はアプリ表示中とPiP／バックグラウンド再生中だけ。"))
+            infoHeader(L("診断"), L("通信量HUDは指で移動できる。端末全体の通信量のため他アプリ分も混ざるが、加算はアプリ表示中とPiP／バックグラウンド再生中だけ。"))
         }
     }
 
@@ -3949,12 +4035,48 @@ struct SettingsSheetView: View {
 
     // MARK: アカウント（Googleログイン、デバイスコード方式）
 
+    private var tokenExpiryText: String {
+        let remaining = Settings.oauthTokenExpiry
+            .timeIntervalSinceNow
+        if remaining <= 0 { return L("期限切れ（次回更新）") }
+        let hours = Int(remaining / 3600)
+        if hours >= 1 { return Lf("あと%@時間", "\(hours)") }
+        return Lf("あと%@分", "\(max(1, Int(remaining / 60)))")
+    }
+
     @ViewBuilder
     private var oauthSection: some View {
         Section(LK("アカウント")) {
             if oauthLoggedIn {
-                Label(L("ログイン済み"), systemImage: "checkmark.circle.fill")
-                    .foregroundColor(.green)
+                HStack(spacing: 14) {
+                    ZStack {
+                        Circle().fill(YTColor.surface)
+                        CachedImage(url: accountInfo?.avatarURL
+                                        ?? URL(string: Settings.accountAvatarURL),
+                                    maxPixelSize: 168, fadesIn: false)
+                            .scaledToFill()
+                    }
+                    .frame(width: 56, height: 56)
+                    .clipShape(Circle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: accountInfo?.name ?? L("アカウント"))
+                            .font(.headline)
+                        if let handle = accountInfo?.handle {
+                            Text(verbatim: handle)
+                                .font(.subheadline)
+                                .foregroundColor(.gray)
+                        }
+                        Label(L("ログイン済み"),
+                              systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                    }
+                }
+                .padding(.vertical, 4)
+                LabeledContent(LK("ログイン方式"),
+                               value: L("デバイスコード"))
+                LabeledContent(LK("トークン期限"),
+                               value: tokenExpiryText)
                 Button(L("ログアウト"), role: .destructive) {
                     OAuth.logout()
                     if !Settings.isLoggedIn {
@@ -4037,6 +4159,7 @@ struct SettingsSheetView: View {
 /// 取得済みの歌詞キャッシュは次に歌詞を開いた時に捨てて
 /// 取り直す（MusicView側で設定の署名を見ている）
 struct LyricsProviderSettingsView: View {
+    @State private var showInfo = false
     @State private var providers = Settings.lyricsProviderOrder
     @State private var disabled = Settings.disabledLyricsProviders
 
@@ -4061,8 +4184,12 @@ struct LyricsProviderSettingsView: View {
                                    toOffset: destination)
                     Settings.lyricsProviderOrder = providers
                 }
-            } footer: {
-                Text(verbatim: L("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。"))
+            } header: {
+                HStack {
+                    Text(verbatim: L("歌詞の取得順"))
+                    Spacer()
+                    SettingsInfoButton { showInfo = true }
+                }
             }
             Section {
                 Button(L("デフォルトに戻す")) {
@@ -4078,6 +4205,26 @@ struct LyricsProviderSettingsView: View {
         .navigationTitle(LK("歌詞の取得順"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .sheet(isPresented: $showInfo) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(verbatim: L("歌詞の取得順"))
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    Spacer()
+                    Button(L("閉じる")) { showInfo = false }
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(verbatim: L("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。"))
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.secondaryText)
+                Spacer()
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .presentationDetents([.medium])
+            .ytSheetBackground()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 EditButton()
