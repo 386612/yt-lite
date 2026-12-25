@@ -2902,12 +2902,12 @@ struct SettingsSheetView: View {
                     Button(L("プレビュー")) { skipPreviewTrigger += 1 }
                 }
                 OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.45, range: 0.1...1, step: 0.01)
-                OfficialTabBarValueRow(title: L("端フェード開始"), value: $skipEdgeFadeStart, defaultValue: 0, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("端フェード時間"), value: $skipEdgeFadeDuration, defaultValue: 0.125, range: 0.01...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("端縮小開始"), value: $skipEdgeFadeStart, defaultValue: 0, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("端縮小時間"), value: $skipEdgeFadeDuration, defaultValue: 0.125, range: 0.01...1, step: 0.01)
                 OfficialTabBarValueRow(title: L("元内が進む遅れ"), value: $skipMoveDelay, defaultValue: 0, range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(title: L("元内が進む速さ"), value: $skipMoveSpeed, defaultValue: 1, range: 0.3...3, step: 0.05)
-                OfficialTabBarValueRow(title: L("新内フェード開始"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("新内フェード時間"), value: $skipInnerFadeDuration, defaultValue: 0.55, range: 0.01...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("新内ズーム開始"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("新内ズーム時間"), value: $skipInnerFadeDuration, defaultValue: 0.55, range: 0.01...1, step: 0.01)
                 }
             } header: {
                 Text(verbatim: L("Music"))

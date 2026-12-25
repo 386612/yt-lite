@@ -183,6 +183,16 @@ final class MusicNowPlayingState: ObservableObject {
     @Published var artworkAspects: [String: Double] = [:]
     @Published var artworkHighRes: Bool = false
     @Published var nowPlayingPullLocked: Bool?
+    /// プル中の指速度の計測（表示には使わない）。
+    /// 離した瞬間に初速度としてバネへ引き継ぎ、
+    /// 速度が0へ落ちて減速して見えるのを防ぐ
+    var pullLastTranslationY: Double?
+    var pullLastTime: Date?
+    var pullVelocityY: Double = 0
+    /// 離した直後の遷移だけに使うバネ（応答・減衰・
+    /// 展開度/秒の初速度）。次の開閉・プル開始で消す
+    var releaseSpring: (response: Double, damping: Double,
+                        velocity: Double)?
     @Published var skipPreviousTrigger: Int = 0
     @Published var skipNextTrigger: Int = 0
 }
@@ -928,6 +938,35 @@ private struct MusicViewContent: View {
         get { state.nowPlaying.nowPlayingPullLocked }
         nonmutating set { state.nowPlaying.nowPlayingPullLocked = newValue }
     }
+    /// response/dampingFraction指定のバネと同等の硬さで、
+    /// 初速度（展開度/秒）を持てるバネ。`.spring`は
+    /// 初速度を渡せないためinterpolatingSpringへ換算する
+    /// （質量1、剛性=(2π/response)²、減衰係数=4π×減衰率/response）
+    private func springWithVelocity(
+        response: Double, dampingFraction: Double,
+        initialVelocity: Double) -> Animation {
+        .interpolatingSpring(
+            mass: 1,
+            stiffness: pow(2 * Double.pi / response, 2),
+            damping: 4 * Double.pi * dampingFraction / response,
+            initialVelocity: initialVelocity)
+    }
+    /// 展開度変化へ付けるアニメーション。プル中は指追従を
+    /// 優先して切り、離した直後は指速度を引き継いだバネ、
+    /// それ以外は通常の開閉バネ
+    private var nowPlayingProgressAnimation: Animation? {
+        if nowPlayingPullLocked == true { return nil }
+        guard musicArtworkAnimation else {
+            return .easeInOut(duration: 0.25)
+        }
+        if let release = state.nowPlaying.releaseSpring {
+            return springWithVelocity(
+                response: release.response,
+                dampingFraction: release.damping,
+                initialVelocity: release.velocity)
+        }
+        return .spring(response: 0.55, dampingFraction: 0.92)
+    }
     private var showSettings: Bool {
         get { state.chrome.showSettings }
         nonmutating set { state.chrome.showSettings = newValue }
@@ -1328,12 +1367,7 @@ private struct MusicViewContent: View {
         // 状態通知経由の再評価ではwithAnimationの
         // トランザクションが伝わらず即時切替になるため。
         // プル中は指追従を優先してアニメーションを切る
-        .animation(nowPlayingPullLocked == true
-                   ? nil
-                   : (musicArtworkAnimation
-                      ? .spring(response: 0.55,
-                                dampingFraction: 0.92)
-                      : .easeInOut(duration: 0.25)),
+        .animation(nowPlayingProgressAnimation,
                    value: nowPlayingProgress)
         .animation(.easeInOut(duration: 0.3), value: showLyrics)
         .animation(.easeInOut(duration: 0.3),
@@ -3396,10 +3430,31 @@ private struct MusicViewContent: View {
                     // 外し、進行中だった展開アニメーションの
                     // 完了通知も無効化する
                     state.nowPlaying.nowPlayingTransitionGeneration += 1
+                    state.nowPlaying.releaseSpring = nil
+                    state.nowPlaying.pullVelocityY = 0
+                    state.nowPlaying.pullLastTranslationY = nil
+                    state.nowPlaying.pullLastTime = nil
                     withAnimation(.easeOut(duration: 0.15)) {
                         nowPlayingExpandedSettled = false
                     }
                 }
+                // 指速度（pt/秒）を平滑化して記録する。
+                // 離した時に展開度/秒へ換算して初速度にする
+                let nowPlayingState = state.nowPlaying
+                if let lastY = nowPlayingState.pullLastTranslationY,
+                   let lastTime = nowPlayingState.pullLastTime {
+                    let dt = value.time.timeIntervalSince(lastTime)
+                    if dt > 0.001 && dt < 0.1 {
+                        let instant =
+                            (Double(value.translation.height) - lastY) / dt
+                        nowPlayingState.pullVelocityY =
+                            nowPlayingState.pullVelocityY * 0.5
+                            + instant * 0.5
+                    }
+                }
+                nowPlayingState.pullLastTranslationY =
+                    Double(value.translation.height)
+                nowPlayingState.pullLastTime = value.time
                 // 400pt引くと再生バーまで縮む。アートワーク中心の
                 // 移動量が概ね指と一致する距離
                 var transaction = Transaction()
@@ -3414,16 +3469,34 @@ private struct MusicViewContent: View {
                 let wasPulling = nowPlayingPullLocked == true
                 nowPlayingPullLocked = nil
                 guard wasPulling else { return }
+                // 指が止まってから離した場合は速度0扱い。
+                // 400ptで展開度1ぶんなのでpt/秒÷400が
+                // 展開度/秒。下向きは展開度が減る向き
+                let heldStill = state.nowPlaying.pullLastTime.map {
+                    value.time.timeIntervalSince($0) > 0.08
+                } ?? true
+                let velocityY = heldStill
+                    ? 0 : state.nowPlaying.pullVelocityY
+                let initialVelocity = min(max(
+                    -velocityY / 400, -6), 6)
                 if value.translation.height > 90
                     || (value.translation.height > 40
                         && value.predictedEndTranslation.height > 160) {
-                    closeNowPlaying()
+                    closeNowPlaying(
+                        initialVelocity: initialVelocity)
                 } else {
+                    if musicArtworkAnimation {
+                        state.nowPlaying.releaseSpring =
+                            (response: 0.4, damping: 0.86,
+                             velocity: initialVelocity)
+                    }
                     animateNowPlayingProgress(
                         to: 1,
                         animation: musicArtworkAnimation
-                            ? .spring(response: 0.4,
-                                      dampingFraction: 0.86)
+                            ? springWithVelocity(
+                                response: 0.4,
+                                dampingFraction: 0.86,
+                                initialVelocity: initialVelocity)
                             : .easeInOut(duration: 0.25))
                 }
             }
@@ -3700,6 +3773,9 @@ private struct MusicViewContent: View {
                     .scaledToFill()
                     .blur(radius: 40)
                     .opacity(0.8)
+                    .id(track.id)
+                    .transition(.opacity)
+                    .animation(.easeInOut(duration: 0.6), value: track.id)
                 Color.black.opacity(0.35)
             }
             .ignoresSafeArea()
@@ -3758,6 +3834,7 @@ private struct MusicViewContent: View {
 
     private func openNowPlaying() {
         nowPlayingPullLocked = nil
+        state.nowPlaying.releaseSpring = nil
         animateNowPlayingProgress(
             to: 1,
             animation: musicArtworkAnimation
@@ -3787,12 +3864,26 @@ private struct MusicViewContent: View {
         }
     }
 
-    private func closeNowPlaying() {
+    private func closeNowPlaying(
+        initialVelocity: Double? = nil) {
+        // プルから離して閉じる時は指速度を初速度にする。
+        // ボタン等から閉じる時は通常バネに戻す
+        if musicArtworkAnimation, let initialVelocity {
+            state.nowPlaying.releaseSpring =
+                (response: 0.5, damping: 0.92,
+                 velocity: initialVelocity)
+        } else {
+            state.nowPlaying.releaseSpring = nil
+        }
         animateNowPlayingProgress(
             to: 0,
             animation: musicArtworkAnimation
-                ? .spring(response: 0.5,
-                          dampingFraction: 0.92)
+                ? (initialVelocity.map {
+                    springWithVelocity(
+                        response: 0.5, dampingFraction: 0.92,
+                        initialVelocity: $0)
+                   } ?? .spring(response: 0.5,
+                                dampingFraction: 0.92))
                 : .easeInOut(duration: 0.25))
     }
 
@@ -3816,11 +3907,11 @@ private struct MusicViewContent: View {
         // ミニ表示は従来寸法
         let pauseScale: CGFloat
         if waveformStyle == .off {
-            pauseScale = player.isPlaying
+            pauseScale = player.isPlaybackActive
                 ? 1.0
                 : 1.0 - 0.129 * progress
         } else {
-            pauseScale = player.isPlaying
+            pauseScale = player.isPlaybackActive
                 ? 1.0
                 : 1.0 - 0.06 * progress
         }
@@ -3900,7 +3991,7 @@ private struct MusicViewContent: View {
         .scaleEffect(scale * pauseScale)
         .animation(.spring(response: 0.42,
                            dampingFraction: 0.9),
-                   value: player.isPlaying)
+                   value: player.isPlaybackActive)
         // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
         .animation(.easeInOut(duration: 0.3), value: waveformStyle)
         // アートワークのオン／オフも滑らかに移る
@@ -4611,6 +4702,7 @@ private struct MusicViewContent: View {
 
     @ViewBuilder
     private func lyricsView(_ track: VideoItem) -> some View {
+        Group {
         if let lyrics = lyricsCache[track.id],
            !lyrics.lines.isEmpty {
             SyncedLyricsView(player: player, lines: lyrics.lines,
@@ -4642,7 +4734,12 @@ private struct MusicViewContent: View {
             Spacer()
         } else {
             LyricsLoadingSkeleton()
+                .transition(.opacity)
         }
+        }
+        .transition(.opacity.combined(with: .offset(y: 10)))
+        .animation(.easeOut(duration: 0.35),
+                   value: lyricsCache[track.id] == nil)
     }
 
     /// シャッフル切替でキューの残りをその場で並び替える。
@@ -5921,7 +6018,7 @@ private struct MusicBarProgress: View {
 /// （Music方式。動画ページの相対シークとは別）。
 /// 縦方向が勝ったドラッグは無視して下プルで閉じる側に任せる
 /// スキップボタン。二つの三角が進行方向へ流れ、端が
-/// 早く消えて内側から新しい三角が出てくる
+/// 早く縮んで消え、内側から新しい三角がズームして出てくる
 struct SkipTrianglesView: View {
     var direction: CGFloat
     var trigger: Int
@@ -5940,15 +6037,15 @@ struct SkipTrianglesView: View {
 
     var body: some View {
         ZStack {
-            // 端はその場で消え、内側が進み、新しい三角が
-            // 内側から遅れて現れる
+            // 端はその場で縮んで消え、内側が進み、新しい三角が
+            // 内側から遅れてズームして現れる（フェードなし）
             triangle(offset: -direction * CGFloat(skipSpacing),
-                     opacity: min(1, max(0, (phase - CGFloat(skipDelay)) / max(0.01, CGFloat(skipInnerFadeDuration)))))
+                     scale: min(1, max(0, (phase - CGFloat(skipDelay)) / max(0.01, CGFloat(skipInnerFadeDuration)))))
             triangle(offset: -direction * CGFloat(skipSpacing)
                         + direction * CGFloat(skipSpacing * 2) * pow(max(0, (phase - CGFloat(skipMoveDelay)) / max(0.05, 1 - CGFloat(skipMoveDelay))), CGFloat(skipMoveSpeed)),
-                     opacity: 1)
+                     scale: 1)
             triangle(offset: direction * CGFloat(skipSpacing),
-                     opacity: 1 - min(1, max(0, (phase - CGFloat(skipEdgeFadeStart)) / max(0.01, CGFloat(skipEdgeFadeDuration)))))
+                     scale: 1 - min(1, max(0, (phase - CGFloat(skipEdgeFadeStart)) / max(0.01, CGFloat(skipEdgeFadeDuration)))))
         }
         .frame(width: 56, height: 36)
         .onChange(of: trigger) {
@@ -5967,14 +6064,14 @@ struct SkipTrianglesView: View {
     }
 
     private func triangle(offset: CGFloat,
-                          opacity: CGFloat) -> some View {
+                          scale: CGFloat) -> some View {
         Image(systemName: direction > 0
               ? "play.fill" : "play.fill")
             .font(.system(size: 24))
             .foregroundColor(.white)
             .rotationEffect(.degrees(direction > 0 ? 0 : 180))
+            .scaleEffect(max(scale, 0))
             .offset(x: offset)
-            .opacity(Double(opacity))
     }
 }
 
@@ -6304,7 +6401,8 @@ private struct LyricsLoadingSkeleton: View {
     @State private var phase: CGFloat = -1
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            ForEach([0.72, 0.52, 0.84, 0.44, 0.66, 0.58], id: \.self) { ratio in
+            ForEach([0.72, 0.52, 0.84, 0.44, 0.66, 0.58,
+                     0.78, 0.48, 0.62, 0.88, 0.54, 0.70], id: \.self) { ratio in
                 Capsule()
                     .fill(Color.white.opacity(0.14))
                     .overlay {
