@@ -2384,7 +2384,6 @@ struct SaveToPlaylistSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var playlists: [PlaylistItem] = []
     @State private var isLoading = true
-    @State private var newTitle = ""
     @State private var busy = false
     @State private var message: String?
     private let api = InnerTubeData()
@@ -2418,22 +2417,6 @@ struct SaveToPlaylistSheet: View {
                     }
                 }
             }
-            Divider().background(YTColor.divider)
-            HStack(spacing: 10) {
-                TextField(LK("新しい再生リスト名"), text: $newTitle)
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(YTColor.surface)
-                    .cornerRadius(10)
-                Button(L("作成")) {
-                    Task { await create() }
-                }
-                .font(.subheadline.bold())
-                .foregroundColor(YTColor.primaryText)
-                .disabled(newTitle.trimmingCharacters(in: .whitespaces).isEmpty || busy)
-            }
-            .padding(16)
         }
         .background(YTColor.background)
         .task {
@@ -2475,17 +2458,6 @@ struct SaveToPlaylistSheet: View {
         busy = false
     }
 
-    private func create() async {
-        let title = newTitle.trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty else { return }
-        busy = true
-        if await api.createPlaylist(title: title, videoID: video.id) {
-            dismiss()
-        } else {
-            message = L("再生リストの作成に失敗しました。")
-        }
-        busy = false
-    }
 }
 
 /// ライブチャット欄（表示のみ。投稿は削除に

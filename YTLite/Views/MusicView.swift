@@ -953,6 +953,12 @@ private struct MusicViewContent: View {
     /// 展開度変化へ付けるアニメーション。プル中は指追従を
     /// 優先して切り、離した直後は指速度を引き継いだバネ、
     /// それ以外は通常の開閉バネ
+    /// 透明度の段階を早めに始めて徐々に変えるための
+    /// smoothstep（0〜1に丸めて両端を緩やかにする）
+    private func smoothStep(_ value: Double) -> Double {
+        let t = min(max(value, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
     private var nowPlayingProgressAnimation: Animation? {
         if nowPlayingPullLocked == true { return nil }
         guard musicArtworkAnimation else {
@@ -1231,7 +1237,7 @@ private struct MusicViewContent: View {
                     .padding(.bottom, tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
-                    .opacity(max(0, 1 - nowPlayingProgress * 3.0))
+                    .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
                     .allowsHitTesting(nowPlayingProgress < 0.5)
             }
             if let track = currentTrack {
@@ -1239,7 +1245,7 @@ private struct MusicViewContent: View {
                 // 表示は展開度でフェードし、閉じている間は
                 // タッチを受けない
                 nowPlayingView(track)
-                    .opacity(min(1, nowPlayingProgress * 2.5))
+                    .opacity(smoothStep(nowPlayingProgress / 0.9))
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
                 // 円形波形とアートワークの上下はアートワーク
@@ -4277,6 +4283,7 @@ private struct MusicViewContent: View {
                         Text(L("既存")).tag("existing")
                         Text(L("クロスフェード")).tag("crossfade")
                         Text(L("スライド")).tag("slide")
+                        Text(L("シャッフル")).tag("shuffle")
                     }
                     Picker(L("アートワーク位置"), selection: Binding(
                         get: { artworkPosition },
@@ -4733,7 +4740,7 @@ private struct MusicViewContent: View {
                              offset: lyricsOffsets[track.id] ?? 0,
                              wordSyncOn: lyricsWordSyncOn)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .transition(.opacity.combined(with: .offset(y: 10)))
+                .transition(.opacity)
         } else if let lyrics = lyricsCache[track.id] {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -4751,7 +4758,7 @@ private struct MusicViewContent: View {
                 .padding(.vertical, 20)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .transition(.opacity.combined(with: .offset(y: 10)))
+            .transition(.opacity)
         } else if lyricsFailedIDs.contains(track.id) {
             VStack {
                 Spacer()
@@ -6530,10 +6537,36 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             view.backCard.transform = .identity
             view.frontImageView.image = syncImage()
             if style == "existing" {
+                view.bringSubviewToFront(view.frontCard)
                 view.frontCard.alpha = 1
                 view.frontCard.transform = .identity
                 view.backCard.alpha = 0
+            } else if style == "shuffle" {
+                // 新曲を後ろに少し小さく重ね、前曲が左下へ
+                // 抜けると新曲が前に収まる（傾きなし）
+                view.bringSubviewToFront(view.backCard)
+                view.frontCard.alpha = 0.85
+                view.frontCard.transform =
+                    CGAffineTransform(scaleX: 0.9, y: 0.9)
+                    .translatedBy(x: 16, y: 18)
+                UIView.animate(
+                    withDuration: 0.5, delay: 0,
+                    usingSpringWithDamping: 0.88,
+                    initialSpringVelocity: 0,
+                    options: [.allowUserInteraction,
+                              .beginFromCurrentState]) {
+                    view.frontCard.alpha = 1
+                    view.frontCard.transform = .identity
+                    view.backCard.alpha = 0
+                    view.backCard.transform =
+                        CGAffineTransform(scaleX: 0.92, y: 0.92)
+                        .translatedBy(x: -140, y: 32)
+                } completion: { _ in
+                    view.bringSubviewToFront(view.frontCard)
+                    view.backCard.transform = .identity
+                }
             } else {
+                view.bringSubviewToFront(view.frontCard)
                 view.frontCard.alpha = 0
                 view.frontCard.transform =
                     CGAffineTransform(
@@ -6717,7 +6750,12 @@ private struct MusicPlayerBackground: UIViewRepresentable {
 
 private struct LyricsLoadingSkeleton: View {
     @State private var phase: CGFloat = -1
+    // 読み込みが速い時にチラつかないよう、出すまで少し待つ
+    @State private var shown = false
     var body: some View {
+        // 表示領域の実寸で枠を固定する。中身が領域より
+        // 高いとマスクのフェード範囲が領域外へ出てしまう
+        GeometryReader { geo in
         VStack(alignment: .leading, spacing: 18) {
             ForEach([0.72, 0.52, 0.84, 0.44, 0.66, 0.58,
                      0.78, 0.48, 0.62, 0.88, 0.54, 0.70], id: \.self) { ratio in
@@ -6739,10 +6777,7 @@ private struct LyricsLoadingSkeleton: View {
         }
         .padding(.horizontal, 28)
         .padding(.top, 64)
-        // 中身が表示領域より高いとマスクのフェード範囲が
-        // 画面外へ出て下端が切れるだけになるため、
-        // 表示領域の高さに固定してからマスクする
-        .frame(maxWidth: .infinity, maxHeight: .infinity,
+        .frame(width: geo.size.width, height: geo.size.height,
                alignment: .topLeading)
         // 歌詞本体と同じ上下10%フェード
         .mask {
@@ -6755,9 +6790,18 @@ private struct LyricsLoadingSkeleton: View {
                 ],
                 startPoint: .top, endPoint: .bottom)
         }
+        }
+        .opacity(shown ? 1 : 0)
         .onAppear {
             withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
                 phase = 1
+            }
+            Task {
+                try? await Task.sleep(
+                    nanoseconds: 350_000_000)
+                withAnimation(.easeOut(duration: 0.25)) {
+                    shown = true
+                }
             }
         }
     }
