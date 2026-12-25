@@ -1237,12 +1237,18 @@ private struct PageTransitionFadeModifier: ViewModifier {
     var hitTestingOnlyAtRest = false
 
     func body(content: Content) -> some View {
+        // 完全透明の間は描画自体を止める（遷移の重さ対策）
+        if transition.pageDragProgress >= 0.42
+            || transition.openProgress == 0 {
+            Color.clear
+        } else {
         content
             .opacity((1.0 - min(transition.pageDragProgress * 2.4, 1.0))
                      * Double(transition.openProgress))
             .offset(y: transition.pageDragProgress * 60)
             .allowsHitTesting(!hitTestingOnlyAtRest
                               || transition.pageDragProgress == 0)
+        }
     }
 }
 

@@ -9,6 +9,27 @@ private struct SettingsInfo: Identifiable {
     var id: String { title + message }
 }
 
+private struct PulsingDot: View {
+    @State private var pulsing = false
+    var body: some View {
+        ZStack {
+            Circle().fill(Color.green.opacity(0.5))
+                .frame(width: 8, height: 8)
+                .scaleEffect(pulsing ? 2.2 : 1)
+                .opacity(pulsing ? 0 : 0.7)
+            Circle().fill(Color.green)
+                .frame(width: 8, height: 8)
+        }
+        .frame(width: 12, height: 12)
+        .onAppear {
+            withAnimation(.easeOut(duration: 1.4)
+                .repeatForever(autoreverses: false)) {
+                pulsing = true
+            }
+        }
+    }
+}
+
 private struct SettingsInfoButton: View {
     var action: () -> Void
     var body: some View {
@@ -2526,6 +2547,7 @@ struct SettingsSheetView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .listRowBackground(YTColor.surface)
             .background(YTColor.background)
             .tint(YTColor.blue)
             .navigationTitle(LK("設定"))
@@ -2588,6 +2610,7 @@ struct SettingsSheetView: View {
         .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
         .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("再生"))
@@ -2603,6 +2626,7 @@ struct SettingsSheetView: View {
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
         .animation(.easeInOut(duration: 0.2), value: liquidGlass)
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("表示"))
@@ -2615,6 +2639,7 @@ struct SettingsSheetView: View {
             shortsSection
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("ショート"))
@@ -2634,6 +2659,7 @@ struct SettingsSheetView: View {
             musicArtworkSection
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("音楽"))
@@ -2651,6 +2677,7 @@ struct SettingsSheetView: View {
             otherSection
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("その他"))
@@ -2679,6 +2706,7 @@ struct SettingsSheetView: View {
             diagnosticsSection
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("診断"))
@@ -2779,6 +2807,7 @@ struct SettingsSheetView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("リンクから追加したプレイリスト"))
@@ -3095,6 +3124,7 @@ struct SettingsSheetView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("実験"))
@@ -3342,6 +3372,7 @@ struct SettingsSheetView: View {
             oauthSection
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("アカウント"))
@@ -3408,7 +3439,14 @@ struct SettingsSheetView: View {
                         Settings.autoPiP = value
                     }
             }
-            Toggle(LK("他アプリと同時再生"), isOn: $mixWithOthers)
+            HStack {
+                Toggle(LK("他アプリと同時再生"), isOn: $mixWithOthers)
+                SettingsInfoButton {
+                    settingsInfo = SettingsInfo(
+                        title: L("他アプリと同時再生"),
+                        message: L("ONにすると他アプリの音声と同時に再生できるが、ロック画面やコントロールセンターのNowPlaying表示とリモコン操作が出なくなる。"))
+                }
+            }
                 .onChange(of: mixWithOthers) { _, value in
                     Settings.mixWithOthers = value
                     try? AVAudioSession.sharedInstance().setCategory(
@@ -4066,10 +4104,12 @@ struct SettingsSheetView: View {
                                 .font(.subheadline)
                                 .foregroundColor(.gray)
                         }
-                        Label(L("ログイン済み"),
-                              systemImage: "checkmark.circle.fill")
-                            .font(.caption)
-                            .foregroundColor(.green)
+                        HStack(spacing: 5) {
+                            PulsingDot()
+                            Text(verbatim: L("ログイン済み"))
+                        }
+                        .font(.caption)
+                        .foregroundColor(.green)
                     }
                 }
                 .padding(.vertical, 4)
@@ -4200,6 +4240,7 @@ struct LyricsProviderSettingsView: View {
             }
         }
         .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
         .background(YTColor.background)
         .tint(YTColor.blue)
         .navigationTitle(LK("歌詞の取得順"))

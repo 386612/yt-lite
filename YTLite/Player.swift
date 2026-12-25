@@ -416,6 +416,8 @@ final class PlayerController: ObservableObject {
     /// 再読み込みで解決からやり直す時に、読み直し後の
     /// 再生位置として引き継ぐ値（loadが捕捉して消費する）
     private var reloadResumeTime: Double?
+    /// AVFoundation -11819（メディア基盤リセット）の自動再試行回数
+    private var mediaResetRetryCount = 0
     /// 再読み込みで解決からやり直す時に引き継ぐ字幕選択。
     /// pending=trueの間だけ有効で、id=nilは字幕OFFの保持
     private var captionRestorePending = false
@@ -823,7 +825,16 @@ final class PlayerController: ObservableObject {
             \.timeControlStatus, options: [.new]
         ) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                self?.refreshBuffering()
+                guard let self else { return }
+                // 他アプリ再生等で外から止められた時も
+                // 再生／一時停止表示を実状態へ合わせる
+                let playing = self.player.timeControlStatus
+                    == .playing
+                if playing != self.isPlaying,
+                   self.player.currentItem != nil {
+                    self.isPlaying = playing
+                }
+                self.refreshBuffering()
             }
         }
     }
@@ -1047,6 +1058,9 @@ final class PlayerController: ObservableObject {
         isPlaying = false
         boosting = false
         boostWasPlaying = false
+        if currentVideoID != videoID {
+            mediaResetRetryCount = 0
+        }
         currentVideoID = videoID
         currentAudioOnly = audioOnly
         currentStreamCandidate = nil
@@ -1717,6 +1731,19 @@ final class PlayerController: ObservableObject {
                     + (diagnostic.map { " / " + $0 } ?? "")
                     + " audioOnly=\(currentAudioOnly)"
                     + " 試行列=[\(attemptsDiagText())]")
+            // メディア基盤リセットはアイテム作り直しで
+            // 直ることが多いため、2回まで自動で再試行する
+            if nsError?.code == -11819,
+               mediaResetRetryCount < 2 {
+                mediaResetRetryCount += 1
+                errorMessage = nil
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(
+                        nanoseconds: 500_000_000)
+                    self?.reloadCurrentPlayback()
+                }
+                return
+            }
             let status = loaderStatus(for: attempt)
             errorMessage = L("再生エラー: ")
                 + (item.error?.localizedDescription ?? L("不明"))

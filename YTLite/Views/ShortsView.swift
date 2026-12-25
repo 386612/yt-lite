@@ -1094,7 +1094,7 @@ private struct ShortPageView: View {
                 .font(.system(size: 20))
                 .foregroundColor(.white)
                 .frame(width: 40, height: 40)
-                .ytGlassCircle(fallback: Color.black.opacity(0.45))
+                .ytFrostedCircle(fallback: Color.black.opacity(0.45))
             if !label.isEmpty {
                 Text(label)
                     .font(.caption2.bold())
@@ -1454,7 +1454,7 @@ private struct CreatorChannelPageView: View {
                         .frame(width: 40, height: 40)
                         .contentShape(Circle())
                 }
-                .ytGlassCircle(interactive: false)
+                .ytFrostedCircle(interactive: false)
                 Spacer()
             }
             .padding(.horizontal, 12)

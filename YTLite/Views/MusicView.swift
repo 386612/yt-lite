@@ -5922,11 +5922,14 @@ private struct SkipTrianglesView: View {
 
     var body: some View {
         ZStack {
-            triangle(offset: -direction * 27 + direction * 18 * phase,
-                     opacity: max(0, (phase - 0.33) / 0.67))
-            triangle(offset: -direction * 9 + direction * 18 * phase,
+            // 端はその場で消え、内側が進み、新しい三角が
+            // 内側から遅れて現れる
+            triangle(offset: -direction * 9,
+                     opacity: max(0, (phase - 0.45) / 0.55))
+            triangle(offset: -direction * 9
+                        + direction * 18 * phase,
                      opacity: 1)
-            triangle(offset: direction * 9 + direction * 18 * phase,
+            triangle(offset: direction * 9,
                      opacity: 1 - min(phase * 8, 1))
         }
         .frame(width: 56, height: 36)

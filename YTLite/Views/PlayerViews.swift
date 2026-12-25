@@ -429,16 +429,18 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
             // 拡大アニメーションが途中で止まると下部一覧だけ
             // 透明のまま残るため、完了後に進行度を確定させる
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.8) { [weak self] in
-                guard let self,
-                      self.presentedVideo?.id == video.id,
-                      !self.isMinimizing else { return }
-                if self.pageDragProgress != 0 {
-                    self.pageDragProgress = 0
-                }
-                if self.openProgress != 1 {
-                    self.openProgress = 1
+            for delay in [0.8, 1.4] {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + delay) { [weak self] in
+                    guard let self,
+                          self.presentedVideo?.id == video.id,
+                          !self.isMinimizing else { return }
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        self.pageDragProgress = 0
+                        self.openProgress = 1
+                    }
                 }
             }
         } else if !fromMini, !wasPresented,
@@ -453,6 +455,20 @@ final class PlaybackSession: NSObject, ObservableObject,
                 guard let self, self.presentedVideo?.id == video.id else { return }
                 withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
                     self.openProgress = 1
+                }
+            }
+            // サムネイル拡大が途中で止まると下部一覧が
+            // 出ないまま残るため、完了後に確定させる
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.8) { [weak self] in
+                guard let self,
+                      self.presentedVideo?.id == video.id,
+                      !self.isMinimizing else { return }
+                if self.openProgress != 1 {
+                    self.openProgress = 1
+                }
+                if self.pageDragProgress != 0 {
+                    self.pageDragProgress = 0
                 }
             }
         } else {
@@ -1582,7 +1598,7 @@ struct BoostPillView: View {
         .foregroundColor(.white)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .ytGlassCapsule()
+        .ytFrostedCapsule()
         .allowsHitTesting(false)
     }
 }
@@ -1947,7 +1963,7 @@ struct PlayerView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .ytGlassRounded(14,
+                            .ytFrostedRounded(14,
                                 fallback: Color.black.opacity(0.7))
                         Spacer()
                     }
@@ -2169,14 +2185,14 @@ struct PlayerView: View {
                         .font(.footnote)
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .ytGlassCircle()
+                        .ytFrostedCircle()
                         .scaleEffect(1 / playerScale, anchor: .topLeading)
                     Spacer()
                     Image(systemName: "xmark")
                         .font(.footnote.bold())
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .ytGlassCircle()
+                        .ytFrostedCircle()
                         .scaleEffect(1 / playerScale, anchor: .topTrailing)
                 }
                 .padding(6 / playerScale)
@@ -2517,7 +2533,7 @@ struct PlayerView: View {
                             Image(systemName: "chevron.down")
                                 .foregroundColor(.white)
                                 .frame(width: 44, height: 44)
-                                .ytGlassCircleOnly()
+                                .ytFrostedCircleOnly()
                                 .contentShape(Rectangle())
                         }
                     }
@@ -2547,7 +2563,7 @@ struct PlayerView: View {
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .ytGlassCapsule()
+                        .ytFrostedCapsule()
                     Spacer()
                     Button {
                         session.enterFullscreen()
@@ -2556,7 +2572,7 @@ struct PlayerView: View {
                             .foregroundColor(.white)
                             .font(.footnote)
                             .frame(width: 44, height: 36)
-                            .ytGlassCircleOnly(
+                            .ytFrostedCircleOnly(
                                 fallback: Color.black.opacity(0.65))
                             .contentShape(Rectangle())
                     }
@@ -2682,7 +2698,7 @@ struct PlayerView: View {
                                     .foregroundColor(.white)
                                     .font(.title3)
                                     .frame(width: 48, height: 48)
-                                    .ytGlassCircleOnly(size: 40)
+                                    .ytFrostedCircleOnly(size: 40)
                                     .contentShape(Rectangle())
                             }
                             Spacer()
@@ -2695,7 +2711,7 @@ struct PlayerView: View {
                                     .foregroundColor(.white)
                                     .font(.title3)
                                     .frame(width: 48, height: 48)
-                                    .ytGlassCircleOnly(size: 40)
+                                    .ytFrostedCircleOnly(size: 40)
                                     .contentShape(Rectangle())
                             }
                         }
@@ -2724,7 +2740,7 @@ struct PlayerView: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .ytGlassCapsule()
+                                .ytFrostedCapsule()
                                 .opacity(fullscreenControlsOpacity)
                             ObservedSeekBarView(controller: controller,
                                                 clock: controller.clock,
@@ -2749,7 +2765,7 @@ struct PlayerView: View {
                                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                                     .foregroundColor(.white)
                                     .frame(width: 48, height: 48)
-                                    .ytGlassCircleOnly(
+                                    .ytFrostedCircleOnly(
                                         size: 40,
                                         fallback: Color.black.opacity(0.65))
                                     .contentShape(Rectangle())
@@ -2990,7 +3006,7 @@ struct PlayerView: View {
             Image(systemName: "gearshape")
                 .foregroundColor(.white)
                 .frame(width: 44, height: 44)
-                .ytGlassCircleOnly()
+                .ytFrostedCircleOnly()
                 .contentShape(Rectangle())
         }
     }
@@ -3075,7 +3091,7 @@ struct MiniPlayerView: View {
                                 .font(.footnote)
                                 .foregroundColor(.white)
                                 .frame(width: 30, height: 30)
-                                .ytGlassCircle()
+                                .ytFrostedCircle()
                         }
                         Spacer()
                         Button { session.close() } label: {
@@ -3083,7 +3099,7 @@ struct MiniPlayerView: View {
                                 .font(.footnote.bold())
                                 .foregroundColor(.white)
                                 .frame(width: 30, height: 30)
-                                .ytGlassCircle()
+                                .ytFrostedCircle()
                         }
                     }
                     .padding(6)

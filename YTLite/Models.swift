@@ -577,12 +577,10 @@ enum Settings {
         }
     }
 
-    /// 他アプリと同時再生（デフォルトON）
+    /// 他アプリと同時再生（デフォルトOFF。ONでは
+    /// NowPlaying／リモコン操作が出なくなる）
     static var mixWithOthers: Bool {
-        get {
-            UserDefaults.standard.object(forKey: "ytlite.mixWithOthers") == nil
-                || UserDefaults.standard.bool(forKey: "ytlite.mixWithOthers")
-        }
+        get { UserDefaults.standard.bool(forKey: "ytlite.mixWithOthers") }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.mixWithOthers") }
     }
 
