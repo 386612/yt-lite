@@ -7,8 +7,6 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
-/// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
-@MainActor
 /// 購読なしでセッション参照だけ渡すためのキー。
 /// タップで開くだけの画面がEnvironmentObjectで購読すると、
 /// セッションのあらゆる変化で一覧全体が再評価される
@@ -22,6 +20,8 @@ extension EnvironmentValues {
     }
 }
 
+/// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
+@MainActor
 final class PlaybackSession: NSObject, ObservableObject,
                              AVPictureInPictureControllerDelegate {
     let player = PlayerController()

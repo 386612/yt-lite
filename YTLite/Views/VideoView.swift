@@ -2814,9 +2814,12 @@ struct LiveChatView: View {
         }
         .task {
             if !isReplay, OAuth.isLoggedIn {
-                sendParams = initialSendParams
-                    ?? await api.liveChatSendParams(
+                if let initialSendParams {
+                    sendParams = initialSendParams
+                } else {
+                    sendParams = await api.liveChatSendParams(
                         continuation: initialContinuation)
+                }
             }
         }
     }

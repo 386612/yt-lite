@@ -3847,8 +3847,9 @@ extension InnerTubeData {
             guard let json = try? await post(
                 "live_chat/get_live_chat",
                 body: ["continuation": continuation],
-                authenticated: !mweb, mwebAuthenticated: mweb,
-                diagName: "liveChatSendParams")
+                authenticated: !mweb,
+                diagName: "liveChatSendParams",
+                mwebAuthenticated: mweb)
             else { continue }
             if let endpoint = ITParse.findValue(
                 in: json, key: "sendLiveChatMessageEndpoint"),
