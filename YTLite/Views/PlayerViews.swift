@@ -454,7 +454,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id else { return }
-                withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
                     self.pageDragProgress = 0
                 }
             }
@@ -503,7 +503,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             presentedVideo = video
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id else { return }
-                withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
+                withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
                     self.openProgress = 1
                 }
             }
@@ -525,7 +525,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             pageDragProgress = 0
             openSourceFrame = nil
             openProgress = 1
-            withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
                 presentedVideo = video
             }
         }
@@ -550,7 +550,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 同じく再生開始する
         player.loadFile(url: fileURL, videoID: video.id,
                         autoplay: true)
-        withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
+        withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
             presentedVideo = video
         }
     }
@@ -577,7 +577,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         openProgress = 1
         // damping 1.0: 行き過ぎると着地位置より下（タブバー）へ
         // 侵入してから上へ戻る動きになるため、過減衰で止める
-        withAnimation(.spring(response: 0.6, dampingFraction: 1.0)) {
+        withAnimation(.spring(response: 0.5, dampingFraction: 1.0)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
@@ -998,6 +998,20 @@ final class PlaybackSession: NSObject, ObservableObject,
               player.currentVideoID != nil else { return }
         restorePresentedOnPiPStop = presentedVideo != nil
         pipController.startPictureInPicture()
+    }
+
+    /// アプリへ戻ったらPiPを畳んで元の画面へ戻す。
+    /// アイコンから戻っただけではPiP窓が浮いたままになるため、
+    /// 前面復帰のタイミングで明示的に止める
+    func stopPiPOnForeground() {
+        guard let pipController,
+              pipController.isPictureInPictureActive else { return }
+        if restorePresentedOnPiPStop, let video = currentVideo {
+            cancelExpandDeferral()
+            pageDragProgress = 0
+            presentedVideo = video
+        }
+        pipController.stopPictureInPicture()
     }
 
     /// アプリがバックグラウンドへ移る時、再生中ならPiP開始（公式方式）

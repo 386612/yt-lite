@@ -247,6 +247,28 @@ struct SubscriptionsView: View {
 
     private var filteredVideos: [VideoItem] {
         var result = videos
+        if selectedChannelID == nil {
+            // 登録フィードは「関連度順」の棚が先頭に来るため、
+            // そのまま並べると数時間前の新着が1日前の動画より
+            // 下に埋もれる。チャンネル選択で直接取った分も
+            // 合わせて、投稿時刻の新しい順に並べ替える
+            var seen = Set<String>()
+            result = (videos
+                + allLiveVideos
+                + channelLiveVideos.values.flatMap { $0 }
+                + channelVideos.values.flatMap { $0 })
+                .filter { seen.insert($0.id).inserted }
+            func publishedDate(_ video: VideoItem) -> Date {
+                video.publishedAt
+                    ?? Format.estimatedPublishedDate(
+                        text: video.publishedText)
+                    ?? .distantPast
+            }
+            // ライブ開始時刻も投稿時刻と同じ扱い
+            result.sort {
+                publishedDate($0) > publishedDate($1)
+            }
+        }
         if let selectedChannelID {
             // そのチャンネルから直接読み込んだ分（ライブ中→新着順）を
             // 先に、フィード内にだけある分を後ろに足す
@@ -370,7 +392,8 @@ struct SubscriptionsView: View {
         }
         // フィード出現順は厳密な新着順ではないため、
         // 各チャンネルの最新動画時刻で並べ替える。
-        // 時刻が無いチャンネルは元の順序のまま後ろへ
+        // ライブ開始時刻も通常動画の投稿時刻と同じ扱いで、
+        // 新しい方をそのチャンネルの時刻にする
         let latest = latestPublishedAtByChannel
         func latestDate(_ channel: (id: String, title: String,
                                     avatar: URL?, isLive: Bool)) -> Date {
@@ -378,7 +401,27 @@ struct SubscriptionsView: View {
                 ?? latest["title:" + channel.title]
                 ?? .distantPast
         }
-        return result.sorted { latestDate($0) > latestDate($1) }
+        var liveStart: [String: Date] = [:]
+        for video in allLiveVideos
+            + channelLiveVideos.values.flatMap({ $0 })
+            + videos.filter(\.isLive)
+        where !video.channelID.isEmpty {
+            guard let date = video.publishedAt
+                ?? Format.estimatedPublishedDate(
+                    text: video.publishedText) else { continue }
+            if let current = liveStart[video.channelID],
+               current >= date { continue }
+            liveStart[video.channelID] = date
+        }
+        func activityDate(
+            _ channel: (id: String, title: String,
+                        avatar: URL?, isLive: Bool)) -> Date {
+            max(latestDate(channel),
+                liveStart[channel.id] ?? .distantPast)
+        }
+        return result.sorted {
+            activityDate($0) > activityDate($1)
+        }
     }
 
     /// 最下部で続きを読み込めるか（選択チャンネルの続き優先）

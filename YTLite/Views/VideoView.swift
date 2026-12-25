@@ -2566,6 +2566,9 @@ struct LiveChatView: View {
     @State private var dragStartOffset: CGFloat = 0
         @State private var messages: [InnerTubeData.LiveChatMessage] = []
     @State private var dismissedPinnedID: String? = nil
+    /// 開いた瞬間から固定コメントが出ていると遷移が効かないため、
+    /// 表示直後は隠しておいてスライドインさせる
+    @State private var pinnedAppeared = false
     @State private var chatRefreshCounter = 0
     @State private var superChatSeenAt: [String: Date] = [:]
     @State private var jumpToMessageID: String? = nil
@@ -2817,10 +2820,15 @@ struct LiveChatView: View {
             }
     }
 
+    private var pinnedID: String? {
+        messages.last(where: { $0.isPinned })?.id
+    }
+
     /// 固定コメント（同上）
     @ViewBuilder
     private var pinnedBanner: some View {
-            if let pinned = messages.last(where: { $0.isPinned }),
+            if pinnedAppeared,
+               let pinned = messages.last(where: { $0.isPinned }),
                pinned.id != dismissedPinnedID {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "pin.fill")
@@ -2852,7 +2860,9 @@ struct LiveChatView: View {
                 .cornerRadius(12)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .transition(.move(edge: .trailing)
+                // 縦パネルは下から、横の右パネルは右から
+                .transition(.move(
+                    edge: defaultHeight != nil ? .bottom : .trailing)
                     .combined(with: .opacity))
             }
     }
@@ -3089,6 +3099,15 @@ struct LiveChatView: View {
             chatMessageList
             chatInputBar
         }
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.35).delay(0.1)) {
+                pinnedAppeared = true
+            }
+        }
+        // 固定コメントはパネルを開いた後に届くことがあり、
+        // メッセージ更新自体はアニメーション無しのため、
+        // そのままだと即表示になる。出現・切替だけ滑らかにする
+        .animation(.easeOut(duration: 0.35), value: pinnedID)
         // パネル表示時は枠モディファイア側の角丸背景を使うため、
         // ここで四角い背景を敷かない（上端の角が四角く残る）
         .background {

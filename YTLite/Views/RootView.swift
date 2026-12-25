@@ -826,6 +826,8 @@ struct RootView: View {
             if phase == .active {
                 // 前面復帰で映像トラックを戻す
                 session.restoreVideoTracksAfterForeground()
+                // PiP中なら畳んで元の画面へ戻す
+                session.stopPiPOnForeground()
             }
             // 自動PiPの判定が効く前に、現在設定をコントローラへ
             // 再適用する（設定変更の反映漏れでOFFでも始まっていた）
