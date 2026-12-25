@@ -2723,6 +2723,7 @@ struct LiveChatView: View {
                             .contentShape(Rectangle())
                     }
                 }
+                }
                 .padding(.leading, 12)
                 .padding(.trailing, 4)
                 .padding(.vertical, 4)
