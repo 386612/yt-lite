@@ -443,10 +443,27 @@ struct SubscriptionsView: View {
             }
             Spacer()
         } else if isLoading && videos.isEmpty && allChannels.isEmpty {
+            // アバター行が無いとヘッダーが縮んで、読み込み後に
+            // 跳ねるため、スケルトンで同じ高さを確保する
+            loadingHeader
             Spacer()
             ProgressView().tint(YTColor.primaryText)
             Spacer()
+        } else if allChannelsLoaded && allChannels.isEmpty
+            && videos.isEmpty && !isLoading {
+            // 登録が無いだけの状態。取得失敗のエラー表示と分ける
+            Spacer()
+            VStack(spacing: 14) {
+                Image(systemName: "rectangle.stack")
+                    .font(.largeTitle)
+                    .foregroundColor(.gray)
+                Text(verbatim: L("登録チャンネルがありません"))
+                    .font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+            }
+            Spacer()
         } else if videos.isEmpty && allChannels.isEmpty && !isLoading {
+            loadingHeader
             Spacer()
             ErrorStateView(message: errorMessage ?? L("登録チャンネルの動画を取得できませんでした。")) {
                 Task { await load() }
@@ -574,6 +591,34 @@ struct SubscriptionsView: View {
                 }
             }
             }
+        }
+    }
+
+    /// 読み込み中・エラー時のヘッダー。アバター行は
+    /// スケルトンで実物と同じ高さ（64＋名前＋余白）を
+    /// 確保し、絞り込みチップは実物を出す
+    private var loadingHeader: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                ForEach(0..<6, id: \.self) { _ in
+                    VStack(spacing: 4) {
+                        Circle()
+                            .fill(YTColor.surfaceDim)
+                            .frame(width: 56, height: 56)
+                            .frame(width: 64, height: 64)
+                        Capsule()
+                            .fill(YTColor.surfaceDim)
+                            .frame(width: 40, height: 10)
+                            .frame(width: 64, height: 13)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.leading, 14)
+            .padding(.vertical, 8)
+            .padding(.top, 7)
+            .padding(.bottom, 6)
+            filterChipsRow
         }
     }
 

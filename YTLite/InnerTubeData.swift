@@ -207,13 +207,14 @@ struct InnerTubeData {
             return L("ログインが必要です。マイページからログインしてください。")
         }
         do {
-            // browseのFEnotifications_inboxはHTTP 400だったため、
-            // 通知メニュー専用エンドポイントを試す
+            // browseのFEnotifications_inboxもMWEB＋OAuthも
+            // HTTP 400（TV発行トークンはTV文脈とだけ組める）。
+            // 通知メニュー専用エンドポイントをTV＋OAuthで試す
             let json = try await post(
                 "notification/get_notification_menu",
-                body: [:],
-                authenticated: true, forceRefresh: true,
-                mwebAuthenticated: true)
+                body: ["notificationsMenuRequestType":
+                       "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX"],
+                authenticated: true, forceRefresh: true)
             var rendererCount = 0
             var videoCount = 0
             ITParse.walk(json) { d in
@@ -3652,11 +3653,11 @@ extension InnerTubeData {
             "privacyStatus": "PRIVATE",
             "videoIds": [videoID],
         ]
+        // MWEB＋OAuthはHTTP 400だったためTV＋OAuthで送る
         guard let json = try? await post(
             "playlist/create", body: body,
             authenticated: true,
-            diagName: "createPlaylist",
-            mwebAuthenticated: true) else { return false }
+            diagName: "createPlaylist") else { return false }
         if !Self.writeSucceeded(json) { return false }
         if ITParse.findText(in: json, key: "playlistId") == nil {
             Self.recordDiagLine(
@@ -4024,10 +4025,15 @@ extension InnerTubeData {
         guard Settings.isLoggedIn else { return nil }
         var debug: [String] = []
         // 1) account_menu（TV文脈認証）。応答キャッシュは
-        // 600秒あるため、プル更新時はforceRefreshで取り直す
-        if let json = try? await post("account/account_menu", body: [:],
-                                      authenticated: true,
-                                      forceRefresh: forceRefresh) {
+        // 600秒あるため、プル更新時はforceRefreshで取り直す。
+        // 空bodyだとHTTP 400 INVALID_ARGUMENTだったため
+        // リクエスト種別を付ける（それでも駄目ならguideで補う）
+        if let json = try? await post(
+            "account/account_menu",
+            body: ["accountMenuRequestType":
+                   "ACCOUNT_MENU_REQUEST_TYPE_CHANNEL_SWITCHER"],
+            authenticated: true,
+            forceRefresh: forceRefresh) {
             let info = ITParse.account(in: json)
             // keysは名前・アイコンが欠けた時だけ
             let menuKeys = (info?.name.isEmpty != false

@@ -642,6 +642,7 @@ enum L10n {
         "画質: %@": "Quality: %@",
         "登録チャンネル": "Subscriptions",
         "登録チャンネルの動画を取得できませんでした。": "Couldn't get videos from your subscriptions.",
+        "登録チャンネルがありません": "No subscriptions yet",
         "登録チャンネルの新着": "New from subscriptions",
         "登録チャンネルを取得できませんでした": "Couldn't get subscriptions",
         "登録・いいね誘導": "Subscribe/like reminders",

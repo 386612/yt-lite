@@ -722,32 +722,9 @@ private struct MusicViewContent: View {
     private var musicCacheEnabled = true
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
-    /// アートワーク移動アニメーション（設定→表示）。
-    /// オフでは移動レイヤーを出さず、ミニ画像常時＋
-    /// 再生画面フェードの別処理にする
+    /// 曲切替時のアートワーク切り替え効果
+    /// （既存／クロスフェード／スライド）
     @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "existing"
-    /// 曲切替時のアートワーク切り替え効果。トランジションは
-    /// 入れ替わる画像自身ではなく、包む側（ZStack）に付けた
-    /// アニメーションで駆動しないと即時切替になる
-    private var artworkSwitchTransition: AnyTransition {
-        switch artworkTransition {
-        case "crossfade":
-            return .opacity.combined(with: .scale(scale: 0.96))
-        case "slide":
-            return .asymmetric(
-                insertion: .offset(x: 46).combined(with: .opacity)
-                    .combined(with: .scale(scale: 0.92)),
-                removal: .offset(x: -34).combined(with: .opacity)
-                    .combined(with: .scale(scale: 0.96)))
-        default:
-            return .identity
-        }
-    }
-    private var artworkSwitchAnimation: Animation? {
-        artworkTransition == "existing"
-            ? nil
-            : .spring(response: 0.45, dampingFraction: 0.88)
-    }
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
     /// 再生画面のアートワーク枠を画像比率に合わせるか
@@ -3598,27 +3575,21 @@ private struct MusicViewContent: View {
                     if !musicArtworkAnimation,
                        !waveformHidesArtwork {
                         GeometryReader { geo in
-                        ZStack {
-                        CachedImage(
+                        SwitchingArtworkImage(
+                            trackID: track.id,
                             url: artwork(
                                 track.thumbnailURL,
                                 size: artworkHighRes
                                     ? expandedArtworkSize : 256),
-                            maxPixelSize: artworkHighRes
-                                ? expandedArtworkSize : 256,
-                            fadesIn: false,
                             fallbackURL: artworkHighRes
                                 && expandedArtworkSize != 256
                                 ? artwork(track.thumbnailURL,
                                           size: 256) : nil,
-                            fallbackMaxPixelSize: 256)
-                            .frame(width: geo.size.width,
-                                   height: geo.size.height)
-                            .id(artworkTransition != "existing" ? "\(expandedArtworkSize)-\(track.id)" : "\(expandedArtworkSize)")
-                            .transition(artworkSwitchTransition)
-                        }
-                        .animation(artworkSwitchAnimation,
-                                   value: track.id)
+                            maxPixelSize: artworkHighRes
+                                ? expandedArtworkSize : 256,
+                            style: artworkTransition,
+                            width: geo.size.width,
+                            height: geo.size.height)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
                             .clipped()
@@ -4007,28 +3978,16 @@ private struct MusicViewContent: View {
         // 切り抜き位置がずれない）
         let artworkSize = artworkHighRes
             ? expandedArtworkSize : 256
-        // 曲切替の切り替えアニメーションは、画像をZStackで
-        // 包んで包む側にアニメーションを付けて駆動する。
-        // 以前は移動レイヤー側に切り替え効果自体が無く、
-        // 移動アニメーションON時は即時切替になっていた
-        return ZStack {
-            CachedImage(
-                url: artwork(track.thumbnailURL, size: artworkSize),
-                maxPixelSize: artworkSize, fadesIn: false,
-                fallbackURL: artworkHighRes && artworkSize != 256
-                    ? artwork(track.thumbnailURL, size: 256) : nil,
-                fallbackMaxPixelSize: 256)
-            .frame(width: fullWidth, height: fullHeight)
-            // 設定で画質を変えた時に取り直す（横長サムネは
-            // 寸法が変わってもURLが同じため、同一ビューだと
-            // 取得タスクが再実行されない）。切り替え効果が
-            // ある時は曲IDも含めて入れ替えを検知させる
-            .id(artworkTransition == "existing"
-                ? "\(expandedArtworkSize)"
-                : "\(expandedArtworkSize)-\(track.id)")
-            .transition(artworkSwitchTransition)
-        }
-        .animation(artworkSwitchAnimation, value: track.id)
+        // 曲切替の切り替えアニメーションは前曲レイヤーを
+        // 残して明示的に駆動する（SwitchingArtworkImage）
+        return SwitchingArtworkImage(
+            trackID: track.id,
+            url: artwork(track.thumbnailURL, size: artworkSize),
+            fallbackURL: artworkHighRes && artworkSize != 256
+                ? artwork(track.thumbnailURL, size: 256) : nil,
+            maxPixelSize: artworkSize,
+            style: artworkTransition,
+            width: fullWidth, height: fullHeight)
         .frame(width: fullWidth, height: fullHeight)
         .clipped()
         .background(Color(white: 0.15))
@@ -6476,6 +6435,95 @@ private struct MusicArtworkFrameKey: PreferenceKey {
     }
 }
 
+
+/// 曲切替時のアートワーク本体。transition＋
+/// animation(value:)では本体側で駆動されず即時切替に
+/// なったため、背景と同じく前曲レイヤーを残して
+/// 不透明度・位置・拡大率を明示的にアニメーションする
+private struct SwitchingArtworkImage: View {
+    let trackID: String
+    let url: URL?
+    let fallbackURL: URL?
+    let maxPixelSize: Int
+    let style: String
+    let width: CGFloat
+    let height: CGFloat
+    @State private var shownID: String
+    @State private var shownURL: URL?
+    @State private var previousURL: URL?
+    @State private var phase = true
+
+    init(trackID: String, url: URL?, fallbackURL: URL?,
+         maxPixelSize: Int, style: String,
+         width: CGFloat, height: CGFloat) {
+        self.trackID = trackID
+        self.url = url
+        self.fallbackURL = fallbackURL
+        self.maxPixelSize = maxPixelSize
+        self.style = style
+        self.width = width
+        self.height = height
+        _shownID = State(initialValue: trackID)
+        _shownURL = State(initialValue: url)
+    }
+
+    var body: some View {
+        ZStack {
+            if let previousURL {
+                CachedImage(url: previousURL,
+                            maxPixelSize: maxPixelSize,
+                            fadesIn: false)
+                    .frame(width: width, height: height)
+                    .opacity(phase ? 0 : 1)
+                    .scaleEffect(phase ? 0.96 : 1)
+                    .offset(x: style == "slide" && phase ? -34 : 0)
+            }
+            CachedImage(url: shownURL,
+                        maxPixelSize: maxPixelSize,
+                        fadesIn: false,
+                        fallbackURL: fallbackURL,
+                        fallbackMaxPixelSize: 256)
+                .frame(width: width, height: height)
+                .opacity(phase ? 1 : 0)
+                .scaleEffect(phase ? 1
+                             : (style == "slide" ? 0.92 : 0.96))
+                .offset(x: style == "slide" && !phase ? 46 : 0)
+        }
+        .frame(width: width, height: height)
+        .clipped()
+        .onChange(of: trackID) { _, newID in
+            if style == "existing" {
+                shownID = newID
+                shownURL = url
+                previousURL = nil
+                phase = true
+                return
+            }
+            previousURL = shownURL
+            shownID = newID
+            shownURL = url
+            phase = false
+            withAnimation(.spring(response: 0.45,
+                                  dampingFraction: 0.88)) {
+                phase = true
+            }
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: 600_000_000)
+                if shownID == newID {
+                    previousURL = nil
+                }
+            }
+        }
+        .onChange(of: url) { _, newURL in
+            // 同じ曲で画質だけ変わった時はアニメーション
+            // なしで差し替える
+            if shownID == trackID {
+                shownURL = newURL
+            }
+        }
+    }
+}
 
 /// 再生画面のぼかし背景。曲切替時は前曲の背景を残して
 /// 新曲の背景とクロスフェードする。transition＋
