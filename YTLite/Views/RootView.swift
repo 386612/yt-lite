@@ -792,6 +792,7 @@ struct RootView: View {
         }
         .background(YTColor.background)
         .environmentObject(session)
+        .environment(\.playbackSessionRef, session)
         .animation(.spring(response: 0.45, dampingFraction: 0.86),
                    value: session.presentedVideo?.id)
         .onChange(of: selectedTab) { _, tab in

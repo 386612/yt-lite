@@ -2,7 +2,6 @@ import SwiftUI
 
 struct SyncedLyricsView: View {
     @ObservedObject var player: PlayerController
-    @ObservedObject private var clock: PlaybackClock
     let lines: [SyncedLyricLine]
     let footer: String?
     /// 誤差調整（秒）。正で歌詞を早める
@@ -11,24 +10,26 @@ struct SyncedLyricsView: View {
     let wordSyncOn: Bool
     /// 手動スクロール直後は自動スクロールを止める（秒）
     @State private var manualScrollAt: Date?
+    /// 現在行。clockを購読すると0.25秒ごとに一覧全体が
+    /// 再評価されるため、行が変わった時だけ更新する
+    @State private var currentIndex: Int = -1
 
     init(player: PlayerController, lines: [SyncedLyricLine],
          footer: String?, offset: Double, wordSyncOn: Bool) {
         self.player = player
-        _clock = ObservedObject(wrappedValue: player.clock)
         self.lines = lines
         self.footer = footer
         self.offset = offset
         self.wordSyncOn = wordSyncOn
     }
 
-    private var currentIndex: Int {
+    private func index(at time: Double) -> Int {
         // linesは時刻昇順。二分探索で現在行を求める
         var lo = 0
         var hi = lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if lines[mid].time <= clock.currentTime + offset {
+            if lines[mid].time <= time + offset {
                 lo = mid + 1
             } else {
                 hi = mid
@@ -110,7 +111,14 @@ struct SyncedLyricsView: View {
                     proxy.scrollTo(index, anchor: .center)
                 }
             }
+            .onReceive(player.clock.$currentTime) { time in
+                let index = index(at: time)
+                if index != currentIndex {
+                    currentIndex = index
+                }
+            }
             .onAppear {
+                currentIndex = index(at: player.currentTime)
                 if currentIndex >= 0 {
                     proxy.scrollTo(currentIndex, anchor: .center)
                 }

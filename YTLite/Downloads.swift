@@ -172,7 +172,8 @@ final class DownloadManager: ObservableObject {
     }
 
 
-    private var directory: URL {
+    /// アクセスごとにcreateDirectoryしないよう一度だけ作る
+    private lazy var directory: URL = {
         let base = FileManager.default.urls(for: .documentDirectory,
                                             in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -180,7 +181,7 @@ final class DownloadManager: ObservableObject {
         try? FileManager.default.createDirectory(at: dir,
                                                  withIntermediateDirectories: true)
         return dir
-    }
+    }()
 
     func fileURL(for item: Item) -> URL {
         directory.appendingPathComponent(item.fileName)

@@ -282,13 +282,6 @@ extension View {
                                            frosted: true))
     }
 
-    func ytGlassCircle(interactive: Bool = true,
-                       fallback: Color = Color.black.opacity(0.55))
-        -> some View {
-        modifier(YTGlassCircleModifier(interactive: interactive,
-                                       fallback: fallback))
-    }
-
     /// ピル（カプセル）用ガラス。既存デザイン・旧iOSでは半透明黒
     /// カプセルになる（左下の時間表示など、明るい映像上でも
     /// 読めるよう背景が要る箇所用）。interactiveは押下・
@@ -706,7 +699,6 @@ struct AvatarView: View {
     var isLive: Bool = false
     /// チャンネル単位のライブ判定用（分かっている場合）
     var channelID: String = ""
-    @ObservedObject private var liveStore = LiveChannelStore.shared
 
     private var maxPixelSize: Int { size > 64 ? 256 : 128 }
 
@@ -737,25 +729,53 @@ struct AvatarView: View {
         .clipShape(Circle())
         // レイアウトをずらさないよう、縁は枠の外側へ重ねるだけにする
         .overlay {
-            if isLive || liveStore.liveChannelIDs.contains(channelID) {
-                Circle()
-                    .stroke(Color.red, lineWidth: max(2, size * 0.055))
-                    .frame(width: size + 6, height: size + 6)
-            }
+            // ライブ判定の購読はバッジ側だけに閉じ込め、
+            // 全アバターが再評価されないようにする
+            LiveAvatarRing(isLive: isLive,
+                           channelID: channelID, size: size)
         }
         .overlay(alignment: .bottom) {
-            if isLive || liveStore.liveChannelIDs.contains(channelID) {
-                Text(verbatim: L("ライブ"))
-                    .font(.system(size: max(9, size * 0.3),
-                                  weight: .bold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 3)
-                    .background(Color.red)
-                    .cornerRadius(2)
-                    .offset(y: size * 0.08)
-            }
+            LiveAvatarBadge(isLive: isLive,
+                            channelID: channelID, size: size)
+        }
+    }
+}
+
+private struct LiveAvatarRing: View {
+    var isLive: Bool
+    var channelID: String
+    var size: CGFloat
+    @ObservedObject private var liveStore = LiveChannelStore.shared
+    var body: some View {
+        if isLive
+            || (!channelID.isEmpty
+                && liveStore.liveChannelIDs.contains(channelID)) {
+            Circle()
+                .stroke(Color.red, lineWidth: max(2, size * 0.055))
+                .frame(width: size + 6, height: size + 6)
+        }
+    }
+}
+
+private struct LiveAvatarBadge: View {
+    var isLive: Bool
+    var channelID: String
+    var size: CGFloat
+    @ObservedObject private var liveStore = LiveChannelStore.shared
+    var body: some View {
+        if isLive
+            || (!channelID.isEmpty
+                && liveStore.liveChannelIDs.contains(channelID)) {
+            Text(verbatim: L("ライブ"))
+                .font(.system(size: max(9, size * 0.3),
+                              weight: .bold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 3)
+                .background(Color.red)
+                .cornerRadius(2)
+                .offset(y: size * 0.08)
         }
     }
 }

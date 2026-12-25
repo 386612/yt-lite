@@ -83,9 +83,7 @@ struct ChannelView: View {
                 channelHeader(channel)
                 }
             } else if isLoading {
-                ProgressView().tint(YTColor.primaryText)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 80)
+                channelHeaderSkeleton
                 Spacer(minLength: 0)
             } else if let errorMessage {
                 ErrorStateView(message: errorMessage) {
@@ -164,6 +162,45 @@ struct ChannelView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L("戻る"))
+    }
+
+    /// 読み込み中のヘッダースケルトン。実物
+    /// （collapsibleHeader）と同じ寸法で高さを確保し、
+    /// 取得完了時の跳ねを無くす
+    private var channelHeaderSkeleton: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .frame(height: 90)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal, 12)
+            HStack(alignment: .top, spacing: 14) {
+                Circle()
+                    .fill(YTColor.placeholder)
+                    .frame(width: 72, height: 72)
+                VStack(alignment: .leading, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(width: 160, height: 20)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(width: 110, height: 12)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(width: 140, height: 12)
+                }
+                .padding(.top, 4)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            RoundedRectangle(cornerRadius: 20)
+                .fill(YTColor.placeholder)
+                .frame(height: 38)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+        }
     }
 
     /// プロフィール＋タブ行を一体のヘッダーとして畳む。

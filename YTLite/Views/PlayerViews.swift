@@ -9,6 +9,19 @@ import WebKit
 
 /// 動画ページは全面表示、閉じるとフローティングミニプレーヤーになる（公式方式）。
 @MainActor
+/// 購読なしでセッション参照だけ渡すためのキー。
+/// タップで開くだけの画面がEnvironmentObjectで購読すると、
+/// セッションのあらゆる変化で一覧全体が再評価される
+private struct PlaybackSessionRefKey: EnvironmentKey {
+    static let defaultValue: PlaybackSession? = nil
+}
+extension EnvironmentValues {
+    var playbackSessionRef: PlaybackSession? {
+        get { self[PlaybackSessionRefKey.self] }
+        set { self[PlaybackSessionRefKey.self] = newValue }
+    }
+}
+
 final class PlaybackSession: NSObject, ObservableObject,
                              AVPictureInPictureControllerDelegate {
     let player = PlayerController()
@@ -849,7 +862,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 指追従で下がる（公式方式。離してから回転して縦に戻る）。
     /// 下プル・上プルどちらでも同じ
     func updateFullscreenDrag(downAmount: CGFloat) {
-        guard isFullscreen else { return }
+        // 解除中は触らない（解除タスクをキャンセルすると
+        // 解除が完了しなくなる）
+        guard isFullscreen, !fullscreenExiting else { return }
         fullscreenExitTask?.cancel()
         let amount = abs(downAmount)
         // 240ptまでは1:1、それ以上はゴムのように鈍らせる
@@ -865,7 +880,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 全画面上下プルの終了：勢い・距離で解除かキャンセルか判定。
     /// 解除ならここから回転してインラインへ戻る
     func finishFullscreenDrag(downAmount: CGFloat, predicted: CGFloat) {
-        guard isFullscreen else { return }
+        guard isFullscreen, !fullscreenExiting else { return }
         if abs(downAmount) > 90 || abs(predicted) > 320 {
             exitFullscreen()
         } else {
@@ -3138,6 +3153,14 @@ struct MiniPlayerView: View {
             .frame(width: 240)
             // 縁の影は付けない（凌指示）
             .clipShape(RoundedRectangle(cornerRadius: 12))
+            // 枠全体を当たり判定にし、下のフィードへ
+            // タップ／ドラッグが貫通しないようにする
+            // （映像レイヤーや透明部で抜けることがあった）
+            .contentShape(RoundedRectangle(cornerRadius: 12))
+            .background {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.black.opacity(0.001))
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(Color.white.opacity(0.18), lineWidth: 1)
@@ -3168,6 +3191,10 @@ struct MiniPlayerView: View {
             // 通常の .gesture だとタップ（動画ページへ拡大）を奪うため
             // simultaneousGesture にして、動かさないタップは拡大、
             // 動かしたらドラッグとして両立させる
+            // タップ吸収用。simultaneousのドラッグだけでは
+            // タップが下のカードへ貫通することがあった。
+            // 拡大判定はドラッグonEnded側のまま
+            .gesture(TapGesture().onEnded { })
             .simultaneousGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in

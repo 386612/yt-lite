@@ -408,7 +408,8 @@ final class MusicCacheStore: ObservableObject {
         itemIndexByID = index
     }
 
-    private var directory: URL {
+    /// アクセスごとにcreateDirectoryしないよう一度だけ作る
+    private lazy var directory: URL = {
         let base = FileManager.default.urls(for: .documentDirectory,
                                             in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -417,7 +418,7 @@ final class MusicCacheStore: ObservableObject {
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true)
         return dir
-    }
+    }()
 
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.bytes + ($1.artworkBytes ?? 0) }

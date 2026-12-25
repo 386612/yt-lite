@@ -191,6 +191,7 @@ struct VideoView: View {
     // 「チャットのリプレイ」のカードへ切り替わる
     // （右上の丸印インジケータで現在位置を表示）
     @State private var liveChatIsReplay = false
+    @State private var liveChatSendParams: String?
     @State private var chatReplayShown = false
     /// ページャ状態は購読しない形で持つ（@StateObjectにすると
     /// ドラッグのたびに動画ページ全体が再評価される。
@@ -335,6 +336,7 @@ struct VideoView: View {
                         topContinuation: liveChatTopContinuation,
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
+                        initialSendParams: liveChatSendParams,
                         player: session.player,
                         defaultHeight: panelHeight,
                         maxHeight: panelHeight,
@@ -401,6 +403,7 @@ struct VideoView: View {
                         topContinuation: liveChatTopContinuation,
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
+                        initialSendParams: liveChatSendParams,
                         isReplay: liveChatIsReplay,
                         player: session.player,
                         onHide: { fullscreenChatOpen = false })
@@ -1200,6 +1203,9 @@ struct VideoView: View {
             liveChatAllContinuation = page.liveChatAllContinuation
             liveChatStartsWithTop = page.liveChatStartsWithTop
             liveChatIsReplay = page.liveChatIsReplay
+            if page.liveChatSendParams != nil {
+                liveChatSendParams = page.liveChatSendParams
+            }
         }
         chatReplayShown = false
         commentPager.page = 0
@@ -1850,6 +1856,9 @@ struct CommentsSheetView: View {
     @State private var sortTokens: CommentSortTokens?
     @State private var sortedBase: [CommentItem]?
     @State private var sorting = false
+    /// 並び替え世代。切り替え中に始まった追加取得の
+    /// 結果を、新しい並びへ混ぜないための判定用
+    @State private var sortGeneration = 0
     @State private var sortFailed = false
     /// タイムスタンプ付きコメントだけに絞る
     @State private var timestampOnly = false
@@ -2216,6 +2225,7 @@ struct CommentsSheetView: View {
     private func switchSort(newest: Bool) async {
         guard sortNewest != newest, !sorting else { return }
         sorting = true
+        sortGeneration += 1
         sortFailed = false
         var tokens = sortTokens ?? initialSortTokens
         var target = newest ? tokens?.newest : tokens?.top
@@ -2257,10 +2267,13 @@ struct CommentsSheetView: View {
     }
 
     private func loadMore() async {
-        guard !loadingMore, let token = nextToken else { return }
+        guard !loadingMore, !sorting,
+              let token = nextToken else { return }
         loadingMore = true
         loadMoreFailed = false
-        if let fetched = try? await api.commentsPage(continuation: token) {
+        let generation = sortGeneration
+        if let fetched = try? await api.commentsPage(continuation: token),
+           generation == sortGeneration {
             let known = Set(allComments.map(\.id))
             let added = fetched.comments.filter { !known.contains($0.id) }
             extraComments += added
@@ -2472,6 +2485,8 @@ struct LiveChatView: View {
     var topContinuation: String? = nil
     var allContinuation: String? = nil
     var startsWithTop: Bool? = nil
+    /// watch応答から取れた投稿params（あれば先読み不要）
+    var initialSendParams: String? = nil
     /// 配信終了後のチャットリプレイ（再生位置に合わせて表示）
     var isReplay: Bool = false
     /// リプレイの再生位置同期用
@@ -2799,8 +2814,9 @@ struct LiveChatView: View {
         }
         .task {
             if !isReplay, OAuth.isLoggedIn {
-                sendParams = await api.liveChatSendParams(
-                    continuation: initialContinuation)
+                sendParams = initialSendParams
+                    ?? await api.liveChatSendParams(
+                        continuation: initialContinuation)
             }
         }
     }

@@ -49,10 +49,6 @@ enum StorageScanner {
         FileManager.default.urls(for: .cachesDirectory,
                                  in: .userDomainMask).first
     }
-    static var webKitURL: URL? {
-        libraryURL?.appendingPathComponent("WebKit", isDirectory: true)
-    }
-
     /// ディレクトリ配下の実ファイル容量（割り当てサイズ優先）
     static func size(of url: URL?) -> Int64 {
         guard let url else { return 0 }

@@ -55,6 +55,9 @@ struct WatchPage {
     /// 配信終了後のチャットリプレイかどうか
     /// （liveChatRenderer.isReplay。終了済みライブのみ true）
     var liveChatIsReplay: Bool = false
+    /// ライブチャット投稿params（watch応答の入力欄から
+    /// 取れた場合。ポーリング応答には入っていない）
+    var liveChatSendParams: String? = nil
 }
 
 /// ショートの音源情報（reel_item_watch応答の
@@ -1991,6 +1994,7 @@ enum ITParse {
             "secondaryResults",
             "attributedDescriptionBodyText",
             "createCommentParams",
+            "sendLiveChatMessageEndpoint",
         ])
         let primary = dict(found["videoPrimaryInfoRenderer"])
         let secondary = dict(found["videoSecondaryInfoRenderer"])
@@ -2120,7 +2124,10 @@ enum ITParse {
                          liveChatTopContinuation: chat.top,
                          liveChatAllContinuation: chat.all,
                          liveChatStartsWithTop: chat.startsWithTop,
-                         liveChatIsReplay: chat.isReplay)
+                         liveChatIsReplay: chat.isReplay,
+                         liveChatSendParams: ITParse.findText(
+                             in: found["sendLiveChatMessageEndpoint"],
+                             key: "params"))
     }
 
     /// コメント数（commentsHeaderRendererのcountTextから）
@@ -2226,12 +2233,19 @@ enum ITParse {
     /// subscribeButtonRenderer の subscribed フラグ。
     /// ボタン自体が見つからなければ nil（不明）
     private static func subscribedState(in json: JDict) -> Bool? {
-        if let button = dict(findValue(in: json, key: "subscribeButtonRenderer")),
+        subscribedState(found: findFirstValues(in: json, keys: [
+            "subscribeButtonRenderer", "subscribeState",
+        ]))
+    }
+
+    private static func subscribedState(
+        found: [String: Any]) -> Bool? {
+        if let button = dict(found["subscribeButtonRenderer"]),
            let subscribed = button["subscribed"] as? Bool {
             return subscribed
         }
         // MWEB形式: subscribeButtonViewModel > subscribeState.subscribed
-        if let state = dict(findValue(in: json, key: "subscribeState")),
+        if let state = dict(found["subscribeState"]),
            let subscribed = state["subscribed"] as? Bool {
             return subscribed
         }
@@ -2488,7 +2502,15 @@ enum ITParse {
     // MARK: チャンネルページ
 
     static func channelPage(in json: JDict, channelID: String) -> ChannelPage {
-        let metadata = dict(findValue(in: json, key: "channelMetadataRenderer"))
+        // 項目ごとの全体走査を1回に集約
+        let found = findFirstValues(in: json, keys: [
+            "channelMetadataRenderer",
+            "c4TabbedHeaderRenderer",
+            "pageHeaderRenderer",
+            "subscribeButtonRenderer",
+            "subscribeState",
+        ])
+        let metadata = dict(found["channelMetadataRenderer"])
         var channel = ChannelItem(
             id: string(metadata?["externalId"]) ?? channelID,
             title: string(metadata?["title"]) ?? "",
@@ -2502,7 +2524,7 @@ enum ITParse {
         }
 
         // 旧ヘッダー
-        if let header = dict(findValue(in: json, key: "c4TabbedHeaderRenderer")) {
+        if let header = dict(found["c4TabbedHeaderRenderer"]) {
             if channel.title.isEmpty { channel.title = text(header["title"]) ?? "" }
             channel.avatarURL = imageURL(header["avatar"]) ?? channel.avatarURL
             channel.bannerURL = imageURL(header["banner"]) ?? imageURL(header["tvBanner"])
@@ -2515,7 +2537,7 @@ enum ITParse {
         }
 
         // 新ヘッダー（pageHeaderRenderer）
-        if let header = dict(findValue(in: json, key: "pageHeaderRenderer")) {
+        if let header = dict(found["pageHeaderRenderer"]) {
             if channel.title.isEmpty {
                 channel.title = string(header["pageTitle"]) ?? channel.title
             }
@@ -2563,7 +2585,7 @@ enum ITParse {
         return ChannelPage(channel: hasChannel ? channel : nil,
                            videos: pageVideos,
                            continuation: parsed.continuation,
-                           isSubscribed: subscribedState(in: json))
+                           isSubscribed: subscribedState(found: found))
     }
 
     /// チャンネルホームの棚をセクション単位で拾う。
@@ -2604,7 +2626,34 @@ enum ITParse {
                           let title = shelfTitle(shelf),
                           !title.isEmpty else { continue }
                     let contents: JDict = ["contents": shelf]
-                    let shelfShorts = shorts(in: contents)
+                    // 棚ごとに4回全体走査しないよう、まず
+                    // 1回走査で入っている種別だけ確認し、
+                    // 無い種別の解析は省く
+                    var hasShorts = false
+                    var hasChannels = false
+                    var hasPlaylists = false
+                    walkUntil(contents) { d in
+                        if d["reelItemRenderer"] != nil
+                            || d["shortsLockupViewModel"] != nil {
+                            hasShorts = true
+                        }
+                        if d["channelRenderer"] != nil
+                            || d["gridChannelRenderer"] != nil
+                            || d["tileRenderer"] != nil {
+                            hasChannels = true
+                        }
+                        if d["playlistRenderer"] != nil
+                            || d["gridPlaylistRenderer"] != nil
+                            || d["compactPlaylistRenderer"] != nil
+                            || d["lockupViewModel"] != nil
+                            || d["tileRenderer"] != nil {
+                            hasPlaylists = true
+                        }
+                        return hasShorts && hasChannels
+                            && hasPlaylists
+                    }
+                    let shelfShorts = hasShorts
+                        ? shorts(in: contents) : []
                     let shortIDs = Set(shelfShorts.map(\.id))
                     var shelfVideos = feedVideos(in: contents).videos
                         .filter { !shortIDs.contains($0.id) }
@@ -2618,10 +2667,13 @@ enum ITParse {
                                 channel?.title ?? ""
                         }
                     }
-                    let shelfChannels = channels(
-                        in: contents, includeUnsubscribed: true)
-                        .filter { $0.id != channel?.id }
-                    let shelfPlaylists = playlists(in: contents)
+                    let shelfChannels = hasChannels
+                        ? channels(in: contents,
+                                   includeUnsubscribed: true)
+                            .filter { $0.id != channel?.id }
+                        : []
+                    let shelfPlaylists = hasPlaylists
+                        ? playlists(in: contents) : []
                     var section = ChannelHomeSection(
                         id: title, title: title)
                     section.videos = shelfVideos
@@ -3790,14 +3842,22 @@ extension InnerTubeData {
     /// に入っている。認証済みでないと入力欄自体が出ない
     func liveChatSendParams(continuation: String) async -> String? {
         guard OAuth.isLoggedIn else { return nil }
-        guard let json = try? await post(
-            "live_chat/get_live_chat",
-            body: ["continuation": continuation],
-            authenticated: true, diagName: "liveChatSendParams")
-        else { return nil }
-        guard let endpoint = ITParse.findValue(
-            in: json, key: "sendLiveChatMessageEndpoint")
-        else {
+        // 通常文脈で入力欄が返らなければMWEB文脈でも試す
+        for mweb in [false, true] {
+            guard let json = try? await post(
+                "live_chat/get_live_chat",
+                body: ["continuation": continuation],
+                authenticated: !mweb, mwebAuthenticated: mweb,
+                diagName: "liveChatSendParams")
+            else { continue }
+            if let endpoint = ITParse.findValue(
+                in: json, key: "sendLiveChatMessageEndpoint"),
+               let params = ITParse.findText(
+                   in: endpoint, key: "params") {
+                return params
+            }
+        }
+        do {
             Self.recordDiagLine(
                 key: Diag.liveChat, label: "liveChat:sendParams",
                 line: "liveChat: 投稿paramsなし"
@@ -3805,7 +3865,6 @@ extension InnerTubeData {
                 minInterval: 30)
             return nil
         }
-        return ITParse.findText(in: endpoint, key: "params")
     }
 
     /// ライブチャットへ投稿する

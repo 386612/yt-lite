@@ -145,6 +145,18 @@ final class WaveformAnalyzer: ObservableObject {
     private var isFloat = true
     private var isInterleaved = true
     private var pending: [Float] = []
+    /// 解析用スクラッチ（オーディオスレッドで確保しない）
+    private var scratchWindowed = [Float](
+        repeating: 0, count: WaveformAnalyzer.fftSize)
+    private var scratchReal = [Float](
+        repeating: 0, count: WaveformAnalyzer.fftSize / 2)
+    private var scratchImag = [Float](
+        repeating: 0, count: WaveformAnalyzer.fftSize / 2)
+    private var scratchMagnitudes = [Float](
+        repeating: 0, count: WaveformAnalyzer.fftSize / 2)
+    /// 帯域→bin範囲の事前計算（sampleRateが変わったら作り直す）
+    private var bandBins: [(low: Int, high: Int)] = []
+    private var bandBinsSampleRate: Double = 0
     private var smoothed: [Float] =
         Array(repeating: 0, count: bandCount)
     private var lastPublish = Date.distantPast
@@ -328,7 +340,10 @@ final class WaveformAnalyzer: ObservableObject {
             & kAudioFormatFlagIsFloat != 0
         isInterleaved = format.mFormatFlags
             & kAudioFormatFlagIsNonInterleaved == 0
-        pending.removeAll()
+        pending.removeAll(keepingCapacity: true)
+        if pending.capacity < Self.fftSize * 4 {
+            pending.reserveCapacity(Self.fftSize * 4)
+        }
         lock.unlock()
     }
 
@@ -382,19 +397,15 @@ final class WaveformAnalyzer: ObservableObject {
     /// lock保持中に呼ぶ
     private func analyze(_ block: [Float]) {
         guard let fftSetup else { return }
-        var windowed = [Float](repeating: 0, count: Self.fftSize)
-        vDSP_vmul(block, 1, window, 1, &windowed, 1,
+        vDSP_vmul(block, 1, window, 1, &scratchWindowed, 1,
                   vDSP_Length(Self.fftSize))
         let half = Self.fftSize / 2
-        var real = [Float](repeating: 0, count: half)
-        var imag = [Float](repeating: 0, count: half)
-        var magnitudes = [Float](repeating: 0, count: half)
-        real.withUnsafeMutableBufferPointer { realPtr in
-            imag.withUnsafeMutableBufferPointer { imagPtr in
+        scratchReal.withUnsafeMutableBufferPointer { realPtr in
+            scratchImag.withUnsafeMutableBufferPointer { imagPtr in
                 var split = DSPSplitComplex(
                     realp: realPtr.baseAddress!,
                     imagp: imagPtr.baseAddress!)
-                windowed.withUnsafeBufferPointer { input in
+                scratchWindowed.withUnsafeBufferPointer { input in
                     input.baseAddress!.withMemoryRebound(
                         to: DSPComplex.self, capacity: half) { complex in
                         vDSP_ctoz(complex, 2, &split, 1,
@@ -403,30 +414,43 @@ final class WaveformAnalyzer: ObservableObject {
                 }
                 vDSP_fft_zrip(fftSetup, &split, 1, Self.log2n,
                               FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &magnitudes, 1,
+                vDSP_zvmags(&split, 1, &scratchMagnitudes, 1,
                             vDSP_Length(half))
             }
         }
-        // 40Hz〜16kHzを対数で64帯域に割り、各帯域の最大値を取る
-        let minFreq = 40.0
-        let maxFreq = min(16000.0, sampleRate / 2)
+        // 40Hz〜16kHzを対数で64帯域に割り、各帯域の最大値を取る。
+        // bin範囲はsampleRateごとに事前計算し、解析のたびに
+        // powを回さない
+        if bandBinsSampleRate != sampleRate
+            || bandBins.count != Self.bandCount {
+            let minFreq = 40.0
+            let maxFreq = min(16000.0, sampleRate / 2)
+            bandBins = (0..<Self.bandCount).map { band in
+                let ratio = Double(band) / Double(Self.bandCount)
+                let nextRatio = Double(band + 1)
+                    / Double(Self.bandCount)
+                let lowFreq = minFreq
+                    * pow(maxFreq / minFreq, ratio)
+                let highFreq = minFreq
+                    * pow(maxFreq / minFreq, nextRatio)
+                let lowBin = max(
+                    1, Int(lowFreq * Double(Self.fftSize)
+                           / sampleRate))
+                let highBin = min(
+                    half - 1,
+                    max(lowBin + 1,
+                        Int(highFreq * Double(Self.fftSize)
+                            / sampleRate)))
+                return (lowBin, highBin)
+            }
+            bandBinsSampleRate = sampleRate
+        }
         for band in 0..<Self.bandCount {
-            let ratio = Double(band) / Double(Self.bandCount)
-            let nextRatio = Double(band + 1)
-                / Double(Self.bandCount)
-            let lowFreq = minFreq * pow(maxFreq / minFreq, ratio)
-            let highFreq = minFreq
-                * pow(maxFreq / minFreq, nextRatio)
-            let lowBin = max(1, Int(lowFreq * Double(Self.fftSize)
-                                    / sampleRate))
-            let highBin = min(half - 1,
-                              max(lowBin + 1,
-                                  Int(highFreq
-                                      * Double(Self.fftSize)
-                                      / sampleRate)))
+            let lowBin = bandBins[band].low
+            let highBin = bandBins[band].high
             var peak: Float = 0
             for bin in lowBin..<highBin {
-                peak = max(peak, magnitudes[bin])
+                peak = max(peak, scratchMagnitudes[bin])
             }
             // zripの出力は2倍スケール。振幅に戻してdB化し、
             // -60dB〜-10dBを0〜1に写す

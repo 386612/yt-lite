@@ -32,6 +32,7 @@ struct ShortsView: View {
 
     @State private var shorts: [VideoItem] = []
     @State private var currentID: String?
+    @State private var loadGeneration = 0
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var continuation: String?
@@ -218,11 +219,14 @@ struct ShortsView: View {
     }
 
     private func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
         continuation = nil
         do {
             var page = try await api.shorts()
+            guard generation == loadGeneration else { return }
             var videos = page.videos
             continuation = page.continuation
             // 再起動のたび同じショートが流れないよう、視聴済みを除外する。

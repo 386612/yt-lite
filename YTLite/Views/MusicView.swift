@@ -70,6 +70,8 @@ final class MusicHomeState: ObservableObject {
     @Published var isLoadingHome: Bool = false
     @Published var homeError: String?
     @Published var didLoadHome: Bool = false
+    /// ホーム取得の世代（古い結果で上書きしない。購読対象外）
+    var homeLoadGeneration = 0
 }
 
 /// 棚の開閉状態。ホーム状態とは分け、ホームを購読しない
@@ -162,6 +164,9 @@ final class MusicQueueState: ObservableObject {
     var queueSourcesBeforeShuffle: [String?]?
     @Published var repeatMode: Int = 0
     @Published var likedIDs: Set<String> = []
+    /// いいね送信中の曲ID（連打でサーバーと表示が
+    /// 食い違わないよう直列化。表示には使わない）
+    var likeInFlightIDs: Set<String> = []
 }
 
 /// 再生バー／再生画面の展開アニメーション。
@@ -2672,6 +2677,15 @@ private struct MusicViewContent: View {
 
     /// ライブラリのプレイリスト一覧に出す
     /// キャッシュ済み自動プレイリストの行
+    /// プレイリスト行のシャッフル丸ボタン（共通ラベル）
+    private var shuffleCircleLabel: some View {
+        Image(systemName: "shuffle")
+            .foregroundColor(.white)
+            .frame(width: 36, height: 36)
+            .background(Color(white: 0.18))
+            .clipShape(Circle())
+    }
+
     private func cachedPlaylistRow(index: Int,
                                    count: Int) -> some View {
         HStack(spacing: 12) {
@@ -2743,11 +2757,7 @@ private struct MusicViewContent: View {
                               startAt: Int.random(
                                 in: 0..<songs.count))
                 } label: {
-                    Image(systemName: "shuffle")
-                        .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color(white: 0.18))
-                        .clipShape(Circle())
+                    shuffleCircleLabel
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(LK("シャッフル再生"))
@@ -2826,11 +2836,7 @@ private struct MusicViewContent: View {
                 Button {
                     shufflePlayLiked()
                 } label: {
-                    Image(systemName: "shuffle")
-                        .foregroundColor(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Color(white: 0.18))
-                        .clipShape(Circle())
+                    shuffleCircleLabel
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(LK("シャッフル再生"))
@@ -5047,10 +5053,12 @@ private struct MusicViewContent: View {
     }
 
     private func toggleLike(_ track: VideoItem) {
+        guard !state.queueState.likeInFlightIDs.contains(track.id) else { return }
         guard Settings.isLoggedIn else {
             showToast(L("ログインが必要です"))
             return
         }
+        state.queueState.likeInFlightIDs.insert(track.id)
         let liked = likedIDs.contains(track.id)
         if liked { likedIDs.remove(track.id) } else { likedIDs.insert(track.id) }
         UserDefaults.standard.set(Array(likedIDs), forKey: Self.likedKey)
@@ -5073,6 +5081,7 @@ private struct MusicViewContent: View {
                     ok = false
                 }
             }
+            state.queueState.likeInFlightIDs.remove(track.id)
             if ok {
                 reflectLikeChange(track: track, liked: !liked)
             } else {
@@ -5791,6 +5800,8 @@ private struct MusicViewContent: View {
     }
 
     private func loadHome(forceRefresh: Bool = false) async {
+        state.home.homeLoadGeneration += 1
+        let generation = state.home.homeLoadGeneration
         isLoadingHome = true
         homeError = nil
         // プル更新時はライブラリ（自分のプレイリスト棚・
@@ -5802,9 +5813,15 @@ private struct MusicViewContent: View {
             ? Task { await loadLibrary(forceRefresh: true) }
             : nil
         do {
-            shelves = try await api.homeShelves()
+            let fetched = try await api.homeShelves()
+            // 古い取得結果で新しい表示を上書きしない
+            guard generation == state.home.homeLoadGeneration
+            else { return }
+            shelves = fetched
             if shelves.isEmpty { homeError = L("取得できませんでした") }
         } catch {
+            guard generation == state.home.homeLoadGeneration
+            else { return }
             homeError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }

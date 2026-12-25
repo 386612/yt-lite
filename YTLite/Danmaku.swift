@@ -281,7 +281,6 @@ final class LiveChatReplayHub {
 @MainActor
 final class DanmakuController: ObservableObject {
     @Published private(set) var comments: [DanmakuComment] = []
-    @Published private(set) var isLoaded = false
 
     private let api = InnerTubeData()
     private var loadedVideoID: String?
@@ -352,7 +351,6 @@ final class DanmakuController: ObservableObject {
         liveQueue = []
         seenMessageIDs = []
         nextLane = 0
-        isLoaded = false
 
         switch source {
         case .none:
@@ -361,7 +359,6 @@ final class DanmakuController: ObservableObject {
                 Diag.liveChat,
                 "弾幕取得元なし（liveChat/timed/fallback"
                     + "トークン全て無し）→ 表示なし")
-            isLoaded = true
         case .liveChat:
             if let liveChatContinuation {
                 startLive(continuation: liveChatContinuation,
@@ -374,7 +371,6 @@ final class DanmakuController: ObservableObject {
             }
         case .timedComments:
             guard let token = timedToken ?? fallbackToken else {
-                isLoaded = true
                 return
             }
             var collected: [DanmakuComment] = []
@@ -420,7 +416,6 @@ final class DanmakuController: ObservableObject {
             }
             guard generation == gen else { return }
             comments = collected.sorted { $0.time < $1.time }
-            isLoaded = true
         }
     }
 
@@ -471,7 +466,6 @@ final class DanmakuController: ObservableObject {
 
     private func startLive(continuation: String, videoID: String,
                            generation gen: Int) {
-        isLoaded = true
         liveEnded = false
         // チャット欄と共有ポーリングする（両方表示中の
         // 二重取得を止める）。後から参加した場合は保持分が
@@ -608,7 +602,6 @@ final class DanmakuController: ObservableObject {
     /// リセット通知で受け、保持分を捨ててから取り込む
     private func startReplay(continuation: String, videoID: String,
                              generation gen: Int) {
-        isLoaded = true
         let id = LiveChatReplayHub.shared.subscribe(
             initialToken: continuation,
             position: { [weak self] in

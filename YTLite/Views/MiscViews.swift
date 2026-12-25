@@ -590,11 +590,19 @@ struct SubscriptionsView: View {
             }
             }
             CollapsingHeader(state: headerState) {
-                VStack(spacing: 0) {
-                    channelAvatarRow
-                        .padding(.top, 7)
-                        .padding(.bottom, 6)
-                    filterChipsRow
+                // キャッシュ動画があると上のスケルトン分岐に
+                // 入らず、アバター行だけフィード分で出て
+                // 後から増えて跳ねる。登録一覧が来るまでは
+                // ここでもスケルトンを出す
+                if isLoading && !allChannelsLoaded {
+                    loadingHeader
+                } else {
+                    VStack(spacing: 0) {
+                        channelAvatarRow
+                            .padding(.top, 7)
+                            .padding(.bottom, 6)
+                        filterChipsRow
+                    }
                 }
             }
             }
@@ -1080,7 +1088,11 @@ struct VideoListView: View {
     private let api = InnerTubeData()
     @State private var removeAlert: String?
 
-    @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.playbackSessionRef) private var sessionRef
+    private var session: PlaybackSession {
+        // RootViewが必ず注入する。無い場合は開けないだけ
+        sessionRef ?? PlaybackSession()
+    }
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @State private var videos: [VideoItem] = []
@@ -1230,7 +1242,11 @@ struct HistoryView: View {
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @Binding var path: [Route]
-    @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.playbackSessionRef) private var sessionRef
+    private var session: PlaybackSession {
+        // RootViewが必ず注入する。無い場合は開けないだけ
+        sessionRef ?? PlaybackSession()
+    }
     private let api = InnerTubeData()
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
@@ -1238,6 +1254,7 @@ struct HistoryView: View {
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     @State private var kindFilter = "すべて"
+    @State private var loadGeneration = 0
 
     private let kinds = ["すべて", "動画", "ショート", "ライブ"]
 
@@ -1438,11 +1455,15 @@ struct HistoryView: View {
         if videos.isEmpty {
             videos = merged(serverVideos: [])
         }
+        loadGeneration += 1
+        let generation = loadGeneration
         do {
             let page = try await api.history(forceRefresh: forceRefresh)
+            guard generation == loadGeneration else { return }
             videos = merged(serverVideos: page.videos)
             continuation = page.continuation
         } catch {
+            guard generation == loadGeneration else { return }
             if videos.isEmpty {
                 errorMessage = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
@@ -1471,7 +1492,11 @@ struct HistoryView: View {
 /// ダウンロード一覧（オフライン）
 struct DownloadsView: View {
     @Binding var path: [Route]
-    @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.playbackSessionRef) private var sessionRef
+    private var session: PlaybackSession {
+        // RootViewが必ず注入する。無い場合は開けないだけ
+        sessionRef ?? PlaybackSession()
+    }
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @ObservedObject private var downloads = DownloadManager.shared
@@ -1653,7 +1678,11 @@ struct MyPageView: View {
     /// これが無いと最下部（設定行・バージョン表示）がタブバーの
     /// 後ろに隠れて、スクロールしても出し切れない
     var bottomInset: CGFloat = 0
-    @EnvironmentObject private var session: PlaybackSession
+    @Environment(\.playbackSessionRef) private var sessionRef
+    private var session: PlaybackSession {
+        // RootViewが必ず注入する。無い場合は開けないだけ
+        sessionRef ?? PlaybackSession()
+    }
     @State private var path: [Route] = []
     @State private var account: AccountInfo?
     @State private var historyPreview: [VideoItem] = []
@@ -1665,6 +1694,7 @@ struct MyPageView: View {
     /// アカウントアイコン由来の代表色（公式のマイページ上部
     /// グラデーション用）。アイコン未取得・未ログイン時はnil
     @State private var headerTint: Color?
+    @State private var loadGeneration = 0
     @Environment(\.colorScheme) private var colorScheme
     // マイページグラデーション実験設定（設定→その他→実験）
     @AppStorage(Settings.myPageGradientDarkCenterKey)
@@ -2214,6 +2244,8 @@ struct MyPageView: View {
     }
 
     private func loadAccount(forceRefresh: Bool = false) async {
+        loadGeneration += 1
+        let generation = loadGeneration
         if Settings.isLoggedIn {
             if historyPreview.isEmpty { historyLoading = true }
             if myPlaylists.isEmpty { playlistsLoading = true }
@@ -2226,20 +2258,23 @@ struct MyPageView: View {
         // 取得失敗時は既存表示を消さない（プル更新で一瞬
         // ゲスト表示・空一覧に戻らないように）。未ログイン時は
         // account()がnil・myPlaylists()が空を返すのでそのまま反映
-        if let fetched = await accountTask {
+        if let fetched = await accountTask,
+           generation == loadGeneration {
             account = fetched
         } else if !Settings.isLoggedIn {
             account = nil
         }
         if Settings.isLoggedIn {
-            if let page = try? await api.history(forceRefresh: forceRefresh) {
+            if let page = try? await api.history(forceRefresh: forceRefresh),
+               generation == loadGeneration {
                 historyPreview = Array(page.videos.prefix(10))
             }
         } else {
             historyPreview = []
         }
         historyLoading = false
-        if let fetched = await playlistsTask {
+        if let fetched = await playlistsTask,
+           generation == loadGeneration {
             myPlaylists = fetched
         }
         playlistsLoading = false
