@@ -440,14 +440,6 @@ struct VideoView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
-        .onAppear {
-            if session.liveChatOpenVideoID == video.id {
-                showLiveChatSheet = true
-            }
-        }
-        .onChange(of: showLiveChatSheet) { _, shown in
-            session.liveChatOpenVideoID = shown ? video.id : nil
-        }
         .task {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
@@ -917,9 +909,14 @@ struct VideoView: View {
                         .font(.subheadline.bold())
                         .foregroundColor(YTColor.primaryText)
                     Spacer()
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption)
-                        .foregroundColor(YTColor.secondaryText)
+                    if liveChatContinuation == nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                    }
                 }
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "text.bubble")
@@ -944,6 +941,9 @@ struct VideoView: View {
             .padding(.vertical, 6)
             .contentShape(Rectangle())
             .onTapGesture {
+                // continuation未取得で開いた扱いにすると、
+                // 後から取得完了した時に突然パネルが出る
+                guard liveChatContinuation != nil else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showLiveChatSheet = true
                 }

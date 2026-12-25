@@ -84,7 +84,7 @@ enum YTColor {
 /// 保存キーはModels.swiftのSettings.*Keyのまま変えていない
 enum YTExperimentDefaults {
     // 公式風タブバー（ダーク）
-    static let officialTabDarkTint = 0.70
+    static let officialTabDarkTint = 0.75
     static let officialTabDarkGlossTop = 0.00
     static let officialTabDarkGlossMiddle = 0.00
     static let officialTabDarkGlossBottom = 0.00

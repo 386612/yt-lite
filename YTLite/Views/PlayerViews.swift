@@ -60,8 +60,6 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// open() の呼び出し回数。動画ページ上の自前スタック（チャンネル等）が
     /// 動画選択を検知して自分を閉じるために使う
     @Published var openCounter = 0
-    /// ライブチャットを開いていた動画（ミニ復帰時に戻す）
-    var liveChatOpenVideoID: String?
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
@@ -1290,6 +1288,8 @@ struct SeekBarView: View {
     /// 縦画面用：バーをプレーヤー枠の下端ぴったりに沿わせる
     /// （公式方式。時間表示・全画面矢印の列とは分けて全幅に置く）
     var flushBottom: Bool = false
+    /// ライブで長さ不明でも赤いバーを出す
+    var isLive: Bool = false
     var onSeek: (Double) -> Void
     /// 横ドラッグ判定でシークが始まった時（オーバーレイ非表示中でも
     /// シークできるよう、親がコントロールを表示するために使う）
@@ -1336,7 +1336,8 @@ struct SeekBarView: View {
             let barTime = isScrubbing
                 ? (dragBaseTime ?? currentTime) : currentTime
             let barFraction = duration > 0
-                ? min(max(barTime / duration, 0), 1) : 0
+                ? min(max(barTime / duration, 0), 1)
+                : (isLive ? 1 : 0)
             let knobFraction = duration > 0
                 ? min(max(scrubValue / duration, 0), 1) : 0
             // 枠沿いでは端が丸まらないよう矩形、通常はカプセル
@@ -1469,6 +1470,7 @@ struct ObservedSeekBarView: View {
     @ObservedObject var scrubState: ScrubState
     @Binding var isScrubbing: Bool
     var flushBottom: Bool = false
+    var isLive: Bool = false
     var onSeek: (Double) -> Void
     var onScrubStart: () -> Void = {}
 
@@ -1482,6 +1484,7 @@ struct ObservedSeekBarView: View {
                     bufferedFraction: clock.bufferedFraction,
                     chapters: controller.chapters,
                     flushBottom: flushBottom,
+                    isLive: isLive,
                     onSeek: onSeek,
                     onScrubStart: onScrubStart)
     }
@@ -1497,10 +1500,17 @@ struct PlaybackTimeLabelView: View {
     var isLive: Bool = false
 
     var body: some View {
-        Text(Format.timeLabel(isScrubbing ? scrubState.value
-                              : clock.currentTime)
-             + (isLive ? ""
-                : " / " + Format.timeLabel(controller.duration)))
+        if isLive, let behind = clock.liveBehind {
+            // ライブは端からの遅れを表示する
+            Text(behind < 1
+                 ? L("ライブ")
+                 : "-" + Format.timeLabel(behind))
+        } else {
+            Text(Format.timeLabel(isScrubbing ? scrubState.value
+                                  : clock.currentTime)
+                 + (isLive ? ""
+                    : " / " + Format.timeLabel(controller.duration)))
+        }
     }
 }
 
@@ -1537,6 +1547,7 @@ struct MiniProgressLineView: View {
     @ObservedObject var controller: PlayerController
     @ObservedObject var clock: PlaybackClock
     var isCurrent: Bool = true
+    var isLive: Bool = false
 
     var body: some View {
         GeometryReader { geo in
@@ -1562,7 +1573,11 @@ struct MiniProgressLineView: View {
     }
 
     private var progress: CGFloat {
-        guard isCurrent, controller.duration > 0 else { return 0 }
+        guard isCurrent else { return 0 }
+        // ライブで長さ不明でも赤い線を全幅出す
+        guard controller.duration > 0 else {
+            return isLive ? 1 : 0
+        }
         return min(max(CGFloat(clock.currentTime / controller.duration),
                        0), 1)
     }
@@ -2621,7 +2636,8 @@ struct PlayerView: View {
                                     clock: controller.clock,
                                     scrubState: scrubState,
                                     isScrubbing: $isScrubbing,
-                                    flushBottom: true) { target in
+                                    flushBottom: true,
+                                    isLive: session.currentVideo?.isLive ?? false) { target in
                     controller.seek(to: target)
                     scheduleControlsHide()
                 } onScrubStart: {
@@ -2632,6 +2648,7 @@ struct PlayerView: View {
             }
             .scaleEffect(seekBarCounterScale, anchor: .bottom)
             .opacity(controller.duration > 0
+                         || (session.currentVideo?.isLive ?? false)
                      ? seekBarOpacity * seekBarPullOpacity : 0)
             // 非表示中も細い進行線は見えているため、掴めばシークできる
             .allowsHitTesting(inlineOverlayPullOpacity >= 1)
@@ -2765,7 +2782,8 @@ struct PlayerView: View {
                             ObservedSeekBarView(controller: controller,
                                                 clock: controller.clock,
                                                 scrubState: scrubState,
-                                                isScrubbing: $isScrubbing) { target in
+                                                isScrubbing: $isScrubbing,
+                                                isLive: session.currentVideo?.isLive ?? false) { target in
                                 controller.seek(to: target)
                                 scheduleControlsHide()
                             } onScrubStart: {
@@ -2776,7 +2794,8 @@ struct PlayerView: View {
                             // 表示/非表示でも同じフェードに乗り、
                             // 点滅しない
                             .opacity((showControls || isScrubbing)
-                                     && controller.duration > 0
+                                     && (controller.duration > 0
+                                         || (session.currentVideo?.isLive ?? false))
                                      ? fullscreenOverlayPullOpacity : 0)
                             // 非表示中も下端帯を掴めばシーク開始できる
                             // （掴んだ時点でコントロールを表示する）
@@ -3138,8 +3157,10 @@ struct MiniPlayerView: View {
                 // 付いてきたシークバーと位置がずれ、差し替えの
                 // 瞬間にガクっと少し下へ跳んで見えていた
                 .overlay(alignment: .bottom) {
-                    MiniProgressLineView(controller: controller,
-                                         clock: controller.clock)
+                    MiniProgressLineView(
+                        controller: controller,
+                        clock: controller.clock,
+                        isLive: video.isLive)
                         .frame(height: 2.5)
                 }
                 .contentShape(Rectangle())

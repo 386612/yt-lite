@@ -3791,7 +3791,7 @@ private struct MusicViewContent: View {
                                 .compositingGroup()
                         } else {
                             Image(systemName: "quote.bubble")
-                                .foregroundColor(.gray)
+                                .foregroundColor(.white)
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 32)
@@ -3806,7 +3806,7 @@ private struct MusicViewContent: View {
                     showQueue = true
                 } label: {
                     Image(systemName: "list.bullet")
-                        .foregroundColor(.gray)
+                        .foregroundColor(.white)
                         .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .accessibilityLabel(L("キュー"))
@@ -4866,96 +4866,19 @@ private struct MusicViewContent: View {
     }
 
     private var queueView: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
-            List {
-                ForEach(Array(queue.enumerated()), id: \.offset) { index, video in
-                    Button {
-                        queueIndex = index
-                        startCurrent()
-                        showQueue = false
-                    } label: {
-                        HStack(spacing: 12) {
-                            CachedImage(
-                                url: artwork(video.thumbnailURL, size: 256),
-                                maxPixelSize: 256)
-                                .frame(width: 44, height: 44)
-                                .background(Color(white: 0.15))
-                                .cornerRadius(6)
-                                .clipped()
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(video.title)
-                                    .foregroundColor(index == queueIndex
-                                                     ? YTColor.red : .white)
-                                    .lineLimit(1)
-                                Text(video.channelTitle)
-                                    .font(.caption).foregroundColor(.gray)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            if index == queueIndex {
-                                Image(systemName: player.isPlaying
-                                      ? "speaker.wave.2.fill" : "pause.fill")
-                                    .foregroundColor(YTColor.red)
-                            }
-                        }
-                    }
-                    .listRowBackground(Color.clear)
-                    .id(index)
-                }
-                .onDelete { offsets in
-                    removeFromQueue(at: offsets)
-                }
-            }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            // 開く前に位置を決めておくので、
-            // 開いてからスクロールする動きは出ない
-            .scrollPosition(
-                id: Binding(
-                    get: { state.chrome.queueScrollID },
-                    set: { state.chrome.queueScrollID = $0 }),
-                anchor: .center)
-            .onChange(of: queueIndex) { _, newIndex in
-                // 開いてる間に曲が進んだら追従する。
-                // scrollPositionの書き換えだけでは
-                // 動かなかったためproxyで直接スクロール
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(newIndex, anchor: .center)
-                }
-            }
-            .navigationTitle(LK("キュー"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        toggleShuffleReorderingQueue()
-                    } label: {
-                        Image(systemName: "shuffle")
-                            .foregroundColor(shuffleOn
-                                             ? YTColor.red : .gray)
-                    }
-                    .accessibilityLabel(L("シャッフル"))
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        repeatMode = (repeatMode + 1) % 3
-                    } label: {
-                        Image(systemName: repeatMode == 2
-                              ? "repeat.1" : "repeat")
-                            .foregroundColor(repeatMode == 0
-                                             ? .gray : YTColor.red)
-                    }
-                    .accessibilityLabel(L("リピート"))
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(L("閉じる")) { showQueue = false }
-                }
-            }
-            }
-        }
-        .preferredColorScheme(.dark)
-        .ytSheetBackground()
+        MusicQueueSheetView(
+            queueState: state.queueState,
+            player: player,
+            artworkURL: { artwork($0, size: 256) },
+            onSelect: { index in
+                queueIndex = index
+                startCurrent()
+                showQueue = false
+            },
+            onDelete: { removeFromQueue(at: $0) },
+            onShuffle: { toggleShuffleReorderingQueue() },
+            onRepeat: { repeatMode = (repeatMode + 1) % 3 },
+            onClose: { showQueue = false })
     }
 
     private func showToast(_ message: String) {
@@ -6147,14 +6070,14 @@ struct SkipTrianglesView: View {
     @AppStorage(Settings.skipAnimationKey)
     private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
-    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.45
+    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
     @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
     private let skipSpacing = 8.6
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
-    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.55
+    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.35
     @AppStorage(Settings.skipEdgeFadeStartKey) private var skipEdgeFadeStart = 0.0
-    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.125
+    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.08
     @State private var phase: CGFloat = 0
 
     var body: some View {
@@ -6325,7 +6248,7 @@ private struct AirPlayRouteView: View {
         // Audio Pipelineシート
         // デバイス名はレイアウト外（overlay）に置く。
         // 出入りで下段ボタンの高さと位置が変わらない
-        RoutePickerRepresentable()
+        RoutePickerRepresentable(tint: .white)
             .frame(width: 32, height: 32)
             .overlay(alignment: .top) {
                 if !routeName.isEmpty {
@@ -6438,15 +6361,135 @@ private struct AirPlayRouteView: View {
     }
 
     private struct RoutePickerRepresentable: UIViewRepresentable {
+        var tint: UIColor = .gray
         func makeUIView(context: Context) -> AVRoutePickerView {
             let view = AVRoutePickerView()
             view.activeTintColor = .white
-            view.tintColor = .gray
+            view.tintColor = tint
             view.prioritizesVideoDevices = false
             return view
         }
         func updateUIView(_ uiView: AVRoutePickerView,
                           context: Context) {}
+    }
+}
+
+/// キューシート。queueStateを直接購読する専用ビューにする
+/// （親のシート内容として置くと曲が進んでも再評価されず、
+/// 追従スクロールが発火しなかった）
+private struct MusicQueueSheetView: View {
+    @ObservedObject var queueState: MusicQueueState
+    @ObservedObject var player: PlayerController
+    var artworkURL: (URL?) -> URL?
+    var onSelect: (Int) -> Void
+    var onDelete: (IndexSet) -> Void
+    var onShuffle: () -> Void
+    var onRepeat: () -> Void
+    var onClose: () -> Void
+    @State private var scrollID: Int?
+
+    init(queueState: MusicQueueState,
+         player: PlayerController,
+         artworkURL: @escaping (URL?) -> URL?,
+         onSelect: @escaping (Int) -> Void,
+         onDelete: @escaping (IndexSet) -> Void,
+         onShuffle: @escaping () -> Void,
+         onRepeat: @escaping () -> Void,
+         onClose: @escaping () -> Void) {
+        self.queueState = queueState
+        self.player = player
+        self.artworkURL = artworkURL
+        self.onSelect = onSelect
+        self.onDelete = onDelete
+        self.onShuffle = onShuffle
+        self.onRepeat = onRepeat
+        self.onClose = onClose
+        // 開く前に位置を決めておくので、
+        // 開いてからスクロールする動きは出ない
+        _scrollID = State(initialValue: queueState.queueIndex)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(queueState.queue.enumerated()),
+                        id: \.offset) { index, video in
+                    Button {
+                        onSelect(index)
+                    } label: {
+                        HStack(spacing: 12) {
+                            CachedImage(
+                                url: artworkURL(video.thumbnailURL),
+                                maxPixelSize: 256)
+                                .frame(width: 44, height: 44)
+                                .background(Color(white: 0.15))
+                                .cornerRadius(6)
+                                .clipped()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(video.title)
+                                    .foregroundColor(
+                                        index == queueState.queueIndex
+                                        ? YTColor.red : .white)
+                                    .lineLimit(1)
+                                Text(video.channelTitle)
+                                    .font(.caption).foregroundColor(.gray)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if index == queueState.queueIndex {
+                                Image(systemName: player.isPlaying
+                                      ? "speaker.wave.2.fill" : "pause.fill")
+                                    .foregroundColor(YTColor.red)
+                            }
+                        }
+                    }
+                    .listRowBackground(Color.clear)
+                    .id(index)
+                }
+                .onDelete { offsets in
+                    onDelete(offsets)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .scrollPosition(id: $scrollID, anchor: .center)
+            .onChange(of: queueState.queueIndex) { _, newIndex in
+                // 開いてる間に曲が進んだら追従する
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    scrollID = newIndex
+                }
+            }
+            .navigationTitle(LK("キュー"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        onShuffle()
+                    } label: {
+                        Image(systemName: "shuffle")
+                            .foregroundColor(queueState.shuffleOn
+                                             ? YTColor.red : .gray)
+                    }
+                    .accessibilityLabel(L("シャッフル"))
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        onRepeat()
+                    } label: {
+                        Image(systemName: queueState.repeatMode == 2
+                              ? "repeat.1" : "repeat")
+                            .foregroundColor(queueState.repeatMode == 0
+                                             ? .gray : YTColor.red)
+                    }
+                    .accessibilityLabel(L("リピート"))
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("閉じる")) { onClose() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .ytSheetBackground()
     }
 }
 

@@ -2450,14 +2450,14 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.skipAnimationKey) private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
-    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.45
+    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
     @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
     @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
-    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.55
+    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.35
     @AppStorage(Settings.skipEdgeFadeStartKey) private var skipEdgeFadeStart = 0.0
-    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.125
+    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.08
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
 
@@ -3004,13 +3004,13 @@ struct SettingsSheetView: View {
                     Spacer()
                     Button(L("プレビュー")) { skipPreviewTrigger += 1 }
                 }
-                OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.45, range: 0.1...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.65, range: 0.1...1, step: 0.01)
                 OfficialTabBarValueRow(title: L("端縮小開始"), value: $skipEdgeFadeStart, defaultValue: 0, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("端縮小時間"), value: $skipEdgeFadeDuration, defaultValue: 0.125, range: 0.01...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("端縮小時間"), value: $skipEdgeFadeDuration, defaultValue: 0.08, range: 0.01...1, step: 0.01)
                 OfficialTabBarValueRow(title: L("元内が進む遅れ"), value: $skipMoveDelay, defaultValue: 0, range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(title: L("元内が進む速さ"), value: $skipMoveSpeed, defaultValue: 1, range: 0.3...3, step: 0.05)
-                OfficialTabBarValueRow(title: L("新内ズーム開始"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("新内ズーム時間"), value: $skipInnerFadeDuration, defaultValue: 0.55, range: 0.01...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("新内ズーム開始"), value: $skipDelay, defaultValue: 0.65, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("新内ズーム時間"), value: $skipInnerFadeDuration, defaultValue: 0.35, range: 0.01...1, step: 0.01)
                 }
             } header: {
                 Text(verbatim: L("Music"))
@@ -3295,6 +3295,15 @@ struct SettingsSheetView: View {
           items: [(title: String, value: Double,
                    defaultValue: Double)])] {
         [
+            (L("スキップアニメーション"), [
+                (L("速度（秒）"), skipDuration, 0.65),
+                (L("端縮小開始"), skipEdgeFadeStart, 0),
+                (L("端縮小時間"), skipEdgeFadeDuration, 0.08),
+                (L("元内が進む遅れ"), skipMoveDelay, 0),
+                (L("元内が進む速さ"), skipMoveSpeed, 1),
+                (L("新内ズーム開始"), skipDelay, 0.65),
+                (L("新内ズーム時間"), skipInnerFadeDuration, 0.35),
+            ]),
             (L("公式風タブバー（ダーク）"), [
                 (L("黒tint濃さ"), officialTabDarkTint,
                  YTExperimentDefaults.officialTabDarkTint),

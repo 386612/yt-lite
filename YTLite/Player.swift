@@ -16,6 +16,8 @@ final class PlaybackClock: ObservableObject {
     @Published var currentTime: Double = 0
     /// バッファ済み割合 0〜1（公式のグレーのバッファバー用）
     @Published var bufferedFraction: Double = 0
+    /// ライブ端からの遅れ（秒）。ライブ以外・不明時はnil
+    @Published var liveBehind: Double? = nil
 }
 
 /// シークバーのドラッグ中位置だけを持つ小さな購読単位。
@@ -673,6 +675,17 @@ final class PlayerController: ObservableObject {
                         if !currentEnd.isFinite || currentEnd > end + 1 {
                             item.forwardPlaybackEndTime = CMTime(
                                 seconds: end, preferredTimescale: 600)
+                        }
+                    }
+                    // ライブ端はシーク可能範囲の末尾
+                    if let range = item.seekableTimeRanges
+                        .last?.timeRangeValue {
+                        let edge = range.start.seconds
+                            + range.duration.seconds
+                        let behind = edge.isFinite
+                            ? max(edge - now, 0) : nil
+                        if behind != self.clock.liveBehind {
+                            self.clock.liveBehind = behind
                         }
                     }
                     let newDuration = self.correctedDuration(d)
