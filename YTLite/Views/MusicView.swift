@@ -1043,6 +1043,13 @@ private struct MusicViewContent: View {
         waveformHidesArtwork || showLyrics
             || !musicArtworkAnimation
     }
+    /// アートワークを停止時の寸法へ縮めるか。再生意図が
+    /// 無く、読み込み中でもない時だけ。スキップ直後は
+    /// 実rateが落ちて停止扱いになりやすく、そのまま使うと
+    /// 再生が始まるまで少し縮んで見える
+    private var artworkPaused: Bool {
+        !player.isPlaybackActive && !player.isLoading
+    }
     private var artworkPosition: WaveformArtworkPosition {
         get { state.waveform.artworkPosition }
         nonmutating set { state.waveform.artworkPosition = newValue }
@@ -1286,7 +1293,7 @@ private struct MusicViewContent: View {
                         // 枠に内接する円までに抑える
                         // （円全体を消すと横長枠の上下に
                         // 粒の無い円形の穴が残るため）
-                        artworkScale: (player.isPlaying
+                        artworkScale: (!artworkPaused
                             ? 1 : 0.94)
                             * min(artworkAspect(track),
                                   1 / artworkAspect(track)),
@@ -3402,13 +3409,13 @@ private struct MusicViewContent: View {
             Button {
                 player.togglePlayPause()
             } label: {
-                Image(systemName: player.isPlaying
+                Image(systemName: player.isPlaybackActive
                       ? "pause.fill" : "play.fill")
                     .font(.title2).foregroundColor(.white)
                     .frame(width: 40, height: 44)
             }
             .accessibilityLabel(
-                L(player.isPlaying ? "一時停止" : "再生"))
+                L(player.isPlaybackActive ? "一時停止" : "再生"))
             Button {
                 playNext(auto: false)
             } label: {
@@ -3623,15 +3630,18 @@ private struct MusicViewContent: View {
                             // デフォルト（波形オフ）は基準
                             // 310pt、再生時そのまま310pt、
                             // 停止時270pt（270/310≒0.871）
+                            // 判定は再生意図側。実rate由来の
+                            // isPlayingだとスキップ直後の読み込み中
+                            // に縮んでしまう
                             .scaleEffect(waveformStyle == .off
-                                         ? (player.isPlaying
+                                         ? (!artworkPaused
                                             ? 1.0 : 0.871)
-                                         : (player.isPlaying
+                                         : (!artworkPaused
                                             ? 1.0 : 0.94))
                             .animation(
                                 .spring(response: 0.42,
                                         dampingFraction: 0.9),
-                                value: player.isPlaying)
+                                value: artworkPaused)
                             .onTapGesture {
                                 player.togglePlayPause()
                             }
@@ -3718,23 +3728,23 @@ private struct MusicViewContent: View {
                 } label: {
                     ZStack {
                         Image(systemName: "play.fill")
-                            .opacity(player.isPlaying ? 0 : 1)
-                            .scaleEffect(player.isPlaying
+                            .opacity(player.isPlaybackActive ? 0 : 1)
+                            .scaleEffect(player.isPlaybackActive
                                          ? 0.85 : 1)
                         Image(systemName: "pause.fill")
-                            .opacity(player.isPlaying ? 1 : 0)
-                            .scaleEffect(player.isPlaying
+                            .opacity(player.isPlaybackActive ? 1 : 0)
+                            .scaleEffect(player.isPlaybackActive
                                          ? 1 : 0.85)
                     }
                     .font(.system(size: 54))
                     .foregroundColor(.white)
                     .frame(width: 68, height: 68)
                     .animation(.easeInOut(duration: 0.25),
-                               value: player.isPlaying)
+                               value: player.isPlaybackActive)
                     .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(
-                    L(player.isPlaying ? "一時停止" : "再生"))
+                    L(player.isPlaybackActive ? "一時停止" : "再生"))
                 .buttonStyle(.plain)
                 Button {
                     state.nowPlaying.skipNextTrigger += 1
@@ -3804,24 +3814,12 @@ private struct MusicViewContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             // Apple Music風にアートワーク自体を大きく
-            // ぼかして背景にする（下地は黒）
-            ZStack {
-                Color.black
-                CachedImage(
-                    url: artwork(track.thumbnailURL, size: 128),
-                    maxPixelSize: 128, fadesIn: false)
-                    .scaledToFill()
-                    .blur(radius: 40)
-                    .opacity(0.8)
-                    .id(track.id)
-                    .transition(.opacity)
-                Color.black.opacity(0.35)
-            }
-            // アニメーションは入れ替わる画像自身ではなく
-            // 包む側に付ける。自身に付けるとID変化で
-            // トランジションが駆動されず即時切替になる
-            .animation(.easeInOut(duration: 0.6), value: track.id)
-            .ignoresSafeArea()
+            // ぼかして背景にする（下地は黒）。256pxは
+            // アートワーク本体とキャッシュを共有でき、
+            // 切替時に即座に表示できる
+            MusicPlayerBackground(
+                trackID: track.id,
+                url: artwork(track.thumbnailURL, size: 256))
         }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
@@ -3950,11 +3948,11 @@ private struct MusicViewContent: View {
         // ミニ表示は従来寸法
         let pauseScale: CGFloat
         if waveformStyle == .off {
-            pauseScale = player.isPlaybackActive
+            pauseScale = !artworkPaused
                 ? 1.0
                 : 1.0 - 0.129 * progress
         } else {
-            pauseScale = player.isPlaybackActive
+            pauseScale = !artworkPaused
                 ? 1.0
                 : 1.0 - 0.06 * progress
         }
@@ -4046,7 +4044,7 @@ private struct MusicViewContent: View {
         .scaleEffect(scale * pauseScale)
         .animation(.spring(response: 0.42,
                            dampingFraction: 0.9),
-                   value: player.isPlaybackActive)
+                   value: artworkPaused)
         // 棒／膜⇄オフの切替で四角⇄円形が滑らかに移る
         .animation(.easeInOut(duration: 0.3), value: waveformStyle)
         // アートワークのオン／オフも滑らかに移る
@@ -4797,9 +4795,15 @@ private struct MusicViewContent: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .transition(.opacity)
         } else {
-            LyricsLoadingSkeleton()
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: .topLeading)
+            // スケルトンは12行ぶんの最小高さを持つため、
+            // そのまま置くと歌詞領域を超えて下の操作系を
+            // 押してしまう。overlayにしてレイアウト寸法へ
+            // 影響させず、はみ出しは切り取る
+            Color.clear
+                .overlay(alignment: .topLeading) {
+                    LyricsLoadingSkeleton()
+                }
+                .clipped()
                 .transition(.opacity)
         }
         }
@@ -6466,6 +6470,63 @@ private struct MusicArtworkFrameKey: PreferenceKey {
     }
 }
 
+
+/// 再生画面のぼかし背景。曲切替時は前曲の背景を残して
+/// 新曲の背景とクロスフェードする。transition＋
+/// animation(value:)では背景側で駆動されず即時切替に
+/// なったため、不透明度を明示的にアニメーションする
+private struct MusicPlayerBackground: View {
+    let trackID: String
+    let url: URL?
+    @State private var shownID: String
+    @State private var shownURL: URL?
+    @State private var previousURL: URL?
+    @State private var fadeIn = true
+
+    init(trackID: String, url: URL?) {
+        self.trackID = trackID
+        self.url = url
+        _shownID = State(initialValue: trackID)
+        _shownURL = State(initialValue: url)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let previousURL {
+                layer(previousURL)
+                    .opacity(fadeIn ? 0 : 0.8)
+            }
+            layer(shownURL)
+                .opacity(fadeIn ? 0.8 : 0)
+            Color.black.opacity(0.35)
+        }
+        .ignoresSafeArea()
+        .onChange(of: trackID) { _, newID in
+            previousURL = shownURL
+            shownID = newID
+            shownURL = url
+            fadeIn = false
+            withAnimation(.easeInOut(duration: 0.6)) {
+                fadeIn = true
+            }
+            // フェード後は前曲レイヤーを外して
+            // ぼかし合成を1枚に戻す
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                if shownID == newID {
+                    previousURL = nil
+                }
+            }
+        }
+    }
+
+    private func layer(_ url: URL?) -> some View {
+        CachedImage(url: url, maxPixelSize: 256, fadesIn: false)
+            .scaledToFill()
+            .blur(radius: 40)
+    }
+}
 
 private struct LyricsLoadingSkeleton: View {
     @State private var phase: CGFloat = -1
