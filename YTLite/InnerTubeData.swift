@@ -1903,7 +1903,7 @@ enum ITParse {
             }
         }
         if viewText == nil {
-            Diagnostics.record("data", "視聴回数なし parts=" + splitParts.joined(separator: "|"))
+            Diag.record("data", "視聴回数なし parts=" + splitParts.joined(separator: "|"))
         }
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない

@@ -2886,7 +2886,6 @@ struct SettingsSheetView: View {
                     }
                 }
                 .disabled(experimentChangedCount == 0)
-            }
             } header: {
                 infoHeader(L("実験"),
                            L("初期値と違う項目だけをコピーします。"))
@@ -2963,7 +2962,7 @@ struct SettingsSheetView: View {
                     value: $officialTabDarkShadow,
                     defaultValue: YTExperimentDefaults.officialTabDarkShadow,
                     range: 0...0.6, step: 0.01)
-            }
+                            }
             } header: {
                 infoHeader(L("公式風タブバー（ダーク）"), L("Liquid Glass時のタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
             }
@@ -3023,7 +3022,7 @@ struct SettingsSheetView: View {
                     value: $officialTabLightShadow,
                     defaultValue: YTExperimentDefaults.officialTabLightShadow,
                     range: 0...0.6, step: 0.01)
-            }
+                            }
             } header: {
                 Text(verbatim: L("公式風タブバー（ライト）"))
             }
@@ -3050,7 +3049,7 @@ struct SettingsSheetView: View {
                     defaultValue:
                         YTExperimentDefaults.officialTabInactiveIconOpacity,
                     range: 0...1, step: 0.01)
-            }
+                            }
             } header: {
                 Text(verbatim: L("公式風タブバー（共通）"))
             }
@@ -3072,7 +3071,7 @@ struct SettingsSheetView: View {
                     value: $myPageGradientDarkOuter,
                     defaultValue: YTExperimentDefaults.myPageGradientDarkOuter,
                     range: 0...1, step: 0.01)
-            }
+                            }
             } header: {
                 infoHeader(L("マイページグラデーション（ダーク）"), L("アカウントアイコンの代表色を使う放射グラデーション。値は保存され、変更はすぐ反映される。"))
             }
@@ -3095,7 +3094,7 @@ struct SettingsSheetView: View {
                     value: $myPageGradientLightOuter,
                     defaultValue: YTExperimentDefaults.myPageGradientLightOuter,
                     range: 0...1, step: 0.01)
-            }
+                            }
             } header: {
                 Text(verbatim: L("マイページグラデーション（ライト）"))
             }
@@ -3144,6 +3143,7 @@ struct SettingsSheetView: View {
                     value: $myPageGradientSaturation,
                     defaultValue: YTExperimentDefaults.myPageGradientSaturation,
                     range: 0...2, step: 0.01)
+                }
             } header: {
                 infoHeader(L("マイページグラデーション（共通）"), L("中心X・中心Yはマイページ先頭からの位置（pt）。初期値はアカウントアイコンの中心。"))
             }
