@@ -402,6 +402,7 @@ enum L10n {
         "メモリ使用量": "Memory usage",
         "ライト": "Light",
         "ライブ": "Live",
+        "配信予定": "Scheduled",
         "チャット": "Chat",
         "更新間隔": "Refresh interval",
         "サーバー指定": "Server default",

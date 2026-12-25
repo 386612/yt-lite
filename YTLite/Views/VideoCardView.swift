@@ -116,6 +116,15 @@ struct VideoCardView: View {
                     .background(Color.red)
                     .cornerRadius(4)
                     .padding(6)
+            } else if video.isUpcoming {
+                Text(verbatim: L("配信予定"))
+                    .font(.caption2.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.8))
+                    .cornerRadius(4)
+                    .padding(6)
             } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
                 Text(duration)
                     .font(.caption2.monospacedDigit())
@@ -186,7 +195,7 @@ struct VideoCardView: View {
                 HStack(alignment: .top, spacing: 0) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(dearrowTitle ?? video.title)
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .foregroundColor(YTColor.primaryText)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -288,6 +297,15 @@ struct VideoRowView: View {
                         .background(Color.red)
                         .cornerRadius(4)
                         .padding(4)
+                } else if video.isUpcoming {
+                    Text(verbatim: L("配信予定"))
+                        .font(.caption2.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.black.opacity(0.8))
+                        .cornerRadius(4)
+                        .padding(4)
                 } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
                     Text(duration)
                         .font(.caption2.monospacedDigit())
@@ -312,7 +330,7 @@ struct VideoRowView: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(dearrowTitle ?? video.title)
-                    .font(.footnote)
+                    .font(.footnote.weight(.medium))
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)

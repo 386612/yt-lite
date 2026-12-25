@@ -1191,6 +1191,12 @@ final class PlayerController: ObservableObject {
                 isLoading = false
                 isPlaying = false
                 wantsToPlay = false
+                // プレミア待機中はエラーではなく待機画面を出す
+                if isUpcoming {
+                    stallWatchdogTask?.cancel()
+                    stallWatchdogTask = nil
+                    return
+                }
                 allAttemptsFailed = true
                 stallWatchdogTask?.cancel()
                 stallWatchdogTask = nil

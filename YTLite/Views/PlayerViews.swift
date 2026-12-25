@@ -2088,9 +2088,12 @@ struct PlayerView: View {
 
     /// 確認ダイアログを出すか（未回答のエラーだけ）
     private var showsEmbedConfirmation: Bool {
-        // メンバー限定は埋め込みでも再生できないため出さない
+        // メンバー限定・配信予定は埋め込みでも再生できないため出さない
+        if controller.isUpcoming { return false }
         if let error = controller.errorMessage,
-           error.contains("メンバー") || error.contains("members") {
+           error.contains("メンバー") || error.contains("members")
+            || error.contains("プレミア")
+            || error.contains("LIVE_STREAM_OFFLINE") {
             return false
         }
         guard let key = embedConfirmationKey else { return false }

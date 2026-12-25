@@ -547,6 +547,12 @@ enum InnerTube {
                             minInterval: isPrefetch ? 2.0 : 0.3,
                             visitorDataOverride:
                                 visitorDataOverride)
+                    // プレミア待機中はストリームが無くstreamURLで
+                    // 失敗するため、メタ情報は先に抜いておく
+                    // （失敗後に待機画面を出す判定に使う）
+                    if resolution.info == nil {
+                        resolution.info = parsePlaybackInfo(json)
+                    }
                     let stream = try streamURL(from: json, diag: diag,
                                                audioOnly: audioOnly)
                     // playabilityStatus が OK の候補だけ採用する
@@ -634,6 +640,7 @@ enum InnerTube {
         // メンバー限定等はゲストでUNPLAYABLEになるため、
         // ログイン中は認証付き候補も試す
         if resolution.candidates.isEmpty, loggedIn,
+           resolution.info?.isUpcoming != true,
            diags.contains(where: {
                $0.playability == "UNPLAYABLE"
            }) {

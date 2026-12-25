@@ -266,9 +266,10 @@ struct HomeView: View {
                 return
             }
             if forceReplace || videos.isEmpty || chip != "すべて" {
-                withAnimation(.easeOut(duration: 0.3)) {
-                    videos = page.videos
-                }
+                // アニメーション付きで差し替えると、残った
+                // カードの枠だけが新しい位置へ動き、サムネイル
+                // 画像が追従せず置いていかれて見えるため即時差し替え
+                videos = page.videos
             } else {
                 // 裏更新では既存の表示順を維持し、新規だけ末尾へ足す。
                 // 検索/TVの取得順は毎回変わるため、丸ごと差し替えると

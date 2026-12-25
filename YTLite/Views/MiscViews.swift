@@ -681,23 +681,38 @@ struct SubscriptionsView: View {
     /// 確保し、絞り込みチップは実物を出す
     private var loadingHeader: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
-                ForEach(0..<6, id: \.self) { _ in
-                    VStack(spacing: 4) {
-                        Circle()
-                            .fill(YTColor.surfaceDim)
-                            .frame(width: 56, height: 56)
-                            .frame(width: 64, height: 64)
-                        Capsule()
-                            .fill(YTColor.surfaceDim)
-                            .frame(width: 40, height: 10)
-                            .frame(width: 64, height: 13)
+            // 実物と同じ横スクロール＋右端「すべて」の形にする。
+            // 素のHStackだと6件分（478pt）が画面幅を超えて
+            // はみ出し、レイアウトが崩れる
+            HStack(spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 16) {
+                        ForEach(0..<6, id: \.self) { _ in
+                            VStack(spacing: 4) {
+                                Circle()
+                                    .fill(YTColor.surfaceDim)
+                                    .frame(width: 56, height: 56)
+                                    .frame(width: 64, height: 64)
+                                Capsule()
+                                    .fill(YTColor.surfaceDim)
+                                    .frame(width: 40, height: 10)
+                                    .frame(width: 64, height: 13)
+                            }
+                        }
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 8)
                 }
-                Spacer()
+                .scrollDisabled(true)
+                Text(verbatim: L("すべて"))
+                    .font(.system(size: 13))
+                    .foregroundColor(.blue)
+                    .fixedSize()
+                    .padding(.leading, 4)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 8)
             }
-            .padding(.leading, 14)
-            .padding(.vertical, 8)
             .padding(.top, 7)
             .padding(.bottom, 6)
             filterChipsRow

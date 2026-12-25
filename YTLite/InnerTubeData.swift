@@ -1695,6 +1695,26 @@ enum ITParse {
         return found
     }
 
+    /// 配信・プレミア公開予定か。upcomingEventData／
+    /// style=UPCOMING／「配信予定」等のバッジ文言で判定する
+    private static func isUpcoming(in node: Any?) -> Bool {
+        var found = false
+        walk(node) { d in
+            if d["upcomingEventData"] != nil { found = true }
+            if string(d["style"]) == "UPCOMING" { found = true }
+            for value in d.values {
+                if let t = string(value),
+                   t.contains("配信予定")
+                    || t.contains("公開予定")
+                    || t.lowercased().contains("scheduled for")
+                    || t.lowercased() == "upcoming" {
+                    found = true
+                }
+            }
+        }
+        return found
+    }
+
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
         // MWEB形式は title ではなく headline
@@ -1753,6 +1773,7 @@ enum ITParse {
             durationText: durationText,
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
+            isUpcoming: isUpcoming(in: r),
             watchedPercent: watchedPercent(in: r["thumbnailOverlays"]),
             // 再生リスト項目の削除用ID。直下に無い形式では
             // メニューの削除エンドポイント内から拾う
@@ -1862,6 +1883,7 @@ enum ITParse {
             durationText: durationText,
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
+            isUpcoming: isUpcoming(in: r),
             watchedPercent: watchedPercent(in: header)
         )
     }
@@ -1965,6 +1987,7 @@ enum ITParse {
             durationText: durationText,
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
+            isUpcoming: isUpcoming(in: r),
             watchedPercent: watchedPercent(in: r["contentImage"])
         )
     }
