@@ -48,7 +48,9 @@ struct ChannelView: View {
     /// プロフィール＋タブ行の一体畳み用（共通部品）。
     /// 境目はタブ行と一覧の間で、プル時は一覧だけ
     /// 下がり、くるくるがタブと動画の間に出る
-    @StateObject private var headerState =
+    // 購読するとスクロール量の変化で一覧全体が
+    // 再評価されるため、保持だけして購読しない
+    @State private var headerState =
         CollapsingHeaderState()
 
     var body: some View {
@@ -60,8 +62,7 @@ struct ChannelView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         // ヘッダーを重ねるための余白。スクロール時は
                         // ヘッダーと一覧が同じ一枚として動く
-                        Color.clear
-                            .frame(height: headerState.height)
+                        CollapsingHeaderSpacer(state: headerState)
                             .id("channel-top")
                         tabContent
                     }
@@ -660,10 +661,11 @@ struct ChannelView: View {
 
     /// プル更新。現在タブを取り直し、保持分も更新する
     private func refresh() async {
-        await load(tab: selectedTab)
+        await load(tab: selectedTab, forceRefresh: true)
     }
 
-    private func load(tab: ChannelTab) async {
+    private func load(tab: ChannelTab,
+                      forceRefresh: Bool = false) async {
         // 不正なIDでbrowseすると400になるため、ここで止める
         guard ITParse.isValidChannelID(channelID) else {
             isLoading = false
@@ -682,9 +684,12 @@ struct ChannelView: View {
             let page: ChannelPage
             if tab == .videos && channel == nil {
                 // 初回は既存経路（動画タブ→トップ再試行フォールバック付き）
-                page = try await api.channel(id: channelID)
+                page = try await api.channel(
+                    id: channelID, forceRefresh: forceRefresh)
             } else {
-                page = try await api.channel(id: channelID, tab: tab)
+                page = try await api.channel(
+                    id: channelID, tab: tab,
+                    forceRefresh: forceRefresh)
             }
             // タブ切替等で新しい取得が始まっていたら、
             // 古い応答で今の表示を上書きしない

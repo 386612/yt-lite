@@ -141,6 +141,9 @@ final class MusicLibraryState: ObservableObject {
     /// 無効化判定用。購読対象外）
     private(set) var ownTracksVersion = 0
     @Published var isLoadingLibrary: Bool = false
+    /// 前回のライブラリ取得完了時刻（タブ移動のたびの
+    /// 全件再取得を避けるTTL判定用。表示には使わない）
+    var lastLibraryLoadedAt: Date?
 }
 
 /// キュー再生（曲行の現在曲・いいね表示でも使う）
@@ -4944,6 +4947,12 @@ private struct MusicViewContent: View {
             queue[$0].id == video.id && queue[$0].id != currentID
         }
         queue.removeAll { $0.id == video.id && $0.id != currentID }
+        // 現在曲より前を消すとキューが前に詰まるため
+        // 現在位置も同じだけ戻す（戻さないと次の曲を指し、
+        // 再生バーが消えて自動次曲も止まる）
+        queueIndex -= removedIndices.filter {
+            $0 < queueIndex
+        }.count
         for index in removedIndices.reversed()
         where queueSourceBrowseIDs.indices.contains(index) {
             queueSourceBrowseIDs.remove(at: index)
@@ -4970,18 +4979,31 @@ private struct MusicViewContent: View {
     }
 
     private func removeFromQueue(at offsets: IndexSet) {
-        let currentID = queue.indices.contains(queueIndex)
-            ? queue[queueIndex].id : nil
+        // 同IDの重複曲で位置を取り違えないよう、IDではなく
+        // 添字で現在位置を追う
+        let removedCurrent = offsets.contains(queueIndex)
+        let removedBefore = offsets.filter {
+            $0 < queueIndex
+        }.count
         queue.remove(atOffsets: offsets)
         if queueSourceBrowseIDs.count
             == queue.count + offsets.count {
             queueSourceBrowseIDs.remove(atOffsets: offsets)
         }
-        if let currentID,
-           let index = queue.firstIndex(where: { $0.id == currentID }) {
-            queueIndex = index
-        } else if !queue.isEmpty {
+        queueIndex -= removedBefore
+        if queue.isEmpty {
+            queueIndex = 0
+            if removedCurrent {
+                player.stop()
+                session.currentVideo = nil
+                session.isMusicTrack = false
+            }
+        } else if removedCurrent {
+            // 再生中の曲を消したら、同じ位置に来た次の曲
+            // （末尾なら前の曲）へ進める。消した曲を再生
+            // し続けると現在位置と食い違いバーが消える
             queueIndex = min(queueIndex, queue.count - 1)
+            startCurrent()
         }
     }
 
@@ -5944,6 +5966,14 @@ private struct MusicViewContent: View {
 
     private func loadLibrary(forceRefresh: Bool = false) async {
         guard !isLoadingLibrary else { return }
+        // タブ移動のたびに全件取り直さない。60秒以内は
+        // 既存表示のまま（プル更新はforceRefreshで通る）
+        if !forceRefresh,
+           let last = state.library.lastLibraryLoadedAt,
+           Date().timeIntervalSince(last) < 60,
+           !myPlaylists.isEmpty || !libraryShelves.isEmpty {
+            return
+        }
         isLoadingLibrary = true
         defer { isLoadingLibrary = false }
         // 設定→その他で削除されたリンク追加分は先に消す
@@ -6028,6 +6058,7 @@ private struct MusicViewContent: View {
                                           forKey: Self.likedKey)
             }
         }
+        state.library.lastLibraryLoadedAt = Date()
     }
 
 }

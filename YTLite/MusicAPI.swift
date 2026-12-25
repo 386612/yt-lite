@@ -559,7 +559,11 @@ struct MusicAPI {
                 let parts = tag.split(separator: ":")
                 guard parts.count == 2,
                       let minutes = Double(parts[0]),
-                      let seconds = Double(parts[1]) else { break }
+                      let seconds = Double(parts[1]),
+                      minutes.isFinite, seconds.isFinite,
+                      minutes >= 0, seconds >= 0,
+                      minutes * 60 + seconds < 86_400
+                else { break }
                 times.append(minutes * 60 + seconds)
                 rest = rest[rest.index(after: close)...]
             }
@@ -721,7 +725,7 @@ struct MusicAPI {
         return result
     }
 
-    private func tvLikedFetch() async
+    private func tvLikedFetch(maxPages: Int = 20) async
         -> (items: [MusicItem], complete: Bool) {
         guard OAuth.isLoggedIn else {
             // 対象外（未ログイン）も毎回
@@ -748,7 +752,7 @@ struct MusicAPI {
                     // 続きトークンも本体コンテナ内のものだけ
                     // 使い、別棚の続きを辿らない
                     let followed = await followTrackContinuation(
-                        firstJSON: json,
+                        firstJSON: json, maxPages: maxPages,
                         extract: {
                             Self.tvLikedPage(in: $0).items
                         },
@@ -1462,7 +1466,8 @@ struct MusicAPI {
     /// （確認できないので成功とみなす）
     func likedVideoIDs() async -> Set<String>? {
         guard OAuth.isLoggedIn else { return nil }
-        let items = await tvLikedFetch().items
+        // 確認は先頭100件で足りるため1ページだけ取る
+        let items = await tvLikedFetch(maxPages: 1).items
         // 空でも取得失敗なら「消えた」と誤判定しない
         if items.isEmpty,
            Settings.musicLikedDebug.contains("error=") {

@@ -568,9 +568,12 @@ extension MusicAPI {
         guard (1...3).contains(parts.count) else { return nil }
         var total = 0.0
         for part in parts {
-            guard let value = Double(part) else { return nil }
+            guard let value = Double(part), value.isFinite,
+                  value >= 0 else { return nil }
             total = total * 60 + value
         }
+        // infや異常値で後段のInt変換が落ちないよう弾く
+        guard total.isFinite, total < 86_400 else { return nil }
         return total
     }
 

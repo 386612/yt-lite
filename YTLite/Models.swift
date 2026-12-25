@@ -1072,7 +1072,8 @@ struct Chapter: Identifiable, Hashable {
                 separator: ":", omittingEmptySubsequences: false)
             guard segments.count == 2 || segments.count == 3,
                   segments.allSatisfy({
-                      !$0.isEmpty && $0.allSatisfy(\.isNumber)
+                      !$0.isEmpty && $0.count <= 6
+                          && $0.allSatisfy(\.isNumber)
                   }) else { continue }
             let values = segments.compactMap { Int($0) }
             guard values.count == segments.count,

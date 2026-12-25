@@ -110,7 +110,10 @@ final class WaveformAnalyzer: ObservableObject {
 
     /// 帯域ごとのレベル0〜1（低音→高音）。解析結果の
     /// 最新値で、表示はinterpolatedLevels(at:)の補間値を使う
-    @Published private(set) var levels: [Float] =
+    // 購読通知は出さない。棒はTimelineView、膜は
+    // MTKView自走で最新値を読むため通知は不要で、
+    // 出すと解析のたび画面が再評価される
+    private(set) var levels: [Float] =
         Array(repeating: 0, count: bandCount)
 
     // 表示補間用（メインスレッドでのみ触る）。新しい解析値が
@@ -459,7 +462,7 @@ final class WaveformAnalyzer: ObservableObject {
 /// NCS4JS（https://github.com/androidprod/NCS4JS、MIT）の
 /// WebGL2方式をMetalへ移植したNCSMembraneViewで描く
 struct CircularWaveformView: View {
-    @ObservedObject private var analyzer = WaveformAnalyzer.shared
+    private let analyzer = WaveformAnalyzer.shared
     /// 膜レイヤーのMetal HUD表示（設定→その他）。
     /// 切り替えが既存の膜レイヤーへ即時反映されるよう
     /// AppStorageで購読する

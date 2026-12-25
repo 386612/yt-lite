@@ -1235,8 +1235,16 @@ enum InnerTube {
         else { return nil }
         func baseURL(_ key: String) -> URL? {
             guard let node = tracking[key] as? [String: Any],
-                  let text = node["baseUrl"] as? String else { return nil }
-            return URL(string: text)
+                  let text = node["baseUrl"] as? String,
+                  let url = URL(string: text),
+                  // OAuth Bearerを付けて送るため、想定外
+                  // ホストへトークンが漏れないよう検証する
+                  url.scheme == "https",
+                  let host = url.host?.lowercased(),
+                  host == "youtube.com"
+                      || host.hasSuffix(".youtube.com")
+            else { return nil }
+            return url
         }
         let result = PlaybackTracking(
             playbackURL: baseURL("videostatsPlaybackUrl"),
@@ -1431,6 +1439,12 @@ enum InnerTube {
         // s.youtube.com は www.youtube.com へ寄せる（Playlet方式。
         // 認証ヘッダーのoriginと揃える）
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
+        // 送信直前にもホストを検証する（OAuth付与前）
+        guard base.scheme == "https",
+              let host = base.host?.lowercased(),
+              host == "youtube.com"
+                  || host.hasSuffix(".youtube.com")
+        else { return }
         if components?.host == "s.youtube.com" {
             components?.host = "www.youtube.com"
         }

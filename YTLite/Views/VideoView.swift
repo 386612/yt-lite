@@ -1821,7 +1821,8 @@ struct CommentsSheetView: View {
     var onClose: (() -> Void)? = nil
     /// 高さ・下ずれは専用状態に置き、枠モディファイアだけが
     /// 購読する（ドラッグでコメント一覧を再評価しない）
-    @StateObject private var panelLayout = CommentPanelLayoutState()
+    // 購読するとドラッグで一覧全体が再評価されるため保持のみ
+    @State private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
     @State private var keyboardHeight: CGFloat = 0
@@ -2484,7 +2485,8 @@ struct LiveChatView: View {
     var onHide: (() -> Void)? = nil
     /// 高さ・下ずれはコメントパネルと同じ専用状態に置き、枠
     /// モディファイアだけが購読する（ドラッグで一覧を再評価しない）
-    @StateObject private var panelLayout = CommentPanelLayoutState()
+    // 購読するとドラッグで一覧全体が再評価されるため保持のみ
+    @State private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
         @State private var messages: [InnerTubeData.LiveChatMessage] = []
@@ -2501,6 +2503,11 @@ struct LiveChatView: View {
     /// 最下部追従の判定（購読されない保持物。スクロールで
     /// 一覧全体を再評価しないため）
     @State private var scrollTracker = LiveChatScrollTracker()
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var sendError: String?
+    @State private var sendParams: String?
+    private let api = InnerTubeData()
 
     private var canSwitchMode: Bool {
         topContinuation != nil && allContinuation != nil
@@ -2727,6 +2734,48 @@ struct LiveChatView: View {
                     }
                 }
             }
+            if !isReplay, OAuth.isLoggedIn {
+                Divider().background(YTColor.divider)
+                if let sendError {
+                    Text(sendError)
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
+                HStack(spacing: 10) {
+                    TextField(L("チャットに投稿"), text: $draft)
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(YTColor.surface)
+                        .cornerRadius(18)
+                        .onSubmit { sendChat() }
+                    Button {
+                        sendChat()
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.title3)
+                            .foregroundColor(
+                                draft.trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                                    .isEmpty || sending
+                                    ? YTColor.secondaryText
+                                    : YTColor.blue)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(draft.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+                        || sending)
+                    .accessibilityLabel(L("送信"))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
         }
         // パネル表示時は枠モディファイア側の角丸背景を使うため、
         // ここで四角い背景を敷かない（上端の角が四角く残る）
@@ -2747,6 +2796,34 @@ struct LiveChatView: View {
             } else {
                 await poll(from: modeToken ?? initialContinuation)
             }
+        }
+        .task {
+            if !isReplay, OAuth.isLoggedIn {
+                sendParams = await api.liveChatSendParams(
+                    continuation: initialContinuation)
+            }
+        }
+    }
+
+    private func sendChat() {
+        let text = draft.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sending else { return }
+        sending = true
+        sendError = nil
+        Task {
+            if sendParams == nil {
+                sendParams = await api.liveChatSendParams(
+                    continuation: initialContinuation)
+            }
+            if let sendParams,
+               await api.postLiveChat(params: sendParams,
+                                      text: text) {
+                draft = ""
+            } else {
+                sendError = L("投稿に失敗しました。ログイン状態を確認してください。")
+            }
+            sending = false
         }
     }
 

@@ -164,7 +164,9 @@ struct SubscriptionsView: View {
     /// アバター行＋チップ行の一体畳み用（共通部品）。
     /// 境目はチップ行と一覧の間で、プル時は一覧だけ
     /// 下がり、スピナーがチップの下に出る
-    @StateObject private var headerState =
+    // 購読するとスクロール量の変化で一覧全体が
+    // 再評価されるため、保持だけして購読しない
+    @State private var headerState =
         CollapsingHeaderState()
 
     /// 青バッジ（新着の青い点）用。チャンネルごとに最後に
@@ -483,8 +485,7 @@ struct SubscriptionsView: View {
                 // 畳まなくなることがある
                 VStack(spacing: 0) {
                 // ヘッダーを重ねるための余白
-                Color.clear
-                    .frame(height: headerState.height)
+                CollapsingHeaderSpacer(state: headerState)
                     .id("subs-top")
                 LazyVStack(spacing: 6) {
                     if selectedFilter == "ライブ" && isLiveSweeping {
@@ -561,6 +562,7 @@ struct SubscriptionsView: View {
                 .padding(.bottom, 16 + tabBarBottomInset)
                 }
             }
+            .scrollBounceBehavior(.always)
             .collapsingHeaderScroll(headerState)
             .refreshable { await load(forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in

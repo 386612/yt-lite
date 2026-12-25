@@ -90,7 +90,8 @@ enum Format {
                 break
             }
         }
-        guard let value = Double(number) else { return nil }
+        guard let value = Double(number), value.isFinite,
+              value * multiplier < 9e18 else { return nil }
         return Int64(value * multiplier)
     }
 
@@ -283,7 +284,8 @@ enum Format {
 
     /// 再生位置表示用（Double 秒）
     static func timeLabel(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        guard seconds.isFinite, seconds >= 0,
+              seconds < 31_536_000 else { return "0:00" }
         return duration(Int(seconds)) ?? "0:00"
     }
 

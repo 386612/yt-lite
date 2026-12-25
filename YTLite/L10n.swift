@@ -720,6 +720,7 @@ enum L10n {
         "返信しました": "Replied",
         "返信を追加…": "Add a reply…",
         "送信": "Send",
+        "チャットに投稿": "Chat…",
         "通信エラー %@": "Network error %@",
         "通信エラー: %@": "Network error: %@",
         "通信量HUD": "Network HUD",

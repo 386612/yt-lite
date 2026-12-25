@@ -1363,6 +1363,21 @@ enum ITParse {
         text(findValue(in: node, key: key))
     }
 
+    /// 複数キーの最初の値を1回走査でまとめて拾う。
+    /// watch応答（1MB級）で項目ごとに全体走査していた分を
+    /// 1回に減らす。全キー見つかれば打ち切る
+    static func findFirstValues(
+        in node: Any?, keys: Set<String>) -> [String: Any] {
+        var found: [String: Any] = [:]
+        walkUntil(node) { d in
+            for key in keys where found[key] == nil {
+                if let value = d[key] { found[key] = value }
+            }
+            return found.count == keys.count
+        }
+        return found
+    }
+
     /// サブツリー内の全辞書を走査
     static func walk(_ node: Any?, _ visit: (JDict) -> Void) {
         if let d = dict(node) {
@@ -1456,8 +1471,14 @@ enum ITParse {
     /// "12:34" / "1:02:03" -> 秒
     static func parseDurationText(_ text: String?) -> Int? {
         guard let text else { return nil }
-        let parts = text.split(separator: ":").compactMap { Int($0) }
-        guard parts.count == 2 || parts.count == 3 else { return nil }
+        let segments = text.split(separator: ":")
+        // 異常な桁数で乗算が溢れて落ちないよう上限を置く
+        guard segments.count == 2 || segments.count == 3,
+              segments.allSatisfy({ $0.count <= 6 })
+        else { return nil }
+        let parts = segments.compactMap { Int($0) }
+        guard parts.count == segments.count,
+              parts.allSatisfy({ $0 >= 0 }) else { return nil }
         return parts.reduce(0) { $0 * 60 + $1 }
     }
 
@@ -1491,10 +1512,15 @@ enum ITParse {
 
     private static func percentValue(_ value: Any?) -> Int? {
         if let number = value as? NSNumber {
-            return number.intValue
+            let double = number.doubleValue
+            guard double.isFinite, abs(double) < 1e9
+            else { return nil }
+            return Int(double)
         }
         if let text = value as? String {
-            return Int(text) ?? Double(text).map { Int($0) }
+            return Int(text) ?? Double(text).flatMap {
+                $0.isFinite && abs($0) < 1e9 ? Int($0) : nil
+            }
         }
         return nil
     }
@@ -1955,8 +1981,19 @@ enum ITParse {
     // MARK: 動画ページ（next）
 
     static func watchPage(in json: JDict, videoID: String) -> WatchPage {
-        let primary = dict(findValue(in: json, key: "videoPrimaryInfoRenderer"))
-        let secondary = dict(findValue(in: json, key: "videoSecondaryInfoRenderer"))
+        // 項目ごとの全体走査を避け、必要なキーを1回で拾う
+        let found = findFirstValues(in: json, keys: [
+            "videoPrimaryInfoRenderer",
+            "videoSecondaryInfoRenderer",
+            "videoMetadataViewModel",
+            "channelBarHeaderViewModel",
+            "factoidIfIndifferent",
+            "secondaryResults",
+            "attributedDescriptionBodyText",
+            "createCommentParams",
+        ])
+        let primary = dict(found["videoPrimaryInfoRenderer"])
+        let secondary = dict(found["videoSecondaryInfoRenderer"])
         let owner = dict(findValue(in: secondary, key: "videoOwnerRenderer"))
 
         var video: VideoItem?
@@ -1966,7 +2003,7 @@ enum ITParse {
                 ?? text(dict(viewNode)?["shortViewCount"])
             let description = findText(in: secondary, key: "attributedDescriptionBodyText")
                 ?? text(secondary?["description"])
-                ?? findText(in: json, key: "attributedDescriptionBodyText")
+                ?? text(found["attributedDescriptionBodyText"])
                 ?? ""
             video = VideoItem(
                 id: videoID,
@@ -1999,15 +2036,12 @@ enum ITParse {
         // 登録者数・アバター・チャンネルID）、説明は
         // attributedDescriptionBodyText、いいね数はfactoid
         if video == nil,
-           let metadata = dict(findValue(in: json,
-                                         key: "videoMetadataViewModel")) {
+           let metadata = dict(found["videoMetadataViewModel"]) {
             let subtitle = dict(findValue(in: metadata,
                                           key: "videoSubtitleViewModel"))
-            let header = dict(findValue(in: json,
-                                        key: "channelBarHeaderViewModel"))
+            let header = dict(found["channelBarHeaderViewModel"])
             let avatarNode = findValue(in: header?["avatar"], key: "image")
-            let factoid = dict(findValue(in: json,
-                                         key: "factoidIfIndifferent"))
+            let factoid = dict(found["factoidIfIndifferent"])
             let likeText = text(dict(dict(factoid?["factoidRenderer"])?["value"]))
             video = VideoItem(
                 id: videoID,
@@ -2018,8 +2052,8 @@ enum ITParse {
                 publishedText: text(subtitle?["date"]),
                 viewCountText: text(subtitle?["viewCount"]),
                 likeCountText: likeText,
-                descriptionText: findText(
-                    in: json, key: "attributedDescriptionBodyText") ?? ""
+                descriptionText: text(
+                    found["attributedDescriptionBodyText"]) ?? ""
             )
             if channel == nil, let header {
                 channel = ChannelItem(
@@ -2037,7 +2071,7 @@ enum ITParse {
 
         // 関連動画（secondaryResults 配下を優先、無ければ全体から自分以外）
         var upNext: [VideoItem] = []
-        if let secondaryResults = findValue(in: json, key: "secondaryResults") {
+        if let secondaryResults = found["secondaryResults"] {
             var seen = Set<String>()
             var ignoredContinuation: String?
             var ignoredFallback: String?
@@ -2081,7 +2115,7 @@ enum ITParse {
                          commentsTimedContinuation: timedCommentsToken(in: json),
                          isSubscribed: subscribedState(in: json) ?? false,
                          likeState: likeState(in: json),
-                         createCommentParams: findText(in: json, key: "createCommentParams"),
+                         createCommentParams: text(found["createCommentParams"]),
                          liveChatContinuation: chat.continuation,
                          liveChatTopContinuation: chat.top,
                          liveChatAllContinuation: chat.all,
@@ -2221,14 +2255,15 @@ enum ITParse {
     /// コメント並び替えメニューから「時刻に合わせて」のトークンを探す
     private static func timedCommentsToken(in json: JDict) -> String? {
         var token: String?
-        walk(json) { d in
-            if token != nil { return }
-            guard let item = dict(d["sortFilterSubMenuItemRenderer"]) else { return }
+        walkUntil(json) { d in
+            guard let item = dict(d["sortFilterSubMenuItemRenderer"])
+            else { return false }
             let title = text(item["title"]) ?? ""
             if title.contains("時刻") || title.lowercased().contains("timestamp") {
                 token = feedContinuation(in: item)
                     ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
             }
+            return token != nil
         }
         return token
     }
@@ -2296,14 +2331,13 @@ enum ITParse {
 
     private static func commentsToken(in json: JDict) -> String? {
         var token: String?
-        walk(json) { d in
-            if token != nil { return }
+        walkUntil(json) { d in
             // コメント用 itemSectionRenderer
             if let section = dict(d["itemSectionRenderer"]),
                let identifier = string(section["sectionIdentifier"]),
                identifier.contains("comment") {
                 token = feedContinuation(in: section)
-                return
+                return token != nil
             }
             // engagement panel 形式
             if let panel = dict(d["engagementPanelSectionListRenderer"]),
@@ -2311,6 +2345,7 @@ enum ITParse {
                target.contains("comment") {
                 token = feedContinuation(in: panel)
             }
+            return token != nil
         }
         return token
     }
@@ -3748,6 +3783,51 @@ extension InnerTubeData {
         let ok = Self.writeSucceeded(json)
         if ok { Self.invalidateEndpoint("next") }
         return ok
+    }
+
+    /// ライブチャット投稿用のparamsを取得する。
+    /// get_live_chat応答の入力欄（sendLiveChatMessageEndpoint）
+    /// に入っている。認証済みでないと入力欄自体が出ない
+    func liveChatSendParams(continuation: String) async -> String? {
+        guard OAuth.isLoggedIn else { return nil }
+        guard let json = try? await post(
+            "live_chat/get_live_chat",
+            body: ["continuation": continuation],
+            authenticated: true, diagName: "liveChatSendParams")
+        else { return nil }
+        guard let endpoint = ITParse.findValue(
+            in: json, key: "sendLiveChatMessageEndpoint")
+        else {
+            Self.recordDiagLine(
+                key: Diag.liveChat, label: "liveChat:sendParams",
+                line: "liveChat: 投稿paramsなし"
+                    + "（入力欄が応答に無い）",
+                minInterval: 30)
+            return nil
+        }
+        return ITParse.findText(in: endpoint, key: "params")
+    }
+
+    /// ライブチャットへ投稿する
+    func postLiveChat(params: String, text: String) async -> Bool {
+        guard OAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "postLiveChat",
+                reason: "デバイスコード未ログイン")
+            return false
+        }
+        let body: [String: Any] = [
+            "params": params,
+            "clientMessageId": UUID().uuidString,
+            "richMessage": [
+                "textSegments": [["text": text]],
+            ],
+        ]
+        guard let json = try? await post(
+            "live_chat/send_message", body: body,
+            authenticated: true, diagName: "postLiveChat")
+        else { return false }
+        return Self.writeSucceeded(json)
     }
 
     struct LiveChatMessage: Identifiable, Hashable {

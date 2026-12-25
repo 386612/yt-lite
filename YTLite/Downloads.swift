@@ -94,10 +94,23 @@ final class DownloadManager: ObservableObject {
 
     private let defaultsKey = "ytlite.downloads"
 
-    /// 取得中タスクの世代。削除・全削除で世代を進め、
-    /// 完了した旧タスクが記録を復活させないようにする
-    private var generation = 0
-    private var itemGenerations: [String: Int] = [:]
+    /// 取得中タスクの有効フラグ。削除・全削除で無効化し、
+    /// 完了した旧タスクが記録を復活させないようにする。
+    /// 監視側は協調プールから250msごとに読むため、
+    /// MainActorの辞書を直接読まずロック付き箱で渡す
+    /// （削除の瞬間の書き換えと競合しない）
+    final class ValidityBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var valid = true
+        var isValid: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return valid
+        }
+        func invalidate() {
+            lock.lock(); valid = false; lock.unlock()
+        }
+    }
+    private var activeBoxes: [String: ValidityBox] = [:]
 
     /// fileNameは単一コンポーネントだけを許可する。
     /// "../"等を含む記録で保存先ディレクトリの外を
@@ -158,12 +171,6 @@ final class DownloadManager: ObservableObject {
         return expire < Date().timeIntervalSince1970 + 60
     }
 
-    private func isCurrent(videoID: String,
-                           generation: Int,
-                           itemGeneration: Int) -> Bool {
-        generation == self.generation
-            && itemGeneration == (itemGenerations[videoID] ?? 0)
-    }
 
     private var directory: URL {
         let base = FileManager.default.urls(for: .documentDirectory,
@@ -239,13 +246,14 @@ final class DownloadManager: ObservableObject {
         downloadingIDs.insert(video.id)
         lastError = nil
         defer { downloadingIDs.remove(video.id) }
-        let startGeneration = generation
-        let startItemGeneration = itemGenerations[video.id] ?? 0
-        func isCurrent() -> Bool {
-            self.isCurrent(videoID: video.id,
-                      generation: startGeneration,
-                      itemGeneration: startItemGeneration)
+        let box = ValidityBox()
+        activeBoxes[video.id] = box
+        defer {
+            if activeBoxes[video.id] === box {
+                activeBoxes[video.id] = nil
+            }
         }
+        func isCurrent() -> Bool { box.isValid }
         // 確認表示を開いたまま放置されたPlanは候補が
         // 失効しているため捨てて取り直す
         var plan = (plan?.videoID == video.id) ? plan : nil
@@ -444,7 +452,7 @@ final class DownloadManager: ObservableObject {
 
     func delete(_ item: Item) {
         // 取得中の同IDタスクが完了しても復活させない
-        itemGenerations[item.id, default: 0] += 1
+        activeBoxes[item.id]?.invalidate()
         let url = fileURL(for: item)
         do {
             try FileManager.default.removeItem(at: url)
@@ -470,7 +478,7 @@ final class DownloadManager: ObservableObject {
     func deleteAll() {
         // 取得中のタスクを無効化し、完了しても
         // 記録・ファイルが復活しないようにする
-        generation += 1
+        for box in activeBoxes.values { box.invalidate() }
         var remaining: [Item] = []
         for item in items {
             let url = fileURL(for: item)

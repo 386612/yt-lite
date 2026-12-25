@@ -47,14 +47,17 @@ final class CollapsingHeaderState: ObservableObject {
     /// プル時は畳み量0のままヘッダーが止まる
     func updateScroll(_ amount: CGFloat) {
         let pull = min(max(-amount, 0), 80)
-        if abs(pull - pullDistance) > 0.5
+        // 同値代入でも通知が飛ぶため、変わった時だけ書く
+        if pull != pullDistance,
+           abs(pull - pullDistance) > 0.5
             || pull == 0 || pull == 80 {
             pullDistance = pull
         }
         guard height > 0 else { return }
         let clamped = min(max(-amount, -height), 0)
         // 両端（完全表示・完全畳み）は誤差なく合わせる
-        if abs(clamped - offset) > 0.5
+        if clamped != offset,
+           abs(clamped - offset) > 0.5
             || clamped == 0
             || clamped == -height {
             offset = clamped
@@ -92,6 +95,17 @@ struct CollapsingHeader<Content: View>: View {
                         .allowsHitTesting(false)
                 }
             }
+    }
+}
+
+/// 一覧先頭に置くヘッダー高さ分の余白。高さだけを
+/// 購読する小さなビューに切り分け、親（一覧全体）が
+/// スクロール量の変化で再評価されないようにする。
+/// 親側は状態を @State で保持して購読しないこと
+struct CollapsingHeaderSpacer: View {
+    @ObservedObject var state: CollapsingHeaderState
+    var body: some View {
+        Color.clear.frame(height: state.height)
     }
 }
 
