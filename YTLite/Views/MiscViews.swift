@@ -2472,6 +2472,7 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
     @AppStorage(Settings.skipAnimationKey) private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
+    @AppStorage(Settings.tapDelayKey) private var tapDelay = false
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
     @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
     @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
@@ -3635,6 +3636,8 @@ struct SettingsSheetView: View {
                 .onChange(of: captionsDefault) { _, value in
                     Settings.captionsDefault = value
                 }
+            Toggle(LK("ボタン遅延表示方式"),
+                   isOn: $tapDelay)
         }
     }
 

@@ -4157,6 +4157,20 @@ extension InnerTubeData {
         else { return ([], nil) }
         var messages: [LiveChatMessage] = []
         var seenIDs = Set<String>()
+        var tickerDurations: [String: Double] = [:]
+        ITParse.walk(json) { d in
+            guard let ticker = ITParse.dict(
+                d["liveChatTickerPaidMessageItemRenderer"]),
+                let duration = (ticker["duration"] as? NSNumber)?
+                    .doubleValue else { return }
+            ITParse.walk(ticker) { inner in
+                if let r = ITParse.dict(
+                    inner["liveChatPaidMessageRenderer"]),
+                   let id = ITParse.string(r["id"]) {
+                    tickerDurations[id] = duration
+                }
+            }
+        }
         ITParse.walk(json) { d in
             guard let action = ITParse.dict(d["replayChatItemAction"])
             else { return }
@@ -4179,6 +4193,10 @@ extension InnerTubeData {
                     messages.append(message)
                 }
             }
+        }
+        for i in messages.indices {
+            messages[i].superChat?.tickerDurationSec =
+                tickerDurations[messages[i].id]
         }
         var next: String?
         if let contents = ITParse.dict(json["continuationContents"]),

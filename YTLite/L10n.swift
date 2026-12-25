@@ -279,6 +279,7 @@ enum L10n {
         "デザイン": "Design",
         "Liquid Glass透明感": "Liquid Glass transparency",
         "実験": "Experiments",
+        "ボタン遅延表示方式": "Delayed controls display",
         "公式風タブバー（ダーク）": "Official-style tab bar (dark)",
         "公式風タブバー（ライト）": "Official-style tab bar (light)",
         "公式風タブバー（共通）": "Official-style tab bar (shared)",

@@ -10,7 +10,7 @@ import Foundation
 /// 結果は曲ごとにメモリキャッシュされる（MusicView側）。
 
 /// 歌詞提供元。並び順がそのまま既定の取得順
-enum LyricsProvider: String, CaseIterable, Identifiable {
+enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
     case lrclib
     case betterLyrics
     case lyricsPlus

@@ -1165,27 +1165,28 @@ struct PlayerGestureLayer: View {
                         }
                         return
                     }
-                    if !controlsVisible {
-                        // ダブルタップの1回目で開かないよう
-                        // 少し待ってから表示する
+                    if UserDefaults.standard.bool(
+                        forKey: Settings.tapDelayKey) {
                         pendingHideTask?.cancel()
+                        let show = !controlsVisible
                         pendingHideTask = Task {
                             try? await Task.sleep(
                                 nanoseconds: 250_000_000)
                             guard !Task.isCancelled else { return }
-                            onShowControls()
+                            if show { onShowControls() }
+                            else { onHideControls() }
                         }
+                        return
+                    }
+                    if !controlsVisible {
+                        onShowControls()
                     } else {
                         // 非表示も即時。ダブルタップの2回目は上の
                         // lastTapDate判定で表示に戻らないため、
                         // 猶予を置かなくても点滅しない
                         pendingHideTask?.cancel()
-                        pendingHideTask = Task {
-                            try? await Task.sleep(
-                                nanoseconds: 250_000_000)
-                            guard !Task.isCancelled else { return }
-                            onHideControls()
-                        }
+                        pendingHideTask = nil
+                        onHideControls()
                     }
                 }
             )
@@ -1200,6 +1201,18 @@ struct PlayerGestureLayer: View {
                         }
                         pendingHideTask?.cancel()
                         pendingHideTask = nil
+                        // 最初のダブルタップは開閉も通し、
+                        // 結果的に最初の状態へ戻す。継続は
+                        // スキップだけ（seekIndicator判定）
+                        if seekIndicator == nil,
+                           !UserDefaults.standard.bool(
+                               forKey: Settings.tapDelayKey) {
+                            if controlsVisible {
+                                onHideControls()
+                            } else {
+                                onShowControls()
+                            }
+                        }
                         accumulatedSeek += delta
                         seekIndicatorRight = delta > 0
                         controller.seekBy(delta)

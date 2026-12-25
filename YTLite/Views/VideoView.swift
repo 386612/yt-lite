@@ -2603,8 +2603,7 @@ struct LiveChatView: View {
                     }
                 }
                 Spacer()
-                if !isReplay {
-                    Menu {
+                Menu {
                         Button {
                             switchMode(top: true)
                         } label: {
@@ -2625,6 +2624,7 @@ struct LiveChatView: View {
                                 Text(verbatim: L("すべてのメッセージ"))
                             }
                         }
+                        if !isReplay {
                         Divider()
                         Menu(L("更新間隔")) {
                             ForEach([0.0, 1, 2, 5], id: \.self) { sec in
@@ -2644,6 +2644,7 @@ struct LiveChatView: View {
                                 }
                             }
                         }
+                        }
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                             .font(.body)
@@ -2662,7 +2663,6 @@ struct LiveChatView: View {
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
                     }
-                }
                 }
                 .padding(.leading, 12)
                 .padding(.trailing, 4)
@@ -2756,14 +2756,14 @@ struct LiveChatView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "pin.fill")
                         .font(.caption)
-                        .foregroundColor(YTColor.secondaryText)
+                        .foregroundColor(.gray)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(pinned.author)
                             .font(.caption.bold())
-                            .foregroundColor(YTColor.secondaryText)
+                            .foregroundColor(.gray)
                         Text(pinned.text)
                             .font(.footnote)
-                            .foregroundColor(YTColor.primaryText)
+                            .foregroundColor(.black)
                             .lineLimit(3)
                     }
                     Spacer(minLength: 0)
@@ -2772,15 +2772,19 @@ struct LiveChatView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.bold())
-                            .foregroundColor(YTColor.secondaryText)
+                            .foregroundColor(.gray)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(YTColor.surfaceDim)
-                Divider().background(YTColor.divider)
+                .padding(.vertical, 10)
+                .background(Color.white)
+                .cornerRadius(12)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .transition(.move(edge: .trailing)
+                    .combined(with: .opacity))
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -3011,7 +3015,7 @@ struct LiveChatView: View {
             panelBottomOffset: 0))
         .task(id: modeToken ?? initialContinuation) {
             if isReplay {
-                await pollReplay()
+                await pollReplay(from: modeToken ?? initialContinuation)
             } else {
                 await poll(from: modeToken ?? initialContinuation)
             }
@@ -3244,10 +3248,10 @@ struct LiveChatView: View {
     /// 取得は弾幕と共有する（LiveChatReplayHub）。シーク時の
     /// 取り直しはリセット通知で受け、こちらは表示件数の
     /// 追従だけを回す
-    private func pollReplay() async {
+    private func pollReplay(from start: String) async {
         let playerRef = player
         let id = LiveChatReplayHub.shared.subscribe(
-            initialToken: initialContinuation,
+            initialToken: start,
             position: { playerRef?.currentTime ?? 0 }
         ) { [self] batch, isReset in
             if isReset {
@@ -3294,7 +3298,7 @@ struct LiveChatView: View {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         LiveChatReplayHub.shared.unsubscribe(
-            initialToken: initialContinuation, id: id)
+            initialToken: start, id: id)
     }
 
     /// ライブチャット取得。弾幕と共有ポーリングする

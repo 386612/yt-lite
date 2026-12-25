@@ -5199,6 +5199,35 @@ private struct MusicViewContent: View {
         return MusicArtworkURL.transform(url, size: size)
     }
 
+    private static var lyricsCacheDir: URL {
+        FileManager.default.urls(for: .cachesDirectory,
+                                 in: .userDomainMask)[0]
+            .appendingPathComponent("LyricsCache",
+                                    isDirectory: true)
+    }
+
+    private func diskLyrics(id: String) -> MusicLyrics? {
+        let url = Self.lyricsCacheDir
+            .appendingPathComponent(id + ".json")
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(
+            MusicLyrics.self, from: data)
+    }
+
+    private func saveDiskLyrics(id: String,
+                                lyrics: MusicLyrics) {
+        let dir = Self.lyricsCacheDir
+        try? FileManager.default.createDirectory(
+            at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(lyrics) {
+            try? data.write(
+                to: dir.appendingPathComponent(id + ".json"),
+                options: .atomic)
+        }
+    }
+
     private func loadLyrics(_ track: VideoItem) {
         loadLyrics(track, force: false)
     }
@@ -5218,6 +5247,11 @@ private struct MusicViewContent: View {
         guard force || (lyricsCache[id] == nil
               && !lyricsFailedIDs.contains(id)
               && lyricsLoadingID != id) else { return }
+        if !force, manualLyricsProviders[id] == nil,
+           let cached = diskLyrics(id: id) {
+            lyricsCache[id] = cached
+            return
+        }
         let generation = (state.lyricsState.lyricsGenerations[id] ?? 0) + 1
         state.lyricsState.lyricsGenerations[id] = generation
         lyricsLoadingID = id
@@ -5275,6 +5309,7 @@ private struct MusicViewContent: View {
                 knownUnavailable.isEmpty ? nil : knownUnavailable
             if let result {
                 lyricsCache[id] = result
+                saveDiskLyrics(id: id, lyrics: result)
                 lyricsFailedIDs.remove(id)
             } else if lyricsCache[id] != nil {
                 // 切り替え先で見つからなければ今の歌詞を残す。
@@ -6526,13 +6561,13 @@ struct MusicItem: Identifiable, Hashable, Codable {
     }
 }
 
-struct SyncedLyricWord {
+struct SyncedLyricWord: Codable {
     var time: Double
     var end: Double
     var text: String
 }
 
-struct SyncedLyricLine: Identifiable {
+struct SyncedLyricLine: Identifiable, Codable {
     var id: Int
     var time: Double
     var text: String
@@ -6540,7 +6575,7 @@ struct SyncedLyricLine: Identifiable {
     var words: [SyncedLyricWord] = []
 }
 
-struct MusicLyrics {
+struct MusicLyrics: Codable {
     var text: String
     var footer: String?
     /// 同期歌詞（LRCLIB）。空ならプレーンテキスト表示
