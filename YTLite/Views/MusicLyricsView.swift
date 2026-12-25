@@ -83,7 +83,9 @@ struct SyncedLyricsView: View {
                     }
                 }
                 .padding(.horizontal, 28)
-                .padding(.vertical, 24)
+                // 先頭行が上端のフェードに掛からないよう余白を持つ
+                .padding(.top, 64)
+                .padding(.bottom, 24)
             }
             .mask {
                 LinearGradient(

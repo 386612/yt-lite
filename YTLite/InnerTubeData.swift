@@ -3660,11 +3660,17 @@ extension InnerTubeData {
                 "status": ["privacyStatus": "private"],
             ])
         let playlistID = json?["id"] as? String
+        // 403の理由（API未有効化・権限・クォータ）を切り分ける
+        let error = json?["error"] as? [String: Any]
+        let reason = ((error?["errors"] as? [[String: Any]])?
+            .first?["reason"] as? String)
+            ?? (error?["status"] as? String) ?? ""
         Self.recordDiagLine(
             key: Diag.write, label: "createPlaylist:dataAPI",
             line: "createPlaylist:dataAPI: "
                 + (playlistID != nil ? "ok" : "失敗")
-                + " http=\(status)")
+                + " http=\(status)"
+                + (reason.isEmpty ? "" : " reason=\(reason)"))
         guard let playlistID else { return false }
         if let videoID, !videoID.isEmpty {
             let (itemStatus, _) = await dataAPI(

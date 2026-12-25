@@ -1231,7 +1231,7 @@ private struct MusicViewContent: View {
                     .padding(.bottom, tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
-                    .opacity(max(0, 1 - nowPlayingProgress * 2.2))
+                    .opacity(max(0, 1 - nowPlayingProgress * 3.0))
                     .allowsHitTesting(nowPlayingProgress < 0.5)
             }
             if let track = currentTrack {
@@ -1239,7 +1239,7 @@ private struct MusicViewContent: View {
                 // 表示は展開度でフェードし、閉じている間は
                 // タッチを受けない
                 nowPlayingView(track)
-                    .opacity(min(1, nowPlayingProgress * 1.6))
+                    .opacity(min(1, nowPlayingProgress * 2.5))
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
                 // 円形波形とアートワークの上下はアートワーク
@@ -1554,11 +1554,8 @@ private struct MusicViewContent: View {
             } label: {
                 HStack(spacing: 5) {
                     ZStack {
-                        Circle().fill(LinearGradient(
-                            colors: [Color(red: 1, green: 0.25, blue: 0.3),
-                                     YTColor.red],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing))
+                        Circle().fill(
+                            Color(red: 1.0, green: 0.0, blue: 0.0))
                             .frame(width: 28, height: 28)
                         Image(systemName: "play.fill")
                             .font(.system(size: 12))
@@ -1566,7 +1563,8 @@ private struct MusicViewContent: View {
                             .offset(x: 1)
                     }
                     Text("Music")
-                        .font(.title3.bold())
+                        .font(.system(size: 22, weight: .bold))
+                        .tracking(-0.5)
                         .foregroundColor(.white)
                 }
                 .contentShape(Rectangle())
@@ -3589,20 +3587,16 @@ private struct MusicViewContent: View {
                                 ? expandedArtworkSize : 256,
                             style: artworkTransition,
                             width: geo.size.width,
-                            height: geo.size.height)
+                            height: geo.size.height,
+                            // 波形時は円形。ただし比率枠で
+                            // 正方形でない時は角丸四角
+                            // （円形にすると横長が楕円になる）
+                            cornerRadius: waveformStyle == .off
+                                || abs(geo.size.width
+                                       - geo.size.height) > 2
+                                ? 16 : geo.size.width / 2)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
-                            .clipped()
-                            .background(Color(white: 0.15))
-                            .clipShape(RoundedRectangle(
-                                // 波形時は円形。ただし比率枠で
-                                // 正方形でない時は角丸四角
-                                // （円形にすると横長が楕円になる）
-                                cornerRadius: waveformStyle == .off
-                                    || abs(geo.size.width
-                                           - geo.size.height) > 2
-                                    ? 16 : geo.size.width / 2,
-                                style: .circular))
                             // デフォルト（波形オフ）は基準
                             // 310pt、再生時そのまま310pt、
                             // 停止時270pt（270/310≒0.871）
@@ -3695,6 +3689,8 @@ private struct MusicViewContent: View {
                         direction: -1,
                         trigger: state.nowPlaying
                             .skipPreviousTrigger)
+                        .frame(width: 67, height: 43)
+                        .contentShape(Rectangle())
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("前の曲"))
@@ -3714,9 +3710,10 @@ private struct MusicViewContent: View {
                     }
                     .font(.system(size: 54))
                     .foregroundColor(.white)
-                    .frame(width: 68, height: 68)
+                    .frame(width: 75, height: 75)
                     .animation(.easeInOut(duration: 0.25),
                                value: player.isPlaybackActive)
+                    .contentShape(Rectangle())
                     .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(
@@ -3730,13 +3727,15 @@ private struct MusicViewContent: View {
                         direction: 1,
                         trigger: state.nowPlaying
                             .skipNextTrigger)
+                        .frame(width: 67, height: 43)
+                        .contentShape(Rectangle())
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("次の曲"))
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
-            .padding(.vertical, 22)
+            .padding(.vertical, 18)
 
             if let error = player.errorMessage {
                 Text(error)
@@ -3770,7 +3769,7 @@ private struct MusicViewContent: View {
                                 .foregroundColor(.gray)
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .accessibilityLabel(L("歌詞"))
                 // AirPlay／出力先（イヤホン接続時は
@@ -3780,7 +3779,7 @@ private struct MusicViewContent: View {
                 Button { showQueue = true } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
-                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .accessibilityLabel(L("キュー"))
             }
@@ -3988,19 +3987,21 @@ private struct MusicViewContent: View {
                 ? artwork(track.thumbnailURL, size: 256) : nil,
             maxPixelSize: artworkSize,
             style: artworkTransition,
-            width: fullWidth, height: fullHeight)
+            width: fullWidth, height: fullHeight,
+            cornerRadius: cornerRadius)
         .frame(width: fullWidth, height: fullHeight)
-        .clipped()
-        .background(Color(white: 0.15))
         // 切り抜き枠。中の画像（全画面寸法）を中央に置き、
         // この枠の外を下のclipShapeで切り落とす
         .frame(width: clipWidth, height: clipHeight)
         // 角丸は.circular。continuousは遷移中、角丸値が
         // 変わるたびマスク再生成が走りうるため、通常の
         // 円弧にして合成を軽くする（凌指示）
+        // 展開しきっている間は切り抜き枠を広げ、曲切替で
+        // 枠ごと動くアートワークが固定枠で切れないようにする
         .clipShape(RoundedRectangle(
             cornerRadius: cornerRadius,
-            style: .circular))
+            style: .circular)
+            .inset(by: progress > 0.99 ? -80 : 0))
         // タッチ判定は縮小前の枠で定義し、scaleEffectで
         // 見た目と一緒に縮ませる（後で付けるとミニ表示時も
         // 全画面寸法の判定が残りかねない）
@@ -6241,17 +6242,21 @@ private struct AirPlayRouteView: View {
     var body: some View {
         // タップで直接標準ピッカー、長押しで
         // Audio Pipelineシート
-        VStack(spacing: 2) {
-            RoutePickerRepresentable()
-                .frame(width: 32, height: 32)
-            if !routeName.isEmpty {
-                Text(routeName)
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.65)
+        // デバイス名はレイアウト外（overlay）に置く。
+        // 出入りで下段ボタンの高さと位置が変わらない
+        RoutePickerRepresentable()
+            .frame(width: 32, height: 32)
+            .overlay(alignment: .top) {
+                if !routeName.isEmpty {
+                    Text(routeName)
+                        .font(.caption2)
+                        .foregroundColor(.gray)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .fixedSize()
+                        .offset(y: 34)
+                }
             }
-        }
         .contentShape(Rectangle())
         .onLongPressGesture { showSheet = true }
         .onAppear { updateRoute() }
@@ -6443,17 +6448,25 @@ private struct MusicArtworkFrameKey: PreferenceKey {
 /// 明示的にアニメーションする（付けたビューだけが動く）
 
 private final class ArtworkSwitchUIView: UIView {
+    // 画像だけでなく角丸の枠ごと動かすため、
+    // 前曲・新曲それぞれカード（コンテナ）に入れる
+    let backCard = UIView()
+    let frontCard = UIView()
     let backImageView = UIImageView()
     let frontImageView = UIImageView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor(white: 0.15, alpha: 1)
-        clipsToBounds = true
-        for imageView in [backImageView, frontImageView] {
+        backgroundColor = .clear
+        clipsToBounds = false
+        for (card, imageView) in [(backCard, backImageView),
+                                  (frontCard, frontImageView)] {
+            card.backgroundColor = UIColor(white: 0.15, alpha: 1)
+            card.clipsToBounds = true
             imageView.contentMode = .scaleAspectFill
             imageView.clipsToBounds = true
-            addSubview(imageView)
+            card.addSubview(imageView)
+            addSubview(card)
         }
     }
 
@@ -6461,8 +6474,14 @@ private final class ArtworkSwitchUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        backImageView.frame = bounds
-        frontImageView.frame = bounds
+        // transform中はframe設定が不定になるため
+        // centerとboundsで置く
+        for card in [backCard, frontCard] {
+            card.bounds = CGRect(origin: .zero, size: bounds.size)
+            card.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        }
+        backImageView.frame = backCard.bounds
+        frontImageView.frame = frontCard.bounds
     }
 }
 
@@ -6474,6 +6493,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
     let style: String
     let width: CGFloat
     let height: CGFloat
+    let cornerRadius: CGFloat
 
     final class Coordinator {
         var shownID: String?
@@ -6489,6 +6509,8 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
 
     func updateUIView(_ view: ArtworkSwitchUIView,
                       context: Context) {
+        view.backCard.layer.cornerRadius = cornerRadius
+        view.frontCard.layer.cornerRadius = cornerRadius
         let coordinator = context.coordinator
         if coordinator.shownID == nil {
             coordinator.shownID = trackID
@@ -6504,31 +6526,33 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             let generation = coordinator.generation
             // 前曲を後ろに残し、新曲を前でアニメーションさせる
             view.backImageView.image = view.frontImageView.image
-            view.backImageView.alpha = 1
-            view.backImageView.transform = .identity
+            view.backCard.alpha = 1
+            view.backCard.transform = .identity
             view.frontImageView.image = syncImage()
             if style == "existing" {
-                view.frontImageView.alpha = 1
-                view.frontImageView.transform = .identity
-                view.backImageView.alpha = 0
+                view.frontCard.alpha = 1
+                view.frontCard.transform = .identity
+                view.backCard.alpha = 0
             } else {
-                view.frontImageView.alpha = 0
-                view.frontImageView.transform =
+                view.frontCard.alpha = 0
+                view.frontCard.transform =
                     CGAffineTransform(
                         scaleX: style == "slide" ? 0.92 : 0.96,
                         y: style == "slide" ? 0.92 : 0.96)
                     .translatedBy(
                         x: style == "slide" ? 46 : 0, y: 0)
+                // 角丸の枠ごと動かす。前曲カードは縮んで
+                // 消え、新曲カードが大きくなって収まる
                 UIView.animate(
                     withDuration: 0.45, delay: 0,
                     usingSpringWithDamping: 0.88,
                     initialSpringVelocity: 0,
                     options: [.allowUserInteraction,
                               .beginFromCurrentState]) {
-                    view.frontImageView.alpha = 1
-                    view.frontImageView.transform = .identity
-                    view.backImageView.alpha = 0
-                    view.backImageView.transform =
+                    view.frontCard.alpha = 1
+                    view.frontCard.transform = .identity
+                    view.backCard.alpha = 0
+                    view.backCard.transform =
                         CGAffineTransform(scaleX: 0.96, y: 0.96)
                         .translatedBy(
                             x: self.style == "slide" ? -34 : 0,
@@ -6714,7 +6738,12 @@ private struct LyricsLoadingSkeleton: View {
             Spacer()
         }
         .padding(.horizontal, 28)
-        .padding(.top, 36)
+        .padding(.top, 64)
+        // 中身が表示領域より高いとマスクのフェード範囲が
+        // 画面外へ出て下端が切れるだけになるため、
+        // 表示領域の高さに固定してからマスクする
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
         // 歌詞本体と同じ上下10%フェード
         .mask {
             LinearGradient(
