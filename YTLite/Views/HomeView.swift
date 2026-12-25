@@ -376,7 +376,6 @@ struct HomeView: View {
 struct YTLogoSearchBar: View {
     var onLogoTap: () -> Void = {}
     var onSearchTap: () -> Void = {}
-    @State private var notificationProbe: String?
     @AppStorage(Settings.logoTextKey) private var logoText = ""
 
     var body: some View {
@@ -409,18 +408,6 @@ struct YTLogoSearchBar: View {
             }
             .buttonStyle(.plain)
             Spacer()
-            // 通知取得の実験用ベル（公式ホーム寄せ）。
-            // 取得可否を診断へ残して結果を表示する
-            Button {
-                Task {
-                    notificationProbe =
-                        await InnerTubeData().probeNotifications()
-                }
-            } label: {
-                Image(systemName: "bell")
-                    .foregroundColor(YTColor.primaryText)
-            }
-            .accessibilityLabel(L("通知"))
             Button {
                 onSearchTap()
             } label: {
@@ -432,16 +419,6 @@ struct YTLogoSearchBar: View {
         .font(.title3)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .alert("YTLite", isPresented: Binding(
-            get: { notificationProbe != nil },
-            set: { if !$0 { notificationProbe = nil } }
-        )) {
-            Button("OK", role: .cancel) {
-                notificationProbe = nil
-            }
-        } message: {
-            Text(notificationProbe ?? "")
-        }
     }
 }
 

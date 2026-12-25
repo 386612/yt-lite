@@ -3796,6 +3796,7 @@ private struct MusicViewContent: View {
             MusicPlayerBackground(
                 trackID: track.id,
                 url: artwork(track.thumbnailURL, size: 256))
+                .ignoresSafeArea()
         }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
@@ -6436,11 +6437,36 @@ private struct MusicArtworkFrameKey: PreferenceKey {
 }
 
 
-/// 曲切替時のアートワーク本体。transition＋
-/// animation(value:)では本体側で駆動されず即時切替に
-/// なったため、背景と同じく前曲レイヤーを残して
-/// 不透明度・位置・拡大率を明示的にアニメーションする
-private struct SwitchingArtworkImage: View {
+/// 曲切替時のアートワーク本体とぼかし背景。
+/// SwiftUIのアニメーションは周りに伝播したり開始状態と
+/// 相殺されたりして安定しなかったため、UIKitのレイヤーで
+/// 明示的にアニメーションする（付けたビューだけが動く）
+
+private final class ArtworkSwitchUIView: UIView {
+    let backImageView = UIImageView()
+    let frontImageView = UIImageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.15, alpha: 1)
+        clipsToBounds = true
+        for imageView in [backImageView, frontImageView] {
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            addSubview(imageView)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        backImageView.frame = bounds
+        frontImageView.frame = bounds
+    }
+}
+
+private struct SwitchingArtworkImage: UIViewRepresentable {
     let trackID: String
     let url: URL?
     let fallbackURL: URL?
@@ -6448,174 +6474,220 @@ private struct SwitchingArtworkImage: View {
     let style: String
     let width: CGFloat
     let height: CGFloat
-    @State private var shownID: String
-    @State private var shownURL: URL?
-    @State private var previousURL: URL?
-    @State private var phase = true
 
-    init(trackID: String, url: URL?, fallbackURL: URL?,
-         maxPixelSize: Int, style: String,
-         width: CGFloat, height: CGFloat) {
-        self.trackID = trackID
-        self.url = url
-        self.fallbackURL = fallbackURL
-        self.maxPixelSize = maxPixelSize
-        self.style = style
-        self.width = width
-        self.height = height
-        _shownID = State(initialValue: trackID)
-        _shownURL = State(initialValue: url)
+    final class Coordinator {
+        var shownID: String?
+        var shownURL: URL?
+        var generation = 0
     }
 
-    var body: some View {
-        ZStack {
-            if let previousURL {
-                CachedImage(url: previousURL,
-                            maxPixelSize: maxPixelSize,
-                            fadesIn: false)
-                    .frame(width: width, height: height)
-                    .opacity(phase ? 0 : 1)
-                    .scaleEffect(phase ? 0.96 : 1)
-                    .offset(x: style == "slide" && phase ? -34 : 0)
-            }
-            CachedImage(url: shownURL,
-                        maxPixelSize: maxPixelSize,
-                        fadesIn: false,
-                        fallbackURL: fallbackURL,
-                        fallbackMaxPixelSize: 256)
-                .frame(width: width, height: height)
-                .opacity(phase ? 1 : 0)
-                .scaleEffect(phase ? 1
-                             : (style == "slide" ? 0.92 : 0.96))
-                .offset(x: style == "slide" && !phase ? 46 : 0)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> ArtworkSwitchUIView {
+        ArtworkSwitchUIView()
+    }
+
+    func updateUIView(_ view: ArtworkSwitchUIView,
+                      context: Context) {
+        let coordinator = context.coordinator
+        if coordinator.shownID == nil {
+            coordinator.shownID = trackID
+            coordinator.shownURL = url
+            load(into: view.frontImageView,
+                 coordinator: coordinator)
+            return
         }
-        .frame(width: width, height: height)
-        .clipped()
-        .animation(.spring(response: 0.45,
-                           dampingFraction: 0.88),
-                   value: phase)
-        .onChange(of: trackID) { _, newID in
+        if coordinator.shownID != trackID {
+            coordinator.shownID = trackID
+            coordinator.shownURL = url
+            coordinator.generation += 1
+            let generation = coordinator.generation
+            // 前曲を後ろに残し、新曲を前でアニメーションさせる
+            view.backImageView.image = view.frontImageView.image
+            view.backImageView.alpha = 1
+            view.backImageView.transform = .identity
+            view.frontImageView.image = syncImage()
             if style == "existing" {
-                shownID = newID
-                shownURL = url
-                previousURL = nil
-                phase = true
-                return
-            }
-            previousURL = shownURL
-            shownID = newID
-            shownURL = url
-            withTransaction(Transaction(animation: nil)) {
-                phase = false
-            }
-            // withAnimationだと同じ曲切替で背景のフェードにも
-            // 混ざるため、phaseの変化だけにアニメーションを付ける。
-            // falseを一度描画してからtrueにしないと、同じ更新で
-            // 相殺されてアニメーションが始まらない
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.02) {
-                phase = true
-            }
-            Task { @MainActor in
-                try? await Task.sleep(
-                    nanoseconds: 600_000_000)
-                if shownID == newID {
-                    previousURL = nil
+                view.frontImageView.alpha = 1
+                view.frontImageView.transform = .identity
+                view.backImageView.alpha = 0
+            } else {
+                view.frontImageView.alpha = 0
+                view.frontImageView.transform =
+                    CGAffineTransform(
+                        scaleX: style == "slide" ? 0.92 : 0.96,
+                        y: style == "slide" ? 0.92 : 0.96)
+                    .translatedBy(
+                        x: style == "slide" ? 46 : 0, y: 0)
+                UIView.animate(
+                    withDuration: 0.45, delay: 0,
+                    usingSpringWithDamping: 0.88,
+                    initialSpringVelocity: 0,
+                    options: [.allowUserInteraction,
+                              .beginFromCurrentState]) {
+                    view.frontImageView.alpha = 1
+                    view.frontImageView.transform = .identity
+                    view.backImageView.alpha = 0
+                    view.backImageView.transform =
+                        CGAffineTransform(scaleX: 0.96, y: 0.96)
+                        .translatedBy(
+                            x: self.style == "slide" ? -34 : 0,
+                            y: 0)
                 }
             }
+            load(into: view.frontImageView,
+                 coordinator: coordinator,
+                 generation: generation)
+            return
         }
-        .onChange(of: url) { _, newURL in
-            // 同じ曲で画質だけ変わった時はアニメーション
-            // なしで差し替える
-            if shownID == trackID {
-                shownURL = newURL
-            }
+        if coordinator.shownURL != url {
+            // 同じ曲で画質だけ変わった時はアニメーションなし
+            coordinator.shownURL = url
+            coordinator.generation += 1
+            load(into: view.frontImageView,
+                 coordinator: coordinator,
+                 generation: coordinator.generation)
+        }
+    }
+
+    private func syncImage() -> UIImage? {
+        if let url,
+           let image = ImageCache.shared.cached(
+               url, maxPixelSize: maxPixelSize,
+               allowSmaller: true) {
+            return image
+        }
+        if let fallbackURL {
+            return ImageCache.shared.cached(
+                fallbackURL, maxPixelSize: 256,
+                allowSmaller: true)
+        }
+        return nil
+    }
+
+    private func load(into imageView: UIImageView,
+                      coordinator: Coordinator,
+                      generation: Int? = nil) {
+        if let image = syncImage(),
+           imageView.image == nil {
+            imageView.image = image
+        }
+        guard let url else { return }
+        let maxPixelSize = self.maxPixelSize
+        let generation = generation ?? coordinator.generation
+        Task { @MainActor in
+            guard let image = await ImageCache.shared.image(
+                for: url, maxPixelSize: maxPixelSize),
+                  coordinator.generation == generation
+            else { return }
+            imageView.image = image
         }
     }
 }
 
-/// 再生画面のぼかし背景。曲切替時は前曲の背景を残して
-/// 新曲の背景とクロスフェードする。transition＋
-/// animation(value:)では背景側で駆動されず即時切替に
-/// なったため、不透明度を明示的にアニメーションする
-private struct MusicPlayerBackground: View {
+private final class PlayerBackgroundUIView: UIView {
+    let backImageView = UIImageView()
+    let frontImageView = UIImageView()
+    private let blurView = UIVisualEffectView(
+        effect: UIBlurEffect(style: .dark))
+    private let dimView = UIView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        // 下地は不透明な黒。後ろのタブが透けない
+        backgroundColor = .black
+        isOpaque = true
+        clipsToBounds = true
+        for imageView in [backImageView, frontImageView] {
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            addSubview(imageView)
+        }
+        addSubview(blurView)
+        dimView.backgroundColor =
+            UIColor.black.withAlphaComponent(0.35)
+        addSubview(dimView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // ぼかしの端で透けないよう画像を少し大きく敷く
+        let expanded = bounds.insetBy(
+            dx: -bounds.width * 0.06,
+            dy: -bounds.height * 0.06)
+        backImageView.frame = expanded
+        frontImageView.frame = expanded
+        blurView.frame = bounds
+        dimView.frame = bounds
+    }
+}
+
+private struct MusicPlayerBackground: UIViewRepresentable {
     let trackID: String
     let url: URL?
-    @State private var shownID: String
-    @State private var shownURL: URL?
-    @State private var previousURL: URL?
-    @State private var fadeIn = true
 
-    init(trackID: String, url: URL?) {
-        self.trackID = trackID
-        self.url = url
-        _shownID = State(initialValue: trackID)
-        _shownURL = State(initialValue: url)
+    final class Coordinator {
+        var shownID: String?
+        var generation = 0
     }
 
-    var body: some View {
-        ZStack {
-            Color.black
-            if let previousURL {
-                layer(previousURL)
-                    .opacity(fadeIn ? 0 : 0.8)
-            }
-            layer(shownURL)
-                .opacity(fadeIn ? 0.8 : 0)
-            Color.black.opacity(0.35)
-        }
-        .animation(.easeInOut(duration: 0.6), value: fadeIn)
-        .ignoresSafeArea()
-        .onChange(of: trackID) { _, newID in
-            let newURL = url
-            // 新曲の画像がまだ無ければ前曲の背景を出したまま
-            // 取得を待つ。先にフェードすると透明な新レイヤーと
-            // 消えていく前レイヤーの間で後ろが透けて見える
-            if let newURL,
-               ImageCache.shared.cached(
-                   newURL, maxPixelSize: 256) == nil {
-                Task { @MainActor in
-                    _ = await ImageCache.shared.image(
-                        for: newURL, maxPixelSize: 256)
-                    guard trackID == newID else { return }
-                    startFade(to: newID, url: newURL)
-                }
-            } else {
-                startFade(to: newID, url: newURL)
-            }
-        }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> PlayerBackgroundUIView {
+        PlayerBackgroundUIView()
     }
 
-    private func startFade(to newID: String, url newURL: URL?) {
-        previousURL = shownURL
-        shownID = newID
-        shownURL = newURL
-        withTransaction(Transaction(animation: nil)) {
-            fadeIn = false
+    func updateUIView(_ view: PlayerBackgroundUIView,
+                      context: Context) {
+        let coordinator = context.coordinator
+        guard coordinator.shownID != trackID else { return }
+        let isFirst = coordinator.shownID == nil
+        coordinator.shownID = trackID
+        coordinator.generation += 1
+        let generation = coordinator.generation
+        guard let url else {
+            view.frontImageView.image = nil
+            view.backImageView.image = nil
+            return
         }
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.02) {
-            fadeIn = true
+        if let image = ImageCache.shared.cached(
+            url, maxPixelSize: 256, allowSmaller: true) {
+            apply(image, to: view, animated: !isFirst)
+            return
         }
-        // フェード後は前曲レイヤーを外して
-        // ぼかし合成を1枚に戻す
+        // 新曲の背景が届くまでは前曲の背景を出したまま待つ。
+        // 先に消すと後ろが透けて点滅する
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            if shownID == newID {
-                previousURL = nil
-            }
+            guard let image = await ImageCache.shared.image(
+                for: url, maxPixelSize: 256),
+                  coordinator.generation == generation
+            else { return }
+            apply(image, to: view, animated: !isFirst)
         }
     }
 
-    private func layer(_ url: URL?) -> some View {
-        CachedImage(url: url, maxPixelSize: 256, fadesIn: false)
-            .scaledToFill()
-            .blur(radius: 40)
-            // ぼかしの端の透明部分で後ろが透けないよう
-            // 少し拡大して画面いっぱいに切り取る
-            .scaleEffect(1.1)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+    private func apply(_ image: UIImage,
+                       to view: PlayerBackgroundUIView,
+                       animated: Bool) {
+        guard animated, view.frontImageView.image != nil else {
+            view.frontImageView.image = image
+            view.frontImageView.alpha = 1
+            view.backImageView.alpha = 0
+            return
+        }
+        view.backImageView.image = view.frontImageView.image
+        view.backImageView.alpha = 1
+        view.frontImageView.image = image
+        view.frontImageView.alpha = 0
+        UIView.animate(
+            withDuration: 0.6, delay: 0,
+            options: [.curveEaseInOut, .allowUserInteraction,
+                      .beginFromCurrentState]) {
+            view.frontImageView.alpha = 1
+            view.backImageView.alpha = 0
+        }
     }
 }
 

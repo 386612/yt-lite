@@ -200,48 +200,6 @@ struct InnerTubeData {
                         continuationSource: "guest")
     }
 
-    /// 通知一覧がデバイスコード認証＋TV名乗りで取得できるかの
-    /// 実験。結果は診断（データ取得）へ残し、要約を返す
-    func probeNotifications() async -> String {
-        guard Settings.isLoggedIn else {
-            return L("ログインが必要です。マイページからログインしてください。")
-        }
-        do {
-            // MWEB＋OAuthは400 INVALID_ARGUMENT、TV＋OAuthは
-            // 400 FAILED_PRECONDITION。WEB＋OAuthで試す
-            let json = try await post(
-                "notification/get_notification_menu",
-                body: ["notificationsMenuRequestType":
-                       "NOTIFICATIONS_MENU_REQUEST_TYPE_INBOX"],
-                authenticated: true, forceRefresh: true,
-                authProfile: .webData)
-            var rendererCount = 0
-            var videoCount = 0
-            ITParse.walk(json) { d in
-                if d["notificationRenderer"] != nil {
-                    rendererCount += 1
-                }
-                if d["videoRenderer"] != nil
-                    || d["lockupViewModel"] != nil {
-                    videoCount += 1
-                }
-            }
-            let summary = "通知実験: notificationRenderer"
-                + "\(rendererCount)件 動画系\(videoCount)件"
-            Self.recordDiagLine(
-                key: Diag.data, label: "notifications:probe",
-                line: summary)
-            return summary
-        } catch {
-            let summary = "通知実験: 失敗 "
-                + Self.diagErrorText(error)
-            Self.recordDiagLine(
-                key: Diag.data, label: "notifications:probe",
-                line: summary)
-            return summary
-        }
-    }
-
     func subscriptions(continuation: String? = nil,
                        forceRefresh: Bool = false) async throws -> FeedPage {
         guard Settings.isLoggedIn else {
@@ -3654,33 +3612,78 @@ extension InnerTubeData {
                 reason: "デバイスコード未ログイン")
             return false
         }
-        var body: [String: Any] = [
-            "title": title,
-            "privacyStatus": "PRIVATE",
-        ]
-        if let videoID, !videoID.isEmpty {
-            body["videoIds"] = [videoID]
-        }
-        // MWEB＋OAuthは400 INVALID_ARGUMENT、TV＋OAuthは
-        // 400 FAILED_PRECONDITION。WEB_REMIX＋OAuthで試す
-        guard let json = try? await post(
-            "playlist/create", body: body,
-            authenticated: true,
-            diagName: "createPlaylist",
-            authProfile: .webRemix) else { return false }
-        if !Self.writeSucceeded(json) { return false }
-        if ITParse.findText(in: json, key: "playlistId") == nil {
-            Self.recordDiagLine(
-                key: Diag.write, label: "createPlaylist:shape",
-                line: "createPlaylist: HTTP成功だが応答に"
-                    + "playlistId無し（形状不一致か拒否）")
-        }
+        // InnerTubeはMWEB/TV/WEB_REMIXどの文脈でも
+        // OAuthと組めず400だったため、YouTube Data API v3で作る
+        let created = await createPlaylistViaDataAPI(
+            title: title, videoID: videoID)
+        guard created else { return false }
         // 一覧だけ無効化する（以前は破棄なしで、作成した
         // プレイリストが最大120秒一覧に出なかった）
         Self.invalidateBrowse(
             ["FElibrary", "FEplaylist_aggregation"])
         Self.invalidateEndpoint("guide")
         Self.bumpCacheGeneration("myPlaylists")
+        return true
+    }
+
+    /// YouTube Data API v3で再生リストを作る。
+    /// OAuthスコープはauth/youtubeのため理論上は通る
+    private func createPlaylistViaDataAPI(
+        title: String, videoID: String?) async -> Bool {
+        guard let token = await OAuth.ensureValidToken()
+        else { return false }
+        func dataAPI(_ path: String,
+                     body: [String: Any]) async -> (Int, [String: Any]?) {
+            guard let url = URL(
+                string: "https://www.googleapis.com/youtube/v3/"
+                    + path) else { return (0, nil) }
+            var request = AppNetwork.request(url: url)
+            request.httpMethod = "POST"
+            request.setValue("Bearer \(token)",
+                             forHTTPHeaderField: "Authorization")
+            request.setValue("application/json",
+                             forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(
+                withJSONObject: body)
+            guard let (data, response) = try? await AppNetwork
+                .session.data(for: request) else { return (0, nil) }
+            let status = (response as? HTTPURLResponse)?
+                .statusCode ?? 0
+            let json = (try? JSONSerialization.jsonObject(
+                with: data)) as? [String: Any]
+            return (status, json)
+        }
+        let (status, json) = await dataAPI(
+            "playlists?part=snippet,status",
+            body: [
+                "snippet": ["title": title],
+                "status": ["privacyStatus": "private"],
+            ])
+        let playlistID = json?["id"] as? String
+        Self.recordDiagLine(
+            key: Diag.write, label: "createPlaylist:dataAPI",
+            line: "createPlaylist:dataAPI: "
+                + (playlistID != nil ? "ok" : "失敗")
+                + " http=\(status)")
+        guard let playlistID else { return false }
+        if let videoID, !videoID.isEmpty {
+            let (itemStatus, _) = await dataAPI(
+                "playlistItems?part=snippet",
+                body: [
+                    "snippet": [
+                        "playlistId": playlistID,
+                        "resourceId": [
+                            "kind": "youtube#video",
+                            "videoId": videoID,
+                        ],
+                    ],
+                ])
+            Self.recordDiagLine(
+                key: Diag.write,
+                label: "createPlaylist:dataAPI:item",
+                line: "createPlaylist:dataAPI:item: http="
+                    + "\(itemStatus)")
+        }
         return true
     }
 
