@@ -408,11 +408,16 @@ struct VideoView: View {
                         viewerCountText: current.viewCountText,
                         isReplay: liveChatIsReplay,
                         player: session.player,
-                        onHide: { fullscreenChatOpen = false })
+                        onHide: {
+                            withAnimation(
+                                .easeInOut(duration: 0.25)) {
+                                fullscreenChatOpen = false
+                            }
+                        })
                         .frame(width: min(340, geo.size.width * 0.42))
                         .frame(maxHeight: .infinity)
-                        .background(Color.black.opacity(0.85))
-                        .transition(.move(edge: .trailing))
+                        .background(Color.black)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .overlay(alignment: .topTrailing) {
@@ -426,9 +431,17 @@ struct VideoView: View {
                         Image(systemName: "text.bubble")
                             .foregroundColor(.white)
                             .font(.title3)
-                            .frame(width: 48, height: 48)
-                            .contentShape(Rectangle())
+                            .frame(width: 44, height: 44)
+                            .ytFrostedCircle()
+                            .contentShape(Circle())
                     }
+                    .opacity(session.fullscreenControlsVisible
+                             ? 1 : 0)
+                    .allowsHitTesting(
+                        session.fullscreenControlsVisible)
+                    .animation(.easeInOut(duration: 0.15),
+                               value: session
+                                   .fullscreenControlsVisible)
                     .padding(.trailing, 64)
                     .padding(.top, 8)
                 }
@@ -2511,6 +2524,8 @@ struct LiveChatView: View {
     @State private var dismissedPinnedID: String? = nil
     @State private var superChatSeenAt: [String: Date] = [:]
     @State private var jumpToMessageID: String? = nil
+    @AppStorage(Settings.liveChatIntervalKey)
+    private var liveChatInterval = 0.0
     /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
     @State private var replayVisibleCount: Int = 0
     /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
@@ -2528,6 +2543,7 @@ struct LiveChatView: View {
     @State private var sending = false
     @State private var sendError: String?
     @State private var sendParams: String?
+    @State private var sendRestriction: String?
     private let api = InnerTubeData()
 
     private var canSwitchMode: Bool {
@@ -2587,7 +2603,7 @@ struct LiveChatView: View {
                     }
                 }
                 Spacer()
-                if canSwitchMode, !isReplay {
+                if !isReplay {
                     Menu {
                         Button {
                             switchMode(top: true)
@@ -2607,6 +2623,25 @@ struct LiveChatView: View {
                                       systemImage: "checkmark")
                             } else {
                                 Text(verbatim: L("すべてのメッセージ"))
+                            }
+                        }
+                        Divider()
+                        Menu(L("更新間隔")) {
+                            ForEach([0.0, 1, 2, 5], id: \.self) { sec in
+                                Button {
+                                    liveChatInterval = sec
+                                } label: {
+                                    if liveChatInterval == sec {
+                                        Label(sec == 0
+                                              ? L("サーバー指定")
+                                              : "\(Int(sec))秒",
+                                              systemImage: "checkmark")
+                                    } else {
+                                        Text(verbatim: sec == 0
+                                             ? L("サーバー指定")
+                                             : "\(Int(sec))秒")
+                                    }
+                                }
                             }
                         }
                     } label: {
@@ -2765,6 +2800,7 @@ struct LiveChatView: View {
                         // 「最下部付近にいるか」を判定し、読書中に
                         // 新着で最下部へ引き戻さないようにする
                         Color.clear.frame(height: 1)
+                            .id("chatBottom")
                             .background {
                                 GeometryReader { geo in
                                     Color.clear
@@ -2840,6 +2876,16 @@ struct LiveChatView: View {
                                 : messages.last?.id
                             if let target {
                                 scrollToBottom(proxy, id: target)
+                                // 末尾行が未生成で効かない時用に
+                                // センチネルへも遅れてスクロール
+                                DispatchQueue.main.asyncAfter(
+                                    deadline: .now() + 0.35) {
+                                    withAnimation {
+                                        proxy.scrollTo(
+                                            "chatBottom",
+                                            anchor: .bottom)
+                                    }
+                                }
                             }
                         } label: {
                             HStack(spacing: 4) {
@@ -2900,6 +2946,15 @@ struct LiveChatView: View {
             }
             if !isReplay, OAuth.isLoggedIn {
                 Divider().background(YTColor.divider)
+                if let sendRestriction {
+                    Text(sendRestriction)
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                }
                 if let sendError {
                     Text(sendError)
                         .font(.caption)
@@ -2966,8 +3021,10 @@ struct LiveChatView: View {
                 if let initialSendParams {
                     sendParams = initialSendParams
                 } else {
-                    sendParams = await api.liveChatSendParams(
+                    let result = await api.liveChatSendParams(
                         continuation: initialContinuation)
+                    sendParams = result.params
+                    sendRestriction = result.restriction
                 }
             }
         }
@@ -2981,8 +3038,10 @@ struct LiveChatView: View {
         sendError = nil
         Task {
             if sendParams == nil {
-                sendParams = await api.liveChatSendParams(
+                let result = await api.liveChatSendParams(
                     continuation: initialContinuation)
+                sendParams = result.params
+                sendRestriction = result.restriction
             }
             if let sendParams,
                await api.postLiveChat(params: sendParams,

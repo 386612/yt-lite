@@ -88,8 +88,18 @@ final class LiveChatHub {
 
     private func poll(initialToken: String,
                       session: Session) async {
+        var failures = 0
         while !Task.isCancelled, let current = session.token {
             let result = await api.liveChat(continuation: current)
+            // 取得失敗で即終了すると読み込み中のまま固まるため、
+            // 数回は間隔を空けて同じトークンで再試行する
+            if result.continuation == nil, failures < 5 {
+                failures += 1
+                try? await Task.sleep(
+                    nanoseconds: UInt64(failures) * 2_000_000_000)
+                continue
+            }
+            if result.continuation != nil { failures = 0 }
             guard !Task.isCancelled else { return }
             let known = Set(session.history.map(\.id))
             session.history += result.messages.filter {
@@ -122,7 +132,11 @@ final class LiveChatHub {
             // サーバー指定の間隔をそのまま使う（公式方式）。
             // 自前で短くはしないので制限の心配は小さい。
             // 下限は暴走防止の0.5秒だけ
-            let waitMs = min(max(result.timeoutMs, 500), 15000)
+            let custom = UserDefaults.standard.double(
+                forKey: Settings.liveChatIntervalKey)
+            let waitMs = custom > 0
+                ? Int(custom * 1000)
+                : min(max(result.timeoutMs, 500), 15000)
             try? await Task.sleep(
                 nanoseconds: UInt64(waitMs) * 1_000_000)
         }

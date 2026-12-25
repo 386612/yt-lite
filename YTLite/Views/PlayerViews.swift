@@ -106,6 +106,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 広げてインターフェース自体も横向きに回転させる（公式方式）。
     /// レイヤーを張り替えないため回転の繋ぎ（静止画等）は不要
     @Published var isFullscreen = false
+    /// 横全画面コントロール表示中か（チャットボタン連動用）
+    @Published var fullscreenControlsVisible = false
     /// インターフェースが実際に横向きになっているか（RootViewが実寸で更新）。
     /// ジェスチャー座標の変換と、全画面解除時のオーバーレイ除去判定に使う
     @Published var interfaceIsLandscape = false {
@@ -2474,6 +2476,8 @@ struct PlayerView: View {
                                  ? (isFullscreenMode ? 0.15 : 0.12)
                                  : 0.08)) {
             showControls = visible
+            session.fullscreenControlsVisible =
+                visible && isFullscreenMode
         }
         scheduleControlsHide()
     }
@@ -2499,6 +2503,7 @@ struct PlayerView: View {
                   !isScrubbing, !showSettings else { return }
             withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
+                session.fullscreenControlsVisible = false
             }
         }
     }
@@ -2738,6 +2743,30 @@ struct PlayerView: View {
                     .opacity(fullscreenControlsOpacity)
                     .allowsHitTesting(showControls
                                       && fullscreenOverlayPullOpacity >= 1)
+                    // ライブ人数（右下・すりガラス、シークバーと
+                    // 同じ高さ）。オーバーレイ表示中は消える
+                    if session.currentVideo?.isLive == true,
+                       let count = liveViewerCount {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(YTColor.red)
+                                .frame(width: 8, height: 8)
+                            Image(systemName: "person")
+                            Text(count)
+                        }
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .ytFrostedCapsule()
+                        .opacity(1 - fullscreenControlsOpacity)
+                        .allowsHitTesting(false)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .bottomTrailing)
+                        .padding(.trailing, 64)
+                        .padding(.bottom, 20)
+                    }
                     VStack {
                         HStack(spacing: 4) {
                             Button { session.exitFullscreen() } label: {
@@ -2768,30 +2797,6 @@ struct PlayerView: View {
                         .allowsHitTesting(showControls
                                           && fullscreenOverlayPullOpacity >= 1)
                         Spacer()
-                        // ライブ人数（右下・すりガラス）。
-                        // オーバーレイ表示中はフェードアウトする
-                        if session.currentVideo?.isLive == true,
-                           let count = liveViewerCount {
-                            HStack {
-                                Spacer()
-                                HStack(spacing: 4) {
-                                    Circle()
-                                        .fill(YTColor.red)
-                                        .frame(width: 8, height: 8)
-                                    Image(systemName: "person")
-                                    Text(count)
-                                }
-                                .font(.caption.bold())
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .ytFrostedCapsule()
-                            }
-                            .padding(.trailing, 16)
-                            .padding(.bottom, 4)
-                            .opacity(1 - fullscreenControlsOpacity)
-                            .allowsHitTesting(false)
-                        }
                         if !controller.chapters.isEmpty {
                             CurrentChapterLabelView(
                                 controller: controller,

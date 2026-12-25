@@ -3874,22 +3874,43 @@ extension InnerTubeData {
     /// ライブチャット投稿用のparamsを取得する。
     /// get_live_chat応答の入力欄（sendLiveChatMessageEndpoint）
     /// に入っている。認証済みでないと入力欄自体が出ない
-    func liveChatSendParams(continuation: String) async -> String? {
-        guard OAuth.isLoggedIn else { return nil }
-        // 通常文脈で入力欄が返らなければMWEB文脈でも試す
-        for mweb in [false, true] {
+    func liveChatSendParams(continuation: String) async
+        -> (params: String?, restriction: String?) {
+        guard OAuth.isLoggedIn else { return (nil, nil) }
+        // 通常文脈で入力欄が返らなければ他文脈でも試す
+        let attempts: [(mweb: Bool,
+                        profile: InnerTubeTransport.Profile?)] = [
+            (false, nil), (true, nil),
+            (false, .webData), (false, .web), (false, .visionOS),
+        ]
+        for attempt in attempts {
             guard let json = try? await post(
                 "live_chat/get_live_chat",
                 body: ["continuation": continuation],
-                authenticated: !mweb,
+                authenticated: !attempt.mweb,
                 diagName: "liveChatSendParams",
-                mwebAuthenticated: mweb)
+                mwebAuthenticated: attempt.mweb,
+                authProfile: attempt.profile)
             else { continue }
+            // 投稿制限（メンバー限定・スローモード等）の文言
+            var restriction: String?
+            ITParse.walk(json) { d in
+                for key in d.keys where key.lowercased()
+                    .contains("restriction") {
+                    if let text = ITParse.text(d[key]),
+                       !text.isEmpty {
+                        restriction = text
+                    }
+                }
+            }
             if let endpoint = ITParse.findValue(
                 in: json, key: "sendLiveChatMessageEndpoint"),
                let params = ITParse.findText(
                    in: endpoint, key: "params") {
-                return params
+                return (params, restriction)
+            }
+            if restriction != nil {
+                return (nil, restriction)
             }
         }
         do {
@@ -3898,7 +3919,7 @@ extension InnerTubeData {
                 line: "liveChat: 投稿paramsなし"
                     + "（入力欄が応答に無い）",
                 minInterval: 30)
-            return nil
+            return (nil, nil)
         }
     }
 

@@ -402,6 +402,8 @@ enum L10n {
         "ライト": "Light",
         "ライブ": "Live",
         "チャット": "Chat",
+        "更新間隔": "Refresh interval",
+        "サーバー指定": "Server default",
         "上位のメッセージ": "Top messages",
         "すべてのメッセージ": "All messages",
         "ライブチャット": "Live chat",
