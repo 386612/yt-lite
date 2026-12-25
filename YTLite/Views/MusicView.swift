@@ -715,6 +715,7 @@ private struct MusicViewContent: View {
     /// アートワーク移動アニメーション（設定→表示）。
     /// オフでは移動レイヤーを出さず、ミニ画像常時＋
     /// 再生画面フェードの別処理にする
+    @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "existing"
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
     /// 再生画面のアートワーク枠を画像比率に合わせるか
@@ -3493,7 +3494,9 @@ private struct MusicViewContent: View {
                                 ? artwork(track.thumbnailURL,
                                           size: 256) : nil,
                             fallbackMaxPixelSize: 256)
-                            .id(expandedArtworkSize)
+                            .id(artworkTransition != "existing" ? "\(expandedArtworkSize)-\(track.id)" : "\(expandedArtworkSize)")
+        .transition(artworkTransition == "crossfade" ? .opacity.combined(with: .scale(scale: 0.96)) : artworkTransition == "slide" ? .asymmetric(insertion: .offset(x: 46).combined(with: .opacity).combined(with: .scale(scale: 0.92)), removal: .offset(x: -34).combined(with: .opacity).combined(with: .scale(scale: 0.96))) : .identity)
+        .animation(artworkTransition != "existing" ? .spring(response: 0.45, dampingFraction: 0.88) : nil, value: track.id)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
                             .clipped()
@@ -4159,6 +4162,12 @@ private struct MusicViewContent: View {
                     Toggle(LK("アートワーク"), isOn: Binding(
                         get: { waveformArtworkOn },
                         set: { setWaveformArtworkOn($0) }))
+                    Toggle(L("Musicアートワークアニメーション"), isOn: $musicArtworkAnimation)
+                    Picker(L("切り替えアニメーション"), selection: $artworkTransition) {
+                        Text(L("既存")).tag("existing")
+                        Text(L("クロスフェード")).tag("crossfade")
+                        Text(L("スライド")).tag("slide")
+                    }
                     Picker(L("アートワーク位置"), selection: Binding(
                         get: { artworkPosition },
                         set: { setArtworkPosition($0) })) {
@@ -4632,9 +4641,7 @@ private struct MusicViewContent: View {
                 .font(.footnote).foregroundColor(.gray)
             Spacer()
         } else {
-            Spacer()
-            ProgressView().tint(.white)
-            Spacer()
+            LyricsLoadingSkeleton()
         }
     }
 
@@ -5923,9 +5930,12 @@ struct SkipTrianglesView: View {
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.45
     @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
-    @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
+    private let skipSpacing = 8.6
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
+    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.55
+    @AppStorage(Settings.skipEdgeFadeStartKey) private var skipEdgeFadeStart = 0.0
+    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.125
     @State private var phase: CGFloat = 0
 
     var body: some View {
@@ -5933,16 +5943,15 @@ struct SkipTrianglesView: View {
             // 端はその場で消え、内側が進み、新しい三角が
             // 内側から遅れて現れる
             triangle(offset: -direction * CGFloat(skipSpacing),
-                     opacity: max(0, (phase - CGFloat(skipDelay)) / max(0.05, 1 - CGFloat(skipDelay))))
+                     opacity: min(1, max(0, (phase - CGFloat(skipDelay)) / max(0.01, CGFloat(skipInnerFadeDuration)))))
             triangle(offset: -direction * CGFloat(skipSpacing)
                         + direction * CGFloat(skipSpacing * 2) * pow(max(0, (phase - CGFloat(skipMoveDelay)) / max(0.05, 1 - CGFloat(skipMoveDelay))), CGFloat(skipMoveSpeed)),
                      opacity: 1)
             triangle(offset: direction * CGFloat(skipSpacing),
-                     opacity: 1 - min(phase * CGFloat(skipEdgeFade), 1))
+                     opacity: 1 - min(1, max(0, (phase - CGFloat(skipEdgeFadeStart)) / max(0.01, CGFloat(skipEdgeFadeDuration)))))
         }
         .frame(width: 56, height: 36)
         .onChange(of: trigger) {
-            guard skipAnimation else { return }
             phase = 0
             withAnimation(.easeOut(duration: skipDuration)) {
                 phase = 1
@@ -6010,7 +6019,7 @@ private struct MusicSeekBar: View {
                     // 読み込み済み区間は薄い白
                     Capsule().fill(Color.white.opacity(0.18))
                         .frame(width: width * min(
-                            max(max(clock.bufferedFraction, fraction), 0),
+                            max(max(player.currentVideoID == trackID ? clock.bufferedFraction : 0, fraction), 0),
                             1), height: scrubbing != nil ? 12 : 7)
                     Capsule().fill(Color.white)
                         .frame(width: width * fraction,
@@ -6020,8 +6029,9 @@ private struct MusicSeekBar: View {
                 .animation(.spring(response: 0.35,
                                    dampingFraction: 0.85),
                            value: scrubbing != nil)
-                .animation(.linear(duration: scrubbing == nil
-                                   ? 0.25 : 0.08),
+                .animation(player.currentVideoID == trackID
+                           ? .linear(duration: scrubbing == nil
+                                     ? 0.25 : 0.08) : nil,
                            value: fraction)
                 .contentShape(Rectangle())
                 // simultaneous: 親の下プル（閉じる）と方向で分ける。
@@ -6286,5 +6296,37 @@ private struct MusicArtworkFrameKey: PreferenceKey {
     static func reduce(value: inout [String: CGRect],
                        nextValue: () -> [String: CGRect]) {
         value.merge(nextValue()) { _, new in new }
+    }
+}
+
+
+private struct LyricsLoadingSkeleton: View {
+    @State private var phase: CGFloat = -1
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach([0.72, 0.52, 0.84, 0.44, 0.66, 0.58], id: \.self) { ratio in
+                Capsule()
+                    .fill(Color.white.opacity(0.14))
+                    .overlay {
+                        GeometryReader { geo in
+                            LinearGradient(colors: [.clear, .white.opacity(0.28), .clear],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .offset(x: phase * geo.size.width)
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 18)
+                    .scaleEffect(x: ratio, anchor: .leading)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 28)
+        .padding(.top, 36)
+        .onAppear {
+            withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
+                phase = 1
+            }
+        }
     }
 }

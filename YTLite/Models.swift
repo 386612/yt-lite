@@ -284,6 +284,9 @@ enum Settings {
     static let skipSpacingKey = "ytlite.skipSpacing"
     static let skipMoveDelayKey = "ytlite.skipMoveDelay"
     static let skipMoveSpeedKey = "ytlite.skipMoveSpeed"
+    static let skipInnerFadeDurationKey = "ytlite.skipInnerFadeDuration"
+    static let skipEdgeFadeStartKey = "ytlite.skipEdgeFadeStart"
+    static let skipEdgeFadeDurationKey = "ytlite.skipEdgeFadeDuration"
 
     /// Liquid Glassの透明感（"standard"=regular＋黒0.3 tint、
     /// "black015"=黒0.15、"black01"=黒0.1、"none"=regularで
@@ -666,6 +669,7 @@ enum Settings {
     /// Musicアートワークの移動アニメーション（デフォルトON）。
     /// OFFではミニ画像を常時表示し、再生画面はフェードで
     /// 開閉する（移動レイヤーを出さない分軽い）
+    static let artworkTransitionKey = "ytlite.artworkTransition"
     static let musicArtworkAnimationKey =
         "ytlite.musicArtworkAnimation"
 

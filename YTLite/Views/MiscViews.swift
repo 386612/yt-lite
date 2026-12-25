@@ -2351,6 +2351,9 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
+    @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.55
+    @AppStorage(Settings.skipEdgeFadeStartKey) private var skipEdgeFadeStart = 0.0
+    @AppStorage(Settings.skipEdgeFadeDurationKey) private var skipEdgeFadeDuration = 0.125
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
 
@@ -2891,7 +2894,7 @@ struct SettingsSheetView: View {
                            L("初期値と違う項目だけをコピーします。"))
             }
             Section {
-                Toggle(L("スキップアニメーション"), isOn: $skipAnimation)
+                DisclosureGroup(L("スキップアニメーション")) {
                 HStack {
                     Spacer()
                     SkipTrianglesView(direction: 1, trigger: skipPreviewTrigger)
@@ -2899,11 +2902,13 @@ struct SettingsSheetView: View {
                     Button(L("プレビュー")) { skipPreviewTrigger += 1 }
                 }
                 OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.45, range: 0.1...1, step: 0.01)
-                OfficialTabBarValueRow(title: L("内側の遅れ"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("端の消え方"), value: $skipEdgeFade, defaultValue: 8, range: 1...20, step: 0.5)
-                OfficialTabBarValueRow(title: L("三角の間隔"), value: $skipSpacing, defaultValue: 9, range: 5...14, step: 0.5)
-                OfficialTabBarValueRow(title: L("内側が進む遅れ"), value: $skipMoveDelay, defaultValue: 0, range: 0...0.9, step: 0.01)
-                OfficialTabBarValueRow(title: L("内側が進む速さ"), value: $skipMoveSpeed, defaultValue: 1, range: 0.3...3, step: 0.05)
+                OfficialTabBarValueRow(title: L("端フェード開始"), value: $skipEdgeFadeStart, defaultValue: 0, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("端フェード時間"), value: $skipEdgeFadeDuration, defaultValue: 0.125, range: 0.01...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("元内が進む遅れ"), value: $skipMoveDelay, defaultValue: 0, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("元内が進む速さ"), value: $skipMoveSpeed, defaultValue: 1, range: 0.3...3, step: 0.05)
+                OfficialTabBarValueRow(title: L("新内フェード開始"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("新内フェード時間"), value: $skipInnerFadeDuration, defaultValue: 0.55, range: 0.01...1, step: 0.01)
+                }
             } header: {
                 Text(verbatim: L("Music"))
             }
@@ -3529,8 +3534,6 @@ struct SettingsSheetView: View {
                 // （表示だけの切り替えでキャッシュは増えない）
                 Toggle(LK("画像比率に合わせる"),
                        isOn: $musicArtworkMatchAspect)
-                Toggle(LK("Musicアートワークアニメーション"),
-                       isOn: $musicArtworkAnimation)
             }
     }
 
