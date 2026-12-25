@@ -460,6 +460,10 @@ struct VideoView: View {
                 guard !Task.isCancelled else { return }
             }
             guard !Task.isCancelled else { return }
+            // ミニ拡大遷移中は状態更新でアニメーションが
+            // 中断されやすいため、詳細反映を少し遅らせる
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
             await loadDetails()
         }
         .task(id: video.id) {

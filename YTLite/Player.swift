@@ -2301,9 +2301,13 @@ final class PlayerController: ObservableObject {
               let group = audibleGroup,
               let mediaOption = audibleMediaOptions[option.id]
         else { return }
+        let wasPlaying = isPlaying
         preferredAudioTrackID = option.id
         selectedAudioTrackID = option.id
         item.select(mediaOption, in: group)
+        if wasPlaying {
+            player.play()
+        }
     }
 
     private func updateCaption(at time: Double) {
@@ -2574,7 +2578,7 @@ final class PlayerController: ObservableObject {
     func togglePlayPause() {
         // rateではなく意図で判定する（読み込み中・stall中はrate=0でも
         // 再生意図があるため、タップは一時停止として扱う）
-        if wantsToPlay { pause() } else { play() }
+        if ended { play() } else if wantsToPlay { pause() } else { play() }
     }
 
     func setRate(_ newRate: Float) {

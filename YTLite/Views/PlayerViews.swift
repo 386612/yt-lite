@@ -1183,7 +1183,7 @@ struct PlayerGestureLayer: View {
             // 12pt超で判定を取り消す。開始後は指を動かしても
             // 解除せず、下の縦プルも受け付けない（倍速中に
             // プルで最小化・全画面化しないようにする）
-            .simultaneousGesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
                         guard tapsEnabled else { return }
@@ -2528,10 +2528,8 @@ struct PlayerView: View {
                 controller.togglePlayPause()
                 scheduleControlsHide()
             }
-            .opacity(controller.ended
-                     ? inlineOverlayPullOpacity
-                     : inlineControlsOpacity)
-            .allowsHitTesting((showControls || controller.ended)
+            .opacity(inlineControlsOpacity)
+            .allowsHitTesting(showControls
                               && inlineOverlayPullOpacity >= 1)
 
             // spacing 0：下端のシークバーが枠から浮かないように
@@ -2695,10 +2693,8 @@ struct PlayerView: View {
                         controller.togglePlayPause()
                         scheduleControlsHide()
                     }
-                    .opacity(controller.ended
-                             ? fullscreenOverlayPullOpacity
-                             : fullscreenControlsOpacity)
-                    .allowsHitTesting((showControls || controller.ended)
+                    .opacity(fullscreenControlsOpacity)
+                    .allowsHitTesting(showControls
                                       && fullscreenOverlayPullOpacity >= 1)
                     VStack {
                         HStack(spacing: 4) {

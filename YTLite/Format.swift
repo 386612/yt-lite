@@ -207,7 +207,12 @@ enum Format {
     }
 
     static func viewCountDisplay(text: String?, value: Int64?) -> String? {
-        normalizeViewCountText(text) ?? viewCountText(value)
+        if let text, !text.contains("視聴"), !text.contains("回"),
+           !text.contains("万"), !text.contains("億"),
+           let value {
+            return viewCountText(value)
+        }
+        return normalizeViewCountText(text) ?? viewCountText(value)
     }
 
     /// "3日前" "2時間前" "5分前" "1年前" など

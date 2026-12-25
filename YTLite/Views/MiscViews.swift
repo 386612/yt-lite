@@ -2344,6 +2344,13 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.skipAnimationKey) private var skipAnimation = true
+    @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
+    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.45
+    @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
+    @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
+    @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
+    @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
     @AppStorage(Settings.liquidGlassTransparencyKey)
     private var liquidGlassTransparency = "standard"
 
@@ -2522,6 +2529,7 @@ struct SettingsSheetView: View {
     @State private var linkedPlaylistError: String?
     @State private var linkedPlaylistAdding = false
     @State private var experimentCopied = false
+    @State private var skipPreviewTrigger = 0
     // その他（更新確認）
     @State private var updateChecking = false
     @State private var updateMessage: String?
@@ -2878,12 +2886,31 @@ struct SettingsSheetView: View {
                     }
                 }
                 .disabled(experimentChangedCount == 0)
+            }
             } header: {
                 infoHeader(L("実験"),
                            L("初期値と違う項目だけをコピーします。"))
             }
+            Section {
+                Toggle(L("スキップアニメーション"), isOn: $skipAnimation)
+                HStack {
+                    Spacer()
+                    SkipTrianglesView(direction: 1, trigger: skipPreviewTrigger)
+                    Spacer()
+                    Button(L("プレビュー")) { skipPreviewTrigger += 1 }
+                }
+                OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.45, range: 0.1...1, step: 0.01)
+                OfficialTabBarValueRow(title: L("内側の遅れ"), value: $skipDelay, defaultValue: 0.45, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("端の消え方"), value: $skipEdgeFade, defaultValue: 8, range: 1...20, step: 0.5)
+                OfficialTabBarValueRow(title: L("三角の間隔"), value: $skipSpacing, defaultValue: 9, range: 5...14, step: 0.5)
+                OfficialTabBarValueRow(title: L("内側が進む遅れ"), value: $skipMoveDelay, defaultValue: 0, range: 0...0.9, step: 0.01)
+                OfficialTabBarValueRow(title: L("内側が進む速さ"), value: $skipMoveSpeed, defaultValue: 1, range: 0.3...3, step: 0.05)
+            } header: {
+                Text(verbatim: L("Music"))
+            }
             if liquidGlass {
             Section {
+                DisclosureGroup(L("公式風タブバー（ダーク）")) {
                 OfficialTabBarValueRow(
                     title: L("黒tint濃さ"),
                     value: $officialTabDarkTint,
@@ -2936,10 +2963,12 @@ struct SettingsSheetView: View {
                     value: $officialTabDarkShadow,
                     defaultValue: YTExperimentDefaults.officialTabDarkShadow,
                     range: 0...0.6, step: 0.01)
+            }
             } header: {
                 infoHeader(L("公式風タブバー（ダーク）"), L("Liquid Glass時のタブバーだけに効く。値は保存され、変更はすぐ反映される。"))
             }
             Section {
+                DisclosureGroup(L("公式風タブバー（ライト）")) {
                 OfficialTabBarValueRow(
                     title: L("白tint濃さ"),
                     value: $officialTabLightTint,
@@ -2994,10 +3023,12 @@ struct SettingsSheetView: View {
                     value: $officialTabLightShadow,
                     defaultValue: YTExperimentDefaults.officialTabLightShadow,
                     range: 0...0.6, step: 0.01)
+            }
             } header: {
                 Text(verbatim: L("公式風タブバー（ライト）"))
             }
             Section {
+                DisclosureGroup(L("公式風タブバー（共通）")) {
                 OfficialTabBarValueRow(
                     title: L("彩度"),
                     value: $officialTabSaturation,
@@ -3019,11 +3050,13 @@ struct SettingsSheetView: View {
                     defaultValue:
                         YTExperimentDefaults.officialTabInactiveIconOpacity,
                     range: 0...1, step: 0.01)
+            }
             } header: {
                 Text(verbatim: L("公式風タブバー（共通）"))
             }
             }
             Section {
+                DisclosureGroup(L("マイページグラデーション（ダーク）")) {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientDarkCenter,
@@ -3039,10 +3072,12 @@ struct SettingsSheetView: View {
                     value: $myPageGradientDarkOuter,
                     defaultValue: YTExperimentDefaults.myPageGradientDarkOuter,
                     range: 0...1, step: 0.01)
+            }
             } header: {
                 infoHeader(L("マイページグラデーション（ダーク）"), L("アカウントアイコンの代表色を使う放射グラデーション。値は保存され、変更はすぐ反映される。"))
             }
             Section {
+                DisclosureGroup(L("マイページグラデーション（ライト）")) {
                 OfficialTabBarValueRow(
                     title: L("中心の濃さ"),
                     value: $myPageGradientLightCenter,
@@ -3060,10 +3095,12 @@ struct SettingsSheetView: View {
                     value: $myPageGradientLightOuter,
                     defaultValue: YTExperimentDefaults.myPageGradientLightOuter,
                     range: 0...1, step: 0.01)
+            }
             } header: {
                 Text(verbatim: L("マイページグラデーション（ライト）"))
             }
             Section {
+                DisclosureGroup(L("マイページグラデーション（共通）")) {
                 OfficialTabBarValueRow(
                     title: L("中間位置"),
                     value: $myPageGradientMiddleLocation,

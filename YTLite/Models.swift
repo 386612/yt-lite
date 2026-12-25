@@ -277,6 +277,13 @@ enum Settings {
     /// デザイン（true=Liquid Glass / false=既存、デフォルトはLiquid Glass。
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
+    static let skipAnimationKey = "ytlite.skipAnimation"
+    static let skipDurationKey = "ytlite.skipDuration"
+    static let skipDelayKey = "ytlite.skipDelay"
+    static let skipEdgeFadeKey = "ytlite.skipEdgeFade"
+    static let skipSpacingKey = "ytlite.skipSpacing"
+    static let skipMoveDelayKey = "ytlite.skipMoveDelay"
+    static let skipMoveSpeedKey = "ytlite.skipMoveSpeed"
 
     /// Liquid Glassの透明感（"standard"=regular＋黒0.3 tint、
     /// "black015"=黒0.15、"black01"=黒0.1、"none"=regularで

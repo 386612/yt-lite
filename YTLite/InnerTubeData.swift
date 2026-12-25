@@ -213,7 +213,7 @@ struct InnerTubeData {
                 "notification/get_notification_menu",
                 body: [:],
                 authenticated: true, forceRefresh: true,
-                webAuthenticated: true)
+                mwebAuthenticated: true)
             var rendererCount = 0
             var videoCount = 0
             ITParse.walk(json) { d in
@@ -997,7 +997,7 @@ struct InnerTubeData {
                       diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
                       cacheScope: String? = nil,
-                      webAuthenticated: Bool = false)
+                      mwebAuthenticated: Bool = false)
         async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -1013,7 +1013,7 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName,
-                                         webAuthenticated: webAuthenticated)
+                                         mwebAuthenticated: mwebAuthenticated)
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1143,7 +1143,7 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil,
-                             webAuthenticated: Bool = false)
+                             mwebAuthenticated: Bool = false)
         async throws -> [String: Any] {
         let diagStartedAt = Date()
         let diagLabel = diagName
@@ -1154,10 +1154,10 @@ struct InnerTubeData {
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
         let useTV = hasOAuth && authenticated
-            && !webAuthenticated
+            && !mwebAuthenticated
         // 書き込みはTVHTML5＋OAuth固定。未ログインでは送らない
         if Self.isWriteEndpoint(endpoint), !useTV,
-            !webAuthenticated {
+            !mwebAuthenticated {
             Self.recordWriteGuard(
                 action: diagLabel,
                 reason: "デバイスコード未ログイン")
@@ -1165,7 +1165,8 @@ struct InnerTubeData {
         }
         // 公開読み取りはMWEB文脈が大幅に軽い（VM実測2026-12-14、wire/展開後）:
         // search 31KB/381KB vs WEB 88KB/1.31MB、channel動画タブ 25KB/416KB vs 132KB/1.44MB。
-        let useMWEB = lightweight && !authenticated
+        let useMWEB = (lightweight && !authenticated)
+            || mwebAuthenticated
         // MWEB読み取りはゲスト固定でwww宛て。
         // 経路選択だけここで行い、定義・ヘッダー・context・
         // visitorData対・圧縮・タイムアウト（15秒。以前は
@@ -1186,7 +1187,7 @@ struct InnerTubeData {
             url: url, profile: profile, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
-        if useTV || webAuthenticated {
+        if useTV || mwebAuthenticated {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
             // 同じOAuthが2台に見えないようにする
@@ -1703,7 +1704,10 @@ enum ITParse {
         var viewText = text(r["viewCountText"]) ?? text(r["shortViewCountText"])
         if viewText == nil {
             viewText = fallbackMetaText(in: r) {
-                $0.contains("回視聴") || $0.contains("視聴中")
+                ($0.contains("回視聴") || $0.contains("視聴中")
+                    || (($0.contains("万") || $0.contains("億"))
+                        && $0.contains(where: \.isNumber)
+                        && $0.count <= 16))
             }
         }
 
@@ -1803,7 +1807,10 @@ enum ITParse {
         }
         if tileViewText == nil {
             tileViewText = fallbackMetaText(in: r) {
-                $0.contains("回視聴") || $0.contains("視聴中")
+                ($0.contains("回視聴") || $0.contains("視聴中")
+                    || (($0.contains("万") || $0.contains("億"))
+                        && $0.contains(where: \.isNumber)
+                        && $0.count <= 16))
             }
         }
         var tilePublishedText = splitParts.first {
@@ -1881,7 +1888,10 @@ enum ITParse {
         }
         if viewText == nil {
             viewText = fallbackMetaText(in: r) {
-                $0.contains("回視聴") || $0.contains("視聴中")
+                ($0.contains("回視聴") || $0.contains("視聴中")
+                    || (($0.contains("万") || $0.contains("億"))
+                        && $0.contains(where: \.isNumber)
+                        && $0.count <= 16))
             }
         }
         var publishedText = splitParts.first {
@@ -1891,6 +1901,9 @@ enum ITParse {
             publishedText = fallbackMetaText(in: r) {
                 $0.hasSuffix("前") && $0.count <= 12
             }
+        }
+        if viewText == nil {
+            Diagnostics.record("data", "視聴回数なし parts=" + splitParts.joined(separator: "|"))
         }
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない
@@ -3643,7 +3656,7 @@ extension InnerTubeData {
             "playlist/create", body: body,
             authenticated: true,
             diagName: "createPlaylist",
-            webAuthenticated: true) else { return false }
+            mwebAuthenticated: true) else { return false }
         if !Self.writeSucceeded(json) { return false }
         if ITParse.findText(in: json, key: "playlistId") == nil {
             Self.recordDiagLine(

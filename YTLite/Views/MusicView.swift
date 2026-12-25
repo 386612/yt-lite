@@ -5915,32 +5915,41 @@ private struct MusicBarProgress: View {
 /// 縦方向が勝ったドラッグは無視して下プルで閉じる側に任せる
 /// スキップボタン。二つの三角が進行方向へ流れ、端が
 /// 早く消えて内側から新しい三角が出てくる
-private struct SkipTrianglesView: View {
+struct SkipTrianglesView: View {
     var direction: CGFloat
     var trigger: Int
+    @AppStorage(Settings.skipAnimationKey)
+    private var skipAnimation = true
+    @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
+    @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.45
+    @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
+    @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
+    @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
+    @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
     @State private var phase: CGFloat = 0
 
     var body: some View {
         ZStack {
             // 端はその場で消え、内側が進み、新しい三角が
             // 内側から遅れて現れる
-            triangle(offset: -direction * 9,
-                     opacity: max(0, (phase - 0.45) / 0.55))
-            triangle(offset: -direction * 9
-                        + direction * 18 * phase,
+            triangle(offset: -direction * CGFloat(skipSpacing),
+                     opacity: max(0, (phase - CGFloat(skipDelay)) / max(0.05, 1 - CGFloat(skipDelay))))
+            triangle(offset: -direction * CGFloat(skipSpacing)
+                        + direction * CGFloat(skipSpacing * 2) * pow(max(0, (phase - CGFloat(skipMoveDelay)) / max(0.05, 1 - CGFloat(skipMoveDelay))), CGFloat(skipMoveSpeed)),
                      opacity: 1)
-            triangle(offset: direction * 9,
-                     opacity: 1 - min(phase * 8, 1))
+            triangle(offset: direction * CGFloat(skipSpacing),
+                     opacity: 1 - min(phase * CGFloat(skipEdgeFade), 1))
         }
         .frame(width: 56, height: 36)
         .onChange(of: trigger) {
+            guard skipAnimation else { return }
             phase = 0
-            withAnimation(.easeOut(duration: 0.45)) {
+            withAnimation(.easeOut(duration: skipDuration)) {
                 phase = 1
             }
             Task {
                 try? await Task.sleep(
-                    nanoseconds: 470_000_000)
+                    nanoseconds: UInt64((skipDuration + 0.02) * 1_000_000_000))
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { phase = 0 }
