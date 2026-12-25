@@ -2322,8 +2322,10 @@ struct PlayerView: View {
                 isFullscreenMode: isFullscreenMode,
                 showControls: showControls)
 
-            // プレミア待機画面（インラインのみ）
+            // プレミア待機画面（インラインのみ）。
+            // 背景のサムネイルが明るくても読めるよう暗幕を敷く
             if !isFullscreenMode, controller.isUpcoming {
+                Color.black.opacity(0.45)
                 VStack(spacing: 8) {
                     Image(systemName: "clock")
                         .font(.largeTitle)
@@ -2333,6 +2335,25 @@ struct PlayerView: View {
                         Text(verbatim: Lf("開始予定: %@", "\(date.formatted(date: .abbreviated, time: .shortened))"))
                             .font(.footnote)
                     }
+                }
+                .foregroundColor(.white)
+                .padding()
+            }
+
+            // メンバー限定で再生できない時の注意文。
+            // 埋め込み確認は出さないため、理由だけここに出す
+            if !isFullscreenMode,
+               let error = controller.errorMessage,
+               error.contains("メンバー")
+                || error.lowercased().contains("members") {
+                Color.black.opacity(0.45)
+                VStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .font(.largeTitle)
+                    Text(verbatim: L("メンバー限定動画です"))
+                        .font(.subheadline.bold())
+                    Text(verbatim: L("メンバー登録していないため再生できません"))
+                        .font(.footnote)
                 }
                 .foregroundColor(.white)
                 .padding()

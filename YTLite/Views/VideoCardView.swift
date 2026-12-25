@@ -252,6 +252,10 @@ struct VideoCardView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
+        if video.isUpcoming, let start = video.scheduledStartAt {
+            parts.append(Format.scheduledStartText(start))
+            return parts.joined(separator: "  ")
+        }
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: "  ")
@@ -359,6 +363,10 @@ struct VideoRowView: View {
 
     private var metaLine: String {
         var parts = [video.channelTitle]
+        if video.isUpcoming, let start = video.scheduledStartAt {
+            parts.append(Format.scheduledStartText(start))
+            return parts.joined(separator: "  ")
+        }
         if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
         if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
         return parts.joined(separator: "  ")

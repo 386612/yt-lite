@@ -1715,6 +1715,24 @@ enum ITParse {
         return found
     }
 
+    /// 配信・プレミア公開の開始予定時刻。
+    /// upcomingEventData.startTime（epoch秒）から取る
+    private static func scheduledStart(in node: Any?) -> Date? {
+        var found: Date?
+        walk(node) { d in
+            guard found == nil,
+                  let event = dict(d["upcomingEventData"]) else { return }
+            if let text = string(event["startTime"]),
+               let epoch = Double(text), epoch > 0 {
+                found = Date(timeIntervalSince1970: epoch)
+            } else if let epoch = event["startTime"] as? Double,
+                      epoch > 0 {
+                found = Date(timeIntervalSince1970: epoch)
+            }
+        }
+        return found
+    }
+
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
         // MWEB形式は title ではなく headline
@@ -1774,6 +1792,7 @@ enum ITParse {
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
             isUpcoming: isUpcoming(in: r),
+            scheduledStartAt: scheduledStart(in: r),
             watchedPercent: watchedPercent(in: r["thumbnailOverlays"]),
             // 再生リスト項目の削除用ID。直下に無い形式では
             // メニューの削除エンドポイント内から拾う
@@ -1884,6 +1903,7 @@ enum ITParse {
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
             isUpcoming: isUpcoming(in: r),
+            scheduledStartAt: scheduledStart(in: r),
             watchedPercent: watchedPercent(in: header)
         )
     }
@@ -1988,6 +2008,7 @@ enum ITParse {
             isLive: isLive,
             isMembersOnly: isMembersOnly(in: r),
             isUpcoming: isUpcoming(in: r),
+            scheduledStartAt: scheduledStart(in: r),
             watchedPercent: watchedPercent(in: r["contentImage"])
         )
     }

@@ -854,6 +854,8 @@ struct VideoItem: Identifiable, Hashable, Codable {
     var isMembersOnly: Bool = false
     /// 配信・プレミア公開予定（まだ再生できない）
     var isUpcoming: Bool = false
+    /// 配信・プレミア公開の開始予定時刻（取れた場合）
+    var scheduledStartAt: Date? = nil
     /// サーバー側の視聴進捗％（0〜100）。認証取得した一覧
     /// （履歴・登録・ホーム等）の応答にだけ入り、ゲスト取得では
     /// nil。正確な再生位置ではなく％のみ
@@ -872,6 +874,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
          descriptionText: String = "",
          isLive: Bool = false, isMembersOnly: Bool = false,
          isUpcoming: Bool = false,
+         scheduledStartAt: Date? = nil,
          watchedPercent: Int? = nil,
          playlistSetVideoID: String? = nil) {
         self.id = id
@@ -893,6 +896,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.isLive = isLive
         self.isMembersOnly = isMembersOnly
         self.isUpcoming = isUpcoming
+        self.scheduledStartAt = scheduledStartAt
         self.watchedPercent = watchedPercent
         self.playlistSetVideoID = playlistSetVideoID
     }

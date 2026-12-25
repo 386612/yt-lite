@@ -135,6 +135,22 @@ enum Format {
     private static let publishedRegex = try? NSRegularExpression(
         pattern: #"([0-9])\s+(秒|分|時間|日|週間|か月|ヶ月|年)前"#)
 
+    /// 配信・プレミア公開の開始予定表記。
+    /// 例:「今日 19:00 開始予定」「12月27日 19:00 開始予定」
+    static func scheduledStartText(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let time = date.formatted(date: .omitted, time: .shortened)
+        let day: String
+        if calendar.isDateInToday(date) {
+            day = L("今日")
+        } else if calendar.isDateInTomorrow(date) {
+            day = L("明日")
+        } else {
+            day = date.formatted(.dateTime.month().day())
+        }
+        return "\(day) \(time) " + L("開始予定")
+    }
+
     static func normalizePublishedText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
         if Settings.isEnglish {
