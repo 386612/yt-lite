@@ -89,8 +89,8 @@ struct SyncedLyricsView: View {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.08),
-                        .init(color: .black, location: 0.92),
+                        .init(color: .black, location: 0.10),
+                        .init(color: .black, location: 0.90),
                         .init(color: .clear, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom)

@@ -1303,11 +1303,16 @@ private struct MusicViewContent: View {
                         membraneResolution: membraneResolution,
                         membraneFPS: membraneFPS,
                         // 膜は展開しきって静止した時だけ挿入
-                        // されるので常時描画。棒は展開途中から
-                        // 描き、閉じている間は60fps描画を止める
+                        // されるので常時描画。ただしシート表示中は
+                        // 裏でMetal描画を続けても見えない分が
+                        // 無駄なので止める（棒は軽いので続ける）。
+                        // 棒は展開途中から描き、閉じている間は
+                        // 60fps描画を止める
                         isActive: waveformStyle == .membrane
                             ? nowPlayingExpandedSettled
                                 && nowPlayingProgress >= 0.999
+                                && !showWaveformSettings
+                                && !showQueue
                             : nowPlayingProgress > 0.55)
                         // アートワークを小さくした分、波形の
                         // 外側の広がりは従来と同程度に保つ
@@ -4400,10 +4405,11 @@ private struct MusicViewContent: View {
     /// 間も続けて、展開しきった時に最新値から再開
     /// できるようにする。
     /// ミニ表示（展開度0）・歌詞表示中・Musicを離れて
-    /// いる間は解析を止める
+    /// いる間は解析を止める。シート表示中は止めない
+    /// （FFTは軽く、閉じた瞬間から最新値で動くため。
+    /// 膜の描画だけシート中は止める）
     private var waveformAnalyzing: Bool {
         isPresented && !showLyrics && player.isPlaying
-            && !showWaveformSettings && !showQueue
             && (nowPlayingProgress > 0.55
                 || (waveformStyle == .membrane
                     && nowPlayingProgress > 0.01))
@@ -6503,20 +6509,39 @@ private struct MusicPlayerBackground: View {
         }
         .ignoresSafeArea()
         .onChange(of: trackID) { _, newID in
-            previousURL = shownURL
-            shownID = newID
-            shownURL = url
-            fadeIn = false
-            withAnimation(.easeInOut(duration: 0.6)) {
-                fadeIn = true
-            }
-            // フェード後は前曲レイヤーを外して
-            // ぼかし合成を1枚に戻す
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 700_000_000)
-                if shownID == newID {
-                    previousURL = nil
+            let newURL = url
+            // 新曲の画像がまだ無ければ前曲の背景を出したまま
+            // 取得を待つ。先にフェードすると透明な新レイヤーと
+            // 消えていく前レイヤーの間で後ろが透けて見える
+            if let newURL,
+               ImageCache.shared.cached(
+                   newURL, maxPixelSize: 256) == nil {
+                Task { @MainActor in
+                    _ = await ImageCache.shared.image(
+                        for: newURL, maxPixelSize: 256)
+                    guard trackID == newID else { return }
+                    startFade(to: newID, url: newURL)
                 }
+            } else {
+                startFade(to: newID, url: newURL)
+            }
+        }
+    }
+
+    private func startFade(to newID: String, url newURL: URL?) {
+        previousURL = shownURL
+        shownID = newID
+        shownURL = newURL
+        fadeIn = false
+        withAnimation(.easeInOut(duration: 0.6)) {
+            fadeIn = true
+        }
+        // フェード後は前曲レイヤーを外して
+        // ぼかし合成を1枚に戻す
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if shownID == newID {
+                previousURL = nil
             }
         }
     }
@@ -6525,6 +6550,11 @@ private struct MusicPlayerBackground: View {
         CachedImage(url: url, maxPixelSize: 256, fadesIn: false)
             .scaledToFill()
             .blur(radius: 40)
+            // ぼかしの端の透明部分で後ろが透けないよう
+            // 少し拡大して画面いっぱいに切り取る
+            .scaleEffect(1.1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
     }
 }
 
@@ -6552,6 +6582,17 @@ private struct LyricsLoadingSkeleton: View {
         }
         .padding(.horizontal, 28)
         .padding(.top, 36)
+        // 歌詞本体と同じ上下10%フェード
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .black, location: 0.10),
+                    .init(color: .black, location: 0.90),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
+        }
         .onAppear {
             withAnimation(.linear(duration: 1.2).repeatForever(autoreverses: false)) {
                 phase = 1
