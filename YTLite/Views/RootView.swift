@@ -1003,12 +1003,18 @@ struct RouteDestination: View {
 struct OpenFromThumbnail: ViewModifier {
     @ObservedObject var session: PlaybackSession
     /// 拡大進行度だけを購読する（セッション全体の再評価を避ける）
-    @ObservedObject var transition: PageTransitionState
+    @ObservedObject private var flags: PageTransitionFlagsState
+
+    init(session: PlaybackSession,
+         transition: PageTransitionState) {
+        _session = ObservedObject(wrappedValue: session)
+        _flags = ObservedObject(wrappedValue: transition.flags)
+    }
 
     func body(content: Content) -> some View {
-        if let frame = session.openSourceFrame, transition.openProgress < 1 {
+        if let frame = session.openSourceFrame, flags.openProgress < 1 {
             let screen = UIScreen.main.bounds
-            let progress = transition.openProgress
+            let progress = flags.openProgress
             // サムネイル幅＝ページ幅×倍率になる倍率から1へ
             let startScale = frame.width / screen.width
             let scale = startScale + (1 - startScale) * progress

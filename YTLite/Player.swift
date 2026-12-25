@@ -3311,23 +3311,79 @@ enum OrientationController {
     }
 }
 
-/// ミニプレーヤー遷移の進行度だけを持つ状態。
-/// 以前はPlaybackSessionの@Publishedだったため、指追従ドラッグで
-/// 進行度が変わるたびにセッション購読者全員（RootView＝タブ全体・
-/// ホームのカード群・Music画面・動画ページ下部コンテンツまで）が
-/// 再評価され、遷移が重く感じられていた。進行度は遷移に直接
-/// 関わるビュー（プレーヤー・ページのフェード・ミニプレーヤー）
-/// だけが購読する形に分離する
+/// 最小化ドラッグの進行度だけを持つ状態。指追従中は毎フレーム
+/// 変わるため、これを購読するのは外枠の変換（拡大率・位置・角丸）と
+/// ページのフェードだけに限る。プレーヤー本体やミニプレーヤーが
+/// 購読すると、ドラッグのたびにコントロールやボタンまで再評価される
 @MainActor
-final class PageTransitionState: ObservableObject {
-    /// 最小化ドラッグの進行度 0=動画ページ 1=ミニプレーヤー（指追従遷移用）。
-    /// 最小化・拡大遷移もこの値の補間だけで駆動し、枠と映像を一体で運ぶ
-    @Published var pageDragProgress: CGFloat = 0
+final class PageDragProgressState: ObservableObject {
+    /// 0=動画ページ 1=ミニプレーヤー。最小化・拡大遷移も
+    /// この値の補間だけで駆動し、枠と映像を一体で運ぶ
+    @Published var value: CGFloat = 0
+}
+
+/// ミニプレーヤーのスナップ位置だけを持つ状態。ミニプレーヤーと
+/// 遷移の外枠だけが購読する（進行度の変化では再評価されない）
+@MainActor
+final class MiniOffsetState: ObservableObject {
+    /// 右下基準オフセット。遷移の着地／起点を実位置に合わせる
+    @Published var value: CGSize = .zero
+}
+
+/// 遷移まわりで変化がまれな状態。プレーヤー本体はこちらだけを
+/// 購読し、進行度の毎フレーム変化では再評価されない
+@MainActor
+final class PageTransitionFlagsState: ObservableObject {
     /// サムネイル起点の拡大遷移の進行度 0=サムネ位置 1=動画ページ
     @Published var openProgress: CGFloat = 1
-    /// ミニプレーヤーのスナップ位置（右下基準オフセット）。
-    /// 遷移の着地／起点を実位置に合わせるため保持する
-    @Published var miniBaseOffset: CGSize = .zero
+    /// ミニプレーヤーから拡大中か。進行度は開始時点で0（最終値）に
+    /// なるため、進行度だけでは遷移中かどうか分からない。拡大中は
+    /// 映像の描画倍率を1倍に保ち、弾幕も出さない（開始時点で
+    /// 3倍へ戻ると遷移の間ずっと高解像度で描くことになる）
+    @Published var isExpandingFromMini = false
+    /// 拡大中、下部コンテンツの復帰を後半まで遅らせるか。
+    /// 開始時点で関連動画一覧まで戻すと、拡大アニメーションと
+    /// 一覧の生成・描画が重なる
+    @Published var lowerContentDeferred = false
+    /// 指で下へ引っ張っている最中か。進行度の代わりにこちらで
+    /// 弾幕・描画倍率・タップ可否を切り替える（切り替わりは
+    /// ドラッグ開始／終了の2回だけなので再評価もその分だけ）
+    @Published var dragActive = false
+}
+
+/// ミニプレーヤー遷移の状態の束。購読範囲を絞るため、進行度・
+/// ミニ位置・フラグを別オブジェクトに分け、読み書きは従来通り
+/// ここのプロパティ経由でできるようにする
+@MainActor
+final class PageTransitionState {
+    let drag = PageDragProgressState()
+    let miniOffset = MiniOffsetState()
+    let flags = PageTransitionFlagsState()
+
+    var pageDragProgress: CGFloat {
+        get { drag.value }
+        set { drag.value = newValue }
+    }
+    var openProgress: CGFloat {
+        get { flags.openProgress }
+        set { flags.openProgress = newValue }
+    }
+    var miniBaseOffset: CGSize {
+        get { miniOffset.value }
+        set { miniOffset.value = newValue }
+    }
+    var isExpandingFromMini: Bool {
+        get { flags.isExpandingFromMini }
+        set { flags.isExpandingFromMini = newValue }
+    }
+    var lowerContentDeferred: Bool {
+        get { flags.lowerContentDeferred }
+        set { flags.lowerContentDeferred = newValue }
+    }
+    var dragActive: Bool {
+        get { flags.dragActive }
+        set { flags.dragActive = newValue }
+    }
 }
 
 /// 全画面回転・上下プル・その他の動画欄の指追従量。

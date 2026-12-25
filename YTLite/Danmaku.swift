@@ -75,14 +75,29 @@ final class LiveChatHub {
         return id
     }
 
+    func reset(initialToken: String) {
+        sessions[initialToken]?.task?.cancel()
+        sessions.removeValue(forKey: initialToken)
+    }
+
     func unsubscribe(initialToken: String, id: UUID) {
         guard let session = sessions[initialToken],
               session.subscribers.removeValue(forKey: id) != nil
         else { return }
         session.deliveredFirst.remove(id)
         if session.subscribers.isEmpty {
-            session.task?.cancel()
-            sessions.removeValue(forKey: initialToken)
+            // 開閉でトークンが古くなって再開できないため、
+            // 10分間は取得を続けて保持する
+            Task { [weak self, weak session] in
+                try? await Task.sleep(
+                    nanoseconds: 600_000_000_000)
+                guard let self, let session,
+                      session.subscribers.isEmpty,
+                      self.sessions[initialToken] === session
+                else { return }
+                session.task?.cancel()
+                self.sessions.removeValue(forKey: initialToken)
+            }
         }
     }
 
@@ -134,9 +149,13 @@ final class LiveChatHub {
             // 下限は暴走防止の0.5秒だけ
             let custom = UserDefaults.standard.double(
                 forKey: Settings.liveChatIntervalKey)
-            let waitMs = custom > 0
+            var waitMs = custom > 0
                 ? Int(custom * 1000)
                 : min(max(result.timeoutMs, 500), 15000)
+            // 誰も見ていない間は最短5秒に落とす
+            if session.subscribers.isEmpty {
+                waitMs = max(waitMs, 5000)
+            }
             try? await Task.sleep(
                 nanoseconds: UInt64(waitMs) * 1_000_000)
         }

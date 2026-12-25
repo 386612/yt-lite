@@ -94,6 +94,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published private(set) var miniClosing = false
     private var minimizeTask: Task<Void, Never>? = nil
     private var closeTask: Task<Void, Never>? = nil
+    /// ミニからの拡大で遅らせた復帰（下部コンテンツ・描画倍率・
+    /// 弾幕）を段階的に戻すタスク。最小化や別の動画を開いたら止める
+    private var expandTask: Task<Void, Never>? = nil
     /// サムネイル起点の拡大遷移の進行度（実体はtransition側）
     var openProgress: CGFloat {
         get { transition.openProgress }
@@ -377,6 +380,15 @@ final class PlaybackSession: NSObject, ObservableObject,
             force: force)
     }
 
+    /// ミニからの拡大で遅らせた復帰を取り消して通常状態へ戻す
+    private func cancelExpandDeferral() {
+        expandTask?.cancel()
+        expandTask = nil
+        transition.isExpandingFromMini = false
+        transition.lowerContentDeferred = false
+        transition.dragActive = false
+    }
+
     /// fromMini=true はミニプレーヤーのタップ拡大（進行度補間）。
     /// それ以外はカードのサムネイル位置から拡大する（公式方式）。
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
@@ -420,6 +432,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        cancelExpandDeferral()
         if fromMini, !wasPresented {
             // ミニプレーヤーの実位置・実サイズに重なった姿（進行度1）で
             // 挿入してから0へ進め、枠と映像一体で拡大する。
@@ -427,6 +440,11 @@ final class PlaybackSession: NSObject, ObservableObject,
             openSourceFrame = nil
             openProgress = 1
             pageDragProgress = 1
+            // 拡大中は描画倍率1倍のままにし、弾幕と下部コンテンツの
+            // 復帰を遅らせる。進行度は開始時点で0（最終値）になるため、
+            // 進行度判定だけでは開始と同時に全部戻ってしまう
+            transition.isExpandingFromMini = true
+            transition.lowerContentDeferred = true
             // 挿入時のopacity遷移を無効化（進行度補間だけで見せる。
             // フェードが混ざると動画ページが一瞬浮いて見える）
             var transaction = Transaction()
@@ -436,8 +454,27 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id else { return }
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
                     self.pageDragProgress = 0
+                }
+            }
+            // 遅らせた復帰を段階的に戻す。下部コンテンツは後半で
+            // フェードインさせ、描画倍率と弾幕は拡大がほぼ終わって
+            // から戻す（途中で戻すと遷移の重さがそのまま残る）
+            expandTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard let self, !Task.isCancelled,
+                      self.presentedVideo?.id == video.id,
+                      !self.isMinimizing else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    self.transition.lowerContentDeferred = false
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled,
+                      self.presentedVideo?.id == video.id,
+                      !self.isMinimizing else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    self.transition.isExpandingFromMini = false
                 }
             }
             // 拡大アニメーションが途中で止まると下部一覧だけ
@@ -466,7 +503,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             presentedVideo = video
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id else { return }
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
                     self.openProgress = 1
                 }
             }
@@ -488,7 +525,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             pageDragProgress = 0
             openSourceFrame = nil
             openProgress = 1
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
                 presentedVideo = video
             }
         }
@@ -502,6 +539,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        cancelExpandDeferral()
         pageDragProgress = 0
         isMusicTrack = false
         // Music再生で切ったSponsorBlockを通常動画では戻す
@@ -512,7 +550,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 同じく再生開始する
         player.loadFile(url: fileURL, videoID: video.id,
                         autoplay: true)
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+        withAnimation(.spring(response: 0.6, dampingFraction: 0.88)) {
             presentedVideo = video
         }
     }
@@ -532,13 +570,14 @@ final class PlaybackSession: NSObject, ObservableObject,
         guard presentedVideo != nil, !isMinimizing else { return }
         closeTask?.cancel()
         miniClosing = false
+        cancelExpandDeferral()
         isMinimizing = true
         miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
         // damping 1.0: 行き過ぎると着地位置より下（タブバー）へ
         // 侵入してから上へ戻る動きになるため、過減衰で止める
-        withAnimation(.spring(response: 0.34, dampingFraction: 1.0)) {
+        withAnimation(.spring(response: 0.6, dampingFraction: 1.0)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
@@ -553,7 +592,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             // 上に残っていたため、最終位置のミニが手前に現れた
             // 瞬間に下へガタッと跳んで見えていた。残り移動が
             // 1〜2pt以下になる440msまで待ってから重ねる
-            try? await Task.sleep(nanoseconds: 440_000_000)
+            try? await Task.sleep(nanoseconds: 700_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
             var revealTransaction = Transaction()
             revealTransaction.animation = nil
@@ -594,6 +633,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        cancelExpandDeferral()
         // ミニプレーヤー表示中はフェードアウトしてから取り除く。
         // currentVideoを即nilにすると階層から外れて
         // アニメーションの余地が無く、いきなり消えて見えていた。
@@ -623,6 +663,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// フェード中にミニプレーヤーが定位置へ跳ばないようにする）
     private func finishClose() {
         closeTask?.cancel()
+        cancelExpandDeferral()
         presentedVideo = nil
         currentVideo = nil
         isMusicTrack = false
@@ -1003,6 +1044,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             completionHandler: @escaping (Bool) -> Void) {
         Task { @MainActor in
             if restorePresentedOnPiPStop, let video = currentVideo {
+                cancelExpandDeferral()
                 pageDragProgress = 0
                 presentedVideo = video
             }
@@ -1750,11 +1792,181 @@ struct CaptionOverlayView: View {
 /// ビュー／AVPlayerLayerのまま枠を画面いっぱいへ広げる。
 /// コントロール配置と縦ドラッグの意味だけモードで切り替えるため、
 /// 回転でレイヤーが張り替わらず映像が途切れない
+/// 指追従遷移の外枠変換。進行度とミニ位置だけを購読し、
+/// 角丸・縁取り・拡大率・位置を付ける。プレーヤー本体が
+/// 進行度を購読しないための切り分けで、ドラッグ中は
+/// このモディファイアだけが毎フレーム再評価される
+private struct MiniTransitionTransformModifier: ViewModifier {
+    @ObservedObject var drag: PageDragProgressState
+    @ObservedObject var miniOffset: MiniOffsetState
+    var fullscreenPull: CGFloat
+    var isScrubbing: Bool
+    var isFullscreenMode: Bool
+    var miniRestingFrame: CGRect
+    var safeTop: CGFloat
+    var safeBottom: CGFloat
+    var showMiniButtons: Bool
+    var isPlaying: Bool
+
+    /// ミニプレーヤーの寸法（幅240の16:9）
+    private var miniSize: CGSize {
+        CGSize(width: 240, height: 240 * 9.0 / 16.0)
+    }
+    /// 遷移進行度（スプリングの行き過ぎで1を超えても
+    /// 着地位置より下＝タブバーへ侵入しないよう丸める）
+    private var progress: CGFloat {
+        min(max(drag.value, 0), 1)
+    }
+    private var scale: CGFloat {
+        // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
+        // 上プル（全画面）では下端固定で拡大する（公式方式：
+        // 下は変えずに上と左右に大きくなる）。倍率はRootViewの
+        // 全画面オーバーレイ開始倍率と揃え、切り替えで跳ばない
+        if progress > 0 {
+            let screenW = UIScreen.main.bounds.width
+            let target = miniSize.width / screenW
+            return CGFloat(1.0) - progress * (1.0 - target)
+        }
+        return 1.0 + fullscreenPull * 0.27
+    }
+    /// 進行度1でプレーヤーがミニプレーヤーの位置（右下・タブバー上）に
+    /// 正確に重なるオフセット。途中で隠れたり、着地で跳んだりしない
+    private var offsetX: CGFloat {
+        let screenW = UIScreen.main.bounds.width
+        // 実測した定位置を優先（計算値だとタブバー高さ分ずれる）
+        let restingCenterX = miniRestingFrame.width > 0
+            ? miniRestingFrame.midX
+            : screenW - 10 - miniSize.width / 2
+        let miniCenterX = restingCenterX + miniOffset.value.width
+        return progress * (miniCenterX - screenW / 2)
+    }
+    private var offsetY: CGFloat {
+        let screen = UIScreen.main.bounds
+        // scaleEffect(anchor:.top)なので上端基準。定位置は
+        // RootViewの実測フレームを使う（計算値の58pt固定だと
+        // 自前タブバー分だけ着地が下へずれ、タブバーに侵入して
+        // 差し替えで上へ戻っていた）
+        let restingTop = miniRestingFrame.height > 0
+            ? miniRestingFrame.minY
+            : screen.height - safeBottom - 58 - miniSize.height
+        let miniTop = restingTop + miniOffset.value.height
+        // 上プル拡大は下端固定のscaleEffectで上端が上がるため、
+        // オフセットでは動かさない（下端が定位置からずれない）
+        return progress * (miniTop - safeTop)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            // clipShapeは必ずscale/offsetより前に付ける：後ろに付けると
+            // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に
+            // 固定され、下がったプレーヤーが枠の外で切り取られて、
+            // フェード中のコンテンツに隠れたように見えていた
+            // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）。
+            // クリップは縮小前の座標系なので、倍率で割って見た目の
+            // 角丸が進行度×12になるようにする（割らないと着地時点で
+            // 見た目約7ptからミニの12ptへ急に丸くなっていた）
+            // 縦画面のシーク中は、枠下端に固定したバーのつまみ下半分
+            // （4.5pt）が枠からはみ出すため、クリップ範囲だけを
+            // 広げてつまみ全体を見せる（バー自体は動かさない）
+            .clipShape(RoundedRectangle(
+                cornerRadius: progress * 12 / max(scale, 0.01))
+                .inset(by: isScrubbing && !isFullscreenMode ? -4.5 : 0))
+            // ミニプレーヤーの白い縁取りも進行度で育てて繋げる
+            // （差し替えの瞬間に縁取りが急に現れないようにする。
+            // 線幅は縮小前の座標系なので倍率で割る）
+            .overlay {
+                RoundedRectangle(
+                    cornerRadius: progress * 12 / max(scale, 0.01))
+                    .stroke(Color.white.opacity(0.18 * Double(progress)),
+                            lineWidth: 1 / max(scale, 0.01))
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                // 最小化遷移の後半からミニプレーヤーのボタン
+                // （再生／閉じる）を先に出す。差し替え完了まで待つと、
+                // 着地してからボタンが遅れて現れて切り替わりが
+                // 遅く感じられるため。プレーヤー自体が縮小中なので、
+                // ボタンは逆倍率で等倍に戻し、差し替え先の
+                // ミニプレーヤーと大きさ・位置を一致させる。
+                // ミニプレーヤーを重ねて表示した後（miniRevealed）は
+                // こちらを消す。残すとミニ側ボタンと二重に重なって
+                // 背景が濃くなり、動画ページ除去で戻る分だけ
+                // 灰色が一瞬変わって見えていた
+                if showMiniButtons {
+                    let appear = min(max(
+                        (drag.value - 0.45) / 0.3, 0), 1)
+                    // 背景は着地先のミニ側ボタンと全く同じガラス円に
+                    // する。以前は遷移中だけ半透明黒円（負荷対策）
+                    // だったが、差し替えの瞬間に背景の灰色が変わって
+                    // 見えていた。ガラスになるのは遷移後半の短時間
+                    // だけで、着地後は従来通りミニ側のガラスが残る
+                    HStack {
+                        Image(systemName: isPlaying
+                              ? "pause.fill" : "play.fill")
+                            .font(.footnote)
+                            .foregroundColor(.white)
+                            .frame(width: 30, height: 30)
+                            .ytFrostedCircle()
+                            .scaleEffect(1 / scale, anchor: .topLeading)
+                        Spacer()
+                        Image(systemName: "xmark")
+                            .font(.footnote.bold())
+                            .foregroundColor(.white)
+                            .frame(width: 30, height: 30)
+                            .ytFrostedCircle()
+                            .scaleEffect(1 / scale, anchor: .topTrailing)
+                    }
+                    .padding(6 / scale)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .top)
+                    .opacity(Double(appear))
+                    .allowsHitTesting(false)
+                }
+            }
+            // 縁の影は付けない（凌指示）。影生成の負荷も無くなる
+            // 最小化は上端基準で縮小、上プル拡大は下端基準
+            // （下は変えずに上と左右が大きくなる、公式方式）
+            .scaleEffect(scale,
+                         anchor: progress > 0 ? .top : .bottom)
+            .offset(x: offsetX, y: offsetY)
+    }
+}
+
+/// プル中のインラインオーバーレイのフェード。進行度だけを購読し、
+/// 本体（コントロール群）の再評価なしに不透明度と判定だけを変える。
+/// シークバーは下プルでは残すため、そちらは判定だけに使う
+private struct InlinePullFadeModifier: ViewModifier {
+    @ObservedObject var drag: PageDragProgressState
+    var fullscreenPull: CGFloat
+    var fadesContent: Bool = true
+
+    private var pullOpacity: Double {
+        // 進行度を指の移動量（pt）に戻して上下プルで揃える。
+        // 上プルの判定距離10ptは含めない：含めるとプルしていない
+        // 時でも移動量10pt扱いになり、不透明度が0.75に張り付いて
+        // ボタンの判定まで無効になっていた
+        let upPullPoints = fullscreenPull > 0
+            ? -log(max(1 - fullscreenPull, 0.001)) * 95 : 0
+        let pullPoints = max(drag.value * 460, upPullPoints)
+        return Double(max(0, 1 - pullPoints / 40))
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(fadesContent ? pullOpacity : 1)
+            .allowsHitTesting(pullOpacity >= 1)
+    }
+}
+
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
-    /// ミニプレーヤー遷移の進行度（セッション全体ではなく
-    /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
-    @ObservedObject var transition: PageTransitionState
+    /// ミニプレーヤー遷移の状態。進行度そのものは購読しない
+    /// （毎フレーム変わるため、購読するとドラッグのたびに
+    /// コントロールまで再評価される）。進行度は外枠の変換
+    /// モディファイアだけが購読し、本体は変化がまれな
+    /// フラグ側だけを購読する
+    let transition: PageTransitionState
+    @ObservedObject private var transitionFlags: PageTransitionFlagsState
     /// 全画面プル・その他の動画欄の指追従量（セッション全体ではなく
     /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
     @ObservedObject var fullscreenTransition: FullscreenTransitionState
@@ -1763,6 +1975,23 @@ struct PlayerView: View {
     /// インターフェース自体が横向きか（全画面コントロールの
     /// セーフエリア回避に使う）
     var interfaceLandscape: Bool = false
+
+    init(controller: PlayerController,
+         transition: PageTransitionState,
+         fullscreenTransition: FullscreenTransitionState,
+         onMinimize: (() -> Void)? = nil,
+         danmakuEnabled: Binding<Bool>? = nil,
+         interfaceLandscape: Bool = false) {
+        _controller = ObservedObject(wrappedValue: controller)
+        self.transition = transition
+        _transitionFlags = ObservedObject(
+            wrappedValue: transition.flags)
+        _fullscreenTransition = ObservedObject(
+            wrappedValue: fullscreenTransition)
+        self.onMinimize = onMinimize
+        self.danmakuEnabled = danmakuEnabled
+        self.interfaceLandscape = interfaceLandscape
+    }
 
     // 再生開始時はコントロールを出さない（公式方式。タップで表示）
     @State private var showControls = false
@@ -1901,12 +2130,14 @@ struct PlayerView: View {
             // 回転ではレイヤーを張り替えないため、遷移用の
             // 静止画・サムネイルの繋ぎは不要
             if !controller.playbackStarted
-                || transition.openProgress < 1,
+                || transitionFlags.openProgress < 1,
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
             PlayerLayerView(player: controller.player, zoomed: zoomed,
-                            reducedRenderScale: dragProgress > 0) { layer in
+                            reducedRenderScale: transitionFlags.dragActive
+                                || transitionFlags.isExpandingFromMini
+                                || session.isMinimizing) { layer in
                 playerLayer = layer
                 session.registerPiPLayer(layer)
             }
@@ -1922,7 +2153,7 @@ struct PlayerView: View {
                 controlsVisible: showControls,
                 tapsEnabled: session.presentedVideo != nil
                     && !session.isMinimizing
-                    && transition.pageDragProgress == 0,
+                    && !transitionFlags.dragActive,
                 onShowControls: { setControls(true) },
                 onHideControls: { setControls(false) },
                 onVerticalDragChanged: { rawHeight in
@@ -1937,13 +2168,21 @@ struct PlayerView: View {
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
                         fullscreenPull = 0
+                        if !transition.dragActive {
+                            transition.dragActive = true
+                        }
                         transition.pageDragProgress = min(height / 460, 1)
                     } else {
                         // 上プル: 全画面へ。本家は下端を変えずに
                         // 上と左右へサイズが大きくなる（下端固定で拡大）。
                         // 全画面側も開始位置・大きさを合わせて繋ぐため、
                         // 切り替え瞬間に一回小さく見えない
-                        transition.pageDragProgress = 0
+                        if transition.dragActive {
+                            transition.dragActive = false
+                        }
+                        if transition.pageDragProgress != 0 {
+                            transition.pageDragProgress = 0
+                        }
                         // 線形＋上限で硬く止まる形だと拡大が硬く感じるため、
                         // 判定距離10pt分を引いて0から始め、引くほど
                         // 緩やかになる指数カーブ（ゴムバンド）にする。
@@ -1956,6 +2195,9 @@ struct PlayerView: View {
                     if isFullscreenMode {
                         fullscreenDragEnded(rawHeight, rawPredicted)
                         return
+                    }
+                    if transition.dragActive {
+                        transition.dragActive = false
                     }
                     // 判定も方向固定後の実効量で行う（原点まで
                     // 戻して離せばキャンセルになる）。予測量も
@@ -2019,7 +2261,9 @@ struct PlayerView: View {
             .padding(.bottom, showControls
                      ? (isFullscreenMode ? 56 : 54) : 0)
 
-            if session.danmakuOn, dragProgress == 0 {
+            if session.danmakuOn, !transitionFlags.dragActive,
+               !transitionFlags.isExpandingFromMini,
+               !session.isMinimizing {
                 DanmakuOverlayView(danmaku: session.danmaku,
                                    player: controller,
                                    clock: controller.clock)
@@ -2239,46 +2483,6 @@ struct PlayerView: View {
                 }
             }
 
-            // 最小化遷移の後半からミニプレーヤーのボタン（再生／閉じる）を
-            // 先に出す。差し替え完了まで待つと、着地してからボタンが
-            // 遅れて現れて切り替わりが遅く感じられるため。
-            // プレーヤー自体が縮小中なので、ボタンは逆倍率で等倍に戻し、
-            // 差し替え先のミニプレーヤーと大きさ・位置を一致させる
-            // ミニプレーヤーを重ねて表示した後（miniRevealed）は
-            // こちらを消す。残すとミニ側ボタンと二重に重なって
-            // 背景が濃くなり、動画ページ除去で戻る分だけ
-            // 灰色が一瞬変わって見えていた
-            if !isFullscreenMode, session.isMinimizing,
-               !session.miniRevealed {
-                let appear = min(max(
-                    (transition.pageDragProgress - 0.45) / 0.3, 0), 1)
-                // 背景は着地先のミニ側ボタンと全く同じガラス円にする。
-                // 以前は遷移中だけ半透明黒円（負荷対策）だったが、
-                // 差し替えの瞬間に背景の灰色が変わって見えていた。
-                // ガラスになるのは遷移後半の短時間だけで、着地後は
-                // 従来通りミニ側のガラスが残る
-                HStack {
-                    Image(systemName: controller.isPlaying
-                          ? "pause.fill" : "play.fill")
-                        .font(.footnote)
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
-                        .ytFrostedCircle()
-                        .scaleEffect(1 / playerScale, anchor: .topLeading)
-                    Spacer()
-                    Image(systemName: "xmark")
-                        .font(.footnote.bold())
-                        .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
-                        .ytFrostedCircle()
-                        .scaleEffect(1 / playerScale, anchor: .topTrailing)
-                }
-                .padding(6 / playerScale)
-                .frame(maxWidth: .infinity, maxHeight: .infinity,
-                       alignment: .top)
-                .opacity(Double(appear))
-                .allowsHitTesting(false)
-            }
         }
         // 枠の大きさは親が決める（インライン16:9／全画面は全面）。
         // 同じビューのまま枠だけ広げるため回転で跳ばない
@@ -2291,38 +2495,22 @@ struct PlayerView: View {
         // 最小化ドラッグ自体は途中で切れない
         .allowsHitTesting(session.presentedVideo != nil
                           && !session.isMinimizing)
-        // 指追従遷移: 下ドラッグで縮小して下がり、上プルでは
-        // 下端固定で上と左右へ拡大する（公式方式）。
-        // clipShapeは必ずscale/offsetより前に付ける：後ろに付けると
-        // クリップ範囲が移動前のレイアウト枠（画面上部の16:9）に固定され、
-        // 下がったプレーヤーが枠の外で切り取られて、フェード中の
-        // コンテンツに隠れたように見えていた
-        // 角丸はミニプレーヤーの12に一致させる（着地で枠が跳ばない）。
-        // クリップは縮小前の座標系なので、倍率で割って見た目の
-        // 角丸が進行度×12になるようにする（割らないと着地時点で
-        // 見た目約7ptからミニの12ptへ急に丸くなっていた）
-        // 縦画面のシーク中は、枠下端に固定したバーのつまみ下半分
-        // （4.5pt）が枠からはみ出すため、クリップ範囲だけを
-        // 広げてつまみ全体を見せる（バー自体は動かさない）
-        .clipShape(RoundedRectangle(
-            cornerRadius: dragProgress * 12 / max(playerScale, 0.01))
-            .inset(by: isScrubbing && !isFullscreenMode ? -4.5 : 0))
-        // ミニプレーヤーの白い縁取りも進行度で育てて繋げる
-        // （差し替えの瞬間に縁取りが急に現れないようにする。
-        // 線幅は縮小前の座標系なので倍率で割る）
-        .overlay {
-            RoundedRectangle(
-                cornerRadius: dragProgress * 12 / max(playerScale, 0.01))
-                .stroke(Color.white.opacity(0.18 * Double(dragProgress)),
-                        lineWidth: 1 / max(playerScale, 0.01))
-                .allowsHitTesting(false)
-        }
-        // 縁の影は付けない（凌指示）。影生成の負荷も無くなる
-        // 最小化は上端基準で縮小、上プル拡大は下端基準
-        // （下は変えずに上と左右が大きくなる、公式方式）
-        .scaleEffect(playerScale,
-                     anchor: dragProgress > 0 ? .top : .bottom)
-        .offset(x: playerOffsetX, y: playerOffsetY)
+        // 指追従遷移の変換（角丸・縁取り・拡大率・位置と、最小化
+        // 後半のミニボタン）は進行度を購読する外枠モディファイアに
+        // 任せる。本体が進行度を購読すると、ドラッグのたびに
+        // コントロールまで再評価されるため
+        .modifier(MiniTransitionTransformModifier(
+            drag: transition.drag,
+            miniOffset: transition.miniOffset,
+            fullscreenPull: fullscreenPull,
+            isScrubbing: isScrubbing,
+            isFullscreenMode: isFullscreenMode,
+            miniRestingFrame: session.miniRestingFrame,
+            safeTop: windowSafeInsets.top,
+            safeBottom: windowSafeInsets.bottom,
+            showMiniButtons: !isFullscreenMode
+                && session.isMinimizing && !session.miniRevealed,
+            isPlaying: controller.isPlaying))
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
         // responseが長いと拡大が指から遅れて硬く感じる
         .animation(.interactiveSpring(response: 0.07,
@@ -2457,57 +2645,6 @@ struct PlayerView: View {
         .transition(.opacity)
     }
 
-    /// ミニプレーヤーの寸法（幅240の16:9。プログレス線は映像下端内側）
-    private var miniSize: CGSize { CGSize(width: 240, height: 240 * 9.0 / 16.0) }
-
-    /// 遷移進行度（スプリングの行き過ぎで1を超えても
-    /// 着地位置より下＝タブバーへ侵入しないよう丸める）
-    private var dragProgress: CGFloat {
-        min(max(transition.pageDragProgress, 0), 1)
-    }
-
-    private var playerScale: CGFloat {
-        // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
-        // 上プル（全画面）では下端固定で拡大する（公式方式：
-        // 下は変えずに上と左右に大きくなる）。倍率はRootViewの
-        // 全画面オーバーレイ開始倍率と揃え、切り替えで跳ばない
-        if dragProgress > 0 {
-            let screenW = UIScreen.main.bounds.width
-            let target = miniSize.width / screenW
-            return CGFloat(1.0) - dragProgress * (1.0 - target)
-        }
-        return 1.0 + fullscreenPull * 0.27
-    }
-
-    /// 進行度1でプレーヤーがミニプレーヤーの位置（右下・タブバー上）に
-    /// 正確に重なるオフセット。途中で隠れたり、着地で跳んだりしない。
-    private var playerOffsetX: CGFloat {
-        let screenW = UIScreen.main.bounds.width
-        // 実測した定位置を優先（計算値だとタブバー高さ分ずれる）
-        let restingCenterX = session.miniRestingFrame.width > 0
-            ? session.miniRestingFrame.midX
-            : screenW - 10 - miniSize.width / 2
-        let miniCenterX = restingCenterX + transition.miniBaseOffset.width
-        return dragProgress * (miniCenterX - screenW / 2)
-    }
-
-    private var playerOffsetY: CGFloat {
-        let screen = UIScreen.main.bounds
-        let safe = windowSafeInsets
-        // scaleEffect(anchor:.top)なので上端基準。定位置は
-        // RootViewの実測フレームを使う（計算値の58pt固定だと
-        // 自前タブバー分だけ着地が下へずれ、タブバーに侵入して
-        // 差し替えで上へ戻っていた）
-        let restingTop = session.miniRestingFrame.height > 0
-            ? session.miniRestingFrame.minY
-            : screen.height - safe.bottom - 58 - miniSize.height
-        let miniTop = restingTop + transition.miniBaseOffset.height
-        let startTop = safe.top
-        // 上プル拡大は下端固定のscaleEffectで上端が上がるため、
-        // オフセットでは動かさない（下端が定位置からずれない）
-        return dragProgress * (miniTop - startTop)
-    }
-
     private func setControls(_ visible: Bool) {
         // 表示は速く（タップ即時）、非表示は少し緩やかに（公式方式。
         // 横全画面の表示は従来通り少しだけ緩やかにする）
@@ -2547,22 +2684,6 @@ struct PlayerView: View {
         }
     }
 
-    /// プル中のオーバーレイ（シークバー以外）不透明度。
-    /// プルし始めたらフェードで消え、キャンセルで戻ったら
-    /// 再び出す（進行度から求めるので戻りアニメーションにも
-    /// そのまま追従する）
-    private var inlineOverlayPullOpacity: Double {
-        // 進行度を指の移動量（pt）に戻して上下プルで揃える。
-        // 上プルの判定距離10ptは含めない：含めるとプルしていない
-        // 時でも移動量10pt扱いになり、不透明度が0.75に張り付いて
-        // ボタンの判定まで無効になっていた
-        let upPullPoints = fullscreenPull > 0
-            ? -log(max(1 - fullscreenPull, 0.001)) * 95 : 0
-        let pullPoints = max(transition.pageDragProgress * 460,
-                             upPullPoints)
-        return Double(max(0, 1 - pullPoints / 40))
-    }
-
     /// 上プル拡大中のシークバー不透明度。拡大に追従して
     /// 横に伸びて見えないよう、他のオーバーレイと同じく
     /// プル量に応じてフェードで消す（下プル最小化では残す）
@@ -2577,17 +2698,21 @@ struct PlayerView: View {
     /// シークバーだけ下端基準で逆倍率を掛け、元の枠下端の
     /// 位置・大きさに留めたままフェードさせる
     private var seekBarCounterScale: CGFloat {
-        fullscreenPull > 0 ? 1 / playerScale : 1
+        // 上プル中は進行度0で倍率1+プル量×0.27（外枠変換と同式）
+        fullscreenPull > 0 ? 1 / (1.0 + fullscreenPull * 0.27) : 1
     }
 
-    /// シークバー以外のオーバーレイ不透明度。表示/非表示の
-    /// フェードに加え、プル中もフェードで消える
+    /// シークバー以外のオーバーレイ不透明度（表示/非表示分）。
+    /// プル中のフェードはInlinePullFadeModifierが重ねる
     private var inlineControlsOpacity: Double {
-        showControls ? inlineOverlayPullOpacity : 0
+        showControls ? 1 : 0
     }
 
     private var inlineControlsOverlay: some View {
         ZStack {
+          // シークバー以外はプル中フェードを外枠モディファイアに任せる
+          // （本体が進行度を購読しないため）
+          ZStack {
             // 背景はタップを通す（下のジェスチャーレイヤーが受ける）
             Color.black.opacity(0.3)
                 .opacity(inlineControlsOpacity)
@@ -2603,8 +2728,7 @@ struct PlayerView: View {
                 scheduleControlsHide()
             }
             .opacity(inlineControlsOpacity)
-            .allowsHitTesting(showControls
-                              && inlineOverlayPullOpacity >= 1)
+            .allowsHitTesting(showControls)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -2668,7 +2792,11 @@ struct PlayerView: View {
                 Color.clear.frame(height: 18)
             }
             .opacity(inlineControlsOpacity)
-            .allowsHitTesting(showControls && inlineOverlayPullOpacity >= 1)
+            .allowsHitTesting(showControls)
+          }
+          .modifier(InlinePullFadeModifier(
+              drag: transition.drag,
+              fullscreenPull: fullscreenPull))
 
             // 常駐シークバー：表示/非表示では消えないが、上プル
             // 拡大中は拡大についていかないよう、元の枠下端の
@@ -2694,8 +2822,12 @@ struct PlayerView: View {
             .opacity(controller.duration > 0
                          || (session.currentVideo?.isLive ?? false)
                      ? seekBarOpacity * seekBarPullOpacity : 0)
-            // 非表示中も細い進行線は見えているため、掴めばシークできる
-            .allowsHitTesting(inlineOverlayPullOpacity >= 1)
+            // 非表示中も細い進行線は見えているため、掴めばシークできる。
+            // プル中の判定停止だけ外枠モディファイアに任せる
+            .modifier(InlinePullFadeModifier(
+                drag: transition.drag,
+                fullscreenPull: fullscreenPull,
+                fadesContent: false))
         }
     }
 
@@ -3133,8 +3265,11 @@ struct PlayerView: View {
 struct MiniPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
-    /// スナップ済み位置はtransition.miniBaseOffset（遷移の着地／起点と共有）
-    @ObservedObject private var transition: PageTransitionState
+    /// スナップ済み位置はtransition.miniBaseOffset（遷移の着地／起点と共有）。
+    /// 購読するのは位置だけ（進行度の毎フレーム変化で、透明な
+    /// ミニ側まで再評価されないようにする）
+    private let transition: PageTransitionState
+    @ObservedObject private var miniOffset: MiniOffsetState
     @State private var dragOffset: CGSize = .zero
     /// 差し替え直後だけサムネイルを映像の下に敷く
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
@@ -3154,7 +3289,9 @@ struct MiniPlayerView: View {
     init(session: PlaybackSession,
          onMusicTap: @escaping () -> Void = {}) {
         _controller = ObservedObject(wrappedValue: session.player)
-        _transition = ObservedObject(wrappedValue: session.transition)
+        self.transition = session.transition
+        _miniOffset = ObservedObject(
+            wrappedValue: session.transition.miniOffset)
         self.onMusicTap = onMusicTap
     }
 
@@ -3265,8 +3402,8 @@ struct MiniPlayerView: View {
                     .stroke(Color.white.opacity(0.18), lineWidth: 1)
                     .allowsHitTesting(false)
             }
-            .offset(CGSize(width: transition.miniBaseOffset.width + dragOffset.width,
-                           height: transition.miniBaseOffset.height + dragOffset.height))
+            .offset(CGSize(width: miniOffset.value.width + dragOffset.width,
+                           height: miniOffset.value.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
             .onChange(of: session.miniRevealed) { _, revealed in

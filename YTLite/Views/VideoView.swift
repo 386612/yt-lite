@@ -167,6 +167,7 @@ struct VideoView: View {
     // 空欄のままだった（再生開始を優先して詳細取得を遅らせる分、
     // 空欄の時間も長かった）
     @State private var detailLoading = true
+    @State private var loadDetailsRunning = false
     @State private var commentsLoading = true
     @State private var showDescription = false
     @State private var showCommentsSheet = false
@@ -372,7 +373,13 @@ struct VideoView: View {
                         maxHeight: panelHeight,
                         onHide: {
                             withAnimation(.easeInOut(duration: 0.25)) {
-                                chatReplayShown = false
+                                if current.isLive, liveChatContinuation == nil,
+           retry < 3 {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await loadDetails(retry: retry + 1)
+            return
+        }
+        chatReplayShown = false
                                 commentPager.page = 0
                                 commentPager.drag = 0
                             }
@@ -455,6 +462,12 @@ struct VideoView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
+        .onAppear {
+            if current.isLive, liveChatContinuation == nil,
+               !detailLoading {
+                Task { await loadDetails() }
+            }
+        }
         .task {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
@@ -958,7 +971,11 @@ struct VideoView: View {
             .onTapGesture {
                 // continuation未取得で開いた扱いにすると、
                 // 後から取得完了した時に突然パネルが出る
-                guard liveChatContinuation != nil else { return }
+                guard liveChatContinuation != nil else {
+                    // 未取得なら取り直す
+                    Task { await loadDetails() }
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showLiveChatSheet = true
                 }
@@ -1143,6 +1160,17 @@ struct VideoView: View {
     // MARK: - 読み込み
 
     private func loadDetails() async {
+        await loadDetails(retry: 0)
+    }
+
+    private func loadDetails(retry: Int) async {
+        if retry == 0 {
+            guard !loadDetailsRunning else { return }
+            loadDetailsRunning = true
+        }
+        defer {
+            if retry == 0 { loadDetailsRunning = false }
+        }
         guard let page = try? await api.watch(videoID: video.id) else {
             // 失敗時も読み込み中表示を残さない
             detailLoading = false
@@ -1257,33 +1285,48 @@ struct VideoView: View {
 /// 指追従ドラッグのたびに動画ページ全体（タイトル・関連動画一覧
 /// など）を再評価しないための切り分け。見た目の式は従来通り
 private struct PageTransitionFadeModifier: ViewModifier {
-    @ObservedObject var transition: PageTransitionState
+    @ObservedObject private var drag: PageDragProgressState
+    @ObservedObject private var flags: PageTransitionFlagsState
     /// コメントパネル用：ドラッグ中はタッチを受け付けない
     var hitTestingOnlyAtRest = false
 
+    init(transition: PageTransitionState,
+         hitTestingOnlyAtRest: Bool = false) {
+        _drag = ObservedObject(wrappedValue: transition.drag)
+        _flags = ObservedObject(wrappedValue: transition.flags)
+        self.hitTestingOnlyAtRest = hitTestingOnlyAtRest
+    }
+
     func body(content: Content) -> some View {
-        // 完全透明の間は描画自体を止める（遷移の重さ対策）
-        if transition.pageDragProgress >= 0.42
-            || transition.openProgress == 0 {
+        // 完全透明の間は描画自体を止める（遷移の重さ対策）。
+        // ミニからの拡大中は進行度が開始時点で0になるため、
+        // 後半まで復帰を遅らせるフラグでも止める
+        if drag.value >= 0.42
+            || flags.openProgress == 0
+            || flags.lowerContentDeferred {
             Color.clear
         } else {
         content
-            .opacity((1.0 - min(transition.pageDragProgress * 2.4, 1.0))
-                     * Double(transition.openProgress))
-            .offset(y: transition.pageDragProgress * 60)
+            .opacity((1.0 - min(drag.value * 2.4, 1.0))
+                     * Double(flags.openProgress))
+            .offset(y: drag.value * 60)
             .allowsHitTesting(!hitTestingOnlyAtRest
-                              || transition.pageDragProgress == 0)
+                              || drag.value == 0)
         }
     }
 }
 
 /// 最小化ドラッグに連動する動画ページ背景のフェード（同上）
 private struct PageTransitionBackgroundModifier: ViewModifier {
-    @ObservedObject var transition: PageTransitionState
+    @ObservedObject private var drag: PageDragProgressState
+
+    init(transition: PageTransitionState) {
+        _drag = ObservedObject(wrappedValue: transition.drag)
+    }
 
     func body(content: Content) -> some View {
         content.background(YTColor.background.opacity(
-            1.0 - min(transition.pageDragProgress * 3.0, 1.0)))
+            1.0 - min(drag.value * 3.0, 1.0)))
     }
 }
 
@@ -2522,6 +2565,7 @@ struct LiveChatView: View {
     @State private var dragStartOffset: CGFloat = 0
         @State private var messages: [InnerTubeData.LiveChatMessage] = []
     @State private var dismissedPinnedID: String? = nil
+    @State private var chatRefreshCounter = 0
     @State private var superChatSeenAt: [String: Date] = [:]
     @State private var jumpToMessageID: String? = nil
     @AppStorage(Settings.liveChatIntervalKey)
@@ -2603,6 +2647,20 @@ struct LiveChatView: View {
                     }
                 }
                 Spacer()
+                if messages.isEmpty {
+                    Button {
+                        LiveChatHub.shared.reset(
+                            initialToken: modeToken
+                                ?? initialContinuation)
+                        chatRefreshCounter += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.body)
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                }
                 Menu {
                         Button {
                             switchMode(top: true)
@@ -3013,7 +3071,7 @@ struct LiveChatView: View {
             maxHeight: maxHeight,
             keyboardHeight: 0,
             panelBottomOffset: 0))
-        .task(id: modeToken ?? initialContinuation) {
+        .task(id: (modeToken ?? initialContinuation) + "\(chatRefreshCounter)") {
             if isReplay {
                 await pollReplay(from: modeToken ?? initialContinuation)
             } else {
