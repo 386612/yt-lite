@@ -2614,8 +2614,9 @@ struct LiveChatView: View {
         return L("ライブチャット")
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
+    /// 上のバー＋ヘッダー（bodyの型検査が重くなりすぎたため分割）
+    @ViewBuilder
+    private var chatHeader: some View {
             // 上のバー（ハンドル）＋ヘッダー。コメント欄と同じく
             // ここのドラッグ（プル）でパネルを下げて閉じられる
             VStack(spacing: 0) {
@@ -2735,7 +2736,11 @@ struct LiveChatView: View {
                     superChatSeenAt[message.id] = Date()
                 }
             }
-            Divider().background(YTColor.divider)
+    }
+
+    /// スパチャ上部滞在（同上）
+    @ViewBuilder
+    private var superChatTicker: some View {
             // スパチャは指定時間だけ上部に残す
             TimelineView(.periodic(from: .now, by: 0.5)) { context in
                 let active = messages.filter { message in
@@ -2809,6 +2814,11 @@ struct LiveChatView: View {
                     Divider().background(YTColor.divider)
                 }
             }
+    }
+
+    /// 固定コメント（同上）
+    @ViewBuilder
+    private var pinnedBanner: some View {
             if let pinned = messages.last(where: { $0.isPinned }),
                pinned.id != dismissedPinnedID {
                 HStack(alignment: .top, spacing: 8) {
@@ -2844,6 +2854,11 @@ struct LiveChatView: View {
                 .transition(.move(edge: .trailing)
                     .combined(with: .opacity))
             }
+    }
+
+    /// メッセージ一覧（同上）
+    @ViewBuilder
+    private var chatMessageList: some View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -3006,6 +3021,11 @@ struct LiveChatView: View {
                     }
                 }
             }
+    }
+
+    /// 投稿欄（同上）
+    @ViewBuilder
+    private var chatInputBar: some View {
             if !isReplay, OAuth.isLoggedIn {
                 Divider().background(YTColor.divider)
                 if let sendRestriction {
@@ -3057,6 +3077,16 @@ struct LiveChatView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
             }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            chatHeader
+            Divider().background(YTColor.divider)
+            superChatTicker
+            pinnedBanner
+            chatMessageList
+            chatInputBar
         }
         // パネル表示時は枠モディファイア側の角丸背景を使うため、
         // ここで四角い背景を敷かない（上端の角が四角く残る）
