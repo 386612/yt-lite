@@ -3,6 +3,7 @@ import UIKit
 import Combine
 import AVKit
 import AVFoundation
+import CoreImage
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
 /// 左上のロゴタップで通常UIへ戻る。
@@ -214,6 +215,8 @@ final class MusicChromeState: ObservableObject {
     /// 更新しないため）。表示には使わないので購読対象外
     var settingsLoginScope: String?
     @Published var showQueue: Bool = false
+    /// キューシートを開いた時の初期スクロール位置
+    @Published var queueScrollID: Int?
     @Published var showWaveformSettings: Bool = false
     @Published var saveTarget: VideoItem?
     @Published var toast: String?
@@ -3458,7 +3461,7 @@ private struct MusicViewContent: View {
                     state.nowPlaying.pullVelocityY = 0
                     state.nowPlaying.pullLastTranslationY = nil
                     state.nowPlaying.pullLastTime = nil
-                    withAnimation(.easeOut(duration: 0.15)) {
+                    withAnimation(.easeInOut(duration: 0.3)) {
                         nowPlayingExpandedSettled = false
                     }
                 }
@@ -3791,7 +3794,10 @@ private struct MusicViewContent: View {
                 // デバイス名を下に出す）
                 AirPlayRouteView()
                     .frame(maxWidth: .infinity)
-                Button { showQueue = true } label: {
+                Button {
+                    state.chrome.queueScrollID = queueIndex
+                    showQueue = true
+                } label: {
                     Image(systemName: "list.bullet")
                         .foregroundColor(.gray)
                         .frame(maxWidth: .infinity, minHeight: 32)
@@ -4892,6 +4898,7 @@ private struct MusicViewContent: View {
                         }
                     }
                     .listRowBackground(Color.clear)
+                    .id(index)
                 }
                 .onDelete { offsets in
                     removeFromQueue(at: offsets)
@@ -4899,6 +4906,19 @@ private struct MusicViewContent: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            // 開く前に位置を決めておくので、
+            // 開いてからスクロールする動きは出ない
+            .scrollPosition(
+                id: Binding(
+                    get: { state.chrome.queueScrollID },
+                    set: { state.chrome.queueScrollID = $0 }),
+                anchor: .center)
+            .onChange(of: queueIndex) { _, newIndex in
+                // 開いてる間に曲が進んだら追従する
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    state.chrome.queueScrollID = newIndex
+                }
+            }
             .navigationTitle(LK("キュー"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -6527,8 +6547,15 @@ private final class ArtworkSwitchUIView: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    private var lastLayoutSize: CGSize = .zero
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        // サイズが変わっていないのにcenter/boundsを
+        // 触ると、切り替えアニメーション中のtransformが
+        // 打ち消されて前曲カードが動かなくなる
+        guard bounds.size != lastLayoutSize else { return }
+        lastLayoutSize = bounds.size
         // transform中はframe設定が不定になるため
         // centerとboundsで置く
         for card in [backCard, frontCard] {
@@ -6624,12 +6651,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
                         x: style == "slide" ? 46 : 0, y: 0)
                 // 角丸の枠ごと動かす。前曲カードは縮んで
                 // 消え、新曲カードが大きくなって収まる
-                UIView.animate(
-                    withDuration: 0.45, delay: 0,
-                    usingSpringWithDamping: 0.88,
-                    initialSpringVelocity: 0,
-                    options: [.allowUserInteraction,
-                              .beginFromCurrentState]) {
+                let animations = {
                     view.frontCard.alpha = 1
                     view.frontCard.transform = .identity
                     view.backCard.alpha = 0
@@ -6638,6 +6660,24 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
                         .translatedBy(
                             x: self.style == "slide" ? -34 : 0,
                             y: 0)
+                }
+                if style == "slide" {
+                    UIView.animate(
+                        withDuration: 0.45, delay: 0,
+                        usingSpringWithDamping: 0.88,
+                        initialSpringVelocity: 0,
+                        options: [.allowUserInteraction,
+                                  .beginFromCurrentState],
+                        animations: animations)
+                } else {
+                    // クロスフェードはバネだと変化が前半に
+                    // 寄ってフェードに見えないため均等に
+                    UIView.animate(
+                        withDuration: 0.64, delay: 0,
+                        options: [.curveEaseInOut,
+                                  .allowUserInteraction,
+                                  .beginFromCurrentState],
+                        animations: animations)
                 }
             }
             load(into: view.frontImageView,
@@ -6693,8 +6733,9 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
 private final class PlayerBackgroundUIView: UIView {
     let backImageView = UIImageView()
     let frontImageView = UIImageView()
-    private let blurView = UIVisualEffectView(
-        effect: UIBlurEffect(style: .dark))
+    // ぼかしはUIVisualEffectViewで重ねず、画像自体へ
+    // 焼き込む。親の透明度アニメーションでぼかしだけ
+    // 先に消えたり後から出たりして、素の画像が見えるため
     private let dimView = UIView()
 
     override init(frame: CGRect) {
@@ -6708,7 +6749,6 @@ private final class PlayerBackgroundUIView: UIView {
             imageView.clipsToBounds = true
             addSubview(imageView)
         }
-        addSubview(blurView)
         dimView.backgroundColor =
             UIColor.black.withAlphaComponent(0.35)
         addSubview(dimView)
@@ -6724,7 +6764,6 @@ private final class PlayerBackgroundUIView: UIView {
             dy: -bounds.height * 0.06)
         backImageView.frame = expanded
         frontImageView.frame = expanded
-        blurView.frame = bounds
         dimView.frame = bounds
     }
 }
@@ -6773,9 +6812,29 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         }
     }
 
-    private func apply(_ image: UIImage,
+    private static let ciContext = CIContext(
+        options: [.useSoftwareRenderer: false])
+
+    private func blurred(_ image: UIImage) -> UIImage {
+        guard let ciImage = CIImage(image: image),
+              let filter = CIFilter(
+                  name: "CIGaussianBlur") else { return image }
+        filter.setValue(ciImage.clampedToExtent(),
+                        forKey: kCIInputImageKey)
+        filter.setValue(28, forKey: kCIInputRadiusKey)
+        guard let output = filter.outputImage?
+                .cropped(to: ciImage.extent),
+              let cgImage = Self.ciContext.createCGImage(
+                  output, from: ciImage.extent)
+        else { return image }
+        return UIImage(cgImage: cgImage, scale: image.scale,
+                       orientation: image.imageOrientation)
+    }
+
+    private func apply(_ rawImage: UIImage,
                        to view: PlayerBackgroundUIView,
                        animated: Bool) {
+        let image = blurred(rawImage)
         guard animated, view.frontImageView.image != nil else {
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
