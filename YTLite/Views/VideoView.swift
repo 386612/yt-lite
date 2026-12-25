@@ -1954,13 +1954,6 @@ struct CommentsSheetView: View {
             }
             .contentShape(Rectangle())
             .gesture(panelDragGesture)
-            .onChange(of: messages) { _, newMessages in
-                for message in newMessages
-                where message.superChat != nil
-                    && superChatSeenAt[message.id] == nil {
-                    superChatSeenAt[message.id] = Date()
-                }
-            }
 
             Divider().background(YTColor.divider)
 
@@ -2642,6 +2635,13 @@ struct LiveChatView: View {
             }
             .contentShape(Rectangle())
             .gesture(panelDragGesture)
+            .onChange(of: messages) { _, newMessages in
+                for message in newMessages
+                where message.superChat != nil
+                    && superChatSeenAt[message.id] == nil {
+                    superChatSeenAt[message.id] = Date()
+                }
+            }
             Divider().background(YTColor.divider)
             // スパチャは指定時間だけ上部に残す
             TimelineView(.periodic(from: .now, by: 0.5)) { context in
