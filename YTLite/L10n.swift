@@ -75,7 +75,7 @@ enum L10n {
         "Musicの次の曲": "Next song in Music",
         "Musicの歌詞をどの提供元から取るかの順番と有効/無効。": "The order and enabled/disabled state of the providers Music lyrics are fetched from.",
         "Musicアートワーク": "Music artwork",
-        "Musicアートワークアニメーション": "Music artwork animation",
+        "アートワーク遷移アニメーション": "Artwork transition animation",
         "Musicアートワーク画質": "Music artwork quality",
         "Musicキャッシュ": "Music cache",
         "Musicキャッシュをすべて削除": "Delete all Music cache",

@@ -190,7 +190,7 @@ final class MusicNowPlayingState: ObservableObject {
     var pullLastTime: Date?
     var pullVelocityY: Double = 0
     /// 離した直後の遷移だけに使うバネ（応答・減衰・
-    /// 展開度/秒の初速度）。次の開閉・プル開始で消す
+    /// 残り距離で正規化した初速度）。次の開閉・プル開始で消す
     var releaseSpring: (response: Double, damping: Double,
                         velocity: Double)?
     @Published var skipPreviousTrigger: Int = 0
@@ -726,6 +726,28 @@ private struct MusicViewContent: View {
     /// オフでは移動レイヤーを出さず、ミニ画像常時＋
     /// 再生画面フェードの別処理にする
     @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "existing"
+    /// 曲切替時のアートワーク切り替え効果。トランジションは
+    /// 入れ替わる画像自身ではなく、包む側（ZStack）に付けた
+    /// アニメーションで駆動しないと即時切替になる
+    private var artworkSwitchTransition: AnyTransition {
+        switch artworkTransition {
+        case "crossfade":
+            return .opacity.combined(with: .scale(scale: 0.96))
+        case "slide":
+            return .asymmetric(
+                insertion: .offset(x: 46).combined(with: .opacity)
+                    .combined(with: .scale(scale: 0.92)),
+                removal: .offset(x: -34).combined(with: .opacity)
+                    .combined(with: .scale(scale: 0.96)))
+        default:
+            return .identity
+        }
+    }
+    private var artworkSwitchAnimation: Animation? {
+        artworkTransition == "existing"
+            ? nil
+            : .spring(response: 0.45, dampingFraction: 0.88)
+    }
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
     /// 再生画面のアートワーク枠を画像比率に合わせるか
@@ -939,7 +961,7 @@ private struct MusicViewContent: View {
         nonmutating set { state.nowPlaying.nowPlayingPullLocked = newValue }
     }
     /// response/dampingFraction指定のバネと同等の硬さで、
-    /// 初速度（展開度/秒）を持てるバネ。`.spring`は
+    /// 初速度（残り距離で正規化した値）を持てるバネ。`.spring`は
     /// 初速度を渡せないためinterpolatingSpringへ換算する
     /// （質量1、剛性=(2π/response)²、減衰係数=4π×減衰率/response）
     private func springWithVelocity(
@@ -3439,7 +3461,7 @@ private struct MusicViewContent: View {
                     }
                 }
                 // 指速度（pt/秒）を平滑化して記録する。
-                // 離した時に展開度/秒へ換算して初速度にする
+                // 離した時に初速度へ換算する
                 let nowPlayingState = state.nowPlaying
                 if let lastY = nowPlayingState.pullLastTranslationY,
                    let lastTime = nowPlayingState.pullLastTime {
@@ -3471,20 +3493,30 @@ private struct MusicViewContent: View {
                 guard wasPulling else { return }
                 // 指が止まってから離した場合は速度0扱い。
                 // 400ptで展開度1ぶんなのでpt/秒÷400が
-                // 展開度/秒。下向きは展開度が減る向き
+                // 展開度/秒。下向きは展開度が減る向き。
+                // interpolatingSpringの初速度は「残り距離を
+                // 1秒で進む速さ＝1」という正規化値で、符号は
+                // 目標へ向かう向きが正。展開度/秒をそのまま
+                // 渡すと閉じる時に逆向き（目標から離れる向き）
+                // になり、引っかかりになるため残り距離で割る
                 let heldStill = state.nowPlaying.pullLastTime.map {
                     value.time.timeIntervalSince($0) > 0.08
                 } ?? true
                 let velocityY = heldStill
                     ? 0 : state.nowPlaying.pullVelocityY
-                let initialVelocity = min(max(
-                    -velocityY / 400, -6), 6)
+                let progressVelocity = -velocityY / 400
+                func initialVelocity(to target: Double) -> Double {
+                    let travel = target - nowPlayingProgress
+                    guard abs(travel) > 0.05 else { return 0 }
+                    return min(max(progressVelocity / travel, -8), 8)
+                }
                 if value.translation.height > 90
                     || (value.translation.height > 40
                         && value.predictedEndTranslation.height > 160) {
                     closeNowPlaying(
-                        initialVelocity: initialVelocity)
+                        initialVelocity: initialVelocity(to: 0))
                 } else {
+                    let initialVelocity = initialVelocity(to: 1)
                     if musicArtworkAnimation {
                         state.nowPlaying.releaseSpring =
                             (response: 0.4, damping: 0.86,
@@ -3554,6 +3586,7 @@ private struct MusicViewContent: View {
                     if !musicArtworkAnimation,
                        !waveformHidesArtwork {
                         GeometryReader { geo in
+                        ZStack {
                         CachedImage(
                             url: artwork(
                                 track.thumbnailURL,
@@ -3567,9 +3600,13 @@ private struct MusicViewContent: View {
                                 ? artwork(track.thumbnailURL,
                                           size: 256) : nil,
                             fallbackMaxPixelSize: 256)
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height)
                             .id(artworkTransition != "existing" ? "\(expandedArtworkSize)-\(track.id)" : "\(expandedArtworkSize)")
-        .transition(artworkTransition == "crossfade" ? .opacity.combined(with: .scale(scale: 0.96)) : artworkTransition == "slide" ? .asymmetric(insertion: .offset(x: 46).combined(with: .opacity).combined(with: .scale(scale: 0.92)), removal: .offset(x: -34).combined(with: .opacity).combined(with: .scale(scale: 0.96))) : .identity)
-        .animation(artworkTransition != "existing" ? .spring(response: 0.45, dampingFraction: 0.88) : nil, value: track.id)
+                            .transition(artworkSwitchTransition)
+                        }
+                        .animation(artworkSwitchAnimation,
+                                   value: track.id)
                             .frame(width: geo.size.width,
                                    height: geo.size.height)
                             .clipped()
@@ -3675,6 +3712,7 @@ private struct MusicViewContent: View {
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("前の曲"))
+                .buttonStyle(.plain)
                 Button {
                     player.togglePlayPause()
                 } label: {
@@ -3697,6 +3735,7 @@ private struct MusicViewContent: View {
                 }
                 .accessibilityLabel(
                     L(player.isPlaying ? "一時停止" : "再生"))
+                .buttonStyle(.plain)
                 Button {
                     state.nowPlaying.skipNextTrigger += 1
                     playNext(auto: false)
@@ -3708,6 +3747,7 @@ private struct MusicViewContent: View {
                         .frame(maxWidth: .infinity)
                 }
                 .accessibilityLabel(L("次の曲"))
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 22)
@@ -3775,9 +3815,12 @@ private struct MusicViewContent: View {
                     .opacity(0.8)
                     .id(track.id)
                     .transition(.opacity)
-                    .animation(.easeInOut(duration: 0.6), value: track.id)
                 Color.black.opacity(0.35)
             }
+            // アニメーションは入れ替わる画像自身ではなく
+            // 包む側に付ける。自身に付けるとID変化で
+            // トランジションが駆動されず即時切替になる
+            .animation(.easeInOut(duration: 0.6), value: track.id)
             .ignoresSafeArea()
         }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
@@ -3961,16 +4004,28 @@ private struct MusicViewContent: View {
         // 切り抜き位置がずれない）
         let artworkSize = artworkHighRes
             ? expandedArtworkSize : 256
-        return CachedImage(
-            url: artwork(track.thumbnailURL, size: artworkSize),
-            maxPixelSize: artworkSize, fadesIn: false,
-            fallbackURL: artworkHighRes && artworkSize != 256
-                ? artwork(track.thumbnailURL, size: 256) : nil,
-            fallbackMaxPixelSize: 256)
-        // 設定で画質を変えた時に取り直す（横長サムネは
-        // 寸法が変わってもURLが同じため、同一ビューだと
-        // 取得タスクが再実行されない）
-        .id(expandedArtworkSize)
+        // 曲切替の切り替えアニメーションは、画像をZStackで
+        // 包んで包む側にアニメーションを付けて駆動する。
+        // 以前は移動レイヤー側に切り替え効果自体が無く、
+        // 移動アニメーションON時は即時切替になっていた
+        return ZStack {
+            CachedImage(
+                url: artwork(track.thumbnailURL, size: artworkSize),
+                maxPixelSize: artworkSize, fadesIn: false,
+                fallbackURL: artworkHighRes && artworkSize != 256
+                    ? artwork(track.thumbnailURL, size: 256) : nil,
+                fallbackMaxPixelSize: 256)
+            .frame(width: fullWidth, height: fullHeight)
+            // 設定で画質を変えた時に取り直す（横長サムネは
+            // 寸法が変わってもURLが同じため、同一ビューだと
+            // 取得タスクが再実行されない）。切り替え効果が
+            // ある時は曲IDも含めて入れ替えを検知させる
+            .id(artworkTransition == "existing"
+                ? "\(expandedArtworkSize)"
+                : "\(expandedArtworkSize)-\(track.id)")
+            .transition(artworkSwitchTransition)
+        }
+        .animation(artworkSwitchAnimation, value: track.id)
         .frame(width: fullWidth, height: fullHeight)
         .clipped()
         .background(Color(white: 0.15))
@@ -4253,7 +4308,7 @@ private struct MusicViewContent: View {
                     Toggle(LK("アートワーク"), isOn: Binding(
                         get: { waveformArtworkOn },
                         set: { setWaveformArtworkOn($0) }))
-                    Toggle(L("Musicアートワークアニメーション"), isOn: $musicArtworkAnimation)
+                    Toggle(L("アートワーク遷移アニメーション"), isOn: $musicArtworkAnimation)
                     Picker(L("切り替えアニメーション"), selection: $artworkTransition) {
                         Text(L("既存")).tag("existing")
                         Text(L("クロスフェード")).tag("crossfade")
@@ -4702,14 +4757,18 @@ private struct MusicViewContent: View {
 
     @ViewBuilder
     private func lyricsView(_ track: VideoItem) -> some View {
-        Group {
+        // ZStackで包んで外側の寸法を固定する。Groupのままだと
+        // 中身が親VStackの子として扱われ、歌詞が出る時の
+        // 高さ変化とアニメーションが曲名・操作系へ伝播する
+        ZStack {
         if let lyrics = lyricsCache[track.id],
            !lyrics.lines.isEmpty {
             SyncedLyricsView(player: player, lines: lyrics.lines,
                              footer: lyrics.footer,
                              offset: lyricsOffsets[track.id] ?? 0,
                              wordSyncOn: lyricsWordSyncOn)
-                .frame(maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity.combined(with: .offset(y: 10)))
         } else if let lyrics = lyricsCache[track.id] {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -4726,20 +4785,31 @@ private struct MusicViewContent: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 20)
             }
-            .frame(maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity.combined(with: .offset(y: 10)))
         } else if lyricsFailedIDs.contains(track.id) {
-            Spacer()
-            Text(verbatim: L("歌詞がありません"))
-                .font(.footnote).foregroundColor(.gray)
-            Spacer()
+            VStack {
+                Spacer()
+                Text(verbatim: L("歌詞がありません"))
+                    .font(.footnote).foregroundColor(.gray)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity)
         } else {
             LyricsLoadingSkeleton()
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
                 .transition(.opacity)
         }
         }
-        .transition(.opacity.combined(with: .offset(y: 10)))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
         .animation(.easeOut(duration: 0.35),
-                   value: lyricsCache[track.id] == nil)
+                   value: lyricsCache[track.id] == nil
+                       ? (lyricsFailedIDs.contains(track.id)
+                          ? "failed" : "loading")
+                       : "loaded")
     }
 
     /// シャッフル切替でキューの残りをその場で並び替える。
