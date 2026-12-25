@@ -442,7 +442,7 @@ struct VideoView: View {
                     .animation(.easeInOut(duration: 0.15),
                                value: session
                                    .fullscreenControlsVisible)
-                    .padding(.trailing, 64)
+                    .padding(.trailing, 56)
                     .padding(.top, 8)
                 }
             }
@@ -3207,7 +3207,13 @@ struct LiveChatView: View {
     /// 置いてから一覧を見せ、以降の新着は滑らかに追従する
     private func scrollToBottom(_ proxy: ScrollViewProxy, id: String) {
         if initialScrollDone {
-            withAnimation { proxy.scrollTo(id, anchor: .bottom) }
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo("chatBottom", anchor: .bottom)
+            }
+            // レイアウト確定後にもう一度（追従遅れ防止）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                proxy.scrollTo("chatBottom", anchor: .bottom)
+            }
         } else {
             proxy.scrollTo(id, anchor: .bottom)
             DispatchQueue.main.async { initialScrollDone = true }
@@ -3318,8 +3324,17 @@ struct LiveChatView: View {
         }
         // タスクが生きている間だけ購読する。モード切替・
         // パネルを閉じる等でタスクが終われば解除する
+        // 上位モードで空のままなら全件モードへ自動切替
+        var waited = 0
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
+            waited += 1
+            if waited == 3, messages.isEmpty,
+               showingTop ?? startsWithTop ?? true,
+               let all = allContinuation, all != start {
+                switchMode(top: false)
+                break
+            }
         }
         LiveChatHub.shared.unsubscribe(
             initialToken: start, id: id)

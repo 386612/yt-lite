@@ -850,6 +850,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
     var durationText: String?
     var descriptionText: String
     var isLive: Bool
+    var isMembersOnly: Bool = false
     /// サーバー側の視聴進捗％（0〜100）。認証取得した一覧
     /// （履歴・登録・ホーム等）の応答にだけ入り、ゲスト取得では
     /// nil。正確な再生位置ではなく％のみ
@@ -866,7 +867,8 @@ struct VideoItem: Identifiable, Hashable, Codable {
          commentCount: Int64? = nil,
          durationSeconds: Int? = nil, durationText: String? = nil,
          descriptionText: String = "",
-         isLive: Bool = false, watchedPercent: Int? = nil,
+         isLive: Bool = false, isMembersOnly: Bool = false,
+         watchedPercent: Int? = nil,
          playlistSetVideoID: String? = nil) {
         self.id = id
         self.title = title
@@ -885,6 +887,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.durationText = durationText
         self.descriptionText = descriptionText
         self.isLive = isLive
+        self.isMembersOnly = isMembersOnly
         self.watchedPercent = watchedPercent
         self.playlistSetVideoID = playlistSetVideoID
     }

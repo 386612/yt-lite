@@ -984,8 +984,15 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 前面復帰で映像トラックを再有効化する。
     /// 無効化していなければ何もしない
     func restoreVideoTracksAfterForeground() {
-        guard player.videoTracksDisabledForBackground else { return }
-        player.setVideoTracksDisabledForBackground(false)
+        if player.videoTracksDisabledForBackground {
+            player.setVideoTracksDisabledForBackground(false)
+        }
+        // ライブを放置して戻ると古い再生位置が期限切れで
+        // 再生できなくなるため、エラー・終了時は読み直す
+        if let video = currentVideo, video.isLive,
+           player.errorMessage != nil || player.ended {
+            player.load(videoID: video.id)
+        }
     }
 
     // MARK: AVPictureInPictureControllerDelegate
@@ -1159,14 +1166,26 @@ struct PlayerGestureLayer: View {
                         return
                     }
                     if !controlsVisible {
-                        onShowControls()
+                        // ダブルタップの1回目で開かないよう
+                        // 少し待ってから表示する
+                        pendingHideTask?.cancel()
+                        pendingHideTask = Task {
+                            try? await Task.sleep(
+                                nanoseconds: 250_000_000)
+                            guard !Task.isCancelled else { return }
+                            onShowControls()
+                        }
                     } else {
                         // 非表示も即時。ダブルタップの2回目は上の
                         // lastTapDate判定で表示に戻らないため、
                         // 猶予を置かなくても点滅しない
                         pendingHideTask?.cancel()
-                        pendingHideTask = nil
-                        onHideControls()
+                        pendingHideTask = Task {
+                            try? await Task.sleep(
+                                nanoseconds: 250_000_000)
+                            guard !Task.isCancelled else { return }
+                            onHideControls()
+                        }
                     }
                 }
             )
@@ -1179,6 +1198,8 @@ struct PlayerGestureLayer: View {
                         if (accumulatedSeek > 0) != (delta > 0) {
                             accumulatedSeek = 0
                         }
+                        pendingHideTask?.cancel()
+                        pendingHideTask = nil
                         accumulatedSeek += delta
                         seekIndicatorRight = delta > 0
                         controller.seekBy(delta)
@@ -1811,6 +1832,11 @@ struct PlayerView: View {
 
     /// 確認ダイアログを出すか（未回答のエラーだけ）
     private var showsEmbedConfirmation: Bool {
+        // メンバー限定は埋め込みでも再生できないため出さない
+        if let error = controller.errorMessage,
+           error.contains("メンバー") || error.contains("members") {
+            return false
+        }
         guard let key = embedConfirmationKey else { return false }
         return embedApprovedKey != key && embedDeclinedKey != key
     }
@@ -2764,7 +2790,7 @@ struct PlayerView: View {
                         .frame(maxWidth: .infinity,
                                maxHeight: .infinity,
                                alignment: .bottomTrailing)
-                        .padding(.trailing, 64)
+                        .padding(.trailing, 56)
                         .padding(.bottom, 20)
                     }
                     VStack {

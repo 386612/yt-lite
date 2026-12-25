@@ -87,11 +87,18 @@ struct CollapsingHeader<Content: View>: View {
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
             .overlay(alignment: .bottom) {
-                if state.pullDistance > 12 {
-                    ProgressView()
+                if state.pullDistance > 20 {
+                    // 標準同様、引く量で回る（常時回転しない）
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(YTColor.secondaryText)
+                        .rotationEffect(.degrees(
+                            Double(state.pullDistance) * 4))
+                        .scaleEffect(0.7 + min(
+                            (state.pullDistance - 20) / 100, 0.3))
                         .opacity(Double(min(
-                            (state.pullDistance - 12) / 40, 1)))
-                        .offset(y: 28)
+                            (state.pullDistance - 20) / 30, 1)))
+                        .offset(y: 36)
                         .allowsHitTesting(false)
                 }
             }

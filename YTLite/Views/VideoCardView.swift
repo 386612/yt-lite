@@ -127,6 +127,18 @@ struct VideoCardView: View {
                     .padding(6)
             }
         }
+        .overlay(alignment: .topLeading) {
+            if video.isMembersOnly {
+                Text(verbatim: L("メンバー限定"))
+                    .font(.caption2.bold())
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green)
+                    .cornerRadius(4)
+                    .padding(6)
+            }
+        }
         .overlay(alignment: .bottom) {
             if let percent = video.watchedPercent, percent > 0 {
                 WatchedProgressBar(percent: percent)

@@ -631,6 +631,15 @@ enum InnerTube {
         if Task.isCancelled { return resolution }
         await runCandidates(clients)
         if Task.isCancelled { return resolution }
+        // メンバー限定等はゲストでUNPLAYABLEになるため、
+        // ログイン中は認証付き候補も試す
+        if resolution.candidates.isEmpty, loggedIn,
+           diags.contains(where: {
+               $0.playability == "UNPLAYABLE"
+           }) {
+            await runCandidates([(.visionOS, .oauth)])
+        }
+        if Task.isCancelled { return resolution }
         // Music AACの1MiB壁対策。VISIONOSのAAC URLは
         // visitorDataの割当（バケット）次第で、先頭約1MiB
         // だけ出て以降403になる個体がある（2026-12-18

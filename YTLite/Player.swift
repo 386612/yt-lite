@@ -2548,6 +2548,11 @@ final class PlayerController: ObservableObject {
     }
 
     func play() {
+        // エラーで止まっていたら読み直してから再生
+        if errorMessage != nil, let id = currentVideoID {
+            load(videoID: id)
+            return
+        }
         boosting = false
         boostWasPlaying = false
         wantsToPlay = true

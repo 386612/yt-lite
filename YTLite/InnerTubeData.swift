@@ -1680,6 +1680,21 @@ enum ITParse {
         return found
     }
 
+    private static func isMembersOnly(in node: Any?) -> Bool {
+        var found = false
+        walk(node) { d in
+            for value in d.values {
+                if let t = string(value),
+                   t.contains("メンバー限定")
+                    || t.lowercased().contains("members only")
+                    || t.lowercased().contains("members-only") {
+                    found = true
+                }
+            }
+        }
+        return found
+    }
+
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
         // MWEB形式は title ではなく headline
@@ -1737,6 +1752,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            isMembersOnly: isMembersOnly(in: r),
             watchedPercent: watchedPercent(in: r["thumbnailOverlays"]),
             // 再生リスト項目の削除用ID。直下に無い形式では
             // メニューの削除エンドポイント内から拾う
@@ -1845,6 +1861,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            isMembersOnly: isMembersOnly(in: r),
             watchedPercent: watchedPercent(in: header)
         )
     }
@@ -1947,6 +1964,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            isMembersOnly: isMembersOnly(in: r),
             watchedPercent: watchedPercent(in: r["contentImage"])
         )
     }
@@ -4027,11 +4045,18 @@ extension InnerTubeData {
         // 取得失敗（HTTP・通信・形状）はperformPostが
         // Diag.liveChatへ記録する。ここでは成功応答なのに
         // 継続トークンが無くポーリングが止まる形を記録する
-        guard let json = try? await post(
+        var json = try? await post(
             "live_chat/get_live_chat",
             body: ["continuation": continuation],
             diagName: "liveChat")
-        else { return ([], nil, 5000) }
+        if json == nil {
+            json = try? await post(
+                "live_chat/get_live_chat",
+                body: ["continuation": continuation],
+                diagName: "liveChat",
+                mwebAuthenticated: true)
+        }
+        guard let json else { return ([], nil, 5000) }
         var messages: [LiveChatMessage] = []
         var seenIDs = Set<String>()
         // 固定メッセージのIDを先に集める
