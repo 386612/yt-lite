@@ -34,9 +34,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # push時は4ランナー（macos-15 / macos-26 / macos-15-intel）を
-  # 同時にdispatchしてレースさせる。ARMが割り当てられた時点で
-  # 遅いIntel側をキャンセルし、公開後に残りのレースrunも止める
+  # push時は4ランナーを同時にdispatchしてレースさせる。
+  # ARMが始まってもIntelは止めず、公開後に残りのレースrunを止める
   starter:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -57,36 +56,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
-      # ARMが割り当てられた時点で、同一コミットのIntelレースrunを止める。
-      # ただしIntelが開始して5分以上経っていたら止めない
-      # （そのまま完走させ、公開まで行けば同一コミットで上書きされる）
-      - name: Cancel Intel race run
-        if: inputs.race && !contains(inputs.runner, 'intel')
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
-            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | contains(\"intel race\")) | \"\(.id) \(.status)\"" \
-          | while read -r ID STATUS; do
-              if [ "$STATUS" = "in_progress" ]; then
-                STARTED=$(gh api "repos/$REPO/actions/runs/$ID/jobs" \
-                  --jq '.jobs[] | select(.name == "build") | .started_at // empty' | head -1)
-                if [ -n "$STARTED" ]; then
-                  START_EPOCH=$(date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$STARTED" +%s 2>/dev/null || echo 0)
-                  ELAPSED=$(( $(date -u +%s) - START_EPOCH ))
-                  if [ "$START_EPOCH" -gt 0 ] && [ "$ELAPSED" -ge 300 ]; then
-                    echo "keeping Intel race run $ID (running ${ELAPSED}s >= 300s)"
-                    continue
-                  fi
-                fi
-              fi
-              echo "cancelling Intel race run $ID"
-              gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
-            done
-
       - uses: actions/checkout@v4
 
       # Liquid Glass（glassEffect）はXcode 26 SDKでビルドした時だけ入る。
@@ -274,10 +243,28 @@ jobs:
           else
             gh release create "$TAG" --title "YTLite #${{ github.run_number }}" --notes "$NOTES" --prerelease --target "${{ github.sha }}"
           fi
+          # レース相手も同時に公開しに来ると、--clobberの
+          # 削除とアップロードが交錯してIPAだけ消えた状態に
+          # なり得る（実際にapps.jsonだけ残った）。公開前に
+          # 残りのレースrunを止めてから上げる
+          if [ "${{ inputs.race }}" = "true" ]; then
+            gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
+              --jq ".workflow_runs[] | select(.id != ${{ github.run_id }}) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | endswith(\" race\")) | .id" \
+            | while read -r ID; do
+                echo "cancelling race run $ID before publish"
+                gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
+              done
+            sleep 5
+          fi
           gh release upload "$TAG" YTLite.ipa apps.json --clobber
+          # IPAが実際に付いたか確認し、無ければ一度だけ上げ直す
+          if ! gh release view "$TAG" --json assets \
+              --jq '.assets[].name' | grep -qx 'YTLite.ipa'; then
+            echo "YTLite.ipa missing after upload, retrying"
+            gh release upload "$TAG" YTLite.ipa --clobber
+          fi
 
-      # 公開後に残りのレースrunを止める。Intelも含め常に止める
-      # （5分条件はARM開始時のキャンセルだけ）
+      # 公開後に残りのレースrunを止める
       - name: Cancel remaining race runs
         if: inputs.race
         env:
