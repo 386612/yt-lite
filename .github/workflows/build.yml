@@ -14,9 +14,10 @@ on:
           - macos-15
           - macos-26
           - macos-15-intel
+          - macos-26-intel
         default: macos-15
       race:
-        description: "3ランナー同時レース分（push時の自動dispatch用）"
+        description: "4ランナー同時レース分（push時の自動dispatch用）"
         type: boolean
         default: false
 
@@ -33,7 +34,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # push時は3ランナー（macos-15 / macos-26 / macos-15-intel）を
+  # push時は4ランナー（macos-15 / macos-26 / macos-15-intel）を
   # 同時にdispatchしてレースさせる。ARMが割り当てられた時点で
   # 遅いIntel側をキャンセルし、公開後に残りのレースrunも止める
   starter:
@@ -47,7 +48,7 @@ jobs:
           REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
         run: |
-          for RUNNER in macos-15 macos-26 macos-15-intel; do
+          for RUNNER in macos-15 macos-26 macos-15-intel macos-26-intel; do
             gh workflow run build.yml -R "$REPO" --ref "$REF" \
               -f runner="$RUNNER" -f race=true
           done
@@ -60,7 +61,7 @@ jobs:
       # ただしIntelが開始して5分以上経っていたら止めない
       # （そのまま完走させ、公開まで行けば同一コミットで上書きされる）
       - name: Cancel Intel race run
-        if: inputs.race && inputs.runner != 'macos-15-intel'
+        if: inputs.race && !contains(inputs.runner, 'intel')
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -68,7 +69,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
-            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | contains(\"macos-15-intel race\")) | \"\(.id) \(.status)\"" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | contains(\"intel race\")) | \"\(.id) \(.status)\"" \
           | while read -r ID STATUS; do
               if [ "$STATUS" = "in_progress" ]; then
                 STARTED=$(gh api "repos/$REPO/actions/runs/$ID/jobs" \
@@ -136,6 +137,7 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             build
 
       - name: Package IPA
@@ -147,12 +149,6 @@ jobs:
           xcrun strip -x -S Payload/YTLite.app/YTLite
           zip -qry YTLite.ipa Payload
           ls -lh YTLite.ipa
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: YTLite-ipa
-          path: YTLite.ipa
 
       # SideStore/AltStore用ソース（apps.json）もここで生成し、
       # IPAと一緒に固定リリースへ上書きする。ソースURLは
@@ -289,3 +285,10 @@ jobs:
               echo "cancelling race run $ID"
               gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
             done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTLite-ipa
+          path: YTLite.ipa
+
