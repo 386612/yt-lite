@@ -575,9 +575,12 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
-        // damping 1.0: 行き過ぎると着地位置より下（タブバー）へ
-        // 侵入してから上へ戻る動きになるため、過減衰で止める
-        withAnimation(.spring(response: 0.5, dampingFraction: 1.0)) {
+        // bounce 0: 行き過ぎると着地位置より下（タブバー）へ
+        // 侵入してから上へ戻る動きになるため、過減衰で止める。
+        // 初速度を付けて動き始めのもたつきを無くす
+        // （初速度ゼロのspringは加速から入るため引っかかりに感じる）
+        withAnimation(.spring(duration: 0.55, bounce: 0,
+                              initialVelocity: 2.5)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
