@@ -575,12 +575,11 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
-        // bounce 0: 行き過ぎると着地位置より下（タブバー）へ
-        // 侵入してから上へ戻る動きになるため、過減衰で止める。
-        // 初速度を付けて動き始めのもたつきを無くす
-        // （初速度ゼロのspringは加速から入るため引っかかりに感じる）
-        withAnimation(.spring(duration: 0.55, bounce: 0,
-                              initialVelocity: 2.5)) {
+        // 初速度のある曲線で動き始めのもたつきを無くす
+        // （初速度ゼロのspringは加速から入るため引っかかりに
+        // 感じる。行き過ぎない形なので着地位置より下へは出ない）
+        withAnimation(.timingCurve(0.2, 0.9, 0.25, 1.0,
+                                   duration: 0.5)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
