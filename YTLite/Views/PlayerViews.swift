@@ -2715,6 +2715,16 @@ struct PlayerView: View {
 
     /// 横全画面のコントロール（常駐させ不透明度だけで出し入れする。
     /// 条件挿入＋transitionが重なるとシークバーが点滅して見えた）
+    private var liveViewerCount: String? {
+        guard let text = session.currentVideo?.viewCountText,
+              !text.isEmpty else { return nil }
+        let cleaned = text
+            .replacingOccurrences(of: "視聴中", with: "")
+            .replacingOccurrences(of: "人が", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
     private var fullscreenControlsOverlay: some View {
             ZStack {
                     Color.black.opacity(0.3)
@@ -2758,6 +2768,30 @@ struct PlayerView: View {
                         .allowsHitTesting(showControls
                                           && fullscreenOverlayPullOpacity >= 1)
                         Spacer()
+                        // ライブ人数（右下・すりガラス）。
+                        // オーバーレイ表示中はフェードアウトする
+                        if session.currentVideo?.isLive == true,
+                           let count = liveViewerCount {
+                            HStack {
+                                Spacer()
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(YTColor.red)
+                                        .frame(width: 8, height: 8)
+                                    Image(systemName: "person")
+                                    Text(count)
+                                }
+                                .font(.caption.bold())
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .ytFrostedCapsule()
+                            }
+                            .padding(.trailing, 16)
+                            .padding(.bottom, 4)
+                            .opacity(1 - fullscreenControlsOpacity)
+                            .allowsHitTesting(false)
+                        }
                         if !controller.chapters.isEmpty {
                             CurrentChapterLabelView(
                                 controller: controller,

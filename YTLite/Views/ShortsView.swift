@@ -249,9 +249,9 @@ struct ShortsView: View {
             }
             // 検索の並びは毎回ほぼ同じなので、初回ページは混ぜて変化をつける。
             // 全部視聴済みなら除外なしで出す（空にしない）
-            shorts = (fresh.isEmpty
+            shorts = Self.diversified((fresh.isEmpty
                 ? videos.filter { !NotInterestedShorts.contains($0.id) }
-                : fresh).shuffled()
+                : fresh).shuffled())
             currentID = shorts.first?.id
             if isActive, let id = currentID {
                 player.load(videoID: id)
@@ -270,16 +270,41 @@ struct ShortsView: View {
         isLoading = false
     }
 
+    /// 同じチャンネルが固まらないよう、チャンネルごとに
+    /// 1本ずつ回して並べ直す（検索結果が同一チャンネル
+    /// だらけになることがあるため）
+    private static func diversified(_ videos: [VideoItem]) -> [VideoItem] {
+        var byChannel: [String: [VideoItem]] = [:]
+        var order: [String] = []
+        for video in videos {
+            let key = video.channelID.isEmpty
+                ? video.channelTitle : video.channelID
+            if byChannel[key] == nil { order.append(key) }
+            byChannel[key, default: []].append(video)
+        }
+        var result: [VideoItem] = []
+        var round = 0
+        while result.count < videos.count {
+            for key in order {
+                if let group = byChannel[key], round < group.count {
+                    result.append(group[round])
+                }
+            }
+            round += 1
+        }
+        return result
+    }
+
     private func loadMore() async {
         guard let token = continuation else { return }
         continuation = nil
         do {
             let page = try await api.shorts(continuation: token)
             let known = Set(shorts.map(\.id))
-            shorts += page.videos.filter {
+            shorts += Self.diversified(page.videos.filter {
                 !known.contains($0.id) && !SeenShorts.contains($0.id)
                     && !NotInterestedShorts.contains($0.id)
-            }
+            })
             continuation = page.continuation
         } catch {
             // continuationは破棄済みのため、このフィードでは

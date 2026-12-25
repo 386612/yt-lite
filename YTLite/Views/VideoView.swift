@@ -337,6 +337,7 @@ struct VideoView: View {
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
                         initialSendParams: liveChatSendParams,
+                        viewerCountText: current.viewCountText,
                         player: session.player,
                         defaultHeight: panelHeight,
                         maxHeight: panelHeight,
@@ -404,6 +405,7 @@ struct VideoView: View {
                         allContinuation: liveChatAllContinuation,
                         startsWithTop: liveChatStartsWithTop,
                         initialSendParams: liveChatSendParams,
+                        viewerCountText: current.viewCountText,
                         isReplay: liveChatIsReplay,
                         player: session.player,
                         onHide: { fullscreenChatOpen = false })
@@ -1952,6 +1954,13 @@ struct CommentsSheetView: View {
             }
             .contentShape(Rectangle())
             .gesture(panelDragGesture)
+            .onChange(of: messages) { _, newMessages in
+                for message in newMessages
+                where message.superChat != nil
+                    && superChatSeenAt[message.id] == nil {
+                    superChatSeenAt[message.id] = Date()
+                }
+            }
 
             Divider().background(YTColor.divider)
 
@@ -2487,6 +2496,7 @@ struct LiveChatView: View {
     var startsWithTop: Bool? = nil
     /// watch応答から取れた投稿params（あれば先読み不要）
     var initialSendParams: String? = nil
+    var viewerCountText: String? = nil
     /// 配信終了後のチャットリプレイ（再生位置に合わせて表示）
     var isReplay: Bool = false
     /// リプレイの再生位置同期用
@@ -2505,6 +2515,9 @@ struct LiveChatView: View {
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
         @State private var messages: [InnerTubeData.LiveChatMessage] = []
+    @State private var dismissedPinnedID: String? = nil
+    @State private var superChatSeenAt: [String: Date] = [:]
+    @State private var jumpToMessageID: String? = nil
     /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
     @State private var replayVisibleCount: Int = 0
     /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
@@ -2528,6 +2541,17 @@ struct LiveChatView: View {
         topContinuation != nil && allContinuation != nil
     }
 
+    private var viewerCount: String? {
+        guard let text = viewerCountText, !text.isEmpty else {
+            return nil
+        }
+        let cleaned = text
+            .replacingOccurrences(of: "視聴中", with: "")
+            .replacingOccurrences(of: "人が", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
     private var headerTitle: String {
         if isReplay { return L("チャットのリプレイ") }
         if canSwitchMode {
@@ -2548,50 +2572,64 @@ struct LiveChatView: View {
                         .frame(width: 36, height: 4)
                         .padding(.top, 8)
                 }
-                HStack(spacing: 4) {
-                if canSwitchMode {
+                HStack(alignment: .top, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: isReplay
+                         ? L("チャットのリプレイ") : L("チャット"))
+                        .font(.title3.bold())
+                        .foregroundColor(YTColor.primaryText)
+                    if !isReplay {
+                        HStack(spacing: 6) {
+                            Text(verbatim: (showingTop
+                                             ?? startsWithTop ?? true)
+                                 ? L("上位のメッセージ")
+                                 : L("すべてのメッセージ"))
+                            if let viewerCount {
+                                Image(systemName: "person")
+                                Text(viewerCount)
+                            }
+                        }
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                    }
+                }
+                Spacer()
+                if canSwitchMode, !isReplay {
                     Menu {
                         Button {
                             switchMode(top: true)
                         } label: {
                             if showingTop ?? startsWithTop ?? true {
-                                Label(L("トップチャット"), systemImage: "checkmark")
+                                Label(L("上位のメッセージ"),
+                                      systemImage: "checkmark")
                             } else {
-                                Text(verbatim: L("トップチャット"))
+                                Text(verbatim: L("上位のメッセージ"))
                             }
                         }
                         Button {
                             switchMode(top: false)
                         } label: {
                             if !(showingTop ?? startsWithTop ?? true) {
-                                Label(L("すべてのチャット"), systemImage: "checkmark")
+                                Label(L("すべてのメッセージ"),
+                                      systemImage: "checkmark")
                             } else {
-                                Text(verbatim: L("すべてのチャット"))
+                                Text(verbatim: L("すべてのメッセージ"))
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(headerTitle)
-                                .font(.subheadline.bold())
-                                .foregroundColor(YTColor.primaryText)
-                            Image(systemName: "chevron.down")
-                                .font(.caption.bold())
-                                .foregroundColor(YTColor.primaryText)
-                        }
-                        .contentShape(Rectangle())
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.body)
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
                     }
-                } else {
-                    Text(headerTitle)
-                        .font(.subheadline.bold())
-                        .foregroundColor(YTColor.primaryText)
                 }
-                Spacer()
                 if let onHide {
                     Button {
                         onHide()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.subheadline)
+                            .font(.body)
                             .foregroundColor(YTColor.primaryText)
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
@@ -2605,6 +2643,110 @@ struct LiveChatView: View {
             .contentShape(Rectangle())
             .gesture(panelDragGesture)
             Divider().background(YTColor.divider)
+            // スパチャは指定時間だけ上部に残す
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                let active = messages.filter { message in
+                    guard let paid = message.superChat,
+                          let duration = paid.tickerDurationSec,
+                          let seen = superChatSeenAt[message.id]
+                    else { return false }
+                    return context.date.timeIntervalSince(seen)
+                        < duration
+                }
+                if !active.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(active) { message in
+                                if let paid = message.superChat {
+                                    HStack(spacing: 6) {
+                                        AvatarView(
+                                            url: message.avatarURL,
+                                            size: 20,
+                                            initial: message.author)
+                                        Text(paid.amount)
+                                            .font(.caption.bold())
+                                            .foregroundColor(
+                                                argbColor(paid.headerText)
+                                                ?? .white)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background {
+                                        // 残り時間で背景が減る
+                                        GeometryReader { geo in
+                                            let duration =
+                                                paid.tickerDurationSec ?? 1
+                                            let seen =
+                                                superChatSeenAt[message.id]
+                                                ?? context.date
+                                            let remain = max(
+                                                0, 1 - context.date
+                                                    .timeIntervalSince(seen)
+                                                    / max(duration, 1))
+                                            ZStack(alignment: .leading) {
+                                                Capsule().fill(
+                                                    (argbColor(
+                                                        paid.headerBackground)
+                                                     ?? Color(
+                                                        red: 0, green: 0.6,
+                                                        blue: 0.8))
+                                                    .opacity(0.35))
+                                                Capsule().fill(
+                                                    argbColor(
+                                                        paid.headerBackground)
+                                                    ?? Color(
+                                                        red: 0, green: 0.6,
+                                                        blue: 0.8))
+                                                    .frame(
+                                                        width: geo.size.width
+                                                            * remain)
+                                            }
+                                        }
+                                    }
+                                    .contentShape(Capsule())
+                                    .onTapGesture {
+                                        jumpToMessageID = message.id
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                    }
+                    Divider().background(YTColor.divider)
+                }
+            }
+            if let pinned = messages.last(where: { $0.isPinned }),
+               pinned.id != dismissedPinnedID {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "pin.fill")
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pinned.author)
+                            .font(.caption.bold())
+                            .foregroundColor(YTColor.secondaryText)
+                        Text(pinned.text)
+                            .font(.footnote)
+                            .foregroundColor(YTColor.primaryText)
+                            .lineLimit(3)
+                    }
+                    Spacer(minLength: 0)
+                    Button {
+                        dismissedPinnedID = pinned.id
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.bold())
+                            .foregroundColor(YTColor.secondaryText)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(YTColor.surfaceDim)
+                Divider().background(YTColor.divider)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -2673,6 +2815,13 @@ struct LiveChatView: View {
                                 scrollTracker.update()
                             }
                     }
+                }
+                .onChange(of: jumpToMessageID) { _, target in
+                    guard let target else { return }
+                    withAnimation {
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                    jumpToMessageID = nil
                 }
                 // 読書中に新着が来たら下部にボタンを出し、
                 // 押すと最下部へ戻る（公式方式）

@@ -2789,11 +2789,45 @@ extension InnerTubeData {
     // MARK: ショート
 
     /// ショートフィード。FEshorts → ホームのショート棚 → 検索フィルタの順に試す。
-    func shorts(continuation: String? = nil) async throws -> FeedPage {
+    func shorts(continuation: String? = nil,
+                allowHome: Bool = true) async throws -> FeedPage {
         // 実測(2026-12-14 VM): FEshortsは400、ゲストFEwhat_to_watchはショート0件。
         // 空振り2段（約1秒）を省き、最初からショート絞り込み検索へ。
         // 同じクエリ固定だと再起動のたび同じ並びが流れるため、
         // クエリを毎回変え、応答キャッシュも使わない。
+        // ログイン中は個人向けホームのショート棚を優先する
+        // （検索だけだと同じチャンネルに偏るため）。
+        // 続きはhome:接頭辞で区別し、尽きたら検索へ落とす
+        if continuation == nil, allowHome, Settings.isLoggedIn,
+           let homeJSON = try? await post(
+               "browse", body: ["browseId": "FEwhat_to_watch"],
+               authenticated: true, lightweight: true,
+               cacheTTL: 0, diagName: "shorts:home") {
+            let homeShorts = ITParse.shorts(in: homeJSON)
+            if homeShorts.count >= 5 {
+                return FeedPage(
+                    videos: homeShorts,
+                    continuation: ITParse.feedContinuation(in: homeJSON)
+                        .map { "home:" + $0 })
+            }
+        }
+        if let continuation, continuation.hasPrefix("home:") {
+            let token = String(continuation.dropFirst(5))
+            if let homeJSON = try? await post(
+                "browse", body: ["continuation": token],
+                authenticated: true, lightweight: true,
+                cacheTTL: 0, diagName: "shorts:home:cont") {
+                let homeShorts = ITParse.shorts(in: homeJSON)
+                if !homeShorts.isEmpty {
+                    return FeedPage(
+                        videos: homeShorts,
+                        continuation: ITParse.feedContinuation(
+                            in: homeJSON).map { "home:" + $0 })
+                }
+            }
+            // ホームが尽きたら検索の初回へ
+            return try await shorts(allowHome: false)
+        }
         let json: [String: Any]
         if let continuation {
             json = try await post("browse", body: ["continuation": continuation],
@@ -3900,6 +3934,8 @@ extension InnerTubeData {
             var bodyBackground: UInt32?
             var bodyText: UInt32?
             var authorNameText: UInt32?
+            /// 上部に残る時間（秒）。ticker指定が無ければnil
+            var tickerDurationSec: Double? = nil
         }
         var id: String
         var author: String
@@ -3912,6 +3948,8 @@ extension InnerTubeData {
         /// authorBadgesのカスタムサムネイル判定（メンバー）
         var isMember: Bool = false
         var superChat: SuperChat? = nil
+        /// 固定メッセージ（バナー）かどうか
+        var isPinned: Bool = false
         /// チャットリプレイでの動画内時刻（ミリ秒）。
         /// ライブ中のメッセージでは nil
         var offsetMs: Int64? = nil
@@ -3975,6 +4013,32 @@ extension InnerTubeData {
         else { return ([], nil, 5000) }
         var messages: [LiveChatMessage] = []
         var seenIDs = Set<String>()
+        // 固定メッセージのIDを先に集める
+        var pinnedIDs = Set<String>()
+        ITParse.walk(json) { d in
+            if let banner = ITParse.dict(d["liveChatBannerRenderer"]),
+               let contents = ITParse.dict(banner["contents"]),
+               let r = ITParse.dict(
+                   contents["liveChatTextMessageRenderer"]),
+               let id = ITParse.string(r["id"]) {
+                pinnedIDs.insert(id)
+            }
+        }
+        // スパチャの上部滞在時間（ticker）
+        var tickerDurations: [String: Double] = [:]
+        ITParse.walk(json) { d in
+            guard let ticker = ITParse.dict(
+                d["liveChatTickerPaidMessageItemRenderer"]),
+                let duration = (ticker["duration"] as? NSNumber)?
+                    .doubleValue else { return }
+            ITParse.walk(ticker) { inner in
+                if let r = ITParse.dict(
+                    inner["liveChatPaidMessageRenderer"]),
+                   let id = ITParse.string(r["id"]) {
+                    tickerDurations[id] = duration
+                }
+            }
+        }
         ITParse.walk(json) { d in
             // バナー内などに同じrendererが重複して
             // 入る場合があるためidで重複を除く
@@ -3987,7 +4051,12 @@ extension InnerTubeData {
             } else {
                 message = nil
             }
-            if let message, seenIDs.insert(message.id).inserted {
+            if var message, seenIDs.insert(message.id).inserted {
+                message.isPinned = pinnedIDs.contains(message.id)
+                if message.superChat != nil {
+                    message.superChat?.tickerDurationSec =
+                        tickerDurations[message.id]
+                }
                 messages.append(message)
             }
         }

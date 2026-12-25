@@ -217,14 +217,17 @@ struct SubscriptionsView: View {
     /// 投稿時刻は相対表記中心のため推定値で比べる
     private var latestPublishedAtByChannel: [String: Date] {
         var result: [String: Date] = [:]
-        for video in videos where !video.channelID.isEmpty {
+        for video in videos
+        where !video.channelID.isEmpty || !video.channelTitle.isEmpty {
             guard let date = video.publishedAt
                 ?? Format.estimatedPublishedDate(
                     text: video.publishedText) else { continue }
-            if let current = result[video.channelID], current >= date {
+            let key = video.channelID.isEmpty
+                ? "title:" + video.channelTitle : video.channelID
+            if let current = result[key], current >= date {
                 continue
             }
-            result[video.channelID] = date
+            result[key] = date
         }
         return result
     }
@@ -301,15 +304,18 @@ struct SubscriptionsView: View {
         // 結果一覧を線形探索すると動画数×チャンネル数になる）
         var indexByChannelID: [String: Int] = [:]
         var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
-        for video in videos where !video.channelID.isEmpty {
-            if let index = indexByChannelID[video.channelID] {
+        for video in videos
+        where !video.channelID.isEmpty || !video.channelTitle.isEmpty {
+            let key = video.channelID.isEmpty
+                ? "title:" + video.channelTitle : video.channelID
+            if let index = indexByChannelID[key] {
                 // 後からライブ動画が現れたら、そのチャンネルをライブ中にする
                 if video.isLive {
                     result[index].isLive = true
                 }
             } else {
-                indexByChannelID[video.channelID] = result.count
-                result.append((video.channelID, video.channelTitle,
+                indexByChannelID[key] = result.count
+                result.append((key, video.channelTitle,
                                video.channelAvatarURL, video.isLive))
             }
         }
@@ -335,11 +341,19 @@ struct SubscriptionsView: View {
         let filterByList = allChannelsLoaded && !allChannels.isEmpty
         var seen = Set<String>()
         var result: [(id: String, title: String, avatar: URL?, isLive: Bool)] = []
+        let listedByTitle = Dictionary(
+            allChannels.filter { !$0.title.isEmpty }
+                .map { ($0.title, $0) },
+            uniquingKeysWith: { first, _ in first })
         for channel in feedChannels {
-            if filterByList && listed[channel.id] == nil { continue }
-            seen.insert(channel.id)
-            let item = listed[channel.id]
-            result.append((channel.id,
+            // channelIDが取れない動画はタイトルで一覧と照合する
+            let resolvedID = channel.id.hasPrefix("title:")
+                ? (listedByTitle[channel.title]?.id ?? channel.id)
+                : channel.id
+            if filterByList && listed[resolvedID] == nil { continue }
+            seen.insert(resolvedID)
+            let item = listed[resolvedID]
+            result.append((resolvedID,
                            channel.title.isEmpty ? (item?.title ?? "") : channel.title,
                            channel.avatar ?? item?.avatarURL,
                            channel.isLive || liveIDs.contains(channel.id)))
@@ -358,10 +372,13 @@ struct SubscriptionsView: View {
         // 各チャンネルの最新動画時刻で並べ替える。
         // 時刻が無いチャンネルは元の順序のまま後ろへ
         let latest = latestPublishedAtByChannel
-        return result.sorted {
-            (latest[$0.id] ?? .distantPast)
-                > (latest[$1.id] ?? .distantPast)
+        func latestDate(_ channel: (id: String, title: String,
+                                    avatar: URL?, isLive: Bool)) -> Date {
+            latest[channel.id]
+                ?? latest["title:" + channel.title]
+                ?? .distantPast
         }
+        return result.sorted { latestDate($0) > latestDate($1) }
     }
 
     /// 最下部で続きを読み込めるか（選択チャンネルの続き優先）
@@ -860,6 +877,11 @@ struct SubscriptionsView: View {
                !channels.contains(where: { $0.id == selectedChannelID }) {
                 self.selectedChannelID = nil
             }
+        } else {
+            Diag.record(
+                Diag.data,
+                "subsAvatar: 一覧取得失敗 videos=\(videos.count)"
+                    + " channelID有=\(videos.filter { !$0.channelID.isEmpty }.count)")
         }
         // 青バッジの初回初期化。フィードと登録一覧に出ている
         // 全チャンネルを今の時刻で既読扱いにし、初回に全部へ

@@ -119,8 +119,10 @@ final class LiveChatHub {
                 }
                 return
             }
-            // サーバー指定の間隔を尊重しつつ上下限を付ける
-            let waitMs = min(max(result.timeoutMs, 2000), 15000)
+            // サーバー指定の間隔をそのまま使う（公式方式）。
+            // 自前で短くはしないので制限の心配は小さい。
+            // 下限は暴走防止の0.5秒だけ
+            let waitMs = min(max(result.timeoutMs, 500), 15000)
             try? await Task.sleep(
                 nanoseconds: UInt64(waitMs) * 1_000_000)
         }
