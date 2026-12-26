@@ -368,8 +368,13 @@ struct InnerTubeData {
                 ITParse.findValue(in: json, key: "videoDetails"))
             let isLiveContent =
                 videoDetails?["isLiveContent"] as? Bool == true
-            let looksEndedLiveOrPremiere =
-                looksEndedLive || (isLiveContent && !looksLive)
+            // next応答にはvideoDetailsが無い形もあるため、
+            // microformatのliveBroadcastDetailsでも拾う
+            let hasLiveBroadcast = ITParse.findValue(
+                in: json, key: "liveBroadcastDetails") != nil
+            let looksEndedLiveOrPremiere = looksEndedLive
+                || ((isLiveContent || hasLiveBroadcast)
+                    && !looksLive)
             // MWEBのライブ応答にはライブチャットもコメント欄も
             // 含まれない（VM実測2026-12-19）。チャットトークンが
             // ある場合か、ライブらしくなくコメントトークンがある

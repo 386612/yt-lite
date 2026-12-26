@@ -388,22 +388,10 @@ struct YTLogoSearchBar: View {
                 HStack(spacing: 5) {
                     // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
                     // 中央やや右の白い三角。SFシンボルだと比率が違う
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color(red: 1.0, green: 0.0, blue: 0.0))
-                            .frame(width: 34, height: 24)
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white)
-                            .offset(x: 1)
-                    }
-                    Text(verbatim: Settings.logoText(logoText))
-                        // 公式ロゴ書体寄せ（専用書体は同梱できないため、
-                        // 字間を詰めて近づける）
-                        .font(.system(size: 22, weight: .bold))
-                        .tracking(-0.5)
-                        .foregroundColor(YTColor.primaryText)
-                        .lineLimit(1)
+                    ModeLogoView(isMusic: false)
+                    ModeLogoTextView(
+                        text: Settings.logoText(logoText),
+                        color: YTColor.primaryText)
                 }
                 .contentShape(Rectangle())
             }

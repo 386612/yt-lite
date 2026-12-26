@@ -617,7 +617,8 @@ struct RootView: View {
             .modifier(ModeSwitchModifier(
                 phase: modeSwitchPhase,
                 style: modeSwitchAnimation,
-                direction: modeSwitchDirection))
+                direction: modeSwitchDirection,
+                isMusic: musicMode))
             // TabViewは作り直さない。識別子を変えて作り直すと、
             // 前回のタブに結び付いた画面（UIViewController）が
             // SwiftUIに再利用され、新しいUITabへ結び付け直されて
@@ -831,6 +832,7 @@ struct RootView: View {
         }
         .onChange(of: musicMode) { _, toMusic in
             modeSwitchDirection = toMusic ? 1 : -1
+            ModeSwitchTracker.lastSwitchAt = Date()
             guard modeSwitchAnimation != "none" else {
                 modeSwitchPhase = 1
                 return
@@ -1522,6 +1524,7 @@ private struct ModeSwitchModifier: ViewModifier {
     var phase: CGFloat
     var style: String
     var direction: CGFloat
+    var isMusic: Bool
 
     func body(content: Content) -> some View {
         switch style {
@@ -1545,9 +1548,72 @@ private struct ModeSwitchModifier: ViewModifier {
         case "none":
             content
         default:
+            // 縮小で浮いた端から背後が見えて黒帯にならないよう、
+            // 切替先の背景色を下敷きに敷いてから縮小する
             content
                 .scaleEffect(0.98 + 0.02 * phase)
                 .opacity(phase)
+                .background(isMusic ? Color.black
+                            : YTColor.background)
         }
+    }
+}
+
+/// Music⇔YTLite切替の直後かどうか（ロゴ形状モーフ用）
+enum ModeSwitchTracker {
+    static var lastSwitchAt = Date.distantPast
+    static var justSwitched: Bool {
+        Date().timeIntervalSince(lastSwitchAt) < 1
+    }
+}
+
+/// 左上ロゴ。切替直後だけ、相手側の形（角丸長方形34×24⇔
+/// 円28）から自分の形へモーフする。三角の中心は固定
+struct ModeLogoView: View {
+    var isMusic: Bool
+    @State private var phase: CGFloat = 1
+
+    private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
+        from + (to - from) * phase
+    }
+
+    var body: some View {
+        let width = isMusic ? lerp(34, 28) : lerp(28, 34)
+        let height = isMusic ? lerp(24, 28) : lerp(28, 24)
+        let radius = isMusic ? lerp(6, 14) : lerp(14, 6)
+        ZStack {
+            RoundedRectangle(cornerRadius: radius)
+                .fill(Color(red: 1.0, green: 0.0, blue: 0.0))
+                .frame(width: width, height: height)
+            Image(systemName: "play.fill")
+                .font(.system(size: 12))
+                .foregroundColor(.white)
+                .offset(x: 1)
+        }
+        .frame(width: 34, height: 28)
+        .onAppear {
+            guard ModeSwitchTracker.justSwitched else {
+                phase = 1
+                return
+            }
+            phase = 0
+            withAnimation(.easeInOut(duration: 0.35)) {
+                phase = 1
+            }
+        }
+    }
+}
+
+/// 左上ロゴの文字（両モードで書体・位置を揃える）
+struct ModeLogoTextView: View {
+    var text: String
+    var color: Color
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 22, weight: .bold))
+            .tracking(-0.5)
+            .foregroundColor(color)
+            .lineLimit(1)
     }
 }

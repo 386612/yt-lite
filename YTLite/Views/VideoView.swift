@@ -462,6 +462,37 @@ struct VideoView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
         .onAppear {
+            // 関連一覧は保持分を先に出し、再取得で差し替えない
+            if upNext.isEmpty, session.currentVideo?.id == video.id,
+               !session.upNext.isEmpty {
+                upNext = session.upNext
+            }
+            // 詳細保持分があれば復元する（10分以内の間引き用。
+            // チャットトークンもここで戻る）
+            if detail == nil,
+               let snapshot = session.detailSnapshot,
+               snapshot.videoID == video.id {
+                detail = snapshot.detail
+                channel = snapshot.channel
+                comments = snapshot.comments
+                commentsNextToken = snapshot.commentsNextToken
+                isSubscribed = snapshot.isSubscribed
+                likeState = snapshot.likeState
+                timedToken = snapshot.timedToken
+                commentsToken = snapshot.commentsToken
+                commentsSortTokens = snapshot.commentsSortTokens
+                createCommentParams = snapshot.createCommentParams
+                liveChatContinuation = snapshot.liveChatContinuation
+                liveChatTopContinuation =
+                    snapshot.liveChatTopContinuation
+                liveChatAllContinuation =
+                    snapshot.liveChatAllContinuation
+                liveChatStartsWithTop = snapshot.liveChatStartsWithTop
+                liveChatIsReplay = snapshot.liveChatIsReplay
+                liveChatSendParams = snapshot.liveChatSendParams
+                detailLoading = false
+                commentsLoading = false
+            }
             if current.isLive, liveChatContinuation == nil,
                !detailLoading {
                 Task { await loadDetails() }
@@ -1158,6 +1189,16 @@ struct VideoView: View {
     }
 
     private func loadDetails(retry: Int) async {
+        // 同じ動画の詳細を10分以内に取得済みで保持分を
+        // 復元できている場合は取得を省く（通信と差し替え削減）
+        if retry == 0, detail != nil,
+           let snapshot = session.detailSnapshot,
+           snapshot.videoID == video.id,
+           Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
+            detailLoading = false
+            commentsLoading = false
+            return
+        }
         if retry == 0 {
             guard !loadDetailsRunning else { return }
             loadDetailsRunning = true
@@ -1195,14 +1236,19 @@ struct VideoView: View {
         if let fetchedChannel = page.channel {
             channel = fetchedChannel
         }
-        upNext = page.upNext
+        // 関連一覧は一度出したら保持し、再取得で差し替えない
+        // （並びの変化より位置が跳ぶ害の方が大きい）
+        if upNext.isEmpty {
+            upNext = page.upNext
+        }
         AvatarStore.shared.seedFromVideos(page.upNext)
         if let fetchedChannel = page.channel {
             AvatarStore.shared.seedFromChannels([fetchedChannel])
         }
         detailLoading = false
         // 横全画面の上プル「その他の動画」欄用にセッションへ渡す
-        if session.currentVideo?.id == video.id {
+        if session.currentVideo?.id == video.id,
+           session.upNext.isEmpty {
             session.upNext = page.upNext
         }
         // チャプター（概要欄タイムスタンプ）
@@ -1277,6 +1323,21 @@ struct VideoView: View {
             }
         }
         commentsLoading = false
+        session.detailSnapshot = VideoDetailSnapshot(
+            videoID: video.id, fetchedAt: Date(),
+            detail: detail, channel: channel,
+            comments: comments,
+            commentsNextToken: commentsNextToken,
+            isSubscribed: isSubscribed, likeState: likeState,
+            timedToken: timedToken, commentsToken: commentsToken,
+            commentsSortTokens: commentsSortTokens,
+            createCommentParams: createCommentParams,
+            liveChatContinuation: liveChatContinuation,
+            liveChatTopContinuation: liveChatTopContinuation,
+            liveChatAllContinuation: liveChatAllContinuation,
+            liveChatStartsWithTop: liveChatStartsWithTop,
+            liveChatIsReplay: liveChatIsReplay,
+            liveChatSendParams: liveChatSendParams)
         await danmakuTask?.value
     }
 }

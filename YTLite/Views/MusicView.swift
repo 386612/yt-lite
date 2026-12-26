@@ -1577,19 +1577,10 @@ private struct MusicViewContent: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    ZStack {
-                        Circle().fill(
-                            Color(red: 1.0, green: 0.0, blue: 0.0))
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(.white)
-                            .offset(x: 1)
-                    }
-                    Text("Music")
-                        .font(.system(size: 22, weight: .bold))
-                        .tracking(-0.5)
-                        .foregroundColor(.white)
+                    ModeLogoView(isMusic: true)
+                    ModeLogoTextView(text: "Music",
+                                     color: .white)
+
                 }
                 .contentShape(Rectangle())
             }

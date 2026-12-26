@@ -2245,6 +2245,19 @@ final class PlayerController: ObservableObject {
     func refreshAudioTracks() async {
         guard let item = player.currentItem else { return }
         let generation = loadGeneration
+        // HLS内の字幕レンディションはシステムが自動選択して
+        // アプリの字幕オフでも表示されることがある（自動翻訳
+        // 字幕が映像枠からはみ出して出ていた）。字幕は自前
+        // オーバーレイで出すため、legible選択は常に切る
+        if let legible = (try? await item.asset
+            .loadMediaSelectionGroup(for: .legible)) ?? nil,
+           legible.allowsEmptySelection,
+           item.currentMediaSelection
+               .selectedMediaOption(in: legible) != nil {
+            item.select(nil, in: legible)
+        }
+        guard generation == loadGeneration,
+              item === player.currentItem else { return }
         let group: AVMediaSelectionGroup? =
             (try? await item.asset
                 .loadMediaSelectionGroup(for: .audible)) ?? nil
