@@ -90,7 +90,14 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// （セーフエリア+58pt）で求めると、タブバーの実高さ
     /// （既存デザインの自前バー分など）と食い違い、着地で
     /// タブバーへ侵入してから上へ戻って見えていた
-    @Published var miniRestingFrame: CGRect = .zero
+    /// 実体はtransition側の素の値。@Publishedに置くと計測の
+    /// たびにセッション購読者全体へ通知が飛ぶ。読む側は
+    /// 遷移開始・タップ判定の時点で現在値を読むだけなので
+    /// 通知は不要（書き込み側の同値ガードはRootView）
+    var miniRestingFrame: CGRect {
+        get { transition.miniRestingFrame }
+        set { transition.miniRestingFrame = newValue }
+    }
     /// 最小化遷移中か（完了まで動画ページを残してプレーヤー自体を運ぶ）。
     /// 遷移中のタッチで動画ページ側ジェスチャーが進行度を0へ戻して
     /// 急に動画ページが再表示されるのを防ぐため、RootViewが
@@ -3607,7 +3614,19 @@ struct MiniPlayerView: View {
     }
 
     var body: some View {
-        if let video = session.currentVideo {
+        // 動画ページ表示中（透明）の間は中身を作らない。
+        // session/controllerの変化で再評価されても空の枠だけ
+        // なので安い。着地直前の復帰（miniLayerWarmed→
+        // miniRevealed）で従来通り中身が戻るため、映像
+        // レイヤーの温め・下敷き・差し替えのタイミングは不変。
+        // 枠寸法は定位置計測（RootViewのGeometryReader）が
+        // ずれないよう通常時と同じ240×135に固定する
+        if session.presentedVideo != nil,
+           !session.miniLayerWarmed,
+           !session.miniRevealed {
+            Color.clear
+                .frame(width: 240, height: 240 * 9.0 / 16.0)
+        } else if let video = session.currentVideo {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     ZStack {

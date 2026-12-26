@@ -3574,6 +3574,10 @@ final class PageTransitionState {
     let drag = PageDragProgressState()
     let miniOffset = MiniOffsetState()
     let flags = PageTransitionFlagsState()
+    /// ミニプレーヤー定位置の実測フレーム。通知不要のため
+    /// @Publishedにせず素の値で持つ（PlaybackSession経由で
+    /// 読み書きする）
+    var miniRestingFrame: CGRect = .zero
 
     var pageDragProgress: CGFloat {
         get { drag.value }

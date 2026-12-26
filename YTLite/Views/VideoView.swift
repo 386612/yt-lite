@@ -794,6 +794,23 @@ struct VideoView: View {
                     },
                     onChannelTap:
                         handleDescriptionChannelTap)
+                // 最下部右下の^で折りたたむ
+                HStack {
+                    Spacer()
+                    Button {
+                        withAnimation {
+                            showDescription = false
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.subheadline.bold())
+                            .foregroundColor(
+                                YTColor.primaryText)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -1615,9 +1632,8 @@ struct LinkedTextView: View {
             }
             let original = ns.substring(with: link.range)
             var segment: AttributedString
-            if let mention = link.mention,
-               mention.externalURL != nil {
-                // 公式の外部リンクチップ風に、背景ピル＋
+            if link.mention != nil {
+                // 公式のリンクチップ風に、背景ピル＋
                 // プラットフォーム文字アイコンで表示する
                 // （AttributedStringでは角丸にできないため
                 // 背景色＋前後空白で近づける）
@@ -1653,6 +1669,10 @@ struct LinkedTextView: View {
     /// ドメイン判定の文字で表示する
     static func platformIcon(
         for url: URL) -> String {
+        // チャンネルメンションのチップ用
+        if url.scheme == "ytlite-channel" {
+            return "▶"
+        }
         let host = url.host?.lowercased() ?? ""
         func matches(_ domains: [String]) -> Bool {
             domains.contains {
@@ -1816,6 +1836,10 @@ struct LinkedTextView: View {
     /// iconURLの画像が取れない時の代用
     static func platformIconImage(
         for url: URL) -> UIImage? {
+        // チャンネルメンションのチップ用
+        if url.scheme == "ytlite-channel" {
+            return youtubeIconImage
+        }
         let host = url.host?.lowercased() ?? ""
         func matches(_ domains: [String]) -> Bool {
             domains.contains {
@@ -1848,6 +1872,9 @@ struct LinkedTextView: View {
         }
         if matches(["pixiv.net"]) {
             return pixivIconImage
+        }
+        if matches(["youtube.com", "youtu.be"]) {
+            return youtubeIconImage
         }
         return nil
     }
@@ -1956,29 +1983,12 @@ struct LinkedTextView: View {
         }
     }
 
-    /// ニコニコ。黒丸＋白n簡略形（1回だけ生成）
-    static let niconicoIconImage: UIImage = drawnIcon { side in
-        UIColor.black.setFill()
-        UIBezierPath(ovalIn: CGRect(
-            x: 0, y: 0,
-            width: side, height: side)).fill()
-        UIColor.white.setStroke()
-        let n = UIBezierPath()
-        n.move(to: CGPoint(x: side * 0.34,
-                           y: side * 0.72))
-        n.addLine(to: CGPoint(x: side * 0.34,
-                              y: side * 0.34))
-        n.addQuadCurve(
-            to: CGPoint(x: side * 0.66,
-                        y: side * 0.48),
-            controlPoint: CGPoint(x: side * 0.66,
-                                  y: side * 0.30))
-        n.addLine(to: CGPoint(x: side * 0.66,
-                              y: side * 0.72))
-        n.lineWidth = side * 0.11
-        n.lineCapStyle = .round
-        n.stroke()
-    }
+    /// ニコニコ。白円＋黒いテレビ型の円形画像
+    static let niconicoIconImage: UIImage = {
+        let data = Data(base64Encoded:
+            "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")!
+        return UIImage(data: data)!
+    }()
 
     /// pixiv。青＋白P簡略形（1回だけ生成）
     static let pixivIconImage: UIImage = drawnIcon { side in
@@ -2022,6 +2032,29 @@ struct LinkedTextView: View {
                               y: side * 0.45))
         p.close()
         p.fill()
+    }
+
+    /// YouTube。赤い角丸＋白い再生三角形
+    /// （チャンネルメンションのチップ用、1回だけ生成）
+    static let youtubeIconImage: UIImage = drawnIcon { side in
+        UIColor(red: 1, green: 0, blue: 0,
+                alpha: 1).setFill()
+        UIBezierPath(
+            roundedRect: CGRect(
+                x: side * 0.02, y: side * 0.14,
+                width: side * 0.96,
+                height: side * 0.72),
+            cornerRadius: side * 0.18).fill()
+        UIColor.white.setFill()
+        let triangle = UIBezierPath()
+        triangle.move(to: CGPoint(
+            x: side * 0.42, y: side * 0.35))
+        triangle.addLine(to: CGPoint(
+            x: side * 0.42, y: side * 0.65))
+        triangle.addLine(to: CGPoint(
+            x: side * 0.68, y: side * 0.50))
+        triangle.close()
+        triangle.fill()
     }
 
     /// メンション文字列の本文内位置。応答の索引単位が
@@ -2411,9 +2444,19 @@ private struct DescriptionChipTextView:
             _ uiView: UITextView) -> String {
             let icons = parent.mentions.compactMap {
                 mention -> String? in
-                guard let iconURL = mention.iconURL
+                if let iconURL = mention.iconURL {
+                    let key = iconURL.absoluteString
+                    return key
+                        + (iconImages[key] != nil
+                           ? ":img" : ":txt")
+                }
+                // チャンネルメンションで応答に
+                // アイコンが無い場合はアバター取得
+                // 状況をキーに含める
+                guard mention.externalURL == nil,
+                      !mention.channelID.isEmpty
                 else { return nil }
-                let key = iconURL.absoluteString
+                let key = "avatar:" + mention.channelID
                 return key
                     + (iconImages[key] != nil
                        ? ":img" : ":txt")
@@ -2460,7 +2503,7 @@ private struct DescriptionChipTextView:
                     parent.text, mentions: parent.mentions)
                 : []
             let hasChip = links.contains {
-                $0.mention?.externalURL != nil
+                $0.mention != nil
             }
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineSpacing = hasChip ? 3 : 2
@@ -2491,15 +2534,21 @@ private struct DescriptionChipTextView:
                 }
                 let original = ns.substring(
                     with: link.range)
-                if let mention = link.mention,
-                   mention.externalURL != nil {
+                if let mention = link.mention {
                     result.append(chipString(
                         label: original
                             .trimmingCharacters(
                                 in:
                                 .whitespacesAndNewlines),
                         url: link.url,
+                        // チャンネルは応答のアイコン
+                        // （アバター）を優先し、無ければ
+                        // アバター取得分、それも無ければ
+                        // YouTubeアイコンにフォールバック
                         iconURL: mention.iconURL,
+                        avatarChannelID:
+                            mention.externalURL == nil
+                            ? mention.channelID : nil,
                         font: chipFont,
                         paragraph: paragraph))
                 } else {
@@ -2585,10 +2634,12 @@ private struct DescriptionChipTextView:
             }
         }
 
-        /// 外部リンク1件分のチップ文字列。
+        /// チップ1件分の文字列（外部リンク・
+        /// チャンネルメンション）。
         /// 前後の空白がピルの横余白になる
         private func chipString(
             label: String, url: URL, iconURL: URL?,
+            avatarChannelID: String? = nil,
             font: UIFont,
             paragraph: NSParagraphStyle
         ) -> NSAttributedString {
@@ -2607,10 +2658,21 @@ private struct DescriptionChipTextView:
                 ]
             let chip = NSMutableAttributedString(
                 string: " ", attributes: attributes)
-            // iconURLの画像を優先し、無ければ
-            // 対応プラットフォームは描画アイコンを使う
-            let fetchedIcon = iconURL.flatMap {
+            // iconURLの画像を優先し、チャンネルは
+            // アバター取得分、無ければ対応
+            // プラットフォームの描画アイコンを使う
+            var fetchedIcon = iconURL.flatMap {
                 iconImages[$0.absoluteString]
+            }
+            if fetchedIcon == nil,
+               let avatarChannelID {
+                fetchedIcon = iconImages[
+                    "avatar:" + avatarChannelID]
+            }
+            // チャンネルのアバターは円形に切り抜く
+            if let fetched = fetchedIcon,
+               avatarChannelID != nil {
+                fetchedIcon = Self.circularIcon(fetched)
             }
             let iconImage = fetchedIcon
                 ?? LinkedTextView.platformIconImage(for: url)
@@ -2647,17 +2709,65 @@ private struct DescriptionChipTextView:
         /// 初回から画像で出す
         private func preloadCachedIcons() {
             for mention in parent.mentions {
-                guard let iconURL = mention.iconURL
+                if let iconURL = mention.iconURL {
+                    let key = iconURL.absoluteString
+                    guard iconImages[key] == nil,
+                          let cached = ImageCache.shared
+                              .cached(
+                                  iconURL,
+                                  maxPixelSize: 48)
+                    else { continue }
+                    iconImages[key] = cached
+                    continue
+                }
+                // チャンネルで応答にアイコンが無い
+                // 場合は、解決済みアバターURLの
+                // キャッシュ画像を先に読み込む
+                guard mention.externalURL == nil,
+                      ITParse.isValidChannelID(
+                          mention.channelID),
+                      let avatarURL = MainActor
+                          .assumeIsolated {
+                              AvatarStore.shared.avatarURL(
+                                  for: mention.channelID)
+                          }
                 else { continue }
-                let key = iconURL.absoluteString
+                let key = "avatar:" + mention.channelID
                 guard iconImages[key] == nil,
                       let cached = ImageCache.shared
                           .cached(
-                              iconURL,
+                              avatarURL,
                               maxPixelSize: 48)
                 else { continue }
                 iconImages[key] = cached
             }
+        }
+
+        /// アバター画像を円形に切り抜く
+        private static func circularIcon(
+            _ image: UIImage) -> UIImage {
+            let side: CGFloat = 48
+            let format =
+                UIGraphicsImageRendererFormat.default()
+            format.opaque = false
+            let renderer = UIGraphicsImageRenderer(
+                size: CGSize(width: side, height: side),
+                format: format)
+            return renderer.image { _ in
+                UIBezierPath(ovalIn: CGRect(
+                    x: 0, y: 0,
+                    width: side, height: side)).addClip()
+                // 中央を正方形に切り取る形で描く
+                let scale = max(
+                    side / image.size.width,
+                    side / image.size.height)
+                let width = image.size.width * scale
+                let height = image.size.height * scale
+                image.draw(in: CGRect(
+                    x: (side - width) / 2,
+                    y: (side - height) / 2,
+                    width: width, height: height))
+            }.withRenderingMode(.alwaysOriginal)
         }
 
         /// アイコン画像の取得。取れたら親へ知らせて
@@ -2665,17 +2775,73 @@ private struct DescriptionChipTextView:
         /// 文字アイコンのまま（再試行はしない）
         private func requestIcons() {
             for mention in parent.mentions {
-                guard let iconURL = mention.iconURL
+                if let iconURL = mention.iconURL {
+                    let key = iconURL.absoluteString
+                    guard iconImages[key] == nil,
+                          !iconInFlight.contains(key)
+                    else { continue }
+                    iconInFlight.insert(key)
+                    Task { @MainActor [weak self] in
+                        let fetched = await ImageCache.shared
+                            .image(
+                                for: iconURL,
+                                maxPixelSize: 48)
+                        guard let self else { return }
+                        self.iconInFlight.remove(key)
+                        guard let fetched else { return }
+                        self.iconImages[key] = fetched
+                        self.parent.onIconsLoaded?()
+                    }
+                    continue
+                }
+                // チャンネルメンションで応答に
+                // アイコンが無い場合は、その
+                // チャンネルのアバターを取る。
+                // 失敗時はYouTubeアイコンのまま
+                guard mention.externalURL == nil,
+                      !mention.channelID.isEmpty
                 else { continue }
-                let key = iconURL.absoluteString
+                let channelID = mention.channelID
+                let key = "avatar:" + channelID
                 guard iconImages[key] == nil,
                       !iconInFlight.contains(key)
                 else { continue }
                 iconInFlight.insert(key)
                 Task { @MainActor [weak self] in
+                    var resolved = channelID
+                    if !ITParse.isValidChannelID(resolved) {
+                        guard let id = await InnerTubeData()
+                            .resolveChannelHandle(channelID)
+                        else {
+                            self?.iconInFlight.remove(key)
+                            return
+                        }
+                        resolved = id
+                    }
+                    var avatarURL = AvatarStore.shared
+                        .avatarURL(for: resolved)
+                    if avatarURL == nil {
+                        AvatarStore.shared.request(resolved)
+                        // 解決完了を待つ（最大約15秒）。
+                        // AvatarStore側で並列数・失敗時の
+                        // 再試行間隔は制御されている
+                        for _ in 0..<30 {
+                            try? await Task.sleep(
+                                nanoseconds: 500_000_000)
+                            if let url = AvatarStore.shared
+                                .avatarURL(for: resolved) {
+                                avatarURL = url
+                                break
+                            }
+                        }
+                    }
+                    guard let avatarURL else {
+                        self?.iconInFlight.remove(key)
+                        return
+                    }
                     let fetched = await ImageCache.shared
                         .image(
-                            for: iconURL,
+                            for: avatarURL,
                             maxPixelSize: 48)
                     guard let self else { return }
                     self.iconInFlight.remove(key)
@@ -2687,6 +2853,26 @@ private struct DescriptionChipTextView:
         }
 
         // MARK: リンクタップ
+
+        /// チップのタップ先。チャンネルメンションは
+        /// チャンネルへ、外部リンクはブラウザへ
+        private func chipAction(
+            for url: URL) -> UIAction? {
+            if url.scheme == "ytlite-channel" {
+                let channelID = String(
+                    url.path.dropFirst())
+                guard !channelID.isEmpty else {
+                    return nil
+                }
+                return UIAction { [weak self] _ in
+                    self?.parent
+                        .onChannelTap?(channelID)
+                }
+            }
+            return UIAction { [weak self] _ in
+                self?.parent.onOpenExternal?(url)
+            }
+        }
 
         func textView(
             _ textView: UITextView,
@@ -2716,17 +2902,13 @@ private struct DescriptionChipTextView:
             case .tag(let tag):
                 guard let url = URL(string: tag)
                 else { return nil }
-                return UIAction { [weak self] _ in
-                    self?.parent.onOpenExternal?(url)
-                }
+                return chipAction(for: url)
             case .textAttachment(let attachment):
                 guard let chip = attachment
                         as? DescriptionChipIconAttachment,
                       let url = chip.url
                 else { return defaultAction }
-                return UIAction { [weak self] _ in
-                    self?.parent.onOpenExternal?(url)
-                }
+                return chipAction(for: url)
             @unknown default:
                 return defaultAction
             }
