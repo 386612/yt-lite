@@ -13,6 +13,9 @@ struct SyncedLyricsView: View {
     /// 現在行。clockを購読すると0.25秒ごとに一覧全体が
     /// 再評価されるため、行が変わった時だけ更新する
     @State private var currentIndex: Int = -1
+    /// 間奏中なら、その間奏の直前の行番号（前奏は-1）。
+    /// ドットのアニメーションと追従スクロールに使う
+    @State private var activeGapAfter: Int?
 
     init(player: PlayerController, lines: [SyncedLyricLine],
          footer: String?, offset: Double, wordSyncOn: Bool) {
@@ -38,11 +41,109 @@ struct SyncedLyricsView: View {
         return lo - 1
     }
 
+    /// 間奏とみなす行間の空き（秒）
+    private static let gapThreshold: Double = 8
+
+    /// 行 after の後ろ（after=-1 は冒頭の前奏）に
+    /// 間奏ドット行を入れるか
+    private func hasGap(after: Int) -> Bool {
+        if after < 0 {
+            guard let first = lines.first,
+                  !first.text.isEmpty else { return false }
+            return first.time - offset >= Self.gapThreshold
+        }
+        guard after + 1 < lines.count,
+              !lines[after].text.isEmpty,
+              !lines[after + 1].text.isEmpty else {
+            return false
+        }
+        return lines[after + 1].time - lines[after].time
+            >= Self.gapThreshold
+    }
+
+    /// 間奏の開始時刻（歌詞時刻系）。直前の行を歌い終わる
+    /// 目安からドットを動かし始める。単語時刻があれば
+    /// 最後の単語の終わり、無ければ文字数からの推定
+    /// （カラオケ色付けの上限と同じ係数）
+    private func gapStart(after: Int) -> Double {
+        if after < 0 { return offset }
+        let line = lines[after]
+        let gap = lines[after + 1].time - line.time
+        let sung: Double
+        if let lastEnd = line.words.map(\.end).max(),
+           lastEnd > line.time {
+            sung = lastEnd - line.time
+        } else {
+            sung = max(3, Double(line.text.count) * 0.34)
+        }
+        return line.time + min(sung, max(gap - 1.5, 0))
+    }
+
+    /// 間奏の終了時刻（歌詞時刻系）。次行の開始
+    private func gapEnd(after: Int) -> Double {
+        if after < 0 { return lines.first?.time ?? offset }
+        return lines[after + 1].time
+    }
+
+    /// 再生位置 time で間奏中なら直前の行番号を返す
+    private func activeGap(at time: Double,
+                           index: Int) -> Int? {
+        if index < 0 {
+            return hasGap(after: -1) ? -1 : nil
+        }
+        guard hasGap(after: index),
+              time + offset >= gapStart(after: index) else {
+            return nil
+        }
+        return index
+    }
+
+    /// 歌詞行と間奏ドット行を混ぜた表示行
+    private var rows: [LyricRow] {
+        var result: [LyricRow] = []
+        if hasGap(after: -1) {
+            result.append(.gap(after: -1))
+        }
+        for (index, line) in lines.enumerated() {
+            result.append(.line(line))
+            if hasGap(after: index) {
+                result.append(.gap(after: index))
+            }
+        }
+        return result
+    }
+
+    private var shouldAutoScroll: Bool {
+        guard let manualScrollAt else { return true }
+        return Date().timeIntervalSince(manualScrollAt) >= 5
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    ForEach(lines) { line in
+                    ForEach(rows) { row in
+                        if case .gap(let after) = row {
+                            InterludeDotsView(
+                                player: player,
+                                active: activeGapAfter == after,
+                                start: gapStart(after: after)
+                                    - offset,
+                                end: gapEnd(after: after)
+                                    - offset)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    player.seek(to: max(
+                                        gapStart(after: after)
+                                            - offset, 0))
+                                    if !player.isPlaying {
+                                        player.play()
+                                    }
+                                }
+                                .id(row.id)
+                        } else if case .line(let line) = row {
                         let isCurrent = line.id == currentIndex
                         Group {
                             if isCurrent,
@@ -76,6 +177,7 @@ struct SyncedLyricsView: View {
                                 if !player.isPlaying { player.play() }
                             }
                             .id(line.id)
+                        }
                     }
                     if let footer {
                         Text(footer)
@@ -102,13 +204,15 @@ struct SyncedLyricsView: View {
                 DragGesture(minimumDistance: 8)
                     .onChanged { _ in manualScrollAt = Date() })
             .onChange(of: currentIndex) { _, index in
-                guard index >= 0 else { return }
-                if let manualScrollAt,
-                   Date().timeIntervalSince(manualScrollAt) < 5 {
-                    return
-                }
+                guard index >= 0, shouldAutoScroll else { return }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo(index, anchor: .center)
+                }
+            }
+            .onChange(of: activeGapAfter) { _, gap in
+                guard let gap, shouldAutoScroll else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("gap-\(gap)", anchor: .center)
                 }
             }
             .onReceive(player.clock.$currentTime) { time in
@@ -116,10 +220,18 @@ struct SyncedLyricsView: View {
                 if index != currentIndex {
                     currentIndex = index
                 }
+                let gap = activeGap(at: time, index: index)
+                if gap != activeGapAfter {
+                    activeGapAfter = gap
+                }
             }
             .onAppear {
                 currentIndex = index(at: player.currentTime)
-                if currentIndex >= 0 {
+                activeGapAfter = activeGap(
+                    at: player.currentTime, index: currentIndex)
+                if let gap = activeGapAfter {
+                    proxy.scrollTo("gap-\(gap)", anchor: .center)
+                } else if currentIndex >= 0 {
                     proxy.scrollTo(currentIndex, anchor: .center)
                 }
             }
@@ -329,3 +441,118 @@ struct KaraokeLyricLineView: View {
     }
 }
 
+
+/// 歌詞の表示行。間奏ドット行は直前の行番号で識別する
+/// （前奏は-1）
+private enum LyricRow: Identifiable {
+    case line(SyncedLyricLine)
+    case gap(after: Int)
+
+    var id: String {
+        switch self {
+        case .line(let line): return "line-\(line.id)"
+        case .gap(let after): return "gap-\(after)"
+        }
+    }
+}
+
+/// 間奏の弾むドット（Apple Music風）。間奏の進行に
+/// 合わせて1個目→2個目→3個目と順に濃くなる。
+/// 間奏中かつ再生中だけ30fpsで描き直し、それ以外は
+/// 静止表示にする。LazyVStack内なので画面外の行は
+/// 生成されない。再生位置はカラオケ行と同じく
+/// 0.25秒ごとのclock更新をアンカーに補間する
+private struct InterludeDotsView: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject private var clock: PlaybackClock
+    let active: Bool
+    /// 間奏の開始・終了（メディア時刻）
+    let start: Double
+    let end: Double
+
+    @State private var anchorMedia: Double = 0
+    @State private var anchorWall: Date = Date()
+    @State private var anchorRate: Double = 1
+
+    init(player: PlayerController, active: Bool,
+         start: Double, end: Double) {
+        self.player = player
+        _clock = ObservedObject(wrappedValue: player.clock)
+        self.active = active
+        self.start = start
+        self.end = end
+    }
+
+    private var playing: Bool { player.isPlaying }
+
+    var body: some View {
+        TimelineView(
+            .animation(minimumInterval: 1.0 / 30.0,
+                       paused: !(active && playing))
+        ) { context in
+            let progress = gapProgress(
+                at: interpolatedTime(at: context.date))
+            HStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { index in
+                    Circle()
+                        .fill(Color.white.opacity(
+                            dotOpacity(index: index,
+                                       progress: progress)))
+                        .frame(width: 11, height: 11)
+                        .offset(y: bounce(
+                            at: context.date, index: index))
+                }
+            }
+            .frame(height: 30)
+        }
+        .onChange(of: clock.currentTime) { _, newValue in
+            let predicted = interpolatedTime(at: Date())
+            if abs(newValue - predicted) > 0.6 || !playing {
+                anchorMedia = newValue
+            } else {
+                anchorMedia = predicted
+                    + (newValue - predicted) * 0.25
+            }
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onAppear {
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+    }
+
+    private func interpolatedTime(at date: Date) -> Double {
+        guard playing else { return player.currentTime }
+        return anchorMedia
+            + date.timeIntervalSince(anchorWall) * anchorRate
+    }
+
+    /// 間奏の進行率0〜1。間奏中でなければ0
+    private func gapProgress(at now: Double) -> Double {
+        guard active else { return 0 }
+        let span = max(end - start, 0.1)
+        return min(max((now - start) / span, 0), 1)
+    }
+
+    /// 進行率を3等分し、ドットごとに順に濃くする
+    private func dotOpacity(index: Int,
+                            progress: Double) -> Double {
+        let local = min(max(progress * 3 - Double(index), 0), 1)
+        return 0.35 + 0.6 * local
+    }
+
+    /// 順に弾む。位相をずらして波のように見せる
+    private func bounce(at date: Date, index: Int) -> Double {
+        guard active, playing else { return 0 }
+        let phase = date.timeIntervalSinceReferenceDate * 2.2
+            - Double(index) * 0.55
+        return -abs(sin(phase)) * 7
+    }
+}

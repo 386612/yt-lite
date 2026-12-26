@@ -40,15 +40,14 @@ enum Format {
         return s.hasSuffix(".0") ? String(s.dropLast(2)) : s
     }
 
-    /// 公式ホーム方式の視聴回数表記（「▷ 374万」）。
-    /// 「回視聴」は付けない
+    /// 公式ホーム方式の視聴回数表記（「374万回視聴」）。
     static func viewCountText(_ value: Int64?) -> String? {
         guard let value else { return nil }
-        return "▷ " + compactCount(value)
+        return compactCount(value) + L("回視聴")
     }
 
     /// サーバー表記「1,467,560 回視聴」を公式ホームの
-    /// 短縮表記「▷ 146万」に統一する。
+    /// 短縮表記「146万回視聴」に統一する。
     /// ライブ視聴中表記はそのまま。
     static func normalizeViewCountText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }
@@ -72,7 +71,7 @@ enum Format {
         return text
     }
 
-    /// 「146万」「1.2億」「1,467,560」等から数値を復元する
+    /// 「146万回視聴」「1.2億」「1,467,560」等から数値を復元する
     private static func parseJapaneseCount(_ text: String) -> Int64? {
         let cleaned = text.replacingOccurrences(of: ",", with: "")
         var number = ""

@@ -781,37 +781,19 @@ struct VideoView: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
-                // 外部リンクがある時だけ、角丸チップ＋
-                // アイコンで出す専用表示にする。それ以外は
-                // 従来のLinkedTextView（選択・リンク化）
-                if (current.descriptionMentions ?? [])
-                    .contains(where: {
-                        $0.externalURL != nil
-                    }) {
-                    DescriptionTextView(
-                        text: current.descriptionText,
-                        mentions:
-                            current.descriptionMentions ?? [],
-                        onSeek: {
-                            session.player.seek(to: $0)
-                        },
-                        onChannelTap:
-                            handleDescriptionChannelTap)
-                } else {
-                    LinkedTextView(
-                        text: current.descriptionText,
-                        mentions:
-                            current.descriptionMentions ?? [],
-                        onSeek: {
-                            session.player.seek(to: $0)
-                        },
-                        onChannelTap:
-                            handleDescriptionChannelTap)
-                        .textSelection(.enabled)
-                        .font(.footnote)
-                        .foregroundColor(
-                            YTColor.primaryText)
-                }
+                // SwiftUI TextのtextSelectionはiOSでは
+                // 全文コピーのみで範囲選択できないため、
+                // 概要欄は常にUITextView方式で出す
+                // （外部リンクの角丸チップも兼ねる）
+                DescriptionTextView(
+                    text: current.descriptionText,
+                    mentions:
+                        current.descriptionMentions ?? [],
+                    onSeek: {
+                        session.player.seek(to: $0)
+                    },
+                    onChannelTap:
+                        handleDescriptionChannelTap)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -1634,7 +1616,7 @@ struct LinkedTextView: View {
                         + label + " ")
                 segment.link = link.url
                 segment.foregroundColor = YTColor.primaryText
-                segment.backgroundColor = YTColor.surface
+                segment.backgroundColor = YTColor.primaryText.opacity(0.12)
                 segment.font = .footnote.weight(.semibold)
             } else {
                 segment = AttributedString(original)
@@ -1820,10 +1802,87 @@ private final class DescriptionChipIconAttachment:
     var url: URL?
 }
 
+/// 選択可能テキストの断片（通常文字 or 絵文字画像）
+private struct RichTextPiece {
+    var text: String
+    var image: UIImage?
+}
+
+/// コメント本文用の選択可能表示。SwiftUI Textの
+/// textSelectionはiOSでは全文コピーのみで範囲選択
+/// できないため、概要欄と同じUITextView方式を使う。
+/// 絵文字画像の取得・反映はEmojiImageStoreに任せ、
+/// 取得済み画像だけを断片として渡す
+private struct SelectableEmojiTextView: View {
+    let segments: [EmojiTextSegment]
+    let text: String
+    var linkify: Bool = false
+    var lineLimit: Int = 0
+    var selectable: Bool = true
+    var onSeek: ((Double) -> Void)? = nil
+    @ObservedObject private var store = EmojiImageStore.shared
+
+    private var requestKey: [String] {
+        segments.map {
+            $0.emojiURL?.absoluteString ?? $0.text
+        }
+    }
+
+    private var pieces: [RichTextPiece] {
+        if segments.isEmpty {
+            return [RichTextPiece(text: text, image: nil)]
+        }
+        var result: [RichTextPiece] = []
+        for segment in segments {
+            if let image = store.image(for: segment) {
+                result.append(RichTextPiece(
+                    text: segment.text, image: image))
+            } else if store.resolvedURL(for: segment) == nil,
+                      let split = store
+                          .splitKnownShortcuts(segment.text) {
+                for piece in split {
+                    let image = piece.url.flatMap {
+                        store.image(for: $0)
+                    }
+                    result.append(RichTextPiece(
+                        text: piece.text, image: image))
+                }
+            } else {
+                result.append(RichTextPiece(
+                    text: segment.text, image: nil))
+            }
+        }
+        return result
+    }
+
+    var body: some View {
+        DescriptionChipTextView(
+            text: text,
+            pieces: pieces,
+            fontPointSize: 14,
+            lineLimit: lineLimit,
+            linkify: linkify,
+            selectable: selectable,
+            emojiRevision: store.revision,
+            onSeek: onSeek)
+            .task(id: requestKey) {
+                store.request(segments)
+            }
+    }
+}
+
 private struct DescriptionChipTextView:
     UIViewRepresentable {
     let text: String
     var mentions: [DescriptionMention] = []
+    /// コメント本文用。nilならtext＋mentionsで構築
+    var pieces: [RichTextPiece]? = nil
+    /// nilならfootnote（概要欄）
+    var fontPointSize: CGFloat? = nil
+    var lineLimit: Int = 0
+    var linkify: Bool = true
+    var selectable: Bool = true
+    var emojiRevision: Int = 0
     var iconRevision: Int = 0
     var onSeek: ((Double) -> Void)? = nil
     var onChannelTap: ((String) -> Void)? = nil
@@ -1845,12 +1904,17 @@ private struct DescriptionChipTextView:
         let view = UITextView(
             frame: .zero, textContainer: container)
         view.isEditable = false
-        view.isSelectable = true
+        view.isSelectable = selectable
+        view.isUserInteractionEnabled = selectable
         view.isScrollEnabled = false
         view.backgroundColor = .clear
         // チップ背景が上下2pt広がる分だけ余白を取る
+        // （コメント本文はチップが無いので余白なし）
+        let inset: CGFloat = pieces == nil ? 2 : 0
         view.textContainerInset = UIEdgeInsets(
-            top: 2, left: 0, bottom: 2, right: 0)
+            top: inset, left: 0, bottom: inset, right: 0)
+        container.maximumNumberOfLines = lineLimit
+        container.lineBreakMode = .byTruncatingTail
         view.dataDetectorTypes = []
         // 既定の下線付き青で上書きされないよう明示する
         view.linkTextAttributes = [
@@ -1864,6 +1928,8 @@ private struct DescriptionChipTextView:
     func updateUIView(
         _ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
+        uiView.textContainer.maximumNumberOfLines =
+            lineLimit
         context.coordinator.refresh(uiView)
     }
 
@@ -1957,15 +2023,26 @@ private struct DescriptionChipTextView:
                 .preferredContentSizeCategory.rawValue
             let theme = UserDefaults.standard.string(
                 forKey: Settings.themeModeKey) ?? ""
+            let piecesKey = parent.pieces?.map {
+                $0.text
+                    + ($0.image != nil ? ":img" : ":txt")
+            }.joined(separator: "\u{2}") ?? ""
             return parent.text + "\u{1}" + mentionsKey
                 + "\u{1}" + icons
+                + "\u{1}" + piecesKey
                 + "\u{1}\(style):\(category):\(theme)"
                 + ":\(parent.iconRevision)"
+                + ":\(parent.emojiRevision)"
+                + ":\(parent.fontPointSize ?? 0)"
+                + ":\(parent.lineLimit)"
+                + ":\(parent.linkify)"
         }
 
         private func buildAttributedText()
             -> NSAttributedString {
-            let baseFont = UIFont.preferredFont(
+            let baseFont = parent.fontPointSize.map {
+                UIFont.systemFont(ofSize: $0)
+            } ?? UIFont.preferredFont(
                 forTextStyle: .footnote)
             let chipFont = UIFont.systemFont(
                 ofSize: baseFont.pointSize,
@@ -1980,6 +2057,12 @@ private struct DescriptionChipTextView:
                     .paragraphStyle: paragraph,
                 ]
             let result = NSMutableAttributedString()
+            if let pieces = parent.pieces {
+                appendPieces(
+                    pieces, to: result,
+                    baseAttributes: baseAttributes)
+                return result
+            }
             let ns = parent.text as NSString
             let links = LinkedTextView.linkRanges(
                 parent.text, mentions: parent.mentions)
@@ -2026,6 +2109,69 @@ private struct DescriptionChipTextView:
             return result
         }
 
+        /// コメント本文の断片列。絵文字は添付画像、
+        /// 通常文字はリンク化（URL・タイムスタンプ）
+        /// して追加する
+        private func appendPieces(
+            _ pieces: [RichTextPiece],
+            to result: NSMutableAttributedString,
+            baseAttributes: [NSAttributedString.Key: Any]
+        ) {
+            for piece in pieces {
+                if let image = piece.image {
+                    let attachment = NSTextAttachment()
+                    attachment.image = image
+                    attachment.bounds = CGRect(
+                        x: 0, y: -3,
+                        width: 16, height: 16)
+                    let emoji = NSMutableAttributedString(
+                        attachment: attachment)
+                    emoji.addAttributes(
+                        baseAttributes,
+                        range: NSRange(
+                            location: 0,
+                            length: emoji.length))
+                    result.append(emoji)
+                    continue
+                }
+                guard parent.linkify else {
+                    result.append(NSAttributedString(
+                        string: piece.text,
+                        attributes: baseAttributes))
+                    continue
+                }
+                let ns = piece.text as NSString
+                let links = LinkedTextView.linkRanges(
+                    piece.text)
+                var cursor = 0
+                for link in links {
+                    if link.range.location > cursor {
+                        result.append(NSAttributedString(
+                            string: ns.substring(with: NSRange(
+                                location: cursor,
+                                length: link.range.location
+                                    - cursor)),
+                            attributes: baseAttributes))
+                    }
+                    var attributes = baseAttributes
+                    attributes[.link] = link.url
+                    attributes[.foregroundColor] =
+                        UIColor(YTColor.blue)
+                    result.append(NSAttributedString(
+                        string: ns.substring(
+                            with: link.range),
+                        attributes: attributes))
+                    cursor = link.range.location
+                        + link.range.length
+                }
+                if cursor < ns.length {
+                    result.append(NSAttributedString(
+                        string: ns.substring(from: cursor),
+                        attributes: baseAttributes))
+                }
+            }
+        }
+
         /// 外部リンク1件分のチップ文字列。
         /// 前後の空白がピルの横余白になる
         private func chipString(
@@ -2040,7 +2186,8 @@ private struct DescriptionChipTextView:
                         UIColor(YTColor.primaryText),
                     .paragraphStyle: paragraph,
                     .ytChipBackground:
-                        UIColor(YTColor.surface),
+                        UIColor(YTColor.primaryText
+                            .opacity(0.12)),
                     // リンク色に上書きされないよう、
                     // .linkでなくタグでタップを受ける
                     .textItemTag: url.absoluteString,
@@ -2243,28 +2390,23 @@ struct CommentRowView: View {
                     }
                 }
                 if preview {
-                    EmojiTextView(segments: comment.segments,
-                                  text: comment.text)
-                        .textSelection(.enabled)
-                        .font(.system(size: 14))
-                        .lineSpacing(2)
-                        .foregroundColor(YTColor.primaryText)
-                        .lineLimit(2)
+                    // プレビューはタップでシートを開くため
+                    // 選択無効にしてタップを透過させる
+                    SelectableEmojiTextView(
+                        segments: comment.segments,
+                        text: comment.text,
+                        lineLimit: 2, selectable: false)
                 } else if showTranslated, translatedText != nil {
                     // 翻訳表示時は訳文をそのまま出す
-                    LinkedTextView(text: displayText, onSeek: onSeek)
-                        .textSelection(.enabled)
-                        .font(.system(size: 14))
-                        .lineSpacing(2)
-                        .foregroundColor(YTColor.primaryText)
+                    SelectableEmojiTextView(
+                        segments: [],
+                        text: displayText,
+                        linkify: true, onSeek: onSeek)
                 } else {
-                    EmojiTextView(segments: comment.segments,
-                                  text: comment.text,
-                                  linkify: true, onSeek: onSeek)
-                        .textSelection(.enabled)
-                        .font(.system(size: 14))
-                        .lineSpacing(2)
-                        .foregroundColor(YTColor.primaryText)
+                    SelectableEmojiTextView(
+                        segments: comment.segments,
+                        text: comment.text,
+                        linkify: true, onSeek: onSeek)
                 }
                 if !preview {
                     HStack(spacing: 18) {
@@ -2344,7 +2486,7 @@ struct CommentRowView: View {
                     }
                     .font(.caption2)
                     .foregroundColor(YTColor.secondaryText)
-                    .padding(.top, 5)
+                    .padding(.top, 3)
                 }
                 if showReplies {
                     if loadingReplies && replies.isEmpty {

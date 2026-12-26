@@ -2512,6 +2512,7 @@ struct SettingsSheetView: View {
 
     // 再生
     @State private var defaultQuality = Settings.defaultQualityHeight
+    @State private var startupQualityCap = Settings.startupQualityCap
     @State private var musicAudioQuality = Settings.musicAudioQualityKbps
     @State private var defaultRate = Settings.defaultRate
     @State private var autoplayNext = Settings.autoplayNext
@@ -3760,6 +3761,19 @@ struct SettingsSheetView: View {
             .onChange(of: musicAudioQuality) { _, value in
                 Settings.musicAudioQualityKbps = value
             }
+            Toggle(isOn: $startupQualityCap) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("開始時の画質を下げる"))
+                    SettingsInfoButton {
+                    settingsInfo = SettingsInfo(
+                        title: L("開始時の画質を下げる"),
+                        message: L("動画の開始から2秒間は画質を480p30までに制限して、再生開始を速くします。その後は通常の画質に戻ります。ライブとMusicには適用されません。"))
+                    }
+                }
+            }
+                .onChange(of: startupQualityCap) { _, value in
+                    Settings.startupQualityCap = value
+                }
             Picker(LK("デフォルト速度"), selection: $defaultRate) {
                 ForEach(rateOptions, id: \.self) { rate in
                     Text(rate == 1.0 ? L("標準") : "\(rate.formatted())x").tag(rate)

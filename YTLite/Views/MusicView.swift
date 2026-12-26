@@ -6913,6 +6913,13 @@ private struct MusicQueueSheetView: View {
     var onShuffle: () -> Void
     var onRepeat: () -> Void
     var onClose: () -> Void
+    /// 表示する行の範囲（キュー全体を一度に生成せず、
+    /// 現在曲周辺だけ先に出して端で広げる）
+    @State private var lowerBound: Int
+    @State private var upperBound: Int
+    /// 開いた直後の中央スクロールが済むまでは範囲を
+    /// 広げない（先頭行の出現で即広がってしまうため）
+    @State private var didInitialScroll = false
 
     init(queueState: MusicQueueState,
          player: PlayerController,
@@ -6930,14 +6937,75 @@ private struct MusicQueueSheetView: View {
         self.onShuffle = onShuffle
         self.onRepeat = onRepeat
         self.onClose = onClose
+        let count = queueState.queue.count
+        let center = min(max(0, queueState.queueIndex),
+                         max(0, count - 1))
+        _lowerBound = State(
+            initialValue: max(0, center - 40))
+        _upperBound = State(
+            initialValue: min(count, center + 41))
+    }
+
+    private var windowLower: Int {
+        min(max(0, lowerBound), queueState.queue.count)
+    }
+
+    private var windowUpper: Int {
+        min(max(windowLower, upperBound),
+            queueState.queue.count)
+    }
+
+    private struct QueueRow: Identifiable {
+        let index: Int
+        let video: VideoItem
+        var id: Int { index }
+    }
+
+    private var rows: [QueueRow] {
+        (windowLower..<windowUpper).map {
+            QueueRow(index: $0,
+                     video: queueState.queue[$0])
+        }
+    }
+
+    /// 端に近づいたら表示範囲を広げる
+    private func expandWindowIfNeeded(around index: Int) {
+        guard didInitialScroll else { return }
+        if index - windowLower < 10, windowLower > 0 {
+            lowerBound = max(0, windowLower - 50)
+        }
+        if windowUpper - 1 - index < 10,
+           windowUpper < queueState.queue.count {
+            upperBound = min(queueState.queue.count,
+                             windowUpper + 50)
+        }
+    }
+
+    /// 追従先が範囲外・端なら範囲を寄せる
+    private func ensureWindowContains(_ index: Int) {
+        let count = queueState.queue.count
+        guard count > 0 else { return }
+        if index < windowLower || index >= windowUpper {
+            lowerBound = max(0, index - 40)
+            upperBound = min(count, index + 41)
+            return
+        }
+        if index - windowLower < 5, windowLower > 0 {
+            lowerBound = max(0, windowLower - 50)
+        }
+        if windowUpper - 1 - index < 5,
+           windowUpper < count {
+            upperBound = min(count, windowUpper + 50)
+        }
     }
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
             List {
-                ForEach(Array(queueState.queue.enumerated()),
-                        id: \.offset) { index, video in
+                ForEach(rows) { row in
+                    let index = row.index
+                    let video = row.video
                     Button {
                         onSelect(index)
                     } label: {
@@ -6969,23 +7037,40 @@ private struct MusicQueueSheetView: View {
                     }
                     .listRowBackground(Color.clear)
                     .id(index)
+                    .onAppear {
+                        expandWindowIfNeeded(around: index)
+                    }
                 }
                 .onDelete { offsets in
-                    onDelete(offsets)
+                    // offsetsは表示範囲内の位置なので
+                    // キュー全体の添字へ戻す
+                    onDelete(IndexSet(
+                        offsets.map { $0 + windowLower }))
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .onAppear {
-                proxy.scrollTo(queueState.queueIndex,
-                               anchor: .center)
+                // シートの開くアニメーションと重ならないよう
+                // 中央スクロールを少し遅らせる
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    proxy.scrollTo(queueState.queueIndex,
+                                   anchor: .center)
+                    didInitialScroll = true
+                }
             }
             .onChange(of: queueState.queueIndex) { _, newIndex in
                 // 開いてる間に曲が進んだら追従する。
                 // scrollPositionはListで効かないことがあるため
-                // ScrollViewReaderで明示的に送る
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(newIndex, anchor: .center)
+                // ScrollViewReaderで明示的に送る。追従先が
+                // 表示範囲外なら先に範囲を寄せてから送る
+                ensureWindowContains(newIndex)
+                DispatchQueue.main.async {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo(newIndex,
+                                       anchor: .center)
+                    }
                 }
             }
             }

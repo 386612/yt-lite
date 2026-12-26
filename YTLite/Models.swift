@@ -581,6 +581,22 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultQuality") }
     }
 
+    /// 開始時の画質を下げる（デフォルトON。動画開始から
+    /// 2秒間は480p30上限にして再生開始を速くする。
+    /// ライブ・Musicには適用しない）
+    static var startupQualityCap: Bool {
+        get {
+            UserDefaults.standard.object(
+                forKey: "ytlite.startupQualityCap") == nil
+                || UserDefaults.standard.bool(
+                    forKey: "ytlite.startupQualityCap")
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "ytlite.startupQualityCap")
+        }
+    }
+
     /// HDR再生（VP9 HLS、対応動画のみ。デフォルトON、
     /// 公式同様。失敗時は通常のSDR再生へ自動で落とす）
     static var hdrPlayback: Bool {

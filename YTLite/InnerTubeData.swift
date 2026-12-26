@@ -1658,6 +1658,62 @@ enum ITParse {
         return hasEmoji
     }
 
+    /// emojiId→画像URL対応表。コメント本文の絵文字runは
+    /// emojiIdのみで画像URLが無く、emojiId後半ハッシュと
+    /// 画像URLのIDは別物で組み立てられないため、応答内の
+    /// customEmojis一覧（emojiId＋image）や画像付きrunから
+    /// 学習して補う。上限付きで古い順に捨てる
+    private static let emojiImageLock = NSLock()
+    private static var emojiImages:
+        [String: (url: URL, shortcut: String)] = [:]
+    private static var emojiImageOrder: [String] = []
+    private static let emojiImageCap = 512
+
+    private static func registerEmojiImage(
+        id: String, url: URL, shortcut: String) {
+        emojiImageLock.lock()
+        defer { emojiImageLock.unlock() }
+        if emojiImages[id] == nil {
+            emojiImageOrder.append(id)
+        }
+        let keptShortcut = shortcut.isEmpty
+            ? (emojiImages[id]?.shortcut ?? "") : shortcut
+        emojiImages[id] = (url: url, shortcut: keptShortcut)
+        while emojiImageOrder.count > emojiImageCap {
+            let oldest = emojiImageOrder.removeFirst()
+            emojiImages[oldest] = nil
+        }
+    }
+
+    private static func registeredEmojiImage(
+        id: String) -> (url: URL, shortcut: String)? {
+        emojiImageLock.lock()
+        defer { emojiImageLock.unlock() }
+        return emojiImages[id]
+    }
+
+    /// 応答全体を走査し、emojiIdと画像を両方持つ辞書
+    /// （customEmojis一覧の項目・画像付き絵文字run等）を
+    /// 対応表へ登録する。拾えた件数を返す
+    @discardableResult
+    static func registerEmojiImages(in json: Any?) -> Int {
+        var found = 0
+        walk(json) { d in
+            guard let id = string(d["emojiId"]),
+                  !id.isEmpty,
+                  d["image"] != nil
+                    || d["thumbnail"] != nil
+                    || d["thumbnails"] != nil,
+                  let url = emojiImageURL(emoji: d, run: [:])
+            else { return }
+            registerEmojiImage(
+                id: id, url: url,
+                shortcut: emojiShortcut(emoji: d, run: [:]))
+            found += 1
+        }
+        return found
+    }
+
     /// 本文runsを断片へ。カスタム絵文字runはtextが
     /// プレースホルダ（□・私用領域等）で、そのまま出すと
     /// 豆腐になるため、emoji画像のURLとショートカット
@@ -1690,7 +1746,24 @@ enum ITParse {
                 ?? dict(run["customEmoji"])
                 ?? dict(dict(run["emojiRenderer"])?["emoji"])
                 ?? dict(run["emojiRenderer"])
-            let emojiURL = emojiImageURL(emoji: emoji, run: run)
+            var emojiURL = emojiImageURL(emoji: emoji, run: run)
+            // 画像付きrunは対応表へ学習し、emojiIdのみの
+            // run（コメント等）は対応表から補う
+            let emojiID = string(emoji?["emojiId"])
+                ?? string(run["emojiId"])
+            var registeredShortcut = ""
+            if let emojiID, !emojiID.isEmpty {
+                if let emojiURL {
+                    registerEmojiImage(
+                        id: emojiID, url: emojiURL,
+                        shortcut: emojiShortcut(
+                            emoji: emoji, run: run))
+                } else if let registered =
+                    registeredEmojiImage(id: emojiID) {
+                    emojiURL = registered.url
+                    registeredShortcut = registered.shortcut
+                }
+            }
             let undisplayable = hasUndisplayable(text)
             if undisplayable {
                 recordUndisplayableDiag(
@@ -1703,7 +1776,10 @@ enum ITParse {
                 || (emojiURL != nil
                     && (undisplayable || text.isEmpty))
             if isEmojiRun {
-                let shortcut = emojiShortcut(emoji: emoji, run: run)
+                var shortcut = emojiShortcut(emoji: emoji, run: run)
+                if shortcut.isEmpty {
+                    shortcut = registeredShortcut
+                }
                 let fallback: String
                 if isEmojiLikeText(text) {
                     fallback = text
@@ -2514,6 +2590,9 @@ enum ITParse {
     // MARK: 動画ページ（next）
 
     static func watchPage(in json: JDict, videoID: String) -> WatchPage {
+        // customEmojis一覧がwatch応答側にある形に備え、
+        // コメント取得より先に対応表へ登録しておく
+        registerEmojiImages(in: json)
         // 項目ごとの全体走査を避け、必要なキーを1回で拾う
         let found = findFirstValues(in: json, keys: [
             "videoPrimaryInfoRenderer",
@@ -2915,6 +2994,14 @@ enum ITParse {
     // MARK: コメント
 
     static func comments(in json: JDict) -> [CommentItem] {
+        // 本文runのemojiIdを補えるよう、先に応答内の
+        // customEmojis一覧等を対応表へ登録する
+        let emojiFound = registerEmojiImages(in: json)
+        InnerTubeData.recordDiagLine(
+            key: Diag.liveChat, label: "emoji:registry:comments",
+            line: "emojiRegistry(コメント応答): "
+                + "画像付きemojiId \(emojiFound)件",
+            minInterval: 3600)
         var result: [CommentItem] = []
         var seen = Set<String>()
 

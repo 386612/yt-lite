@@ -357,6 +357,10 @@ final class PlayerController: ObservableObject {
     /// 開始直後のビットレート上限を外すタスク（準備完了直後に
     /// 外すとvariant切替で初回セグメントを取り直し得るため遅らせる）
     private var uncapTask: Task<Void, Never>?
+    /// 開始時画質制限（480p30上限）が効いているか。
+    /// 再生開始から2秒で外し、通常の画質選択へ戻す
+    private var startupCapActive = false
+    private var startupCapTask: Task<Void, Never>?
     @Published private(set) var currentVideoID: String?
     /// 現在の再生が音声のみか（Music再生）。同じ動画でも
     /// 通常再生と音声のみでは候補が違うため、切替時は
@@ -781,6 +785,7 @@ final class PlayerController: ObservableObject {
                     if let videoID = self.currentVideoID {
                         self.scheduleWatchHistoryReport(videoID: videoID)
                     }
+                    self.scheduleStartupCapRelease()
                 }
                 // 視聴位置の記録は30秒ごと（公式のwatchtime相当）。
                 // 毎回の通信は小さいGET1回だけ
@@ -1164,6 +1169,12 @@ final class PlayerController: ObservableObject {
         // 画質は動画ごとにデフォルトへ戻す（設定のデフォルト画質）
         selectedQualityHeight = Settings.defaultQualityHeight > 0
             ? Settings.defaultQualityHeight : nil
+        // 開始時画質制限は動画の頭からの再生だけ
+        // （Music・途中位置からの再開・再読み込みは対象外）
+        startupCapTask?.cancel()
+        startupCapTask = nil
+        startupCapActive = Settings.startupQualityCap
+            && !audioOnly && resumeOverride == nil
         qualities = []
         hdrAvailable = false
         hdrEnabled = Settings.hdrPlayback
@@ -1235,6 +1246,8 @@ final class PlayerController: ObservableObject {
                 trimPrefetched()
             }
             if let info = resolution.info {
+                // ライブには開始時画質制限を適用しない
+                if info.isLive { startupCapActive = false }
                 qualities = info.qualities
                 captionTracks = info.captionTracks
                 audioTrackInfoByLanguage = Dictionary(
@@ -1625,7 +1638,8 @@ final class PlayerController: ObservableObject {
                   generation == self.loadGeneration,
                   currentAttemptGeneration == self.attemptGeneration,
                   item === self.player.currentItem else { return }
-            if self.selectedQualityHeight == nil {
+            if self.selectedQualityHeight == nil,
+               !self.startupCapActive {
                 item.preferredPeakBitRate = 0
                 // 絞り込みHLSの自動画質上限は外さない
                 // （VP9自動HDRは上限無しだと4320pを掴み得る。
@@ -2131,6 +2145,10 @@ final class PlayerController: ObservableObject {
     }
 
     func setQuality(height: Int?) {
+        // 手動指定は開始時画質制限より優先する
+        startupCapTask?.cancel()
+        startupCapTask = nil
+        startupCapActive = false
         // 画質を変えたらVP9経路の失敗記憶を解除する
         if height != selectedQualityHeight {
                 vp9Failed = false
@@ -2274,9 +2292,55 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// 再生開始から2秒後に開始時画質制限を外し、
+    /// 通常の画質選択（自動／デフォルト／手動）へ戻す
+    private func scheduleStartupCapRelease() {
+        guard startupCapActive else { return }
+        startupCapTask?.cancel()
+        let generation = loadGeneration
+        let videoID = currentVideoID
+        startupCapTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled,
+                  generation == self.loadGeneration,
+                  videoID == self.currentVideoID,
+                  self.startupCapActive else { return }
+            self.startupCapActive = false
+            self.startupCapTask = nil
+            if let item = self.player.currentItem {
+                self.applyQuality(
+                    to: item,
+                    candidate: self.currentStreamCandidate)
+            }
+        }
+    }
+
     private func applyQuality(
         to item: AVPlayerItem,
         candidate: InnerTube.StreamCandidate? = nil) {
+        // 開始時画質制限中は480p30を上限にする。
+        // 解像度上限に加え、480p60 variantを掴まないよう
+        // ビットレート上限も付ける（fps自体を直接指定する
+        // 手段が無いため近似。手動指定が480p以下ならそちら）
+        if startupCapActive {
+            let cap = min(selectedQualityHeight ?? 480, 480)
+            item.preferredMaximumResolution = CGSize(
+                width: CGFloat(cap) * 16.0 / 9.0,
+                height: CGFloat(cap))
+            let quality = qualities
+                .filter { $0.height <= 480 }
+                .max { $0.height < $1.height }
+            if let quality, quality.bitrate > 0 {
+                let factor = (quality.fps ?? 30) > 30
+                    ? 0.75 : 1.3
+                item.preferredPeakBitRate = min(
+                    Double(quality.bitrate) * factor,
+                    1_600_000)
+            } else {
+                item.preferredPeakBitRate = 1_600_000
+            }
+            return
+        }
         // VP9絞り込みHLSは上限高さまでABRに任せ、
         // ビットレート上限は付けない（画質行のビットレートは
         // AV1形式の値で、variantのBANDWIDTHとずれて低い
@@ -2603,6 +2667,9 @@ final class PlayerController: ObservableObject {
         candidateFallCount = 0
         lastStallDiagAt = .distantPast
         uncapTask?.cancel()
+        startupCapTask?.cancel()
+        startupCapTask = nil
+        startupCapActive = false
         isLoading = true
         isBuffering = false
         errorMessage = nil
@@ -3366,6 +3433,9 @@ final class PlayerController: ObservableObject {
         stallWatchdogTask = nil
         uncapTask?.cancel()
         uncapTask = nil
+        startupCapTask?.cancel()
+        startupCapTask = nil
+        startupCapActive = false
         skipNoticeTask?.cancel()
         skipNoticeTask = nil
         skipNotice = nil
