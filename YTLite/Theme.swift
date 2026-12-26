@@ -230,10 +230,11 @@ private func ytGlass(transparency: String,
 /// （Musicだけ黒被せだと他より暗く見えたため揃えた）
 struct YTFrostedBackground: View {
     var overlay: Color = YTColor.background
+    var overlayOpacity: Double = 0.65
     var body: some View {
         ZStack {
             Rectangle().fill(.ultraThinMaterial)
-            overlay.opacity(0.65)
+            overlay.opacity(overlayOpacity)
         }
     }
 }

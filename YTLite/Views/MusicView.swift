@@ -1202,14 +1202,17 @@ private struct MusicViewContent: View {
                 header
             }
             .background {
-                YTFrostedBackground()
+                // アートワーク背景時は被せを薄くして浮かせない
+                YTFrostedBackground(
+                    overlayOpacity: musicAmbientBackground
+                        && currentTrack != nil ? 0.25 : 0.65)
                     .ignoresSafeArea(edges: .top)
             }
         }
         // 背景。設定ONで再生中はプレーヤーと同じ
         // アートワークぼかし＋暗い膜、それ以外は単色
         .background {
-            if musicAmbientBackground, index == tab,
+            if musicAmbientBackground,
                let track = currentTrack {
                 ZStack {
                     Color.black
@@ -1752,12 +1755,17 @@ private struct MusicViewContent: View {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     greetingHeader(homeSongs: derived.songs)
                     // 個人向けホームに本物のクイックピック棚が
-                    // ある時は、合成したものと重ねない
+                    // 表示できる時は、合成したものと重ねない。
+                    // 公式棚が所有曲除外で空になる場合は合成側を
+                    // 出す（起動直後に何も出なかったため）
+                    let officialPicksVisible = shelves.contains {
+                        isQuickPicksShelf($0)
+                            && !excludingOwnPlaylistTracks(
+                                $0.items,
+                                owned: derived.owned).isEmpty
+                    }
                     if !derived.picks.isEmpty,
-                       !shelves.contains(where: {
-                           $0.title.contains("クイック")
-                               || $0.title.contains("Quick")
-                       }) {
+                       !officialPicksVisible {
                         quickPicksSection(derived.picks)
                     }
                     if !visibleMyPlaylists.isEmpty {
@@ -1811,9 +1819,14 @@ private struct MusicViewContent: View {
         }
         let songs = computeHomeSongs()
         let owned = Set(ownPlaylistTrackIDs.values.flatMap { $0 })
-        let picks = Array(
+        var picks = Array(
             excludingOwnPlaylistTracks(songs, owned: owned)
                 .prefix(6))
+        // 除外で空になる場合は所有曲でも出す。追加棚を
+        // 開くまでクイックピックが出なかったため
+        if picks.isEmpty {
+            picks = Array(songs.prefix(6))
+        }
         home.cachedHomeSongs = songs
         home.cachedQuickPicks = picks
         home.cachedOwnedTrackIDs = owned
@@ -3048,13 +3061,7 @@ private struct MusicViewContent: View {
                                             shufflePlayPlaylist(
                                                 playlist)
                                         } label: {
-                                            Image(systemName: "shuffle")
-                                                .foregroundColor(.white)
-                                                .frame(width: 36,
-                                                       height: 36)
-                                                .background(
-                                                    Color(white: 0.18))
-                                                .clipShape(Circle())
+                                            shuffleCircleLabel
                                         }
                                         .buttonStyle(.plain)
                                         .accessibilityLabel(
@@ -6945,6 +6952,11 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         var generation = 0
     }
 
+    /// どこかの背景で表示済みの曲。タブ側の初回でも
+    /// プレーヤー側で表示済みならフェードさせるため共有する
+    private static var sharedShownID: String?
+    private static var sharedShownImage: UIImage?
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PlayerBackgroundUIView {
@@ -6956,7 +6968,9 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         let coordinator = context.coordinator
         guard coordinator.shownID != trackID else { return }
         let isFirst = coordinator.shownID == nil
+            && Self.sharedShownID == nil
         coordinator.shownID = trackID
+        Self.sharedShownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
         guard let url else {
@@ -6983,6 +6997,9 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     private static let ciContext = CIContext(
         options: [.useSoftwareRenderer: false])
 
+    private static let blurredCache =
+        NSCache<NSString, UIImage>()
+
     private func blurred(_ image: UIImage) -> UIImage {
         guard let ciImage = CIImage(image: image),
               let filter = CIFilter(
@@ -7002,14 +7019,26 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     private func apply(_ rawImage: UIImage,
                        to view: PlayerBackgroundUIView,
                        animated: Bool) {
-        let image = blurred(rawImage)
-        guard animated, view.frontImageView.image != nil else {
+        let image: UIImage
+        if let cached = Self.blurredCache.object(
+            forKey: trackID as NSString) {
+            image = cached
+        } else {
+            image = blurred(rawImage)
+            Self.blurredCache.setObject(
+                image, forKey: trackID as NSString)
+        }
+        let previous = view.frontImageView.image
+            ?? Self.sharedShownImage
+        Self.sharedShownImage = image
+        guard animated, let previous,
+              previous !== image else {
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
             view.backImageView.alpha = 0
             return
         }
-        view.backImageView.image = view.frontImageView.image
+        view.backImageView.image = previous
         view.backImageView.alpha = 1
         view.frontImageView.image = image
         view.frontImageView.alpha = 0
