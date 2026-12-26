@@ -781,8 +781,14 @@ struct VideoView: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
-                LinkedTextView(text: current.descriptionText,
-                               onSeek: { session.player.seek(to: $0) })
+                LinkedTextView(
+                    text: current.descriptionText,
+                    mentions: current.descriptionMentions ?? [],
+                    onSeek: { session.player.seek(to: $0) },
+                    onChannelTap: {
+                        path.append(.channel($0))
+                    })
+                    .textSelection(.enabled)
                     .font(.footnote)
                     .foregroundColor(YTColor.primaryText)
             }
@@ -1404,7 +1410,10 @@ private struct PageTransitionBackgroundModifier: ViewModifier {
 /// ブラウザで開く。以前は素のTextで真っ白・押せなかった
 struct LinkedTextView: View {
     let text: String
+    /// 概要欄のチャンネルメンション（コメント等では空）
+    var mentions: [DescriptionMention] = []
     var onSeek: ((Double) -> Void)? = nil
+    var onChannelTap: ((String) -> Void)? = nil
 
     /// リンク化結果は本文ごとに保持する。コメントパネルの
     /// リサイズやスクロールで同じ行が再評価されるたびに
@@ -1443,21 +1452,55 @@ struct LinkedTextView: View {
                     onSeek?(seconds)
                     return .handled
                 }
+                // チャンネルIDは大文字小文字を区別するため
+                // host（小文字化される）でなくpathに入れる
+                if url.scheme == "ytlite-channel" {
+                    let channelID = String(
+                        url.path.dropFirst())
+                    if !channelID.isEmpty {
+                        onChannelTap?(channelID)
+                    }
+                    return .handled
+                }
                 return .systemAction
             })
     }
 
     private var attributed: AttributedString {
-        Self.attributed(text)
+        Self.attributed(text, mentions: mentions)
     }
 
     @MainActor static func attributed(
-        _ text: String) -> AttributedString {
-        if let cached = attributedCache[text] { return cached }
+        _ text: String,
+        mentions: [DescriptionMention] = []
+    ) -> AttributedString {
+        // メンション有無で結果が変わるためキーに含める
+        let cacheKey = mentions.isEmpty ? text
+            : text + "\u{1}" + mentions.map {
+                "\($0.location):\($0.channelID)"
+            }.joined(separator: ",")
+        if let cached = attributedCache[cacheKey] {
+            return cached
+        }
         var result = AttributedString()
         let ns = text as NSString
         // URLを先に拾い、その範囲内のタイムスタンプは対象外にする
         var links: [(range: NSRange, url: URL)] = []
+        // チャンネルメンションを先に確定し、重なる
+        // URL／タイムスタンプ判定は後段で除外する
+        for mention in mentions {
+            guard let range = mentionRange(
+                      mention, in: ns),
+                  !links.contains(where: {
+                      NSIntersectionRange($0.range, range)
+                          .length > 0
+                  }),
+                  let url = URL(
+                      string: "ytlite-channel:///"
+                          + mention.channelID)
+            else { continue }
+            links.append((range, url))
+        }
         if let regex = urlRegex {
             for match in regex.matches(
                 in: text, range: NSRange(location: 0, length: ns.length)) {
@@ -1468,6 +1511,10 @@ struct LinkedTextView: View {
                     raw.removeLast()
                 }
                 let href = raw.hasPrefix("www.") ? "https://\(raw)" : raw
+                if links.contains(where: {
+                    NSIntersectionRange($0.range, match.range)
+                        .length > 0
+                }) { continue }
                 if let url = URL(string: href) {
                     links.append((NSRange(location: match.range.location,
                                           length: (raw as NSString).length),
@@ -1511,8 +1558,45 @@ struct LinkedTextView: View {
         if attributedCache.count > 800 {
             attributedCache.removeAll()
         }
-        attributedCache[text] = result
+        attributedCache[cacheKey] = result
         return result
+    }
+
+    /// メンション文字列の本文内位置。応答の索引単位が
+    /// UTF-16と違う場合に備え、目安位置で一致しなければ
+    /// 同じ文字列の出現のうち目安に最も近いものを採る
+    private static func mentionRange(
+        _ mention: DescriptionMention,
+        in ns: NSString) -> NSRange? {
+        let length = (mention.text as NSString).length
+        guard length > 0, length <= ns.length else {
+            return nil
+        }
+        if mention.location >= 0,
+           mention.location + length <= ns.length,
+           ns.substring(with: NSRange(
+               location: mention.location,
+               length: length)) == mention.text {
+            return NSRange(location: mention.location,
+                           length: length)
+        }
+        var best: NSRange?
+        var searchFrom = 0
+        while searchFrom + length <= ns.length {
+            let found = ns.range(
+                of: mention.text,
+                range: NSRange(
+                    location: searchFrom,
+                    length: ns.length - searchFrom))
+            if found.location == NSNotFound { break }
+            if best == nil
+                || abs(found.location - mention.location)
+                    < abs(best!.location - mention.location) {
+                best = found
+            }
+            searchFrom = found.location + 1
+        }
+        return best
     }
 }
 
@@ -1582,26 +1666,34 @@ struct CommentRowView: View {
                                 .font(.caption2)
                                 .foregroundColor(YTColor.secondaryText)
                         }
+                        if comment.isEdited {
+                            Text("（" + L("編集済み") + "）")
+                                .font(.caption2)
+                                .foregroundColor(YTColor.secondaryText)
+                        }
                     }
                 }
                 if preview {
                     EmojiTextView(segments: comment.segments,
                                   text: comment.text)
-                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .font(.system(size: 14))
                         .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(2)
                 } else if showTranslated, translatedText != nil {
                     // 翻訳表示時は訳文をそのまま出す
                     LinkedTextView(text: displayText, onSeek: onSeek)
-                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .font(.system(size: 14))
                         .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                 } else {
                     EmojiTextView(segments: comment.segments,
                                   text: comment.text,
                                   linkify: true, onSeek: onSeek)
-                        .font(.subheadline)
+                        .textSelection(.enabled)
+                        .font(.system(size: 14))
                         .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                 }
@@ -1629,6 +1721,25 @@ struct CommentRowView: View {
                                 Image(systemName: "text.bubble")
                             }
                             .buttonStyle(.plain)
+                        }
+                        // 投稿者ハート（公式はいいね行に
+                        // 投稿者アイコン＋右下ハート）
+                        if comment.isCreatorHearted {
+                            if let url =
+                                comment.creatorHeartAvatarURL {
+                                AvatarView(url: url, size: 20)
+                                    .overlay(alignment:
+                                                .bottomTrailing) {
+                                        Image(systemName:
+                                                "heart.fill")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(.red)
+                                            .offset(x: 4, y: 3)
+                                    }
+                            } else {
+                                Image(systemName: "heart.fill")
+                                    .foregroundColor(.red)
+                            }
                         }
                         if CommentTranslator.isForeign(
                             id: comment.id, text: comment.text,
@@ -2025,6 +2136,9 @@ struct CommentsSheetView: View {
     /// 並び替え（初期は人気順＝現行の取得順）。
     /// 切り替え後はsortedBaseが初回分に代わる
     @State private var sortNewest = false
+    /// いいね順（取得済みをいいね数順に並べ替えるだけ。
+    /// サーバー取得は人気順のまま）
+    @State private var sortLikes = false
     @State private var sortTokens: CommentSortTokens?
     @State private var sortedBase: [CommentItem]?
     @State private var sorting = false
@@ -2040,9 +2154,21 @@ struct CommentsSheetView: View {
         // 追加ページ・並び替え取得分も含め、表示直前に
         // 固定→投稿主→その他の順へ寄せる（各グループ内は
         // 取得順を維持）
-        return ((sortedBase ?? comments) + extraComments)
+        let deduped = ((sortedBase ?? comments) + extraComments)
             .filter { seen.insert($0.id).inserted }
-            .pinnedThenCreatorFirst
+        // いいね順でも固定→投稿主の優先は維持し、
+        // 各グループ内をいいね数の多い順にする
+        // （同数は取得順を保つ安定ソート）
+        let ordered = sortLikes
+            ? deduped.enumerated().sorted { a, b in
+                let av = a.element.likeCount
+                    ?? Format.countValue(a.element.likeCountText)
+                let bv = b.element.likeCount
+                    ?? Format.countValue(b.element.likeCountText)
+                return av != bv ? av > bv : a.offset < b.offset
+            }.map(\.element)
+            : deduped
+        return ordered.pinnedThenCreatorFirst
     }
     /// 表示分のキャッシュ。以前はbody評価のたびに重複除去と
     /// タイムスタンプ判定（正規表現）を全件やり直しており、
@@ -2106,6 +2232,7 @@ struct CommentsSheetView: View {
                         HStack(spacing: 8) {
                             sortChip(title: L("人気順"), newest: false)
                             sortChip(title: L("新しい順"), newest: true)
+                            likesChip
                             timestampChip
                         }
                     }
@@ -2339,9 +2466,16 @@ struct CommentsSheetView: View {
     }
 
     private func sortChip(title: String, newest: Bool) -> some View {
-        let selected = sortNewest == newest
+        let selected = !sortLikes && sortNewest == newest
         return Button {
-            Task { await switchSort(newest: newest) }
+            if sortLikes, sortNewest == newest {
+                // いいね順を外すだけ。取得順に戻る
+                sortLikes = false
+                refreshDisplayedCache()
+            } else {
+                sortLikes = false
+                Task { await switchSort(newest: newest) }
+            }
         } label: {
             Text(title)
                 .font(.caption.bold())
@@ -2351,6 +2485,39 @@ struct CommentsSheetView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(selected
+                            ? YTColor.primaryText : YTColor.surface)
+                .cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+        .disabled(sorting)
+    }
+
+    /// いいね順チップ。取得済みコメントをいいね数順に
+    /// 並べ替えるだけ（追加取得分も含む）。新しい順表示中は
+    /// 人気順を取り直してから並べ替える
+    private var likesChip: some View {
+        Button {
+            guard !sortLikes, !sorting else { return }
+            Task {
+                if sortNewest {
+                    await switchSort(newest: false)
+                    guard !sortNewest else { return }
+                }
+                sortLikes = true
+                refreshDisplayedCache()
+                if timestampOnly {
+                    await fillTimestampComments()
+                }
+            }
+        } label: {
+            Text(verbatim: L("いいね順"))
+                .font(.caption.bold())
+                .foregroundColor(sortLikes
+                                 ? YTColor.background
+                                 : YTColor.primaryText)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(sortLikes
                             ? YTColor.primaryText : YTColor.surface)
                 .cornerRadius(12)
         }
@@ -2656,30 +2823,240 @@ struct SaveToPlaylistSheet: View {
 /// コメントと同じパネルで開き、ヘッダー左の表示モード
 /// （トップチャット／すべてのチャット）切替と右の×（閉じる）
 /// を持つ。横全画面では右側パネルとして同じものを出す
+/// 絵文字画像の共有ストア。以前は行ごとの.taskで取得し
+/// その行だけ再描画していたため、チャットの高頻度更新や
+/// スクロールで行のtaskがキャンセル／再生成されると
+/// 取得完了が反映されず、同じ絵文字でも画像の行と
+/// ショートカット表記の行が混在した。取得はストア側の
+/// Taskで持ち（行の寿命に依存しない）、完了を購読中の
+/// 全行へ反映する。同じURLは1回だけ取得する。
+/// ショートカット→URLの対応も覚え、画像URLが付いて
+/// いない断片（ショートカット表記だけのrun）も、
+/// 他の行で覚えた対応で画像化する
+@MainActor
+private final class EmojiImageStore: ObservableObject {
+    static let shared = EmojiImageStore()
+
+    /// 画像取得・対応学習のたびに増える。全行の再描画用
+    @Published private(set) var revision = 0
+    /// 16ptへ縮小済み画像（キー=URL文字列）
+    private var images: [String: UIImage] = [:]
+    private var inFlight: Set<String> = []
+    /// ショートカット表記（:_やーらし:等）→画像URL
+    private var shortcutURLs: [String: URL] = [:]
+    /// 取得失敗したURLの再試行可能時刻と試行回数。
+    /// ImageCache側の負キャッシュ（通信30秒・HTTP60秒等）
+    /// が明ける頃に、ストア側で再試行する
+    private var retryAfter: [String: Date] = [:]
+    private var attempts: [String: Int] = [:]
+
+    private init() {}
+
+    /// 断片に対応する画像（取得済みの時だけ同期で返す。
+    /// bodyから呼ばれるため状態は変えない）
+    func image(for segment: EmojiTextSegment) -> UIImage? {
+        guard let url = resolvedURL(for: segment)
+        else { return nil }
+        return images[url.absoluteString]
+    }
+
+    /// 断片の画像URL。自身に無ければショートカット表記
+    /// から引く
+    func resolvedURL(
+        for segment: EmojiTextSegment) -> URL? {
+        segment.emojiURL ?? shortcutURLs[segment.text]
+    }
+
+    /// テキスト中に含まれる既知ショートカットを切り分ける。
+    /// ショートカットだけのtext runが連結されて来る形
+    /// （:_やーらし:: _やーらし:等）への対応。
+    /// 既知が無ければnil（通常テキストとして出す）
+    func splitKnownShortcuts(
+        _ text: String) -> [(text: String, url: URL?)]? {
+        guard !shortcutURLs.isEmpty, text.contains(":")
+        else { return nil }
+        var pieces: [(text: String, url: URL?)] = []
+        var rest = Substring(text)
+        var found = false
+        while !rest.isEmpty {
+            // 残りの中で最も早く現れる既知ショートカット
+            var best: (range: Range<Substring.Index>,
+                       shortcut: String, url: URL)?
+            for (shortcut, url) in shortcutURLs {
+                guard let range = rest.range(of: shortcut)
+                else { continue }
+                let better: Bool
+                if let current = best {
+                    better = range.lowerBound
+                        < current.range.lowerBound
+                        || (range.lowerBound
+                            == current.range.lowerBound
+                            && shortcut.count
+                                > current.shortcut.count)
+                } else {
+                    better = true
+                }
+                if better {
+                    best = (range, shortcut, url)
+                }
+            }
+            guard let best else {
+                pieces.append((String(rest), nil))
+                break
+            }
+            found = true
+            if best.range.lowerBound > rest.startIndex {
+                pieces.append(
+                    (String(rest[..<best.range.lowerBound]), nil))
+            }
+            pieces.append((best.shortcut, best.url))
+            rest = rest[best.range.upperBound...]
+        }
+        return found ? pieces : nil
+    }
+
+    func image(for url: URL) -> UIImage? {
+        images[url.absoluteString]
+    }
+
+    /// 行が表示された時に呼ぶ。対応を覚え、未取得の
+    /// 画像取得を開始する（取得自体はストアのTaskで
+    /// 行い、行が消えても完了まで進む）
+    func request(_ segments: [EmojiTextSegment]) {
+        var learned = false
+        for segment in segments {
+            if let url = segment.emojiURL,
+               segment.text.hasPrefix(":"),
+               segment.text.hasSuffix(":"),
+               segment.text.count > 2,
+               shortcutURLs[segment.text] == nil {
+                shortcutURLs[segment.text] = url
+                learned = true
+            }
+        }
+        if learned {
+            // ショートカット表記だけの行も画像化できる
+            // ようになったため全行へ反映する
+            revision += 1
+        }
+        var urls = Set<URL>()
+        for segment in segments {
+            if let url = resolvedURL(for: segment) {
+                urls.insert(url)
+            } else if let pieces =
+                        splitKnownShortcuts(segment.text) {
+                for piece in pieces {
+                    if let url = piece.url { urls.insert(url) }
+                }
+            }
+        }
+        for url in urls { startFetch(url) }
+    }
+
+    private func startFetch(_ url: URL) {
+        let key = url.absoluteString
+        guard images[key] == nil, !inFlight.contains(key)
+        else { return }
+        if let after = retryAfter[key], after > Date() {
+            return
+        }
+        // 他経路で取得済みなら即反映（通信なし）
+        if let cached = ImageCache.shared.cached(
+            url, maxPixelSize: 48) {
+            store(cached, for: key)
+            return
+        }
+        inFlight.insert(key)
+        Task { [weak self] in
+            let fetched = await ImageCache.shared.image(
+                for: url, maxPixelSize: 48)
+            guard let self else { return }
+            self.inFlight.remove(key)
+            if let fetched {
+                self.attempts[key] = nil
+                self.retryAfter[key] = nil
+                self.store(fetched, for: key)
+            } else {
+                self.scheduleRetry(url, key: key)
+            }
+        }
+    }
+
+    /// 失敗時の再試行予約。負キャッシュが明ける頃に
+    /// 2回まで（約35秒後・約130秒後）。それでも駄目なら
+    /// 新しい行のrequestが来た時に再開できるよう
+    /// retryAfterだけ残す
+    private func scheduleRetry(_ url: URL, key: String) {
+        let count = (attempts[key] ?? 0) + 1
+        attempts[key] = count
+        let delays: [TimeInterval] = [35, 130]
+        guard count <= delays.count else {
+            retryAfter[key] = Date()
+                .addingTimeInterval(600)
+            attempts[key] = nil
+            return
+        }
+        let delay = delays[count - 1]
+        retryAfter[key] = Date().addingTimeInterval(delay)
+        Task { [weak self] in
+            try? await Task.sleep(
+                nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self else { return }
+            self.retryAfter[key] = nil
+            self.startFetch(url)
+        }
+    }
+
+    private func store(_ image: UIImage, for key: String) {
+        // 絵文字の種類は限られるが、際限なく溜めない
+        if images.count > 256 { images.removeAll() }
+        images[key] = Self.resized(image)
+        revision += 1
+    }
+
+    /// 16ptへ縮小（Textへ埋め込む表示寸法）
+    private static func resized(_ image: UIImage) -> UIImage {
+        let side: CGFloat = 16
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        return renderer.image { _ in
+            let scale = min(side / max(image.size.width, 1),
+                            side / max(image.size.height, 1))
+            let width = image.size.width * scale
+            let height = image.size.height * scale
+            image.draw(in: CGRect(
+                x: (side - width) / 2, y: (side - height) / 2,
+                width: width, height: height))
+        }.withRenderingMode(.alwaysOriginal)
+    }
+}
+
 /// 絵文字断片付き本文（チャット・コメント共通）。
-/// カスタム絵文字はImageCacheで取得した画像をTextへ
+/// カスタム絵文字はEmojiImageStoreの画像をTextへ
 /// 埋め込む。未取得の間はショートカット表記で出し、
-/// 取得できたら差し替える。linkify時は通常テキスト
-/// 断片にURL／タイムスタンプのリンク化も効く
+/// 取得できたら全行まとめて差し替わる。linkify時は
+/// 通常テキスト断片にURL／タイムスタンプのリンク化も効く
 private struct EmojiTextView: View {
     let segments: [EmojiTextSegment]
     /// 断片が無い時の平文
     let text: String
     var linkify: Bool = false
     var onSeek: ((Double) -> Void)? = nil
-    @State private var revision = 0
+    @ObservedObject private var store = EmojiImageStore.shared
 
-    /// 16ptへ縮小済み絵文字のキャッシュ（行の再描画で
-    /// 縮小を繰り返さないため）
-    private static let resizedCache =
-        NSCache<NSString, UIImage>()
-
-    private var emojiURLs: [URL] {
-        segments.compactMap(\.emojiURL)
+    /// 取得開始のきっかけ用。URL付き断片と
+    /// ショートカット表記だけの断片の両方を見る
+    private var requestKey: [String] {
+        segments.map {
+            $0.emojiURL?.absoluteString ?? $0.text
+        }
     }
 
     var body: some View {
-        let _ = revision
+        let _ = store.revision
         return composedText
             .environment(\.openURL, OpenURLAction { url in
                 if url.scheme == "ytlite-seek",
@@ -2689,15 +3066,11 @@ private struct EmojiTextView: View {
                 }
                 return .systemAction
             })
-            .task(id: emojiURLs) {
-                for url in emojiURLs
-                where Self.emojiImage(url) == nil {
-                    _ = await ImageCache.shared.image(
-                        for: url, maxPixelSize: 48)
-                    if Self.emojiImage(url) != nil {
-                        revision += 1
-                    }
-                }
+            .task(id: requestKey) {
+                // 取得はストア側Taskで行うため、この行の
+                // taskがキャンセルされても完了まで進み、
+                // revision経由で全行に反映される
+                store.request(segments)
             }
     }
 
@@ -2709,45 +3082,35 @@ private struct EmojiTextView: View {
                 : Text(verbatim: text)
         }
         for segment in segments {
-            if let url = segment.emojiURL,
-               let image = Self.emojiImage(url) {
+            if let image = store.image(for: segment) {
                 result = result + Text(Image(uiImage: image))
                     .baselineOffset(-3)
-            } else if linkify {
-                result = result
-                    + Text(LinkedTextView.attributed(segment.text))
+            } else if store.resolvedURL(for: segment) == nil,
+                      let pieces =
+                        store.splitKnownShortcuts(segment.text) {
+                // ショートカット連結テキストの切り分け。
+                // 画像未取得の分は表記のまま出す
+                for piece in pieces {
+                    if let url = piece.url,
+                       let image = store.image(for: url) {
+                        result = result
+                            + Text(Image(uiImage: image))
+                                .baselineOffset(-3)
+                    } else {
+                        result = result + plainText(piece.text)
+                    }
+                }
             } else {
-                result = result + Text(verbatim: segment.text)
+                result = result + plainText(segment.text)
             }
         }
         return result
     }
 
-    /// 縮小済み絵文字（キャッシュ命中時のみ同期で返す）
-    private static func emojiImage(_ url: URL) -> UIImage? {
-        let key = url.absoluteString as NSString
-        if let hit = resizedCache.object(forKey: key) {
-            return hit
-        }
-        guard let image = ImageCache.shared.cached(
-            url, maxPixelSize: 48) else { return nil }
-        let side: CGFloat = 16
-        let format = UIGraphicsImageRendererFormat.default()
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(
-            size: CGSize(width: side, height: side),
-            format: format)
-        let resized = renderer.image { _ in
-            let scale = min(side / max(image.size.width, 1),
-                            side / max(image.size.height, 1))
-            let width = image.size.width * scale
-            let height = image.size.height * scale
-            image.draw(in: CGRect(
-                x: (side - width) / 2, y: (side - height) / 2,
-                width: width, height: height))
-        }.withRenderingMode(.alwaysOriginal)
-        resizedCache.setObject(resized, forKey: key)
-        return resized
+    private func plainText(_ text: String) -> Text {
+        linkify
+            ? Text(LinkedTextView.attributed(text))
+            : Text(verbatim: text)
     }
 }
 

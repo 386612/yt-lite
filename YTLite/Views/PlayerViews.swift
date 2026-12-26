@@ -221,6 +221,18 @@ final class PlaybackSession: NSObject, ObservableObject,
     }
     /// PiPから戻る時に動画ページを開き直すか
     private var restorePresentedOnPiPStop = false
+    /// 明示開始（startPiP）の印。システム側が勝手に始めた
+    /// PiPと区別し、二重防御で止める対象から外すため。
+    /// 開始時刻＋コントローラ照合（10秒以内）で判定し、
+    /// willStartで消費する
+    private var explicitPiPStartAt: Date?
+    private weak var explicitPiPController:
+        AVPictureInPictureController?
+    /// 二重防御で止めたコントローラ。willStart時点の
+    /// stopが効かない場合にdidStartで止め直すため、
+    /// 終了（didStop）まで保持する
+    private var blockedPiPController:
+        AVPictureInPictureController?
 
     /// Musicの次曲／前曲（キューはMusicView側が持つため、
     /// リモート操作の実行先をMusicViewが登録する）
@@ -990,12 +1002,16 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// PiP開始はこの明示開始だけ（システム自動開始は
     /// 常時false）。自動開始の可否は呼び出し側
-    /// startPiPIfPlaying の設定ガードで決める
+    /// startPiPIfPlaying の設定ガードで決める。
+    /// 開始前に印を付け、willStartの二重防御で
+    /// システム側の開始と区別する
     func startPiP() {
         guard let pipController, !isMusicTrack,
               !pipController.isPictureInPictureActive,
               player.currentVideoID != nil else { return }
         restorePresentedOnPiPStop = presentedVideo != nil
+        explicitPiPStartAt = Date()
+        explicitPiPController = pipController
         pipController.startPictureInPicture()
     }
 
@@ -1052,19 +1068,42 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     // MARK: AVPictureInPictureControllerDelegate
 
-    /// PiP開始直前。開始時の設定等を診断へ残すだけ
-    /// （開始の可否はstartPiPIfPlayingの設定ガードと
-    /// システム自動開始常時falseで決まる）
+    /// PiP開始直前。開始時の設定等を診断へ残し、
+    /// 二重防御として、明示開始でないのに自動PiP OFF／
+    /// BG再生OFF／Musicの場合は即止める。システム自動開始は
+    /// 常時falseのはずだが、実機で設定OFF・canStartAuto=false
+    /// でもPiP窓が出たため（2026-12-26診断）。
+    /// 窓が出る前に止められるよう、メインスレッドで来たら
+    /// その場で処理する
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in
-            handlePiPWillStart(pictureInPictureController)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handlePiPWillStart(pictureInPictureController)
+            }
+        } else {
+            Task { @MainActor in
+                handlePiPWillStart(pictureInPictureController)
+            }
         }
     }
 
     private func handlePiPWillStart(
         _ controller: AVPictureInPictureController) {
         allPiPControllers.removeAll { $0.controller == nil }
+        // 明示開始の印と照合して消費する
+        let explicit = controller === explicitPiPController
+            && explicitPiPStartAt.map {
+                Date().timeIntervalSince($0) < 10
+            } == true
+        if controller === explicitPiPController {
+            explicitPiPStartAt = nil
+            explicitPiPController = nil
+        }
+        let blocked = !explicit
+            && (!Settings.autoPiP
+                || !Settings.backgroundPlayback
+                || isMusicTrack)
         // BG再生行（backgroundVideoTrack／autoPiP）と
         // 上書きし合わないよう、開始記録は専用キーへ
         Diag.record(
@@ -1077,7 +1116,58 @@ final class PlaybackSession: NSObject, ObservableObject,
                 + "current=\(controller === pipController) "
                 + "controllers=\(allPiPControllers.count) "
                 + "background="
-                + "\(UIApplication.shared.applicationState == .background)")
+                + "\(UIApplication.shared.applicationState == .background) "
+                + "explicit=\(explicit) blocked=\(blocked)")
+        if blocked {
+            // 終了時に動画ページを開き直さない。
+            // willStartのstopが効かない場合に備え保持し、
+            // didStartでも止め直す
+            restorePresentedOnPiPStop = false
+            blockedPiPController = controller
+            controller.stopPictureInPicture()
+        }
+    }
+
+    /// PiP開始完了。二重防御で止めたはずのコントローラが
+    /// 開始してしまったら、ここでも止め直す
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                handlePiPDidStart(pictureInPictureController)
+            }
+        } else {
+            Task { @MainActor in
+                handlePiPDidStart(pictureInPictureController)
+            }
+        }
+    }
+
+    private func handlePiPDidStart(
+        _ controller: AVPictureInPictureController) {
+        guard controller === blockedPiPController else { return }
+        if let existing = Diag.body(Diag.pip) {
+            Diag.record(Diag.pip,
+                        existing + " didStartStopped=true")
+        }
+        controller.stopPictureInPicture()
+    }
+
+    /// PiP開始失敗。明示開始の印と保持を消す
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in
+            if pictureInPictureController
+                === explicitPiPController {
+                explicitPiPStartAt = nil
+                explicitPiPController = nil
+            }
+            if pictureInPictureController
+                === blockedPiPController {
+                blockedPiPController = nil
+            }
+        }
     }
 
     nonisolated func pictureInPictureController(
@@ -1085,7 +1175,10 @@ final class PlaybackSession: NSObject, ObservableObject,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler
             completionHandler: @escaping (Bool) -> Void) {
         Task { @MainActor in
-            if restorePresentedOnPiPStop, let video = currentVideo {
+            // 二重防御で止めたPiPでは動画ページを開き直さない
+            if pictureInPictureController
+                !== blockedPiPController,
+               restorePresentedOnPiPStop, let video = currentVideo {
                 cancelExpandDeferral()
                 pageDragProgress = 0
                 presentedVideo = video
@@ -1101,6 +1194,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            if pictureInPictureController
+                === blockedPiPController {
+                blockedPiPController = nil
+            }
             guard UIApplication.shared.applicationState
                     == .background,
                   Settings.backgroundPlayback,

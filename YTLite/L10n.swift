@@ -14,6 +14,7 @@ enum L10n {
     /// 日本語文字列 → 英語訳。キーはコード内のリテラルと完全一致。
     /// 補間を含む文字列は %@ プレースホルダ化したテンプレートで持つ。
     static let en: [String: String] = [
+        "編集済み": "Edited",
         " / 取得: %@": " / Fetch: %@",
         " / 詳細: %@": " / Detail: %@",
         " / 更新失敗: %@": " / Update failed: %@",
@@ -479,6 +480,7 @@ enum L10n {
         "人気の動画": "Popular",
         "人気順": "Top",
         "新しい順": "Latest",
+        "いいね順": "Most liked",
         "古い順": "Oldest",
         "今年": "This year",
         "今日": "Today",

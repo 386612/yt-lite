@@ -1255,6 +1255,82 @@ enum ITParse {
         return nil
     }
 
+    /// 概要欄ノードからチャンネルメンション（@名前＋
+    /// チャンネルID）を拾う。形式は2つ:
+    /// - attributed形式: content＋commandRuns
+    ///   （startIndex/length＋onTap.innertubeCommand.
+    ///   browseEndpoint.browseId）
+    /// - runs形式: 各runのtext＋navigationEndpoint.
+    ///   browseEndpoint.browseId
+    /// @で始まる区間だけを対象にし、ハッシュタグや
+    /// 通常リンクは拾わない。取れなければ空
+    static func descriptionMentions(
+        in node: Any?) -> [DescriptionMention] {
+        guard let d = dict(node) else { return [] }
+        var mentions: [DescriptionMention] = []
+        if let content = string(d["content"]) {
+            for raw in array(d["commandRuns"]) {
+                guard let run = dict(raw),
+                      let start = (run["startIndex"]
+                          as? NSNumber)?.intValue,
+                      let length = (run["length"]
+                          as? NSNumber)?.intValue,
+                      length > 0,
+                      let id = channelID(in: run["onTap"])
+                else { continue }
+                guard let text = mentionText(
+                    in: content, start: start, length: length)
+                else { continue }
+                mentions.append(DescriptionMention(
+                    text: text, channelID: id,
+                    location: start))
+            }
+            return mentions
+        }
+        var location = 0
+        for raw in array(d["runs"]) {
+            guard let run = dict(raw) else { continue }
+            let runText = string(run["text"]) ?? ""
+            if runText.hasPrefix("@"),
+               let id = channelID(
+                   in: run["navigationEndpoint"]) {
+                mentions.append(DescriptionMention(
+                    text: runText, channelID: id,
+                    location: location))
+            }
+            location += runText.utf16.count
+        }
+        return mentions
+    }
+
+    /// commandRunsの区間文字列。索引単位（UTF-16／
+    /// スカラー／書記素）が不明なため、@で始まる
+    /// 解釈を採用する。どれも合わなければnil
+    private static func mentionText(
+        in content: String, start: Int,
+        length: Int) -> String? {
+        guard start >= 0 else { return nil }
+        let ns = content as NSString
+        if start + length <= ns.length {
+            let text = ns.substring(with: NSRange(
+                location: start, length: length))
+            if text.hasPrefix("@") { return text }
+        }
+        let scalars = Array(content.unicodeScalars)
+        if start + length <= scalars.count {
+            var text = ""
+            text.unicodeScalars.append(
+                contentsOf: scalars[start..<(start + length)])
+            if text.hasPrefix("@") { return text }
+        }
+        let chars = Array(content)
+        if start + length <= chars.count {
+            let text = String(chars[start..<(start + length)])
+            if text.hasPrefix("@") { return text }
+        }
+        return nil
+    }
+
     /// 表示できない文字か。私用領域（メンバー絵文字の
     /// プレースホルダがここに入る形がある）・置換文字・
     /// 豆腐プレースホルダの□を対象にする
@@ -1287,11 +1363,18 @@ enum ITParse {
         return result
     }
 
-    /// 表示不可文字を含むrunの形を診断へ（初回のみ。
-    /// 本文・IDは含めず、キー一覧と文字コードだけ）
+    /// 画像URLが取れない表示不可文字runの形を診断へ。
+    /// カスタム絵文字runはtextが□等のプレースホルダで
+    /// 画像URL付きが正常形のため、URLが取れた分は
+    /// 記録しない（記録すると正常な絵文字まで異常に
+    /// 見え、本当に取れない形が間引きで埋もれる）。
+    /// 本文・IDは含めず、キー一覧と文字コードだけ。
+    /// 文脈（ライブ／リプレイ／コメント）ごとに
+    /// 1時間に1回まで記録する
     private static func recordUndisplayableDiag(
         run: [String: Any], emoji: [String: Any]?,
-        text: String, emojiURL: URL?) {
+        text: String, emojiURL: URL?, source: String) {
+        guard emojiURL == nil else { return }
         let codes = text.unicodeScalars.prefix(8).map {
             String(format: "U+%04X", $0.value)
         }.joined(separator: ",")
@@ -1302,14 +1385,17 @@ enum ITParse {
         let emojiText: String = emoji == nil ? "無" : "有"
         let urlText: String = emojiURL == nil ? "無" : "有"
         let textLen: Int = text.unicodeScalars.count
-        var line = "emojiRun: keys=[" + runKeys + "]"
+        var line = "emojiRun(" + source + "): keys=["
+            + runKeys + "]"
         line += " emoji=" + emojiText
         line += " emojiKeys=[" + emojiKeys + "]"
         line += " codes=[" + codes + "]"
         line += " textLen=\(textLen)"
         line += " url=" + urlText
+        line += "（画像URL無しの形・文脈ごとに1時間1回まで）"
         InnerTubeData.recordDiagLine(
-            key: Diag.liveChat, label: "emoji:undisplayable",
+            key: Diag.liveChat,
+            label: "emoji:undisplayable:" + source,
             line: line, minInterval: 3600)
     }
 
@@ -1334,10 +1420,13 @@ enum ITParse {
     /// プレースホルダ（□・私用領域等）で、そのまま出すと
     /// 豆腐になるため、emoji画像のURLとショートカット
     /// 表記に置き換える（チャット・コメント共通）。
-    /// emoji情報が無い表示不可文字は代替絵文字にする。
-    /// runsが無ければ空（平文はtext()側で取る）
+    /// emoji情報が無い表示不可文字は除去する。
+    /// runsが無ければ空（平文はtext()側で取る）。
+    /// sourceは診断の文脈表示用（ライブ／リプレイ／
+    /// コメント）
     static func emojiSegments(
-        _ node: Any?) -> [EmojiTextSegment] {
+        _ node: Any?,
+        source: String = "不明") -> [EmojiTextSegment] {
         guard let runs = dict(node)?["runs"] as? [Any]
         else {
             // runs無し（simpleText等）に表示不可文字が
@@ -1345,7 +1434,8 @@ enum ITParse {
             if let plain = text(node), hasUndisplayable(plain) {
                 recordUndisplayableDiag(
                     run: dict(node) ?? [:], emoji: nil,
-                    text: plain, emojiURL: nil)
+                    text: plain, emojiURL: nil,
+                    source: source)
             }
             return []
         }
@@ -1363,7 +1453,7 @@ enum ITParse {
             if undisplayable {
                 recordUndisplayableDiag(
                     run: run, emoji: emoji, text: text,
-                    emojiURL: emojiURL)
+                    emojiURL: emojiURL, source: source)
             }
             // emojiキーが無くても、画像付きでtextが
             // 表示不可／空のrunは絵文字として扱う
@@ -2203,10 +2293,21 @@ enum ITParse {
             let viewNode = findValue(in: primary, key: "videoViewCountRenderer")
             let viewText = text(dict(viewNode)?["viewCount"])
                 ?? text(dict(viewNode)?["shortViewCount"])
-            let description = findText(in: secondary, key: "attributedDescriptionBodyText")
-                ?? text(secondary?["description"])
-                ?? text(found["attributedDescriptionBodyText"])
-                ?? ""
+            // 説明文とメンションは同じノードから取る
+            // （別ノードだと位置がずれる）
+            let descriptionCandidates: [Any?] = [
+                findValue(in: secondary,
+                          key: "attributedDescriptionBodyText"),
+                secondary?["description"],
+                found["attributedDescriptionBodyText"],
+            ]
+            let descriptionNode: Any? =
+                descriptionCandidates.first {
+                    text($0) != nil
+                } ?? nil
+            let description = text(descriptionNode) ?? ""
+            let mentions = descriptionMentions(
+                in: descriptionNode)
             video = VideoItem(
                 id: videoID,
                 title: text(primary["title"]) ?? "",
@@ -2216,7 +2317,9 @@ enum ITParse {
                 publishedText: text(primary["dateText"]) ?? text(primary["relativeDateText"]),
                 viewCountText: viewText,
                 likeCountText: likeCountText(in: primary),
-                descriptionText: description
+                descriptionText: description,
+                descriptionMentions: mentions.isEmpty
+                    ? nil : mentions
             )
         }
 
@@ -2255,7 +2358,12 @@ enum ITParse {
                 viewCountText: text(subtitle?["viewCount"]),
                 likeCountText: likeText,
                 descriptionText: text(
-                    found["attributedDescriptionBodyText"]) ?? ""
+                    found["attributedDescriptionBodyText"]) ?? "",
+                descriptionMentions: {
+                    let mentions = descriptionMentions(
+                        in: found["attributedDescriptionBodyText"])
+                    return mentions.isEmpty ? nil : mentions
+                }()
             )
             if channel == nil, let header {
                 channel = ChannelItem(
@@ -2619,9 +2727,28 @@ enum ITParse {
             threadInfos.append((replyText, repliesToken(in: thread),
                                 isPinned))
         }
+        // ハート状態はcommentEntityPayload内ではなく、
+        // 別entity（engagementToolbarStateEntityPayload）の
+        // heartStateに入る。toolbarStateKeyで突き合わせる
+        var heartStates: [String: Bool] = [:]
+        walk(json) { d in
+            guard let state = dict(
+                d["engagementToolbarStateEntityPayload"]),
+                  let heartState = string(state["heartState"])
+            else { return }
+            let hearted =
+                heartState == "TOOLBAR_HEART_STATE_HEARTED"
+            if let key = string(state["key"]) {
+                heartStates[key] = hearted
+            }
+            if let key = string(d["entityKey"]) {
+                heartStates[key] = hearted
+            }
+        }
         walk(json) { d in
             guard let payload = dict(d["commentEntityPayload"]),
-                  let comment = parseCommentEntity(payload),
+                  let comment = parseCommentEntity(
+                      payload, heartStates: heartStates),
                   !seen.contains(comment.id) else { return }
             var item = comment
             let index = result.count
@@ -2665,9 +2792,51 @@ enum ITParse {
         return nil
     }
 
+
+    /// コメント時刻文字列から編集済み判定を取り出す。
+    /// 応答では「3日前（編集済み）」のように時刻末尾へ
+    /// 付く形が正（旧形式publishedTimeText・新形式
+    /// publishedTimeとも）。判定できた分は時刻側から
+    /// 外し、表示側で「編集済み」を別に出す（二重防止）。
+    /// 知らない表記はそのまま残し、編集済みとはしない
+    private static func commentPublished(
+        _ raw: String?) -> (text: String?, isEdited: Bool) {
+        guard let raw else { return (nil, false) }
+        let markers = ["（編集済み）", "(編集済み)",
+                       " (edited)", "(edited)"]
+        for marker in markers where raw.hasSuffix(marker) {
+            let trimmed = String(raw.dropLast(marker.count))
+                .trimmingCharacters(in: .whitespaces)
+            return (trimmed.isEmpty ? nil : trimmed, true)
+        }
+        return (raw, false)
+    }
+
+    /// 旧形式の投稿者ハート。actionButtons配下の
+    /// creatorHeart.creatorHeartRendererが正で、
+    /// creatorThumbnailに投稿者アイコンが入る。
+    /// isHearted等のBoolがあればそれを優先し、
+    /// 無ければrendererの存在自体をハート済みとみなす
+    private static func creatorHeart(
+        in r: JDict) -> (hearted: Bool, avatarURL: URL?) {
+        guard let heart = dict(findValue(
+            in: r, key: "creatorHeartRenderer"))
+        else { return (false, nil) }
+        let hearted = (heart["isHearted"] as? Bool)
+            ?? (heart["hearted"] as? Bool) ?? true
+        let avatarURL = imageURL(heart["creatorThumbnail"])
+            ?? string(heart["creatorThumbnailUrl"])
+                .flatMap { URL(string: $0) }
+        return (hearted, avatarURL)
+    }
+
     private static func parseCommentRenderer(_ r: JDict) -> CommentItem? {
         guard let id = string(r["commentId"]), !id.isEmpty else { return nil }
-        let segments = emojiSegments(r["contentText"])
+        let segments = emojiSegments(
+            r["contentText"], source: "コメント")
+        let published = commentPublished(
+            text(r["publishedTimeText"]))
+        let heart = creatorHeart(in: r)
         return CommentItem(
             id: id,
             authorName: text(r["authorText"]) ?? "",
@@ -2679,7 +2848,7 @@ enum ITParse {
                 : segments.map(\.text).joined(),
             segments: segments,
             likeCountText: text(r["voteCount"]),
-            publishedText: text(r["publishedTimeText"]),
+            publishedText: published.text,
             // MWEB形式は件数が数値で入る（viewRepliesの
             // 件数テキストはMWEB応答に無い。VM実測2026-12-24）
             replyCount: (r["replyCount"] as? NSNumber)?.intValue
@@ -2691,11 +2860,16 @@ enum ITParse {
                 || findValue(in: r,
                              key: "authorCommentBadgeRenderer") != nil,
             isPinned: findValue(in: r,
-                                key: "pinnedCommentBadge") != nil
+                                key: "pinnedCommentBadge") != nil,
+            isEdited: published.isEdited,
+            isCreatorHearted: heart.hearted,
+            creatorHeartAvatarURL: heart.avatarURL
         )
     }
 
-    private static func parseCommentEntity(_ payload: JDict) -> CommentItem? {
+    private static func parseCommentEntity(
+        _ payload: JDict,
+        heartStates: [String: Bool] = [:]) -> CommentItem? {
         let properties = dict(payload["properties"])
         guard let id = string(properties?["commentId"]), !id.isEmpty else { return nil }
         let author = dict(payload["author"])
@@ -2703,7 +2877,30 @@ enum ITParse {
         let avatarText = string(author?["avatarThumbnailUrl"])
         // contentがruns形式なら絵文字断片も取る。
         // 平文形式（:shortcut:入り文字列）はそのまま
-        let segments = emojiSegments(properties?["content"])
+        let segments = emojiSegments(
+            properties?["content"], source: "コメント")
+        let published = commentPublished(
+            string(properties?["publishedTime"]))
+        // ハート判定はtoolbarStateKeyで引いた別entityの
+        // heartStateが正。payload内に直接入る形にも
+        // 防御的に備える（heartActiveTooltipの存在だけでは
+        // ハート済みとしない）
+        let toolbarStateKey = string(
+            properties?["toolbarStateKey"])
+        let stateHearted: Bool? = toolbarStateKey
+            .flatMap { heartStates[$0] }
+        let toolbarHearted: Bool =
+            string(toolbar?["heartState"])
+                == "TOOLBAR_HEART_STATE_HEARTED"
+            || string(properties?["heartState"])
+                == "TOOLBAR_HEART_STATE_HEARTED"
+            || (toolbar?["isHearted"] as? Bool ?? false)
+            || (toolbar?["hearted"] as? Bool ?? false)
+        let hearted: Bool = stateHearted ?? toolbarHearted
+        let heartAvatarURL = string(
+            toolbar?["creatorThumbnailUrl"])
+            .flatMap { URL(string: $0) }
+            ?? imageURL(toolbar?["creatorThumbnail"])
         return CommentItem(
             id: id,
             authorName: string(author?["displayName"]) ?? "",
@@ -2713,10 +2910,13 @@ enum ITParse {
                 : segments.map(\.text).joined(),
             segments: segments,
             likeCountText: string(toolbar?["likeCountNotliked"]),
-            publishedText: string(properties?["publishedTime"]),
+            publishedText: published.text,
             replyCount: 0,
             replyCountText: string(toolbar?["replyCount"]),
-            isCreator: author?["isCreator"] as? Bool ?? false
+            isCreator: author?["isCreator"] as? Bool ?? false,
+            isEdited: published.isEdited,
+            isCreatorHearted: hearted,
+            creatorHeartAvatarURL: heartAvatarURL
         )
     }
 
@@ -4227,7 +4427,9 @@ extension InnerTubeData {
         func color(_ key: String) -> UInt32? {
             (r[key] as? NSNumber)?.uint32Value
         }
-        let segments = ITParse.emojiSegments(r["message"])
+        let segments = ITParse.emojiSegments(
+            r["message"],
+            source: offsetMs == nil ? "ライブ" : "リプレイ")
         return LiveChatMessage(
             id: ITParse.string(r["id"]) ?? UUID().uuidString,
             author: ITParse.text(r["authorName"]) ?? "",

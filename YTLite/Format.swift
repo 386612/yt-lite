@@ -95,6 +95,38 @@ enum Format {
         return Int64(value * multiplier)
     }
 
+    /// 表示文字列（「1.2万」「3.4K」「1,234」等）から
+    /// 数値を復元する。いいね順の並べ替え用
+    static func countValue(_ text: String?) -> Int64 {
+        guard let text, !text.isEmpty else { return 0 }
+        if let value = parseJapaneseCount(text),
+           text.contains("万") || text.contains("億") {
+            return value
+        }
+        let cleaned = text.replacingOccurrences(of: ",", with: "")
+        var number = ""
+        var multiplier: Double = 1
+        for ch in cleaned {
+            if ch.isNumber || ch == "." {
+                number.append(ch)
+            } else if ch == "K" || ch == "k" {
+                multiplier = 1_000
+                break
+            } else if ch == "M" || ch == "m" {
+                multiplier = 1_000_000
+                break
+            } else if ch == "B" || ch == "b" {
+                multiplier = 1_000_000_000
+                break
+            } else if !number.isEmpty {
+                break
+            }
+        }
+        guard let value = Double(number), value.isFinite,
+              value * multiplier < 9e18 else { return 0 }
+        return Int64(value * multiplier)
+    }
+
     /// 「チャンネル登録者数 1,234,567人」「12,345」等も万/億表記に寄せる
     static func normalizeCountText(_ text: String?) -> String? {
         guard let text, !text.isEmpty else { return nil }

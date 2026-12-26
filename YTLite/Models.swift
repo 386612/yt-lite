@@ -891,6 +891,16 @@ enum Settings {
 // ローカライズ済みで返すため、*Text 項目を優先して表示する。
 // 数値項目は取れた場合のフォールバック用。
 
+/// 概要欄のチャンネルメンション（@名前）。
+/// locationは概要欄平文内のUTF-16位置の目安
+/// （応答の索引単位が違う場合に備え、表示側で
+/// 文字列照合して位置を合わせ直す）
+struct DescriptionMention: Hashable, Codable {
+    var text: String
+    var channelID: String
+    var location: Int
+}
+
 struct VideoItem: Identifiable, Hashable, Codable {
     var id: String
     var title: String
@@ -908,6 +918,10 @@ struct VideoItem: Identifiable, Hashable, Codable {
     var durationSeconds: Int?
     var durationText: String?
     var descriptionText: String
+    /// 概要欄のチャンネルメンション。取得経路で
+    /// runsが取れない場合はnil（旧キャッシュ互換のため
+    /// Optional。nilなら従来通り平文表示）
+    var descriptionMentions: [DescriptionMention]? = nil
     var isLive: Bool
     var isMembersOnly: Bool = false
     /// 配信・プレミア公開予定（まだ再生できない）
@@ -930,6 +944,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
          commentCount: Int64? = nil,
          durationSeconds: Int? = nil, durationText: String? = nil,
          descriptionText: String = "",
+         descriptionMentions: [DescriptionMention]? = nil,
          isLive: Bool = false, isMembersOnly: Bool = false,
          isUpcoming: Bool = false,
          scheduledStartAt: Date? = nil,
@@ -951,6 +966,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.durationSeconds = durationSeconds
         self.durationText = durationText
         self.descriptionText = descriptionText
+        self.descriptionMentions = descriptionMentions
         self.isLive = isLive
         self.isMembersOnly = isMembersOnly
         self.isUpcoming = isUpcoming
@@ -1007,6 +1023,16 @@ struct CommentItem: Identifiable, Hashable {
     /// pinnedCommentBadge／新形式commentViewModelの
     /// pinnedTextで判定する
     var isPinned: Bool = false
+    /// 編集済みコメントか。時刻文字列末尾の
+    /// 「（編集済み）」等で判定する
+    var isEdited: Bool = false
+    /// 投稿者がハートを付けたコメントか。
+    /// 旧形式creatorHeartRenderer／新形式
+    /// engagementToolbarStateEntityPayloadの
+    /// heartStateで判定する
+    var isCreatorHearted: Bool = false
+    /// ハート表示に添える投稿者アイコンURL
+    var creatorHeartAvatarURL: URL? = nil
 }
 
 extension Array where Element == CommentItem {
