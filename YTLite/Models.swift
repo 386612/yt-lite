@@ -135,6 +135,16 @@ enum Settings {
 
     /// 通信量HUD表示（設定→診断、デフォルトOFF）。
     /// 指で移動でき、位置は別キーで保存する
+    /// リクエスト履歴記録（設定→診断、デフォルトOFF）。
+    /// bot判定の材料用に時刻・種別・結果だけ残す
+    static let requestHistoryEnabledKey =
+        "ytlite.requestHistory"
+
+    /// リアルタイム通信表示HUD（設定→診断→通信、
+    /// デフォルトOFF）。リクエスト名を流す
+    static let requestTickerEnabledKey =
+        "ytlite.requestTicker"
+
     static let trafficHUDEnabledKey = "ytlite.trafficHUD"
 
     // MARK: OAuth トークン（デバイスコード方式ログイン）

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// 診断の中央ストア（設定→診断）。
 ///
@@ -37,6 +38,7 @@ enum Diag {
     static let shorts = "shorts"
     static let shortcut = "shortcut"
     static let storage = "storage"
+    static let requestHistory = "requestHistory"
 
     /// 診断ページの表示順（キー, ラベル）
     static let entries: [(key: String, label: String)] = [
@@ -66,6 +68,7 @@ enum Diag {
         (shorts, "ショート"),
         (shortcut, "ショートカット"),
         (storage, "ストレージ"),
+        (requestHistory, "リクエスト履歴"),
     ]
 
     private static func storageKey(_ key: String) -> String {
@@ -292,6 +295,10 @@ enum Diag {
         where key.hasPrefix("ytlite.diag.") {
             defaults.removeObject(forKey: key)
         }
+        defaults.removeObject(
+            forKey: "ytlite.requestHistory.lines")
+        defaults.removeObject(
+            forKey: "ytlite.requestHistory.polling")
     }
 
     /// 現在状態のスナップショット（記録ではなく表示時に生成）。
@@ -332,6 +339,139 @@ enum Diag {
             lines.append(
                 "未取得: " + missing.joined(separator: ","))
         }
+        let history = UserDefaults.standard
+            .stringArray(forKey: "ytlite.requestHistory.lines")
+            ?? []
+        if !history.isEmpty {
+            lines.append("")
+            lines.append("[リクエスト履歴 \(history.count)件]")
+            lines.append(contentsOf: history)
+        }
         return lines.joined(separator: "\n")
+    }
+}
+
+
+/// InnerTubeリクエスト履歴（設定→診断のトグルON時のみ）。
+/// bot判定の材料用。時刻・ホスト・endpoint・HTTP・
+/// playability・認証有無だけを残し、動画ID・タイトル・
+/// トークン値は含めない。最大300件
+enum RequestHistory {
+    private static let key = "ytlite.requestHistory.lines"
+    private static let lock = NSLock()
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    static var enabled: Bool {
+        UserDefaults.standard.bool(
+            forKey: Settings.requestHistoryEnabledKey)
+    }
+
+    static func record(request: URLRequest, http: Int,
+                       playability: String?) {
+        guard enabled, let url = request.url else { return }
+        let endpoint = url.path
+            .replacingOccurrences(of: "/youtubei/v1/",
+                                  with: "")
+        // ライブチャットポーリングは行に残さず件数だけ
+        if endpoint.hasPrefix("live_chat/") {
+            lock.lock()
+            let count = UserDefaults.standard.integer(
+                forKey: "ytlite.requestHistory.polling") + 1
+            UserDefaults.standard.set(
+                count,
+                forKey: "ytlite.requestHistory.polling")
+            lock.unlock()
+            return
+        }
+        let auth = request.value(
+            forHTTPHeaderField: "Authorization") != nil
+        lock.lock()
+        let time = formatter.string(from: Date())
+        var line = "\(time) \(url.host ?? "?")/\(endpoint)"
+            + " http=\(http) auth=\(auth ? "yes" : "no")"
+        if let playability {
+            line += " playability=\(playability)"
+        }
+        var lines = UserDefaults.standard
+            .stringArray(forKey: key) ?? []
+        lines.append(line)
+        if lines.count > 300 {
+            lines.removeFirst(lines.count - 300)
+        }
+        UserDefaults.standard.set(lines, forKey: key)
+        lock.unlock()
+        // 直近10分・1時間の件数と最新行を診断へ
+        let polling = UserDefaults.standard.integer(
+            forKey: "ytlite.requestHistory.polling")
+        let summary = "件数=\(lines.count) "
+            + "ポーリング=\(polling) 最新: "
+            + (lines.last ?? "")
+        Diag.record(Diag.requestHistory, summary)
+    }
+}
+
+
+/// リアルタイム通信表示HUD用の直近リクエスト。
+/// トグルON時のみ受け取り、最新6件を流す
+@MainActor
+final class RequestTicker: ObservableObject {
+    static let shared = RequestTicker()
+    @Published private(set) var lines: [String] = []
+
+    static var enabled: Bool {
+        UserDefaults.standard.bool(
+            forKey: Settings.requestTickerEnabledKey)
+    }
+
+    nonisolated static func post(_ line: String) {
+        guard enabled else { return }
+        Task { @MainActor in
+            shared.lines.append(line)
+            if shared.lines.count > 6 {
+                shared.lines.removeFirst(
+                    shared.lines.count - 6)
+            }
+        }
+    }
+}
+
+/// リクエスト名を流すHUD（タッチは通す）
+struct RequestTickerView: View {
+    @ObservedObject private var ticker = RequestTicker.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(ticker.lines.enumerated()),
+                    id: \.offset) { index, line in
+                Text(verbatim: line)
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.white)
+                    .opacity(0.35 + 0.65
+                        * Double(index + 1)
+                        / Double(max(ticker.lines.count, 1)))
+            }
+        }
+        .padding(8)
+        .padding(.trailing, 18)
+        .background(Color.black.opacity(0.55))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(alignment: .topTrailing) {
+            Button {
+                UserDefaults.standard.set(
+                    false,
+                    forKey: Settings
+                        .requestTickerEnabledKey)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.bold())
+                    .foregroundColor(.white.opacity(0.8))
+                    .frame(width: 22, height: 22)
+            }
+        }
     }
 }

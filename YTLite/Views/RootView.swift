@@ -48,6 +48,8 @@ struct RootView: View {
     /// 通信量HUD（設定→診断）。最前面に重ねる
     @AppStorage(Settings.trafficHUDEnabledKey)
     private var trafficHUDEnabled = false
+    @AppStorage(Settings.requestTickerEnabledKey)
+    private var requestTickerEnabled = false
     /// システムタブバー用に円形へ切り抜いたアカウント画像。
     /// tabItemは任意のビューをそのまま出せないため、
     /// 画像として渡す（自前タブバーはAvatarViewで直接出す）
@@ -771,6 +773,15 @@ struct RootView: View {
             // 通信量HUDは動画ページ・ミニプレーヤーより
             // 手前に置く（再生中の通信量を見るため）。
             // 左上基準のoffsetで位置を持ち、指で移動できる
+            if requestTickerEnabled {
+                RequestTickerView()
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity,
+                           alignment: .topLeading)
+                    .padding(.top, 54)
+                    .padding(.leading, 8)
+                    .zIndex(31)
+            }
             if trafficHUDEnabled {
                 TrafficHUDView(player: session.player)
                     .frame(maxWidth: .infinity,

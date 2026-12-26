@@ -2599,8 +2599,12 @@ struct SettingsSheetView: View {
     @State private var confirmClearHistory = false
     @AppStorage(Settings.metalHUDEnabledKey)
     private var metalHUD = false
+    @AppStorage(Settings.requestHistoryEnabledKey)
+    private var requestHistory = false
     @AppStorage(Settings.trafficHUDEnabledKey)
     private var trafficHUD = false
+    @AppStorage(Settings.requestTickerEnabledKey)
+    private var requestTicker = false
     // 公式風タブバー実験設定（設定→その他→実験）
     @AppStorage(Settings.officialTabDarkTintKey)
     private var officialTabDarkTint = YTExperimentDefaults.officialTabDarkTint
@@ -2717,6 +2721,7 @@ struct SettingsSheetView: View {
     @State private var playlistDebugLoading = false
     // 診断クリア後の再描画用
     @State private var diagRevision = 0
+    @State private var diagExportURL: URL? = nil
     // リンクから追加したプレイリスト（設定→その他）
     @State private var linkedPlaylists = LinkedPlaylists.all()
     @State private var linkedPlaylistInput = ""
@@ -2904,6 +2909,9 @@ struct SettingsSheetView: View {
     /// 掘ることになるため）
     private var diagnosticsPage: some View {
         Form {
+            Section {
+                NavigationLink(L("通信")) { networkPage }
+            }
             diagnosticsSection
         }
         .scrollContentBackground(.hidden)
@@ -2913,6 +2921,95 @@ struct SettingsSheetView: View {
         .navigationTitle(LK("診断"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+    /// 通信。HUD・リクエスト履歴とそのプレビュー
+    private var networkPage: some View {
+        let _ = diagRevision
+        let history = UserDefaults.standard
+            .stringArray(forKey: "ytlite.requestHistory.lines")
+            ?? []
+        let polling = UserDefaults.standard.integer(
+            forKey: "ytlite.requestHistory.polling")
+        return Form {
+            Section {
+                Toggle(LK("リクエスト履歴記録"),
+                       isOn: $requestHistory)
+                Toggle(LK("通信量HUD"), isOn: $trafficHUD)
+                Toggle(LK("リアルタイム通信表示"),
+                       isOn: $requestTicker)
+            } header: {
+                infoHeader(L("通信"), L("通信量HUDは指で移動できる。端末全体の通信量のため他アプリ分も混ざるが、加算はアプリ表示中とPiP／バックグラウンド再生中だけ。"))
+            }
+            Section {
+                HStack {
+                    Text(verbatim: Lf(
+                        "履歴%@件・ポーリング%@件",
+                        "\(history.count)", "\(polling)"))
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                    Spacer()
+                    Button {
+                        diagRevision += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                Button(L("診断を全部コピー")) {
+                    UIPasteboard.general.string = Diag.allText()
+                }
+                Button(L("診断をtxtでエクスポート")) {
+                    let url = FileManager.default
+                        .temporaryDirectory
+                        .appendingPathComponent(
+                            "ytlite-diag.txt")
+                    try? Diag.allText().write(
+                        to: url, atomically: true,
+                        encoding: .utf8)
+                    diagExportURL = url
+                }
+                .sheet(isPresented: Binding(
+                    get: { diagExportURL != nil },
+                    set: { if !$0 { diagExportURL = nil } })) {
+                    if let diagExportURL {
+                        ShareLink(item: diagExportURL) {
+                            Text(verbatim: L("共有"))
+                        }
+                        .presentationDetents([.height(160)])
+                    }
+                }
+                Button(L("履歴をクリア"), role: .destructive) {
+                    UserDefaults.standard.removeObject(
+                        forKey: "ytlite.requestHistory.lines")
+                    UserDefaults.standard.removeObject(
+                        forKey: "ytlite.requestHistory.polling")
+                    diagRevision += 1
+                }
+            }
+            Section(LK("プレビュー")) {
+                if history.isEmpty {
+                    Text(verbatim: L("記録なし"))
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                } else {
+                    ForEach(Array(history.enumerated()),
+                            id: \.offset) { _, line in
+                        Text(verbatim: line)
+                            .font(.caption2.monospaced())
+                            .foregroundColor(.gray)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("通信"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background,
+                           for: .navigationBar)
     }
 
     /// リンクから追加したプレイリストの管理。
@@ -4078,7 +4175,6 @@ struct SettingsSheetView: View {
         // クリア後の再描画を促す
         let _ = diagRevision
         return Section {
-            Toggle(LK("通信量HUD"), isOn: $trafficHUD)
             Toggle("Metal HUD", isOn: $metalHUD)
             // 現在状態（抑制・クールダウン残り等は記録ではなく
             // 表示時点の値を出す）
@@ -4088,6 +4184,25 @@ struct SettingsSheetView: View {
                 .textSelection(.enabled)
             Button(L("診断を全部コピー")) {
                 UIPasteboard.general.string = Diag.allText()
+            }
+            Button(L("診断をtxtでエクスポート")) {
+                let url = FileManager.default
+                    .temporaryDirectory
+                    .appendingPathComponent("ytlite-diag.txt")
+                try? Diag.allText().write(
+                    to: url, atomically: true,
+                    encoding: .utf8)
+                diagExportURL = url
+            }
+            .sheet(isPresented: Binding(
+                get: { diagExportURL != nil },
+                set: { if !$0 { diagExportURL = nil } })) {
+                if let diagExportURL {
+                    ShareLink(item: diagExportURL) {
+                        Text(verbatim: L("共有"))
+                    }
+                    .presentationDetents([.height(160)])
+                }
             }
             Button(L("診断をクリア"), role: .destructive) {
                 Diag.clearAll()

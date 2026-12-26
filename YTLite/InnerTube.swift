@@ -163,6 +163,24 @@ enum InnerTubeTransport {
             .data(for: request)
         let json = (try? JSONSerialization.jsonObject(
             with: data)) as? [String: Any]
+        if RequestTicker.enabled, let url = request.url {
+            let endpoint = url.path
+                .replacingOccurrences(of: "/youtubei/v1/",
+                                      with: "")
+            let playability = (json?["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            RequestTicker.post(
+                "\(url.host ?? "?")/\(endpoint)"
+                + (playability.map { " \($0)" } ?? ""))
+        }
+        if RequestHistory.enabled {
+            let http = (response as? HTTPURLResponse)?
+                .statusCode ?? 0
+            let playability = (json?["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            RequestHistory.record(request: request, http: http,
+                                  playability: playability)
+        }
         return (data, response, json)
     }
 }

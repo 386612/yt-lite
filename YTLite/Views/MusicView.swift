@@ -1548,8 +1548,14 @@ private struct MusicViewContent: View {
             // オフライン時はplayNext側でキャッシュ済み曲
             // だけに絞られる。全曲失敗で回り続けないよう
             // 連続失敗はキュー曲数（上限10）で打ち切る
-            guard error != nil, currentTrack != nil,
+            guard let error, currentTrack != nil,
                   session.isMusicTrack else { return }
+            // bot判定時は叩くほど悪化するため即止める
+            if error.contains("bot")
+                || error.contains("LOGIN_REQUIRED") {
+                showToast(L("再生できませんでした"))
+                return
+            }
             state.queueState.consecutiveFailureCount += 1
             let limit = min(queue.count, 10)
             guard state.queueState.consecutiveFailureCount

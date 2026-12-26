@@ -38,6 +38,8 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// YTLite側ミニプレーヤーは映像の代わりにアートワークを
     /// 表示し、タップでMusicへ切り替わって再生画面が開く
     @Published var isMusicTrack = false
+    /// 公式埋め込み再生中の動画ID（ミニプレーヤーでも表示する）
+    @Published var embedVideoID: String? = nil
     /// ミニプレーヤータップでMusic再生画面を開く信号
     /// （MusicViewが受けて展開する）
     @Published private(set) var musicNowPlayingRequestCounter = 0
@@ -689,6 +691,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         presentedVideo = nil
         currentVideo = nil
         isMusicTrack = false
+        embedVideoID = nil
         miniBaseOffset = .zero
         pageDragProgress = 0
         miniClosing = false
@@ -2420,6 +2423,22 @@ struct PlayerView: View {
                 // 「再生」を選んだ場合だけ表示する（エラー文は
                 // プレーヤー上に被せず、歯車メニュー内に表示する）
                 EmbedPlayerView(videoID: videoID)
+                // 埋め込みが全面を覆いドラッグ・コントロールが
+                // 届かないため、縮小ボタンだけ上に重ねる
+                VStack {
+                    HStack {
+                        Button { onMinimize?(2.5) } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.footnote.bold())
+                                .foregroundColor(.white)
+                                .frame(width: 30, height: 30)
+                                .ytFrostedCircle()
+                        }
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .padding(8)
             }
 
             // シークバーはコントロール表示状態によらず同じものを
@@ -2647,6 +2666,8 @@ struct PlayerView: View {
                             }
                             Button {
                                 embedApprovedKey = key
+                                session.embedVideoID =
+                                    controller.currentVideoID
                             } label: {
                                 Text(verbatim: L("再生"))
                                     .fontWeight(.semibold)
@@ -3429,7 +3450,10 @@ struct MiniPlayerView: View {
                             // 合成が重くなるため）。縮小時はminiRevealedで
                             // 着地直前に戻し、下敷きサムネイルで初回
                             // フレーム待ちの黒点滅を繋ぐ
-                            if session.presentedVideo == nil
+                            if session.embedVideoID == video.id {
+                                EmbedPlayerView(videoID: video.id)
+                                    .allowsHitTesting(false)
+                            } else if session.presentedVideo == nil
                                 || session.miniRevealed
                                 || session.miniLayerWarmed {
                                 PlayerLayerView(
@@ -3533,11 +3557,11 @@ struct MiniPlayerView: View {
             // 通常の .gesture だとタップ（動画ページへ拡大）を奪うため
             // simultaneousGesture にして、動かさないタップは拡大、
             // 動かしたらドラッグとして両立させる
-            // タップ吸収用。simultaneousのドラッグだけでは
-            // タップが下のカードへ貫通することがあった。
-            // 拡大判定はドラッグonEnded側のまま
-            .gesture(TapGesture().onEnded { })
-            .simultaneousGesture(
+            // ドラッグは排他ジェスチャーにする。simultaneousだと
+            // 下のスクロールも一緒に動いて貫通し、特に映像
+            // レイヤーの無い注意文動画で目立っていた。
+            // タップ拡大判定はドラッグonEnded側のまま
+            .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
                         // タップ判定用に触れた時刻と最大移動量を記録。
