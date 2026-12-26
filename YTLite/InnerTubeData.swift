@@ -1143,6 +1143,11 @@ struct InnerTubeData {
             // 取得失敗として記録せず、そのまま投げる
             if error is CancellationError
                 || (error as? URLError)?.code == .cancelled {
+                // 診断で「HTTP ?」にならないよう、
+                // キャンセルも記録する（status=-1）
+                Self.recordPostMeta(diagnosticLabel, PostMeta(
+                    status: -1, bytes: 0, context: contextName,
+                    authApplied: authApplied))
                 throw CancellationError()
             }
             Self.recordPostMeta(diagnosticLabel, PostMeta(

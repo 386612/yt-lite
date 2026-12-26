@@ -438,6 +438,18 @@ final class PlayerController: ObservableObject {
     private var prefetched: [String: InnerTube.PlaybackResolution] = [:]
     /// 先読み・解決済み候補の取得時刻（再オープンの再利用期限判定）
     private var prefetchedAt: [String: Date] = [:]
+
+    /// 解決キャッシュは32件まで持ち、超えたら古い順に
+    /// 1件ずつ消す（全消しだとスキップ往復で再解決が
+    /// 増えてbot判定に近づくため）
+    private func trimPrefetched() {
+        while prefetched.count > 32,
+              let oldest = prefetchedAt.min(
+                by: { $0.value < $1.value })?.key {
+            prefetched[oldest] = nil
+            prefetchedAt[oldest] = nil
+        }
+    }
     private var prefetching = Set<String>()
     private var prefetchTask: Task<Void, Never>? = nil
     /// 現在のloadの解決タスク。動画切替・停止・ローカル再生で
@@ -502,12 +514,9 @@ final class PlayerController: ObservableObject {
             self.prefetching.remove(key)
             guard !Task.isCancelled,
                   !resolution.candidates.isEmpty else { return }
-            if self.prefetched.count > 4 {
-                self.prefetched.removeAll()
-                self.prefetchedAt.removeAll()
-            }
             self.prefetched[key] = resolution
             self.prefetchedAt[key] = Date()
+            self.trimPrefetched()
         }
     }
 
@@ -1210,12 +1219,9 @@ final class PlayerController: ObservableObject {
             guard generation == loadGeneration, currentVideoID == videoID else { return }
             // 次回の再オープン用に解決結果を保持する
             if !resolution.candidates.isEmpty {
-                if prefetched.count > 4 {
-                    prefetched.removeAll()
-                    prefetchedAt.removeAll()
-                }
                 prefetched[cacheKey] = resolution
                 prefetchedAt[cacheKey] = Date()
+                trimPrefetched()
             }
             if let info = resolution.info {
                 qualities = info.qualities

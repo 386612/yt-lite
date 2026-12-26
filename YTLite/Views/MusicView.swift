@@ -3400,7 +3400,12 @@ private struct MusicViewContent: View {
                            value: manuallyHiddenPlaylistIDs)
             }
         }
-        .refreshable { await loadLibrary(forceRefresh: true) }
+        .refreshable {
+            // プル更新のタスクは表示の再構成でキャンセル
+            // され得るため、取得自体は切り離して完走させる
+            await Task { await loadLibrary(forceRefresh: true) }
+                .value
+        }
     }
 
     // MARK: - プレイリスト／アルバム詳細
@@ -6456,9 +6461,12 @@ private struct MusicViewContent: View {
         }
         let fetchedPlaylists = await dataAPI.myPlaylists(
             forceRefresh: forceRefresh)
-        // 取得失敗時は保存分の一覧で、キャッシュ曲が
-        // あるプレイリストだけ出す
+        // オフライン時だけ保存分の一覧をキャッシュ曲が
+        // あるプレイリストに絞る。オンラインでの取得失敗
+        // （一時的な空応答等）で絞ると、キャッシュが無い
+        // プレイリストが全部消えて見えるため
         playlistsOfflineOnly = fetchedPlaylists == nil
+            && musicCache.isOffline
             && !myPlaylists.isEmpty
         if let fetched = fetchedPlaylists,
            !fetched.isEmpty || myPlaylists.isEmpty {
