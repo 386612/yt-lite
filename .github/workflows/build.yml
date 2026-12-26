@@ -5,6 +5,8 @@ run-name: Build ${{ inputs.runner || 'race-starter' }}${{ inputs.race && ' race'
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
     inputs:
       runner:
