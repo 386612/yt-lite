@@ -364,7 +364,20 @@ extension MusicAPI {
 
     static func plainLyricsResult(_ text: String,
                                   footer: String) -> MusicLyrics? {
+        // LRCメタタグ行（[id:...] [ar:...]等）は表示しない
         let trimmed = text
+            .components(separatedBy: "\n")
+            .filter { line in
+                let t = line.trimmingCharacters(
+                    in: .whitespaces)
+                if t.count == 3, t.hasPrefix("v"),
+                   t.hasSuffix(":"),
+                   t[t.index(t.startIndex, offsetBy: 1)]
+                       .isNumber { return false }
+                return !(t.hasPrefix("[") && t.hasSuffix("]")
+                    && t.contains(":"))
+            }
+            .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 20 else {
             LyricsDiagLog.noteReject("parse")

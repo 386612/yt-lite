@@ -1205,7 +1205,7 @@ private struct MusicViewContent: View {
                 // アートワーク背景時は被せを薄くして浮かせない
                 YTFrostedBackground(
                     overlayOpacity: musicAmbientBackground
-                        && currentTrack != nil ? 0.25 : 0.65)
+                        && currentTrack != nil ? 0.08 : 0.65)
                     .ignoresSafeArea(edges: .top)
             }
         }
@@ -1220,7 +1220,7 @@ private struct MusicViewContent: View {
                         trackID: track.id,
                         url: artwork(track.thumbnailURL,
                                      size: 256))
-                    Color.black.opacity(0.55)
+                    Color.black.opacity(0.45)
                     LinearGradient(
                         colors: [.clear, .black.opacity(0.7)],
                         startPoint: .center,
@@ -1969,16 +1969,7 @@ private struct MusicViewContent: View {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(Array(visibleMyPlaylists.enumerated()),
                                     id: \.element.id) { index, playlist in
-                        Button {
-                            open(MusicItem(
-                                id: "VL\(playlist.id)",
-                                title: playlist.title,
-                                subtitle: playlist.videoCountText ?? "",
-                                thumbnailURL: playlist.thumbnailURL,
-                                videoID: nil,
-                                browseID: "VL\(playlist.id)"),
-                                 siblings: [])
-                        } label: {
+                        ZStack(alignment: .topTrailing) {
                             VStack(alignment: .leading, spacing: 6) {
                                 CachedImage(
                                     url: artwork(playlist.thumbnailURL,
@@ -2001,19 +1992,31 @@ private struct MusicViewContent: View {
                                 }
                             }
                             .frame(width: 150, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .overlay(alignment: .topTrailing) {
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                open(MusicItem(
+                                    id: "VL\(playlist.id)",
+                                    title: playlist.title,
+                                    subtitle: playlist
+                                        .videoCountText ?? "",
+                                    thumbnailURL:
+                                        playlist.thumbnailURL,
+                                    videoID: nil,
+                                    browseID: "VL\(playlist.id)"),
+                                     siblings: [])
+                            }
                             Button {
                                 shufflePlayPlaylist(playlist)
                             } label: {
                                 Image(systemName: "shuffle")
-                                    .font(.system(size: 13,
-                                                  weight: .bold))
                                     .foregroundColor(.white)
-                                    .frame(width: 32, height: 32)
+                                    .frame(width: 34, height: 34)
                                     .background(
-                                        Color.black.opacity(0.45))
+                                        musicAmbientBackground
+                                            && currentTrack != nil
+                                            ? Color.white
+                                                .opacity(0.14)
+                                            : Color(white: 0.18))
                                     .clipShape(Circle())
                             }
                             .buttonStyle(.plain)
@@ -4816,6 +4819,9 @@ private struct MusicViewContent: View {
                              footer: lyrics.footer,
                              offset: lyricsOffsets[track.id] ?? 0,
                              wordSyncOn: lyricsWordSyncOn)
+                // 曲ごとに作り直し、前曲のスクロール位置と
+                // 現在行を持ち越さない
+                .id(track.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.opacity)
         } else if let lyrics = lyricsCache[track.id] {
@@ -6481,7 +6487,6 @@ private struct MusicQueueSheetView: View {
     var onShuffle: () -> Void
     var onRepeat: () -> Void
     var onClose: () -> Void
-    @State private var scrollID: Int?
 
     init(queueState: MusicQueueState,
          player: PlayerController,
@@ -6499,13 +6504,11 @@ private struct MusicQueueSheetView: View {
         self.onShuffle = onShuffle
         self.onRepeat = onRepeat
         self.onClose = onClose
-        // 開く前に位置を決めておくので、
-        // 開いてからスクロールする動きは出ない
-        _scrollID = State(initialValue: queueState.queueIndex)
     }
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 ForEach(Array(queueState.queue.enumerated()),
                         id: \.offset) { index, video in
@@ -6547,12 +6550,18 @@ private struct MusicQueueSheetView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .scrollPosition(id: $scrollID, anchor: .center)
+            .onAppear {
+                proxy.scrollTo(queueState.queueIndex,
+                               anchor: .center)
+            }
             .onChange(of: queueState.queueIndex) { _, newIndex in
-                // 開いてる間に曲が進んだら追従する
+                // 開いてる間に曲が進んだら追従する。
+                // scrollPositionはListで効かないことがあるため
+                // ScrollViewReaderで明示的に送る
                 withAnimation(.easeInOut(duration: 0.35)) {
-                    scrollID = newIndex
+                    proxy.scrollTo(newIndex, anchor: .center)
                 }
+            }
             }
             .navigationTitle(LK("キュー"))
             .navigationBarTitleDisplayMode(.inline)
@@ -6955,7 +6964,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     /// どこかの背景で表示済みの曲。タブ側の初回でも
     /// プレーヤー側で表示済みならフェードさせるため共有する
     private static var sharedShownID: String?
-    private static var sharedShownImage: UIImage?
+    private static var sharedCurrentImage: UIImage?
+    private static var sharedPreviousImage: UIImage?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -6970,7 +6980,6 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         let isFirst = coordinator.shownID == nil
             && Self.sharedShownID == nil
         coordinator.shownID = trackID
-        Self.sharedShownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
         guard let url else {
@@ -7028,9 +7037,13 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             Self.blurredCache.setObject(
                 image, forKey: trackID as NSString)
         }
+        if Self.sharedShownID != trackID {
+            Self.sharedPreviousImage = Self.sharedCurrentImage
+            Self.sharedShownID = trackID
+            Self.sharedCurrentImage = image
+        }
         let previous = view.frontImageView.image
-            ?? Self.sharedShownImage
-        Self.sharedShownImage = image
+            ?? Self.sharedPreviousImage
         guard animated, let previous,
               previous !== image else {
             view.frontImageView.image = image

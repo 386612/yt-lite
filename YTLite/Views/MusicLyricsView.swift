@@ -236,7 +236,16 @@ struct KaraokeLyricLineView: View {
         // 提供先の単語時刻がある行は推定せずそのまま使う
         if !words.isEmpty {
             var result = AttributedString()
-            for word in words {
+            for (index, word) in words.enumerated() {
+                // 提供先の単語に末尾スペースが無いと英語が
+                // 詰まって見えるため、単語間に補う
+                if index > 0,
+                   let prev = words[index - 1].text.last,
+                   let first = word.text.first,
+                   !prev.isWhitespace, !first.isWhitespace,
+                   prev.isASCII, first.isASCII {
+                    result += AttributedString(" ")
+                }
                 var part = AttributedString(word.text)
                 let span = max(word.end - word.time, 0.05)
                 let progress = min(

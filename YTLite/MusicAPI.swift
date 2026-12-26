@@ -568,6 +568,13 @@ struct MusicAPI {
                 rest = rest[rest.index(after: close)...]
             }
             guard !times.isEmpty else { continue }
+            // [00:00.00][id:$00000] のようなメタタグを落とす
+            while rest.hasPrefix("["),
+                  let close = rest.firstIndex(of: "]"),
+                  rest[rest.index(after: rest.startIndex)..<close]
+                      .contains(":") {
+                rest = rest[rest.index(after: close)...]
+            }
             // 拡張LRCの単語時刻タグ<mm:ss.xx>を単語時刻として拾う
             var body = ""
             var words: [SyncedLyricWord] = []
@@ -601,6 +608,15 @@ struct MusicAPI {
             }
             body += remaining
             body = body.trimmingCharacters(in: .whitespaces)
+            // SimpMusic等の "v1:" 接頭辞を落とす
+            if body.count > 2, body.hasPrefix("v"),
+               body[body.index(body.startIndex, offsetBy: 1)]
+                   .isNumber,
+               body[body.index(body.startIndex, offsetBy: 2)]
+                   == ":" {
+                body = String(body.dropFirst(3))
+                    .trimmingCharacters(in: .whitespaces)
+            }
             for index in words.indices {
                 words[index].end = index + 1 < words.count
                     ? words[index + 1].time
