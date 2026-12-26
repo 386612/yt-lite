@@ -1532,7 +1532,8 @@ struct CommentRowView: View {
     /// 設定→表示のコメント翻訳言語。変更で翻訳ボタンの
     /// 出し分けも追随させるため購読する
     @AppStorage(Settings.commentTranslationLanguageKey)
-    private var translationLanguage = "ja"
+    private var translationLanguage =
+        Settings.defaultCommentTranslationLanguage
     @AppStorage(Settings.commentPretranslateKey)
     private var pretranslate = true
     private let api = InnerTubeData()

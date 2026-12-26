@@ -2564,9 +2564,10 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
     @AppStorage(Settings.appLanguageKey)
-    private var appLanguage = "ja"
+    private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
-    private var commentTranslationLanguage = "ja"
+    private var commentTranslationLanguage =
+        Settings.defaultCommentTranslationLanguage
     @AppStorage(Settings.commentPretranslateKey)
     private var commentPretranslate = true
     @State private var dataSaver = Settings.dataSaverEnabled

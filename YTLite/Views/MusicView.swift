@@ -94,6 +94,7 @@ final class MusicSearchState: ObservableObject {
     @Published var suggestionTask: Task<Void, Never>?
     @Published var musicSearchHistory: [String] = []
     @Published var searchFocusRequest: Int = 0
+    @Published var searchFocusToggleRequest: Int = 0
     /// 検索の世代。リセットや新しい検索で進め、古い取得が
     /// 後から結果を書き戻さないようにする
     var searchGeneration: Int = 0
@@ -242,9 +243,9 @@ final class MusicWaveformState: ObservableObject {
     /// オフでもミニ表示のアートワークは従来通り出る
     @Published var waveformArtworkOn: Bool = true
     /// 膜に対するアートワークの位置（最前面／粒の前・
-    /// 輪の後ろ／最後面）。初期値は従来通り最後面
+    /// 輪の後ろ／最後面）。初期値は最前面
     @Published var artworkPosition:
-        WaveformArtworkPosition = .back
+        WaveformArtworkPosition = .front
     /// 棒をグラデーションで動くレインボーにするか。
     /// 膜には効かない
     @Published var waveformRainbowOn: Bool = false
@@ -745,7 +746,7 @@ private struct MusicViewContent: View {
     private var musicArtworkQuality = 720
     /// 曲切替時のアートワーク切り替え効果
     /// （既存／クロスフェード／スライド）
-    @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "existing"
+    @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "shuffle"
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
     /// 再生画面のアートワーク枠を画像比率に合わせるか
@@ -1135,6 +1136,12 @@ private struct MusicViewContent: View {
         get { state.search.searchFocusRequest }
         nonmutating set { state.search.searchFocusRequest = newValue }
     }
+    private var searchFocusToggleRequest: Int {
+        get { state.search.searchFocusToggleRequest }
+        nonmutating set {
+            state.search.searchFocusToggleRequest = newValue
+        }
+    }
     private var libraryLoadRequest: Int {
         get { state.nav.libraryLoadRequest }
         nonmutating set { state.nav.libraryLoadRequest = newValue }
@@ -1267,6 +1274,13 @@ private struct MusicViewContent: View {
             // 探すタブへ移った時にキーボードを出す
             if index == 1 {
                 searchFocused = true
+            }
+        }
+        .onChange(of: searchFocusToggleRequest) { _, _ in
+            // 探すタブで検索アイコンを再度押したら
+            // キーボードを開閉する
+            if index == 1 {
+                searchFocused.toggle()
             }
         }
         .onChange(of: tab) { _, newTab in
@@ -1654,10 +1668,14 @@ private struct MusicViewContent: View {
             Spacer()
             if openedList == nil {
                 Button {
-                    tab = 1
-                    // 検索欄は探すタブ側のMusicViewにあるため、
-                    // 信号でフォーカスを依頼する
-                    searchFocusRequest += 1
+                    if tab == 1 {
+                        searchFocusToggleRequest += 1
+                    } else {
+                        tab = 1
+                        // 検索欄は探すタブ側のMusicViewにあるため、
+                        // 信号でフォーカスを依頼する
+                        searchFocusRequest += 1
+                    }
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.title3)
@@ -4673,7 +4691,7 @@ private struct MusicViewContent: View {
                         set: { setWaveformArtworkOn($0) }))
                     Toggle(L("アートワーク遷移アニメーション"), isOn: $musicArtworkAnimation)
                     Picker(L("切り替えアニメーション"), selection: $artworkTransition) {
-                        Text(L("既存")).tag("existing")
+                        Text(L("オフ")).tag("existing")
                         Text(L("クロスフェード")).tag("crossfade")
                         Text(L("スライド")).tag("slide")
                         Text(L("シャッフル")).tag("shuffle")

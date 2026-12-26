@@ -694,10 +694,25 @@ enum Settings {
     static let musicArtworkAnimationKey =
         "ytlite.musicArtworkAnimation"
 
-    /// アプリ全体の表示言語（"ja" / "en"、デフォルト日本語）。
+    /// アプリ全体の表示言語（"ja" / "en"）。未設定時は
+    /// 端末の言語（日本語なら日本語、それ以外は英語）。
     /// 設定→表示で変更できる。UI文字列はL10n.swiftの辞書で
     /// 切り替える（サーバー取得テキストは対象外）
     static let appLanguageKey = "ytlite.appLanguage"
+
+    static var defaultAppLanguage: String {
+        let preferred = Locale.preferredLanguages.first ?? "ja"
+        return preferred.hasPrefix("ja") ? "ja" : "en"
+    }
+
+    private static func resolveIsEnglish() -> Bool {
+        switch UserDefaults.standard
+            .string(forKey: appLanguageKey) {
+        case "en": return true
+        case "ja": return false
+        default: return defaultAppLanguage == "en"
+        }
+    }
 
     /// 言語の読み取りキャッシュ。L()はUI文字列ごとに
     /// 呼ばれるため、毎回UserDefaultsを読まない。
@@ -712,8 +727,7 @@ enum Settings {
         NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: nil, queue: nil) { _ in
-            let english = UserDefaults.standard
-                .string(forKey: Settings.appLanguageKey) == "en"
+            let english = Settings.resolveIsEnglish()
             Settings.languageLock.lock()
             Settings.cachedIsEnglish = english
             Settings.languageLock.unlock()
@@ -727,16 +741,31 @@ enum Settings {
         languageLock.lock()
         defer { languageLock.unlock() }
         if let cachedIsEnglish { return cachedIsEnglish }
-        let english = UserDefaults.standard
-            .string(forKey: appLanguageKey) == "en"
+        let english = resolveIsEnglish()
         cachedIsEnglish = english
         return english
     }
 
-    /// コメント翻訳先の言語コード（Google翻訳のtl値、
-    /// デフォルト日本語）。設定→表示で変更できる
+    /// コメント翻訳先の言語コード（Google翻訳のtl値）。
+    /// 未設定時は端末の言語（対応外は英語）。
+    /// 設定→表示で変更できる
     static let commentTranslationLanguageKey =
         "ytlite.commentTranslationLanguage"
+
+    static var defaultCommentTranslationLanguage: String {
+        for preferred in Locale.preferredLanguages {
+            if preferred.hasPrefix("zh-Hans")
+                || preferred.hasPrefix("zh-CN") {
+                return "zh-CN"
+            }
+            if preferred.hasPrefix("zh") { return "zh-TW" }
+            let code = String(preferred.prefix(2))
+            if commentTranslationLanguages.contains(code) {
+                return code
+            }
+        }
+        return "en"
+    }
 
     /// コメントを画面表示時に事前翻訳するか（デフォルトON）。
     /// 設定→表示→言語「事前に翻訳」
