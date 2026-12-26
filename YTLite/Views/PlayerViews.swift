@@ -63,6 +63,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
+    /// 動画ページ詳細の保持分（ミニから戻った時に10分以内なら
+    /// 詳細取得を省いて復元する。チャットトークンも含む）
+    var detailSnapshot: VideoDetailSnapshot?
     /// 進行度・スナップ位置はtransition側が実体（購読範囲を絞るため）。
     /// ここはセッション内部の読み書き用の転送だけ
     var pageDragProgress: CGFloat {
@@ -3775,3 +3778,25 @@ struct MiniPlayerView: View {
 /// 候補だけが経由し、セグメントはhttpsへリダイレクトして
 /// AVPlayerに直接取らせる。プレイリストはAPIと同じ経路・
 /// 同じUAで取得して書き換えてから渡す。
+
+/// 動画ページ詳細のスナップショット（間引き用）
+struct VideoDetailSnapshot {
+    var videoID: String
+    var fetchedAt: Date
+    var detail: VideoItem?
+    var channel: ChannelItem?
+    var comments: [CommentItem]
+    var commentsNextToken: String?
+    var isSubscribed: Bool
+    var likeState: Int
+    var timedToken: String?
+    var commentsToken: String?
+    var commentsSortTokens: CommentSortTokens?
+    var createCommentParams: String?
+    var liveChatContinuation: String?
+    var liveChatTopContinuation: String?
+    var liveChatAllContinuation: String?
+    var liveChatStartsWithTop: Bool?
+    var liveChatIsReplay: Bool
+    var liveChatSendParams: String?
+}
