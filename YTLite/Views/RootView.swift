@@ -41,7 +41,6 @@ struct RootView: View {
     /// 切替アニメーションの進行度（0→1）と方向
     /// （Musicへ=+1、YTLiteへ=-1）
     @State private var modeSwitchPhase: CGFloat = 1
-    @State private var modeSwitchDirection: CGFloat = 1
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -617,7 +616,6 @@ struct RootView: View {
             .modifier(ModeSwitchModifier(
                 phase: modeSwitchPhase,
                 style: modeSwitchAnimation,
-                direction: modeSwitchDirection,
                 isMusic: musicMode))
             // TabViewは作り直さない。識別子を変えて作り直すと、
             // 前回のタブに結び付いた画面（UIViewController）が
@@ -831,7 +829,6 @@ struct RootView: View {
             openMusicForShortcutIfNeeded()
         }
         .onChange(of: musicMode) { _, toMusic in
-            modeSwitchDirection = toMusic ? 1 : -1
             ModeSwitchTracker.lastSwitchAt = Date()
             guard modeSwitchAnimation != "none" else {
                 modeSwitchPhase = 1
@@ -1523,7 +1520,6 @@ private struct OfficialTabBarView: View {
 private struct ModeSwitchModifier: ViewModifier {
     var phase: CGFloat
     var style: String
-    var direction: CGFloat
     var isMusic: Bool
 
     func body(content: Content) -> some View {
@@ -1548,9 +1544,9 @@ private struct ModeSwitchModifier: ViewModifier {
             // 縮小で浮いた端から背後が見えて黒帯にならないよう、
             // 切替先の背景色を下敷きに敷いてから縮小する
             content
-                // 下端基準で縮小し、タブバー際の黒帯を防ぐ
-                .scaleEffect(0.98 + 0.02 * phase,
-                             anchor: .bottom)
+                // 少し大きい状態から等倍へ戻す。縮小側だと
+                // 上下端が浮いて黒帯になるため
+                .scaleEffect(1.02 - 0.02 * phase)
                 .opacity(phase)
                 .background(isMusic ? Color.black
                             : YTColor.background)

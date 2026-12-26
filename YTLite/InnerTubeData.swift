@@ -288,136 +288,15 @@ struct InnerTubeData {
 
     // MARK: - 動画ページ / コメント
 
-    /// 動画ページ。MWEB文脈が大幅に軽い（VM実測2026-12-15:
-    /// wire 59KB/展開825KB vs WEB 115KB/1.35MB）ためMWEBを優先し、
-    /// 形が合わない場合だけWEBゲストへフォールバックする。
-    /// 読み取りはゲスト固定のため、登録/いいね
-    /// 初期状態はゲスト表示になる（登録状態はFEchannels照合）。
-    /// createCommentParamsはMWEB応答に無いため、投稿時に
-    /// createCommentParams(videoID:) で遅延取得する
-    /// MWEB形状不足でWEBへ落ちた動画の経路記憶（videoID→期限）。
-    /// ライブ／終了済みライブ／コメント無効は再訪でもMWEBが
-    /// 足りないため、期限内はMWEB（約59KB）を捨てずWEB直行
-    /// する。WEB応答はMWEBの上位集合なので、状態が変わって
-    /// いても表示は壊れず重くなるだけ。通信失敗では覚えない
-    private static let watchRouteLock = NSLock()
-    private static var watchWebOnlyUntil: [String: Date] = [:]
-
-    private static func isWatchWebOnly(videoID: String) -> Bool {
-        watchRouteLock.lock(); defer { watchRouteLock.unlock() }
-        guard let until = watchWebOnlyUntil[videoID] else {
-            return false
-        }
-        if until > Date() { return true }
-        watchWebOnlyUntil[videoID] = nil
-        return false
-    }
-
-    private static func rememberWatchWebOnly(videoID: String) {
-        watchRouteLock.lock(); defer { watchRouteLock.unlock() }
-        let now = Date()
-        watchWebOnlyUntil = watchWebOnlyUntil.filter {
-            $0.value > now
-        }
-        watchWebOnlyUntil[videoID] =
-            now.addingTimeInterval(30 * 60)
-        while watchWebOnlyUntil.count > 64 {
-            guard let oldest = watchWebOnlyUntil
-                .min(by: { $0.value < $1.value })?.key
-            else { break }
-            watchWebOnlyUntil[oldest] = nil
-        }
-    }
-
+    /// 動画ページはWEBゲスト取得に統一。MWEB応答には古い
+    /// プレミア由来を示す情報が無く、チャットリプレイを
+    /// 判定できない（2026-12-26実測: gkubheGDwiE）。
+    /// 読み取りはゲスト固定のため、登録/いいね初期状態は
+    /// ゲスト表示になる（登録状態はFEchannels照合）
     func watch(videoID: String) async throws -> WatchPage {
-        var mwebPage: WatchPage?
-        // 動画ページはWEB取得に統一。MWEB応答には古いプレミア
-        // 由来を示す情報が無く、チャットリプレイを判定できない
-        // （2026-12-26実測: gkubheGDwiE）。下のMWEB経路は残置
-        if false {
-        do {
-            let json = try await post("next", body: ["videoId": videoID],
-                                      lightweight: true,
-                                      diagName: "watch:mweb")
-            let page = ITParse.watchPage(in: json, videoID: videoID)
-            mwebPage = page
-            let title = page.video?.title ?? ""
-            // ライブ判定は視聴中表記だけでなく配信開始表記も見る
-            // （形状によって視聴中が取れないライブがあるため）
-            let looksLive =
-                (page.video?.viewCountText?.contains("視聴中") ?? false)
-                || (page.video?.publishedText?.contains("配信開始") ?? false)
-            // 配信終了後のアーカイブ（「◯◯ にライブ配信」
-            // 「◯時間前 に配信済み」）もMWEB応答にはチャット
-            // リプレイ（liveChatRenderer）が含まれない
-            // （VM実測2026-12-19）。コメント欄をスライドして
-            // リプレイを出す公式方式のため、WEBで取り直す
-            let published = page.video?.publishedText ?? ""
-            // 文言は形状・言語・プレミア後で揺れるため広めに拾う。
-            // すり抜けるとMWEB分で確定してリプレイが出なかった
-            let endedLivePatterns = [
-                "にライブ配信", "に配信済み", "ライブ配信済み",
-                "配信終了", "にプレミア公開", "プレミア公開済み",
-                "Streamed live", "Streamed", "Premiered",
-            ]
-            let looksEndedLive = endedLivePatterns.contains {
-                published.contains($0)
-            } || (page.video?.viewCountText?.contains("プレミア")
-                  ?? false)
-            // 古いプレミア後は文言が「3年前」等になり判定できない。
-            // videoDetails.isLiveContent（ライブ／プレミア由来）が
-            // 立っていて配信中でなければ、終了済みとして扱う
-            let videoDetails = ITParse.dict(
-                ITParse.findValue(in: json, key: "videoDetails"))
-            let isLiveContent =
-                videoDetails?["isLiveContent"] as? Bool == true
-            // next応答にはvideoDetailsが無い形もあるため、
-            // microformatのliveBroadcastDetailsでも拾う
-            let hasLiveBroadcast = ITParse.findValue(
-                in: json, key: "liveBroadcastDetails") != nil
-            let looksEndedLiveOrPremiere = looksEndedLive
-                || ((isLiveContent || hasLiveBroadcast)
-                    && !looksLive)
-            // MWEBのライブ応答にはライブチャットもコメント欄も
-            // 含まれない（VM実測2026-12-19）。チャットトークンが
-            // ある場合か、ライブらしくなくコメントトークンがある
-            // 場合だけMWEBで確定し、それ以外はWEBで取り直す
-            // （コメント無効の通常動画も一度だけWEB取得になる）
-            if !title.isEmpty, !page.upNext.isEmpty,
-               page.liveChatContinuation != nil
-                || (!looksLive && !looksEndedLiveOrPremiere
-                    && page.commentsContinuation != nil) {
-                return page
-            }
-            Self.rememberWatchWebOnly(videoID: videoID)
-            Self.recordDiagLine(
-                key: Diag.data, label: "watch:fallback",
-                line: "watch: MWEB形状不足→WEB"
-                    + " title有無=\(!title.isEmpty)"
-                    + " upNext=\(page.upNext.count)"
-                    + " chat有無=\(page.liveChatContinuation != nil)"
-                    + " comments有無=\(page.commentsContinuation != nil)"
-                    + " live=\(looksLive) endedLive=\(looksEndedLive)")
-        } catch {
-            if error is CancellationError { throw error }
-            Self.recordDiagLine(
-                key: Diag.data, label: "watch:fallback",
-                line: "watch: MWEB取得失敗"
-                    + " \(Self.diagErrorText(error))→WEB")
-        }
-        }
         let json = try await post("next", body: ["videoId": videoID],
                                   diagName: "watch:web")
         let page = ITParse.watchPage(in: json, videoID: videoID)
-        // WEB側が空振りしたらMWEBで取れていた分を返す
-        if (page.video?.title ?? "").isEmpty, let mwebPage,
-           !(mwebPage.video?.title ?? "").isEmpty {
-            Self.recordDiagLine(
-                key: Diag.data, label: "watch:fallback",
-                line: "watch: WEB空振り→MWEB分を返却"
-                    + " upNext=\(mwebPage.upNext.count)")
-            return mwebPage
-        }
         if (page.video?.title ?? "").isEmpty
             || page.upNext.isEmpty {
             Self.recordDataZero(

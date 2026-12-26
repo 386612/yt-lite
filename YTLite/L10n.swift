@@ -224,6 +224,7 @@ enum L10n {
         "コメント投稿用の情報を取得できませんでした。": "Couldn't get the info needed to post a comment.",
         "コメント翻訳言語": "Comment translation language",
         "事前に翻訳": "Translate in advance",
+        "アートワーク背景": "Artwork background",
         "コンパクト": "Compact",
         "コードの有効期限が切れました。もう一度お試しください。": "This code has expired. Please try again.",
         "コードをコピー": "Copy code",

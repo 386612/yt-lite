@@ -1127,6 +1127,8 @@ private struct MusicViewContent: View {
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
+    @AppStorage(Settings.musicAmbientBackgroundKey)
+    private var musicAmbientBackground = true
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1204,9 +1206,28 @@ private struct MusicViewContent: View {
                     .ignoresSafeArea(edges: .top)
             }
         }
-        // 背景はYTLiteと同じ単色。暗赤グラデーションだと
-        // 上部すりガラスの後ろが固定色で透けて見えなかった
-        .background(YTColor.background.ignoresSafeArea())
+        // 背景。設定ONで再生中はプレーヤーと同じ
+        // アートワークぼかし＋暗い膜、それ以外は単色
+        .background {
+            if musicAmbientBackground, index == tab,
+               let track = currentTrack {
+                ZStack {
+                    Color.black
+                    MusicPlayerBackground(
+                        trackID: track.id,
+                        url: artwork(track.thumbnailURL,
+                                     size: 256))
+                    Color.black.opacity(0.55)
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.7)],
+                        startPoint: .center,
+                        endPoint: .bottom)
+                }
+                .ignoresSafeArea()
+            } else {
+                YTColor.background.ignoresSafeArea()
+            }
+        }
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -1901,7 +1922,11 @@ private struct MusicViewContent: View {
                     Image(systemName: "shuffle")
                         .foregroundColor(.white)
                         .frame(width: 34, height: 34)
-                        .background(Color(white: 0.18))
+                        .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? Color.white.opacity(0.14)
+                                        : Color(white: 0.18))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -1965,6 +1990,24 @@ private struct MusicViewContent: View {
                             .frame(width: 150, alignment: .leading)
                         }
                         .buttonStyle(.plain)
+                        .overlay(alignment: .topTrailing) {
+                            Button {
+                                shufflePlayPlaylist(playlist)
+                            } label: {
+                                Image(systemName: "shuffle")
+                                    .font(.system(size: 13,
+                                                  weight: .bold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(
+                                        Color.black.opacity(0.45))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                LK("シャッフル再生"))
+                            .padding(8)
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -2071,7 +2114,11 @@ private struct MusicViewContent: View {
                             Image(systemName: "shuffle")
                                 .foregroundColor(.white)
                                 .frame(width: 34, height: 34)
-                                .background(Color(white: 0.18))
+                                .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? Color.white.opacity(0.14)
+                                        : Color(white: 0.18))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -2181,7 +2228,11 @@ private struct MusicViewContent: View {
                             Image(systemName: "shuffle")
                                 .foregroundColor(.white)
                                 .frame(width: 34, height: 34)
-                                .background(Color(white: 0.18))
+                                .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? Color.white.opacity(0.14)
+                                        : Color(white: 0.18))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -2333,7 +2384,10 @@ private struct MusicViewContent: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 44)
-            .background(Color(white: 0.15))
+            .background(
+                musicAmbientBackground && currentTrack != nil
+                    ? Color.white.opacity(0.14)
+                    : Color(white: 0.15))
             .cornerRadius(10)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -2683,7 +2737,11 @@ private struct MusicViewContent: View {
         Image(systemName: "shuffle")
             .foregroundColor(.white)
             .frame(width: 36, height: 36)
-            .background(Color(white: 0.18))
+            .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? Color.white.opacity(0.14)
+                                        : Color(white: 0.18))
             .clipShape(Circle())
     }
 
@@ -3103,7 +3161,11 @@ private struct MusicViewContent: View {
                                 Image(systemName: "shuffle")
                                     .foregroundColor(.white)
                                     .frame(width: 36, height: 36)
-                                    .background(Color(white: 0.18))
+                                    .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? Color.white.opacity(0.14)
+                                        : Color(white: 0.18))
                                     .clipShape(Circle())
                             }
                         }

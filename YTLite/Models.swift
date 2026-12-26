@@ -628,6 +628,10 @@ enum Settings {
     /// （"fade" / "slide" / "circle" / "none"、デフォルトfade）
     static let modeSwitchAnimationKey = "ytlite.modeSwitchAnimation"
 
+    /// Musicタブ背景に再生中アートワークのぼかしを使う
+    static let musicAmbientBackgroundKey =
+        "ytlite.musicAmbientBackground"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"

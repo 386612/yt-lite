@@ -2561,6 +2561,8 @@ struct SettingsSheetView: View {
     private var musicArtworkAnimation = true
     @AppStorage(Settings.musicArtworkMatchAspectKey)
     private var musicArtworkMatchAspect = false
+    @AppStorage(Settings.musicAmbientBackgroundKey)
+    private var musicAmbientBackground = true
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = "ja"
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -3707,6 +3709,8 @@ struct SettingsSheetView: View {
 
     private var musicSection: some View {
         Section(LK("音楽")) {
+            Toggle(LK("アートワーク背景"),
+                   isOn: $musicAmbientBackground)
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)
