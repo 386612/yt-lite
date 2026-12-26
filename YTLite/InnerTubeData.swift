@@ -3456,12 +3456,12 @@ extension InnerTubeData {
             return result
         }
         Self.recordPlaylistResult(empty: true)
-        // サーバー分が空でもリンク追加分があればそれを
-        // 返し、既存表示を空・nilで消さない
-        if !result.isEmpty { return result }
-        // 認証が通っている証拠が無い空は、認証不成立・
-        // 形式不一致の可能性があるため空と断定しない
-        return emptyProven ? [] : nil
+        // 認証が通っている証拠が無い空は取得失敗として
+        // nilを返す。リンク追加分だけを返すと、呼び出し側が
+        // 保存済み一覧をそれで置換・永続化してしまうため。
+        // 本当に空と証明できた時だけリンク分を返す
+        if emptyProven { return result }
+        return nil
     }
 
     // MARK: プレイリスト取得の空再試行・診断

@@ -237,6 +237,26 @@ struct KaraokeLyricLineView: View {
         if !words.isEmpty {
             var result = AttributedString()
             for (index, word) in words.enumerated() {
+                // 保存済み歌詞の単語側 "v1:" 接頭辞を落とす
+                var wordText = word.text
+                if index == 0 {
+                    let trimmed = wordText.trimmingCharacters(
+                        in: .whitespaces)
+                    if trimmed.count >= 3,
+                       trimmed.hasPrefix("v"),
+                       trimmed[trimmed.index(
+                           trimmed.startIndex,
+                           offsetBy: 1)].isNumber,
+                       trimmed[trimmed.index(
+                           trimmed.startIndex,
+                           offsetBy: 2)] == ":" {
+                        wordText = String(
+                            trimmed.dropFirst(3))
+                            .trimmingCharacters(
+                                in: .whitespaces)
+                    }
+                }
+                if wordText.isEmpty { continue }
                 // 提供先の単語に末尾スペースが無いと英語が
                 // 詰まって見えるため、単語間に補う
                 if index > 0,
@@ -246,7 +266,7 @@ struct KaraokeLyricLineView: View {
                    prev.isASCII, first.isASCII {
                     result += AttributedString(" ")
                 }
-                var part = AttributedString(word.text)
+                var part = AttributedString(wordText)
                 let span = max(word.end - word.time, 0.05)
                 let progress = min(
                     max((now - word.time) / span, 0), 1)

@@ -617,6 +617,25 @@ struct MusicAPI {
                 body = String(body.dropFirst(3))
                     .trimmingCharacters(in: .whitespaces)
             }
+            // 単語側の "v1:" 接頭辞も落とす
+            // （ハイライト行だけ復活するため）
+            if let first = words.first {
+                let text = first.text
+                    .trimmingCharacters(in: .whitespaces)
+                if text.count >= 3, text.hasPrefix("v"),
+                   text[text.index(text.startIndex,
+                                   offsetBy: 1)].isNumber,
+                   text[text.index(text.startIndex,
+                                   offsetBy: 2)] == ":" {
+                    let stripped = String(text.dropFirst(3))
+                        .trimmingCharacters(in: .whitespaces)
+                    if stripped.isEmpty {
+                        words.removeFirst()
+                    } else {
+                        words[0].text = stripped
+                    }
+                }
+            }
             for index in words.indices {
                 words[index].end = index + 1 < words.count
                     ? words[index + 1].time

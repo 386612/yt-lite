@@ -171,6 +171,9 @@ final class MusicQueueState: ObservableObject {
     /// いいね送信中の曲ID（連打でサーバーと表示が
     /// 食い違わないよう直列化。表示には使わない）
     var likeInFlightIDs: Set<String> = []
+    /// 連続再生失敗回数。自動スキップの無限ループ防止用
+    /// （再生が始まったら0に戻す。表示には使わない）
+    var consecutiveFailureCount = 0
 }
 
 /// 再生バー／再生画面の展開アニメーション。
@@ -1171,6 +1174,28 @@ private struct MusicViewContent: View {
     /// 生きる形で画面（UIViewController）が複数のUITabへ
     /// 結び付け直されて落ちた（#163・#166でも再発）ため、
     /// システムTabViewはRoot側の一つだけにした
+    /// アートワーク背景（タブ・プレイリスト詳細共通）。
+    /// 設定ONで再生中はぼかし＋暗い膜、それ以外は単色
+    @ViewBuilder
+    private var ambientBackground: some View {
+        if musicAmbientBackground, let track = currentTrack {
+            ZStack {
+                Color.black
+                MusicPlayerBackground(
+                    trackID: track.id,
+                    url: artwork(track.thumbnailURL, size: 256))
+                Color.black.opacity(0.45)
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.7)],
+                    startPoint: .center,
+                    endPoint: .bottom)
+            }
+            .ignoresSafeArea()
+        } else {
+            YTColor.background.ignoresSafeArea()
+        }
+    }
+
     private func tabBody(_ index: Int) -> some View {
         // ヘッダーはsafeAreaInsetで浮かせ、中身がその下を
         // スクロールする形にする。YTLite側ホーム上部と
@@ -1200,9 +1225,7 @@ private struct MusicViewContent: View {
                         },
                         tapSuppressor: state.nav.detailTapSuppressor) {
                         listView(openedList)
-                            .background(
-                                YTColor.background
-                                    .ignoresSafeArea())
+                            .background { ambientBackground }
                     }
                 }
             }
@@ -1220,26 +1243,7 @@ private struct MusicViewContent: View {
         }
         // 背景。設定ONで再生中はプレーヤーと同じ
         // アートワークぼかし＋暗い膜、それ以外は単色
-        .background {
-            if musicAmbientBackground,
-               let track = currentTrack {
-                ZStack {
-                    Color.black
-                    MusicPlayerBackground(
-                        trackID: track.id,
-                        url: artwork(track.thumbnailURL,
-                                     size: 256))
-                    Color.black.opacity(0.45)
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.7)],
-                        startPoint: .center,
-                        endPoint: .bottom)
-                }
-                .ignoresSafeArea()
-            } else {
-                YTColor.background.ignoresSafeArea()
-            }
-        }
+        .background { ambientBackground }
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -1525,6 +1529,9 @@ private struct MusicViewContent: View {
             }
         }
         .onChange(of: player.isPlaying) { _, playing in
+            if playing {
+                state.queueState.consecutiveFailureCount = 0
+            }
             // 一時停止中は波形が固まらないよう畳む
             if !playing, waveformStyle != .off {
                 WaveformAnalyzer.shared.decayToZero()
@@ -1535,6 +1542,22 @@ private struct MusicViewContent: View {
         }
         .onChange(of: waveformAnalyzing) { _, _ in
             updateWaveformAnalyzer()
+        }
+        .onChange(of: player.errorMessage) { _, error in
+            // 解決失敗・全候補失敗で止まらず次曲へ。
+            // オフライン時はplayNext側でキャッシュ済み曲
+            // だけに絞られる。全曲失敗で回り続けないよう
+            // 連続失敗はキュー曲数（上限10）で打ち切る
+            guard error != nil, currentTrack != nil,
+                  session.isMusicTrack else { return }
+            state.queueState.consecutiveFailureCount += 1
+            let limit = min(queue.count, 10)
+            guard state.queueState.consecutiveFailureCount
+                    < limit else {
+                showToast(L("再生できませんでした"))
+                return
+            }
+            playNext(auto: true)
         }
         .onChange(of: player.ended) { _, ended in
             // Musicのキュー再生中だけ次曲へ（通常動画の終了で
@@ -1969,7 +1992,8 @@ private struct MusicViewContent: View {
     /// ホーム棚の先頭に出すオフライン／いいねした曲カード
     private func homeSpecialPlaylistCard(
         title: String, count: Int, thumbnailURL: URL?,
-        icon: String, openAction: @escaping () -> Void,
+        icon: String, isPlayingSource: Bool = false,
+        openAction: @escaping () -> Void,
         shuffleAction: @escaping () -> Void) -> some View {
         ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 6) {
@@ -1981,12 +2005,24 @@ private struct MusicViewContent: View {
                     .cornerRadius(12)
                     .clipped()
                     .overlay(alignment: .bottomTrailing) {
-                        Image(systemName: icon)
-                            .font(.system(size: 20))
-                            .foregroundColor(.white)
-                            .shadow(color: .black.opacity(0.6),
+                        if isPlayingSource {
+                            EqualizerBarsView(
+                                playing: player.isPlaying)
+                                .padding(4)
+                                .background(
+                                    Color.black.opacity(0.45))
+                                .clipShape(RoundedRectangle(
+                                    cornerRadius: 5))
+                                .padding(3)
+                        } else {
+                            Image(systemName: icon)
+                                .font(.system(size: 20))
+                                .foregroundColor(.white)
+                                .shadow(
+                                    color: .black.opacity(0.6),
                                     radius: 2)
-                            .padding(6)
+                                .padding(6)
+                        }
                     }
                 Text(verbatim: title)
                     .font(.subheadline.bold())
@@ -2020,6 +2056,25 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// アイコン右下の再生中バー（下地付き）
+    private var playingBarsBadge: some View {
+        EqualizerBarsView(playing: player.isPlaying)
+            .padding(3)
+            .background(Color.black.opacity(0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .padding(2)
+            .transition(.opacity)
+    }
+
+    /// 指定プレイリストを再生元として再生中か
+    private func isPlayingFrom(_ sourceID: String) -> Bool {
+        guard currentTrack != nil,
+              let source = currentQueueSourceBrowseID
+        else { return false }
+        return source == sourceID
+            || source == "VL\(sourceID)"
+    }
+
     private var myPlaylistsShelf: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -2047,6 +2102,8 @@ private struct MusicViewContent: View {
                                             for: $0)
                                 },
                             icon: "arrow.down.circle.fill",
+                            isPlayingSource: isPlayingFrom(
+                                Self.cachedPlaylistID),
                             openAction: {
                                 openedList = MusicItem(
                                     id: Self.cachedPlaylistID,
@@ -2072,7 +2129,9 @@ private struct MusicViewContent: View {
                                 playQueue(
                                     songs,
                                     startAt: Int.random(
-                                        in: 0..<songs.count))
+                                        in: 0..<songs.count),
+                                    sourceBrowseID:
+                                        Self.cachedPlaylistID)
                             })
                     }
                     if let liked = likedShelf,
@@ -2084,6 +2143,8 @@ private struct MusicViewContent: View {
                             thumbnailURL: liked.items.first?
                                 .thumbnailURL,
                             icon: "heart.fill",
+                            isPlayingSource: isPlayingFrom(
+                                Self.likedPlaylistID),
                             openAction: {
                                 open(MusicItem(
                                     id: Self.likedPlaylistID,
@@ -2115,6 +2176,8 @@ private struct MusicViewContent: View {
                             thumbnailURL: likedCached.first?
                                 .thumbnailURL,
                             icon: "heart.fill",
+                            isPlayingSource: isPlayingFrom(
+                                Self.likedPlaylistID),
                             openAction: {
                                 open(MusicItem(
                                     id: Self.likedPlaylistID,
@@ -2152,6 +2215,26 @@ private struct MusicViewContent: View {
                                     .background(Color(white: 0.15))
                                     .cornerRadius(12)
                                     .clipped()
+                                    .overlay(
+                                        alignment: .bottomTrailing) {
+                                        if isPlayingFrom(
+                                            playlist.id) {
+                                            EqualizerBarsView(
+                                                playing:
+                                                    player
+                                                        .isPlaying)
+                                                .padding(4)
+                                                .background(
+                                                    Color.black
+                                                        .opacity(
+                                                            0.45))
+                                                .clipShape(
+                                                    RoundedRectangle(
+                                                        cornerRadius:
+                                                            5))
+                                                .padding(3)
+                                        }
+                                    }
                                 Text(playlist.title)
                                     .font(.subheadline.bold())
                                     .foregroundColor(.white)
@@ -2201,6 +2284,8 @@ private struct MusicViewContent: View {
                 }
                 .padding(.horizontal, 14)
             }
+            .animation(.easeInOut(duration: 0.25),
+                       value: currentQueueSourceBrowseID)
         }
     }
 
@@ -2973,13 +3058,21 @@ private struct MusicViewContent: View {
                         .cornerRadius(8)
                         .clipped()
                         .overlay(alignment: .bottomTrailing) {
-                            Image(systemName:
-                                  "arrow.down.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundColor(.white)
-                                .shadow(color: .black.opacity(0.6),
+                            if isPlayingFrom(
+                                Self.cachedPlaylistID) {
+                                playingBarsBadge
+                            } else {
+                                Image(systemName:
+                                      "arrow.down.circle.fill")
+                                    .transition(.opacity)
+                                    .font(.system(size: 16))
+                                    .foregroundColor(.white)
+                                    .shadow(
+                                        color: .black
+                                            .opacity(0.6),
                                         radius: 2)
-                                .padding(4)
+                                    .padding(4)
+                            }
                         }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: L("オフライン"))
@@ -3013,7 +3106,9 @@ private struct MusicViewContent: View {
                     shuffleOn = true
                     playQueue(songs,
                               startAt: Int.random(
-                                in: 0..<songs.count))
+                                in: 0..<songs.count),
+                              sourceBrowseID:
+                                  Self.cachedPlaylistID)
                 } label: {
                     shuffleCircleLabel
                 }
@@ -3060,12 +3155,20 @@ private struct MusicViewContent: View {
                         .cornerRadius(8)
                         .clipped()
                         .overlay(alignment: .bottomTrailing) {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 14))
-                                .foregroundColor(.white)
-                                .shadow(color: .black.opacity(0.6),
+                            if isPlayingFrom(
+                                Self.likedPlaylistID) {
+                                playingBarsBadge
+                            } else {
+                                Image(systemName: "heart.fill")
+                                    .transition(.opacity)
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.white)
+                                    .shadow(
+                                        color: .black
+                                            .opacity(0.6),
                                         radius: 2)
-                                .padding(4)
+                                    .padding(4)
+                            }
                         }
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: L("いいねした曲"))
@@ -3213,6 +3316,14 @@ private struct MusicViewContent: View {
                                                 .background(Color(white: 0.15))
                                                 .cornerRadius(8)
                                                 .clipped()
+                                                .overlay(
+                                                    alignment:
+                                                        .bottomTrailing) {
+                                                    if isPlayingFrom(
+                                                        playlist.id) {
+                                                        playingBarsBadge
+                                                    }
+                                                }
                                             VStack(alignment: .leading, spacing: 4) {
                                                 Text(playlist.title)
                                                     .font(.callout.bold())
@@ -3440,12 +3551,16 @@ private struct MusicViewContent: View {
                     .background(Color(white: 0.15))
                     .cornerRadius(6)
                     .clipped()
-                    .overlay {
+                    .overlay(alignment: .bottomTrailing) {
                         if isCurrent {
-                            Image(systemName: player.isPlaying
-                                  ? "speaker.wave.2.fill" : "pause.fill")
-                                .foregroundColor(.white)
-                                .shadow(radius: 3)
+                            EqualizerBarsView(
+                                playing: player.isPlaying)
+                                .padding(4)
+                                .background(
+                                    Color.black.opacity(0.45))
+                                .clipShape(RoundedRectangle(
+                                    cornerRadius: 5))
+                                .padding(3)
                         }
                     }
                 VStack(alignment: .leading, spacing: 3) {
@@ -5120,9 +5235,30 @@ private struct MusicViewContent: View {
             player: player,
             artworkURL: { artwork($0, size: 256) },
             onSelect: { index in
+                showQueue = false
+                if musicCache.isOffline,
+                   queue.indices.contains(index),
+                   musicCache.fileURL(
+                       for: queue[index].id) == nil {
+                    // オフライン時は未キャッシュ曲を選んでも
+                    // キャッシュ済み曲だけ再生する
+                    queueIndex = index
+                    let hasCached = queue.indices.contains {
+                        musicCache.fileURL(
+                            for: queue[$0].id) != nil
+                    }
+                    guard hasCached else {
+                        showToast(L(
+                            "オフラインではキャッシュ済みの曲だけ再生できます"))
+                        return
+                    }
+                    showToast(L(
+                        "オフラインのためキャッシュ済みの曲を再生します"))
+                    playNext(auto: false)
+                    return
+                }
                 queueIndex = index
                 startCurrent()
-                showQueue = false
             },
             onDelete: { removeFromQueue(at: $0) },
             onShuffle: { toggleShuffleReorderingQueue() },
@@ -5683,8 +5819,12 @@ private struct MusicViewContent: View {
     /// 取っていないため、続きの分にある曲は除外できない
     private func recordOwnPlaylistTracks(
         playlistID: String, tracks: [MusicItem]) {
-        ownPlaylistTrackIDs[playlistID] =
-            tracks.compactMap { $0.videoID }
+        // 取得失敗（空）で既存記録を消さない。
+        // 本当に空のプレイリストでも旧記録が残るが、
+        // クイックピック除外が少し多く効くだけで済む
+        let ids = tracks.compactMap { $0.videoID }
+        guard !ids.isEmpty else { return }
+        ownPlaylistTrackIDs[playlistID] = ids
         persistOwnPlaylistTrackIDs()
     }
 
@@ -6752,9 +6892,9 @@ private struct MusicQueueSheetView: View {
                             }
                             Spacer()
                             if index == queueState.queueIndex {
-                                Image(systemName: player.isPlaying
-                                      ? "speaker.wave.2.fill" : "pause.fill")
-                                    .foregroundColor(YTColor.red)
+                                EqualizerBarsView(
+                                    playing: player.isPlaying,
+                                    color: YTColor.red)
                             }
                         }
                     }
@@ -7217,6 +7357,33 @@ private final class PlayerBackgroundUIView: UIView {
         backImageView.frame = expanded
         frontImageView.frame = expanded
         dimView.frame = bounds
+    }
+}
+
+/// 再生中表示のイコライザーバー（公式風の見せかけ。
+/// 音には連動しない）。停止中は低いまま静止する
+private struct EqualizerBarsView: View {
+    let playing: Bool
+    var color: Color = .white
+
+    var body: some View {
+        TimelineView(.animation(
+            minimumInterval: playing ? 1.0 / 30.0 : nil,
+            paused: !playing)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .bottom, spacing: 2.5) {
+                ForEach(0..<3, id: \.self) { index in
+                    let phase = Double(index) * 2.1
+                    let level = playing
+                        ? 0.35 + 0.65 * abs(sin(t * 5.2 + phase))
+                        : 0.25
+                    Capsule()
+                        .fill(color)
+                        .frame(width: 3, height: 16 * level)
+                }
+            }
+            .frame(width: 20, height: 16, alignment: .bottom)
+        }
     }
 }
 

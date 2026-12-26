@@ -1088,7 +1088,8 @@ final class PlayerController: ObservableObject {
         audioTrackRestoreID = nil
         guard force || currentVideoID != videoID
                 || currentAudioOnly != audioOnly else {
-            if autoplay && player.rate == 0 { play() }
+            if autoplay && player.rate == 0,
+               errorMessage == nil { play() }
             return
         }
         if let previousID = currentVideoID {
@@ -1444,8 +1445,15 @@ final class PlayerController: ObservableObject {
             wantsToPlay = false
             allAttemptsFailed = true
             if errorMessage == nil {
-                errorMessage = L("再生できませんでした")
-                    + L("（ストリーム取得は成功、再生開始に失敗）")
+                // 打ち切り系はオフライン注意文が出る文言にする
+                if reason.contains("タイムアウト")
+                    || reason.contains("無進捗") {
+                    errorMessage = L(
+                        "再生できませんでした（オフラインの可能性があります）")
+                } else {
+                    errorMessage = L("再生できませんでした")
+                        + L("（ストリーム取得は成功、再生開始に失敗）")
+                }
             }
         }
     }
@@ -1512,17 +1520,23 @@ final class PlayerController: ObservableObject {
             autoplay: autoplay, generation: generation)
         // 一定時間 readyToPlay にならなければ次の候補を試す。
         // VP9 HLS（高variantの初回セグメントが大きい）は
-        // 6秒、それ以外は4秒まで待つ
+        // 6秒、それ以外は4秒まで待つ。最後の候補は
+        // 低速回線で誤って打ち切らないよう、通常取得の
+        // タイムアウト（15秒）に合わせて長く待ってから
+        // エラー化する（無限ローディング防止）
+        let hasNext = candidateIndex + 1 < attempts.count
         Task {
             try? await Task.sleep(
-                nanoseconds: attempt.candidate.isFilteredHLS
-                    ? 6_000_000_000 : 4_000_000_000)
+                nanoseconds: hasNext
+                    ? (attempt.candidate.isFilteredHLS
+                        ? 6_000_000_000 : 4_000_000_000)
+                    : 15_000_000_000)
             guard generation == loadGeneration,
                   currentAttemptGeneration == attemptGeneration,
                   attemptIndex == candidateIndex,
                   item === player.currentItem,
                   item.status != .readyToPlay,
-                  candidateIndex + 1 < attempts.count else { return }
+                  wantsToPlay else { return }
             advanceAfterFailure(attempt: attempt, autoplay: autoplay,
                                 generation: generation,
                                 reason: "準備タイムアウト")
@@ -1875,6 +1889,7 @@ final class PlayerController: ObservableObject {
             var lastPosition: Double? = nil
             var lastAdvanceAt = Date()
             var lastRetryAt = Date.distantPast
+            var lastDiagAt = Date.distantPast
             // 確認間隔は状態で変える。位置が進んでいる間は
             // 1秒、一時停止中は2秒に落とし、無進捗を数えて
             // いる間だけ従来の0.5秒で見る（再開直後の
@@ -1938,15 +1953,26 @@ final class PlayerController: ObservableObject {
                             generation: generation, reason: "無進捗")
                         return
                     }
-                    // 落ち先が無い場合は数え直して再開を試み続ける
-                    self.recordStallDiag(
-                        event: "無進捗（落下先なし・停止継続）",
-                        attempt: attempt, item: item,
-                        extra: "audioOnly="
-                            + "\(self.currentAudioOnly)"
-                            + " 試行列="
-                            + "[\(self.attemptsDiagText())]")
-                    lastAdvanceAt = now
+                    // 落ち先が無い場合は再開試行を続けつつ、
+                    // 30秒無進捗なら打ち切ってエラー化する
+                    // （低速回線の回復待ちを潰さない長さ）
+                    if frozen >= 30 {
+                        self.advanceAfterFailure(
+                            attempt: attempt, autoplay: autoplay,
+                            generation: generation,
+                            reason: "無進捗タイムアウト")
+                        return
+                    }
+                    if now.timeIntervalSince(lastDiagAt) >= 10 {
+                        lastDiagAt = now
+                        self.recordStallDiag(
+                            event: "無進捗（落下先なし・停止継続）",
+                            attempt: attempt, item: item,
+                            extra: "audioOnly="
+                                + "\(self.currentAudioOnly)"
+                                + " 試行列="
+                                + "[\(self.attemptsDiagText())]")
+                    }
                 }
                 if frozen >= 4,
                    now.timeIntervalSince(lastRetryAt) >= 4 {
@@ -2640,9 +2666,13 @@ final class PlayerController: ObservableObject {
     }
 
     func play() {
-        // エラーで止まっていたら読み直してから再生
-        if errorMessage != nil, let id = currentVideoID {
-            load(videoID: id)
+        // エラーで止まっていたら再読み込みしてから再生。
+        // load(videoID:)は同一動画・同一audioOnlyだと
+        // 早期returnしてplay()を呼び直すため無限再帰になる。
+        // reloadCurrentPlaybackは位置・audioOnlyを引き継ぐ
+        if errorMessage != nil, currentVideoID != nil {
+            wantsToPlay = true
+            reloadCurrentPlayback()
             return
         }
         boosting = false

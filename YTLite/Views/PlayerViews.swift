@@ -2115,7 +2115,9 @@ struct PlayerView: View {
         if let error = controller.errorMessage,
            error.contains("メンバー") || error.contains("members")
             || error.contains("プレミア")
-            || error.contains("LIVE_STREAM_OFFLINE") {
+            || error.contains("LIVE_STREAM_OFFLINE")
+            || error.contains("オフライン")
+            || error.lowercased().contains("offline") {
             return false
         }
         guard let key = embedConfirmationKey else { return false }
@@ -2385,6 +2387,26 @@ struct PlayerView: View {
                     Text(verbatim: L("メンバー限定動画です"))
                         .font(.subheadline.bold())
                     Text(verbatim: L("メンバー登録していないため再生できません"))
+                        .font(.footnote)
+                }
+                .foregroundColor(.white)
+                .padding()
+                .allowsHitTesting(false)
+            }
+
+            // オフラインで再生できない時の注意文
+            if !isFullscreenMode,
+               let error = controller.errorMessage,
+               error.contains("オフライン")
+                || error.lowercased().contains("offline") {
+                Color.black.opacity(0.45)
+                    .allowsHitTesting(false)
+                VStack(spacing: 8) {
+                    Image(systemName: "wifi.slash")
+                        .font(.largeTitle)
+                    Text(verbatim: L("オフラインです"))
+                        .font(.subheadline.bold())
+                    Text(verbatim: L("インターネット接続を確認してください"))
                         .font(.footnote)
                 }
                 .foregroundColor(.white)
