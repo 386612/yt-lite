@@ -380,13 +380,24 @@ final class PlayerController: ObservableObject {
         videoTracksDisabledForBackground = disabled
         let counts = applyVideoTrackState(to: player.currentItem)
         if changed {
-            Diag.record(
-                Diag.background,
-                "backgroundVideoTrack: "
-                    + (disabled ? "disable" : "enable")
-                    + " tracks=\(counts.total)"
-                    + " video=\(counts.video)"
-                    + " disabled=\(counts.disabled)")
+            var line = "backgroundVideoTrack: "
+                + (disabled ? "disable" : "enable")
+                + " tracks=\(counts.total)"
+                + " video=\(counts.video)"
+                + " disabled=\(counts.disabled)"
+            // 同じ枠に併記されたautoPiP行を上書きで
+            // 消さない（設定OFFでもPiPが始まる事象の
+            // 切り分けに必要だったが、enable記録で
+            // 消えていた）
+            if let existing = Diag.body(Diag.background),
+               let autoPiP = existing
+                   .components(separatedBy: " / ")
+                   .first(where: {
+                       $0.hasPrefix("autoPiP:")
+                   }) {
+                line += " / " + autoPiP
+            }
+            Diag.record(Diag.background, line)
         }
     }
 

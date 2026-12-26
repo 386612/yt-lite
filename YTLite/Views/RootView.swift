@@ -861,16 +861,18 @@ struct RootView: View {
             session.handleDeviceOrientation()
         }
         .onChange(of: scenePhase) { _, phase in
+            AppVisibility.setActive(phase == .active)
             if phase == .active {
                 // 前面復帰で映像トラックを戻す
                 session.restoreVideoTracksAfterForeground()
                 // PiP中なら畳んで元の画面へ戻す
                 session.stopPiPOnForeground()
             }
-            // 自動PiPの判定が効く前に、現在設定をコントローラへ
-            // 再適用する（設定変更の反映漏れでOFFでも始まっていた）
+            // システム自動開始は常時false。念のため
+            // 非アクティブ／バックグラウンド移行時にも
+            // 全コントローラへfalseを再適用する
             if phase == .inactive || phase == .background {
-                session.refreshAutoPiPSetting()
+                session.disableSystemAutoPiP()
                 // PiP無しのバックグラウンド音声継続では、
                 // 映像描画が止まる前に映像トラックだけ止める
                 // （音声まで一瞬止まる切り替えを避ける）
@@ -881,7 +883,7 @@ struct RootView: View {
                 // バックグラウンド再生OFFなら一時停止
                 session.player.pause()
             } else if Settings.autoPiP {
-                // ホームに戻ったら再生中動画をPiPへ（公式方式）
+                // ホームに戻ったら再生中動画を明示的にPiPへ
                 session.startPiPIfPlaying()
             }
             // バックグラウンド再生ON・自動PiP OFFなら音声だけ継続

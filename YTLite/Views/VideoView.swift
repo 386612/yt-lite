@@ -3584,6 +3584,14 @@ struct LiveChatView: View {
         }
         var lastPosition: Double = -1
         while !Task.isCancelled {
+            // バックグラウンドでは追従を止める。復帰時は
+            // 位置の跳びで新着扱いにならないようlastPosition
+            // を合わせ直す
+            if !AppVisibility.isActive {
+                await AppVisibility.waitUntilActive()
+                lastPosition = player?.currentTime ?? 0
+                continue
+            }
             let position = player?.currentTime ?? 0
             let positionMs = Int64(max(position, 0) * 1000)
             // シークで表示分が跳ぶのは新着ではない

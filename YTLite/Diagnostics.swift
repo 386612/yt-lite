@@ -30,6 +30,7 @@ enum Diag {
     static let write = "write"
     static let stall = "stall"
     static let background = "background"
+    static let pip = "pip"
     static let liveChat = "liveChat"
     static let lyrics = "lyrics"
     static let subtitle = "subtitle"
@@ -52,6 +53,7 @@ enum Diag {
         (musicTracks, "曲一覧"),
         (playback, "再生"),
         (background, "BG再生"),
+        (pip, "PiP"),
         (resolve, "解決"),
         (musicStream, "Music候補"),
         (stall, "stall"),

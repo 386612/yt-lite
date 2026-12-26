@@ -1,10 +1,25 @@
 import Foundation
 
-extension Notification.Name {
-    /// 自動PiP／バックグラウンド再生の設定変更。
-    /// 既に作られたPiPコントローラへ即時反映するために使う
-    static let ytAutoPiPSettingChanged =
-        Notification.Name("ytlite.autoPiPSettingChanged")
+/// アプリが前面（scenePhase == .active）かどうか。
+/// バックグラウンド再生中に見えない処理（ライブチャット
+/// 取得・弾幕・リプレイ追従）を止めるための共有状態。
+/// RootViewのscenePhase変化で更新する
+@MainActor
+enum AppVisibility {
+    private(set) static var isActive = true
+
+    static func setActive(_ active: Bool) {
+        isActive = active
+    }
+
+    /// 前面に戻るまで待つ。1秒間隔の確認だけなので
+    /// バックグラウンド中の負荷はほぼ無い
+    static func waitUntilActive() async {
+        while !isActive, !Task.isCancelled {
+            try? await Task.sleep(
+                nanoseconds: 1_000_000_000)
+        }
+    }
 }
 
 /// 永続化データがデコードできない場合の退避。
@@ -593,11 +608,7 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.backgroundPlayback") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.backgroundPlayback")
         }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback")
-            NotificationCenter.default.post(
-                name: .ytAutoPiPSettingChanged, object: nil)
-        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback") }
     }
 
     /// 他アプリと同時再生（デフォルトOFF。ONでは
@@ -613,11 +624,7 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.autoPiP") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.autoPiP")
         }
-        set {
-            UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP")
-            NotificationCenter.default.post(
-                name: .ytAutoPiPSettingChanged, object: nil)
-        }
+        set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP") }
     }
 
     /// 字幕をデフォルトで表示（日本語優先）

@@ -89,8 +89,17 @@ final class LiveChatHub {
             // 開閉でトークンが古くなって再開できないため、
             // 10分間は取得を続けて保持する
             Task { [weak self, weak session] in
-                try? await Task.sleep(
-                    nanoseconds: 600_000_000_000)
+                // 保持10分は前面にいる間だけ数える。
+                // バックグラウンドでは取得も止まるため、
+                // 戻ってきた時に保持分をそのまま使える
+                var remaining = 600
+                while remaining > 0, !Task.isCancelled {
+                    if AppVisibility.isActive {
+                        remaining -= 1
+                    }
+                    try? await Task.sleep(
+                        nanoseconds: 1_000_000_000)
+                }
                 guard let self, let session,
                       session.subscribers.isEmpty,
                       self.sessions[initialToken] === session
@@ -105,6 +114,14 @@ final class LiveChatHub {
                       session: Session) async {
         var failures = 0
         while !Task.isCancelled, let current = session.token {
+            // バックグラウンドでは取得しない（PiP中も
+            // チャットは見えない）。復帰したら即取得し、
+            // 古いトークンでも再試行回数を数え直す
+            if !AppVisibility.isActive {
+                await AppVisibility.waitUntilActive()
+                failures = 0
+                continue
+            }
             let result = await api.liveChat(continuation: current)
             // 取得失敗で即終了すると読み込み中のまま固まるため、
             // 数回は間隔を空けて同じトークンで再試行する
@@ -156,8 +173,20 @@ final class LiveChatHub {
             if session.subscribers.isEmpty {
                 waitMs = max(waitMs, 5000)
             }
-            try? await Task.sleep(
-                nanoseconds: UInt64(waitMs) * 1_000_000)
+            // 待機中にバックグラウンドへ行ったら、復帰時に
+            // 残り時間を待たずすぐ取得する
+            var waitedMs = 0
+            while waitedMs < waitMs, !Task.isCancelled {
+                if !AppVisibility.isActive {
+                    await AppVisibility.waitUntilActive()
+                    failures = 0
+                    break
+                }
+                let chunk = min(500, waitMs - waitedMs)
+                try? await Task.sleep(
+                    nanoseconds: UInt64(chunk) * 1_000_000)
+                waitedMs += chunk
+            }
         }
     }
 }
@@ -237,6 +266,9 @@ final class LiveChatReplayHub {
     private func loop(initialToken: String,
                       session: Session) async {
         while !Task.isCancelled {
+            // バックグラウンドでは取得しない。復帰時は
+            // 再生位置の跳びでシーク扱いになり取り直す
+            await AppVisibility.waitUntilActive()
             guard sessions[initialToken] === session,
                   !session.subscribers.isEmpty else { return }
             // 購読者は同じ再生位置を見る想定。ずれても
@@ -586,6 +618,10 @@ final class DanmakuController: ObservableObject {
     private func releaseLoop(videoID: String, generation gen: Int) async {
         while !Task.isCancelled {
             guard generation == gen else { return }
+            // バックグラウンドでは流さない（古い待ちは
+            // 復帰時に12秒超として捨てられる）
+            await AppVisibility.waitUntilActive()
+            guard generation == gen else { return }
             if let player, player.currentVideoID != videoID {
                 stop()
                 return
@@ -662,6 +698,8 @@ final class DanmakuController: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.generation == gen else { return }
+                await AppVisibility.waitUntilActive()
+                guard self.generation == gen else { return }
                 if let player = self.player,
                    player.currentVideoID != videoID {
                     self.stop()

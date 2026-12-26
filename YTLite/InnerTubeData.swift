@@ -1255,50 +1255,220 @@ enum ITParse {
         return nil
     }
 
+    /// 表示できない文字か。私用領域（メンバー絵文字の
+    /// プレースホルダがここに入る形がある）・置換文字・
+    /// 豆腐プレースホルダの□を対象にする
+    private static func isUndisplayable(
+        _ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0xE000...0xF8FF, 0xF0000...0xFFFFD,
+             0x100000...0x10FFFD, 0xFFFD, 0x25A1:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func hasUndisplayable(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isUndisplayable)
+    }
+
+    /// 表示不可文字を除去。emoji情報が取れない
+    /// メンバー絵文字等を□のまま出さないため
+    /// （平文・ダンマク含む）
+    static func sanitizedText(_ text: String) -> String {
+        guard hasUndisplayable(text) else { return text }
+        var result = ""
+        for scalar in text.unicodeScalars {
+            if !isUndisplayable(scalar) {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    /// 表示不可文字を含むrunの形を診断へ（初回のみ。
+    /// 本文・IDは含めず、キー一覧と文字コードだけ）
+    private static func recordUndisplayableDiag(
+        run: [String: Any], emoji: [String: Any]?,
+        text: String, emojiURL: URL?) {
+        let codes = text.unicodeScalars.prefix(8).map {
+            String(format: "U+%04X", $0.value)
+        }.joined(separator: ",")
+        let line = "emojiRun: keys=["
+            + run.keys.sorted().joined(separator: ",")
+            + "] emoji=\(emoji == nil ? "無" : "有")"
+            + " emojiKeys=["
+            + (emoji?.keys.sorted().joined(separator: ",") ?? "")
+            + "] codes=[\(codes)]"
+            + " textLen=\(text.unicodeScalars.count)"
+            + " url=\(emojiURL == nil ? "無" : "有")"
+        InnerTubeData.recordDiagLine(
+            key: Diag.liveChat, label: "emoji:undisplayable",
+            line: line, minInterval: 3600)
+    }
+
+    /// 標準絵文字だけのtextか（平文・ダンマクでは
+    /// ショートカット表記より実絵文字を優先するため）
+    private static func isEmojiLikeText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        var hasEmoji = false
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x1F000...0x1FAFF, 0x2600...0x27BF,
+                 0x2B00...0x2BFF, 0xFE0F, 0x200D, 0x20E3:
+                hasEmoji = true
+            default:
+                return false
+            }
+        }
+        return hasEmoji
+    }
+
     /// 本文runsを断片へ。カスタム絵文字runはtextが
-    /// プレースホルダ（□等）で、そのまま出すと豆腐に
-    /// なるため、emoji.imageのURLとショートカット
+    /// プレースホルダ（□・私用領域等）で、そのまま出すと
+    /// 豆腐になるため、emoji画像のURLとショートカット
     /// 表記に置き換える（チャット・コメント共通）。
+    /// emoji情報が無い表示不可文字は代替絵文字にする。
     /// runsが無ければ空（平文はtext()側で取る）
     static func emojiSegments(
         _ node: Any?) -> [EmojiTextSegment] {
         guard let runs = dict(node)?["runs"] as? [Any]
-        else { return [] }
+        else {
+            // runs無し（simpleText等）に表示不可文字が
+            // 入る形も診断に残す。平文側はsanitizedTextで除く
+            if let plain = text(node), hasUndisplayable(plain) {
+                recordUndisplayableDiag(
+                    run: dict(node) ?? [:], emoji: nil,
+                    text: plain, emojiURL: nil)
+            }
+            return []
+        }
         var segments: [EmojiTextSegment] = []
         for run in runs {
             guard let run = dict(run) else { continue }
-            if let emoji = dict(run["emoji"]) {
-                let shortcut = array(emoji["shortcuts"])
-                    .compactMap { string($0) }.first ?? ""
+            let text = string(run["text"]) ?? ""
+            // emojiの置き場所は形式で揺れるため防御的に拾う
+            let emoji = dict(run["emoji"])
+                ?? dict(run["customEmoji"])
+                ?? dict(dict(run["emojiRenderer"])?["emoji"])
+                ?? dict(run["emojiRenderer"])
+            let emojiURL = emojiImageURL(emoji: emoji, run: run)
+            let undisplayable = hasUndisplayable(text)
+            if undisplayable {
+                recordUndisplayableDiag(
+                    run: run, emoji: emoji, text: text,
+                    emojiURL: emojiURL)
+            }
+            // emojiキーが無くても、画像付きでtextが
+            // 表示不可／空のrunは絵文字として扱う
+            let isEmojiRun = emoji != nil
+                || (emojiURL != nil
+                    && (undisplayable || text.isEmpty))
+            if isEmojiRun {
+                let shortcut = emojiShortcut(emoji: emoji, run: run)
+                let fallback: String
+                if isEmojiLikeText(text) {
+                    fallback = text
+                } else if !shortcut.isEmpty {
+                    fallback = shortcut
+                } else if !text.isEmpty, !undisplayable {
+                    fallback = text
+                } else {
+                    fallback = ""
+                }
                 segments.append(.init(
-                    text: shortcut,
-                    emojiURL: emojiImageURL(emoji)))
-            } else if let text = string(run["text"]),
-                      !text.isEmpty {
-                segments.append(.init(text: text))
+                    text: fallback, emojiURL: emojiURL))
+            } else if !text.isEmpty {
+                segments.append(.init(text: sanitizedText(text)))
             }
         }
         return segments
     }
 
+    /// 絵文字のショートカット表記。shortcuts配列・
+    /// shortcut文字列・searchTerms・アクセシビリティ
+    /// ラベルの順に防御的に拾う
+    private static func emojiShortcut(
+        emoji: [String: Any]?, run: [String: Any]) -> String {
+        if let emoji {
+            if let shortcut = array(emoji["shortcuts"])
+                .compactMap({ string($0) }).first,
+               !shortcut.isEmpty {
+                return shortcut
+            }
+            if let shortcut = string(emoji["shortcut"]),
+               !shortcut.isEmpty {
+                return shortcut
+            }
+            if let term = array(emoji["searchTerms"])
+                .compactMap({ string($0) }).first,
+               !term.isEmpty {
+                return term.hasPrefix(":") ? term : ":\(term):"
+            }
+        }
+        func accessibilityLabel(
+            _ owner: [String: Any]?) -> String? {
+            guard let owner else { return nil }
+            return string(
+                dict(dict(owner["accessibility"])?["accessibilityData"])?["label"])
+        }
+        let label = accessibilityLabel(run)
+            ?? accessibilityLabel(emoji)
+        if let label, !label.isEmpty, !hasUndisplayable(label) {
+            return label
+        }
+        return ""
+    }
+
     /// 絵文字画像URL。表示は16pt程度なので、
-    /// 幅48以上の最小候補（無ければ最大）を選ぶ
+    /// 幅48以上の最小候補（無ければ最大）を選ぶ。
+    /// image／thumbnail／thumbnails直下、URL文字列直下など
+    /// 形式の揺れを防御的に拾う
     private static func emojiImageURL(
-        _ emoji: [String: Any]) -> URL? {
-        let thumbnails = array(
-            dict(emoji["image"])?["thumbnails"])
-            .compactMap { dict($0) }
+        emoji: [String: Any]?, run: [String: Any]) -> URL? {
+        var sources: [Any] = []
+        if let emoji {
+            sources.append(emoji)
+            if let image = emoji["image"] { sources.append(image) }
+            if let thumbnail = emoji["thumbnail"] {
+                sources.append(thumbnail)
+            }
+        }
+        if let image = run["image"] { sources.append(image) }
+        if let thumbnail = run["thumbnail"] {
+            sources.append(thumbnail)
+        }
+        var thumbnails: [[String: Any]] = []
+        for source in sources {
+            if let dict = dict(source) {
+                thumbnails += array(dict["thumbnails"])
+                    .compactMap { ITParse.dict($0) }
+                if string(dict["url"]) != nil {
+                    thumbnails.append(dict)
+                }
+            } else if let list = source as? [Any] {
+                thumbnails += list.compactMap { dict($0) }
+            } else if let urlText = string(source),
+                      urlText.hasPrefix("http")
+                        || urlText.hasPrefix("//") {
+                thumbnails.append(["url": urlText])
+            }
+        }
         var best: [String: Any]?
         var largest: [String: Any]?
         for candidate in thumbnails {
-            let width = (candidate["width"] as? Int) ?? 0
+            let width = (candidate["width"] as? NSNumber)?
+                .intValue ?? 0
             if width >= 48,
                best == nil
-                || width < ((best?["width"] as? Int) ?? Int.max) {
+                || width < ((best?["width"] as? NSNumber)?
+                    .intValue ?? Int.max) {
                 best = candidate
             }
             if largest == nil
-                || width > ((largest?["width"] as? Int) ?? -1) {
+                || width > ((largest?["width"] as? NSNumber)?
+                    .intValue ?? -1) {
                 largest = candidate
             }
         }
@@ -2491,7 +2661,7 @@ enum ITParse {
             // 平文は絵文字をショートカット表記に
             // （翻訳・弾幕で豆腐にしない）
             text: segments.isEmpty
-                ? (text(r["contentText"]) ?? "")
+                ? sanitizedText(text(r["contentText"]) ?? "")
                 : segments.map(\.text).joined(),
             segments: segments,
             likeCountText: text(r["voteCount"]),
@@ -2523,7 +2693,7 @@ enum ITParse {
             authorName: string(author?["displayName"]) ?? "",
             authorAvatarURL: avatarText.flatMap { URL(string: $0) },
             text: segments.isEmpty
-                ? (text(properties?["content"]) ?? "")
+                ? sanitizedText(text(properties?["content"]) ?? "")
                 : segments.map(\.text).joined(),
             segments: segments,
             likeCountText: string(toolbar?["likeCountNotliked"]),
@@ -4046,7 +4216,8 @@ extension InnerTubeData {
             id: ITParse.string(r["id"]) ?? UUID().uuidString,
             author: ITParse.text(r["authorName"]) ?? "",
             text: segments.isEmpty
-                ? (ITParse.text(r["message"]) ?? "")
+                ? ITParse.sanitizedText(
+                    ITParse.text(r["message"]) ?? "")
                 : segments.map(\.text).joined(),
             segments: segments,
             avatarURL: ITParse.imageURL(r["authorPhoto"]),

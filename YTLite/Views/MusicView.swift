@@ -739,6 +739,8 @@ private struct MusicViewContent: View {
     @ObservedObject private var musicCache = MusicCacheStore.shared
     /// デザイン設定（タブバーの形をYTLite側と揃えるため）
     @Environment(\.ytLiquidGlass) private var liquidGlass
+    /// バックグラウンドでは波形FFT解析を止める
+    @Environment(\.scenePhase) private var scenePhase
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -4788,7 +4790,8 @@ private struct MusicViewContent: View {
     /// （FFTは軽く、閉じた瞬間から最新値で動くため。
     /// 膜の描画だけシート中は止める）
     private var waveformAnalyzing: Bool {
-        isPresented && !showLyrics && player.isPlaying
+        scenePhase == .active
+            && isPresented && !showLyrics && player.isPlaying
             && (nowPlayingProgress > 0.55
                 || (waveformStyle == .membrane
                     && nowPlayingProgress > 0.01))
