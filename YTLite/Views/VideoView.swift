@@ -1074,8 +1074,12 @@ struct VideoView: View {
                                 .foregroundColor(YTColor.secondaryText)
                         }
                     }
-                    // 公式はプレビュー1件＋タップでシート
-                    CommentRowView(comment: comments[0], preview: true)
+                    // 公式はプレビュー1件＋タップでシート。
+                    // 取得済みの中に固定／投稿主コメントがあれば
+                    // それをプレビューにも出す
+                    CommentRowView(
+                        comment: comments.pinnedThenCreatorFirst[0],
+                        preview: true)
                 }
                 .padding(12)
                 .background(YTColor.surfaceDim)
@@ -2033,8 +2037,12 @@ struct CommentsSheetView: View {
 
     private var allComments: [CommentItem] {
         var seen = Set<String>()
+        // 追加ページ・並び替え取得分も含め、表示直前に
+        // 固定→投稿主→その他の順へ寄せる（各グループ内は
+        // 取得順を維持）
         return ((sortedBase ?? comments) + extraComments)
             .filter { seen.insert($0.id).inserted }
+            .pinnedThenCreatorFirst
     }
     /// 表示分のキャッシュ。以前はbody評価のたびに重複除去と
     /// タイムスタンプ判定（正規表現）を全件やり直しており、

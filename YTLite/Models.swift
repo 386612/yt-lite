@@ -1003,6 +1003,20 @@ struct CommentItem: Identifiable, Hashable {
     /// WEB commentEntityPayload author.isCreator
     /// （VM実測2026-12-24、trueの実例あり）
     var isCreator: Bool = false
+    /// 固定コメントか。旧形式commentRendererの
+    /// pinnedCommentBadge／新形式commentViewModelの
+    /// pinnedTextで判定する
+    var isPinned: Bool = false
+}
+
+extension Array where Element == CommentItem {
+    /// 固定コメントを最優先し、次に投稿主コメントを
+    /// 先頭へ寄せる。各グループ内とそれ以外は元の順序を保つ
+    var pinnedThenCreatorFirst: [CommentItem] {
+        filter(\.isPinned)
+            + filter { !$0.isPinned && $0.isCreator }
+            + filter { !$0.isPinned && !$0.isCreator }
+    }
 }
 
 struct PlaylistItem: Identifiable, Hashable, Codable {

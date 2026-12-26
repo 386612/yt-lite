@@ -1295,14 +1295,19 @@ enum ITParse {
         let codes = text.unicodeScalars.prefix(8).map {
             String(format: "U+%04X", $0.value)
         }.joined(separator: ",")
-        let line = "emojiRun: keys=["
-            + run.keys.sorted().joined(separator: ",")
-            + "] emoji=\(emoji == nil ? "無" : "有")"
-            + " emojiKeys=["
-            + (emoji?.keys.sorted().joined(separator: ",") ?? "")
-            + "] codes=[\(codes)]"
-            + " textLen=\(text.unicodeScalars.count)"
-            + " url=\(emojiURL == nil ? "無" : "有")"
+        let runKeys: String = run.keys.sorted()
+            .joined(separator: ",")
+        let emojiKeys: String = emoji?.keys.sorted()
+            .joined(separator: ",") ?? ""
+        let emojiText: String = emoji == nil ? "無" : "有"
+        let urlText: String = emojiURL == nil ? "無" : "有"
+        let textLen: Int = text.unicodeScalars.count
+        var line = "emojiRun: keys=[" + runKeys + "]"
+        line += " emoji=" + emojiText
+        line += " emojiKeys=[" + emojiKeys + "]"
+        line += " codes=[" + codes + "]"
+        line += " textLen=\(textLen)"
+        line += " url=" + urlText
         InnerTubeData.recordDiagLine(
             key: Diag.liveChat, label: "emoji:undisplayable",
             line: line, minInterval: 3600)
@@ -2593,9 +2598,10 @@ enum ITParse {
 
         // 新形式: entity payload（WEB）。thread側は
         // commentViewModel形式で上の走査に掛からないため、
-        // viewReplies件数テキストと返信トークンは
+        // viewReplies件数テキスト・返信トークン・固定判定は
         // threadの出現順で割り当てる（VM実測2026-12-24）
-        var threadInfos: [(text: String?, token: String?)] = []
+        var threadInfos: [(text: String?, token: String?,
+                           isPinned: Bool)] = []
         walk(json) { d in
             guard let thread = dict(d["commentThreadRenderer"])
             else { return }
@@ -2604,7 +2610,14 @@ enum ITParse {
                 in: thread["replies"], key: "viewReplies") {
                 replyText = findText(in: viewReplies, key: "text")
             }
-            threadInfos.append((replyText, repliesToken(in: thread)))
+            // 固定表示はentity側ではなくcommentViewModel側の
+            // pinnedTextで示される。返信側を拾わないよう
+            // commentViewModel配下だけを見る
+            let isPinned = findValue(
+                in: thread["commentViewModel"],
+                key: "pinnedText") != nil
+            threadInfos.append((replyText, repliesToken(in: thread),
+                                isPinned))
         }
         walk(json) { d in
             guard let payload = dict(d["commentEntityPayload"]),
@@ -2617,6 +2630,7 @@ enum ITParse {
                     item.replyCountText = replyText
                 }
                 item.repliesToken = threadInfos[index].token
+                item.isPinned = threadInfos[index].isPinned
             }
             seen.insert(item.id)
             result.append(item)
@@ -2675,7 +2689,9 @@ enum ITParse {
             // MWEB／WEB実測では返らず、このBoolが正
             isCreator: (r["authorIsChannelOwner"] as? Bool ?? false)
                 || findValue(in: r,
-                             key: "authorCommentBadgeRenderer") != nil
+                             key: "authorCommentBadgeRenderer") != nil,
+            isPinned: findValue(in: r,
+                                key: "pinnedCommentBadge") != nil
         )
     }
 
