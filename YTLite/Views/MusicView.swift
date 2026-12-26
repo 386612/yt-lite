@@ -174,6 +174,10 @@ final class MusicQueueState: ObservableObject {
     /// 連続再生失敗回数。自動スキップの無限ループ防止用
     /// （再生が始まったら0に戻す。表示には使わない）
     var consecutiveFailureCount = 0
+    /// スキップ連打の解決まとめ用。直近の解決時刻と
+    /// 保留タスク（表示には使わない）
+    var lastResolveAt: Date? = nil
+    var pendingResolveTask: Task<Void, Never>? = nil
 }
 
 /// 再生バー／再生画面の展開アニメーション。
@@ -6104,6 +6108,7 @@ private struct MusicViewContent: View {
         player.loopEnabled = false
         musicCache.protectedID = video.id
         if let cachedURL = musicCache.fileURL(for: video.id) {
+            state.queueState.pendingResolveTask?.cancel()
             // プレイリスト曲キャッシュがあれば解決なしで再生する
             // （playerリクエストも通信も出ない）
             musicCache.touch(video.id)
@@ -6120,15 +6125,44 @@ private struct MusicViewContent: View {
                     ?? musicCache.durationSeconds(for: video.id))
                     .map(Double.init) ?? 0)
         } else {
-            // Music再生は音声のみ形式を取得する（映像は取らない）。
-            // 曲情報の実長も渡し、長さ2倍誤認の補正予備にする
-            player.load(
-                videoID: video.id, audioOnly: true,
-                expectedDuration: video.durationSeconds
-                    .map(Double.init) ?? 0,
-                musicCacheVideo: video,
-                musicCacheSourceBrowseID:
-                    currentQueueSourceBrowseID)
+            // スキップ連打時は解決をまとめ、最後の1曲だけ
+            // playerリクエストを出す（bot判定対策）。
+            // 直近2秒以内に解決していたら0.8秒待ってから
+            // 解決し、その間に次のスキップが来たら捨てる。
+            // キャッシュ済み曲は上の分岐で即再生する
+            let now = Date()
+            let rapid = state.queueState.lastResolveAt.map {
+                now.timeIntervalSince($0) < 2
+            } ?? false
+            state.queueState.pendingResolveTask?.cancel()
+            if rapid {
+                let videoID = video.id
+                state.queueState.pendingResolveTask = Task {
+                    try? await Task.sleep(
+                        nanoseconds: 800_000_000)
+                    guard !Task.isCancelled,
+                          queue.indices.contains(queueIndex),
+                          queue[queueIndex].id == videoID
+                    else { return }
+                    state.queueState.lastResolveAt = Date()
+                    player.load(
+                        videoID: video.id, audioOnly: true,
+                        expectedDuration: video.durationSeconds
+                            .map(Double.init) ?? 0,
+                        musicCacheVideo: video,
+                        musicCacheSourceBrowseID:
+                            currentQueueSourceBrowseID)
+                }
+            } else {
+                state.queueState.lastResolveAt = now
+                player.load(
+                    videoID: video.id, audioOnly: true,
+                    expectedDuration: video.durationSeconds
+                        .map(Double.init) ?? 0,
+                    musicCacheVideo: video,
+                    musicCacheSourceBrowseID:
+                        currentQueueSourceBrowseID)
+            }
         }
     }
 

@@ -423,7 +423,7 @@ final class RequestTicker: ObservableObject {
     static let shared = RequestTicker()
     @Published private(set) var lines: [String] = []
 
-    static var enabled: Bool {
+    nonisolated static var enabled: Bool {
         UserDefaults.standard.bool(
             forKey: Settings.requestTickerEnabledKey)
     }
