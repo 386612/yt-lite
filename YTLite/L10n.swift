@@ -174,6 +174,7 @@ enum L10n {
         "アルバム": "Album",
         "アートワーク": "Artwork",
         "アートワークなし": "No artwork",
+        "歌詞あり": "Lyrics saved",
         "アートワーク位置": "Artwork position",
         "イタリア語": "Italian",
         "イントロ": "Intro",

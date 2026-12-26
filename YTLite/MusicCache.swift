@@ -439,8 +439,63 @@ final class MusicCacheStore: ObservableObject {
         return dir
     }()
 
+    /// 歌詞キャッシュ（Caches/LyricsCache/<曲ID>.json）。
+    /// Musicキャッシュ管理に含め、容量表示と削除を連動させる
+    nonisolated static var lyricsCacheDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory,
+                                 in: .userDomainMask)[0]
+            .appendingPathComponent("LyricsCache",
+                                    isDirectory: true)
+    }
+
+    nonisolated static func lyricsCacheFileURL(
+        videoID: String) -> URL {
+        lyricsCacheDirectory
+            .appendingPathComponent(videoID + ".json")
+    }
+
+    private var lyricsBytesCache: (bytes: Int64, at: Date)?
+
+    /// 歌詞キャッシュ全体の容量。表示のたびに走査しない
+    /// よう数秒だけ覚える（保存・削除で無効化する）
+    var lyricsCacheBytes: Int64 {
+        if let cached = lyricsBytesCache,
+           Date().timeIntervalSince(cached.at) < 5 {
+            return cached.bytes
+        }
+        var total: Int64 = 0
+        let dir = Self.lyricsCacheDirectory
+        if let files = try? FileManager.default
+            .contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [
+                    .totalFileAllocatedSizeKey, .fileSizeKey]) {
+            for file in files {
+                total += fileSize(at: file)
+            }
+        }
+        lyricsBytesCache = (total, Date())
+        return total
+    }
+
+    func invalidateLyricsCacheBytes() {
+        lyricsBytesCache = nil
+    }
+
+    private func removeLyricsCache(videoID: String) -> Bool {
+        invalidateLyricsCacheBytes()
+        let url = Self.lyricsCacheFileURL(videoID: videoID)
+        do {
+            try FileManager.default.removeItem(at: url)
+            return true
+        } catch {
+            return !FileManager.default
+                .fileExists(atPath: url.path)
+        }
+    }
+
     var totalBytes: Int64 {
         items.reduce(0) { $0 + $1.bytes + ($1.artworkBytes ?? 0) }
+            + lyricsCacheBytes
     }
 
     func isCached(_ videoID: String) -> Bool {
@@ -1880,6 +1935,9 @@ final class MusicCacheStore: ObservableObject {
                 }
             }
         }
+        if ok, !removeLyricsCache(videoID: item.id) {
+            ok = false
+        }
         return ok
     }
 
@@ -1906,7 +1964,12 @@ final class MusicCacheStore: ObservableObject {
         itemGenerations[videoID, default: 0] += 1
         cancelPlaybackCapture(videoID: videoID)
         guard let item = items.first(where: { $0.id == videoID })
-        else { return }
+        else {
+            if videoID != protectedID {
+                _ = removeLyricsCache(videoID: videoID)
+            }
+            return
+        }
         // delete(_:)側でも世代を進めるが、二重に進んでも
         // 取得中タスクが無効になるだけで問題ない
         delete(item)
@@ -1926,6 +1989,23 @@ final class MusicCacheStore: ObservableObject {
             }
         }
         items = remaining
+        // キャッシュ曲でない分の歌詞も含め、残った曲以外は
+        // 歌詞キャッシュも全部消す
+        let keepIDs = Set(remaining.map(\.id))
+        if let files = try? FileManager.default
+            .contentsOfDirectory(
+                at: Self.lyricsCacheDirectory,
+                includingPropertiesForKeys: nil) {
+            for file in files
+            where file.pathExtension == "json" {
+                let id = file.deletingPathExtension()
+                    .lastPathComponent
+                if !keepIDs.contains(id) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+        invalidateLyricsCacheBytes()
         if remaining.contains(where: { $0.id == protectedID }) {
             lastError = L("再生中の曲は削除できません。")
         } else if !remaining.isEmpty {
@@ -1938,7 +2018,7 @@ final class MusicCacheStore: ObservableObject {
         cleanupOrphanFiles()
     }
 
-    /// ストレージ管理用（音声＋アートワーク）
+    /// ストレージ管理用（音声＋アートワーク＋歌詞）
     func fileSize(for item: Item) -> Int64 {
         var total = fileSize(
             at: directory.appendingPathComponent(item.fileName))
@@ -1947,6 +2027,8 @@ final class MusicCacheStore: ObservableObject {
                 at: directory
                     .appendingPathComponent(artworkFileName))
         }
+        total += fileSize(
+            at: Self.lyricsCacheFileURL(videoID: item.id))
         return total
     }
 

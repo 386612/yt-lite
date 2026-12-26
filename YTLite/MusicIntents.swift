@@ -249,7 +249,17 @@ struct MusicPlaylistQuery: EntityStringQuery {
                     + " cached=\(cachedCount)"
                     + " loggedIn=\(Settings.isLoggedIn)）")
         }
-        let playlists = fetched ?? []
+        // 取得失敗時は保存済み一覧を使う
+        // （オフラインでも候補に出る）
+        let saved: [PlaylistItem] = {
+            guard let data = UserDefaults.standard.data(
+                forKey: "ytlite.musicMyPlaylists"),
+                  let decoded = try? JSONDecoder().decode(
+                      [PlaylistItem].self, from: data)
+            else { return [] }
+            return decoded
+        }()
+        let playlists = fetched ?? saved
         entities += playlists.map {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)

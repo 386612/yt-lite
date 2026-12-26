@@ -5464,10 +5464,7 @@ private struct MusicViewContent: View {
     }
 
     private static var lyricsCacheDir: URL {
-        FileManager.default.urls(for: .cachesDirectory,
-                                 in: .userDomainMask)[0]
-            .appendingPathComponent("LyricsCache",
-                                    isDirectory: true)
+        MusicCacheStore.lyricsCacheDirectory
     }
 
     private func diskLyrics(id: String) -> MusicLyrics? {
@@ -5489,6 +5486,7 @@ private struct MusicViewContent: View {
             try? data.write(
                 to: dir.appendingPathComponent(id + ".json"),
                 options: .atomic)
+            musicCache.invalidateLyricsCacheBytes()
         }
     }
 

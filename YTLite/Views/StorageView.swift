@@ -121,12 +121,17 @@ enum StorageScanner {
                 .filter { $0.key != "Caches" && $0.key != "WebKit" }
                 .values.reduce(0, +)
             let cacheSizes = classifiedSizes(of: cachesURL)
+            // 歌詞キャッシュはMusicキャッシュ管理に含める
+            let lyricsBytes = cacheSizes["LyricsCache"] ?? 0
+            snapshot.musicCache += lyricsBytes
             snapshot.caches = cacheSizes.values.reduce(0, +)
+                - lyricsBytes
             // Snapshotsはシステム管理（アプリスイッチャー用）で
             // 削除できず（NSCocoaErrorDomain 513）、
             // 個別削除の対象として出さない
             snapshot.cacheEntries = cacheSizes
                 .filter { !$0.key.isEmpty
+                    && $0.key != "LyricsCache"
                     && !systemManagedCacheEntries.contains($0.key)
                     && $0.value > 0 }
                 .map { StorageSnapshot.CacheEntry(
@@ -249,7 +254,8 @@ enum StorageScanner {
             StorageScanner.clearContents(
                 of: StorageScanner.cachesURL,
                 excluding: StorageScanner
-                    .systemManagedCacheEntries)
+                    .systemManagedCacheEntries
+                    .union(["LyricsCache"]))
         }.value
     }
 
@@ -792,7 +798,8 @@ struct StorageManagementView: View {
                     .tint(StoragePalette.music)
             }
             .padding(.vertical, 12)
-            if !musicCache.items.isEmpty {
+            if !musicCache.items.isEmpty
+                || musicCache.lyricsCacheBytes > 0 {
                 storageDivider()
                 Button(L("Musicキャッシュをすべて削除"),
                        role: .destructive) {
@@ -890,8 +897,11 @@ struct StorageManagementView: View {
                     priority: .utility) {
                     StorageScanner.clearContents(
                         of: StorageScanner.cachesURL,
+                        // 歌詞キャッシュはMusicキャッシュ
+                        // 管理のため一括クリア対象外
                         excluding: StorageScanner
-                            .systemManagedCacheEntries)
+                            .systemManagedCacheEntries
+                            .union(["LyricsCache"]))
                         + StorageScanner.clearContents(
                             of: FileManager.default
                                 .temporaryDirectory)
@@ -1534,6 +1544,11 @@ struct MusicCacheListView: View {
         } else if let size = artworkSizes[artworkKey(item)] {
             parts.append(size)
         }
+        let lyricsURL = MusicCacheStore.lyricsCacheFileURL(
+            videoID: item.id)
+        parts.append(L(FileManager.default.fileExists(
+            atPath: lyricsURL.path)
+            ? "歌詞あり" : "歌詞なし"))
         return parts.joined(separator: " / ")
     }
 }
