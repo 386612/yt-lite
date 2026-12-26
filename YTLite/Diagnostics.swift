@@ -68,7 +68,6 @@ enum Diag {
         (shorts, "ショート"),
         (shortcut, "ショートカット"),
         (storage, "ストレージ"),
-        (requestHistory, "リクエスト履歴"),
     ]
 
     private static func storageKey(_ key: String) -> String {
@@ -295,10 +294,6 @@ enum Diag {
         where key.hasPrefix("ytlite.diag.") {
             defaults.removeObject(forKey: key)
         }
-        defaults.removeObject(
-            forKey: "ytlite.requestHistory.lines")
-        defaults.removeObject(
-            forKey: "ytlite.requestHistory.polling")
     }
 
     /// 現在状態のスナップショット（記録ではなく表示時に生成）。
@@ -339,14 +334,6 @@ enum Diag {
             lines.append(
                 "未取得: " + missing.joined(separator: ","))
         }
-        let history = UserDefaults.standard
-            .stringArray(forKey: "ytlite.requestHistory.lines")
-            ?? []
-        if !history.isEmpty {
-            lines.append("")
-            lines.append("[リクエスト履歴 \(history.count)件]")
-            lines.append(contentsOf: history)
-        }
         return lines.joined(separator: "\n")
     }
 }
@@ -369,6 +356,19 @@ enum RequestHistory {
     static var enabled: Bool {
         UserDefaults.standard.bool(
             forKey: Settings.requestHistoryEnabledKey)
+    }
+
+    /// 履歴だけのテキスト（通信ページのコピー／
+    /// エクスポート用。診断全部とは分ける）
+    static func text() -> String {
+        let history = UserDefaults.standard
+            .stringArray(forKey: key) ?? []
+        let polling = UserDefaults.standard.integer(
+            forKey: "ytlite.requestHistory.polling")
+        var lines = ["[リクエスト履歴 \(history.count)件"
+            + "・ポーリング\(polling)件]"]
+        lines.append(contentsOf: history)
+        return lines.joined(separator: "\n")
     }
 
     static func record(request: URLRequest, http: Int,
@@ -405,13 +405,6 @@ enum RequestHistory {
         }
         UserDefaults.standard.set(lines, forKey: key)
         lock.unlock()
-        // 直近10分・1時間の件数と最新行を診断へ
-        let polling = UserDefaults.standard.integer(
-            forKey: "ytlite.requestHistory.polling")
-        let summary = "件数=\(lines.count) "
-            + "ポーリング=\(polling) 最新: "
-            + (lines.last ?? "")
-        Diag.record(Diag.requestHistory, summary)
     }
 }
 

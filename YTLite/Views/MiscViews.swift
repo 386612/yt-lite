@@ -2955,15 +2955,16 @@ struct SettingsSheetView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                 }
-                Button(L("診断を全部コピー")) {
-                    UIPasteboard.general.string = Diag.allText()
+                Button(L("履歴をコピー")) {
+                    UIPasteboard.general.string =
+                        RequestHistory.text()
                 }
-                Button(L("診断をtxtでエクスポート")) {
+                Button(L("履歴をtxtでエクスポート")) {
                     let url = FileManager.default
                         .temporaryDirectory
                         .appendingPathComponent(
-                            "ytlite-diag.txt")
-                    try? Diag.allText().write(
+                            "ytlite-history.txt")
+                    try? RequestHistory.text().write(
                         to: url, atomically: true,
                         encoding: .utf8)
                     diagExportURL = url

@@ -382,6 +382,8 @@ enum L10n {
         "プレイリスト": "Playlist",
         "診断を全部コピー": "Copy all diagnostics",
         "履歴をクリア": "Clear history",
+        "履歴をコピー": "Copy history",
+        "履歴をtxtでエクスポート": "Export history as txt",
         "プレビュー": "Preview",
         "記録なし": "No records",
         "履歴%@件・ポーリング%@件": "%@ records, %@ polling",
