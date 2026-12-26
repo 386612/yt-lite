@@ -443,8 +443,13 @@ struct VideoView: View {
                     .animation(.easeInOut(duration: 0.15),
                                value: session
                                    .fullscreenControlsVisible)
-                    .padding(.trailing, 56)
-                    .padding(.top, 8)
+                    // 歯車はセーフエリア無視の画面端基準のため、
+                    // こちらも無視して歯車の左6ptに置く
+                    // （歯車の円左端は右端から56pt）
+                    .padding(.trailing, 62)
+                    .padding(.top, 10)
+                    .ignoresSafeArea(.container,
+                                     edges: [.top, .trailing])
                 }
             }
         }

@@ -350,10 +350,26 @@ struct InnerTubeData {
             // （VM実測2026-12-19）。コメント欄をスライドして
             // リプレイを出す公式方式のため、WEBで取り直す
             let published = page.video?.publishedText ?? ""
-            let looksEndedLive =
-                published.contains("にライブ配信")
-                || published.contains("に配信済み")
-                || published.contains("Streamed live")
+            // 文言は形状・言語・プレミア後で揺れるため広めに拾う。
+            // すり抜けるとMWEB分で確定してリプレイが出なかった
+            let endedLivePatterns = [
+                "にライブ配信", "に配信済み", "ライブ配信済み",
+                "配信終了", "にプレミア公開", "プレミア公開済み",
+                "Streamed live", "Streamed", "Premiered",
+            ]
+            let looksEndedLive = endedLivePatterns.contains {
+                published.contains($0)
+            } || (page.video?.viewCountText?.contains("プレミア")
+                  ?? false)
+            // 古いプレミア後は文言が「3年前」等になり判定できない。
+            // videoDetails.isLiveContent（ライブ／プレミア由来）が
+            // 立っていて配信中でなければ、終了済みとして扱う
+            let videoDetails = ITParse.dict(
+                ITParse.findValue(in: json, key: "videoDetails"))
+            let isLiveContent =
+                videoDetails?["isLiveContent"] as? Bool == true
+            let looksEndedLiveOrPremiere =
+                looksEndedLive || (isLiveContent && !looksLive)
             // MWEBのライブ応答にはライブチャットもコメント欄も
             // 含まれない（VM実測2026-12-19）。チャットトークンが
             // ある場合か、ライブらしくなくコメントトークンがある
@@ -361,7 +377,7 @@ struct InnerTubeData {
             // （コメント無効の通常動画も一度だけWEB取得になる）
             if !title.isEmpty, !page.upNext.isEmpty,
                page.liveChatContinuation != nil
-                || (!looksLive && !looksEndedLive
+                || (!looksLive && !looksEndedLiveOrPremiere
                     && page.commentsContinuation != nil) {
                 return page
             }
