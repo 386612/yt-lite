@@ -456,8 +456,10 @@ private enum LyricRow: Identifiable {
     }
 }
 
-/// 間奏の弾むドット（Apple Music風）。間奏の進行に
-/// 合わせて1個目→2個目→3個目と順に濃くなる。
+/// 間奏の弾むドット（Apple Music風）。前後の歌詞と
+/// 重ならないよう間奏の前後1秒は静止し、残りの
+/// 時間で1個目→2個目→3個目と順に、弾みながら
+/// 濃くなる（8秒の間奏なら1個あたり2秒）。
 /// 間奏中かつ再生中だけ30fpsで描き直し、それ以外は
 /// 静止表示にする。LazyVStack内なので画面外の行は
 /// 生成されない。再生位置はカラオケ行と同じく
@@ -500,7 +502,7 @@ private struct InterludeDotsView: View {
                                        progress: progress)))
                         .frame(width: 11, height: 11)
                         .offset(y: bounce(
-                            at: context.date, index: index))
+                            index: index, progress: progress))
                 }
             }
             .frame(height: 30)
@@ -534,11 +536,18 @@ private struct InterludeDotsView: View {
             + date.timeIntervalSince(anchorWall) * anchorRate
     }
 
-    /// 間奏の進行率0〜1。間奏中でなければ0
+    /// 間奏の進行率0〜1。間奏中でなければ0。
+    /// 前後1秒は余白として進行させず（ドット静止・
+    /// 濃さもそのまま）、残りを3等分して進める。
+    /// 余白を引くと残らないほど短い場合は、凍結して
+    /// 見えないよう余白を比例的に縮める
     private func gapProgress(at now: Double) -> Double {
         guard active else { return 0 }
         let span = max(end - start, 0.1)
-        return min(max((now - start) / span, 0), 1)
+        let padding = min(1, span / 4)
+        let activeSpan = span - padding * 2
+        return min(max((now - start - padding)
+                       / activeSpan, 0), 1)
     }
 
     /// 進行率を3等分し、ドットごとに順に濃くする
@@ -548,11 +557,17 @@ private struct InterludeDotsView: View {
         return 0.35 + 0.6 * local
     }
 
-    /// 順に弾む。位相をずらして波のように見せる
-    private func bounce(at date: Date, index: Int) -> Double {
-        guard active, playing else { return 0 }
-        let phase = date.timeIntervalSinceReferenceDate * 2.2
-            - Double(index) * 0.55
-        return -abs(sin(phase)) * 7
+    /// 濃くなるのと同じ進行で順に弾む。進行率を
+    /// 3等分し、自分の区間（8秒の間奏なら前後の
+    /// 余白を引いて2秒）の間だけ2回弾んで、
+    /// 区間の終わりで着地する。
+    /// 前後のドットは静止する。一時停止中は進行率が
+    /// 止まるので、弾みもその位置で止まる
+    private func bounce(index: Int,
+                        progress: Double) -> Double {
+        guard active else { return 0 }
+        let local = progress * 3 - Double(index)
+        guard local > 0, local < 1 else { return 0 }
+        return -abs(sin(local * .pi * 2)) * 7
     }
 }

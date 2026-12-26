@@ -1510,6 +1510,18 @@ struct LinkedTextView: View {
         // 概要欄リンク区間を先に確定し、重なる
         // URL／タイムスタンプ判定は後段で除外する
         for mention in mentions {
+            if mention.externalURL != nil {
+                let label = mention.text
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                if label.hasPrefix("#")
+                    || label.hasPrefix("http://")
+                    || label.hasPrefix("https://")
+                    || label.hasPrefix("www.")
+                    || label.contains("://") {
+                    continue
+                }
+            }
             guard let range = mentionRange(
                       mention, in: ns),
                   !links.contains(where: {
@@ -1666,6 +1678,352 @@ struct LinkedTextView: View {
         return "↗"
     }
 
+    /// Twitchドメインか（描画アイコンを使う判定）
+    static func isTwitch(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return host == "twitch.tv"
+            || host.hasSuffix(".twitch.tv")
+    }
+
+    /// Twitch。円形画像
+    static let twitchIconImage: UIImage = {
+        let data = Data(base64Encoded:
+            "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")!
+        return UIImage(data: data)!
+    }()
+
+    /// Facebookドメインか（描画アイコンを使う判定）
+    static func isFacebook(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return host == "facebook.com"
+            || host.hasSuffix(".facebook.com")
+    }
+
+    /// Facebookの青丸＋白fアイコン（1回だけ生成）。
+    /// 文字「f」の代わりにチップへ添付する
+    static let facebookIconImage: UIImage = {
+        let side: CGFloat = 48
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        return renderer.image { _ in
+            // 24×24の座標系で形を作って拡大する
+            let scale = side / 24
+            func point(_ x: CGFloat,
+                       _ y: CGFloat) -> CGPoint {
+                CGPoint(x: x * scale, y: y * scale)
+            }
+            // 青丸 #1877F2
+            UIColor(red: 24.0 / 255.0,
+                    green: 119.0 / 255.0,
+                    blue: 242.0 / 255.0,
+                    alpha: 1).setFill()
+            UIBezierPath(ovalIn: CGRect(
+                x: 0, y: 0,
+                width: side, height: side)).fill()
+            // 白いf
+            let f = UIBezierPath()
+            f.move(to: point(16.5, 21))
+            f.addLine(to: point(16.5, 14))
+            f.addLine(to: point(18.9, 14))
+            f.addLine(to: point(19.3, 11))
+            f.addLine(to: point(16.5, 11))
+            f.addLine(to: point(16.5, 9.1))
+            f.addCurve(to: point(18.1, 7.6),
+                       controlPoint1: point(16.5, 8.2),
+                       controlPoint2: point(17.0, 7.6))
+            f.addLine(to: point(19.5, 7.6))
+            f.addLine(to: point(19.5, 4.9))
+            f.addCurve(to: point(17.2, 4.8),
+                       controlPoint1: point(19.2, 4.9),
+                       controlPoint2: point(18.3, 4.8))
+            f.addCurve(to: point(13.3, 8.8),
+                       controlPoint1: point(14.9, 4.8),
+                       controlPoint2: point(13.3, 6.2))
+            f.addLine(to: point(13.3, 11))
+            f.addLine(to: point(11, 11))
+            f.addLine(to: point(11, 14))
+            f.addLine(to: point(13.3, 14))
+            f.addLine(to: point(13.3, 21))
+            f.close()
+            UIColor.white.setFill()
+            f.fill()
+        }.withRenderingMode(.alwaysOriginal)
+    }()
+
+    /// Xドメインか（描画アイコンを使う判定）
+    static func isX(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return host == "x.com"
+            || host.hasSuffix(".x.com")
+            || host == "twitter.com"
+            || host.hasSuffix(".twitter.com")
+    }
+
+    /// Xの黒丸＋白𝕏アイコン（1回だけ生成）。
+    /// 文字「𝕏」の代わりにチップへ添付する
+    static let xIconImage: UIImage = {
+        let side: CGFloat = 48
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        return renderer.image { _ in
+            // 黒丸
+            UIColor.black.setFill()
+            UIBezierPath(ovalIn: CGRect(
+                x: 0, y: 0,
+                width: side, height: side)).fill()
+            // 白いX。24×24の座標系で形を作って
+            // 黒丸の中に収まるよう縮小して配置する
+            let inset = side * 0.24
+            let scale = (side - inset * 2) / 24
+            func point(_ x: CGFloat,
+                       _ y: CGFloat) -> CGPoint {
+                CGPoint(x: inset + x * scale,
+                        y: inset + y * scale)
+            }
+            let path = UIBezierPath()
+            path.move(to: point(18.9, 2))
+            path.addLine(to: point(22, 2))
+            path.addLine(to: point(15.2, 9.8))
+            path.addLine(to: point(23.2, 22))
+            path.addLine(to: point(16.9, 22))
+            path.addLine(to: point(12, 15.6))
+            path.addLine(to: point(6.4, 22))
+            path.addLine(to: point(3.2, 22))
+            path.addLine(to: point(10.5, 13.7))
+            path.addLine(to: point(2.8, 2))
+            path.addLine(to: point(9.2, 2))
+            path.addLine(to: point(13.6, 7.9))
+            path.close()
+            path.move(to: point(17.8, 20))
+            path.addLine(to: point(19.5, 20))
+            path.addLine(to: point(7.1, 3.9))
+            path.addLine(to: point(5.3, 3.9))
+            path.close()
+            path.usesEvenOddFillRule = true
+            UIColor.white.setFill()
+            path.fill()
+        }.withRenderingMode(.alwaysOriginal)
+    }()
+
+
+    /// 描画アイコンがあるプラットフォームの画像。
+    /// iconURLの画像が取れない時の代用
+    static func platformIconImage(
+        for url: URL) -> UIImage? {
+        let host = url.host?.lowercased() ?? ""
+        func matches(_ domains: [String]) -> Bool {
+            domains.contains {
+                host == $0 || host.hasSuffix("." + $0)
+            }
+        }
+        if matches(["x.com", "twitter.com"]) {
+            return xIconImage
+        }
+        if matches(["twitch.tv"]) {
+            return twitchIconImage
+        }
+        if matches(["facebook.com"]) {
+            return facebookIconImage
+        }
+        if matches(["instagram.com"]) {
+            return instagramIconImage
+        }
+        if matches(["tiktok.com"]) {
+            return tiktokIconImage
+        }
+        if matches(["github.com"]) {
+            return githubIconImage
+        }
+        if matches(["discord.com", "discord.gg"]) {
+            return discordIconImage
+        }
+        if matches(["nicovideo.jp"]) {
+            return niconicoIconImage
+        }
+        if matches(["pixiv.net"]) {
+            return pixivIconImage
+        }
+        return nil
+    }
+
+    /// 48ptの描画アイコン生成の共通部
+    private static func drawnIcon(
+        _ draw: (CGFloat) -> Void) -> UIImage {
+        let side: CGFloat = 48
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        return renderer.image { _ in
+            draw(side)
+        }.withRenderingMode(.alwaysOriginal)
+    }
+
+    /// Instagram。グラデーション角丸四角＋
+    /// 白い枠・円・点（1回だけ生成）
+    static let instagramIconImage: UIImage = {
+        let data = Data(base64Encoded:
+            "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")!
+        return UIImage(data: data)!
+    }()
+
+    /// TikTok。円形画像
+    static let tiktokIconImage: UIImage = {
+        let data = Data(base64Encoded:
+            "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")!
+        return UIImage(data: data)!
+    }()
+
+    /// GitHub。公式形を円にくり抜いた画像
+    static let githubIconImage: UIImage = {
+        let data = Data(base64Encoded:
+            "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAD5UlEQVR4nO2d25KbMBBE5VT+/5fJS6h1iDEIzaWlOed5S6h7WgMIvLQGAAAAAAAAAFV4ZU/Ag23btterW9qSXlyxgujNefwVPDplRnHeBb9iRs9OmUVMdtHPmMW/U9QFqBb+iLqPp6hOfJbCH1H18xS1Cc9a+CNqvp6iMtFVCn9Exd9TfmVPoK1b/NYm0JaZUHlzjJHsBlkdoFrxWxPVHJ1KSRMSkOkGkR2A4v8g40VUAGQECyHhSUQAJISKku6NdwDSBU5AqkeeFyOXwrbt/z958BxfiqOmDj0pwr0OeivVnwLwzixhMNQRLtjjgCbFf0c1CE4aQsX+Nh7P5Xy2G60ShJ7CPxm+BYbAOgCuZAfBufApWDp52x0LI7+F4On4HmPeHf/Tnw8fMPAgXe5YraTdUK+VaT2+4pvKUwdgNh6eulxDYLERVLOaizAaAIrvj6vHCm8EQSIjAWD1x+HmdUoHUNnQiURV89MAsPrjcfE87RpAdUVU40kAWP15mHuf1gGqbgap0RsAk6pVLL6hZlPzwjtAxeLvKGpnI6g4PQEYjq/iCojGyAMzI+kAxQkLAKv/ByUv7gZAZ8ZgCqeAJAy6gMmiDAmAUsuDf6EDFIcAFMc9ALT/cxS8oQMU504A8mMKZwzXhg5QHAJQHAJQHAJQHAJQHAJQHAJQHAJQHPcA8AOQcxS8oQMUhwAU504AhvuUQqtblGFj6QBJqCyKsACoCFZAyQs6QHFCA6CU/CzUPKADFCc8AGorIBJj7SaD3Q2A7cwLhkBVM/8jKABlranXAMrGWKGusScALkrUDRrBUZvZwL0D+X4qQ+CHEhYEhNrsAFK3gSt0g9k0PJltyDKdrRsEFj79XrL70zAj5qgHIWHFpwegtYcfhWxtjTAktnnzA7sFoLXvBbMwMSoQQud1mQC0JhKCq2OMIFT41pxuw1NfClVp6ZUZCcD9b6FqraTbCAXUzcD0N4JGTRYq0pSMBsAkmRTxK/LfDTQ5FRCCj7ifO6W2grdtIwjBWAXA9ILwbhAWD0vIlbPl5+Nfzfg5weIF/kbYbRPfDdQj1BzrACy/N7AaHh2AEDwn3BCvUwAh6CfFCM9rgK4QFA9Cmnjvi8AuYUWDkCo46uBD93PH28E9JBG3ic6BTE975ARcquUdghle7R7BciPoil1w2d2dv0gUfidjI0jKgGDktGc9DJIzIgBJzZGngCNVTgmShd9ReBwsbdAg8toyO8A7q3UD+cLvKHSAd15NyLxX/z2g1PzvoD7Zq47wcf7bg82Bi2I/mscMzDLxTwWInrvCHAAAAAAAAAAAAAAAAAAAAAAAAADO+AMXS+vkFaK48gAAAABJRU5ErkJggg==")!
+        return UIImage(data: data)!
+    }()
+
+    /// Discord。紫＋白いコントローラー型簡略形
+    /// （1回だけ生成）
+    static let discordIconImage: UIImage = drawnIcon { side in
+        // #5865F2
+        UIColor(red: 88.0 / 255.0,
+                green: 101.0 / 255.0,
+                blue: 242.0 / 255.0,
+                alpha: 1).setFill()
+        UIBezierPath(ovalIn: CGRect(
+            x: 0, y: 0,
+            width: side, height: side)).fill()
+        // 白い形
+        UIColor.white.setFill()
+        let shape = UIBezierPath()
+        shape.move(to: CGPoint(x: side * 0.24,
+                               y: side * 0.34))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.76,
+                        y: side * 0.34),
+            controlPoint: CGPoint(x: side * 0.50,
+                                  y: side * 0.24))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.82,
+                        y: side * 0.68),
+            controlPoint: CGPoint(x: side * 0.84,
+                                  y: side * 0.50))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.68,
+                        y: side * 0.74),
+            controlPoint: CGPoint(x: side * 0.78,
+                                  y: side * 0.76))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.58,
+                        y: side * 0.66),
+            controlPoint: CGPoint(x: side * 0.62,
+                                  y: side * 0.72))
+        shape.addLine(to: CGPoint(x: side * 0.42,
+                                  y: side * 0.66))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.32,
+                        y: side * 0.74),
+            controlPoint: CGPoint(x: side * 0.38,
+                                  y: side * 0.72))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.18,
+                        y: side * 0.68),
+            controlPoint: CGPoint(x: side * 0.22,
+                                  y: side * 0.76))
+        shape.addQuadCurve(
+            to: CGPoint(x: side * 0.24,
+                        y: side * 0.34),
+            controlPoint: CGPoint(x: side * 0.16,
+                                  y: side * 0.50))
+        shape.close()
+        shape.fill()
+        // 目
+        UIColor(red: 88.0 / 255.0,
+                green: 101.0 / 255.0,
+                blue: 242.0 / 255.0,
+                alpha: 1).setFill()
+        for x in [side * 0.36, side * 0.58] {
+            UIBezierPath(ovalIn: CGRect(
+                x: x, y: side * 0.46,
+                width: side * 0.07,
+                height: side * 0.10)).fill()
+        }
+    }
+
+    /// ニコニコ。黒丸＋白n簡略形（1回だけ生成）
+    static let niconicoIconImage: UIImage = drawnIcon { side in
+        UIColor.black.setFill()
+        UIBezierPath(ovalIn: CGRect(
+            x: 0, y: 0,
+            width: side, height: side)).fill()
+        UIColor.white.setStroke()
+        let n = UIBezierPath()
+        n.move(to: CGPoint(x: side * 0.34,
+                           y: side * 0.72))
+        n.addLine(to: CGPoint(x: side * 0.34,
+                              y: side * 0.34))
+        n.addQuadCurve(
+            to: CGPoint(x: side * 0.66,
+                        y: side * 0.48),
+            controlPoint: CGPoint(x: side * 0.66,
+                                  y: side * 0.30))
+        n.addLine(to: CGPoint(x: side * 0.66,
+                              y: side * 0.72))
+        n.lineWidth = side * 0.11
+        n.lineCapStyle = .round
+        n.stroke()
+    }
+
+    /// pixiv。青＋白P簡略形（1回だけ生成）
+    static let pixivIconImage: UIImage = drawnIcon { side in
+        // #0096FA
+        UIColor(red: 0, green: 150.0 / 255.0,
+                blue: 250.0 / 255.0,
+                alpha: 1).setFill()
+        UIBezierPath(ovalIn: CGRect(
+            x: 0, y: 0,
+            width: side, height: side)).fill()
+        UIColor.white.setFill()
+        let p = UIBezierPath()
+        p.usesEvenOddFillRule = true
+        p.move(to: CGPoint(x: side * 0.36,
+                           y: side * 0.74))
+        p.addLine(to: CGPoint(x: side * 0.36,
+                              y: side * 0.26))
+        p.addLine(to: CGPoint(x: side * 0.54,
+                              y: side * 0.26))
+        p.addQuadCurve(
+            to: CGPoint(x: side * 0.54,
+                        y: side * 0.54),
+            controlPoint: CGPoint(x: side * 0.76,
+                                  y: side * 0.40))
+        p.addLine(to: CGPoint(x: side * 0.47,
+                              y: side * 0.54))
+        p.addLine(to: CGPoint(x: side * 0.47,
+                              y: side * 0.74))
+        p.close()
+        // Pの穴
+        p.move(to: CGPoint(x: side * 0.47,
+                           y: side * 0.36))
+        p.addLine(to: CGPoint(x: side * 0.52,
+                              y: side * 0.36))
+        p.addQuadCurve(
+            to: CGPoint(x: side * 0.52,
+                        y: side * 0.45),
+            controlPoint: CGPoint(x: side * 0.63,
+                                  y: side * 0.40))
+        p.addLine(to: CGPoint(x: side * 0.47,
+                              y: side * 0.45))
+        p.close()
+        p.fill()
+    }
+
     /// メンション文字列の本文内位置。応答の索引単位が
     /// UTF-16と違う場合に備え、目安位置で一致しなければ
     /// 同じ文字列の出現のうち目安に最も近いものを採る
@@ -1774,17 +2132,64 @@ private final class DescriptionChipLayoutManager:
             enumerateLineFragments(
                 forGlyphRange: glyphRange
             ) { _, _, _, lineGlyphRange, _ in
-                let segment = NSIntersectionRange(
+                var segment = NSIntersectionRange(
                     lineGlyphRange, glyphRange)
+                guard segment.length > 0 else { return }
+                // 前後の空白・改行だけの部分は描かない。
+                // 折り返した末尾空白の矩形が行いっぱいに
+                // 広がり、空ピルや次行頭へのはみ出しに
+                // なるため
+                let storage = textStorage.string
+                    as NSString
+                var charRange = self.characterRange(
+                    forGlyphRange: segment,
+                    actualGlyphRange: nil)
+                while charRange.length > 0,
+                      storage.substring(with: NSRange(
+                          location: charRange.location,
+                          length: 1))
+                          .trimmingCharacters(
+                              in: .whitespacesAndNewlines)
+                          .isEmpty {
+                    charRange.location += 1
+                    charRange.length -= 1
+                }
+                while charRange.length > 0,
+                      storage.substring(with: NSRange(
+                          location: charRange.location
+                              + charRange.length - 1,
+                          length: 1))
+                          .trimmingCharacters(
+                              in: .whitespacesAndNewlines)
+                          .isEmpty {
+                    charRange.length -= 1
+                }
+                guard charRange.length > 0 else {
+                    return
+                }
+                segment = self.glyphRange(
+                    forCharacterRange: charRange,
+                    actualCharacterRange: nil)
                 guard segment.length > 0 else { return }
                 var rect = self.boundingRect(
                     forGlyphRange: segment,
                     in: container)
                 rect.origin.x += origin.x
                 rect.origin.y += origin.y
-                // 前後の空白が横の余白になる。縦は
-                // 文字の高さより少し広げてピルらしくする
-                rect = rect.insetBy(dx: 0, dy: -2)
+                // 空白を除いた分、横へ少し広げて余白を
+                // 戻す。縦も文字の高さより少し広げて
+                // ピルらしくする。行の外へは出さない
+                rect = rect.insetBy(dx: -4, dy: -1)
+                if rect.origin.x < origin.x {
+                    rect.size.width -=
+                        origin.x - rect.origin.x
+                    rect.origin.x = origin.x
+                }
+                let maxX = origin.x + container.size.width
+                if rect.maxX > maxX {
+                    rect.size.width = maxX - rect.origin.x
+                }
+                guard rect.width > 0 else { return }
                 let path = UIBezierPath(
                     roundedRect: rect,
                     cornerRadius: rect.height / 2)
@@ -2047,8 +2452,18 @@ private struct DescriptionChipTextView:
             let chipFont = UIFont.systemFont(
                 ofSize: baseFont.pointSize,
                 weight: .semibold)
+            // チップがある概要欄は行間を広げ、ピルが
+            // 上下の行と重ならないようにする。
+            // 通常テキストだけ・コメントは従来通り
+            let links = parent.pieces == nil
+                ? LinkedTextView.linkRanges(
+                    parent.text, mentions: parent.mentions)
+                : []
+            let hasChip = links.contains {
+                $0.mention?.externalURL != nil
+            }
             let paragraph = NSMutableParagraphStyle()
-            paragraph.lineSpacing = 2
+            paragraph.lineSpacing = hasChip ? 3 : 2
             let baseAttributes:
                 [NSAttributedString.Key: Any] = [
                     .font: baseFont,
@@ -2064,8 +2479,6 @@ private struct DescriptionChipTextView:
                 return result
             }
             let ns = parent.text as NSString
-            let links = LinkedTextView.linkRanges(
-                parent.text, mentions: parent.mentions)
             var cursor = 0
             for link in links {
                 if link.range.location > cursor {
@@ -2194,9 +2607,14 @@ private struct DescriptionChipTextView:
                 ]
             let chip = NSMutableAttributedString(
                 string: " ", attributes: attributes)
-            if let iconURL,
-               let image =
-                   iconImages[iconURL.absoluteString] {
+            // iconURLの画像を優先し、無ければ
+            // 対応プラットフォームは描画アイコンを使う
+            let fetchedIcon = iconURL.flatMap {
+                iconImages[$0.absoluteString]
+            }
+            let iconImage = fetchedIcon
+                ?? LinkedTextView.platformIconImage(for: url)
+            if let image = iconImage {
                 let attachment =
                     DescriptionChipIconAttachment()
                 attachment.image = image

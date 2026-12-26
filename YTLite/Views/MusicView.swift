@@ -7050,14 +7050,25 @@ private struct MusicQueueSheetView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            // 中央スクロールが済むまで隠す。遅らせて見せると
+            // 表示範囲の先頭が見えてから現在曲へ飛んでしまう。
+            // 範囲は現在曲前後に絞ってあるので、開く
+            // アニメーション中に送っても生成範囲は広がらない
+            .opacity(didInitialScroll ? 1 : 0)
+            .animation(.easeOut(duration: 0.15),
+                       value: didInitialScroll)
             .onAppear {
-                // シートの開くアニメーションと重ならないよう
-                // 中央スクロールを少し遅らせる
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + 0.35) {
+                guard !didInitialScroll else { return }
+                // レイアウト後に送り、もう1回送ってから出す
+                // （1回目で位置が定まらない場合の保険）
+                DispatchQueue.main.async {
                     proxy.scrollTo(queueState.queueIndex,
                                    anchor: .center)
-                    didInitialScroll = true
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(queueState.queueIndex,
+                                       anchor: .center)
+                        didInitialScroll = true
+                    }
                 }
             }
             .onChange(of: queueState.queueIndex) { _, newIndex in

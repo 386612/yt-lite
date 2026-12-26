@@ -1387,6 +1387,18 @@ enum ITParse {
         } else {
             handle = nil
         }
+        // 正しい解釈がURLそのもの・ハッシュタグなら
+        // 区間ごと対象外にする。索引単位の解釈違いで
+        // ずれた候補（例: https://…の途中から始まる
+        // ps://…）が除外判定をすり抜けてチップ化
+        // されるのを防ぐ
+        if candidates.contains(where: {
+            !isDescriptionLinkText($0)
+                && !$0.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return nil
+        }
         for text in candidates
         where isDescriptionLinkText(text) {
             let trimmed = text.trimmingCharacters(
@@ -1413,6 +1425,9 @@ enum ITParse {
             && !trimmed.hasPrefix("http://")
             && !trimmed.hasPrefix("https://")
             && !trimmed.hasPrefix("www.")
+            // 途中から切り取られたURL（ps://…等）も除く。
+            // チップのラベルにスキームは入らない
+            && !trimmed.contains("://")
     }
 
     /// リンク先がチャンネルならUC…または@handleを返す。
