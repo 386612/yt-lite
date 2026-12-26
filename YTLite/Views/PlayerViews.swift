@@ -462,14 +462,16 @@ final class PlaybackSession: NSObject, ObservableObject,
             // フェードインさせ、描画倍率と弾幕は拡大がほぼ終わって
             // から戻す（途中で戻すと遷移の重さがそのまま残る）
             expandTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                // 一覧の復帰は着地直後（0.55秒）から。
+                // 着地の最後の動きと重ねると重くなるため
+                try? await Task.sleep(nanoseconds: 550_000_000)
                 guard let self, !Task.isCancelled,
                       self.presentedVideo?.id == video.id,
                       !self.isMinimizing else { return }
                 withAnimation(.easeOut(duration: 0.25)) {
                     self.transition.lowerContentDeferred = false
                 }
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled,
                       self.presentedVideo?.id == video.id,
                       !self.isMinimizing else { return }
@@ -566,7 +568,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 拡大しても、再度最小化したら右下に戻す。スナップ位置の
     /// リセットは進行度と同じアニメーションで同時に行い、
     /// ドラッグ最小化でも着地位置が跳ばないようにする。
-    func minimize() {
+    func minimize(initialVelocity: Double = 2.5) {
         guard presentedVideo != nil, !isMinimizing else { return }
         closeTask?.cancel()
         miniClosing = false
@@ -575,11 +577,13 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         openSourceFrame = nil
         openProgress = 1
-        // 初速度のある曲線で動き始めのもたつきを無くす
+        // 初速度2.5のspringで動き始めのもたつきを無くす
         // （初速度ゼロのspringは加速から入るため引っかかりに
-        // 感じる。行き過ぎない形なので着地位置より下へは出ない）
-        withAnimation(.timingCurve(0.2, 0.9, 0.25, 1.0,
-                                   duration: 0.5)) {
+        // 感じる。response 0.5・減衰率1.0相当へ換算した
+        // interpolatingSpringで、着地位置より下へは出ない）
+        withAnimation(.interpolatingSpring(
+            mass: 1, stiffness: 157.9, damping: 25.1,
+            initialVelocity: initialVelocity)) {
             miniBaseOffset = .zero
             pageDragProgress = 1
         }
@@ -594,7 +598,9 @@ final class PlaybackSession: NSObject, ObservableObject,
             // 上に残っていたため、最終位置のミニが手前に現れた
             // 瞬間に下へガタッと跳んで見えていた。残り移動が
             // 1〜2pt以下になる440msまで待ってから重ねる
-            try? await Task.sleep(nanoseconds: 700_000_000)
+            // 遷移0.5秒に合わせて500msで重ねる（タッチ解除は
+            // +80msの0.58秒。700msのままだと着地後も触れなかった）
+            try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
             var revealTransaction = Transaction()
             revealTransaction.animation = nil
@@ -1986,7 +1992,7 @@ struct PlayerView: View {
     /// 全画面プル・その他の動画欄の指追従量（セッション全体ではなく
     /// これだけを購読し、ドラッグ中の再評価をプレーヤーに閉じる）
     @ObservedObject var fullscreenTransition: FullscreenTransitionState
-    var onMinimize: (() -> Void)? = nil
+    var onMinimize: ((Double) -> Void)? = nil
     var danmakuEnabled: Binding<Bool>? = nil
     /// インターフェース自体が横向きか（全画面コントロールの
     /// セーフエリア回避に使う）
@@ -1995,7 +2001,7 @@ struct PlayerView: View {
     init(controller: PlayerController,
          transition: PageTransitionState,
          fullscreenTransition: FullscreenTransitionState,
-         onMinimize: (() -> Void)? = nil,
+         onMinimize: ((Double) -> Void)? = nil,
          danmakuEnabled: Binding<Bool>? = nil,
          interfaceLandscape: Bool = false) {
         _controller = ObservedObject(wrappedValue: controller)
@@ -2232,7 +2238,16 @@ struct PlayerView: View {
                             : rawPredicted
                     if height > 0 {
                         if height > 110 || predicted > 320 {
-                            onMinimize?()
+                            // 指の勢いを引き継ぐ。予測量と実量の差から
+                            // 速度を推定し、残り距離で正規化する
+                            // （遅いドラッグでも止まって見えないよう
+                            // 下限1.5、弾き過ぎ防止に上限6）
+                            let velocity = (predicted - height)
+                                / 460 / 0.25
+                            let remaining = max(
+                                1 - transition.pageDragProgress, 0.1)
+                            onMinimize?(min(max(
+                                velocity / remaining, 1.5), 6))
                         } else {
                             withAnimation(.spring(response: 0.38,
                                                   dampingFraction: 0.86)) {
@@ -2257,7 +2272,8 @@ struct PlayerView: View {
                         }
                     } else if predicted > 320 {
                         // 移動量は小さいが下向きの勢いが強い
-                        onMinimize?()
+                        let velocity = predicted / 460 / 0.25
+                        onMinimize?(min(max(velocity, 1.5), 6))
                     } else if predicted < -300 {
                         session.enterFullscreen(fromPull: fullscreenPull)
                         withTransaction(Transaction(
@@ -2325,6 +2341,7 @@ struct PlayerView: View {
             // 背景のサムネイルが明るくても読めるよう暗幕を敷く
             if !isFullscreenMode, controller.isUpcoming {
                 Color.black.opacity(0.45)
+                    .allowsHitTesting(false)
                 VStack(spacing: 8) {
                     Image(systemName: "clock")
                         .font(.largeTitle)
@@ -2337,6 +2354,7 @@ struct PlayerView: View {
                 }
                 .foregroundColor(.white)
                 .padding()
+                .allowsHitTesting(false)
             }
 
             // メンバー限定で再生できない時の注意文。
@@ -2346,6 +2364,7 @@ struct PlayerView: View {
                error.contains("メンバー")
                 || error.lowercased().contains("members") {
                 Color.black.opacity(0.45)
+                    .allowsHitTesting(false)
                 VStack(spacing: 8) {
                     Image(systemName: "lock.fill")
                         .font(.largeTitle)
@@ -2356,6 +2375,7 @@ struct PlayerView: View {
                 }
                 .foregroundColor(.white)
                 .padding()
+                .allowsHitTesting(false)
             }
 
             if showsEmbedPlayer, let videoID = controller.currentVideoID {
@@ -2774,7 +2794,7 @@ struct PlayerView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 4) {
                     if let onMinimize {
-                        Button(action: onMinimize) {
+                        Button { onMinimize(2.5) } label: {
                             Image(systemName: "chevron.down")
                                 .foregroundColor(.white)
                                 .frame(width: 44, height: 44)
@@ -3368,9 +3388,18 @@ struct MiniPlayerView: View {
                                     .clipped()
                                     .transition(.opacity)
                             }
-                            PlayerLayerView(player: controller.player,
-                                            reducedRenderScale: true) { layer in
-                                session.registerPiPLayer(layer)
+                            // 動画ページ表示中はミニ側の映像レイヤーを
+                            // 階層から外す（透明でも2枚重なると遷移中の
+                            // 合成が重くなるため）。縮小時はminiRevealedで
+                            // 着地直前に戻し、下敷きサムネイルで初回
+                            // フレーム待ちの黒点滅を繋ぐ
+                            if session.presentedVideo == nil
+                                || session.miniRevealed {
+                                PlayerLayerView(
+                                    player: controller.player,
+                                    reducedRenderScale: true) { layer in
+                                    session.registerPiPLayer(layer)
+                                }
                             }
                         }
                     }

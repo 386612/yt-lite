@@ -96,7 +96,7 @@ private struct UnifiedPlayerView: View {
                 controller: session.player,
                 transition: session.transition,
                 fullscreenTransition: session.fullscreenTransition,
-                onMinimize: { session.minimize() },
+                onMinimize: { session.minimize(initialVelocity: $0) },
                 danmakuEnabled: $session.danmakuOn,
                 interfaceLandscape: fullSize.width > fullSize.height
             )
@@ -714,11 +714,6 @@ struct VideoView: View {
                             : downloads.downloadingIDs.contains(current.id)
                             ? L("保存中…") : L("オフライン"))
                 }
-                Button {
-                    alertMessage = L("報告は未対応です。")
-                } label: {
-                    pillLabel(icon: "flag", label: L("報告"))
-                }
             }
             .padding(.horizontal, 12)
         }
@@ -1302,13 +1297,13 @@ private struct PageTransitionFadeModifier: ViewModifier {
         // 完全透明の間は描画自体を止める（遷移の重さ対策）。
         // ミニからの拡大中は進行度が開始時点で0になるため、
         // 後半まで復帰を遅らせるフラグでも止める
-        if drag.value >= 0.42
+        if drag.value >= 0.25
             || flags.openProgress == 0
             || flags.lowerContentDeferred {
             Color.clear
         } else {
         content
-            .opacity((1.0 - min(drag.value * 2.4, 1.0))
+            .opacity((1.0 - min(drag.value * 4.0, 1.0))
                      * Double(flags.openProgress))
             .offset(y: drag.value * 60)
             .allowsHitTesting(!hitTestingOnlyAtRest

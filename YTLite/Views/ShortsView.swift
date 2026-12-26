@@ -631,7 +631,6 @@ private struct ShortPageView: View {
     @State private var scrubIgnored = false
     @State private var showComments = false
     @State private var showSaveSheet = false
-    @State private var showReportSheet = false
     @State private var showAudioSheet = false
     @State private var resumeAfterReport = false
     @State private var shortComments: [CommentItem] = []
@@ -906,12 +905,6 @@ private struct ShortPageView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showReportSheet, onDismiss: {
-            if resumeAfterReport, isCurrent { player.play() }
-            resumeAfterReport = false
-        }) {
-            ShortReportView(videoID: short.id)
-        }
         .sheet(isPresented: $showAudioSheet, onDismiss: {
             if resumeAfterReport, isCurrent { player.play() }
             resumeAfterReport = false
@@ -970,14 +963,6 @@ private struct ShortPageView: View {
                     onNotInterested()
                 } label: {
                     Label(L("興味なし"), systemImage: "eye.slash")
-                }
-                Button(role: .destructive) {
-                    // 公式ページ側の音声と重ならないよう止めてから開く
-                    resumeAfterReport = player.isPlaying
-                    player.pause()
-                    showReportSheet = true
-                } label: {
-                    Label(L("報告"), systemImage: "flag")
                 }
             } label: {
                 railLabel(icon: "ellipsis", label: "")
