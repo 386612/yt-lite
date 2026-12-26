@@ -216,6 +216,8 @@ enum L10n {
         "クイック": "Quick",
         "クイックピック": "Quick picks",
         "クリア": "Clear",
+        "行数": "Lines",
+        "透明度": "Opacity",
         "クールダウン": "Cooldown",
         "ゲスト": "Guest",
         "ゲーム": "Gaming",

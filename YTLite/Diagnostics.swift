@@ -417,7 +417,7 @@ enum RequestHistory {
 
 
 /// リアルタイム通信表示HUD用の直近リクエスト。
-/// トグルON時のみ受け取り、最新6件を流す
+/// トグルON時のみ受け取り、最新24件を保持し表示行数は選択できる
 @MainActor
 final class RequestTicker: ObservableObject {
     static let shared = RequestTicker()
@@ -428,13 +428,15 @@ final class RequestTicker: ObservableObject {
             forKey: Settings.requestTickerEnabledKey)
     }
 
+    func clear() { lines = [] }
+
     nonisolated static func post(_ line: String) {
         guard enabled else { return }
         Task { @MainActor in
             shared.lines.append(line)
-            if shared.lines.count > 6 {
+            if shared.lines.count > 24 {
                 shared.lines.removeFirst(
-                    shared.lines.count - 6)
+                    shared.lines.count - 24)
             }
         }
     }
@@ -443,35 +445,89 @@ final class RequestTicker: ObservableObject {
 /// リクエスト名を流すHUD（タッチは通す）
 struct RequestTickerView: View {
     @ObservedObject private var ticker = RequestTicker.shared
+    @State private var selected = false
+    @AppStorage("ytlite.requestTicker.lines")
+    private var lineCount = 12
+    @AppStorage("ytlite.requestTicker.opacity")
+    private var bgOpacity = 0.55
+    @AppStorage("ytlite.requestTicker.offsetX")
+    private var offsetX = 0.0
+    @AppStorage("ytlite.requestTicker.offsetY")
+    private var offsetY = 0.0
+    @State private var dragOffset: CGSize = .zero
 
     var body: some View {
+        let shown = Array(ticker.lines.suffix(lineCount))
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(ticker.lines.enumerated()),
+            ForEach(Array(shown.enumerated()),
                     id: \.offset) { index, line in
                 Text(verbatim: line)
                     .font(.caption2.monospaced())
                     .foregroundColor(.white)
                     .opacity(0.35 + 0.65
                         * Double(index + 1)
-                        / Double(max(ticker.lines.count, 1)))
+                        / Double(max(shown.count, 1)))
+            }
+            if shown.isEmpty {
+                Text(verbatim: "—")
+                    .font(.caption2.monospaced())
+                    .foregroundColor(.white.opacity(0.5))
             }
         }
         .padding(8)
-        .padding(.trailing, 18)
-        .background(Color.black.opacity(0.55))
+        .padding(.trailing, selected ? 22 : 0)
+        .background(Color.black.opacity(bgOpacity))
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(alignment: .topTrailing) {
-            Button {
-                UserDefaults.standard.set(
-                    false,
-                    forKey: Settings
-                        .requestTickerEnabledKey)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.bold())
-                    .foregroundColor(.white.opacity(0.8))
-                    .frame(width: 22, height: 22)
+        .overlay {
+            if selected {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.white.opacity(0.8),
+                            lineWidth: 1.5)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if selected {
+                Menu {
+                    Menu(L("行数")) {
+                        ForEach([6, 12, 24], id: \.self) { n in
+                            Button("\(n)") { lineCount = n }
+                        }
+                    }
+                    Menu(L("透明度")) {
+                        ForEach([0.3, 0.55, 0.8],
+                                id: \.self) { value in
+                            Button(
+                                "\(Int(value * 100))%") {
+                                bgOpacity = value
+                            }
+                        }
+                    }
+                    Button(L("クリア")) { ticker.clear() }
+                    Button(L("オフ"), role: .destructive) {
+                        UserDefaults.standard.set(
+                            false,
+                            forKey: Settings
+                                .requestTickerEnabledKey)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 22)
+                }
+            }
+        }
+        .offset(x: offsetX + dragOffset.width,
+                y: offsetY + dragOffset.height)
+        .onTapGesture(count: 2) { selected.toggle() }
+        .gesture(selected
+            ? DragGesture()
+                .onChanged { dragOffset = $0.translation }
+                .onEnded {
+                    offsetX += $0.translation.width
+                    offsetY += $0.translation.height
+                    dragOffset = .zero
+                }
+            : nil)
     }
 }

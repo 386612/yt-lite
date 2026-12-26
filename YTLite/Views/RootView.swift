@@ -775,11 +775,11 @@ struct RootView: View {
             // 左上基準のoffsetで位置を持ち、指で移動できる
             if requestTickerEnabled {
                 RequestTickerView()
+                    .padding(.top, 44)
+                    .padding(.leading, 8)
                     .frame(maxWidth: .infinity,
                            maxHeight: .infinity,
                            alignment: .topLeading)
-                    .padding(.top, 54)
-                    .padding(.leading, 8)
                     .zIndex(31)
             }
             if trafficHUDEnabled {
