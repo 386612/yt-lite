@@ -1516,7 +1516,7 @@ private struct OfficialTabBarView: View {
 }
 
 /// Music⇔YTLite切替アニメーション。切替先の画面が
-/// フェード＋少し拡大／横スライド／ロゴ位置からの
+/// フェード＋少し拡大／ロゴ位置からの
 /// 円形リビールのいずれかで現れる（設定で選択）。
 /// タブ中身は.hiddenで即時差し替えのため、旧画面との
 /// クロスフェードではなく新画面の出現アニメーション
@@ -1528,12 +1528,9 @@ private struct ModeSwitchModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         switch style {
-        case "slide":
-            content
-                .offset(x: (1 - phase) * 48 * direction)
-                .opacity(0.3 + 0.7 * phase)
         case "circle":
             content
+                .opacity(phase)
                 .mask {
                     GeometryReader { geo in
                         let diameter = max(phase, 0.001)
@@ -1551,7 +1548,9 @@ private struct ModeSwitchModifier: ViewModifier {
             // 縮小で浮いた端から背後が見えて黒帯にならないよう、
             // 切替先の背景色を下敷きに敷いてから縮小する
             content
-                .scaleEffect(0.98 + 0.02 * phase)
+                // 下端基準で縮小し、タブバー際の黒帯を防ぐ
+                .scaleEffect(0.98 + 0.02 * phase,
+                             anchor: .bottom)
                 .opacity(phase)
                 .background(isMusic ? Color.black
                             : YTColor.background)

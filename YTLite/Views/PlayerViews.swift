@@ -3786,6 +3786,7 @@ struct VideoDetailSnapshot {
     var detail: VideoItem?
     var channel: ChannelItem?
     var comments: [CommentItem]
+    var upNext: [VideoItem]
     var commentsNextToken: String?
     var isSubscribed: Bool
     var likeState: Int

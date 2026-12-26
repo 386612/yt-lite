@@ -331,7 +331,10 @@ struct InnerTubeData {
 
     func watch(videoID: String) async throws -> WatchPage {
         var mwebPage: WatchPage?
-        if !Self.isWatchWebOnly(videoID: videoID) {
+        // 動画ページはWEB取得に統一。MWEB応答には古いプレミア
+        // 由来を示す情報が無く、チャットリプレイを判定できない
+        // （2026-12-26実測: gkubheGDwiE）。下のMWEB経路は残置
+        if false {
         do {
             let json = try await post("next", body: ["videoId": videoID],
                                       lightweight: true,

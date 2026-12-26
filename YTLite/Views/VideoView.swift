@@ -475,6 +475,9 @@ struct VideoView: View {
                 detail = snapshot.detail
                 channel = snapshot.channel
                 comments = snapshot.comments
+                if upNext.isEmpty {
+                    upNext = snapshot.upNext
+                }
                 commentsNextToken = snapshot.commentsNextToken
                 isSubscribed = snapshot.isSubscribed
                 likeState = snapshot.likeState
@@ -1191,7 +1194,7 @@ struct VideoView: View {
     private func loadDetails(retry: Int) async {
         // 同じ動画の詳細を10分以内に取得済みで保持分を
         // 復元できている場合は取得を省く（通信と差し替え削減）
-        if retry == 0, detail != nil,
+        if retry == 0, detail != nil, !upNext.isEmpty,
            let snapshot = session.detailSnapshot,
            snapshot.videoID == video.id,
            Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
@@ -1326,7 +1329,7 @@ struct VideoView: View {
         session.detailSnapshot = VideoDetailSnapshot(
             videoID: video.id, fetchedAt: Date(),
             detail: detail, channel: channel,
-            comments: comments,
+            comments: comments, upNext: upNext,
             commentsNextToken: commentsNextToken,
             isSubscribed: isSubscribed, likeState: likeState,
             timedToken: timedToken, commentsToken: commentsToken,

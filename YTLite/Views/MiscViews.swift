@@ -3891,7 +3891,6 @@ struct SettingsSheetView: View {
                 Picker(LK("切替アニメーション"),
                        selection: $modeSwitchAnimation) {
                     Text(verbatim: L("フェード")).tag("fade")
-                    Text(verbatim: L("スライド")).tag("slide")
                     Text(verbatim: L("円形")).tag("circle")
                     Text(verbatim: L("なし")).tag("none")
                 }
