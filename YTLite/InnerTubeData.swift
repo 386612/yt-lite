@@ -1627,6 +1627,13 @@ enum ITParse {
         line += " codes=[" + codes + "]"
         line += " textLen=\(textLen)"
         line += " url=" + urlText
+        if let emojiID = string(emoji?["emojiId"]) {
+            line += " emojiId=" + emojiID
+        }
+        if let shortcut = array(emoji?["shortcuts"])
+            .compactMap({ string($0) }).first {
+            line += " shortcut=" + shortcut
+        }
         line += "（画像URL無しの形・文脈ごとに1時間1回まで）"
         InnerTubeData.recordDiagLine(
             key: Diag.liveChat,

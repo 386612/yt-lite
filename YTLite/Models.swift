@@ -45,6 +45,13 @@ enum PersistedDataGuard {
 
 // MARK: - 設定
 
+extension Notification.Name {
+    /// 自動PiP／バックグラウンド再生設定の変更。
+    /// PlaybackSessionがPiPコントローラの生成／破棄に使う
+    static let ytPiPSettingChanged =
+        Notification.Name("ytlite.piPSettingChanged")
+}
+
 enum Settings {
     private static let guestVisitorDataKey =
         "ytlite.guestVisitorData"
@@ -608,7 +615,15 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.backgroundPlayback") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.backgroundPlayback")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback") }
+        set {
+            let changed = backgroundPlayback != newValue
+            UserDefaults.standard.set(newValue, forKey: "ytlite.backgroundPlayback")
+            // PiPコントローラの生成／破棄へ即反映する
+            if changed {
+                NotificationCenter.default.post(
+                    name: .ytPiPSettingChanged, object: nil)
+            }
+        }
     }
 
     /// 他アプリと同時再生（デフォルトOFF。ONでは
@@ -624,7 +639,16 @@ enum Settings {
             UserDefaults.standard.object(forKey: "ytlite.autoPiP") == nil
                 || UserDefaults.standard.bool(forKey: "ytlite.autoPiP")
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP") }
+        set {
+            let changed = autoPiP != newValue
+            UserDefaults.standard.set(newValue, forKey: "ytlite.autoPiP")
+            // OFFではPiPコントローラ自体を破棄し、
+            // ONでは保持中のレイヤーから作り直す
+            if changed {
+                NotificationCenter.default.post(
+                    name: .ytPiPSettingChanged, object: nil)
+            }
+        }
     }
 
     /// 字幕をデフォルトで表示（日本語優先）

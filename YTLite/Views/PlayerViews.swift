@@ -37,7 +37,14 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在の再生がMusicの曲か（音声のみ再生）。
     /// YTLite側ミニプレーヤーは映像の代わりにアートワークを
     /// 表示し、タップでMusicへ切り替わって再生画面が開く
-    @Published var isMusicTrack = false
+    @Published var isMusicTrack = false {
+        didSet {
+            // Musicは音声のみでPiP対象外。動画側の
+            // コントローラを残すとシステムが勝手に
+            // PiPを始める余地になるため破棄する
+            if isMusicTrack { destroyPiPControllers() }
+        }
+    }
     /// 公式埋め込み再生中の動画ID（ミニプレーヤーでも表示する）
     @Published var embedVideoID: String? = nil
     /// ミニプレーヤータップでMusic再生画面を開く信号
@@ -233,6 +240,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 終了（didStop）まで保持する
     private var blockedPiPController:
         AVPictureInPictureController?
+    /// 自動PiP／BG再生設定変更の監視。OFFで
+    /// コントローラ破棄、ONで再生成するため
+    private var piPSettingObserver: NSObjectProtocol?
 
     /// Musicの次曲／前曲（キューはMusicView側が持つため、
     /// リモート操作の実行先をMusicViewが登録する）
@@ -254,6 +264,13 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     override init() {
         super.init()
+        piPSettingObserver = NotificationCenter.default.addObserver(
+            forName: .ytPiPSettingChanged, object: nil,
+            queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshPiPControllerAvailability()
+            }
+        }
         setupNowPlaying()
     }
 
@@ -945,24 +962,94 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     // MARK: PiP
 
-    /// システム自動開始を常時オフに保つ。自動PiP設定に
-    /// 関わらずfalseで、開始はstartPiPIfPlayingの明示開始
-    /// だけ。レイヤー差し替えで上書きされた古い
-    /// コントローラも含め、生きている全部へfalseを
-    /// 再適用する（生成直後にも呼ぶ）
-    func disableSystemAutoPiP() {
+    /// PiPコントローラを持ってよい状態か。手動PiP
+    /// ボタンは無いので、自動PiP ON・BG再生ON・
+    /// Musicでない時だけコントローラを持つ。OFFでも
+    /// コントローラがあると、canStartAuto=falseでも
+    /// システムがPiP窓を出す実機例があったため
+    /// （2026-12-26診断 blocked=true didStartStopped=true）
+    private var piPAllowed: Bool {
+        Settings.autoPiP && Settings.backgroundPlayback
+            && !isMusicTrack
+    }
+
+    /// PiPコントローラを全部破棄する。delegateを切り、
+    /// システム自動開始も切ってから参照を手放す。
+    /// レイヤー自体は保持し、設定ONに戻したら
+    /// refreshPiPControllerAvailabilityで作り直す
+    private func destroyPiPControllers() {
         allPiPControllers.removeAll { $0.controller == nil }
-        for entry in allPiPControllers {
-            entry.controller?
+        var controllers = allPiPControllers
+            .compactMap(\.controller)
+        if let pipController,
+           !controllers.contains(where: {
+               $0 === pipController
+           }) {
+            controllers.append(pipController)
+        }
+        for controller in controllers {
+            controller
                 .canStartPictureInPictureAutomaticallyFromInline
                 = false
+            controller.delegate = nil
+            if controller.isPictureInPictureActive {
+                controller.stopPictureInPicture()
+            }
         }
-        pipController?
+        pipController = nil
+        allPiPControllers = []
+        explicitPiPStartAt = nil
+        explicitPiPController = nil
+        blockedPiPController = nil
+        restorePresentedOnPiPStop = false
+    }
+
+    /// 保持中のレイヤーからコントローラを作る
+    /// （許可状態で未生成の時だけ）。生成直後に
+    /// システム自動開始を切り、開始は明示開始だけにする
+    private func ensurePiPController() {
+        guard piPAllowed, pipController == nil,
+              let layer = pipPlayerLayer,
+              AVPictureInPictureController
+                .isPictureInPictureSupported()
+        else { return }
+        let controller =
+            AVPictureInPictureController(playerLayer: layer)
+        controller?
             .canStartPictureInPictureAutomaticallyFromInline
             = false
+        controller?.delegate = self
+        pipController = controller
+        if let controller {
+            allPiPControllers.append(
+                WeakPiPController(controller))
+        }
+    }
+
+    /// 設定変更・非アクティブ化時の反映。許可状態なら
+    /// コントローラを用意してシステム自動開始を切り、
+    /// 不許可ならコントローラ自体を破棄する
+    func refreshPiPControllerAvailability() {
+        if piPAllowed {
+            ensurePiPController()
+            allPiPControllers.removeAll {
+                $0.controller == nil
+            }
+            for entry in allPiPControllers {
+                entry.controller?
+                    .canStartPictureInPictureAutomaticallyFromInline
+                    = false
+            }
+            pipController?
+                .canStartPictureInPictureAutomaticallyFromInline
+                = false
+        } else {
+            destroyPiPControllers()
+        }
         // 映像トラック無効化の診断行と同じ枠のため、
         // 既存行があれば残して併記する
         let line = "autoPiP: setting=\(Settings.autoPiP) "
+            + "allowed=\(piPAllowed) "
             + "systemAuto=false "
             + "controllers=\(allPiPControllers.count)"
         if let existing = Diag.body(Diag.background),
@@ -977,27 +1064,31 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
     }
 
+    /// 旧名。RootViewの非アクティブ／BG移行時呼び出し用。
+    /// 実体は許可状態に応じた生成／破棄＋自動開始オフ
+    func disableSystemAutoPiP() {
+        refreshPiPControllerAvailability()
+    }
+
     /// 表示中のプレーヤーレイヤーを登録（明示開始の起点）。
-    /// レイヤーが差し替わったらコントローラを作り直す。
+    /// レイヤーは設定ONへ戻した時の再生成用に保持するが、
+    /// 不許可状態ではコントローラを作らない。レイヤーが
+    /// 差し替わったら古いコントローラは破棄して作り直す
+    /// （古い方が残るとシステム開始の起点になり得る）
     func registerPiPLayer(_ layer: AVPlayerLayer) {
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        if pipPlayerLayer === layer, pipController != nil {
-            disableSystemAutoPiP()
+        let sameLayer = pipPlayerLayer === layer
+        pipPlayerLayer = layer
+        guard piPAllowed else {
+            destroyPiPControllers()
             return
         }
-        pipPlayerLayer = layer
-        let controller = AVPictureInPictureController(playerLayer: layer)
-        // 生成直後にシステム自動開始を切る
-        controller?
-            .canStartPictureInPictureAutomaticallyFromInline
-            = false
-        controller?.delegate = self
-        pipController = controller
-        if let controller {
-            allPiPControllers.append(WeakPiPController(controller))
+        if sameLayer, pipController != nil {
+            refreshPiPControllerAvailability()
+            return
         }
-        // 古いコントローラ全部にもfalseを保証する
-        disableSystemAutoPiP()
+        destroyPiPControllers()
+        ensurePiPController()
+        refreshPiPControllerAvailability()
     }
 
     /// PiP開始はこの明示開始だけ（システム自動開始は
@@ -1006,7 +1097,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 開始前に印を付け、willStartの二重防御で
     /// システム側の開始と区別する
     func startPiP() {
-        guard let pipController, !isMusicTrack,
+        guard piPAllowed, let pipController,
               !pipController.isPictureInPictureActive,
               player.currentVideoID != nil else { return }
         restorePresentedOnPiPStop = presentedVideo != nil
@@ -1035,6 +1126,9 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 設定OFF・BG再生OFF・停止中は開始しない
         guard Settings.autoPiP, Settings.backgroundPlayback,
               player.isPlaying else { return }
+        // 設定ONへ切り替えた直後等、レイヤー登録が
+        // 無くても保持中レイヤーから作って開始する
+        ensurePiPController()
         startPiP()
     }
 

@@ -1795,7 +1795,7 @@ private final class DescriptionChipLayoutManager:
                 let segment = NSIntersectionRange(
                     lineGlyphRange, glyphRange)
                 guard segment.length > 0 else { return }
-                var rect = boundingRect(
+                var rect = self.boundingRect(
                     forGlyphRange: segment,
                     in: container)
                 rect.origin.x += origin.x
