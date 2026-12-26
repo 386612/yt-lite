@@ -512,6 +512,23 @@ struct InnerTubeData {
                        diagName: diagName)
     }
 
+    /// @handleをチャンネルID（UC…）へ解決する。
+    /// 概要欄の「/ ハンドル」形式等、IDが取れず
+    /// ハンドルだけの場合に遷移前に使う
+    func resolveChannelHandle(_ handle: String) async -> String? {
+        let name = handle.hasPrefix("@")
+            ? String(handle.dropFirst()) : handle
+        guard !name.isEmpty,
+              let json = try? await post(
+                  "navigation/resolve_url",
+                  body: ["url":
+                      "https://www.youtube.com/@\(name)"],
+                  lightweight: true,
+                  diagName: "resolveHandle")
+        else { return nil }
+        return ITParse.channelID(in: json)
+    }
+
     func channel(id: String, continuation: String? = nil,
                  forceRefresh: Bool = false) async throws -> ChannelPage {
         var body: [String: Any] = [:]
@@ -1255,15 +1272,21 @@ enum ITParse {
         return nil
     }
 
-    /// 概要欄ノードからチャンネルメンション（@名前＋
-    /// チャンネルID）を拾う。形式は2つ:
+    /// 概要欄ノードからリンク区間を拾う。
+    /// 形式は2つ:
     /// - attributed形式: content＋commandRuns
-    ///   （startIndex/length＋onTap.innertubeCommand.
-    ///   browseEndpoint.browseId）
-    /// - runs形式: 各runのtext＋navigationEndpoint.
-    ///   browseEndpoint.browseId
-    /// @で始まる区間だけを対象にし、ハッシュタグや
-    /// 通常リンクは拾わない。取れなければ空
+    ///   （startIndex/length＋onTap.innertubeCommand）
+    /// - runs形式: 各runのtext＋navigationEndpoint
+    /// @名前形式に加え、「/ ハンドル」のように@が無い
+    /// 表示でも、飛び先がチャンネル（browseEndpointの
+    /// UC…／@handle、urlEndpointのyoutube.com/@handle・
+    /// /channel/UC…）ならチャンネルメンション、
+    /// urlEndpoint等が外部URLなら外部リンクとして
+    /// 対象にする（公式の𝕏チップ等）。表示文字列が
+    /// URLそのもの・ハッシュタグ・動画リンクは
+    /// 拾わない。取れなければ空。
+    /// channelIDにはUC…のほか@handleが入る場合がある
+    /// （表示側で解決してから遷移する）
     static func descriptionMentions(
         in node: Any?) -> [DescriptionMention] {
         guard let d = dict(node) else { return [] }
@@ -1275,15 +1298,28 @@ enum ITParse {
                           as? NSNumber)?.intValue,
                       let length = (run["length"]
                           as? NSNumber)?.intValue,
-                      length > 0,
-                      let id = channelID(in: run["onTap"])
+                      length > 0
                 else { continue }
-                guard let text = mentionText(
-                    in: content, start: start, length: length)
+                let channelID = channelTarget(in: run)
+                let externalURL = channelID == nil
+                    ? externalTarget(in: run) : nil
+                guard channelID != nil
+                        || externalURL != nil,
+                      let text = mentionText(
+                        in: content, start: start,
+                        length: length,
+                        target: channelID
+                            ?? externalURL?.absoluteString
+                            ?? "")
                 else { continue }
                 mentions.append(DescriptionMention(
-                    text: text, channelID: id,
-                    location: start))
+                    text: text,
+                    channelID: channelID ?? "",
+                    location: start,
+                    externalURL:
+                        externalURL?.absoluteString,
+                    iconURL: descriptionLinkIconURL(
+                        in: run)))
             }
             return mentions
         }
@@ -1291,12 +1327,20 @@ enum ITParse {
         for raw in array(d["runs"]) {
             guard let run = dict(raw) else { continue }
             let runText = string(run["text"]) ?? ""
-            if runText.hasPrefix("@"),
-               let id = channelID(
-                   in: run["navigationEndpoint"]) {
-                mentions.append(DescriptionMention(
-                    text: runText, channelID: id,
-                    location: location))
+            if isDescriptionLinkText(runText) {
+                let channelID = channelTarget(in: run)
+                let externalURL = channelID == nil
+                    ? externalTarget(in: run) : nil
+                if channelID != nil || externalURL != nil {
+                    mentions.append(DescriptionMention(
+                        text: runText,
+                        channelID: channelID ?? "",
+                        location: location,
+                        externalURL:
+                            externalURL?.absoluteString,
+                        iconURL: descriptionLinkIconURL(
+                            in: run)))
+                }
             }
             location += runText.utf16.count
         }
@@ -1304,31 +1348,222 @@ enum ITParse {
     }
 
     /// commandRunsの区間文字列。索引単位（UTF-16／
-    /// スカラー／書記素）が不明なため、@で始まる
-    /// 解釈を採用する。どれも合わなければnil
+    /// スカラー／書記素）が不明なため、3通りの解釈から
+    /// メンションらしいもの（@始まり・/始まり・
+    /// ハンドルを含む）を優先して採用する。
+    /// ハッシュタグ・URL・空白だけの区間は対象外
     private static func mentionText(
         in content: String, start: Int,
-        length: Int) -> String? {
+        length: Int, target: String) -> String? {
         guard start >= 0 else { return nil }
+        var candidates: [String] = []
         let ns = content as NSString
         if start + length <= ns.length {
-            let text = ns.substring(with: NSRange(
-                location: start, length: length))
-            if text.hasPrefix("@") { return text }
+            candidates.append(ns.substring(with: NSRange(
+                location: start, length: length)))
         }
         let scalars = Array(content.unicodeScalars)
         if start + length <= scalars.count {
             var text = ""
             text.unicodeScalars.append(
                 contentsOf: scalars[start..<(start + length)])
-            if text.hasPrefix("@") { return text }
+            candidates.append(text)
         }
         let chars = Array(content)
         if start + length <= chars.count {
-            let text = String(chars[start..<(start + length)])
-            if text.hasPrefix("@") { return text }
+            candidates.append(
+                String(chars[start..<(start + length)]))
+        }
+        let handle: String?
+        if target.hasPrefix("@") {
+            handle = String(target.dropFirst())
+        } else if let url = URL(string: target),
+                  let last = url.pathComponents
+                      .filter({ $0 != "/" }).last,
+                  !last.isEmpty {
+            // 外部URLでは末尾パス（ハンドル等）を
+            // 区間文字列の手がかりにする
+            handle = last.removingPercentEncoding ?? last
+        } else {
+            handle = nil
+        }
+        for text in candidates
+        where isDescriptionLinkText(text) {
+            let trimmed = text.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("@")
+                || trimmed.hasPrefix("/")
+                || (handle.map { trimmed.contains($0) }
+                    ?? false) {
+                return text
+            }
+        }
+        return candidates.first(where: isDescriptionLinkText)
+    }
+
+    /// リンク区間として拾ってよい表示文字列か。
+    /// ハッシュタグ・URLそのもの・空白だけは除く
+    /// （URLそのものは従来の青リンク表示に任せる）
+    private static func isDescriptionLinkText(
+        _ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty
+            && !trimmed.hasPrefix("#")
+            && !trimmed.hasPrefix("http://")
+            && !trimmed.hasPrefix("https://")
+            && !trimmed.hasPrefix("www.")
+    }
+
+    /// リンク先がチャンネルならUC…または@handleを返す。
+    /// browseEndpoint（browseIdがUC…／@handle）と
+    /// urlEndpoint（youtube.com/@handle・/channel/UC…）
+    /// の両形式を見る。動画・プレイリスト・外部URLはnil
+    private static func channelTarget(
+        in node: Any?) -> String? {
+        var found: String?
+        walkUntil(node) { d in
+            if let browse = dict(d["browseEndpoint"]),
+               let id = string(browse["browseId"]) {
+                if id.hasPrefix("UC") || id.hasPrefix("@") {
+                    found = id
+                }
+            } else if let urlEndpoint =
+                        dict(d["urlEndpoint"]),
+                      let url = string(urlEndpoint["url"]) {
+                found = channelTarget(fromURL: url)
+            }
+            return found != nil
+        }
+        return found
+    }
+
+    /// youtube.com/@handle・/channel/UC… 形式のURLから
+    /// チャンネル宛先を取り出す。それ以外はnil
+    private static func channelTarget(
+        fromURL urlText: String) -> String? {
+        // 相対パス（/@handle等）やリダイレクト経由
+        // （google.com/url?q=…）の形にも備える
+        var text = urlText
+        if text.hasPrefix("/") {
+            text = "https://www.youtube.com" + text
+        }
+        guard let url = URL(string: text) else {
+            return nil
+        }
+        if let host = url.host?.lowercased(),
+           host.hasSuffix("google.com")
+            || host.hasSuffix("youtube.com"),
+           url.path.contains("redirect")
+            || host.hasSuffix("google.com"),
+           let query = URLComponents(
+               url: url, resolvingAgainstBaseURL: false)?
+               .queryItems?
+               .first(where: { $0.name == "q" })?.value {
+            return channelTarget(fromURL: query)
+        }
+        guard let host = url.host?.lowercased(),
+              host == "youtube.com"
+                || host.hasSuffix(".youtube.com")
+                || host == "youtu.be"
+        else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard let first = parts.first else { return nil }
+        if first.hasPrefix("@"), first.count > 1 {
+            return first
+        }
+        if first == "channel", parts.count > 1,
+           parts[1].hasPrefix("UC") {
+            return parts[1]
         }
         return nil
+    }
+
+    /// リンク先が外部URLなら正規化して返す。
+    /// urlEndpointを優先し、commandMetadataのURLも
+    /// 見る。YouTube／googleのリダイレクト
+    /// （/redirect?q=…）は飛び先へ展開する。
+    /// YouTube内部リンク（動画・ハッシュタグ等）はnil
+    private static func externalTarget(
+        in node: Any?) -> URL? {
+        var endpointURLs: [String] = []
+        var metadataURLs: [String] = []
+        walk(node) { d in
+            if let endpoint = dict(d["urlEndpoint"]),
+               let url = string(endpoint["url"]) {
+                endpointURLs.append(url)
+            }
+            if let metadata = dict(
+                   d["webCommandMetadata"]),
+               let url = string(metadata["url"]) {
+                metadataURLs.append(url)
+            }
+        }
+        for candidate in endpointURLs + metadataURLs {
+            if let url = normalizedExternalURL(
+                   from: candidate) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private static func normalizedExternalURL(
+        from urlText: String) -> URL? {
+        var text = urlText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if text.hasPrefix("//") {
+            text = "https:" + text
+        } else if text.hasPrefix("/") {
+            text = "https://www.youtube.com" + text
+        }
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else { return nil }
+        // リダイレクト経由は実際の飛び先へ展開
+        if host.hasSuffix("google.com")
+            || host.hasSuffix("youtube.com"),
+           url.path.contains("redirect")
+            || host.hasSuffix("google.com"),
+           let query = URLComponents(
+               url: url, resolvingAgainstBaseURL: false)?
+               .queryItems?
+               .first(where: { $0.name == "q" })?.value,
+           !query.isEmpty {
+            return normalizedExternalURL(from: query)
+        }
+        // YouTube内部は外部リンクにしない
+        if host == "youtube.com"
+            || host.hasSuffix(".youtube.com")
+            || host == "youtu.be" {
+            return nil
+        }
+        return url
+    }
+
+    /// 応答にプラットフォームアイコン画像が
+    /// 含まれる場合に拾う。無ければnil
+    /// （表示側はドメインから文字アイコンを出す）
+    private static func descriptionLinkIconURL(
+        in node: Any?) -> URL? {
+        var found: URL?
+        walkUntil(node) { d in
+            for key in ["icon", "image", "thumbnail",
+                        "favicon", "serviceIcon",
+                        "platformIcon", "linkIcon",
+                        "badgeIcon"] {
+                if let value = d[key],
+                   let url = imageURL(value) {
+                    found = url
+                    return true
+                }
+            }
+            return false
+        }
+        return found
     }
 
     /// 表示できない文字か。私用領域（メンバー絵文字の

@@ -781,16 +781,37 @@ struct VideoView: View {
                 Text(metaLine)
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
-                LinkedTextView(
-                    text: current.descriptionText,
-                    mentions: current.descriptionMentions ?? [],
-                    onSeek: { session.player.seek(to: $0) },
-                    onChannelTap: {
-                        path.append(.channel($0))
-                    })
-                    .textSelection(.enabled)
-                    .font(.footnote)
-                    .foregroundColor(YTColor.primaryText)
+                // 外部リンクがある時だけ、角丸チップ＋
+                // アイコンで出す専用表示にする。それ以外は
+                // 従来のLinkedTextView（選択・リンク化）
+                if (current.descriptionMentions ?? [])
+                    .contains(where: {
+                        $0.externalURL != nil
+                    }) {
+                    DescriptionTextView(
+                        text: current.descriptionText,
+                        mentions:
+                            current.descriptionMentions ?? [],
+                        onSeek: {
+                            session.player.seek(to: $0)
+                        },
+                        onChannelTap:
+                            handleDescriptionChannelTap)
+                } else {
+                    LinkedTextView(
+                        text: current.descriptionText,
+                        mentions:
+                            current.descriptionMentions ?? [],
+                        onSeek: {
+                            session.player.seek(to: $0)
+                        },
+                        onChannelTap:
+                            handleDescriptionChannelTap)
+                        .textSelection(.enabled)
+                        .font(.footnote)
+                        .foregroundColor(
+                            YTColor.primaryText)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
@@ -798,6 +819,22 @@ struct VideoView: View {
             .cornerRadius(12)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+        }
+    }
+
+    /// 概要欄メンションのタップ。@handle形式は
+    /// IDへ解決してから遷移する
+    private func handleDescriptionChannelTap(
+        _ target: String) {
+        if target.hasPrefix("@") {
+            Task {
+                if let id = await api
+                    .resolveChannelHandle(target) {
+                    path.append(.channel(id))
+                }
+            }
+        } else {
+            path.append(.channel(target))
         }
     }
 
@@ -1407,10 +1444,11 @@ private struct PageTransitionBackgroundModifier: ViewModifier {
 
 /// タイムスタンプ（12:34 / 1:02:03）とURLをリンク色にして
 /// タップ可能にするテキスト。タイムスタンプはシーク、URLは
-/// ブラウザで開く。以前は素のTextで真っ白・押せなかった
+/// ブラウザで開く。概要欄の外部リンク（X等）は公式風に
+/// アイコン付きチップで表示する
 struct LinkedTextView: View {
     let text: String
-    /// 概要欄のチャンネルメンション（コメント等では空）
+    /// 概要欄のリンク区間（チャンネル・外部。コメント等では空）
     var mentions: [DescriptionMention] = []
     var onSeek: ((Double) -> Void)? = nil
     var onChannelTap: ((String) -> Void)? = nil
@@ -1470,23 +1508,24 @@ struct LinkedTextView: View {
         Self.attributed(text, mentions: mentions)
     }
 
-    @MainActor static func attributed(
+    /// リンク区間1件（概要欄専用表示と共有する）
+    struct LinkRange {
+        var range: NSRange
+        var url: URL
+        var mention: DescriptionMention?
+    }
+
+    /// 本文中のリンク区間を位置順に返す。概要欄リンク
+    /// 区間（メンション・外部）を先に確定し、重なる
+    /// URL／タイムスタンプ判定は除外する
+    static func linkRanges(
         _ text: String,
         mentions: [DescriptionMention] = []
-    ) -> AttributedString {
-        // メンション有無で結果が変わるためキーに含める
-        let cacheKey = mentions.isEmpty ? text
-            : text + "\u{1}" + mentions.map {
-                "\($0.location):\($0.channelID)"
-            }.joined(separator: ",")
-        if let cached = attributedCache[cacheKey] {
-            return cached
-        }
-        var result = AttributedString()
+    ) -> [LinkRange] {
         let ns = text as NSString
         // URLを先に拾い、その範囲内のタイムスタンプは対象外にする
-        var links: [(range: NSRange, url: URL)] = []
-        // チャンネルメンションを先に確定し、重なる
+        var links: [LinkRange] = []
+        // 概要欄リンク区間を先に確定し、重なる
         // URL／タイムスタンプ判定は後段で除外する
         for mention in mentions {
             guard let range = mentionRange(
@@ -1494,12 +1533,21 @@ struct LinkedTextView: View {
                   !links.contains(where: {
                       NSIntersectionRange($0.range, range)
                           .length > 0
-                  }),
-                  let url = URL(
-                      string: "ytlite-channel:///"
-                          + mention.channelID)
+                  })
             else { continue }
-            links.append((range, url))
+            let url: URL?
+            if let external = mention.externalURL {
+                url = URL(string: external)
+            } else if !mention.channelID.isEmpty {
+                url = URL(string: "ytlite-channel:///"
+                          + mention.channelID)
+            } else {
+                url = nil
+            }
+            guard let url else { continue }
+            links.append(LinkRange(
+                range: range, url: url,
+                mention: mention))
         }
         if let regex = urlRegex {
             for match in regex.matches(
@@ -1516,9 +1564,12 @@ struct LinkedTextView: View {
                         .length > 0
                 }) { continue }
                 if let url = URL(string: href) {
-                    links.append((NSRange(location: match.range.location,
-                                          length: (raw as NSString).length),
-                                  url))
+                    links.append(LinkRange(
+                        range: NSRange(
+                            location: match.range.location,
+                            length:
+                                (raw as NSString).length),
+                        url: url, mention: nil))
                 }
             }
         }
@@ -1533,11 +1584,33 @@ struct LinkedTextView: View {
                 guard parts.count == 2 || parts.count == 3 else { continue }
                 let seconds = parts.reduce(0) { $0 * 60 + $1 }
                 if let url = URL(string: "ytlite-seek://\(seconds)") {
-                    links.append((match.range, url))
+                    links.append(LinkRange(
+                        range: match.range, url: url,
+                        mention: nil))
                 }
             }
         }
         links.sort { $0.range.location < $1.range.location }
+        return links
+    }
+
+    @MainActor static func attributed(
+        _ text: String,
+        mentions: [DescriptionMention] = []
+    ) -> AttributedString {
+        // メンション有無で結果が変わるためキーに含める
+        let cacheKey = mentions.isEmpty ? text
+            : text + "\u{1}" + mentions.map {
+                "\($0.location):\($0.channelID)"
+                    + ":\($0.externalURL ?? "")"
+                    + ":\($0.iconURL?.absoluteString ?? "")"
+            }.joined(separator: ",")
+        if let cached = attributedCache[cacheKey] {
+            return cached
+        }
+        var result = AttributedString()
+        let ns = text as NSString
+        let links = linkRanges(text, mentions: mentions)
         var cursor = 0
         for link in links {
             if link.range.location > cursor {
@@ -1546,9 +1619,28 @@ struct LinkedTextView: View {
                     length: link.range.location - cursor))
                 result += AttributedString(plain)
             }
-            var segment = AttributedString(ns.substring(with: link.range))
-            segment.link = link.url
-            segment.foregroundColor = YTColor.blue
+            let original = ns.substring(with: link.range)
+            var segment: AttributedString
+            if let mention = link.mention,
+               mention.externalURL != nil {
+                // 公式の外部リンクチップ風に、背景ピル＋
+                // プラットフォーム文字アイコンで表示する
+                // （AttributedStringでは角丸にできないため
+                // 背景色＋前後空白で近づける）
+                let label = original.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                segment = AttributedString(
+                    " \(platformIcon(for: link.url)) "
+                        + label + " ")
+                segment.link = link.url
+                segment.foregroundColor = YTColor.primaryText
+                segment.backgroundColor = YTColor.surface
+                segment.font = .footnote.weight(.semibold)
+            } else {
+                segment = AttributedString(original)
+                segment.link = link.url
+                segment.foregroundColor = YTColor.blue
+            }
             result += segment
             cursor = link.range.location + link.range.length
         }
@@ -1560,6 +1652,36 @@ struct LinkedTextView: View {
         }
         attributedCache[cacheKey] = result
         return result
+    }
+
+    /// 外部リンクのプラットフォーム文字アイコン。
+    /// アイコン画像が取れない時の代用として
+    /// ドメイン判定の文字で表示する
+    static func platformIcon(
+        for url: URL) -> String {
+        let host = url.host?.lowercased() ?? ""
+        func matches(_ domains: [String]) -> Bool {
+            domains.contains {
+                host == $0 || host.hasSuffix("." + $0)
+            }
+        }
+        if matches(["x.com", "twitter.com"]) {
+            return "𝕏"
+        }
+        if matches(["instagram.com"]) { return "◎" }
+        if matches(["tiktok.com"]) { return "♪" }
+        if matches(["twitch.tv"]) { return "▣" }
+        if matches(["github.com"]) { return "◐" }
+        if matches(["discord.com", "discord.gg"]) {
+            return "💬"
+        }
+        if matches(["facebook.com"]) { return "f" }
+        if matches(["nicovideo.jp"]) { return "n" }
+        if matches(["pixiv.net"]) { return "P" }
+        if matches(["youtube.com", "youtu.be"]) {
+            return "▶"
+        }
+        return "↗"
     }
 
     /// メンション文字列の本文内位置。応答の索引単位が
@@ -1597,6 +1719,453 @@ struct LinkedTextView: View {
             searchFrom = found.location + 1
         }
         return best
+    }
+}
+
+/// 概要欄専用表示。外部リンク区間を公式風の
+/// 角丸チップ（アイコン画像／文字アイコン＋ラベル）
+/// で出す。AttributedStringでは角丸背景と画像埋め込み
+/// ができないため、TextKit（UITextView）で描く。
+/// 折り返し・範囲選択・リンクタップは標準の
+/// テキスト表示に任せる。外部リンクが無い概要欄では
+/// 使わず、従来のLinkedTextViewのままにする
+private struct DescriptionTextView: View {
+    let text: String
+    var mentions: [DescriptionMention] = []
+    var onSeek: ((Double) -> Void)? = nil
+    var onChannelTap: ((String) -> Void)? = nil
+    @Environment(\.openURL) private var openURL
+    /// アイコン画像取得完了で再レイアウトさせる
+    @State private var iconRevision = 0
+
+    var body: some View {
+        DescriptionChipTextView(
+            text: text,
+            mentions: mentions,
+            iconRevision: iconRevision,
+            onSeek: onSeek,
+            onChannelTap: onChannelTap,
+            onOpenExternal: { openURL($0) },
+            onIconsLoaded: { iconRevision += 1 })
+    }
+}
+
+/// チップ背景の属性キー。値のUIColorで
+/// 角丸背景を描く（DescriptionChipLayoutManager）
+private extension NSAttributedString.Key {
+    static let ytChipBackground =
+        NSAttributedString.Key("ytlite.chipBackground")
+}
+
+/// チップ背景を角丸で描くレイアウトマネージャ。
+/// 選択ハイライトはsuper側で上に描かれる
+private final class DescriptionChipLayoutManager:
+    NSLayoutManager {
+    override func drawBackground(
+        forGlyphRange glyphsToShow: NSRange,
+        at origin: CGPoint) {
+        drawChips(forGlyphRange: glyphsToShow, at: origin)
+        super.drawBackground(
+            forGlyphRange: glyphsToShow, at: origin)
+    }
+
+    private func drawChips(
+        forGlyphRange glyphsToShow: NSRange,
+        at origin: CGPoint) {
+        guard let textStorage,
+              let container = textContainers.first
+        else { return }
+        let charRange = characterRange(
+            forGlyphRange: glyphsToShow,
+            actualGlyphRange: nil)
+        guard charRange.length > 0 else { return }
+        textStorage.enumerateAttribute(
+            .ytChipBackground, in: charRange,
+            options: []
+        ) { value, range, _ in
+            guard let color = value as? UIColor
+            else { return }
+            let glyphRange = glyphRange(
+                forCharacterRange: range,
+                actualCharacterRange: nil)
+            // チップが折り返したら行ごとに描く
+            enumerateLineFragments(
+                forGlyphRange: glyphRange
+            ) { _, _, _, lineGlyphRange, _ in
+                let segment = NSIntersectionRange(
+                    lineGlyphRange, glyphRange)
+                guard segment.length > 0 else { return }
+                var rect = boundingRect(
+                    forGlyphRange: segment,
+                    in: container)
+                rect.origin.x += origin.x
+                rect.origin.y += origin.y
+                // 前後の空白が横の余白になる。縦は
+                // 文字の高さより少し広げてピルらしくする
+                rect = rect.insetBy(dx: 0, dy: -2)
+                let path = UIBezierPath(
+                    roundedRect: rect,
+                    cornerRadius: rect.height / 2)
+                color.setFill()
+                path.fill()
+            }
+        }
+    }
+}
+
+/// チップ内アイコン画像の添付。タップ時に
+/// 飛び先URLを引けるよう保持する
+private final class DescriptionChipIconAttachment:
+    NSTextAttachment {
+    var url: URL?
+}
+
+private struct DescriptionChipTextView:
+    UIViewRepresentable {
+    let text: String
+    var mentions: [DescriptionMention] = []
+    var iconRevision: Int = 0
+    var onSeek: ((Double) -> Void)? = nil
+    var onChannelTap: ((String) -> Void)? = nil
+    var onOpenExternal: ((URL) -> Void)? = nil
+    var onIconsLoaded: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let storage = NSTextStorage()
+        let layoutManager =
+            DescriptionChipLayoutManager()
+        storage.addLayoutManager(layoutManager)
+        let container = NSTextContainer()
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        let view = UITextView(
+            frame: .zero, textContainer: container)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        // チップ背景が上下2pt広がる分だけ余白を取る
+        view.textContainerInset = UIEdgeInsets(
+            top: 2, left: 0, bottom: 2, right: 0)
+        view.dataDetectorTypes = []
+        // 既定の下線付き青で上書きされないよう明示する
+        view.linkTextAttributes = [
+            .foregroundColor: UIColor(YTColor.blue),
+        ]
+        view.delegate = context.coordinator
+        context.coordinator.textView = view
+        return view
+    }
+
+    func updateUIView(
+        _ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.refresh(uiView)
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: UITextView,
+        context: Context) -> CGSize? {
+        guard let width = proposal.width,
+              width > 0 else { return nil }
+        return context.coordinator.fittedSize(
+            uiView, width: width)
+    }
+
+    final class Coordinator: NSObject,
+        UITextViewDelegate {
+        var parent: DescriptionChipTextView
+        weak var textView: UITextView?
+        /// 構築済み本文のキー（本文・メンション・
+        /// アイコン取得状況・文字サイズ・外観）。
+        /// 同じなら再構築しない（長文の再走査回避）
+        private var contentKey: String?
+        private var iconImages: [String: UIImage] = [:]
+        private var iconInFlight: Set<String> = []
+        private var fittedCache:
+            (key: String, width: CGFloat,
+             height: CGFloat)?
+
+        init(parent: DescriptionChipTextView) {
+            self.parent = parent
+        }
+
+        func refresh(_ uiView: UITextView) {
+            preloadCachedIcons()
+            let key = makeContentKey(uiView)
+            guard key != contentKey else { return }
+            contentKey = key
+            fittedCache = nil
+            let selection = uiView.selectedRange
+            uiView.attributedText = buildAttributedText()
+            // アイコン差し替え等で再構築しても
+            // 選択範囲はできるだけ保つ
+            let length = uiView.attributedText.length
+            if selection.location <= length {
+                uiView.selectedRange = NSRange(
+                    location: selection.location,
+                    length: min(
+                        selection.length,
+                        length - selection.location))
+            }
+            requestIcons()
+        }
+
+        func fittedSize(
+            _ uiView: UITextView,
+            width: CGFloat) -> CGSize {
+            if let fittedCache,
+               fittedCache.key == contentKey,
+               abs(fittedCache.width - width) < 0.5 {
+                return CGSize(
+                    width: width,
+                    height: fittedCache.height)
+            }
+            let size = uiView.sizeThatFits(CGSize(
+                width: width,
+                height: .greatestFiniteMagnitude))
+            let height = ceil(size.height)
+            if let contentKey {
+                fittedCache = (contentKey, width, height)
+            }
+            return CGSize(width: width, height: height)
+        }
+
+        private func makeContentKey(
+            _ uiView: UITextView) -> String {
+            let icons = parent.mentions.compactMap {
+                mention -> String? in
+                guard let iconURL = mention.iconURL
+                else { return nil }
+                let key = iconURL.absoluteString
+                return key
+                    + (iconImages[key] != nil
+                       ? ":img" : ":txt")
+            }.joined(separator: ",")
+            let mentionsKey = parent.mentions.map {
+                "\($0.location):\($0.channelID)"
+                    + ":\($0.externalURL ?? "")"
+            }.joined(separator: ",")
+            let style = uiView.traitCollection
+                .userInterfaceStyle.rawValue
+            let category = uiView.traitCollection
+                .preferredContentSizeCategory.rawValue
+            let theme = UserDefaults.standard.string(
+                forKey: Settings.themeModeKey) ?? ""
+            return parent.text + "\u{1}" + mentionsKey
+                + "\u{1}" + icons
+                + "\u{1}\(style):\(category):\(theme)"
+                + ":\(parent.iconRevision)"
+        }
+
+        private func buildAttributedText()
+            -> NSAttributedString {
+            let baseFont = UIFont.preferredFont(
+                forTextStyle: .footnote)
+            let chipFont = UIFont.systemFont(
+                ofSize: baseFont.pointSize,
+                weight: .semibold)
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 2
+            let baseAttributes:
+                [NSAttributedString.Key: Any] = [
+                    .font: baseFont,
+                    .foregroundColor:
+                        UIColor(YTColor.primaryText),
+                    .paragraphStyle: paragraph,
+                ]
+            let result = NSMutableAttributedString()
+            let ns = parent.text as NSString
+            let links = LinkedTextView.linkRanges(
+                parent.text, mentions: parent.mentions)
+            var cursor = 0
+            for link in links {
+                if link.range.location > cursor {
+                    result.append(NSAttributedString(
+                        string: ns.substring(with: NSRange(
+                            location: cursor,
+                            length: link.range.location
+                                - cursor)),
+                        attributes: baseAttributes))
+                }
+                let original = ns.substring(
+                    with: link.range)
+                if let mention = link.mention,
+                   mention.externalURL != nil {
+                    result.append(chipString(
+                        label: original
+                            .trimmingCharacters(
+                                in:
+                                .whitespacesAndNewlines),
+                        url: link.url,
+                        iconURL: mention.iconURL,
+                        font: chipFont,
+                        paragraph: paragraph))
+                } else {
+                    var attributes = baseAttributes
+                    attributes[.link] = link.url
+                    attributes[.foregroundColor] =
+                        UIColor(YTColor.blue)
+                    result.append(NSAttributedString(
+                        string: original,
+                        attributes: attributes))
+                }
+                cursor = link.range.location
+                    + link.range.length
+            }
+            if cursor < ns.length {
+                result.append(NSAttributedString(
+                    string: ns.substring(from: cursor),
+                    attributes: baseAttributes))
+            }
+            return result
+        }
+
+        /// 外部リンク1件分のチップ文字列。
+        /// 前後の空白がピルの横余白になる
+        private func chipString(
+            label: String, url: URL, iconURL: URL?,
+            font: UIFont,
+            paragraph: NSParagraphStyle
+        ) -> NSAttributedString {
+            let attributes:
+                [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor:
+                        UIColor(YTColor.primaryText),
+                    .paragraphStyle: paragraph,
+                    .ytChipBackground:
+                        UIColor(YTColor.surface),
+                    // リンク色に上書きされないよう、
+                    // .linkでなくタグでタップを受ける
+                    .textItemTag: url.absoluteString,
+                ]
+            let chip = NSMutableAttributedString(
+                string: " ", attributes: attributes)
+            if let iconURL,
+               let image =
+                   iconImages[iconURL.absoluteString] {
+                let attachment =
+                    DescriptionChipIconAttachment()
+                attachment.image = image
+                attachment.url = url
+                let side = font.pointSize
+                attachment.bounds = CGRect(
+                    x: 0, y: -2,
+                    width: side, height: side)
+                let icon = NSMutableAttributedString(
+                    attachment: attachment)
+                icon.addAttributes(
+                    attributes,
+                    range: NSRange(
+                        location: 0,
+                        length: icon.length))
+                chip.append(icon)
+            } else {
+                chip.append(NSAttributedString(
+                    string: LinkedTextView
+                        .platformIcon(for: url),
+                    attributes: attributes))
+            }
+            chip.append(NSAttributedString(
+                string: " " + label + " ",
+                attributes: attributes))
+            return chip
+        }
+
+        /// キャッシュ済みアイコンは構築前に読み込み、
+        /// 初回から画像で出す
+        private func preloadCachedIcons() {
+            for mention in parent.mentions {
+                guard let iconURL = mention.iconURL
+                else { continue }
+                let key = iconURL.absoluteString
+                guard iconImages[key] == nil,
+                      let cached = ImageCache.shared
+                          .cached(
+                              iconURL,
+                              maxPixelSize: 48)
+                else { continue }
+                iconImages[key] = cached
+            }
+        }
+
+        /// アイコン画像の取得。取れたら親へ知らせて
+        /// 再構築・再レイアウトさせる。失敗時は
+        /// 文字アイコンのまま（再試行はしない）
+        private func requestIcons() {
+            for mention in parent.mentions {
+                guard let iconURL = mention.iconURL
+                else { continue }
+                let key = iconURL.absoluteString
+                guard iconImages[key] == nil,
+                      !iconInFlight.contains(key)
+                else { continue }
+                iconInFlight.insert(key)
+                Task { @MainActor [weak self] in
+                    let fetched = await ImageCache.shared
+                        .image(
+                            for: iconURL,
+                            maxPixelSize: 48)
+                    guard let self else { return }
+                    self.iconInFlight.remove(key)
+                    guard let fetched else { return }
+                    self.iconImages[key] = fetched
+                    self.parent.onIconsLoaded?()
+                }
+            }
+        }
+
+        // MARK: リンクタップ
+
+        func textView(
+            _ textView: UITextView,
+            primaryActionFor textItem: UITextItem,
+            defaultAction: UIAction) -> UIAction? {
+            switch textItem.content {
+            case .link(let url):
+                if url.scheme == "ytlite-seek",
+                   let seconds =
+                       Double(url.host ?? "") {
+                    return UIAction { [weak self] _ in
+                        self?.parent.onSeek?(seconds)
+                    }
+                }
+                if url.scheme == "ytlite-channel" {
+                    let channelID = String(
+                        url.path.dropFirst())
+                    guard !channelID.isEmpty else {
+                        return nil
+                    }
+                    return UIAction { [weak self] _ in
+                        self?.parent
+                            .onChannelTap?(channelID)
+                    }
+                }
+                return defaultAction
+            case .tag(let tag):
+                guard let url = URL(string: tag)
+                else { return nil }
+                return UIAction { [weak self] _ in
+                    self?.parent.onOpenExternal?(url)
+                }
+            case .textAttachment(let attachment):
+                guard let chip = attachment
+                        as? DescriptionChipIconAttachment,
+                      let url = chip.url
+                else { return defaultAction }
+                return UIAction { [weak self] _ in
+                    self?.parent.onOpenExternal?(url)
+                }
+            @unknown default:
+                return defaultAction
+            }
+        }
     }
 }
 
@@ -1775,7 +2344,7 @@ struct CommentRowView: View {
                     }
                     .font(.caption2)
                     .foregroundColor(YTColor.secondaryText)
-                    .padding(.top, 2)
+                    .padding(.top, 5)
                 }
                 if showReplies {
                     if loadingReplies && replies.isEmpty {
@@ -2260,7 +2829,7 @@ struct CommentsSheetView: View {
 
             ScrollViewReader { scrollProxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     Color.clear.frame(height: 1)
                         .id("commentsTop")
                     ForEach(Array(displayedPostedTexts.enumerated()), id: \.offset) { _, text in

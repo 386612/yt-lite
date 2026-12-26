@@ -891,7 +891,11 @@ enum Settings {
 // ローカライズ済みで返すため、*Text 項目を優先して表示する。
 // 数値項目は取れた場合のフォールバック用。
 
-/// 概要欄のチャンネルメンション（@名前）。
+/// 概要欄のリンク区間（チャンネルメンションと
+/// X等の外部リンク）。channelIDはUC…のほか
+/// @handleの場合があり、外部リンクでは空で
+/// externalURLが入る。iconURLは応答に
+/// プラットフォームアイコン画像が含まれる場合のみ。
 /// locationは概要欄平文内のUTF-16位置の目安
 /// （応答の索引単位が違う場合に備え、表示側で
 /// 文字列照合して位置を合わせ直す）
@@ -899,6 +903,8 @@ struct DescriptionMention: Hashable, Codable {
     var text: String
     var channelID: String
     var location: Int
+    var externalURL: String? = nil
+    var iconURL: URL? = nil
 }
 
 struct VideoItem: Identifiable, Hashable, Codable {
