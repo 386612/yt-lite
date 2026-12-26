@@ -1255,6 +1255,59 @@ enum ITParse {
         return nil
     }
 
+    /// 本文runsを断片へ。カスタム絵文字runはtextが
+    /// プレースホルダ（□等）で、そのまま出すと豆腐に
+    /// なるため、emoji.imageのURLとショートカット
+    /// 表記に置き換える（チャット・コメント共通）。
+    /// runsが無ければ空（平文はtext()側で取る）
+    static func emojiSegments(
+        _ node: Any?) -> [EmojiTextSegment] {
+        guard let runs = dict(node)?["runs"] as? [Any]
+        else { return [] }
+        var segments: [EmojiTextSegment] = []
+        for run in runs {
+            guard let run = dict(run) else { continue }
+            if let emoji = dict(run["emoji"]) {
+                let shortcut = array(emoji["shortcuts"])
+                    .compactMap { string($0) }.first ?? ""
+                segments.append(.init(
+                    text: shortcut,
+                    emojiURL: emojiImageURL(emoji)))
+            } else if let text = string(run["text"]),
+                      !text.isEmpty {
+                segments.append(.init(text: text))
+            }
+        }
+        return segments
+    }
+
+    /// 絵文字画像URL。表示は16pt程度なので、
+    /// 幅48以上の最小候補（無ければ最大）を選ぶ
+    private static func emojiImageURL(
+        _ emoji: [String: Any]) -> URL? {
+        let thumbnails = array(
+            dict(emoji["image"])?["thumbnails"])
+            .compactMap { dict($0) }
+        var best: [String: Any]?
+        var largest: [String: Any]?
+        for candidate in thumbnails {
+            let width = (candidate["width"] as? Int) ?? 0
+            if width >= 48,
+               best == nil
+                || width < ((best?["width"] as? Int) ?? Int.max) {
+                best = candidate
+            }
+            if largest == nil
+                || width > ((largest?["width"] as? Int) ?? -1) {
+                largest = candidate
+            }
+        }
+        guard var urlText = string(
+            (best ?? largest)?["url"]) else { return nil }
+        if urlText.hasPrefix("//") { urlText = "https:" + urlText }
+        return URL(string: urlText)
+    }
+
     /// サブツリーから指定キーの最初の値を探す
     static func findValue(in node: Any?, key: String) -> Any? {
         if let d = dict(node) {
@@ -2430,11 +2483,17 @@ enum ITParse {
 
     private static func parseCommentRenderer(_ r: JDict) -> CommentItem? {
         guard let id = string(r["commentId"]), !id.isEmpty else { return nil }
+        let segments = emojiSegments(r["contentText"])
         return CommentItem(
             id: id,
             authorName: text(r["authorText"]) ?? "",
             authorAvatarURL: imageURL(r["authorThumbnail"]),
-            text: text(r["contentText"]) ?? "",
+            // 平文は絵文字をショートカット表記に
+            // （翻訳・弾幕で豆腐にしない）
+            text: segments.isEmpty
+                ? (text(r["contentText"]) ?? "")
+                : segments.map(\.text).joined(),
+            segments: segments,
             likeCountText: text(r["voteCount"]),
             publishedText: text(r["publishedTimeText"]),
             // MWEB形式は件数が数値で入る（viewRepliesの
@@ -2456,11 +2515,17 @@ enum ITParse {
         let author = dict(payload["author"])
         let toolbar = dict(payload["toolbar"])
         let avatarText = string(author?["avatarThumbnailUrl"])
+        // contentがruns形式なら絵文字断片も取る。
+        // 平文形式（:shortcut:入り文字列）はそのまま
+        let segments = emojiSegments(properties?["content"])
         return CommentItem(
             id: id,
             authorName: string(author?["displayName"]) ?? "",
             authorAvatarURL: avatarText.flatMap { URL(string: $0) },
-            text: text(properties?["content"]) ?? "",
+            text: segments.isEmpty
+                ? (text(properties?["content"]) ?? "")
+                : segments.map(\.text).joined(),
+            segments: segments,
             likeCountText: string(toolbar?["likeCountNotliked"]),
             publishedText: string(properties?["publishedTime"]),
             replyCount: 0,
@@ -3930,7 +3995,10 @@ extension InnerTubeData {
         }
         var id: String
         var author: String
+        /// 平文（絵文字はショートカット表記）。
+        /// ダンマク・空判定用
         var text: String
+        var segments: [EmojiTextSegment] = []
         var avatarURL: URL?
         /// authorBadgesのOWNER判定（投稿主）
         var isOwner: Bool = false
@@ -3973,10 +4041,14 @@ extension InnerTubeData {
         func color(_ key: String) -> UInt32? {
             (r[key] as? NSNumber)?.uint32Value
         }
+        let segments = ITParse.emojiSegments(r["message"])
         return LiveChatMessage(
             id: ITParse.string(r["id"]) ?? UUID().uuidString,
             author: ITParse.text(r["authorName"]) ?? "",
-            text: ITParse.text(r["message"]) ?? "",
+            text: segments.isEmpty
+                ? (ITParse.text(r["message"]) ?? "")
+                : segments.map(\.text).joined(),
+            segments: segments,
             avatarURL: ITParse.imageURL(r["authorPhoto"]),
             isOwner: isOwner,
             isModerator: isModerator,

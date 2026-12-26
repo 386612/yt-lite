@@ -964,11 +964,24 @@ struct ChannelItem: Identifiable, Hashable {
     var customURL: String? = nil
 }
 
+/// 本文の断片。通常テキストか、カスタム絵文字
+/// （emojiURL有り。textは画像未取得時の
+/// フォールバック表示用ショートカット表記）。
+/// ライブチャットとコメントで共通
+struct EmojiTextSegment: Hashable {
+    var text: String
+    var emojiURL: URL? = nil
+}
+
 struct CommentItem: Identifiable, Hashable {
     var id: String
     var authorName: String
     var authorAvatarURL: URL? = nil
+    /// 平文（絵文字はショートカット表記）。
+    /// 翻訳・弾幕・判定用
     var text: String
+    /// 絵文字画像付き表示用の断片（無ければ空）
+    var segments: [EmojiTextSegment] = []
     var likeCount: Int64? = nil
     var likeCountText: String? = nil
     var publishedAt: Date? = nil

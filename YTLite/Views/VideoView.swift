@@ -1443,13 +1443,18 @@ struct LinkedTextView: View {
             })
     }
 
-    @MainActor private var attributed: AttributedString {
-        if let cached = Self.attributedCache[text] { return cached }
+    private var attributed: AttributedString {
+        Self.attributed(text)
+    }
+
+    @MainActor static func attributed(
+        _ text: String) -> AttributedString {
+        if let cached = attributedCache[text] { return cached }
         var result = AttributedString()
         let ns = text as NSString
         // URLを先に拾い、その範囲内のタイムスタンプは対象外にする
         var links: [(range: NSRange, url: URL)] = []
-        if let regex = Self.urlRegex {
+        if let regex = urlRegex {
             for match in regex.matches(
                 in: text, range: NSRange(location: 0, length: ns.length)) {
                 var raw = ns.substring(with: match.range)
@@ -1466,7 +1471,7 @@ struct LinkedTextView: View {
                 }
             }
         }
-        if let regex = Self.timeRegex {
+        if let regex = timeRegex {
             for match in regex.matches(
                 in: text, range: NSRange(location: 0, length: ns.length)) {
                 if links.contains(where: {
@@ -1499,10 +1504,10 @@ struct LinkedTextView: View {
         if cursor < ns.length {
             result += AttributedString(ns.substring(from: cursor))
         }
-        if Self.attributedCache.count > 800 {
-            Self.attributedCache.removeAll()
+        if attributedCache.count > 800 {
+            attributedCache.removeAll()
         }
-        Self.attributedCache[text] = result
+        attributedCache[text] = result
         return result
     }
 }
@@ -1576,13 +1581,22 @@ struct CommentRowView: View {
                     }
                 }
                 if preview {
-                    Text(comment.text)
+                    EmojiTextView(segments: comment.segments,
+                                  text: comment.text)
                         .font(.subheadline)
                         .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(2)
-                } else {
+                } else if showTranslated, translatedText != nil {
+                    // 翻訳表示時は訳文をそのまま出す
                     LinkedTextView(text: displayText, onSeek: onSeek)
+                        .font(.subheadline)
+                        .lineSpacing(2)
+                        .foregroundColor(YTColor.primaryText)
+                } else {
+                    EmojiTextView(segments: comment.segments,
+                                  text: comment.text,
+                                  linkify: true, onSeek: onSeek)
                         .font(.subheadline)
                         .lineSpacing(2)
                         .foregroundColor(YTColor.primaryText)
@@ -2634,6 +2648,101 @@ struct SaveToPlaylistSheet: View {
 /// コメントと同じパネルで開き、ヘッダー左の表示モード
 /// （トップチャット／すべてのチャット）切替と右の×（閉じる）
 /// を持つ。横全画面では右側パネルとして同じものを出す
+/// 絵文字断片付き本文（チャット・コメント共通）。
+/// カスタム絵文字はImageCacheで取得した画像をTextへ
+/// 埋め込む。未取得の間はショートカット表記で出し、
+/// 取得できたら差し替える。linkify時は通常テキスト
+/// 断片にURL／タイムスタンプのリンク化も効く
+private struct EmojiTextView: View {
+    let segments: [EmojiTextSegment]
+    /// 断片が無い時の平文
+    let text: String
+    var linkify: Bool = false
+    var onSeek: ((Double) -> Void)? = nil
+    @State private var revision = 0
+
+    /// 16ptへ縮小済み絵文字のキャッシュ（行の再描画で
+    /// 縮小を繰り返さないため）
+    private static let resizedCache =
+        NSCache<NSString, UIImage>()
+
+    private var emojiURLs: [URL] {
+        segments.compactMap(\.emojiURL)
+    }
+
+    var body: some View {
+        let _ = revision
+        return composedText
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "ytlite-seek",
+                   let seconds = Double(url.host ?? "") {
+                    onSeek?(seconds)
+                    return .handled
+                }
+                return .systemAction
+            })
+            .task(id: emojiURLs) {
+                for url in emojiURLs
+                where Self.emojiImage(url) == nil {
+                    _ = await ImageCache.shared.image(
+                        for: url, maxPixelSize: 48)
+                    if Self.emojiImage(url) != nil {
+                        revision += 1
+                    }
+                }
+            }
+    }
+
+    private var composedText: Text {
+        var result = Text(verbatim: "")
+        if segments.isEmpty {
+            return linkify
+                ? Text(LinkedTextView.attributed(text))
+                : Text(verbatim: text)
+        }
+        for segment in segments {
+            if let url = segment.emojiURL,
+               let image = Self.emojiImage(url) {
+                result = result + Text(Image(uiImage: image))
+                    .baselineOffset(-3)
+            } else if linkify {
+                result = result
+                    + Text(LinkedTextView.attributed(segment.text))
+            } else {
+                result = result + Text(verbatim: segment.text)
+            }
+        }
+        return result
+    }
+
+    /// 縮小済み絵文字（キャッシュ命中時のみ同期で返す）
+    private static func emojiImage(_ url: URL) -> UIImage? {
+        let key = url.absoluteString as NSString
+        if let hit = resizedCache.object(forKey: key) {
+            return hit
+        }
+        guard let image = ImageCache.shared.cached(
+            url, maxPixelSize: 48) else { return nil }
+        let side: CGFloat = 16
+        let format = UIGraphicsImageRendererFormat.default()
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(
+            size: CGSize(width: side, height: side),
+            format: format)
+        let resized = renderer.image { _ in
+            let scale = min(side / max(image.size.width, 1),
+                            side / max(image.size.height, 1))
+            let width = image.size.width * scale
+            let height = image.size.height * scale
+            image.draw(in: CGRect(
+                x: (side - width) / 2, y: (side - height) / 2,
+                width: width, height: height))
+        }.withRenderingMode(.alwaysOriginal)
+        resizedCache.setObject(resized, forKey: key)
+        return resized
+    }
+}
+
 struct LiveChatView: View {
     let initialContinuation: String
     var topContinuation: String? = nil
@@ -3292,8 +3401,11 @@ struct LiveChatView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(argbColor(paid.headerBackground)
                             ?? Color(red: 0, green: 0.6, blue: 0.8))
-                if !message.text.isEmpty {
-                    Text(message.text)
+                if !message.segments.isEmpty
+                    || !message.text.isEmpty {
+                    EmojiTextView(
+                        segments: message.segments,
+                        text: message.text)
                         .font(.footnote)
                         .foregroundColor(argbColor(paid.bodyText)
                                          ?? .white)
@@ -3313,7 +3425,9 @@ struct LiveChatView: View {
                            initial: message.author)
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     authorName(message)
-                    Text(message.text)
+                    EmojiTextView(
+                        segments: message.segments,
+                        text: message.text)
                         .font(.footnote)
                         .foregroundColor(YTColor.primaryText)
                 }

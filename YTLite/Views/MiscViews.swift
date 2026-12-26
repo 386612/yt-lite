@@ -2994,13 +2994,16 @@ struct SettingsSheetView: View {
                         .font(.caption)
                         .foregroundColor(.gray)
                 } else {
-                    ForEach(Array(history.enumerated()),
-                            id: \.offset) { _, line in
-                        Text(verbatim: line)
-                            .font(.caption2.monospaced())
-                            .foregroundColor(.gray)
-                            .textSelection(.enabled)
-                    }
+                    Text(verbatim: history
+                        .joined(separator: "\n"))
+                        .font(.system(size: 10,
+                                      design: .monospaced))
+                        .lineSpacing(1)
+                        .foregroundColor(.gray)
+                        .textSelection(.enabled)
+                        .listRowInsets(EdgeInsets(
+                            top: 6, leading: 12,
+                            bottom: 6, trailing: 12))
                 }
             }
         }
