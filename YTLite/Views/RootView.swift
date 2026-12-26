@@ -35,6 +35,13 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    /// Music⇔YTLite切替アニメーション（設定→表示→フィードと起動）
+    @AppStorage(Settings.modeSwitchAnimationKey)
+    private var modeSwitchAnimation = "fade"
+    /// 切替アニメーションの進行度（0→1）と方向
+    /// （Musicへ=+1、YTLiteへ=-1）
+    @State private var modeSwitchPhase: CGFloat = 1
+    @State private var modeSwitchDirection: CGFloat = 1
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -607,6 +614,10 @@ struct RootView: View {
                 }
             }
             .tint(musicMode ? Color.white : YTColor.primaryText)
+            .modifier(ModeSwitchModifier(
+                phase: modeSwitchPhase,
+                style: modeSwitchAnimation,
+                direction: modeSwitchDirection))
             // TabViewは作り直さない。識別子を変えて作り直すと、
             // 前回のタブに結び付いた画面（UIViewController）が
             // SwiftUIに再利用され、新しいUITabへ結び付け直されて
@@ -817,6 +828,23 @@ struct RootView: View {
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
             openMusicForShortcutIfNeeded()
+        }
+        .onChange(of: musicMode) { _, toMusic in
+            modeSwitchDirection = toMusic ? 1 : -1
+            guard modeSwitchAnimation != "none" else {
+                modeSwitchPhase = 1
+                return
+            }
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) { modeSwitchPhase = 0 }
+            DispatchQueue.main.async {
+                withAnimation(.easeOut(
+                    duration: modeSwitchAnimation == "circle"
+                        ? 0.45 : 0.35)) {
+                    modeSwitchPhase = 1
+                }
+            }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIDevice.orientationDidChangeNotification)) { _ in
@@ -1483,4 +1511,43 @@ private struct OfficialTabBarView: View {
         }
     }
 
+}
+
+/// Music⇔YTLite切替アニメーション。切替先の画面が
+/// フェード＋少し拡大／横スライド／ロゴ位置からの
+/// 円形リビールのいずれかで現れる（設定で選択）。
+/// タブ中身は.hiddenで即時差し替えのため、旧画面との
+/// クロスフェードではなく新画面の出現アニメーション
+private struct ModeSwitchModifier: ViewModifier {
+    var phase: CGFloat
+    var style: String
+    var direction: CGFloat
+
+    func body(content: Content) -> some View {
+        switch style {
+        case "slide":
+            content
+                .offset(x: (1 - phase) * 48 * direction)
+                .opacity(0.3 + 0.7 * phase)
+        case "circle":
+            content
+                .mask {
+                    GeometryReader { geo in
+                        let diameter = max(phase, 0.001)
+                            * hypot(geo.size.width,
+                                    geo.size.height) * 2
+                        Circle()
+                            .frame(width: diameter,
+                                   height: diameter)
+                            .position(x: 56, y: 70)
+                    }
+                }
+        case "none":
+            content
+        default:
+            content
+                .scaleEffect(0.98 + 0.02 * phase)
+                .opacity(phase)
+        }
+    }
 }

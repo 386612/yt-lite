@@ -624,6 +624,10 @@ enum Settings {
     /// 起動時に開く画面（"ytlite" / "music"、デフォルトYTLite）
     static let startScreenKey = "ytlite.startScreen"
 
+    /// Music⇔YTLite切替アニメーション
+    /// （"fade" / "slide" / "circle" / "none"、デフォルトfade）
+    static let modeSwitchAnimationKey = "ytlite.modeSwitchAnimation"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"
@@ -719,6 +723,10 @@ enum Settings {
     /// デフォルト日本語）。設定→表示で変更できる
     static let commentTranslationLanguageKey =
         "ytlite.commentTranslationLanguage"
+
+    /// コメントを画面表示時に事前翻訳するか（デフォルトON）。
+    /// 設定→表示→言語「事前に翻訳」
+    static let commentPretranslateKey = "ytlite.commentPretranslate"
 
     /// 選択可能なコメント翻訳言語（未保存・未知の値は日本語）
     static let commentTranslationLanguages = [

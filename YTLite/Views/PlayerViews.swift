@@ -89,6 +89,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 上に重ねてから動画ページを取り除くことで、差し替え瞬間の
     /// 黒点滅・位置の跳びを無くす
     @Published private(set) var miniRevealed = false
+    /// 縮小の後半（300ms）でミニ側映像レイヤーを先に戻すフラグ。
+    /// 着地と同時に挿入すると初回フレーム待ちで黒く点滅する
+    /// ことがあったため、表示前に温めておく
+    @Published private(set) var miniLayerWarmed = false
     /// ミニプレーヤーの消去フェード中か。閉じる時にいきなり
     /// 消えず、薄れてから取り除く（RootViewがopacityに使う）
     @Published private(set) var miniClosing = false
@@ -432,6 +436,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        miniLayerWarmed = false
         cancelExpandDeferral()
         if fromMini, !wasPresented {
             // ミニプレーヤーの実位置・実サイズに重なった姿（進行度1）で
@@ -541,6 +546,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        miniLayerWarmed = false
         cancelExpandDeferral()
         pageDragProgress = 0
         isMusicTrack = false
@@ -575,6 +581,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         cancelExpandDeferral()
         isMinimizing = true
         miniRevealed = false
+        miniLayerWarmed = false
         openSourceFrame = nil
         openProgress = 1
         // 初速度2.5のspringで動き始めのもたつきを無くす
@@ -600,8 +607,11 @@ final class PlaybackSession: NSObject, ObservableObject,
             // 1〜2pt以下になる440msまで待ってから重ねる
             // 遷移0.5秒に合わせて500msで重ねる（タッチ解除は
             // +80msの0.58秒。700msのままだと着地後も触れなかった）
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 300_000_000)
             guard let self, !Task.isCancelled, self.isMinimizing else { return }
+            self.miniLayerWarmed = true
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled, self.isMinimizing else { return }
             var revealTransaction = Transaction()
             revealTransaction.animation = nil
             withTransaction(revealTransaction) {
@@ -641,6 +651,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
+        miniLayerWarmed = false
         cancelExpandDeferral()
         // ミニプレーヤー表示中はフェードアウトしてから取り除く。
         // currentVideoを即nilにすると階層から外れて
@@ -2570,7 +2581,7 @@ struct PlayerView: View {
             safeBottom: windowSafeInsets.bottom,
             showMiniButtons: !isFullscreenMode
                 && session.isMinimizing && !session.miniRevealed,
-            isPlaying: controller.isPlaying))
+            isPlaying: controller.isPlaybackActive))
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
         // responseが長いと拡大が指から遅れて硬く感じる
         .animation(.interactiveSpring(response: 0.07,
@@ -2782,7 +2793,7 @@ struct PlayerView: View {
             // 終了後は関連動画カードは出さず、この中央ボタンが
             // 「もう一度見る」の記号になって残るだけにする
             // （コントロール非表示中でも記号だけは出す）
-            CenterPlayButton(isPlaying: controller.isPlaying,
+            CenterPlayButton(isPlaying: controller.isPlaybackActive,
                              isEnded: controller.ended, size: 48) {
                 controller.togglePlayPause()
                 scheduleControlsHide()
@@ -2966,7 +2977,7 @@ struct PlayerView: View {
                     Color.black.opacity(0.3)
                         .opacity(fullscreenControlsOpacity)
                         .allowsHitTesting(false)
-                    CenterPlayButton(isPlaying: controller.isPlaying,
+                    CenterPlayButton(isPlaying: controller.isPlaybackActive,
                                      isEnded: controller.ended, size: 56) {
                         controller.togglePlayPause()
                         scheduleControlsHide()
@@ -3394,7 +3405,8 @@ struct MiniPlayerView: View {
                             // 着地直前に戻し、下敷きサムネイルで初回
                             // フレーム待ちの黒点滅を繋ぐ
                             if session.presentedVideo == nil
-                                || session.miniRevealed {
+                                || session.miniRevealed
+                                || session.miniLayerWarmed {
                                 PlayerLayerView(
                                     player: controller.player,
                                     reducedRenderScale: true) { layer in
@@ -3410,7 +3422,7 @@ struct MiniPlayerView: View {
 
                     HStack {
                         Button { controller.togglePlayPause() } label: {
-                            Image(systemName: controller.isPlaying
+                            Image(systemName: controller.isPlaybackActive
                                   ? "pause.fill" : "play.fill")
                                 .font(.footnote)
                                 .foregroundColor(.white)

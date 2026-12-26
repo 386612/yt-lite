@@ -1464,6 +1464,8 @@ struct CommentRowView: View {
     /// 出し分けも追随させるため購読する
     @AppStorage(Settings.commentTranslationLanguageKey)
     private var translationLanguage = "ja"
+    @AppStorage(Settings.commentPretranslateKey)
+    private var pretranslate = true
     private let api = InnerTubeData()
 
     /// 表示中の本文（翻訳表示中は選択言語の訳に置き換わる）
@@ -1608,6 +1610,19 @@ struct CommentRowView: View {
         .onChange(of: translationLanguage) { _, _ in
             showTranslated = false
         }
+        // 事前に翻訳：行が画面に出た時点で訳をキャッシュへ
+        // 入れておき、「翻訳」を押した時に即時表示する
+        .onAppear {
+            guard pretranslate, !preview,
+                  CommentTranslator.isForeign(
+                    id: comment.id, text: comment.text,
+                    targetLanguage: translationLanguage) else { return }
+            Task {
+                _ = await CommentTranslator.translate(
+                    id: comment.id, text: comment.text,
+                    targetLanguage: translationLanguage)
+            }
+        }
     }
 
     private var replyCountLabel: String? {
@@ -1676,6 +1691,7 @@ struct CommentRowView: View {
 enum CommentTranslator {
     private static var foreignCache: [String: Bool] = [:]
     private static var translationCache: [String: String] = [:]
+    private static var inFlight: [String: Task<String?, Never>] = [:]
 
     /// 未知の言語コードは日本語に落とす
     private static func normalized(_ targetLanguage: String) -> String {
@@ -1750,6 +1766,20 @@ enum CommentTranslator {
         let target = normalized(targetLanguage)
         let key = "\(target)|\(id)"
         if let cached = translationCache[key] { return cached }
+        if let running = inFlight[key] { return await running.value }
+        let task = Task<String?, Never> {
+            await fetchTranslation(id: id, text: text,
+                                   target: target, key: key)
+        }
+        inFlight[key] = task
+        let result = await task.value
+        inFlight[key] = nil
+        return result
+    }
+
+    private static func fetchTranslation(
+        id: String, text: String, target: String,
+        key: String) async -> String? {
         var request = AppNetwork.request(
             url: URL(string: "https://translate.googleapis.com/translate_a/single")!)
         request.httpMethod = "POST"

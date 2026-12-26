@@ -2553,6 +2553,8 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.logoTextKey) private var logoText = ""
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
+    @AppStorage(Settings.modeSwitchAnimationKey)
+    private var modeSwitchAnimation = "fade"
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
     @AppStorage(Settings.musicArtworkAnimationKey)
@@ -2563,6 +2565,8 @@ struct SettingsSheetView: View {
     private var appLanguage = "ja"
     @AppStorage(Settings.commentTranslationLanguageKey)
     private var commentTranslationLanguage = "ja"
+    @AppStorage(Settings.commentPretranslateKey)
+    private var commentPretranslate = true
     @State private var dataSaver = Settings.dataSaverEnabled
     // アプリアイコン（"default" / "circle"。実状態はシステム側が持つ）
     @State private var appIcon =
@@ -3884,6 +3888,13 @@ struct SettingsSheetView: View {
                     Text("YTLite").tag("ytlite")
                     Text("Music").tag("music")
                 }
+                Picker(LK("切替アニメーション"),
+                       selection: $modeSwitchAnimation) {
+                    Text(verbatim: L("フェード")).tag("fade")
+                    Text(verbatim: L("スライド")).tag("slide")
+                    Text(verbatim: L("円形")).tag("circle")
+                    Text(verbatim: L("なし")).tag("none")
+                }
             }
             Section(LK("言語")) {
                 Picker(LK("言語"), selection: $appLanguage) {
@@ -3909,6 +3920,7 @@ struct SettingsSheetView: View {
                     Text(verbatim: L("ヒンディー語")).tag("hi")
                     Text(verbatim: L("アラビア語")).tag("ar")
                 }
+                Toggle(LK("事前に翻訳"), isOn: $commentPretranslate)
             }
             Section(LK("通信")) {
                 Toggle(LK("サムネ解像度を下げる"), isOn: $dataSaver)
