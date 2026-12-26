@@ -5776,7 +5776,10 @@ private struct MusicViewContent: View {
             player.load(
                 videoID: video.id, audioOnly: true,
                 expectedDuration: video.durationSeconds
-                    .map(Double.init) ?? 0)
+                    .map(Double.init) ?? 0,
+                musicCacheVideo: video,
+                musicCacheSourceBrowseID:
+                    currentQueueSourceBrowseID)
         }
     }
 
@@ -6940,6 +6943,46 @@ private final class PlayerBackgroundUIView: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    /// 非表示中に来た切替。表示された時にフェードを始める
+    /// （隠れたままアニメーションを終えると、タブを
+    /// 開いた時に即時切替に見えるため）
+    var pendingFade = false
+
+    var isEffectivelyVisible: Bool {
+        guard window != nil else { return false }
+        var view: UIView? = self
+        while let current = view {
+            if current.isHidden || current.alpha < 0.01 {
+                return false
+            }
+            view = current.superview
+        }
+        return true
+    }
+
+    func runFade() {
+        pendingFade = false
+        UIView.animate(
+            withDuration: 0.6, delay: 0,
+            options: [.curveEaseInOut, .allowUserInteraction,
+                      .beginFromCurrentState]) {
+            self.frontImageView.alpha = 1
+            self.backImageView.alpha = 0
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, pendingFade {
+            // 表示直後のレイアウト確定を待ってから始める
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingFade,
+                      self.isEffectivelyVisible else { return }
+                self.runFade()
+            }
+        }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         // ぼかしの端で透けないよう画像を少し大きく敷く
@@ -6976,9 +7019,19 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     func updateUIView(_ view: PlayerBackgroundUIView,
                       context: Context) {
         let coordinator = context.coordinator
-        guard coordinator.shownID != trackID else { return }
-        let isFirst = coordinator.shownID == nil
-            && Self.sharedShownID == nil
+        guard coordinator.shownID != trackID else {
+            // 非表示中に保留したフェードは、表示されて
+            // 更新が来た時点で始める
+            if view.pendingFade, view.isEffectivelyVisible {
+                DispatchQueue.main.async { [weak view] in
+                    guard let view, view.pendingFade,
+                          view.isEffectivelyVisible
+                    else { return }
+                    view.runFade()
+                }
+            }
+            return
+        }
         coordinator.shownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
@@ -6989,7 +7042,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         }
         if let image = ImageCache.shared.cached(
             url, maxPixelSize: 256, allowSmaller: true) {
-            apply(image, to: view, animated: !isFirst)
+            apply(image, to: view, animated: true)
             return
         }
         // 新曲の背景が届くまでは前曲の背景を出したまま待つ。
@@ -6999,7 +7052,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 for: url, maxPixelSize: 256),
                   coordinator.generation == generation
             else { return }
-            apply(image, to: view, animated: !isFirst)
+            apply(image, to: view, animated: true)
         }
     }
 
@@ -7044,23 +7097,28 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         }
         let previous = view.frontImageView.image
             ?? Self.sharedPreviousImage
-        guard animated, let previous,
-              previous !== image else {
+        guard animated, previous !== image else {
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
             view.backImageView.alpha = 0
             return
         }
         view.backImageView.image = previous
-        view.backImageView.alpha = 1
+        view.backImageView.alpha = previous == nil ? 0 : 1
         view.frontImageView.image = image
         view.frontImageView.alpha = 0
-        UIView.animate(
-            withDuration: 0.6, delay: 0,
-            options: [.curveEaseInOut, .allowUserInteraction,
-                      .beginFromCurrentState]) {
-            view.frontImageView.alpha = 1
-            view.backImageView.alpha = 0
+        if view.isEffectivelyVisible {
+            // SwiftUIの更新直後に始めるとalpha=0の描画と
+            // 合体して即時切替に見えることがあるため、
+            // 1サイクル置いてから始める
+            DispatchQueue.main.async { [weak view] in
+                guard let view,
+                      view.frontImageView.image === image
+                else { return }
+                view.runFade()
+            }
+        } else {
+            view.pendingFade = true
         }
     }
 }

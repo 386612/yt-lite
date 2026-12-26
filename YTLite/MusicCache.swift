@@ -3,6 +3,7 @@ import AVFoundation
 import ImageIO
 import Network
 import UIKit
+import UniformTypeIdentifiers
 
 /// Musicの曲キャッシュ。
 ///
@@ -101,6 +102,24 @@ final class MusicCacheStore: ObservableObject {
     /// 403で失敗した曲の再取得抑制期限。再生のたびに
     /// 取得を繰り返さない（手動追加は抑制を無視する）
     private var failureSuppression: [String: Date] = [:]
+    /// 再生取得の流用キャプチャ。曲IDごとに1件だけ持ち、
+    /// 確認（再生開始5秒後の予約、または手動追加）と
+    /// 全区間取得完了の両方が揃ったら登録する
+    private struct PlaybackCapture {
+        var video: VideoItem
+        var candidate: InnerTube.StreamCandidate
+        var sourceBrowseID: String?
+        var token: UUID
+        var generation: Int
+        var itemGeneration: Int
+        var writer: MusicCacheCaptureWriter
+        var confirmed = false
+        var manual = false
+        var complete = false
+        var registrationQueued = false
+        var manualWaiters: [CheckedContinuation<Bool, Never>] = []
+    }
+    private var playbackCaptures: [String: PlaybackCapture] = [:]
     /// 自動キャッシュ予約診断の直近履歴。Diagは直近1件
     /// 上書きのため、早期終了の理由が次の記録（予約成功
     /// 等）で潰れないよう、ここで直近分を束ねてから
@@ -738,6 +757,188 @@ final class MusicCacheStore: ObservableObject {
         .sorted()
     }
 
+    /// 再生開始時にキャプチャを始める。対象外ならnilを返し
+    /// 従来の直接取得になる。対象判定はcacheIfEligibleと
+    /// 同じだが、予約診断は5秒後の確認側で出すため
+    /// ここでは対象外の理由を記録しない。待ち行列上限と
+    /// 403抑制は、追加取得をしない流用では適用しない
+    func beginPlaybackCapture(
+        video: VideoItem,
+        candidate: InnerTube.StreamCandidate,
+        sourceBrowseID: String?) -> MusicCacheCaptureWriter? {
+        if let existing = playbackCaptures[video.id] {
+            return existing.writer
+        }
+        guard Settings.musicCacheEnabled,
+              !isCached(video.id),
+              candidate.audioOnlyFormat,
+              !downloadingIDs.contains(video.id),
+              autoCacheSkipReason(
+                  videoID: video.id,
+                  sourceBrowseID: sourceBrowseID) == nil
+        else { return nil }
+        if let total = candidate.contentLength
+            ?? candidate.estimatedBytes,
+           total > Settings.musicCacheLimitBytes {
+            return nil
+        }
+        let token = UUID()
+        let tempURL = directory.appendingPathComponent(
+            ".\(video.id).capture.partial")
+        let writer = MusicCacheCaptureWriter(
+            tempURL: tempURL,
+            totalBytes: candidate.contentLength,
+            limitBytes: Settings.musicCacheLimitBytes)
+        guard !writer.isFailed else {
+            writer.discard()
+            return nil
+        }
+        writer.onComplete = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.playbackCaptureDidComplete(
+                    videoID: video.id, token: token)
+            }
+        }
+        writer.onFailure = { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.playbackCaptureDidFail(
+                    videoID: video.id, token: token,
+                    status: status)
+            }
+        }
+        activeTokens[video.id] = token
+        downloadingIDs.insert(video.id)
+        playbackCaptures[video.id] = PlaybackCapture(
+            video: video, candidate: candidate,
+            sourceBrowseID: sourceBrowseID, token: token,
+            generation: generation,
+            itemGeneration: itemGenerations[video.id] ?? 0,
+            writer: writer)
+        recordCacheReserveDiagnostic(
+            "result=capture-started"
+                + " queued=\(downloadingIDs.count)")
+        return writer
+    }
+
+    /// スキップ・停止・候補落下でキャプチャを捨てる。
+    /// 確認済みで全区間取得済みの分は登録を続ける
+    func cancelPlaybackCapture(videoID: String) {
+        guard let capture = playbackCaptures[videoID] else {
+            return
+        }
+        if capture.confirmed, capture.complete {
+            return
+        }
+        playbackCaptures[videoID] = nil
+        capture.writer.discard()
+        if activeTokens[videoID] == capture.token {
+            activeTokens[videoID] = nil
+            downloadingIDs.remove(videoID)
+        }
+        recordCacheReserveDiagnostic(
+            "reason=capture-discarded"
+                + " confirmed=\(capture.confirmed)"
+                + " complete=\(capture.complete)")
+        for waiter in capture.manualWaiters {
+            waiter.resume(returning: false)
+        }
+    }
+
+    private func playbackCaptureDidComplete(
+        videoID: String, token: UUID) {
+        guard var capture = playbackCaptures[videoID],
+              capture.token == token else { return }
+        capture.complete = true
+        playbackCaptures[videoID] = capture
+        recordCacheReserveDiagnostic(
+            "result=capture-complete"
+                + " confirmed=\(capture.confirmed)")
+        if capture.confirmed {
+            enqueueCaptureRegistration(videoID: videoID)
+        }
+    }
+
+    private func playbackCaptureDidFail(
+        videoID: String, token: UUID, status: Int?) {
+        guard let capture = playbackCaptures[videoID],
+              capture.token == token else { return }
+        playbackCaptures[videoID] = nil
+        capture.writer.discard()
+        if activeTokens[videoID] == token {
+            activeTokens[videoID] = nil
+            downloadingIDs.remove(videoID)
+        }
+        if status == 403 {
+            failureSuppression[videoID] =
+                Date().addingTimeInterval(30 * 60)
+        }
+        recordCacheReserveDiagnostic(
+            "reason=capture-failed"
+                + " status=\(status.map(String.init) ?? "none")")
+        for waiter in capture.manualWaiters {
+            waiter.resume(returning: false)
+        }
+    }
+
+    /// 確認済み・完了済みキャプチャを直列キューで登録する。
+    /// 別途ダウンロードはせず、一時ファイルを最終名へ移して
+    /// 既存の検証・登録経路へ渡す
+    private func enqueueCaptureRegistration(videoID: String) {
+        guard var capture = playbackCaptures[videoID],
+              capture.confirmed, capture.complete,
+              !capture.registrationQueued else { return }
+        capture.registrationQueued = true
+        playbackCaptures[videoID] = capture
+        let previous = downloadChain
+        downloadChain = Task { [weak self] in
+            await previous?.value
+            guard let self,
+                  let current = self.playbackCaptures[videoID],
+                  current.token == capture.token else { return }
+            let fileName = "\(videoID).m4a"
+            let destination = self.directory
+                .appendingPathComponent(fileName)
+            current.writer.closeForRegistration()
+            try? FileManager.default.removeItem(at: destination)
+            var saved = false
+            do {
+                try FileManager.default.moveItem(
+                    at: current.writer.tempURL, to: destination)
+                saved = await self.registerFetchedFile(
+                    video: current.video,
+                    candidate: current.candidate,
+                    destination: destination,
+                    fileName: fileName,
+                    expectedDuration:
+                        current.candidate.expectedDuration
+                        ?? current.video.durationSeconds
+                            .map { Double($0) },
+                    token: current.token,
+                    generation: current.generation,
+                    itemGeneration: current.itemGeneration,
+                    autoSourceBrowseID: current.manual
+                        ? nil : (current.sourceBrowseID ?? ""))
+            } catch {
+                self.recordCacheReserveDiagnostic(
+                    "reason=capture-move-failed")
+                current.writer.discard()
+            }
+            let waiters = self.playbackCaptures[videoID]?
+                .manualWaiters ?? current.manualWaiters
+            if self.playbackCaptures[videoID]?.token
+                == current.token {
+                self.playbackCaptures[videoID] = nil
+            }
+            if self.activeTokens[videoID] == current.token {
+                self.activeTokens[videoID] = nil
+                self.downloadingIDs.remove(videoID)
+            }
+            for waiter in waiters {
+                waiter.resume(returning: saved)
+            }
+        }
+    }
+
     /// 再生中の曲がプレイリスト内なら、解決済みの音声URLで
     /// キャッシュ取得を予約する。音声のみ形式でない候補
     /// （HLS／映像一体）は保存しない（ライブ等）。
@@ -755,6 +956,7 @@ final class MusicCacheStore: ObservableObject {
         // （無言で終わると「なぜ保存されないか」が
         // 切り分けられないため。ID・タイトルは含めない）
         guard Settings.musicCacheEnabled else {
+            cancelPlaybackCapture(videoID: video.id)
             recordCacheReserveDiagnostic("reason=cache-off")
             return
         }
@@ -774,8 +976,25 @@ final class MusicCacheStore: ObservableObject {
             } else {
                 sourceKind = "none"
             }
+            cancelPlaybackCapture(videoID: video.id)
             recordCacheReserveDiagnostic(
                 "reason=\(skipReason) source=\(sourceKind)")
+            return
+        }
+        // 再生取得の流用キャプチャがあれば、別途
+        // ダウンロードせず確認だけして完了を待つ
+        if var capture = playbackCaptures[video.id] {
+            capture.confirmed = true
+            capture.sourceBrowseID = sourceBrowseID
+            capture.video = video
+            playbackCaptures[video.id] = capture
+            recordCacheReserveDiagnostic(
+                "result=capture-confirmed"
+                    + " complete=\(capture.complete)"
+                    + " queued=\(downloadingIDs.count)")
+            if capture.complete {
+                enqueueCaptureRegistration(videoID: video.id)
+            }
             return
         }
         guard !downloadingIDs.contains(video.id) else {
@@ -882,6 +1101,23 @@ final class MusicCacheStore: ObservableObject {
             refreshArtworkIfNeeded()
             recordCacheReserveDiagnostic("manual=already-cached")
             return true
+        }
+        if var capture = playbackCaptures[video.id] {
+            capture.confirmed = true
+            capture.manual = true
+            capture.video = video
+            playbackCaptures[video.id] = capture
+            failureSuppression[video.id] = nil
+            recordCacheReserveDiagnostic(
+                "manual=capture-confirmed"
+                    + " complete=\(capture.complete)")
+            if capture.complete {
+                enqueueCaptureRegistration(videoID: video.id)
+            }
+            return await withCheckedContinuation { waiter in
+                playbackCaptures[video.id]?
+                    .manualWaiters.append(waiter)
+            }
         }
         guard !downloadingIDs.contains(video.id) else {
             Settings.musicCacheDebug =
@@ -1153,6 +1389,48 @@ final class MusicCacheStore: ObservableObject {
             // オンライン再生へ落ちられる
             return false
         }
+        return await registerFetchedFile(
+            video: video, candidate: fetchCandidate,
+            destination: destination, fileName: fileName,
+            expectedDuration: expectedDuration, token: token,
+            generation: generation,
+            itemGeneration: itemGeneration,
+            autoSourceBrowseID: autoSourceBrowseID)
+    }
+
+    /// 取得済みファイルの検証・アートワーク保存・登録。
+    /// 別途ダウンロードした分と、再生取得を流用した
+    /// キャプチャ分で共通に使う
+    private func registerFetchedFile(
+        video: VideoItem,
+        candidate fetchCandidate: InnerTube.StreamCandidate,
+        destination: URL, fileName: String,
+        expectedDuration: Double?, token: UUID,
+        generation: Int, itemGeneration: Int,
+        autoSourceBrowseID: String?) async -> Bool {
+        func autoSkipReason() -> String? {
+            guard let autoSourceBrowseID else { return nil }
+            return autoCacheSkipReason(
+                videoID: video.id,
+                sourceBrowseID: autoSourceBrowseID.isEmpty
+                    ? nil : autoSourceBrowseID)
+        }
+        func isCurrent() -> Bool {
+            self.isCurrent(videoID: video.id, token: token,
+                           generation: generation,
+                           itemGeneration: itemGeneration)
+                && autoSkipReason() == nil
+        }
+        func rejudgeReason() -> String {
+            if !self.isCurrent(videoID: video.id, token: token,
+                               generation: generation,
+                               itemGeneration: itemGeneration) {
+                return "superseded"
+            }
+            return autoSkipReason() ?? "superseded"
+        }
+        let manual = autoSourceBrowseID == nil
+        let reasonPrefix = manual ? "manual=" : "reason="
         failureSuppression[video.id] = nil
         // エラーページ等を掴んでいないか、音声として
         // 読めるか確かめてから登録する。実長が分かる
@@ -1626,6 +1904,7 @@ final class MusicCacheStore: ObservableObject {
     /// 取得中の場合も、完了後に復活しないよう無効化する
     func delete(videoID: String) {
         itemGenerations[videoID, default: 0] += 1
+        cancelPlaybackCapture(videoID: videoID)
         guard let item = items.first(where: { $0.id == videoID })
         else { return }
         // delete(_:)側でも世代を進めるが、二重に進んでも
@@ -1637,6 +1916,9 @@ final class MusicCacheStore: ObservableObject {
         // 取得中・待ち行列のタスクを無効化し、完了しても
         // 記録・ファイルが復活しないようにする
         generation += 1
+        for videoID in Array(playbackCaptures.keys) {
+            cancelPlaybackCapture(videoID: videoID)
+        }
         var remaining: [Item] = []
         for item in items {
             if item.id == protectedID || !removeFiles(of: item) {
@@ -1770,5 +2052,384 @@ final class MusicCacheStore: ObservableObject {
             UserDefaults.standard.set(
                 data, forKey: membershipSeenAtKey)
         }
+    }
+}
+
+/// 再生取得データのキャッシュ流用ライター。
+/// AVPlayerが要求した範囲をそのまま一時ファイルへ書き、
+/// 取得済み区間を記録する。全区間が揃った時だけ完了を
+/// 通知し、欠けがある分は登録させない。書き込み失敗・
+/// 上限超過では流用だけを諦め、再生自体は止めない
+final class MusicCacheCaptureWriter {
+    let tempURL: URL
+    private let limitBytes: Int64
+    private let lock = NSLock()
+    private var handle: FileHandle?
+    private var intervals: [(start: Int64, end: Int64)] = []
+    private var totalBytes: Int64?
+    private var failed = false
+    private var completed = false
+    private var discarded = false
+    var onComplete: (() -> Void)?
+    var onFailure: ((Int?) -> Void)?
+
+    init(tempURL: URL, totalBytes: Int64?, limitBytes: Int64) {
+        self.tempURL = tempURL
+        self.totalBytes = totalBytes
+        self.limitBytes = limitBytes
+        try? FileManager.default.removeItem(at: tempURL)
+        FileManager.default.createFile(
+            atPath: tempURL.path, contents: nil)
+        handle = try? FileHandle(forUpdating: tempURL)
+        if handle == nil { failed = true }
+        if let totalBytes, totalBytes > limitBytes {
+            failed = true
+        }
+    }
+
+    var isFailed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return failed || discarded
+    }
+
+    /// 全体長を応答ヘッダー等から確定する。
+    /// 既知の全体長と食い違う場合は流用を諦める
+    func noteTotalBytes(_ total: Int64) {
+        var failure = false
+        lock.lock()
+        if let known = totalBytes, known != total {
+            failure = !failed && !discarded
+            failed = true
+        } else {
+            totalBytes = total
+            if total > limitBytes {
+                failure = !failed && !discarded
+                failed = true
+            }
+        }
+        lock.unlock()
+        if failure { onFailure?(nil) }
+        checkCompletion()
+    }
+
+    /// 取得した範囲を書き込む。offsetはファイル先頭基準
+    func write(_ data: Data, at offset: Int64) {
+        guard !data.isEmpty, offset >= 0 else { return }
+        var failure = false
+        lock.lock()
+        if !failed, !discarded, let handle {
+            let end = offset + Int64(data.count)
+            if end > limitBytes
+                || (totalBytes.map { end > $0 } ?? false) {
+                failed = true
+                failure = true
+            } else {
+                do {
+                    try handle.seek(toOffset: UInt64(offset))
+                    try handle.write(contentsOf: data)
+                    addInterval(start: offset, end: end)
+                } catch {
+                    failed = true
+                    failure = true
+                }
+            }
+        }
+        lock.unlock()
+        if failure { onFailure?(nil) }
+        checkCompletion()
+    }
+
+    private func addInterval(start: Int64, end: Int64) {
+        intervals.append((start, end))
+        intervals.sort { $0.start < $1.start }
+        var merged: [(start: Int64, end: Int64)] = []
+        for interval in intervals {
+            if let last = merged.last,
+               interval.start <= last.end {
+                merged[merged.count - 1].end =
+                    max(last.end, interval.end)
+            } else {
+                merged.append(interval)
+            }
+        }
+        intervals = merged
+    }
+
+    private func checkCompletion() {
+        var shouldNotify = false
+        lock.lock()
+        if !failed, !discarded, !completed,
+           let totalBytes, totalBytes > 0,
+           intervals.count == 1,
+           intervals[0].start == 0,
+           intervals[0].end >= totalBytes {
+            completed = true
+            shouldNotify = true
+            try? handle?.close()
+            handle = nil
+        }
+        lock.unlock()
+        if shouldNotify { onComplete?() }
+    }
+
+    /// 途中ファイルを捨てる。完了済みでも登録前なら捨てる
+    func discard() {
+        lock.lock()
+        discarded = true
+        try? handle?.close()
+        handle = nil
+        lock.unlock()
+        try? FileManager.default.removeItem(at: tempURL)
+    }
+
+    /// 登録へ渡す前にファイルを閉じる
+    func closeForRegistration() {
+        lock.lock()
+        try? handle?.close()
+        handle = nil
+        lock.unlock()
+    }
+}
+
+/// Musicキャッシュ対象曲の再生用ローダー。
+/// AVPlayerの範囲要求をそのままgooglevideoへ中継し、
+/// 応答データを再生へ渡しながらキャプチャへも書く。
+/// 直接取得と違いRange要求の形はAVPlayer任せのままで、
+/// 追加の取得はしない。取得失敗は通常通り
+/// loadingRequestの失敗として返し、候補フォールバック
+/// （AAC→HLS）に任せる
+final class MusicCacheCaptureLoader: NSObject,
+    AVAssetResourceLoaderDelegate, URLSessionDataDelegate {
+    static let scheme = "ytmusiccache"
+    static let queue = DispatchQueue(
+        label: "ytlite.music-cache-capture")
+    private let candidate: InnerTube.StreamCandidate
+    private let writer: MusicCacheCaptureWriter
+    var onStatus: ((String) -> Void)?
+
+    private struct Pending {
+        let loadingRequest: AVAssetResourceLoadingRequest
+        var task: URLSessionDataTask
+        /// 応答データのファイル先頭基準オフセット
+        var nextOffset: Int64
+        /// Range無視200で先頭から来た場合に捨てる分
+        var skipBytes: Int64
+        /// AVPlayerへ渡すべき残りバイト数（nilは終端まで）
+        var remaining: Int64?
+        var status: Int?
+    }
+    private var pending: [Int: Pending] = [:]
+    private lazy var session: URLSession = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 4
+        queue.underlyingQueue = Self.queue
+        return AppNetwork.makeSession(
+            delegate: self, delegateQueue: queue,
+            timeoutIntervalForRequest: 20,
+            httpMaximumConnectionsPerHost: 4)
+    }()
+
+    init(candidate: InnerTube.StreamCandidate,
+         writer: MusicCacheCaptureWriter) {
+        self.candidate = candidate
+        self.writer = writer
+    }
+
+    static func proxied(_ url: URL) -> URL {
+        var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        components?.scheme = scheme
+        return components?.url ?? url
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource
+            loadingRequest: AVAssetResourceLoadingRequest)
+        -> Bool {
+        guard let dataRequest = loadingRequest.dataRequest
+        else {
+            // 種別・全体長だけの要求。候補の全体長で答える
+            if let info = loadingRequest
+                .contentInformationRequest {
+                info.contentType = UTType(
+                    mimeType: "audio/mp4")?.identifier
+                info.isByteRangeAccessSupported = true
+                if let total = candidate.contentLength {
+                    info.contentLength = total
+                }
+            }
+            loadingRequest.finishLoading()
+            return true
+        }
+        let start = dataRequest.currentOffset
+        let length = dataRequest.requestsAllDataToEndOfResource
+            ? nil : Int64(dataRequest.requestedLength)
+        var request = AppNetwork.request(url: candidate.url)
+        request.networkServiceType = .responsiveAV
+        request.setValue(candidate.userAgent,
+                         forHTTPHeaderField:
+                            AppNetwork.userAgentHeader)
+        if let length, length > 0 {
+            request.setValue(
+                "bytes=\(start)-\(start + length - 1)",
+                forHTTPHeaderField: "Range")
+        } else if start > 0 {
+            request.setValue("bytes=\(start)-",
+                             forHTTPHeaderField: "Range")
+        }
+        let task = session.dataTask(with: request)
+        pending[task.taskIdentifier] = Pending(
+            loadingRequest: loadingRequest, task: task,
+            nextOffset: start, skipBytes: 0,
+            remaining: length, status: nil)
+        task.resume()
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest:
+            AVAssetResourceLoadingRequest) {
+        for (id, entry) in pending
+        where entry.loadingRequest === loadingRequest {
+            pending[id] = nil
+            entry.task.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping
+            (URLSession.ResponseDisposition) -> Void) {
+        guard var entry = pending[dataTask.taskIdentifier],
+              let http = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        entry.status = http.statusCode
+        onStatus?("HTTP \(http.statusCode) "
+                  + "\(candidate.url.host ?? "")")
+        if http.statusCode >= 400 {
+            pending[dataTask.taskIdentifier] = nil
+            writer.onFailure?(http.statusCode)
+            entry.loadingRequest.finishLoading(
+                with: NSError(
+                    domain: "YTLiteStream",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey:
+                                "HTTP \(http.statusCode)"]))
+            completionHandler(.cancel)
+            return
+        }
+        // 全体長と開始位置を応答で確定する
+        var total = candidate.contentLength
+        if http.statusCode == 206,
+           let range = http.value(
+               forHTTPHeaderField: "Content-Range") {
+            // bytes start-end/total
+            let parts = range
+                .replacingOccurrences(of: "bytes ", with: "")
+                .split(separator: "/")
+            if parts.count == 2 {
+                if let totalValue = Int64(parts[1]) {
+                    total = totalValue
+                }
+                let bounds = parts[0].split(separator: "-")
+                if let startValue = bounds.first
+                    .flatMap({ Int64($0) }),
+                   startValue != entry.nextOffset {
+                    pending[dataTask.taskIdentifier] = nil
+                    writer.onFailure?(nil)
+                    entry.loadingRequest.finishLoading(
+                        with: NSError(
+                            domain: "YTLiteStream", code: -5,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "Range mismatch"]))
+                    completionHandler(.cancel)
+                    return
+                }
+            }
+        } else if http.statusCode == 200 {
+            // Range無視で先頭から来た。要求位置までは
+            // キャプチャへ書きながら読み捨てる
+            entry.skipBytes = entry.nextOffset
+            entry.nextOffset = 0
+            if http.expectedContentLength > 0 {
+                total = http.expectedContentLength
+            }
+        }
+        if let total {
+            writer.noteTotalBytes(total)
+        }
+        if let info = entry.loadingRequest
+            .contentInformationRequest {
+            if let mime = http.mimeType,
+               let uti = UTType(mimeType: mime)?.identifier {
+                info.contentType = uti
+            } else {
+                info.contentType = UTType(
+                    mimeType: "audio/mp4")?.identifier
+            }
+            info.isByteRangeAccessSupported = true
+            if let total {
+                info.contentLength = total
+            }
+        }
+        pending[dataTask.taskIdentifier] = entry
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession, dataTask: URLSessionDataTask,
+        didReceive data: Data) {
+        guard var entry = pending[dataTask.taskIdentifier]
+        else { return }
+        var chunk = data
+        // キャプチャへは要求位置より前の分も含めて書く
+        writer.write(chunk, at: entry.nextOffset)
+        entry.nextOffset += Int64(chunk.count)
+        if entry.skipBytes > 0 {
+            let skip = min(entry.skipBytes,
+                           Int64(chunk.count))
+            entry.skipBytes -= skip
+            chunk = chunk.dropFirst(Int(skip))
+        }
+        if let remaining = entry.remaining {
+            if remaining <= 0 {
+                pending[dataTask.taskIdentifier] = entry
+                dataTask.cancel()
+                return
+            }
+            if Int64(chunk.count) > remaining {
+                chunk = chunk.prefix(Int(remaining))
+            }
+            entry.remaining = remaining - Int64(chunk.count)
+        }
+        if !chunk.isEmpty {
+            entry.loadingRequest.dataRequest?
+                .respond(with: chunk)
+        }
+        pending[dataTask.taskIdentifier] = entry
+        if entry.remaining == 0 {
+            // 要求分を渡し切ったら取得を止める。
+            // 完了通知側でfinishLoadingする
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        didCompleteWithError error: Error?) {
+        guard let entry = pending.removeValue(
+            forKey: task.taskIdentifier) else { return }
+        if let error,
+           (error as NSError).code != NSURLErrorCancelled {
+            entry.loadingRequest.finishLoading(with: error)
+            return
+        }
+        entry.loadingRequest.finishLoading()
     }
 }

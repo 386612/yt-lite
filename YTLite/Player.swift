@@ -218,6 +218,12 @@ final class PlayerController: ObservableObject {
     /// 取得経路の切替で再生位置を失わないための復帰位置
     private var pendingResumeTime: Double = 0
     private var streamLoader: StreamProxyLoader?
+    /// Musicキャッシュ流用キャプチャのローダー保持
+    private var captureLoader: MusicCacheCaptureLoader?
+    /// Music再生のキャッシュ対象判定用コンテキスト。
+    /// MusicViewがload時に渡し、通常再生ではnil
+    private var musicCacheContext:
+        (video: VideoItem, sourceBrowseID: String?)?
     private var lastLoaderStatus: String = ""
     /// lastLoaderStatusがどの候補の取得状態か。動画・候補を
     /// またいで前候補のHTTP状態を現在候補のものとして出さない
@@ -537,11 +543,37 @@ final class PlayerController: ObservableObject {
     private func makeAsset(
         url: URL,
         attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
-        forceProxy: Bool = false
+        forceProxy: Bool = false,
+        captureWriter: MusicCacheCaptureWriter? = nil
     ) -> (AVURLAsset, StreamProxyLoader?) {
         let asset: AVURLAsset
         var loader: StreamProxyLoader?
-        if attempt.proxied || forceProxy {
+        if let captureWriter {
+            // Musicキャッシュ対象曲は再生取得を中継して
+            // そのまま保存へ流用する（追加取得なし）
+            let capture = MusicCacheCaptureLoader(
+                candidate: attempt.candidate,
+                writer: captureWriter)
+            let candidateURL = attempt.candidate.url
+            capture.onStatus = { [weak self] status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.lastLoaderStatus = status
+                    self.lastLoaderStatusCandidateURL = candidateURL
+                }
+            }
+            captureLoader = capture
+            asset = AVURLAsset(
+                url: MusicCacheCaptureLoader.proxied(url),
+                options: [
+                    "AVURLAssetHTTPHeaderFieldsKey": [
+                        AppNetwork.userAgentHeader: attempt.candidate.userAgent,
+                    ],
+                    AVURLAssetHTTPCookiesKey: [HTTPCookie](),
+                ])
+            asset.resourceLoader.setDelegate(
+                capture, queue: MusicCacheCaptureLoader.queue)
+        } else if attempt.proxied || forceProxy {
             // マスター書き換えが要る候補だけURLSession経由の
             // プロキシローダーで取得する（APIと同じ経路・UA）
             let proxyLoader = StreamProxyLoader()
@@ -600,7 +632,8 @@ final class PlayerController: ObservableObject {
     }
 
     private func makeItem(
-        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool)
+        attempt: (candidate: InnerTube.StreamCandidate, proxied: Bool),
+        captureWriter: MusicCacheCaptureWriter? = nil
     ) -> (AVPlayerItem, StreamProxyLoader?) {
         // VP9候補は直接取得だとマスターを絞り込めず
         // AVPlayerが希望コーデックのvariantを選ばないため、
@@ -610,7 +643,8 @@ final class PlayerController: ObservableObject {
         let (asset, loader) = makeAsset(
             url: attempt.candidate.url, attempt: attempt,
             forceProxy: attempt.candidate.isFilteredHLS
-                || excludesHDRVariants(attempt.candidate))
+                || excludesHDRVariants(attempt.candidate),
+            captureWriter: captureWriter)
         let item = AVPlayerItem(asset: asset)
         // 音声のみ形式は長さ2倍誤認で後半が無音再生になる
         // ため、実長で終端を切る（実長の僅かな切り捨てで
@@ -1038,7 +1072,9 @@ final class PlayerController: ObservableObject {
     func load(videoID: String, autoplay: Bool = true,
               audioOnly: Bool = false,
               expectedDuration: Double = 0,
-              force: Bool = false) {
+              force: Bool = false,
+              musicCacheVideo: VideoItem? = nil,
+              musicCacheSourceBrowseID: String? = nil) {
         if autoplay { activateAudioSessionEarly() }
         // 再読み込みの引き継ぎ値はこのloadで消費する。
         // 途中で別の動画へ切り替わっても次のloadへ残さない
@@ -1055,6 +1091,16 @@ final class PlayerController: ObservableObject {
             if autoplay && player.rate == 0 { play() }
             return
         }
+        if let previousID = currentVideoID {
+            MusicCacheStore.shared
+                .cancelPlaybackCapture(videoID: previousID)
+        }
+        captureLoader = nil
+        musicCacheContext = audioOnly
+            ? musicCacheVideo.map {
+                (video: $0,
+                 sourceBrowseID: musicCacheSourceBrowseID)
+            } : nil
         loadTask?.cancel()
         loadTask = nil
         flushWatchHistory()
@@ -1312,7 +1358,21 @@ final class PlayerController: ObservableObject {
         if attempt.candidate.isVP9HLS {
             vp9FailureStatus = ""
         }
-        let (item, loader) = makeItem(attempt: attempt)
+        var captureWriter: MusicCacheCaptureWriter?
+        if currentAudioOnly, attempt.candidate.audioOnlyFormat,
+           let context = musicCacheContext,
+           context.video.id == currentVideoID {
+            captureWriter = MusicCacheStore.shared
+                .beginPlaybackCapture(
+                    video: context.video,
+                    candidate: attempt.candidate,
+                    sourceBrowseID: context.sourceBrowseID)
+            if captureWriter != nil {
+                currentAttemptProxied = true
+            }
+        }
+        let (item, loader) = makeItem(
+            attempt: attempt, captureWriter: captureWriter)
         streamLoader = loader
         attach(item: item, attempt: attempt,
                autoplay: autoplay, generation: generation)
@@ -1364,6 +1424,12 @@ final class PlayerController: ObservableObject {
            !attempts.dropFirst(candidateIndex + 1).contains(
                where: { $0.candidate.isVP9HLS }) {
             vp9Failed = true
+        }
+        if attempt.candidate.audioOnlyFormat,
+           let videoID = currentVideoID {
+            MusicCacheStore.shared
+                .cancelPlaybackCapture(videoID: videoID)
+            captureLoader = nil
         }
         if currentTime > 1 {
             pendingResumeTime = currentTime
@@ -2420,6 +2486,13 @@ final class PlayerController: ObservableObject {
                   audioOnly: Bool = false,
                   expectedDuration: Double = 0,
                   autoplay: Bool = true) {
+        if let previousID = currentVideoID,
+           previousID != videoID {
+            MusicCacheStore.shared
+                .cancelPlaybackCapture(videoID: previousID)
+        }
+        captureLoader = nil
+        musicCacheContext = nil
         // ローカル再生はサーバー履歴に送らない
         // （trackingURLを取るための解決をしないため）
         flushWatchHistory()
@@ -3225,6 +3298,12 @@ final class PlayerController: ObservableObject {
     }
 
     func stop() {
+        if let previousID = currentVideoID {
+            MusicCacheStore.shared
+                .cancelPlaybackCapture(videoID: previousID)
+        }
+        captureLoader = nil
+        musicCacheContext = nil
         flushWatchHistory()
         wantsToPlay = false
         seekResumeTask?.cancel()
