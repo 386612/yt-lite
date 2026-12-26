@@ -143,8 +143,10 @@ jobs:
           fi
           # 前回成功ビルド以降のコミット説明を全部集める。
           # 失敗ビルド分の変更も今回のソースに入っているため、
-          # 先頭コミットだけだと説明から漏れる
-          PREV_SHA=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?status=success&per_page=30" \
+          # 先頭コミットだけだと説明から漏れる。
+          # push時のstarterはビルド失敗でも成功扱いになるため、
+          # レースrun（workflow_dispatch）の成功だけを見る
+          PREV_SHA=$(gh api "repos/$REPO/actions/workflows/build.yml/runs?status=success&event=workflow_dispatch&per_page=30" \
             --jq "[.workflow_runs[] | select(.head_sha != \"$SHA\")] | first | .head_sha // empty" \
             2>/dev/null || true)
           if [ -n "$PREV_SHA" ]; then
