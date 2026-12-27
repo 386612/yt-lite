@@ -148,6 +148,18 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published private(set) var miniClosing = false
     private var minimizeTask: Task<Void, Never>? = nil
     private var closeTask: Task<Void, Never>? = nil
+    /// 縦ドラッグの実体はセッション側に持つ。ジェスチャー層の
+    /// ビュー同一性が変わると@State/@GestureState側の終了補完が
+    /// 届かず、進行度が中間のまま半透明で固まることがあったため。
+    /// onChangedが途絶えたらウォッチドッグが終了処理を補完する
+    @Published private(set) var verticalDragActive = false
+    /// ウォッチドッグ／強制後始末でドラッグを終わらせた信号。
+    /// PlayerView側の方向固定・自動非表示抑制を戻すために使う
+    @Published private(set) var verticalDragRecoveryCounter = 0
+    private var verticalDragGeneration = 0
+    private var verticalDragLastUpdate = Date.distantPast
+    private var verticalDragEndHandler: (() -> Void)? = nil
+    private var verticalDragWatchdogTask: Task<Void, Never>? = nil
     /// ミニからの拡大で遅らせた復帰（下部コンテンツ・描画倍率・
     /// 弾幕）を段階的に戻すタスク。最小化や別の動画を開いたら止める
     private var expandTask: Task<Void, Never>? = nil
@@ -456,6 +468,95 @@ final class PlaybackSession: NSObject, ObservableObject,
         transition.lowerContentDeferred = false
         transition.dragActive = false
         transition.isFadeTransition = false
+        clearVerticalDragSession()
+    }
+
+    /// 縦ドラッグの更新を記録し、途絶監視を始める。
+    /// 終了処理はPlayerView側の意味付け（最小化／全画面／
+    /// キャンセル復帰）をそのまま使うため、クロージャで預かる
+    func noteVerticalDragChanged(endHandler: @escaping () -> Void) {
+        verticalDragLastUpdate = Date()
+        verticalDragEndHandler = endHandler
+        guard !verticalDragActive else { return }
+        verticalDragActive = true
+        verticalDragGeneration += 1
+        let generation = verticalDragGeneration
+        verticalDragWatchdogTask?.cancel()
+        verticalDragWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, !Task.isCancelled,
+                      self.verticalDragActive,
+                      self.verticalDragGeneration == generation
+                else { return }
+                // 指を止めたまま保持している場合も含め、
+                // 1.2秒更新が無ければ終了を取りこぼしたとみなす。
+                // その後に指を動かせば新しいドラッグとして
+                // 受け直す（最小化中はジェスチャー側で弾く）
+                if Date().timeIntervalSince(
+                    self.verticalDragLastUpdate) >= 1.2 {
+                    self.recoverVerticalDrag()
+                    return
+                }
+            }
+        }
+    }
+
+    /// 通常終了／キャンセル補完が終了処理を実行してよいか。
+    /// ウォッチドッグが先に終わらせていたら二重実行しない
+    func claimVerticalDragEnd() -> Bool {
+        guard verticalDragActive else { return false }
+        verticalDragActive = false
+        verticalDragGeneration += 1
+        verticalDragWatchdogTask?.cancel()
+        verticalDragWatchdogTask = nil
+        verticalDragEndHandler = nil
+        return true
+    }
+
+    /// 開く／最小化／閉じる等でドラッグ自体が無効になった時の
+    /// 後始末。PlayerView側の状態も戻せるよう信号を出す
+    private func clearVerticalDragSession() {
+        verticalDragWatchdogTask?.cancel()
+        verticalDragWatchdogTask = nil
+        verticalDragEndHandler = nil
+        verticalDragGeneration += 1
+        if verticalDragActive {
+            verticalDragActive = false
+            verticalDragRecoveryCounter += 1
+        }
+    }
+
+    /// onChanged途絶時の終了補完。預かった終了処理を実行し、
+    /// それでも進行度が中間に残っていたらセッション側で
+    /// 確定させる（半透明のまま固まらないための最後の保険）
+    private func recoverVerticalDrag() {
+        guard verticalDragActive else { return }
+        let handler = verticalDragEndHandler
+        verticalDragActive = false
+        verticalDragGeneration += 1
+        verticalDragWatchdogTask = nil
+        verticalDragEndHandler = nil
+        verticalDragRecoveryCounter += 1
+        handler?()
+        transition.dragActive = false
+        guard !isMinimizing else { return }
+        if presentedVideo != nil, pageDragProgress != 0 {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                pageDragProgress = 0
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                [weak self] in
+                guard let self, self.presentedVideo != nil,
+                      !self.transition.dragActive,
+                      self.pageDragProgress == 0 else { return }
+                self.endFadeTransition()
+            }
+        } else if presentedVideo == nil,
+                  pageDragProgress != 0, pageDragProgress != 1 {
+            pageDragProgress = 1
+            endFadeTransition()
+        }
     }
 
     /// 遷移アニメーションOFFのフェード遷移を始める。
@@ -1532,10 +1633,26 @@ struct PlayerLayerView: UIViewRepresentable {
     var reducedRenderScale: Bool = false
     var onLayerReady: ((AVPlayerLayer) -> Void)? = nil
 
+    final class Coordinator {
+        weak var reportedLayer: AVPlayerLayer?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    /// レイヤーが差し替わった時だけ外へ渡す。updateUIViewの
+    /// たびに渡すと、受け側の@State更新で再評価が循環する
+    private func reportLayer(_ layer: AVPlayerLayer,
+                             coordinator: Coordinator) {
+        guard coordinator.reportedLayer !== layer else { return }
+        coordinator.reportedLayer = layer
+        onLayerReady?(layer)
+    }
+
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
-        onLayerReady?(view.playerLayer)
+        reportLayer(view.playerLayer,
+                    coordinator: context.coordinator)
         view.playerLayer.videoGravity = zoomed ? .resizeAspectFill : .resizeAspect
         // 背景は透明にし、下に敷いた黒／サムネイルを見せる。
         // レイヤー自体が黒いと、差し替え直後の初回フレーム待ちが
@@ -1546,6 +1663,8 @@ struct PlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        reportLayer(uiView.playerLayer,
+                    coordinator: context.coordinator)
         // 同じプレーヤーを毎回再代入しない。遷移アニメーション中は
         // SwiftUIの更新が毎フレーム来るため、再代入のたびにレイヤーが
         // フレームを張り直して拡大がガタつき、差し替え瞬間に
@@ -1571,9 +1690,31 @@ struct PlayerLayerView: UIViewRepresentable {
 }
 
 
+/// サムネイル下敷きを、行き先レイヤーの初回フレームが
+/// 準備できるまで保持する。固定時間で外すと、停止中など
+/// フレーム未着の時にサムネイルが黒へ溶けて点滅していた。
+/// 準備できても最低0.35秒は置き、最大2秒で諦める。
+/// キャンセル時はfalseを返す
+@MainActor
+private func waitForThumbnailFrameReady(
+    layer: () -> AVPlayerLayer?) async -> Bool {
+    let start = Date()
+    while true {
+        if Task.isCancelled { return false }
+        let elapsed = Date().timeIntervalSince(start)
+        if elapsed >= 2 { return true }
+        if elapsed >= 0.35,
+           layer()?.isReadyForDisplay == true {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+}
+
 /// 動画レイヤー上のジェスチャー（コントロールボタンより下に置く）。
 /// ボタン類のタップを奪わないよう、オーバーレイの背景は hit test を通す前提。
 struct PlayerGestureLayer: View {
+    @EnvironmentObject private var session: PlaybackSession
     @ObservedObject var controller: PlayerController
     var isScrubbing: Bool = false
     @Binding var zoomed: Bool
@@ -1628,6 +1769,9 @@ struct PlayerGestureLayer: View {
                                     predicted: CGFloat) {
         guard verticalDragActive else { return }
         verticalDragActive = false
+        // セッション側ウォッチドッグが先に終了処理を
+        // 実行していたら、ここでは二重実行しない
+        guard session.claimVerticalDragEnd() else { return }
         onVerticalDragEnded?(down, predicted)
     }
 
@@ -1801,8 +1945,11 @@ struct PlayerGestureLayer: View {
                     .onChanged { value in
                         // 長押し倍速中はプルを受け付けない。倍速は
                         // 移動で解除されないため、同じタッチの途中で
-                        // プルが始まって跳ぶこともない
-                        guard !isBoosting else { return }
+                        // プルが始まって跳ぶこともない。
+                        // 最小化が始まった後の継続ドラッグも受けない
+                        // （進行度を書き戻して半透明で固まるため）
+                        guard !isBoosting,
+                              !session.isMinimizing else { return }
                         if !verticalDragActive {
                             guard abs(downAmount(value.translation))
                                     > abs(sideAmount(value.translation))
@@ -1816,6 +1963,17 @@ struct PlayerGestureLayer: View {
                             downAmount(value.translation)
                         lastVerticalPredicted = downAmount(
                             value.predictedEndTranslation)
+                        // 終了処理ごとセッションへ預け、ビューが
+                        // 作り直されてもウォッチドッグで補完できる
+                        // ようにする
+                        let down = lastVerticalDown
+                        let endHandler = onVerticalDragEnded
+                        // ウォッチドッグ補完では予測量を使わない。
+                        // 保持中に古い勢いで最小化／全画面化しない
+                        // よう、実量だけで判定させる
+                        session.noteVerticalDragChanged {
+                            endHandler?(down, down)
+                        }
                         onVerticalDragChanged?(lastVerticalDown)
                     }
                     .onEnded { value in
@@ -1848,6 +2006,13 @@ struct PlayerGestureLayer: View {
             }
             .onChange(of: boostTouchActive) { _, active in
                 guard !active else { return }
+                finishBoost()
+            }
+            // ビュー同一性が変わって作り直される場合も、
+            // 旧ビューが消える時点で終了処理を確定させる
+            .onDisappear {
+                finishVerticalDrag(down: lastVerticalDown,
+                                   predicted: lastVerticalPredicted)
                 finishBoost()
             }
     }
@@ -2525,6 +2690,16 @@ struct PlayerView: View {
     @State private var isBoosting = false
     @State private var zoomed = false
     @State private var playerLayer: AVPlayerLayer?
+    /// ページ側サムネイル下敷き。フェード遷移終了で即外さず、
+    /// レイヤーの初回フレーム準備まで保持してから溶かす
+    @State private var pageThumbnailUnderlayVisible = false
+    @State private var pageThumbnailUnderlayOpacity: Double = 1
+    private var pageThumbnailUnderlayTaskID: String {
+        "\(session.currentVideo?.id ?? "")-"
+            + "\(transitionFlags.isFadeTransition)-"
+            + "\(controller.playbackStarted)-"
+            + "\(transitionFlags.openProgress < 1)"
+    }
     /// 上プルで出す「その他の動画」欄（横全画面、公式方式）
     @State private var showUpNext = false
     /// 前へ／次へボタンの三角アニメーション開始信号
@@ -2652,7 +2827,8 @@ struct PlayerView: View {
             // ただしフェード遷移ではページ側に新しいレイヤーが
             // 作られ、停止中は初回フレームがすぐ出ないため、
             // フェード中だけ下敷きで黒点滅を繋ぐ
-            if !controller.playbackStarted
+            if pageThumbnailUnderlayVisible
+                || !controller.playbackStarted
                 || transitionFlags.openProgress < 1
                 || transitionFlags.isFadeTransition,
                let thumb = session.currentThumbnailURL {
@@ -2681,6 +2857,7 @@ struct PlayerView: View {
                 onShowControls: { setControls(true) },
                 onHideControls: { setControls(false) },
                 onVerticalDragChanged: { rawHeight in
+                    guard !session.isMinimizing else { return }
                     if !verticalDragInProgress {
                         verticalDragInProgress = true
                         controlsHideTask?.cancel()
@@ -3285,6 +3462,34 @@ struct PlayerView: View {
                 }
             }
         }
+        // セッション側ウォッチドッグがドラッグを終わらせた時、
+        // こちら側の方向固定と自動非表示抑制も戻す
+        .onChange(of: session.verticalDragRecoveryCounter) { _, _ in
+            verticalDragInProgress = false
+            resetPortraitDragLock()
+            resetFullscreenDragLock()
+            scheduleControlsHide()
+        }
+        // 下敷きはフェード終了・再生開始のたびに張り替え、
+        // フレーム準備まで保持してから溶かす
+        .task(id: pageThumbnailUnderlayTaskID) {
+            pageThumbnailUnderlayVisible = true
+            pageThumbnailUnderlayOpacity = 1
+            guard !transitionFlags.isFadeTransition,
+                  controller.playbackStarted,
+                  transitionFlags.openProgress >= 1 else { return }
+            let completed = await waitForThumbnailFrameReady {
+                playerLayer
+            }
+            guard completed, !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                pageThumbnailUnderlayOpacity = 0
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            pageThumbnailUnderlayVisible = false
+            pageThumbnailUnderlayOpacity = 1
+        }
         // その他の動画カード「…」→「再生リストに保存」
         .sheet(item: $upNextSaveTarget) { target in
             SaveToPlaylistSheet(video: target)
@@ -3316,7 +3521,14 @@ struct PlayerView: View {
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
         }
-        .transition(.opacity)
+        // transition(.opacity)は付けない。挿入・除去が
+        // アニメーション文脈に乗ると意図しないフェードに
+        // なり点滅を増幅するため。消す時は不透明度を
+        // 明示的にアニメーションさせる
+        .opacity(transitionFlags.isFadeTransition
+                 || !controller.playbackStarted
+                 || transitionFlags.openProgress < 1
+                 ? 1 : pageThumbnailUnderlayOpacity)
     }
 
     private func setControls(_ visible: Bool) {
@@ -4001,6 +4213,10 @@ struct MiniPlayerView: View {
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
     /// 16:9でない動画の黒帯に残らないよう短時間で消す）
     @State private var showThumbnailUnderlay = false
+    @State private var thumbnailUnderlayOpacity: Double = 1
+    /// ミニ側映像レイヤー。下敷きを初回フレーム準備まで
+    /// 保持するために参照する
+    @State private var miniPlayerLayer: AVPlayerLayer?
     /// フェード遷移中は、ミニ側ビューがminiRevealedの変化後に
     /// 生成されても下敷きが出るよう、現在の状態から直接判定する
     private var fadeThumbnailUnderlayActive: Bool {
@@ -4009,7 +4225,10 @@ struct MiniPlayerView: View {
     /// 下敷きの保持タスクを、表示状態の組み合わせごとに
     /// 張り替えるためのID
     private var thumbnailUnderlayTaskID: String {
-        "\(session.miniRevealed)-\(transitionFlags.isFadeTransition)"
+        "\(session.currentVideo?.id ?? "")-"
+            + "\(session.miniRevealed)-"
+            + "\(transitionFlags.isFadeTransition)-"
+            + "\(controller.playbackStarted)"
     }
     /// タップ判定用。SwiftUIのonTapGestureには押下時間の上限が無く、
     /// 長押しして離してもタップとして拡大してしまうため、同時ドラッグ
@@ -4078,7 +4297,13 @@ struct MiniPlayerView: View {
                                     .frame(width: underlay.width,
                                            height: underlay.height)
                                     .clipped()
-                                    .transition(.opacity)
+                                    // transition(.opacity)は付けない
+                                    // （点滅増幅のため）。消す時は
+                                    // 不透明度を明示的に溶かす
+                                    .opacity(fadeThumbnailUnderlayActive
+                                             || !controller.playbackStarted
+                                             ? 1
+                                             : thumbnailUnderlayOpacity)
                             }
                             // 動画ページ表示中はミニ側の映像レイヤーを
                             // 階層から外す（透明でも2枚重なると遷移中の
@@ -4100,6 +4325,7 @@ struct MiniPlayerView: View {
                                 PlayerLayerView(
                                     player: controller.player,
                                     reducedRenderScale: true) { layer in
+                                    miniPlayerLayer = layer
                                     session.registerPiPLayer(layer)
                                 }
                             }
@@ -4181,7 +4407,7 @@ struct MiniPlayerView: View {
             // 最小化では中身の生成時点で既にtrueになっており
             // 下敷きが出なかった。現在の表示状態でタスクを
             // 張り替え、通常遷移の着地時とフェード終了後の
-            // どちらでも0.5秒だけ下敷きを保持する。フェード中は
+            // どちらでもフレーム準備まで下敷きを保持する。フェード中は
             // fadeThumbnailUnderlayActiveで直接表示しつつ、
             // showThumbnailUnderlayも先に立てておく。立てないと
             // フェード完了の瞬間に直接表示が切れ、タスクが
@@ -4189,17 +4415,26 @@ struct MiniPlayerView: View {
             .task(id: thumbnailUnderlayTaskID) {
                 guard session.miniRevealed else { return }
                 showThumbnailUnderlay = true
-                guard !transitionFlags.isFadeTransition else {
+                thumbnailUnderlayOpacity = 1
+                guard !transitionFlags.isFadeTransition,
+                      controller.playbackStarted else {
                     return
                 }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled else { return }
-                // いきなり外すと黒帯部分のサムネイルが
-                // 急に黒へ切り替わって目立つため、映像へ
-                // 溶けるようフェードアウトする
-                withAnimation(.easeOut(duration: 0.25)) {
-                    showThumbnailUnderlay = false
+                // 固定0.5秒で外すと、停止中などフレーム未着の
+                // 時にサムネイルが黒へ溶けて点滅していた。
+                // 初回フレーム準備まで保持し（最大2秒）、
+                // その後に溶かす
+                let completed = await waitForThumbnailFrameReady {
+                    miniPlayerLayer
                 }
+                guard completed, !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.25)) {
+                    thumbnailUnderlayOpacity = 0
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                showThumbnailUnderlay = false
+                thumbnailUnderlayOpacity = 1
             }
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
             // タップでのみ拡大する。閉じるのは公式同様、画面下部

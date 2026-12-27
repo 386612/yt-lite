@@ -801,16 +801,28 @@ struct RootView: View {
                     .zIndex(20)
             }
 
+            // 背景タッチ吸収。動画ページ表示中・ドラッグ中・
+            // 進行度が中間の間は、背景（ホーム等）のスクロールや
+            // タップへ抜けないようにする。以前はフェード最小化中
+            // だけ背景を触れるようにしていたが、ドラッグが
+            // 境界で取りこぼされると半透明のまま背景だけ
+            // スクロールできる状態になっていたため、フェード中も
+            // 含めて止める（完了まで最大300ms背景は触れない）。
+            // 吸収層は動画ページ（zIndex 10）より下に置くため、
+            // ページ自体の操作は妨げない。ミニ表示中の定位置
+            // （進行度1）は対象外で、背景は通常通り触れる
+            BackgroundTouchAbsorber(session: session)
+                .zIndex(6)
+
             // 最小化遷移中のタッチ吸収。遷移中に触ると動画ページ側の
             // ドラッグ判定が進行度を0へ戻し、急に動画ページが
             // 再表示されてしまうため、完了までタッチを受け付けない。
-            // フェード最小化（遷移アニメーションOFF）では動画ページ
-            // 自体が既にタップ無効で進行度も戻らないため吸収層は
-            // 置かず、フェード中から背景をタップできるようにする
-            // （完了までの300ms待たされて長く感じていた）
-            if session.isMinimizing,
-               !session.transition.isFadeTransition {
+            // フェード最小化も含める（背景吸収と合わせて、
+            // 遷移中に判定がどこかへ抜けないようにする）
+            if session.isMinimizing {
                 Color.clear
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .zIndex(15)
             }
@@ -1105,6 +1117,38 @@ struct RouteDestination: View {
             DownloadsView(path: $path)
         case .subscribedChannels:
             SubscribedChannelsView(path: $path)
+        }
+    }
+}
+
+/// 背景（タブ中身・Music chrome）へのタッチを止める吸収層。
+/// 進行度とフラグだけを購読し、RootView全体は再評価しない。
+/// 動画ページ表示中・縦ドラッグ中・最小化中・進行度が
+/// 中間（0と1の間）の間だけ置く
+private struct BackgroundTouchAbsorber: View {
+    @ObservedObject var session: PlaybackSession
+    @ObservedObject private var drag: PageDragProgressState
+    @ObservedObject private var flags: PageTransitionFlagsState
+
+    init(session: PlaybackSession) {
+        _session = ObservedObject(wrappedValue: session)
+        _drag = ObservedObject(
+            wrappedValue: session.transition.drag)
+        _flags = ObservedObject(
+            wrappedValue: session.transition.flags)
+    }
+
+    var body: some View {
+        if session.presentedVideo != nil
+            || session.verticalDragActive
+            || session.isMinimizing
+            || flags.dragActive
+            || flags.isFadeTransition
+            || (drag.value > 0 && drag.value < 1) {
+            Color.clear
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .contentShape(Rectangle())
         }
     }
 }
