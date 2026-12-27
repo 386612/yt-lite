@@ -564,11 +564,202 @@ final class DanmakuController: ObservableObject {
         }
     }
 
-    /// チャット本文を弾幕用に整える（改行を潰し、長すぎる
+    /// 標準絵文字のショートカット表記→実絵文字。
+    /// 弾幕は平文表示のため、断片が無い平文形式や
+    /// 時刻付きコメントで :star: 等のまま来た分を
+    /// 絵文字文字に置換する（絵文字run由来の分は
+    /// 解析側で実絵文字になっている）。カスタム絵文字の
+    /// ショートカット（:_名前:等）は対象外で、未知の
+    /// 表記はそのまま残す
+    private static let standardEmojiShortcuts:
+        [String: String] = [
+        "star": "⭐", "glowing_star": "🌟",
+        "star2": "🌟", "sparkles": "✨",
+        "dizzy": "💫", "boom": "💥", "fire": "🔥",
+        "heart": "❤️", "red_heart": "❤️",
+        "broken_heart": "💔", "two_hearts": "💕",
+        "sparkling_heart": "💖", "heartpulse": "💗",
+        "heartbeat": "💓", "revolving_hearts": "💞",
+        "cupid": "💘", "love_letter": "💌",
+        "blue_heart": "💙", "green_heart": "💚",
+        "yellow_heart": "💛", "purple_heart": "💜",
+        "black_heart": "🖤", "white_heart": "🤍",
+        "orange_heart": "🧡", "brown_heart": "🤎",
+        "pink_heart": "🩷", "light_blue_heart": "🩵",
+        "grey_heart": "🩶", "gray_heart": "🩶",
+        "grinning": "😀", "smiley": "😃",
+        "smile": "😄", "grin": "😁",
+        "laughing": "😆", "satisfied": "😆",
+        "sweat_smile": "😅", "rofl": "🤣",
+        "joy": "😂", "slightly_smiling_face": "🙂",
+        "upside_down_face": "🙃", "wink": "😉",
+        "blush": "😊", "innocent": "😇",
+        "smiling_face_with_hearts": "🥰",
+        "heart_eyes": "😍", "star_struck": "🤩",
+        "kissing_heart": "😘", "kissing": "😗",
+        "relaxed": "☺️", "yum": "😋",
+        "stuck_out_tongue": "😛",
+        "stuck_out_tongue_winking_eye": "😜",
+        "zany_face": "🤪",
+        "stuck_out_tongue_closed_eyes": "😝",
+        "money_mouth_face": "🤑", "hugs": "🤗",
+        "face_with_hand_over_mouth": "🤭",
+        "shushing_face": "🤫", "thinking": "🤔",
+        "zipper_mouth_face": "🤐",
+        "raised_eyebrow": "🤨", "neutral_face": "😐",
+        "expressionless": "😑", "no_mouth": "😶",
+        "smirk": "😏", "unamused": "😒",
+        "roll_eyes": "🙄", "grimacing": "😬",
+        "lying_face": "🤥", "relieved": "😌",
+        "pensive": "😔", "sleepy": "😪",
+        "drooling_face": "🤤", "sleeping": "😴",
+        "mask": "😷", "face_with_thermometer": "🤒",
+        "face_with_head_bandage": "🤕",
+        "nauseated_face": "🤢", "vomiting_face": "🤮",
+        "sneezing_face": "🤧", "hot_face": "🥵",
+        "cold_face": "🥶", "woozy_face": "🥴",
+        "dizzy_face": "😵", "exploding_head": "🤯",
+        "cowboy_hat_face": "🤠", "partying_face": "🥳",
+        "sunglasses": "😎", "nerd_face": "🤓",
+        "monocle_face": "🧐", "confused": "😕",
+        "worried": "😟", "slightly_frowning_face": "🙁",
+        "frowning_face": "☹️", "open_mouth": "😮",
+        "hushed": "😯", "astonished": "😲",
+        "flushed": "😳", "pleading_face": "🥺",
+        "frowning": "😦", "anguished": "😧",
+        "fearful": "😨", "cold_sweat": "😰",
+        "disappointed_relieved": "😥", "cry": "😢",
+        "sob": "😭", "scream": "😱",
+        "confounded": "😖", "persevere": "😣",
+        "disappointed": "😞", "sweat": "😓",
+        "weary": "😩", "tired_face": "😫",
+        "yawning_face": "🥱", "triumph": "😤",
+        "rage": "😡", "angry": "😠",
+        "cursing_face": "🤬", "smiling_imp": "😈",
+        "imp": "👿", "skull": "💀", "poop": "💩",
+        "shit": "💩", "clown_face": "🤡",
+        "japanese_ogre": "👹", "japanese_goblin": "👺",
+        "ghost": "👻", "alien": "👽",
+        "space_invader": "👾", "robot": "🤖",
+        "smiley_cat": "😺", "heart_eyes_cat": "😻",
+        "crying_cat_face": "😿", "scream_cat": "🙀",
+        "wave": "👋", "raised_back_of_hand": "🤚",
+        "raised_hand_with_fingers_splayed": "🖐️",
+        "hand": "✋", "raised_hand": "✋",
+        "vulcan_salute": "🖖", "ok_hand": "👌",
+        "pinched_fingers": "🤌", "pinching_hand": "🤏",
+        "v": "✌️", "crossed_fingers": "🤞",
+        "love_you_gesture": "🤟", "metal": "🤘",
+        "call_me_hand": "🤙", "point_left": "👈",
+        "point_right": "👉", "point_up": "👆",
+        "point_up_2": "👆", "point_down": "👇",
+        "middle_finger": "🖕", "thumbsup": "👍",
+        "+1": "👍", "thumbsdown": "👎", "-1": "👎",
+        "fist": "👊", "facepunch": "👊", "punch": "👊",
+        "fist_left": "🤛", "fist_right": "🤜",
+        "clap": "👏", "raised_hands": "🙌",
+        "palms_up_together": "🤲", "handshake": "🤝",
+        "pray": "🙏", "writing_hand": "✍️",
+        "nail_care": "💅", "selfie": "🤳",
+        "muscle": "💪", "eyes": "👀", "eye": "👁️",
+        "tongue": "👅", "lips": "👄",
+        "100": "💯", "anger": "💢",
+        "speech_balloon": "💬", "thought_balloon": "💭",
+        "zzz": "💤", "musical_note": "🎵",
+        "notes": "🎶", "tada": "🎉",
+        "confetti_ball": "🎊", "balloon": "🎈",
+        "gift": "🎁", "trophy": "🏆",
+        "sports_medal": "🏅", "crown": "👑",
+        "gem": "💎", "moneybag": "💰",
+        "dollar": "💵", "yen": "💴", "bulb": "💡",
+        "bomb": "💣", "knife": "🔪", "gun": "🔫",
+        "camera": "📷", "video_camera": "📹",
+        "tv": "📺", "computer": "💻", "iphone": "📱",
+        "phone": "☎️", "email": "📧", "lock": "🔒",
+        "key": "🔑", "hammer": "🔨", "wrench": "🔧",
+        "gear": "⚙️", "link": "🔗", "scissors": "✂️",
+        "pencil": "✏️", "memo": "📝", "book": "📖",
+        "newspaper": "📰", "calendar": "📅",
+        "chart_with_upwards_trend": "📈",
+        "chart_with_downwards_trend": "📉",
+        "sunny": "☀️", "cloud": "☁️",
+        "umbrella": "☂️", "snowman": "☃️",
+        "snowflake": "❄️", "zap": "⚡",
+        "droplet": "💧", "ocean": "🌊",
+        "earth_americas": "🌎", "rainbow": "🌈",
+        "cherry_blossom": "🌸", "rose": "🌹",
+        "sunflower": "🌻", "tulip": "🌷",
+        "seedling": "🌱", "evergreen_tree": "🌲",
+        "palm_tree": "🌴", "cactus": "🌵",
+        "maple_leaf": "🍁", "fallen_leaf": "🍂",
+        "leaves": "🍃", "cat": "🐱", "dog": "🐶",
+        "mouse": "🐭", "hamster": "🐹",
+        "rabbit": "🐰", "fox_face": "🦊",
+        "bear": "🐻", "panda_face": "🐼",
+        "koala": "🐨", "tiger": "🐯", "lion": "🦁",
+        "cow": "🐮", "pig": "🐷", "frog": "🐸",
+        "monkey_face": "🐵", "see_no_evil": "🙈",
+        "hear_no_evil": "🙉", "speak_no_evil": "🙊",
+        "chicken": "🐔", "penguin": "🐧",
+        "bird": "🐦", "fish": "🐟", "whale": "🐳",
+        "butterfly": "🦋", "bee": "🐝", "bug": "🐛",
+        "apple": "🍎", "green_apple": "🍏",
+        "banana": "🍌", "grapes": "🍇",
+        "strawberry": "🍓", "peach": "🍑",
+        "cherries": "🍒", "pizza": "🍕",
+        "hamburger": "🍔", "fries": "🍟",
+        "ramen": "🍜", "sushi": "🍣", "bento": "🍱",
+        "rice": "🍚", "curry": "🍛", "cake": "🍰",
+        "birthday": "🎂", "candy": "🍬",
+        "chocolate_bar": "🍫", "coffee": "☕",
+        "tea": "🍵", "beer": "🍺", "beers": "🍻",
+        "wine_glass": "🍷", "sake": "🍶",
+    ]
+
+    /// 既知の標準絵文字ショートカット（:star:等）を
+    /// 実絵文字に置換する。連結（:star::glowing_star:）
+    /// にも効く。未知の表記・時刻・URL等はそのまま
+    private static func replacingStandardEmojiShortcuts(
+        _ text: String) -> String {
+        guard text.contains(":") else { return text }
+        var result = ""
+        result.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index] == ":" {
+                let nameStart = text.index(after: index)
+                var nameEnd = nameStart
+                while nameEnd < text.endIndex
+                    && (text[nameEnd].isASCII
+                        && (text[nameEnd].isLetter
+                            || text[nameEnd].isNumber
+                            || text[nameEnd] == "_"
+                            || text[nameEnd] == "+"
+                            || text[nameEnd] == "-")) {
+                    nameEnd = text.index(after: nameEnd)
+                }
+                if nameEnd > nameStart,
+                   nameEnd < text.endIndex,
+                   text[nameEnd] == ":",
+                   let emoji = standardEmojiShortcuts[
+                       String(text[nameStart..<nameEnd])] {
+                    result += emoji
+                    index = text.index(after: nameEnd)
+                    continue
+                }
+            }
+            result.append(text[index])
+            index = text.index(after: index)
+        }
+        return result
+    }
+
+    /// チャット本文を弾幕用に整える（改行を潰し、標準
+    /// 絵文字ショートカットを実絵文字にし、長すぎる
     /// ものは切り詰める。空なら nil）
     private static func chatText(_ raw: String) -> String? {
-        let text = raw
-            .replacingOccurrences(of: "\n", with: " ")
+        let text = replacingStandardEmojiShortcuts(
+            raw.replacingOccurrences(of: "\n", with: " "))
             .trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return nil }
         return text.count > 80 ? String(text.prefix(80)) : text
@@ -940,7 +1131,8 @@ final class DanmakuController: ObservableObject {
         let seconds = group(1) * 3600 + group(2) * 60 + group(3)
         var body = text
         body.removeSubrange(range)
-        body = body.trimmingCharacters(in: CharacterSet(charactersIn: " 　-–—:："))
+        body = replacingStandardEmojiShortcuts(body)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " 　-–—:："))
         guard !body.isEmpty, body.count <= 80 else { return nil }
         return DanmakuComment(time: Double(seconds), text: body)
     }

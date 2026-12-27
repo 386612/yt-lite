@@ -1739,12 +1739,51 @@ enum ITParse {
         return true
     }
 
+    /// 平文を断片へ。表示不可文字（□・私用領域等）は
+    /// □に揃えた画像なしカスタム絵文字の断片にし、
+    /// 通常文字はそのままの断片にする（順序維持）
+    private static func plainTextSegments(
+        _ text: String) -> [EmojiTextSegment] {
+        guard hasUndisplayable(text) else {
+            return text.isEmpty ? [] : [.init(text: text)]
+        }
+        var segments: [EmojiTextSegment] = []
+        var normal = ""
+        var placeholder = ""
+        func flushNormal() {
+            if !normal.isEmpty {
+                segments.append(.init(text: normal))
+                normal = ""
+            }
+        }
+        func flushPlaceholder() {
+            if !placeholder.isEmpty {
+                segments.append(.init(
+                    text: placeholder, isCustomEmoji: true))
+                placeholder = ""
+            }
+        }
+        for scalar in text.unicodeScalars {
+            if isUndisplayable(scalar) {
+                flushNormal()
+                placeholder += "□"
+            } else {
+                flushPlaceholder()
+                normal.unicodeScalars.append(scalar)
+            }
+        }
+        flushNormal()
+        flushPlaceholder()
+        return segments
+    }
+
     /// 本文runsを断片へ。カスタム絵文字runはtextが
     /// プレースホルダ（□・私用領域等）で、そのまま出すと
     /// 豆腐になるため、emoji画像のURLとショートカット
     /// 表記に置き換える（チャット・コメント共通）。
-    /// emoji情報が無い表示不可文字は除去する。
-    /// runsが無ければ空（平文はtext()側で取る）。
+    /// emoji情報が無い表示不可文字は画像なしカスタム
+    /// 絵文字の断片にする。runsが無く表示不可文字も
+    /// 無ければ空（平文はtext()側で取る）。
     /// sourceは診断の文脈表示用（ライブ／リプレイ／
     /// コメント）
     static func emojiSegments(
@@ -1753,12 +1792,15 @@ enum ITParse {
         guard let runs = dict(node)?["runs"] as? [Any]
         else {
             // runs無し（simpleText等）に表示不可文字が
-            // 入る形も診断に残す。平文側はsanitizedTextで除く
+            // 入る形も診断に残す。表示不可文字は
+            // 画像なしカスタム絵文字の断片として残し、
+            // トグルOFF時の行非表示判定に掛ける
             if let plain = text(node), hasUndisplayable(plain) {
                 recordUndisplayableDiag(
                     run: dict(node) ?? [:], emoji: nil,
                     text: plain, emojiURL: nil,
                     source: source)
+                return plainTextSegments(plain)
             }
             return []
         }
@@ -1805,9 +1847,29 @@ enum ITParse {
                 if shortcut.isEmpty {
                     shortcut = registeredShortcut
                 }
+                // カスタム判定はisCustomEmojiが正。無ければ
+                // emojiId・画像URL・表示不可文字の有無で見る
+                // （画像なし表示OFFで落とす対象の判定用）。
+                // ただし標準絵文字はemojiId自体が実絵文字
+                // （⭐等）なので、その形はカスタムとしない
+                let standardEmojiID = emojiID.flatMap {
+                    isEmojiLikeText($0) ? $0 : nil
+                }
+                let isCustom = (emoji?["isCustomEmoji"]
+                    as? Bool)
+                    ?? (standardEmojiID == nil
+                        && (emojiID != nil || emojiURL != nil
+                            || undisplayable))
                 let fallback: String
                 if isEmojiLikeText(text) {
                     fallback = text
+                } else if !isCustom,
+                          let standardEmojiID {
+                    // 標準絵文字はショートカット表記
+                    // （:star:等）でなく実絵文字を残す。
+                    // チャット欄は画像表示のまま、弾幕等の
+                    // 平文表示でも絵文字として流れる
+                    fallback = standardEmojiID
                 } else if !shortcut.isEmpty {
                     fallback = shortcut
                 } else if !text.isEmpty, !undisplayable {
@@ -1815,18 +1877,17 @@ enum ITParse {
                 } else {
                     fallback = ""
                 }
-                // カスタム判定はisCustomEmojiが正。無ければ
-                // emojiId・画像URL・表示不可文字の有無で見る
-                // （画像なし表示OFFで落とす対象の判定用）
-                let isCustom = (emoji?["isCustomEmoji"]
-                    as? Bool)
-                    ?? (emojiID != nil || emojiURL != nil
-                        || undisplayable)
                 segments.append(.init(
                     text: fallback, emojiURL: emojiURL,
                     isCustomEmoji: isCustom))
             } else if !text.isEmpty {
-                segments.append(.init(text: sanitizedText(text)))
+                // emoji情報が無い表示不可文字（リプレイの
+                // □等）は通常文字として除去せず、画像なし
+                // カスタム絵文字の断片にする。除去すると
+                // 本文が空のまま行だけ残り、トグルOFFでも
+                // 行非表示判定に掛からない
+                segments.append(
+                    contentsOf: plainTextSegments(text))
             }
         }
         return segments

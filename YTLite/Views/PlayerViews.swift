@@ -33,7 +33,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     let danmaku = DanmakuController()
     @Published var danmakuOn = Settings.danmakuEnabled
     /// 現在再生中（ミニプレーヤー含む）の動画
-    @Published var currentVideo: VideoItem?
+    @Published var currentVideo: VideoItem? {
+        didSet {
+            // 別動画へ移ったら前の動画の埋め込みを残さない。
+            // 残すと戻った時に承認なしでミニ側が自動再生する
+            if embedVideoID != nil,
+               embedVideoID != currentVideo?.id {
+                embedVideoID = nil
+            }
+        }
+    }
     /// 現在の再生がMusicの曲か（音声のみ再生）。
     /// YTLite側ミニプレーヤーは映像の代わりにアートワークを
     /// 表示し、タップでMusicへ切り替わって再生画面が開く
@@ -42,11 +51,16 @@ final class PlaybackSession: NSObject, ObservableObject,
             // Musicは音声のみでPiP対象外。動画側の
             // コントローラを残すとシステムが勝手に
             // PiPを始める余地になるため破棄する
-            if isMusicTrack { destroyPiPControllers() }
+            if isMusicTrack {
+                destroyPiPControllers()
+                // 同じIDの曲でも埋め込みは引き継がない
+                embedVideoID = nil
+            }
         }
     }
     /// 公式埋め込み再生中の動画ID（ミニプレーヤーでも表示する）
     @Published var embedVideoID: String? = nil
+    private var embedCancellables: Set<AnyCancellable> = []
     /// ミニプレーヤータップでMusic再生画面を開く信号
     /// （MusicViewが受けて展開する）
     @Published private(set) var musicNowPlayingRequestCounter = 0
@@ -291,6 +305,20 @@ final class PlaybackSession: NSObject, ObservableObject,
                 self?.refreshPiPControllerAvailability()
             }
         }
+        // 通常再生が復活したら埋め込みをクリアする。
+        // 再読み込みでplaybackStartedが一度落ちてから
+        // 立ち上がるため、再生途中の失敗で埋め込みを
+        // 承認した直後（既にtrue）に誤って消えることはない
+        player.$playbackStarted
+            .filter { $0 }
+            .sink { [weak self] _ in
+                guard let self, !self.isMusicTrack,
+                      self.embedVideoID != nil,
+                      self.embedVideoID
+                        == self.player.currentVideoID else { return }
+                self.embedVideoID = nil
+            }
+            .store(in: &embedCancellables)
         setupNowPlaying()
     }
 
@@ -643,6 +671,8 @@ final class PlaybackSession: NSObject, ObservableObject,
         // Music再生で切ったSponsorBlockを通常動画では戻す
         // （HDRトグルの有効条件にも使っているため）
         player.sponsorBlockEnabled = true
+        // 同じ動画のダウンロード再生でも埋め込みは残さない
+        embedVideoID = nil
         currentVideo = video
         // ローカル再生は関連一覧を持たないため、前へ／次へは
         // ここから始める（前の動画の関連を誤って開かない）
@@ -2734,6 +2764,14 @@ struct PlayerView: View {
                 // 「再生」を選んだ場合だけ表示する（エラー文は
                 // プレーヤー上に被せず、歯車メニュー内に表示する）
                 EmbedPlayerView(videoID: videoID)
+                    .onAppear {
+                        // 通常再生の復活でクリアされた後に同じ
+                        // エラーで再表示された場合も、最小化先の
+                        // ミニプレーヤーへ引き継げるよう揃える
+                        if session.embedVideoID != videoID {
+                            session.embedVideoID = videoID
+                        }
+                    }
                 // 埋め込みが全面を覆いドラッグ・コントロールが
                 // 届かないため、縮小ボタンだけ上に重ねる
                 VStack {
@@ -3818,7 +3856,13 @@ struct MiniPlayerView: View {
                             // 合成が重くなるため）。縮小時はminiRevealedで
                             // 着地直前に戻し、下敷きサムネイルで初回
                             // フレーム待ちの黒点滅を繋ぐ
-                            if session.embedVideoID == video.id {
+                            // 埋め込みは自動再生のため、動画ページ側と
+                            // 同時に出すと音声が二重になる。ページ表示中
+                            // （最小化遷移の着地直前含む）はミニ側に出さず、
+                            // 通常再生の再読み込み中（エラー解消後）も出さない
+                            if session.embedVideoID == video.id,
+                               session.presentedVideo == nil,
+                               controller.errorMessage != nil {
                                 EmbedPlayerView(videoID: video.id)
                                     .allowsHitTesting(false)
                             } else if session.presentedVideo == nil
