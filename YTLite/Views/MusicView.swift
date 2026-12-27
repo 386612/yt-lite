@@ -1429,37 +1429,7 @@ private struct MusicViewContent: View {
         // スクロールする形にする。YTLite側ホーム上部と
         // 同じく全デザインですりガラス（被せも他と同じ
         // 背景色。黒被せだと他より暗く見えたため揃えた）
-        ZStack {
-                switch index {
-                case 1: searchView
-                case 2: libraryView
-                default: homeView
-                }
-                // 詳細は開いたタブの中身の上に重ねる。
-                // タブを押すとRoot側で閉じる。左端からの
-                // 右スワイプでも戻れる（指に追従し、一定量
-                // または勢いで離すと閉じ、それ以外は戻る）。
-                // 背景ごとずらして下のタブ中身を見せる
-                // （詳細背景の初回フェードは抑制済み）
-                if index == tab, let openedList {
-                    // 追従量はラッパー側に閉じ込める（指の
-                    // 移動でタブ中身全体を再評価させない）
-                    MusicListBackSwipe(
-                        generation: state.nav.openedListGeneration,
-                        onClose: { [state] generation in
-                            guard state.nav.openedListGeneration
-                                    == generation else { return }
-                            state.nav.openedList = nil
-                            state.nav.openedTracks = []
-                        },
-                        tapSuppressor: state.nav.detailTapSuppressor) {
-                        listView(openedList)
-                            .background {
-                                detailBackground(tabIndex: index)
-                            }
-                    }
-                }
-            }
+        tabChangeModifiers(index, tabContent(index)
         // 背景はタブ中身自身が持つ（TabViewの背面に置くと
         // TabViewの不透明描画に隠れて見えない）
         .background {
@@ -1492,6 +1462,53 @@ private struct MusicViewContent: View {
         // （探す／詳細のスクロールだけ個別に後ろへ伸ばす）
         .ignoresSafeArea(.container,
                          edges: useFloatingTabBar ? .bottom : [])
+        )
+        // 再生画面の展開中はタブ中身（背景含む）を消し、
+        // 再生画面側の背景と再生画面だけを見せる
+        // （曲が無い時は消さない）
+        .modifier(MusicPlayerExpansionFadeModifier(
+            nowPlaying: state.nowPlaying,
+            enabled: currentTrack != nil))
+    }
+
+    @ViewBuilder
+    private func tabContent(_ index: Int) -> some View {
+        ZStack {
+                switch index {
+                case 1: searchView
+                case 2: libraryView
+                default: homeView
+                }
+                // 詳細は開いたタブの中身の上に重ねる。
+                // タブを押すとRoot側で閉じる。左端からの
+                // 右スワイプでも戻れる（指に追従し、一定量
+                // または勢いで離すと閉じ、それ以外は戻る）。
+                // 背景ごとずらして下のタブ中身を見せる
+                // （詳細背景の初回フェードは抑制済み）
+                if index == tab, let openedList {
+                    // 追従量はラッパー側に閉じ込める（指の
+                    // 移動でタブ中身全体を再評価させない）
+                    MusicListBackSwipe(
+                        generation: state.nav.openedListGeneration,
+                        onClose: { [state] generation in
+                            guard state.nav.openedListGeneration
+                                    == generation else { return }
+                            state.nav.openedList = nil
+                            state.nav.openedTracks = []
+                        },
+                        tapSuppressor: state.nav.detailTapSuppressor) {
+                        listView(openedList)
+                            .background {
+                                detailBackground(tabIndex: index)
+                            }
+                    }
+                }
+        }
+    }
+
+    private func tabChangeModifiers<Content: View>(
+        _ index: Int, _ content: Content) -> some View {
+        content
         .onChange(of: searchFocusRequest) { _, _ in
             // ヘッダーの検索アイコン（別タブのMusicView）から
             // 探すタブへ移った時にキーボードを出す
@@ -1511,12 +1528,6 @@ private struct MusicViewContent: View {
                 searchFocused = false
             }
         }
-        // 再生画面の展開中はタブ中身（背景含む）を消し、
-        // 再生画面側の背景と再生画面だけを見せる
-        // （曲が無い時は消さない）
-        .modifier(MusicPlayerExpansionFadeModifier(
-            nowPlaying: state.nowPlaying,
-            enabled: currentTrack != nil))
     }
 
     /// 再生バー／再生画面／トースト／シートのオーバーレイ。
@@ -1725,6 +1736,13 @@ private struct MusicViewContent: View {
 
     private func chromeSheetModifiers<Content: View>(
         _ content: Content) -> some View {
+        chromeSheetModifiersC(
+            chromeSheetModifiersB(
+                chromeSheetModifiersA(content)))
+    }
+
+    private func chromeSheetModifiersA<Content: View>(
+        _ content: Content) -> some View {
         content
         .sheet(isPresented: Binding(
             get: { showSettings },
@@ -1749,6 +1767,11 @@ private struct MusicViewContent: View {
         .sheet(isPresented: Binding(
             get: { showQueue },
             set: { showQueue = $0 })) { queueView }
+    }
+
+    private func chromeSheetModifiersB<Content: View>(
+        _ content: Content) -> some View {
+        content
         .sheet(isPresented: Binding(
             get: { showWaveformSettings },
             set: { showWaveformSettings = $0 })) {
@@ -1762,6 +1785,11 @@ private struct MusicViewContent: View {
                }) {
             lyricsProviderPickerView
         }
+    }
+
+    private func chromeSheetModifiersC<Content: View>(
+        _ content: Content) -> some View {
+        content
         .sheet(item: Binding(
             get: { saveTarget },
             set: { saveTarget = $0 })) { target in
@@ -1772,7 +1800,15 @@ private struct MusicViewContent: View {
         }
     }
 
+
     private func chromeChangeModifiers<Content: View>(
+        _ content: Content) -> some View {
+        chromeChangeModifiersC(
+            chromeChangeModifiersB(
+                chromeChangeModifiersA(content)))
+    }
+
+    private func chromeChangeModifiersA<Content: View>(
         _ content: Content) -> some View {
         content
         .onChange(of: isPresented) { _, presented in
@@ -1827,6 +1863,11 @@ private struct MusicViewContent: View {
                 WaveformAnalyzer.shared.decayToZero()
             }
         }
+    }
+
+    private func chromeChangeModifiersB<Content: View>(
+        _ content: Content) -> some View {
+        content
         .onChange(of: showLyrics) { _, _ in
             updateWaveformAnalyzer()
         }
@@ -1875,6 +1916,11 @@ private struct MusicViewContent: View {
                 playNext(auto: true)
             }
         }
+    }
+
+    private func chromeChangeModifiersC<Content: View>(
+        _ content: Content) -> some View {
+        content
         .onAppear {
             // Now Playing（ロック画面等）の次曲／前曲は
             // キューを持つこちらで実行する。状態はMusicState
@@ -1916,6 +1962,7 @@ private struct MusicViewContent: View {
             }
         }
     }
+
 
     // MARK: - ヘッダー／タブ
 
@@ -2646,6 +2693,8 @@ private struct MusicViewContent: View {
                                     startAt: Int.random(
                                         in: 0..<likedCached
                                             .count),
+                                    sourceBrowseID:
+                                        Self.likedPlaylistID,
                                     shuffle: true)
                             })
                     }
@@ -3940,6 +3989,10 @@ private struct MusicViewContent: View {
         // （曲行「…」で削除したら一覧からも消える）
         let isCachedList = list.id == Self.cachedPlaylistID
         let tracks = isCachedList ? cachedTracks : openedTracks
+        // オフライン詳細はbrowseIDを持たないため、
+        // 再生元判定には自動プレイリストのIDを使う
+        let listSourceBrowseID = isCachedList
+            ? Self.cachedPlaylistID : list.browseID
         // 「このプレイリストから削除」は自分のプレイリスト
         // 詳細の中だけに出す（アルバム／アーティスト／
         // いいねした曲／オフライン／他人のプレイリストでは
@@ -3981,7 +4034,7 @@ private struct MusicViewContent: View {
                                     .shouldSuppressTap
                                 else { return }
                                 playQueue(tracks, startAt: 0,
-                                          sourceBrowseID: list.browseID)
+                                          sourceBrowseID: listSourceBrowseID)
                             } label: {
                                 Label(L("再生"), systemImage: "play.fill")
                                     .font(.subheadline.bold())
@@ -3998,7 +4051,7 @@ private struct MusicViewContent: View {
                                 playQueue(tracks,
                                           startAt: Int.random(
                                             in: 0..<tracks.count),
-                                          sourceBrowseID: list.browseID,
+                                          sourceBrowseID: listSourceBrowseID,
                                           shuffle: true)
                             } label: {
                                 Image(systemName: "shuffle")
@@ -4036,7 +4089,7 @@ private struct MusicViewContent: View {
                         ForEach(tracks) { item in
                             trackRow(item, siblings: tracks,
                                          playlistID: removablePlaylistID,
-                                         sourceBrowseID: list.browseID,
+                                         sourceBrowseID: listSourceBrowseID,
                                          inDetail: true)
                         }
                     }
@@ -6769,7 +6822,9 @@ private struct MusicViewContent: View {
                     showToast(L("キャッシュ済みの曲がありません"))
                     return
                 }
-                playShortcutTracks(tracks, shuffle: shuffle)
+                playShortcutTracks(
+                    tracks, shuffle: shuffle,
+                    sourceBrowseID: Self.cachedPlaylistID)
             } else {
                 // 「いいねした曲」はbrowseIDそのものがIDで、
                 // VL接頭辞を付けない（取得経路・キャッシュ代替・
