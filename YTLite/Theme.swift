@@ -410,6 +410,7 @@ private struct YTLegacyBackButtonModifier: ViewModifier {
                                 .frame(width: 32, height: 32)
                                 .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(L("戻る"))
                     }
                     .ytToolbarGlass(liquidGlass)
                 }

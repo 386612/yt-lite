@@ -134,7 +134,9 @@ struct SyncedLyricsView: View {
     /// 求めて行に持たせ、bodyで再計算しない
     private var rows: [LyricRow] {
         guard interludeStyle != "off" else {
-            return lines.map { .line($0) }
+            return lines.enumerated().map {
+                .line($0.offset, $0.element)
+            }
         }
         // nextNonEmpty[i] = i以降の最初の非空行番号
         var nextNonEmpty = [Int?](repeating: nil,
@@ -179,11 +181,11 @@ struct SyncedLyricsView: View {
                 // ドットを出す間奏内の空行は♪と
                 // 二重表示になるため出さない
                 if !previousHasGap {
-                    result.append(.line(line))
+                    result.append(.line(index, line))
                 }
                 continue
             }
-            result.append(.line(line))
+            result.append(.line(index, line))
             if let row = gap(after: index) {
                 result.append(row)
                 previousHasGap = true
@@ -230,9 +232,12 @@ struct SyncedLyricsView: View {
                                         player.play()
                                     }
                                 }
+                                .accessibilityLabel(L("間奏"))
+                                .accessibilityAddTraits(.isButton)
                                 .id(row.id)
-                        } else if case .line(let line) = row {
-                        let isCurrent = line.id == currentIndex
+                        } else if case .line(let lineIndex,
+                                              let line) = row {
+                        let isCurrent = lineIndex == currentIndex
                         Group {
                             if wordSyncOn || !line.words.isEmpty,
                                !line.text.isEmpty {
@@ -246,8 +251,8 @@ struct SyncedLyricsView: View {
                                     text: line.text,
                                     words: line.words.map { SyncedLyricWord(time: $0.time - offset, end: $0.end - offset, text: $0.text) },
                                     start: line.time - offset,
-                                    end: (line.id + 1 < lines.count
-                                        ? lines[line.id + 1].time
+                                    end: (lineIndex + 1 < lines.count
+                                        ? lines[lineIndex + 1].time
                                         : line.time + 4) - offset)
                             } else {
                                 Text(line.text.isEmpty ? "♪" : line.text)
@@ -272,7 +277,14 @@ struct SyncedLyricsView: View {
                                     to: max(line.time - offset, 0))
                                 if !player.isPlaying { player.play() }
                             }
-                            .id(line.id)
+                            .accessibilityLabel(
+                                line.text.isEmpty
+                                    ? L("間奏") : line.text)
+                            .accessibilityAddTraits(
+                                isCurrent
+                                    ? [.isButton, .isSelected]
+                                    : .isButton)
+                            .id(lineIndex)
                         }
                     }
                     if let footer {
@@ -315,7 +327,20 @@ struct SyncedLyricsView: View {
                         needsRescroll = true
                     })
             .onChange(of: currentIndex) { _, index in
-                guard index >= 0 else { return }
+                if index < 0 {
+                    // 冒頭へ戻した時は先頭行へ戻す
+                    // （前奏間奏がある時は間奏側が送る）
+                    guard activeGapAfter == nil,
+                          !lines.isEmpty else { return }
+                    guard shouldAutoScroll else {
+                        needsRescroll = true
+                        return
+                    }
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo(0, anchor: .center)
+                    }
+                    return
+                }
                 guard shouldAutoScroll else {
                     needsRescroll = true
                     return
@@ -355,6 +380,8 @@ struct SyncedLyricsView: View {
                         } else if index >= 0 {
                             proxy.scrollTo(index,
                                            anchor: .center)
+                        } else if !lines.isEmpty {
+                            proxy.scrollTo(0, anchor: .center)
                         }
                     }
                 }
@@ -696,13 +723,16 @@ struct KaraokeLyricLineView: View {
 /// 歌詞の表示行。間奏ドット行は直前の行番号で識別する
 /// （前奏は-1）
 private enum LyricRow: Identifiable {
-    case line(SyncedLyricLine)
+    /// 行番号と行。現在行判定・スクロール先は保存済み
+    /// 歌詞のid（旧形式では全行0等があり得る）ではなく
+    /// 配列の位置で持つ
+    case line(Int, SyncedLyricLine)
     /// 間奏（直前の行番号、開始・終了のメディア時刻）
     case gap(after: Int, start: Double, end: Double)
 
     var id: String {
         switch self {
-        case .line(let line): return "line-\(line.id)"
+        case .line(let index, _): return "line-\(index)"
         case .gap(let after, _, _): return "gap-\(after)"
         }
     }

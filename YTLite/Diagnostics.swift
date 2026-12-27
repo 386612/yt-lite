@@ -367,6 +367,7 @@ enum RequestHistory {
     private static var cachedLines: [String]?
     private static var cachedPolling: Int?
     private static var flushWork: DispatchWorkItem?
+    private static var flushGeneration = 0
 
     static var enabled: Bool {
         UserDefaults.standard.bool(

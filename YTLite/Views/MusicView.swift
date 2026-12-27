@@ -1808,7 +1808,11 @@ private struct MusicViewContent: View {
             // オフライン時はplayNext側でキャッシュ済み曲
             // だけに絞られる。全曲失敗で回り続けないよう
             // 連続失敗はキュー曲数（上限10）で打ち切る
-            guard let error, currentTrack != nil,
+            // スキップ解決待ち（0.8秒まとめ）の間は旧曲が
+            // 鳴り続けている。その終了・エラーで新キューを
+            // 進めないよう、player側の曲と一致する時だけ効かせる
+            guard let error, let track = currentTrack,
+                  player.currentVideoID == track.id,
                   session.isMusicTrack else { return }
             // bot判定時は叩くほど悪化するため即止める
             if error.contains("bot")
@@ -1828,7 +1832,9 @@ private struct MusicViewContent: View {
         .onChange(of: player.ended) { _, ended in
             // Musicのキュー再生中だけ次曲へ（通常動画の終了で
             // 勝手にMusicが鳴り出さないよう現在曲一致を条件にする）
-            guard ended, currentTrack != nil else { return }
+            guard ended, let track = currentTrack,
+                  player.currentVideoID == track.id
+            else { return }
             if repeatMode == 2 {
                 player.play()
             } else {
@@ -2107,14 +2113,9 @@ private struct MusicViewContent: View {
                     // 公式クイックピック棚の所有曲除外は
                     // 棚ごとに1回だけ（表示判定と棚本体で
                     // 同じ絞り込みを繰り返さない）
-                    var quickPickItemsByShelf:
-                        [Int: [MusicItem]] = [:]
-                    for (index, shelf) in shelves.enumerated()
-                    where isQuickPicksShelf(shelf) {
-                        quickPickItemsByShelf[index] =
-                            excludingOwnPlaylistTracks(
-                                shelf.items, owned: derived.owned)
-                    }
+                    let quickPickItemsByShelf =
+                        quickPickItemsByShelf(
+                            owned: derived.owned)
                     let officialPicksVisible =
                         quickPickItemsByShelf.values.contains {
                             !$0.isEmpty
@@ -2162,6 +2163,17 @@ private struct MusicViewContent: View {
             }
             .refreshable { await loadHome(forceRefresh: true) }
         }
+    }
+
+    private func quickPickItemsByShelf(
+        owned: Set<String>) -> [Int: [MusicItem]] {
+        var result: [Int: [MusicItem]] = [:]
+        for (index, shelf) in shelves.enumerated()
+        where isQuickPicksShelf(shelf) {
+            result[index] = excludingOwnPlaylistTracks(
+                shelf.items, owned: owned)
+        }
+        return result
     }
 
     /// ホーム派生計算（曲一覧・クイックピック・所有曲集合）。
@@ -2336,6 +2348,7 @@ private struct MusicViewContent: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L("再生"))
                 Button {
                     playQueue(quickPicks,
                               startAt: Int.random(
@@ -2353,6 +2366,7 @@ private struct MusicViewContent: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L("シャッフル再生"))
             }
             .padding(.horizontal, 14)
             ForEach(quickPicks) { item in
@@ -2773,6 +2787,7 @@ private struct MusicViewContent: View {
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L("再生"))
                     if songs.count > 1 {
                         Button {
                             playQueue(songs,
@@ -2793,6 +2808,7 @@ private struct MusicViewContent: View {
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L("シャッフル再生"))
                     }
                 }
             }
@@ -2817,9 +2833,12 @@ private struct MusicViewContent: View {
     /// 追加棚の定義（見出し・検索語・曲だけに絞るか）。
     /// 公式ホームに同名の棚があるものは重ねない
     private struct ExtraShelfSpec: Identifiable {
+        /// 取得結果の絞り込み方。見出し文字列で判定すると
+        /// 見出しを変えた時に黙って壊れるため種別で持つ
+        enum Kind { case songs, albums, artists }
         let title: String
         let query: String
-        let songsOnly: Bool
+        let kind: Kind
         var id: String { title }
     }
 
@@ -2827,13 +2846,13 @@ private struct MusicViewContent: View {
         [
             ExtraShelfSpec(title: "日本のトップソング",
                            query: "日本のトップソング",
-                           songsOnly: true),
+                           kind: .songs),
             ExtraShelfSpec(title: "新着リリース",
                            query: "最新リリース アルバム",
-                           songsOnly: false),
+                           kind: .albums),
             ExtraShelfSpec(title: "人気のアーティスト",
                            query: "人気 アーティスト",
-                           songsOnly: false),
+                           kind: .artists),
         ].filter { spec in
             !shelves.contains(where: { $0.title == spec.title })
         }
@@ -2889,6 +2908,7 @@ private struct MusicViewContent: View {
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L("再生"))
                     if songs.count > 1 {
                         Button {
                             playQueue(songs,
@@ -2907,6 +2927,7 @@ private struct MusicViewContent: View {
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L("シャッフル再生"))
                     }
                 }
             }
@@ -3072,6 +3093,7 @@ private struct MusicViewContent: View {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundColor(.gray)
                     }
+                    .accessibilityLabel(L("クリア"))
                 }
             }
             .padding(.horizontal, 12)
@@ -3953,6 +3975,7 @@ private struct MusicViewContent: View {
                                         : Color(white: 0.18))
                                     .clipShape(Circle())
                             }
+                            .accessibilityLabel(L("シャッフル再生"))
                         }
                     }
                 }
@@ -7078,10 +7101,10 @@ private struct MusicViewContent: View {
         guard generation == state.home.extraShelfGeneration
         else { return }
         let chosen: [MusicItem]
-        if spec.songsOnly {
+        if spec.kind == .songs {
             let songs = items.filter { $0.videoID != nil }
             chosen = songs.count >= 4 ? songs : items
-        } else if spec.title == "新着リリース" {
+        } else if spec.kind == .albums {
             // アルバム／シングル（browse側）を優先する
             let albums = items.filter { $0.videoID == nil }
             chosen = albums.count >= 4 ? albums : items
@@ -7366,7 +7389,10 @@ struct SkipTrianglesView: View {
     private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
-    private let skipSpacing = 8.6
+    // 設定側に間隔の項目があるのに固定値で無視していた。
+    // 未設定時の見た目は従来の8.6のままにする
+    @AppStorage(Settings.skipSpacingKey)
+    private var storedSkipSpacing = 8.6
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
     @AppStorage(Settings.skipInnerFadeDurationKey) private var skipInnerFadeDuration = 0.35
@@ -7397,6 +7423,9 @@ struct SkipTrianglesView: View {
     }
     private var edgeFadeDuration: Double {
         min(max(skipEdgeFadeDuration, 0.01), 1)
+    }
+    private var skipSpacing: Double {
+        min(max(storedSkipSpacing, 0), 20)
     }
 
     var body: some View {
@@ -7436,8 +7465,7 @@ struct SkipTrianglesView: View {
 
     private func triangle(offset: CGFloat,
                           scale: CGFloat) -> some View {
-        Image(systemName: direction > 0
-              ? "play.fill" : "play.fill")
+        Image(systemName: "play.fill")
             .font(.system(size: 24))
             .foregroundColor(.white)
             .rotationEffect(.degrees(direction > 0 ? 0 : 180))

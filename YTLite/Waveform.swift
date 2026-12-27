@@ -143,6 +143,9 @@ final class WaveformAnalyzer: ObservableObject {
     private var sampleRate: Double = 44100
     private var channels: Int = 2
     private var isFloat = true
+    /// 整数PCMの場合のビット数（16/32のみ解析対象。
+    /// Float前提だけだと整数形式の経路で波形が平らになる）
+    private var integerBits = 0
     private var isInterleaved = true
     private var pending: [Float] = []
     /// 解析用スクラッチ（オーディオスレッドで確保しない）
@@ -370,6 +373,10 @@ final class WaveformAnalyzer: ObservableObject {
         channels = max(1, Int(format.mChannelsPerFrame))
         isFloat = format.mFormatFlags
             & kAudioFormatFlagIsFloat != 0
+        integerBits = !isFloat
+            && format.mFormatFlags
+                & kAudioFormatFlagIsSignedInteger != 0
+            ? Int(format.mBitsPerChannel) : 0
         isInterleaved = format.mFormatFlags
             & kAudioFormatFlagIsNonInterleaved == 0
         pending.removeAll(keepingCapacity: true)
@@ -390,26 +397,44 @@ final class WaveformAnalyzer: ObservableObject {
         defer { lock.unlock() }
         // 波形が見えていない間は解析せず素通りする
         // （タップ自体は付けっぱなし）
-        guard isAnalyzing, isFloat else { return }
+        // Floatと符号付き整数PCM（16/32bit）だけ解析する。
+        // それ以外（8bit・符号なし等）は素通りさせる
+        let bytesPerSample = isFloat ? 4
+            : (integerBits == 16 || integerBits == 32)
+                ? integerBits / 8 : 0
+        guard isAnalyzing, bytesPerSample > 0 else { return }
         // サンプルが再び届いた＝再生再開。一時停止の
         // 畳み込みが解析結果を上書きしないよう止める
         decayActive = false
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !buffers.isEmpty else { return }
+        // 1サンプルを-1〜1のFloatへ。整数は最大値で割る
+        func sample(_ data: UnsafeMutableRawPointer,
+                    _ index: Int) -> Float {
+            if isFloat {
+                return data.assumingMemoryBound(
+                    to: Float.self)[index]
+            }
+            if integerBits == 16 {
+                return Float(data.assumingMemoryBound(
+                    to: Int16.self)[index]) / 32768
+            }
+            return Float(data.assumingMemoryBound(
+                to: Int32.self)[index]) / 2147483648
+        }
         if isInterleaved {
             guard let data = buffers[0].mData else { return }
             let ch = channels
             // prepare時のチャンネル数前提で範囲外を読まない
             guard ch > 0,
                   Int(buffers[0].mDataByteSize)
-                      >= frames * ch * MemoryLayout<Float>.size
+                      >= frames * ch * bytesPerSample
             else { return }
-            let samples = data.assumingMemoryBound(to: Float.self)
             let scale = 1 / Float(ch)
             for frame in 0..<frames {
                 var sum: Float = 0
                 for c in 0..<ch {
-                    sum += samples[frame * ch + c]
+                    sum += sample(data, frame * ch + c)
                 }
                 pending.append(sum * scale)
             }
@@ -418,15 +443,14 @@ final class WaveformAnalyzer: ObservableObject {
             for buffer in buffers {
                 guard buffer.mData != nil,
                       Int(buffer.mDataByteSize)
-                          >= frames * MemoryLayout<Float>.size
+                          >= frames * bytesPerSample
                 else { return }
             }
             let scale = 1 / Float(count)
             for frame in 0..<frames {
                 var sum: Float = 0
                 for buffer in buffers {
-                    sum += buffer.mData!
-                        .assumingMemoryBound(to: Float.self)[frame]
+                    sum += sample(buffer.mData!, frame)
                 }
                 pending.append(sum * scale)
             }
@@ -602,6 +626,8 @@ struct CircularWaveformView: View {
             }
         }
         .allowsHitTesting(false)
+        // 装飾表示のためVoiceOverの対象にしない
+        .accessibilityHidden(true)
     }
 
     private func barsCanvas(levels: [Float],
@@ -1138,14 +1164,14 @@ private final class NCSMembraneRenderer: NSObject,
                 width: side, height: side,
                 znear: 0, zfar: 1))
             encoder.setRenderPipelineState(finalPipeline)
+            let rainbowPhase: Float =
+                (elapsed * Float(0.1))
+                    .truncatingRemainder(dividingBy: Float(1))
             var finalUniforms = FinalUniforms(
                 color: displayedColor,
-                mask: SIMD2(displayedMaskRadius, maskMode),
-                // 位相は約10秒で1周（棒レインボーと同じ速さ）
-                rainbow: SIMD2(
-                    displayedRainbow,
-                    (elapsed * 0.1)
-                        .truncatingRemainder(dividingBy: 1)))
+                mask: SIMD2<Float>(displayedMaskRadius, maskMode),
+                rainbow: SIMD2<Float>(
+                    displayedRainbow, rainbowPhase))
             encoder.setFragmentBytes(
                 &finalUniforms,
                 length: MemoryLayout<FinalUniforms>.stride,

@@ -98,6 +98,8 @@ enum L10n {
         "候補あり": "Candidate available",
         "失敗": "Failed",
         "Musicのプレイリスト（いいねした曲を含む）内の曲は再生した時に音声とアートワーク（設定画質）を保存し、曲行「…」の「キャッシュに追加」ではプレイリスト外の曲も保存して、次回からキャッシュで再生する。上限・容量・削除は設定→ストレージ管理。": "Songs in Music playlists (including Liked songs) are saved as audio with artwork (at the configured quality) when played, and \"Add to cache\" in the song row \"…\" menu also saves songs outside playlists, so they play from cache next time. For limits, size, and deletion, see Settings → Storage.",
+        "Musicへ切り替え": "Switch to Music",
+        "概要欄を閉じる": "Close description",
         "Musicの再生／一時停止": "Play/Pause Music",
         "Musicの前の曲": "Previous song in Music",
         "Musicの次の曲": "Next song in Music",

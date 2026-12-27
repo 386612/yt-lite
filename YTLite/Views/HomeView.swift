@@ -128,6 +128,9 @@ struct HomeView: View {
                     } label: {
                         chipLabel(chip.name)
                     }
+                    .accessibilityAddTraits(
+                        selectedChip == chip.name
+                            ? .isSelected : [])
                 }
             }
             .padding(.horizontal, 12)
@@ -186,12 +189,6 @@ struct HomeView: View {
                 Task { await load() }
             }
             Spacer()
-        } else if let errorMessage, videos.isEmpty {
-            Spacer()
-            ErrorStateView(message: errorMessage) {
-                Task { await load() }
-            }
-            Spacer()
         } else {
             ScrollViewReader { proxy in
             ScrollView {
@@ -204,9 +201,10 @@ struct HomeView: View {
                             path.append(.channel(channelID))
                         }
                         .onAppear {
-                            // 末尾5件以内で先読み（最後の1件だけだと止まりやすい）
-                            if let index = videos.firstIndex(where: { $0.id == video.id }),
-                               index >= videos.count - 5 {
+                            // 末尾5件以内で先読み（最後の1件だけだと止まりやすい）。
+                            // 全件走査のfirstIndexではなく末尾5件だけを見る
+                            if videos.suffix(5).contains(
+                                where: { $0.id == video.id }) {
                                 Task { await loadMore() }
                             }
                         }
@@ -412,6 +410,7 @@ struct YTLogoSearchBar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L("Musicへ切り替え"))
             Spacer()
             Button {
                 onSearchTap()

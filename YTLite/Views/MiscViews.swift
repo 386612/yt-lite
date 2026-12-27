@@ -1431,14 +1431,15 @@ struct HistoryView: View {
     private var groups: [(title: String, videos: [VideoItem])] {
         let calendar = Calendar.current
         let now = Date()
+        // 境界日は動画ごとに計算し直さず1回だけ求める
+        let weekAgo = calendar.date(byAdding: .day, value: -7, to: now)
+        let monthAgo = calendar.date(byAdding: .month, value: -1, to: now)
         func bucket(_ date: Date?) -> String {
             guard let date else { return "それ以前" }
             if calendar.isDateInToday(date) { return "今日" }
             if calendar.isDateInYesterday(date) { return "昨日" }
-            if let weekAgo = calendar.date(byAdding: .day, value: -7, to: now),
-               date >= weekAgo { return "今週" }
-            if let monthAgo = calendar.date(byAdding: .month, value: -1, to: now),
-               date >= monthAgo { return "今月" }
+            if let weekAgo, date >= weekAgo { return "今週" }
+            if let monthAgo, date >= monthAgo { return "今月" }
             return "それ以前"
         }
         let order = ["今日", "昨日", "今週", "今月", "それ以前"]
@@ -1464,12 +1465,15 @@ struct HistoryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                // グループ化（記録辞書の構築含む）は
+                // body評価ごとに1回だけ行う
+                let currentGroups = groups
                 VStack(spacing: 0) {
                     kindChips
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14,
                                    pinnedViews: [.sectionHeaders]) {
-                            ForEach(groups, id: \.title) { group in
+                            ForEach(currentGroups, id: \.title) { group in
                                 Section {
                                     ForEach(group.videos) { video in
                                         VideoRowView(
@@ -1491,7 +1495,7 @@ struct HistoryView: View {
                                         .background(YTColor.background)
                                 }
                             }
-                            if groups.isEmpty {
+                            if currentGroups.isEmpty {
                                 Text(verbatim: L("該当する履歴がありません"))
                                     .font(.footnote)
                                     .foregroundColor(YTColor.secondaryText)
@@ -2108,6 +2112,7 @@ struct MyPageView: View {
                     .font(.title3)
                     .foregroundColor(YTColor.primaryText)
             }
+            .accessibilityLabel(L("設定"))
         }
         .padding(.horizontal, 16)
         .padding(.top, 16)
@@ -2571,6 +2576,10 @@ struct SettingsSheetView: View {
     @State private var danmakuFontSize = Settings.danmakuFontSize
     @State private var danmakuDuration = Settings.danmakuDuration
     @State private var danmakuOpacity = Settings.danmakuOpacity
+    /// 弾幕スライダーをドラッグ中か。読み上げ等の
+    /// 調整操作はonEditingChangedを通らないため、
+    /// ドラッグ中でない値変化はその場で保存する
+    @State private var danmakuSliderEditing = false
     @State private var danmakuFPS = Settings.danmakuFPS
     @State private var danmakuLaneCount = Settings.danmakuLaneCount
     // ライブチャットメニューと同じ保存キー
@@ -3992,8 +4001,14 @@ struct SettingsSheetView: View {
                     // 指を離した時に1回だけ書く
                     Slider(value: $danmakuFontSize, in: 10...30, step: 1,
                            onEditingChanged: { editing in
+                               danmakuSliderEditing = editing
                                if !editing { Settings.danmakuFontSize = danmakuFontSize }
                            })
+                        .onChange(of: danmakuFontSize) { _, value in
+                            if !danmakuSliderEditing {
+                                Settings.danmakuFontSize = value
+                            }
+                        }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -4006,8 +4021,14 @@ struct SettingsSheetView: View {
                     // 指を離した時に1回だけ書く
                     Slider(value: $danmakuDuration, in: 3...12, step: 0.5,
                            onEditingChanged: { editing in
+                               danmakuSliderEditing = editing
                                if !editing { Settings.danmakuDuration = danmakuDuration }
                            })
+                        .onChange(of: danmakuDuration) { _, value in
+                            if !danmakuSliderEditing {
+                                Settings.danmakuDuration = value
+                            }
+                        }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -4020,8 +4041,14 @@ struct SettingsSheetView: View {
                     // 指を離した時に1回だけ書く
                     Slider(value: $danmakuOpacity, in: 0.2...1, step: 0.05,
                            onEditingChanged: { editing in
+                               danmakuSliderEditing = editing
                                if !editing { Settings.danmakuOpacity = danmakuOpacity }
                            })
+                        .onChange(of: danmakuOpacity) { _, value in
+                            if !danmakuSliderEditing {
+                                Settings.danmakuOpacity = value
+                            }
+                        }
                 }
                 Picker(LK("描画fps"), selection: $danmakuFPS) {
                     Text("30fps").tag(30)

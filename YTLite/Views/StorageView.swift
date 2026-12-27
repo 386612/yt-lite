@@ -70,12 +70,16 @@ enum StorageScanner {
 
     /// 1回の走査で配下ファイルを分類して合計する。
     /// 分類はルート直下のフォルダ名で行い、戻り値は
-    /// フォルダ名→容量（直下ファイルは空キー）
+    /// フォルダ名→容量（直下ファイルは空キー）。
+    /// excludingTopLevelの直下フォルダは中へ入らない
+    /// （別途走査する分を二重に数えないため）
     private static func classifiedSizes(
-        of root: URL?
+        of root: URL?,
+        excludingTopLevel: Set<String> = []
     ) -> [String: Int64] {
         guard let root else { return [:] }
         let keys: [URLResourceKey] = [.isRegularFileKey,
+                                      .isDirectoryKey,
                                       .totalFileAllocatedSizeKey,
                                       .fileAllocatedSizeKey, .fileSizeKey]
         guard let enumerator = FileManager.default.enumerator(
@@ -85,17 +89,23 @@ enum StorageScanner {
         let rootPath = root.standardizedFileURL.path
         var sizes: [String: Int64] = [:]
         for case let file as URL in enumerator {
-            let values = try? file.resourceValues(forKeys: Set(keys))
-            guard values?.isRegularFile == true else { continue }
-            let bytes = Int64(values?.totalFileAllocatedSize
-                              ?? values?.fileAllocatedSize
-                              ?? values?.fileSize ?? 0)
             let path = file.standardizedFileURL.path
             let relative = path.hasPrefix(rootPath + "/")
                 ? String(path.dropFirst(rootPath.count + 1))
                 : file.lastPathComponent
             let top = relative.split(separator: "/").first
                 .map(String.init) ?? ""
+            let values = try? file.resourceValues(forKeys: Set(keys))
+            if excludingTopLevel.contains(top) {
+                if values?.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard values?.isRegularFile == true else { continue }
+            let bytes = Int64(values?.totalFileAllocatedSize
+                              ?? values?.fileAllocatedSize
+                              ?? values?.fileSize ?? 0)
             sizes[top, default: 0] += bytes
         }
         return sizes
@@ -115,7 +125,10 @@ enum StorageScanner {
                 .filter { $0.key != "Downloads"
                     && $0.key != "MusicCache" }
                 .values.reduce(0, +)
-            let librarySizes = classifiedSizes(of: libraryURL)
+            // Cachesは直後に内訳付きで走査するため、
+            // Library側では中へ入らない（二重走査回避）
+            let librarySizes = classifiedSizes(
+                of: libraryURL, excludingTopLevel: ["Caches"])
             snapshot.webKit = librarySizes["WebKit"] ?? 0
             snapshot.otherLibrary = librarySizes
                 .filter { $0.key != "Caches" && $0.key != "WebKit" }
@@ -462,6 +475,12 @@ struct StorageManagementView: View {
     private var musicCacheLimitMB = 512
     @State private var snapshot: StorageSnapshot?
     @State private var measuring = true
+    /// 計測世代。重なった計測が古い順に終わっても、
+    /// 古いスナップショットで新しい表示を上書きしない
+    @State private var measureGeneration = 0
+    /// アプリ内データ容量。body評価のたびにUserDefaults全件の
+    /// 直列化で計算し直さず、計測時に1回だけ求める
+    @State private var appDataBytes: Int64 = 0
     @State private var busy = false
     @State private var confirm: ConfirmAction?
     @State private var info: StorageInfo?
@@ -733,7 +752,7 @@ struct StorageManagementView: View {
                     Text(verbatim: L("アプリ内データ"))
                         .foregroundColor(YTColor.primaryText)
                     Spacer()
-                    Text(Format.fileSize(AppDataKind.totalBytes))
+                    Text(Format.fileSize(appDataBytes))
                         .foregroundColor(YTColor.secondaryText)
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
@@ -842,8 +861,13 @@ struct StorageManagementView: View {
     // MARK: 操作
 
     private func measure() async {
+        measureGeneration += 1
+        let generation = measureGeneration
         measuring = true
-        snapshot = await StorageScanner.scan()
+        appDataBytes = AppDataKind.totalBytes
+        let scanned = await StorageScanner.scan()
+        guard generation == measureGeneration else { return }
+        snapshot = scanned
         measuring = false
     }
 
@@ -1394,11 +1418,15 @@ struct MusicCacheListView: View {
     /// 描画のたびにファイルを読まないよう一覧表示時に
     /// まとめて測り、画質変更でファイルが替わったら測り直す
     @State private var artworkSizes: [String: String] = [:]
+    /// 行の実ファイル容量と歌詞有無。描画のたびに行ごとに
+    /// statし直さず、上と同じ測定でまとめて求める
+    @State private var rowFileSizes: [String: Int64] = [:]
+    @State private var rowHasLyrics: [String: Bool] = [:]
 
     private var artworkSignature: String {
         musicCache.items.map {
             "\($0.id)|\($0.artworkFileName ?? "")"
-                + "|\($0.artworkBytes ?? 0)"
+                + "|\($0.artworkBytes ?? 0)|\($0.bytes)"
         }.joined(separator: ",")
     }
 
@@ -1435,7 +1463,10 @@ struct MusicCacheListView: View {
                             }
                         }
                         Spacer()
-                        Text(Format.fileSize(musicCache.fileSize(for: item)))
+                        Text(Format.fileSize(
+                            rowFileSizes[item.id]
+                                ?? item.bytes
+                                    + (item.artworkBytes ?? 0)))
                             .font(.caption)
                             .foregroundColor(YTColor.secondaryText)
                     }
@@ -1467,6 +1498,21 @@ struct MusicCacheListView: View {
             }
         }
         .task(id: artworkSignature) {
+            // 行容量・歌詞有無はここで1回だけ測り、
+            // 描画のたびのstatを避ける
+            rowFileSizes = Dictionary(
+                musicCache.items.map {
+                    ($0.id, musicCache.fileSize(for: $0))
+                },
+                uniquingKeysWith: { first, _ in first })
+            rowHasLyrics = Dictionary(
+                musicCache.items.map {
+                    ($0.id, FileManager.default.fileExists(
+                        atPath: MusicCacheStore
+                            .lyricsCacheFileURL(
+                                videoID: $0.id).path))
+                },
+                uniquingKeysWith: { first, _ in first })
             let targets: [(String, URL)] =
                 musicCache.items.compactMap { item in
                     guard let url = musicCache
@@ -1547,10 +1593,7 @@ struct MusicCacheListView: View {
         } else if let size = artworkSizes[artworkKey(item)] {
             parts.append(size)
         }
-        let lyricsURL = MusicCacheStore.lyricsCacheFileURL(
-            videoID: item.id)
-        parts.append(L(FileManager.default.fileExists(
-            atPath: lyricsURL.path)
+        parts.append(L(rowHasLyrics[item.id] == true
             ? "歌詞あり" : "歌詞なし"))
         return parts.joined(separator: " / ")
     }

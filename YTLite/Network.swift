@@ -240,7 +240,7 @@ enum AppNetwork {
         return URLCache(
             memoryCapacity: 16 * 1024 * 1024,
             diskCapacity: 128 * 1024 * 1024,
-            directoryURL: directory)
+            directory: directory)
     }()
 
     /// 専用HTTPキャッシュの消去（ストレージ管理用）

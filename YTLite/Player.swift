@@ -220,6 +220,22 @@ final class PlayerController: ObservableObject {
     /// 安全網も効かず止まり続ける。実際に再生状態になる
     /// まで短時間だけ見張って再開を掛け直す
     private var seekResumeTask: Task<Void, Never>? = nil
+    /// ±10秒スキップ連打の保留目標。連打中は目標時刻だけ
+    /// 加算し、0.3秒止まったら1回だけシークする（連打の
+    /// たびに未バッファ位置への読み込みを始めないため）。
+    /// 表示時刻は保留目標へ即追従させる
+    private var coalescedSeekTarget: Double? = nil
+    private var coalescedSeekTask: Task<Void, Never>? = nil
+    private var coalescedSeekGeneration = 0
+
+    /// 保留中の連打シークを破棄する（通常シーク・曲切替・
+    /// 停止で、古い目標が後から効かないように）
+    private func cancelCoalescedSeek() {
+        coalescedSeekGeneration += 1
+        coalescedSeekTask?.cancel()
+        coalescedSeekTask = nil
+        coalescedSeekTarget = nil
+    }
     /// 無進捗監視。アイテムがreadyToPlayになっても
     /// 再生位置が進まない形で止まることがあり、準備
     /// タイムアウトはready前しか見ていないため、そのまま
@@ -466,6 +482,10 @@ final class PlayerController: ObservableObject {
     /// 再読み込みで解決からやり直す時に、読み直し後の
     /// 再生位置として引き継ぐ値（loadが捕捉して消費する）
     private var reloadResumeTime: Double?
+    /// 引き継ぎ値（位置・字幕・音声トラック）の対象動画。
+    /// 同一動画の早期returnでは消費せず残すため、別の
+    /// 動画のloadへ誤って適用しないよう対象を保持する
+    private var reloadHandoffVideoID: String?
     /// AVFoundation -11819（メディア基盤リセット）の自動再試行回数
     private var mediaResetRetryCount = 0
     /// 再読み込みで解決からやり直す時に引き継ぐ字幕選択。
@@ -1132,22 +1152,31 @@ final class PlayerController: ObservableObject {
               musicCacheVideo: VideoItem? = nil,
               musicCacheSourceBrowseID: String? = nil) {
         if autoplay { activateAudioSessionEarly() }
-        // 再読み込みの引き継ぎ値はこのloadで消費する。
-        // 途中で別の動画へ切り替わっても次のloadへ残さない
-        let resumeOverride = reloadResumeTime
-        reloadResumeTime = nil
-        let captionRestore: (pending: Bool, id: String?) =
-            (captionRestorePending, captionRestoreID)
-        captionRestorePending = false
-        captionRestoreID = nil
-        let audioTrackRestore = audioTrackRestoreID
-        audioTrackRestoreID = nil
         guard force || currentVideoID != videoID
                 || currentAudioOnly != audioOnly else {
+            // 同一動画の早期returnでは再読み込みの引き継ぎ値を
+            // 消費しない（このloadでは使われないため、後続の
+            // 実際の再読み込みで使えるよう残す）
             if autoplay && player.rate == 0,
                errorMessage == nil { play() }
             return
         }
+        // 再読み込みの引き継ぎ値は対象動画のloadでだけ消費する。
+        // 別の動画へ切り替わった場合は適用せず捨てる
+        let handoffApplies = reloadHandoffVideoID == videoID
+        let resumeOverride = handoffApplies
+            ? reloadResumeTime : nil
+        reloadResumeTime = nil
+        let captionRestore: (pending: Bool, id: String?) =
+            handoffApplies
+            ? (captionRestorePending, captionRestoreID)
+            : (false, nil)
+        captionRestorePending = false
+        captionRestoreID = nil
+        let audioTrackRestore = handoffApplies
+            ? audioTrackRestoreID : nil
+        audioTrackRestoreID = nil
+        reloadHandoffVideoID = nil
         if let previousID = currentVideoID {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: previousID)
@@ -1202,6 +1231,7 @@ final class PlayerController: ObservableObject {
         // 進める（完了側のitem照合と二重に守る）
         seekGeneration += 1
         pendingSeekTarget = nil
+        cancelCoalescedSeek()
         isLoading = true
         isBuffering = false
         errorMessage = nil
@@ -1397,7 +1427,7 @@ final class PlayerController: ObservableObject {
                 guard let self, self.currentVideoID == videoID,
                       self.errorMessage == nil else { return }
                 let segments = await SponsorBlock.segments(videoID: videoID)
-                guard let self, self.currentVideoID == videoID else { return }
+                guard self.currentVideoID == videoID else { return }
                 self.sponsorSegments = segments
             }
         }
@@ -2355,6 +2385,7 @@ final class PlayerController: ObservableObject {
         prefetched[cacheKey] = nil
         prefetchedAt[cacheKey] = nil
         reloadResumeTime = position > 0 ? position : nil
+        reloadHandoffVideoID = videoID
         captionRestorePending = true
         captionRestoreID = selectedCaptionID
         audioTrackRestoreID = preferredAudioTrackID
@@ -2719,6 +2750,7 @@ final class PlayerController: ObservableObject {
         seekResumeTask = nil
         seekGeneration += 1
         pendingSeekTarget = nil
+        cancelCoalescedSeek()
         pendingResumeTime = 0
         boosting = false
         boostWasPlaying = false
@@ -2871,12 +2903,10 @@ final class PlayerController: ObservableObject {
         wantsToPlay = true
         // 音声セッションは再生開始時に有効化する（起動時に有効化すると
         // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）。
-        // load開始時に裏で有効化済みなら、再生のたびに
-        // メインスレッドで同期setActiveしない
-        if !audioSessionActivated {
-            audioSessionActivated = true
-            try? AVAudioSession.sharedInstance().setActive(true)
-        }
+        // loadを経ない初回再生でもメインスレッドで同期setActive
+        // しない（数百ms引っかかることがある）。裏で有効化し、
+        // 再生開始自体は待たせない（load開始時と同じ方式）
+        activateAudioSessionEarly()
         if ended {
             ended = false
             player.seek(to: .zero)
@@ -2980,6 +3010,10 @@ final class PlayerController: ObservableObject {
     /// ショート（短い）とMusic（音声のみ・歌詞位置）は
     /// ずれの影響が大きいため常に正確に飛ばす
     func seek(to seconds: Double, exact: Bool = false) {
+        // 通常シーク（シークバー・歌詞タップ等）が来たら
+        // 保留中の連打目標は捨てる。連打の確定時は保留を
+        // 先に消してからここへ来るので影響しない
+        cancelCoalescedSeek()
         ended = false
         seekGeneration += 1
         let generation = seekGeneration
@@ -2997,9 +3031,14 @@ final class PlayerController: ObservableObject {
                 && seconds <= range.start.seconds
                     + range.duration.seconds + 0.5
         } ?? false
+        // 距離は表示時刻でなく実位置で見る。連打確定時は
+        // 表示時刻が既に目標へ追従しているため、表示で見ると
+        // 遠い位置でも常に正確シークになってしまう
+        let actualTime = player.currentTime().seconds
         let tolerance: CMTime = exact || buffered || loopEnabled
             || currentAudioOnly
-            || abs(seconds - currentTime) <= 2
+            || abs(seconds - (actualTime.isFinite
+                              ? actualTime : currentTime)) <= 2
             ? .zero
             : CMTime(seconds: 1, preferredTimescale: 600)
         // automaticallyWaitsToMinimizeStalling=false のため、シーク先が
@@ -3092,10 +3131,35 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    /// ±10秒スキップ。連打中は目標時刻だけ加算して表示を
+    /// 追従させ、0.3秒止まったら1回だけシークする。
+    /// 単発でも0.3秒遅れるが、表示は即動くため体感の
+    /// 反応は落ちない想定（実機確認待ち）
     func seekBy(_ delta: Double) {
-        let target = min(max(currentTime + delta, 0),
-                         duration > 0 ? duration : currentTime + delta)
-        seek(to: target)
+        let base = coalescedSeekTarget ?? currentTime
+        let target = min(max(base + delta, 0),
+                         duration > 0 ? duration
+                             : max(base + delta, 0))
+        coalescedSeekTarget = target
+        coalescedSeekGeneration += 1
+        let generation = coalescedSeekGeneration
+        // 保留中も位置監視が旧位置を書き戻さないよう
+        // 実行中シークと同じ保持を効かせる
+        pendingSeekTarget = target
+        pendingSeekStartedAt = Date()
+        currentTime = target
+        ended = false
+        coalescedSeekTask?.cancel()
+        coalescedSeekTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled,
+                  generation == self.coalescedSeekGeneration,
+                  let target = self.coalescedSeekTarget
+            else { return }
+            self.coalescedSeekTarget = nil
+            self.coalescedSeekTask = nil
+            self.seek(to: target)
+        }
     }
 
     /// 現在の統計情報（歯車メニュー表示用、1行分）
@@ -3564,6 +3628,7 @@ final class PlayerController: ObservableObject {
         // 世代を進める（完了側のitem照合と二重に守る）
         seekGeneration += 1
         pendingSeekTarget = nil
+        cancelCoalescedSeek()
         pendingResumeTime = 0
         loadGeneration += 1
         loadTask?.cancel()

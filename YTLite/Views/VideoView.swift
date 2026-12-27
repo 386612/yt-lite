@@ -180,6 +180,12 @@ struct VideoView: View {
     @ObservedObject private var offlineState = OfflineState.shared
     @State private var showDescription = false
     @State private var showCommentsSheet = false
+    /// コメント／ライブチャットの入力中テキスト保持
+    /// （パネルを閉じて開き直しても消えない。動画切替時は
+    /// VideoView自体が.id(video.id)で作り直される）
+    @State private var commentDraftBox = InputDraftBox()
+    @State private var commentReplyBox = ReplyTargetBox()
+    @State private var chatDraftBox = InputDraftBox()
 
     @State private var isSubscribed = false
     @State private var subscribeTouched = false
@@ -327,7 +333,11 @@ struct VideoView: View {
                                           withAnimation(.easeInOut(duration: 0.25)) {
                                               showCommentsSheet = false
                                           }
-                                      })
+                                      },
+                                      externalDraft:
+                                          commentDraftBox.binding,
+                                      externalReplyTarget:
+                                          commentReplyBox.binding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     // 最小化ドラッグに連動してコンテンツと同じくフェードする。
                     // 残したままだとミニプレーヤー遷移中もコメントが残り、
@@ -362,7 +372,8 @@ struct VideoView: View {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 showLiveChatSheet = false
                             }
-                        })
+                        },
+                        externalDraft: chatDraftBox.binding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottom)
                     .modifier(PageTransitionFadeModifier(
@@ -430,7 +441,8 @@ struct VideoView: View {
                                 .easeInOut(duration: 0.25)) {
                                 fullscreenChatOpen = false
                             }
-                        })
+                        },
+                        externalDraft: chatDraftBox.binding)
                         .frame(width: min(340, geo.size.width * 0.42))
                         .frame(maxHeight: .infinity)
                         .background(Color.black)
@@ -452,6 +464,7 @@ struct VideoView: View {
                             .ytFrostedCircle()
                             .contentShape(Circle())
                     }
+                    .accessibilityLabel(L("ライブチャット"))
                     .opacity(session.fullscreenControlsVisible
                              ? 1 : 0)
                     .allowsHitTesting(
@@ -744,6 +757,9 @@ struct VideoView: View {
                         .padding(.trailing, 10)
                         .padding(.vertical, 8)
                     }
+                    .accessibilityLabel(L("いいね"))
+                    .accessibilityAddTraits(
+                        likeState == 1 ? .isSelected : [])
                     Rectangle()
                         .fill(Color(white: 0.35))
                         .frame(width: 1, height: 18)
@@ -756,6 +772,9 @@ struct VideoView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                     }
+                    .accessibilityLabel(L("低評価"))
+                    .accessibilityAddTraits(
+                        likeState == 2 ? .isSelected : [])
                 }
                 .background(YTColor.surface)
                 .cornerRadius(18)
@@ -856,6 +875,7 @@ struct VideoView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L("概要欄を閉じる"))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1300,6 +1320,11 @@ struct VideoView: View {
             newState == 0 ? .remove : (newState == 1 ? .like : .dislike)
         if await api.rate(videoID: current.id, action: action) {
             likeState = newState
+            // 詳細保持分にも反映し、開き直した時に
+            // 操作前の状態へ戻らないようにする
+            if session.detailSnapshot?.videoID == video.id {
+                session.detailSnapshot?.likeState = newState
+            }
         } else {
             alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
         }
@@ -1314,6 +1339,9 @@ struct VideoView: View {
         let target = !isSubscribed
         if await api.setSubscribed(channelID: current.channelID, subscribed: target) {
             isSubscribed = target
+            if session.detailSnapshot?.videoID == video.id {
+                session.detailSnapshot?.isSubscribed = target
+            }
         } else {
             alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
         }
@@ -1466,8 +1494,10 @@ struct VideoView: View {
                     player: session.player)
             }
             : nil
+        var commentsFetched = page.commentsContinuation == nil
         if let token = page.commentsContinuation,
            let fetched = try? await api.commentsPage(continuation: token) {
+            commentsFetched = true
             comments = fetched.comments
             commentsNextToken = fetched.continuation
             commentsSortTokens = fetched.sortTokens
@@ -1477,6 +1507,10 @@ struct VideoView: View {
             }
         }
         commentsLoading = false
+        // コメント取得に失敗した回を新鮮な保持分として
+        // 保存すると、10分間コメント空のまま再取得が
+        // 省かれてしまうため、その回は保存しない
+        if commentsFetched {
         session.detailSnapshot = VideoDetailSnapshot(
             videoID: video.id, fetchedAt: Date(),
             detail: detail, channel: channel,
@@ -1492,6 +1526,7 @@ struct VideoView: View {
             liveChatStartsWithTop: liveChatStartsWithTop,
             liveChatIsReplay: liveChatIsReplay,
             liveChatSendParams: liveChatSendParams)
+        }
         await danmakuTask?.value
     }
 }
@@ -3179,6 +3214,9 @@ struct CommentRowView: View {
                                       ? "hand.thumbsup.fill" : "hand.thumbsup")
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(L("いいね"))
+                        .accessibilityAddTraits(
+                            liked ? .isSelected : [])
                         Image(systemName: "hand.thumbsdown")
                         if !isReply {
                             Button {
@@ -3187,6 +3225,7 @@ struct CommentRowView: View {
                                 Image(systemName: "text.bubble")
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(L("返信"))
                         }
                         // 投稿者ハート（公式はいいね行に
                         // 投稿者アイコン＋右下ハート）
@@ -3512,6 +3551,29 @@ private final class CommentPanelLayoutState: ObservableObject {
     @Published var offset: CGFloat = 0
 }
 
+/// 入力中テキストの保持箱。コメント／チャットパネルは
+/// 閉じるとビューごと破棄されるため、下書きを動画ページ側の
+/// 購読されない保持物に置き、開き直しても消えないようにする
+/// （@Stateで持つと1文字ごとに動画ページ全体が再評価される）
+@MainActor
+private final class InputDraftBox {
+    var text = ""
+    var binding: Binding<String> {
+        Binding(get: { self.text }, set: { self.text = $0 })
+    }
+}
+
+/// 返信先の保持箱。下書きだけ戻って返信モードが外れると
+/// 通常コメントとして投稿されてしまうため、返信先も一緒に保つ
+@MainActor
+private final class ReplyTargetBox {
+    var target: CommentItem?
+    var binding: Binding<CommentItem?> {
+        Binding(get: { self.target },
+                set: { self.target = $0 })
+    }
+}
+
 /// ライブチャットの最下部追従判定。スクロールのたびに
 /// 状態を更新して一覧全体を再評価しないよう、購読されない
 /// 保持物に置く（末尾センチネルの位置で判定する）
@@ -3606,6 +3668,11 @@ struct CommentsSheetView: View {
     var defaultHeight: CGFloat? = nil
     var maxHeight: CGFloat? = nil
     var onClose: (() -> Void)? = nil
+    /// 入力中テキストの外部保持先（パネルを閉じても
+    /// 下書きが消えないよう呼び出し側が持つ）
+    var externalDraft: Binding<String>? = nil
+    /// 返信先の外部保持先（下書きと一緒に保つ）
+    var externalReplyTarget: Binding<CommentItem?>? = nil
     /// 高さ・下ずれは専用状態に置き、枠モディファイアだけが
     /// 購読する（ドラッグでコメント一覧を再評価しない）
     // 購読するとドラッグで一覧全体が再評価されるため保持のみ
@@ -3657,13 +3724,19 @@ struct CommentsSheetView: View {
         // いいね順でも固定→投稿主の優先は維持し、
         // 各グループ内をいいね数の多い順にする
         // （同数は取得順を保つ安定ソート）
+        // いいね数は比較のたびに文字列解析し直さず、
+        // 先に1回だけ数値化してから並べ替える
         let ordered = sortLikes
-            ? deduped.enumerated().sorted { a, b in
-                let av = a.element.likeCount
-                    ?? Format.countValue(a.element.likeCountText)
-                let bv = b.element.likeCount
-                    ?? Format.countValue(b.element.likeCountText)
-                return av != bv ? av > bv : a.offset < b.offset
+            ? deduped.enumerated().map { entry in
+                (offset: entry.offset,
+                 value: entry.element.likeCount
+                     ?? Format.countValue(
+                         entry.element.likeCountText),
+                 element: entry.element)
+            }.sorted { a, b in
+                a.value != b.value
+                    ? a.value > b.value
+                    : a.offset < b.offset
             }.map(\.element)
             : deduped
         return ordered.pinnedThenCreatorFirst
@@ -3940,7 +4013,22 @@ struct CommentsSheetView: View {
         }
         .onAppear {
             if nextToken == nil { nextToken = continuation }
+            // 前回閉じた時の下書きを戻す
+            if draft.isEmpty,
+               let saved = externalDraft?.wrappedValue,
+               !saved.isEmpty {
+                draft = saved
+            }
+            if replyTarget == nil {
+                replyTarget = externalReplyTarget?.wrappedValue
+            }
             refreshDisplayedCache()
+        }
+        .onChange(of: draft) { _, value in
+            externalDraft?.wrappedValue = value
+        }
+        .onChange(of: replyTarget) { _, value in
+            externalReplyTarget?.wrappedValue = value
         }
         // ショート等、表示後にトークンが届く場合に追従する
         .onChange(of: continuation) { _, token in
@@ -3989,6 +4077,8 @@ struct CommentsSheetView: View {
         }
         .buttonStyle(.plain)
         .disabled(sorting)
+        .accessibilityAddTraits(
+            selected ? .isSelected : [])
     }
 
     /// いいね順チップ。取得済みコメントをいいね数順に
@@ -4022,6 +4112,8 @@ struct CommentsSheetView: View {
         }
         .buttonStyle(.plain)
         .disabled(sorting)
+        .accessibilityAddTraits(
+            sortLikes ? .isSelected : [])
     }
 
     /// タイムスタンプ付きだけに絞るトグル。並び替えチップと
@@ -4046,6 +4138,8 @@ struct CommentsSheetView: View {
                 .cornerRadius(12)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(
+            timestampOnly ? .isSelected : [])
     }
 
     /// 絞り込み中の表示が少ない時は続きを自動で追加取得する
@@ -4830,6 +4924,9 @@ struct LiveChatView: View {
     var defaultHeight: CGFloat? = nil
     var maxHeight: CGFloat? = nil
     var onHide: (() -> Void)? = nil
+    /// 入力中テキストの外部保持先（縦／横パネルを
+    /// 切り替えても下書きが消えないよう呼び出し側が持つ）
+    var externalDraft: Binding<String>? = nil
     /// 高さ・下ずれはコメントパネルと同じ専用状態に置き、枠
     /// モディファイアだけが購読する（ドラッグで一覧を再評価しない）
     // 購読するとドラッグで一覧全体が再評価されるため保持のみ
@@ -4869,10 +4966,6 @@ struct LiveChatView: View {
     private let api = InnerTubeData()
     private let emojiStore = EmojiImageStore.shared
 
-    private var canSwitchMode: Bool {
-        topContinuation != nil && allContinuation != nil
-    }
-
     private var viewerCount: String? {
         guard let text = viewerCountText, !text.isEmpty else {
             return nil
@@ -4882,15 +4975,6 @@ struct LiveChatView: View {
             .replacingOccurrences(of: "人が", with: "")
             .trimmingCharacters(in: .whitespaces)
         return cleaned.isEmpty ? nil : cleaned
-    }
-
-    private var headerTitle: String {
-        if isReplay { return L("チャットのリプレイ") }
-        if canSwitchMode {
-            return (showingTop ?? startsWithTop ?? true)
-                ? L("トップチャット") : L("すべてのチャット")
-        }
-        return L("ライブチャット")
     }
 
     /// 上のバー＋ヘッダー（bodyの型検査が重くなりすぎたため分割）
@@ -5406,6 +5490,15 @@ struct LiveChatView: View {
             withAnimation(.easeOut(duration: 0.35).delay(0.1)) {
                 pinnedAppeared = true
             }
+            // 前回閉じた時の下書きを戻す
+            if draft.isEmpty,
+               let saved = externalDraft?.wrappedValue,
+               !saved.isEmpty {
+                draft = saved
+            }
+        }
+        .onChange(of: draft) { _, value in
+            externalDraft?.wrappedValue = value
         }
         // 固定コメントはパネルを開いた後に届くことがあり、
         // メッセージ更新自体はアニメーション無しのため、

@@ -368,6 +368,12 @@ struct RootView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        item.label.isEmpty
+                            ? L("作成") : item.label)
+                    .accessibilityAddTraits(
+                        selected == index
+                            ? .isSelected : [])
                 }
             }
         }
@@ -1076,6 +1082,7 @@ struct RoutePage: View {
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
+        .accessibilityLabel(L("戻る"))
         // Liquid Glass時のみガラス円、既存デザインでは素のまま
         // （他ページの戻るボタンと見た目を揃える）
         .ytGlassCircleOnly(size: 36)

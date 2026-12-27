@@ -1412,11 +1412,6 @@ struct MusicAPI {
                     ?? ITParse.feedContinuation(in: json))
     }
 
-    private static func trackItems(
-        in json: [String: Any]) -> [MusicItem] {
-        trackPage(in: json).items
-    }
-
     /// 本体の棚（プレイリスト／アルバム／いいねした曲等）
     /// の contents。sectionList の中から探し、プレイリスト
     /// 棚を最優先、無ければ最初の曲棚を使う。おすすめ等の

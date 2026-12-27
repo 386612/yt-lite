@@ -959,19 +959,22 @@ private struct ShortPageView: View {
             railButton(icon: likeState == 1 ? "heart.fill" : "heart",
                        label: Format.normalizeCountText(
                            shortLikeCountText ?? short.likeCountText)
-                           ?? L("いいね")) {
+                           ?? L("いいね"),
+                       accessibilityLabel: L("いいね")) {
                 Task { await toggleLike() }
             }
             railButton(icon: "text.bubble.fill",
                        label: (shortCommentCount ?? short.commentCount)
                            .map { Format.compactCount($0) }
-                           ?? L("コメント")) {
+                           ?? L("コメント"),
+                       accessibilityLabel: L("コメント")) {
                 showComments = true
             }
             if let url = URL(string: "https://www.youtube.com/shorts/\(short.id)") {
                 ShareLink(item: url) {
                     railLabel(icon: "arrowshape.turn.up.right.fill", label: L("共有"))
                 }
+                .accessibilityLabel(L("共有"))
             }
             Menu {
                 Button {
@@ -992,6 +995,7 @@ private struct ShortPageView: View {
                 railLabel(icon: "ellipsis", label: "")
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(L("その他"))
             // レール最下部は曲のアイコン（角丸四角、公式方式）。
             // タップで音源ページを開く（下の音源行と同じ）
             Button {
@@ -1018,6 +1022,8 @@ private struct ShortPageView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(
+                audioInfo?.title ?? L("オリジナル音源"))
         }
     }
 
@@ -1119,11 +1125,17 @@ private struct ShortPageView: View {
 
 
     private func railButton(icon: String, label: String,
+                            accessibilityLabel: String,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             railLabel(icon: icon, label: label)
         }
         .buttonStyle(.plain)
+        // 表示ラベルは件数のため、VoiceOverでは操作名を読む。
+        // 件数は値として併せて読めるようにする
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(label == accessibilityLabel
+                            ? "" : label)
     }
 
     private func railLabel(icon: String, label: String) -> some View {
@@ -1539,6 +1551,7 @@ private struct CreatorChannelPageView: View {
                         .frame(width: 40, height: 40)
                         .contentShape(Circle())
                 }
+                .accessibilityLabel(L("戻る"))
                 .ytFrostedCircle(interactive: false)
                 Spacer()
             }
@@ -1704,6 +1717,8 @@ private struct CreatorChannelPageView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(
+                    sort == order ? .isSelected : [])
             }
             Spacer(minLength: 0)
         }
@@ -1755,6 +1770,9 @@ private struct CreatorChannelPageView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    // セル内は再生回数だけのため、VoiceOverでは
+                    // タイトルを読む
+                    .accessibilityLabel(video.title)
                     .onAppear {
                         // 追加読み込みは取得順の末尾基準
                         if video.id == videos.last?.id {

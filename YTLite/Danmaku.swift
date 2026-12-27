@@ -1424,6 +1424,9 @@ struct DanmakuOverlayView: View {
             }
         }
         .clipped()
+        // 流れるコメントはVoiceOverで辿れないため対象外にする
+        // （コメント本文はコメント欄側で読める）
+        .accessibilityHidden(true)
         .onChange(of: clock.currentTime) { _, newValue in
             // シーク等の大きな跳びは即アンカー更新、通常は緩やかに寄せる。
             // 補正を強くすると補間との差がそのまま跳びとして見えるため

@@ -242,7 +242,7 @@ struct MusicPlaylistQuery: EntityStringQuery {
            }) {
             entities.append(MusicPlaylistEntity(
                 id: MusicPlaylistEntity.offlineID,
-                title: "オフライン", countText: nil))
+                title: L("オフライン"), countText: nil))
         }
         // 「いいねした曲」も同様に、未ログイン等で一覧に
         // 無くても保存済みショートカットから解決できるようにする
@@ -252,23 +252,33 @@ struct MusicPlaylistQuery: EntityStringQuery {
            }) {
             entities.append(MusicPlaylistEntity(
                 id: MusicPlaylistEntity.likedID,
-                title: "いいねした曲", countText: nil))
+                title: L("いいねした曲"), countText: nil))
         }
-        if entities.count < identifiers.count {
+        // 要求順に並べ直し、重複IDは1件にまとめる
+        // （一覧側の並びや重複で解決結果がぶれないように）
+        var seen = Set<String>()
+        let ordered = identifiers.compactMap { id in
+            entities.first { $0.id == id }
+        }.filter { seen.insert($0.id).inserted }
+        if ordered.count < Set(identifiers).count {
             Diag.record(
                 Diag.shortcut,
                 "プレイリスト解決不足: 要求\(identifiers.count)件"
-                    + " 解決\(entities.count)件"
+                    + " 解決\(ordered.count)件"
                     + "（保存済みショートカットの対象が"
                     + "一覧に無い可能性）")
         }
-        return entities
+        return ordered
     }
 
     func entities(matching string: String) async throws
         -> [MusicPlaylistEntity] {
-        await allPlaylists().filter {
-            $0.title.localizedCaseInsensitiveContains(string)
+        let query = string.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let all = await allPlaylists()
+        guard !query.isEmpty else { return all }
+        return all.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
         }
     }
 
@@ -297,8 +307,8 @@ struct MusicPlaylistQuery: EntityStringQuery {
         if cachedCount > 0 {
             entities.append(MusicPlaylistEntity(
                 id: MusicPlaylistEntity.offlineID,
-                title: "オフライン",
-                countText: "\(cachedCount)曲"))
+                title: L("オフライン"),
+                countText: Lf("%@曲", "\(cachedCount)")))
         }
         // 「いいねした曲」はログイン時のみ（TV経路で取得。
         // ライブラリの
@@ -306,7 +316,7 @@ struct MusicPlaylistQuery: EntityStringQuery {
         if Settings.isLoggedIn {
             entities.append(MusicPlaylistEntity(
                 id: MusicPlaylistEntity.likedID,
-                title: "いいねした曲", countText: nil))
+                title: L("いいねした曲"), countText: nil))
         }
         let playlists: [PlaylistItem]
         if Settings.isLoggedIn,
@@ -331,7 +341,10 @@ struct MusicPlaylistQuery: EntityStringQuery {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)
         }
-        return entities
+        // 保存済み一覧に「いいねした曲」等と同じIDが混ざっても
+        // 候補を重複させない（先に出した方を残す）
+        var seen = Set<String>()
+        return entities.filter { seen.insert($0.id).inserted }
     }
 
     // MARK: 保存済み一覧（TTL付き）

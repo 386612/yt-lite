@@ -514,10 +514,6 @@ enum Settings {
         set { UserDefaults.standard.set(Array(newValue.suffix(500)), forKey: hiddenHistoryKey) }
     }
 
-    static func hideHistoryItem(_ videoID: String) {
-        hideHistoryItems([videoID])
-    }
-
     /// 一括非表示。1件ずつだとUserDefaultsの読み書きと
     /// contains走査が件数の二乗になるため、読み書きは1回だけ
     static func hideHistoryItems(_ videoIDs: [String]) {
