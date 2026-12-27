@@ -1542,6 +1542,14 @@ private struct MusicViewContent: View {
         .onChange(of: libraryLoadRequest) { _, _ in
             Task { await loadLibrary() }
         }
+        .onChange(of: currentTrack?.id) { _, newID in
+            // セッション終了で背景の共有状態を消す。
+            // 残すと再再生時に新規背景が前曲画像を
+            // 背面に敷いて一瞬前の背景が見える
+            if newID == nil {
+                MusicPlayerBackground.resetShared()
+            }
+        }
         .onChange(of: session.currentVideo?.id) { _, _ in
             if let track = currentTrack {
                 // 再生画面を開いた時に背景色が遅れて切り替わらないよう、
@@ -2106,13 +2114,10 @@ private struct MusicViewContent: View {
         shuffleAction: @escaping () -> Void) -> some View {
         ZStack(alignment: .topTrailing) {
             VStack(alignment: .leading, spacing: 6) {
-                CachedImage(
-                    url: artwork(thumbnailURL, size: 720),
-                    maxPixelSize: 720)
-                    .frame(width: 150, height: 150)
-                    .background(Color(white: 0.15))
-                    .cornerRadius(12)
-                    .clipped()
+                playlistArtwork(baseURL: thumbnailURL,
+                                isPlayingSource: isPlayingSource,
+                                size: 720, dimension: 150,
+                                cornerRadius: 12)
                     .overlay(alignment: .bottomTrailing) {
                         if isPlayingSource {
                             EqualizerBarsView(
@@ -2163,6 +2168,39 @@ private struct MusicViewContent: View {
             .accessibilityLabel(LK("シャッフル再生"))
             .padding(8)
         }
+    }
+
+    /// プレイリストのアイコン。再生元になっている間は
+    /// 再生中の曲のアートワークに追従し、曲替わり・
+    /// 再生終了で0.25秒フェードして切り替わる。
+    /// 再生中でない時は従来のプレイリスト画像のまま
+    private func playlistArtwork(baseURL: URL?,
+                                 isPlayingSource: Bool,
+                                 size: Int,
+                                 dimension: CGFloat,
+                                 cornerRadius: CGFloat,
+                                 isCircular: Bool = false)
+        -> some View {
+        let effectiveURL = artwork(
+            isPlayingSource
+                ? currentTrack?.thumbnailURL ?? baseURL
+                : baseURL,
+            size: size)
+        return ZStack {
+            CachedImage(url: effectiveURL,
+                        maxPixelSize: size)
+                .id(effectiveURL)
+                .transition(.opacity)
+        }
+        .frame(width: dimension, height: dimension)
+        .background(Color(white: 0.15))
+        .clipShape(isCircular
+                   ? AnyShape(Circle())
+                   : AnyShape(RoundedRectangle(
+                        cornerRadius: cornerRadius)))
+        .clipped()
+        .animation(.easeInOut(duration: 0.25),
+                   value: effectiveURL)
     }
 
     /// アイコン右下の再生中バー（下地付き）
@@ -2316,14 +2354,12 @@ private struct MusicViewContent: View {
                                     id: \.element.id) { index, playlist in
                         ZStack(alignment: .topTrailing) {
                             VStack(alignment: .leading, spacing: 6) {
-                                CachedImage(
-                                    url: artwork(playlist.thumbnailURL,
-                                                 size: 720),
-                                    maxPixelSize: 720)
-                                    .frame(width: 150, height: 150)
-                                    .background(Color(white: 0.15))
-                                    .cornerRadius(12)
-                                    .clipped()
+                                playlistArtwork(
+                                    baseURL: playlist.thumbnailURL,
+                                    isPlayingSource: isPlayingFrom(
+                                        playlist.id),
+                                    size: 720, dimension: 150,
+                                    cornerRadius: 12)
                                     .overlay(
                                         alignment: .bottomTrailing) {
                                         if isPlayingFrom(
@@ -2692,15 +2728,16 @@ private struct MusicViewContent: View {
         } label: {
             VStack(alignment: isArtist ? .center : .leading,
                    spacing: 6) {
-                CachedImage(url: artwork(item.thumbnailURL, size: 720),
-                            maxPixelSize: 720)
-                    .frame(width: size, height: size)
-                    .background(Color(white: 0.15))
-                    .clipShape(isArtist
-                               ? AnyShape(Circle())
-                               : AnyShape(RoundedRectangle(
-                                    cornerRadius: 12)))
-                    .clipped()
+                playlistArtwork(
+                    baseURL: item.thumbnailURL,
+                    isPlayingSource: !isArtist
+                        && item.videoID == nil
+                        && (item.browseID.map {
+                                isPlayingFrom($0)
+                            } ?? false),
+                    size: 720, dimension: size,
+                    cornerRadius: 12,
+                    isCircular: isArtist)
                     .overlay(alignment: .bottomTrailing) {
                         if let videoID = item.videoID,
                            musicCache.isCached(videoID) {
@@ -3189,17 +3226,15 @@ private struct MusicViewContent: View {
                 isLoadingList = false
             } label: {
                 HStack(spacing: 12) {
-                    CachedImage(
-                        url: artwork(musicCache.items.first.flatMap {
-                                         musicCache
-                                             .displayThumbnailURL(
-                                                 for: $0)
-                                     }, size: 256),
-                        maxPixelSize: 256)
-                        .frame(width: 64, height: 64)
-                        .background(Color(white: 0.15))
-                        .cornerRadius(8)
-                        .clipped()
+                    playlistArtwork(
+                        baseURL: musicCache.items.first.flatMap {
+                            musicCache.displayThumbnailURL(
+                                for: $0)
+                        },
+                        isPlayingSource: isPlayingFrom(
+                            Self.cachedPlaylistID),
+                        size: 256, dimension: 64,
+                        cornerRadius: 8)
                         .overlay(alignment: .bottomTrailing) {
                             if isPlayingFrom(
                                 Self.cachedPlaylistID) {
@@ -3289,14 +3324,12 @@ private struct MusicViewContent: View {
                      siblings: [])
             } label: {
                 HStack(spacing: 12) {
-                    CachedImage(
-                        url: artwork(items.first?.thumbnailURL,
-                                     size: 256),
-                        maxPixelSize: 256)
-                        .frame(width: 64, height: 64)
-                        .background(Color(white: 0.15))
-                        .cornerRadius(8)
-                        .clipped()
+                    playlistArtwork(
+                        baseURL: items.first?.thumbnailURL,
+                        isPlayingSource: isPlayingFrom(
+                            Self.likedPlaylistID),
+                        size: 256, dimension: 64,
+                        cornerRadius: 8)
                         .overlay(alignment: .bottomTrailing) {
                             if isPlayingFrom(
                                 Self.likedPlaylistID) {
@@ -3451,14 +3484,15 @@ private struct MusicViewContent: View {
                                              siblings: [])
                                     } label: {
                                         HStack(spacing: 12) {
-                                            CachedImage(
-                                                url: artwork(playlist.thumbnailURL,
-                                                             size: 256),
-                                                maxPixelSize: 256)
-                                                .frame(width: 64, height: 64)
-                                                .background(Color(white: 0.15))
-                                                .cornerRadius(8)
-                                                .clipped()
+                                            playlistArtwork(
+                                                baseURL: playlist
+                                                    .thumbnailURL,
+                                                isPlayingSource:
+                                                    isPlayingFrom(
+                                                        playlist.id),
+                                                size: 256,
+                                                dimension: 64,
+                                                cornerRadius: 8)
                                                 .overlay(
                                                     alignment:
                                                         .bottomTrailing) {
@@ -3693,12 +3727,28 @@ private struct MusicViewContent: View {
                  sourceBrowseID: sourceBrowseID)
           } label: {
             HStack(spacing: 12) {
-                CachedImage(url: artwork(item.thumbnailURL, size: 256),
+                Group {
+                    if item.videoID == nil {
+                        // 検索結果のプレイリスト行も
+                        // 再生中の曲に追従させる
+                        playlistArtwork(
+                            baseURL: item.thumbnailURL,
+                            isPlayingSource: item.browseID
+                                .map { isPlayingFrom($0) }
+                                ?? false,
+                            size: 256, dimension: 52,
+                            cornerRadius: 6)
+                    } else {
+                        CachedImage(
+                            url: artwork(item.thumbnailURL,
+                                         size: 256),
                             maxPixelSize: 256)
-                    .frame(width: 52, height: 52)
-                    .background(Color(white: 0.15))
-                    .cornerRadius(6)
-                    .clipped()
+                            .frame(width: 52, height: 52)
+                            .background(Color(white: 0.15))
+                            .cornerRadius(6)
+                            .clipped()
+                    }
+                }
                     .overlay(alignment: .bottomTrailing) {
                         if isCurrent {
                             EqualizerBarsView(
@@ -7653,6 +7703,12 @@ private final class PlayerBackgroundUIView: UIView {
                       .beginFromCurrentState]) {
             self.frontImageView.alpha = 1
             self.backImageView.alpha = 0
+        } completion: { finished in
+            // 完了したら背面の残像を消す（割り込み時は
+            // 新しいフェードの背面を消さないよう触らない）
+            if finished {
+                self.backImageView.image = nil
+            }
         }
     }
 
@@ -7736,10 +7792,26 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     private static var sharedCurrentImage: UIImage?
     private static var sharedPreviousImage: UIImage?
 
+    /// セッション終了時に共有状態を消す。再再生時の
+    /// 新規背景が前セッションの曲を背面に敷かないため
+    static func resetShared() {
+        sharedShownID = nil
+        sharedCurrentImage = nil
+        sharedPreviousImage = nil
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PlayerBackgroundUIView {
         PlayerBackgroundUIView()
+    }
+
+    static func dismantleUIView(
+        _ uiView: PlayerBackgroundUIView,
+        coordinator: Coordinator) {
+        uiView.pendingFade = false
+        uiView.frontImageView.image = nil
+        uiView.backImageView.image = nil
     }
 
     func updateUIView(_ view: PlayerBackgroundUIView,
@@ -7762,6 +7834,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         coordinator.generation += 1
         let generation = coordinator.generation
         guard let url else {
+            view.pendingFade = false
             view.frontImageView.image = nil
             view.backImageView.image = nil
             return
@@ -7777,7 +7850,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         }
         if let image = ImageCache.shared.cached(
             url, maxPixelSize: 256, allowSmaller: true) {
-            apply(image, to: view, animated: animated)
+            apply(image, to: view, animated: animated,
+                  isInitialTrack: isInitialTrack)
             return
         }
         // 新曲の背景が届くまでは前曲の背景を出したまま待つ。
@@ -7787,7 +7861,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 for: url, maxPixelSize: 256),
                   coordinator.generation == generation
             else { return }
-            apply(image, to: view, animated: animated)
+            apply(image, to: view, animated: animated,
+                  isInitialTrack: isInitialTrack)
         }
     }
 
@@ -7815,7 +7890,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
 
     private func apply(_ rawImage: UIImage,
                        to view: PlayerBackgroundUIView,
-                       animated: Bool) {
+                       animated: Bool,
+                       isInitialTrack: Bool) {
         let image: UIImage
         if let cached = Self.blurredCache.object(
             forKey: trackID as NSString) {
@@ -7826,16 +7902,25 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 image, forKey: trackID as NSString)
         }
         if Self.sharedShownID != trackID {
-            Self.sharedPreviousImage = Self.sharedCurrentImage
+            // 初回生成時は共有の前曲を引き継がない
+            // （前セッションの残りが背面に出るため）
+            Self.sharedPreviousImage = isInitialTrack
+                ? nil : Self.sharedCurrentImage
             Self.sharedShownID = trackID
             Self.sharedCurrentImage = image
         }
-        let previous = view.frontImageView.image
-            ?? Self.sharedPreviousImage
+        // 初回は前面画像のみ（新規ならnil＝黒からの
+        // フェード）。連続再生中の曲替わりは従来通り
+        // 共有の前曲画像も背面に敷く
+        let previous = isInitialTrack
+            ? view.frontImageView.image
+            : view.frontImageView.image
+                ?? Self.sharedPreviousImage
         guard animated, previous !== image else {
             view.pendingFade = false
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
+            view.backImageView.image = nil
             view.backImageView.alpha = 0
             return
         }
