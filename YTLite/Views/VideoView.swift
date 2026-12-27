@@ -1183,9 +1183,7 @@ struct VideoView: View {
                     // 公式はプレビュー1件＋タップでシート。
                     // 取得済みの中に固定／投稿主コメントがあれば
                     // それをプレビューにも出す
-                    CommentRowView(
-                        comment: comments.pinnedThenCreatorFirst[0],
-                        preview: true)
+                    CommentPreviewRowView(comments: comments)
                 }
                 .padding(12)
                 .background(YTColor.surfaceDim)
@@ -2331,15 +2329,19 @@ private struct SelectableEmojiTextView: View {
     private let store = EmojiImageStore.shared
     /// 自分の行の絵文字が変わった時だけ増える
     @State private var emojiRevision = 0
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
 
     private var requestKey: [String] {
         segments.map {
             $0.emojiURL?.absoluteString ?? $0.text
-        }
+        } + [imagelessEmojiOn ? "on" : "off"]
     }
 
     private var pieces: [RichTextPiece] {
         if segments.isEmpty {
+            // 平文形式。既知ショートカットは画像が
+            // 出せる分なのでトグルに関係なく残す
             return [RichTextPiece(text: text, image: nil)]
         }
         var result: [RichTextPiece] = []
@@ -2350,6 +2352,8 @@ private struct SelectableEmojiTextView: View {
             } else if store.resolvedURL(for: segment) == nil,
                       let split = store
                           .splitKnownShortcuts(segment.text) {
+                // 既知ショートカット（url有り）は画像が
+                // 出せる分なので常時表示。url無しは平文
                 for piece in split {
                     let image = piece.url.flatMap {
                         store.image(for: $0)
@@ -2357,6 +2361,13 @@ private struct SelectableEmojiTextView: View {
                     result.append(RichTextPiece(
                         text: piece.text, image: image))
                 }
+            } else if !imagelessEmojiOn,
+                      segment.isCustomEmoji,
+                      store.resolvedURL(for: segment) == nil {
+                // 画像URLが引けない分（□になる分）だけ
+                // トグルOFFで落とす。URL有りは取得中でも
+                // ショートカット表記で残し、取得後に画像化
+                continue
             } else {
                 result.append(RichTextPiece(
                     text: segment.text, image: nil))
@@ -2379,6 +2390,8 @@ private struct SelectableEmojiTextView: View {
                 emojiRevision += 1
             }
             .task(id: requestKey) {
+                // 画像が出せる分は常時表示のため、
+                // トグルに関係なく取得・学習する
                 store.request(segments)
             }
     }
@@ -2998,6 +3011,9 @@ struct CommentRowView: View {
     var preview: Bool = false
     /// 返信として表示中（返信件数・返信欄は出さない）
     var isReply: Bool = false
+    /// 返信行の上余白。隠れる行に余白だけ残らないよう
+    /// 行の内側で付ける
+    var topPadding: CGFloat = 0
     var onSeek: ((Double) -> Void)? = nil
     /// 吹き出し押下時。インライン返信欄は出さず、
     /// 下部入力欄を返信モードにする（シート側が受ける）
@@ -3028,6 +3044,16 @@ struct CommentRowView: View {
     }
 
     var body: some View {
+        ImagelessEmojiOnlyHider(
+            segments: comment.segments,
+            enabled: !(showTranslated
+                       && translatedText != nil)) {
+            rowContent
+                .padding(.top, topPadding)
+        }
+    }
+
+    private var rowContent: some View {
         HStack(alignment: .top, spacing: 10) {
             AvatarView(url: comment.authorAvatarURL,
                        size: preview ? 24 : (isReply ? 24 : 32))
@@ -3171,8 +3197,8 @@ struct CommentRowView: View {
                     }
                     ForEach(replies) { reply in
                         CommentRowView(comment: reply, isReply: true,
+                                       topPadding: 10,
                                        onSeek: onSeek)
-                            .padding(.top, 10)
                     }
                     if repliesNextToken != nil {
                         Button {
@@ -4218,9 +4244,11 @@ struct SaveToPlaylistSheet: View {
 /// 行だけへ反映する。同じURLは1回だけ取得する。
 /// ショートカット→URLの対応も覚え、画像URLが付いて
 /// いない断片（ショートカット表記だけのrun）も、
-/// 他の行で覚えた対応で画像化する
+/// 他の行で覚えた対応で画像化する。弾幕の画像なし
+/// 絵文字判定（Danmaku.swift）も同じ対応表を使うため
+/// internal
 @MainActor
-private final class EmojiImageStore: ObservableObject {
+final class EmojiImageStore: ObservableObject {
     static let shared = EmojiImageStore()
 
     /// 絵文字ごとの変更通知。関係する行だけ再描画する
@@ -4356,10 +4384,46 @@ private final class EmojiImageStore: ObservableObject {
         images[url.absoluteString]
     }
 
-    /// 行が表示された時に呼ぶ。対応を覚え、未取得の
-    /// 画像取得を開始する（取得自体はストアのTaskで
-    /// 行い、行が消えても完了まで進む）
-    func request(_ segments: [EmojiTextSegment]) {
+    /// 画像なし絵文字表示OFF時に本文が空になるか。
+    /// 画像URLが引ける分（取得中含む）と通常文字が
+    /// 残る場合はfalse。平文形式（断片なし）は
+    /// 未知ショートカットと区別できないためfalse
+    func isImagelessEmojiOnly(
+        _ segments: [EmojiTextSegment]) -> Bool {
+        guard !segments.isEmpty else { return false }
+        var dropped = false
+        for segment in segments {
+            if resolvedURL(for: segment) != nil {
+                return false
+            }
+            if !segment.isCustomEmoji {
+                if !segment.text.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    return false
+                }
+                continue
+            }
+            if let pieces =
+                splitKnownShortcuts(segment.text),
+               pieces.contains(where: { piece in
+                   piece.url != nil
+                       || !piece.text.trimmingCharacters(
+                           in: .whitespacesAndNewlines)
+                           .isEmpty
+               }) {
+                // 既知分は画像が出せるため常時表示。
+                // 平文分も現行表示では文字のまま残る
+                return false
+            }
+            dropped = true
+        }
+        return dropped
+    }
+
+    /// ショートカット→URLの対応だけ覚える（画像取得は
+    /// しない）。弾幕は平文表示で画像が要らないため、
+    /// 判定用の学習だけこちらを使う
+    func learnShortcuts(_ segments: [EmojiTextSegment]) {
         var learned: [String] = []
         for segment in segments {
             if let url = segment.emojiURL,
@@ -4375,6 +4439,13 @@ private final class EmojiImageStore: ObservableObject {
             // そのショートカット表記を持つ行だけ反映する
             notify(learned.map { "text:" + $0 })
         }
+    }
+
+    /// 行が表示された時に呼ぶ。対応を覚え、未取得の
+    /// 画像取得を開始する（取得自体はストアのTaskで
+    /// 行い、行が消えても完了まで進む）
+    func request(_ segments: [EmojiTextSegment]) {
+        learnShortcuts(segments)
         var urls = Set<URL>()
         for segment in segments {
             if let url = resolvedURL(for: segment) {
@@ -4481,6 +4552,64 @@ private final class EmojiImageStore: ObservableObject {
     }
 }
 
+/// 画像なし絵文字表示OFF時に本文が空になる行を
+/// 行ごと隠す。後からショートカット対応を覚えたら
+/// その行だけ戻るよう、関係する変更を購読する
+private struct ImagelessEmojiOnlyHider<Content: View>: View {
+    let segments: [EmojiTextSegment]
+    var enabled = true
+    @ViewBuilder let content: () -> Content
+    private let store = EmojiImageStore.shared
+    @State private var emojiRevision = 0
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
+
+    var body: some View {
+        let _ = emojiRevision
+        Group {
+            if enabled, !imagelessEmojiOn,
+               store.isImagelessEmojiOnly(segments) {
+                EmptyView()
+            } else {
+                content()
+            }
+        }
+        .onReceive(store.changes(for: segments)) { _ in
+            emojiRevision += 1
+        }
+    }
+}
+
+/// コメントプレビュー1件。画像なし絵文字表示OFF時に
+/// 本文が空になる分は飛ばし、次の表示できる分を出す
+private struct CommentPreviewRowView: View {
+    let comments: [CommentItem]
+    private let store = EmojiImageStore.shared
+    @State private var emojiRevision = 0
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
+
+    var body: some View {
+        let _ = emojiRevision
+        Group {
+            if let comment = comments
+                .pinnedThenCreatorFirst
+                .first(where: {
+                    imagelessEmojiOn
+                        || !store.isImagelessEmojiOnly(
+                            $0.segments)
+                }) {
+                CommentRowView(comment: comment,
+                               preview: true)
+            }
+        }
+        .onReceive(store.changes(
+            for: comments.flatMap(\.segments))) { _ in
+            emojiRevision += 1
+        }
+    }
+}
+
 /// 絵文字断片付き本文（チャット・コメント共通）。
 /// カスタム絵文字はEmojiImageStoreの画像をTextへ
 /// 埋め込む。未取得の間はショートカット表記で出し、
@@ -4494,13 +4623,15 @@ private struct EmojiTextView: View {
     var onSeek: ((Double) -> Void)? = nil
     private let store = EmojiImageStore.shared
     @State private var emojiRevision = 0
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
 
     /// 取得開始のきっかけ用。URL付き断片と
     /// ショートカット表記だけの断片の両方を見る
     private var requestKey: [String] {
         segments.map {
             $0.emojiURL?.absoluteString ?? $0.text
-        }
+        } + [imagelessEmojiOn ? "on" : "off"]
     }
 
     var body: some View {
@@ -4520,7 +4651,9 @@ private struct EmojiTextView: View {
             .task(id: requestKey) {
                 // 取得はストア側Taskで行うため、この行の
                 // taskがキャンセルされても完了まで進み、
-                // 関係する行だけに反映される
+                // 関係する行だけに反映される。
+                // 画像が出せる分は常時表示のため、
+                // トグルに関係なく取得・学習する
                 store.request(segments)
             }
     }
@@ -4528,6 +4661,8 @@ private struct EmojiTextView: View {
     private var composedText: Text {
         var result = Text(verbatim: "")
         if segments.isEmpty {
+            // 平文形式。既知ショートカットは画像が
+            // 出せる分なのでトグルに関係なく残す
             return linkify
                 ? Text(LinkedTextView.attributed(text))
                 : Text(verbatim: text)
@@ -4540,7 +4675,8 @@ private struct EmojiTextView: View {
                       let pieces =
                         store.splitKnownShortcuts(segment.text) {
                 // ショートカット連結テキストの切り分け。
-                // 画像未取得の分は表記のまま出す
+                // 既知分（url有り）は画像が出せるため
+                // 常時表示し、画像未取得の間は表記のまま
                 for piece in pieces {
                     if let url = piece.url,
                        let image = store.image(for: url) {
@@ -4551,6 +4687,13 @@ private struct EmojiTextView: View {
                         result = result + plainText(piece.text)
                     }
                 }
+            } else if !imagelessEmojiOn,
+                      segment.isCustomEmoji,
+                      store.resolvedURL(for: segment) == nil {
+                // 画像URLが引けない分（□になる分）だけ
+                // トグルOFFで落とす。URL有りは取得中でも
+                // ショートカット表記で残し、取得後に画像化
+                continue
             } else {
                 result = result + plainText(segment.text)
             }
@@ -4600,6 +4743,8 @@ struct LiveChatView: View {
     @State private var jumpToMessageID: String? = nil
     @AppStorage(Settings.liveChatIntervalKey)
     private var liveChatInterval = 0.0
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
     /// リプレイで再生位置までに表示する件数（取得済み全件のうち）
     @State private var replayVisibleCount: Int = 0
     /// 初回表示で最下部への位置決めが済んだか。済むまでは一覧を
@@ -4619,6 +4764,7 @@ struct LiveChatView: View {
     @State private var sendParams: String?
     @State private var sendRestriction: String?
     private let api = InnerTubeData()
+    private let emojiStore = EmojiImageStore.shared
 
     private var canSwitchMode: Bool {
         topContinuation != nil && allContinuation != nil
@@ -4734,6 +4880,9 @@ struct LiveChatView: View {
                             }
                         }
                         }
+                        Divider()
+                        Toggle(LK("画像なし絵文字を表示"),
+                               isOn: $imagelessEmojiOn)
                     } label: {
                         Image(systemName: "slider.horizontal.3")
                             .font(.body)
@@ -4855,7 +5004,10 @@ struct LiveChatView: View {
     private var pinnedBanner: some View {
             if pinnedAppeared,
                let pinned = messages.last(where: { $0.isPinned }),
-               pinned.id != dismissedPinnedID {
+               pinned.id != dismissedPinnedID,
+               imagelessEmojiOn
+                   || !emojiStore.isImagelessEmojiOnly(
+                       pinned.segments) {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "pin.fill")
                         .font(.caption)
@@ -5223,8 +5375,11 @@ struct LiveChatView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(argbColor(paid.headerBackground)
                             ?? Color(red: 0, green: 0.6, blue: 0.8))
-                if !message.segments.isEmpty
-                    || !message.text.isEmpty {
+                if (!message.segments.isEmpty
+                    || !message.text.isEmpty),
+                   imagelessEmojiOn
+                       || !emojiStore.isImagelessEmojiOnly(
+                           message.segments) {
                     EmojiTextView(
                         segments: message.segments,
                         text: message.text)
@@ -5241,6 +5396,11 @@ struct LiveChatView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else if !imagelessEmojiOn,
+                  emojiStore.isImagelessEmojiOnly(
+                      message.segments) {
+            // 画像なし絵文字だけの行は行ごと出さない
+            EmptyView()
         } else {
             HStack(alignment: .top, spacing: 8) {
                 AvatarView(url: message.avatarURL, size: 24,

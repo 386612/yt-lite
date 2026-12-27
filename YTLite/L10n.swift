@@ -438,6 +438,8 @@ enum L10n {
         "メンバー登録していないため再生できません": "Join the channel membership to watch",
         "チャット": "Chat",
         "更新間隔": "Refresh interval",
+        "画像なし絵文字を表示": "Show emoji without images",
+        "画像が出せるカスタム絵文字は常時表示します。OFFにすると、ライブチャット／リプレイ／コメント／弾幕で画像が取れず□になる分だけ表示しません。": "Custom emoji with images are always shown. When off, emoji without images (shown as □) are hidden in live chat, chat replay, comments, and danmaku.",
         "サーバー指定": "Server default",
         "上位のメッセージ": "Top messages",
         "すべてのメッセージ": "All messages",

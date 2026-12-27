@@ -8,18 +8,44 @@ struct DanmakuComment: Identifiable {
     let id = UUID()
     var time: Double // 動画内の秒（ライブは流し始めた時点の再生位置）
     var text: String
+    /// 画像なし絵文字表示OFF時の本文（画像が引けない
+    /// カスタム絵文字を落とした分）。nilならtextと同じ。
+    /// 空文字はOFF時に表示しない（絵文字だけのコメント）。
+    /// トグル切替で取得済み分も即切り替わるよう両方持つ
+    var filteredText: String? = nil
     /// 移動距離の概算用。毎フレームtext.countを数え直さない
     let characterCount: Int
+    let filteredCharacterCount: Int
     /// 表示行。チャット由来は追加時に割り当てる（後から配列が
     /// 増減しても行が跳ばない）。時刻付きコメントは nil で、
     /// 表示側が並び順から決める
     var lane: Int? = nil
+    /// メンバー（メンバーバッジ付き）かどうか。
+    /// ライブチャット／リプレイ由来のみで、表示は緑色。
+    /// 時刻付きコメントは判定が無いため常にfalse
+    var isMember: Bool = false
+    /// スパチャの背景色／文字色（ARGB整数）。スパチャで
+    /// なければnil。背景色で色分けし、文字は白／黒にする
+    /// （メンバーの緑文字とは被らない）。ライブチャット／
+    /// リプレイ由来のみ
+    var superChatBackground: UInt32? = nil
+    var superChatText: UInt32? = nil
 
-    init(time: Double, text: String, lane: Int? = nil) {
+    init(time: Double, text: String,
+         filteredText: String? = nil, lane: Int? = nil,
+         isMember: Bool = false,
+         superChatBackground: UInt32? = nil,
+         superChatText: UInt32? = nil) {
         self.time = time
         self.text = text
+        self.filteredText = filteredText
         self.characterCount = text.count
+        self.filteredCharacterCount =
+            (filteredText ?? text).count
         self.lane = lane
+        self.isMember = isMember
+        self.superChatBackground = superChatBackground
+        self.superChatText = superChatText
     }
 }
 
@@ -379,6 +405,10 @@ final class DanmakuController: ObservableObject {
     /// 画面を埋める。キューに入れて間隔を空けて1件ずつ流す
     private struct QueuedMessage {
         var text: String
+        var filteredText: String?
+        var isMember: Bool
+        var superChatBackground: UInt32?
+        var superChatText: UInt32?
         var enqueuedAt: Date
     }
     private var liveQueue: [QueuedMessage] = []
@@ -465,10 +495,31 @@ final class DanmakuController: ObservableObject {
                     break
                 }
                 pagesFetched += 1
+                // ページ内で対応を覚えてから判定する
+                // （画像付き断片が後のコメントにあっても
+                // ショートカットだけの分を落とさない）
+                for comment in page.comments {
+                    EmojiImageStore.shared
+                        .learnShortcuts(comment.segments)
+                }
                 for comment in page.comments where !seen.contains(comment.id) {
                     seen.insert(comment.id)
                     if let parsed = Self.parseTimed(comment.text) {
-                        collected.append(parsed)
+                        if let filteredRaw = Self.filteredRawText(
+                            segments: comment.segments) {
+                            // 時刻判定は通常本文側で済んでいる。
+                            // 落とした側も同じ時刻で本文だけ
+                            // 差し替える（時刻表記は通常テキスト
+                            // 断片なので落ちない）
+                            collected.append(DanmakuComment(
+                                time: parsed.time,
+                                text: parsed.text,
+                                filteredText: Self
+                                    .parseTimed(filteredRaw)?
+                                    .text ?? ""))
+                        } else {
+                            collected.append(parsed)
+                        }
                     }
                 }
                 nextToken = page.continuation
@@ -521,6 +572,83 @@ final class DanmakuController: ObservableObject {
             .trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return nil }
         return text.count > 80 ? String(text.prefix(80)) : text
+    }
+
+    /// 画像なし絵文字表示OFF時の本文（整形前）。判定は
+    /// チャット／コメントと同じで、EmojiImageStoreで
+    /// 画像URLが引ける分（自身のURL・学習済み
+    /// ショートカット）と既知ショートカット連結は残し、
+    /// isCustomEmojiでURLが引けない分（□・未知
+    /// ショートカット表記になる分）だけ落とす。
+    /// 落とす分が無ければ nil（通常本文と同じ）。
+    /// 平文形式（断片なし）はチャット側と同じく対象外
+    private static func filteredRawText(
+        segments: [EmojiTextSegment]) -> String? {
+        guard !segments.isEmpty else { return nil }
+        let store = EmojiImageStore.shared
+        var dropped = false
+        var result = ""
+        for segment in segments {
+            if store.resolvedURL(for: segment) == nil,
+               store.splitKnownShortcuts(segment.text) != nil {
+                result += segment.text
+            } else if segment.isCustomEmoji,
+                      store.resolvedURL(for: segment) == nil {
+                dropped = true
+            } else {
+                result += segment.text
+            }
+        }
+        return dropped ? result : nil
+    }
+
+    /// OFF時本文を弾幕用に整える。落とす分が無ければ
+    /// nil、落として空になったら空文字（OFF時非表示）
+    private static func filteredText(
+        segments: [EmojiTextSegment]) -> String? {
+        filteredRawText(segments: segments)
+            .map { chatText($0) ?? "" }
+    }
+
+    /// スパチャの背景色／文字色（ARGB整数）。応答の
+    /// 公式色指定（body→headerの順）を優先し、色情報が
+    /// 無い時だけ金額帯から公式の色を判定する。文字色が
+    /// 無ければ表示側が背景の明るさで白／黒を選ぶ
+    private static func superChatColors(
+        _ message: InnerTubeData.LiveChatMessage
+    ) -> (background: UInt32, text: UInt32?)? {
+        guard let paid = message.superChat else { return nil }
+        let text = paid.bodyText ?? paid.headerText
+        if let background = paid.bodyBackground
+            ?? paid.headerBackground {
+            return (background, text)
+        }
+        return (tierBackground(amount: paid.amount), text)
+    }
+
+    /// 金額帯→公式のスパチャ色。円表示は円の帯、
+    /// それ以外（ドル等）はドルの帯で見る
+    private static func tierBackground(amount: String) -> UInt32 {
+        let digits = amount.filter {
+            $0.isNumber || $0 == "." || $0 == ","
+        }.replacingOccurrences(of: ",", with: "")
+        let value = Double(digits) ?? 0
+        let isYen = amount.contains("¥") || amount.contains("￥")
+            || amount.contains("円") || amount.contains("JPY")
+        // 青／水色／緑／黄／橙／マゼンタ／赤
+        let colors: [UInt32] = [
+            0xFF1565C0, 0xFF00B8D4, 0xFF00BFA5, 0xFFFFCA28,
+            0xFFF57C00, 0xFFC2185B, 0xFFD00000,
+        ]
+        let thresholds: [Double] = isYen
+            ? [200, 500, 1000, 2000, 5000, 10000]
+            : [2, 5, 10, 20, 50, 100]
+        var index = 0
+        while index < thresholds.count,
+              value >= thresholds[index] {
+            index += 1
+        }
+        return colors[index]
     }
 
     private func assignLane() -> Int {
@@ -586,11 +714,28 @@ final class DanmakuController: ObservableObject {
 
     private func enqueueLive(_ messages: [InnerTubeData.LiveChatMessage],
                              firstBatch: Bool) {
-        var fresh: [String] = []
+        var unseen: [InnerTubeData.LiveChatMessage] = []
         for message in messages where !seenMessageIDs.contains(message.id) {
             seenMessageIDs.insert(message.id)
+            unseen.append(message)
+        }
+        // 塊の中で対応を覚えてから判定する
+        for message in unseen {
+            EmojiImageStore.shared
+                .learnShortcuts(message.segments)
+        }
+        var fresh: [(text: String, filteredText: String?,
+                     isMember: Bool,
+                     superChatBackground: UInt32?,
+                     superChatText: UInt32?)] = []
+        for message in unseen {
             if let text = Self.chatText(message.text) {
-                fresh.append(text)
+                let colors = Self.superChatColors(message)
+                fresh.append((
+                    text,
+                    Self.filteredText(segments: message.segments),
+                    message.isMember,
+                    colors?.background, colors?.text))
             }
         }
         if seenMessageIDs.count > 3000 {
@@ -603,7 +748,14 @@ final class DanmakuController: ObservableObject {
             fresh = Array(fresh.suffix(6))
         }
         let now = Date()
-        liveQueue += fresh.map { QueuedMessage(text: $0, enqueuedAt: now) }
+        liveQueue += fresh.map {
+            QueuedMessage(text: $0.text,
+                          filteredText: $0.filteredText,
+                          isMember: $0.isMember,
+                          superChatBackground: $0.superChatBackground,
+                          superChatText: $0.superChatText,
+                          enqueuedAt: now)
+        }
         if liveQueue.count > 48 {
             // 滞留上限。溢れたら古い方から捨てて鮮度を保ち、
             // 混雑配信でも表示流量は間隔制御の上限に収める
@@ -651,8 +803,13 @@ final class DanmakuController: ObservableObject {
             // 崩れるため、表示側の二分探索が成り立つよう
             // 追加後に並び直す
             let outOfOrder = (comments.last?.time ?? 0) > mediaNow
-            comments.append(DanmakuComment(time: mediaNow, text: item.text,
-                                           lane: assignLane()))
+            comments.append(DanmakuComment(
+                time: mediaNow, text: item.text,
+                filteredText: item.filteredText,
+                lane: assignLane(),
+                isMember: item.isMember,
+                superChatBackground: item.superChatBackground,
+                superChatText: item.superChatText))
             if outOfOrder {
                 comments.sort { $0.time < $1.time }
             }
@@ -719,13 +876,29 @@ final class DanmakuController: ObservableObject {
     }
 
     private func appendReplay(_ messages: [InnerTubeData.LiveChatMessage]) {
-        var fresh: [DanmakuComment] = []
+        var unseen: [InnerTubeData.LiveChatMessage] = []
         for message in messages where !seenMessageIDs.contains(message.id) {
             seenMessageIDs.insert(message.id)
+            unseen.append(message)
+        }
+        // 塊の中で対応を覚えてから判定する
+        for message in unseen {
+            EmojiImageStore.shared
+                .learnShortcuts(message.segments)
+        }
+        var fresh: [DanmakuComment] = []
+        for message in unseen {
             guard let offset = message.offsetMs,
                   let text = Self.chatText(message.text) else { continue }
-            fresh.append(DanmakuComment(time: Double(offset) / 1000,
-                                        text: text))
+            let colors = Self.superChatColors(message)
+            fresh.append(DanmakuComment(
+                time: Double(offset) / 1000,
+                text: text,
+                filteredText: Self.filteredText(
+                    segments: message.segments),
+                isMember: message.isMember,
+                superChatBackground: colors?.background,
+                superChatText: colors?.text))
         }
         if seenMessageIDs.count > 5000 {
             seenMessageIDs.removeAll()
@@ -791,6 +964,10 @@ struct DanmakuOverlayView: View {
     private var fps = 30
     @AppStorage(Settings.danmakuLaneCountKey)
     private var laneCount = 8
+    /// 画像なし絵文字表示。OFFの間は取得済み分も
+    /// filteredText側で流す（切替が即効く）
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
 
     private var clampedFontSize: Double { min(max(fontSize, 10), 30) }
     private var clampedDuration: Double { min(max(flowDuration, 3), 12) }
@@ -822,12 +999,20 @@ struct DanmakuOverlayView: View {
                         // 毎フレームはoffsetの変換だけにする。
                         // 影付きTextをそのまま動かすと、移動の
                         // たびに文字と影の描画がCPU側で走る
-                        DanmakuTextView(text: item.comment.text,
-                                        fontSize: clampedFontSize)
+                        DanmakuTextView(
+                            text: item.text,
+                            fontSize: clampedFontSize,
+                            isMember: item.comment.isMember,
+                            superChatBackground:
+                                item.comment.superChatBackground,
+                            superChatText:
+                                item.comment.superChatText)
                             .equatable()
                             .opacity(clampedOpacity)
                             .offset(x: xPosition(for: item,
-                                                 width: geo.size.width) - 4,
+                                                 width: geo.size.width)
+                                - (item.comment.superChatBackground
+                                    == nil ? 4 : 8),
                                     y: CGFloat(item.lane)
                                         * CGFloat(clampedFontSize + 7) + 3)
                     }
@@ -878,6 +1063,9 @@ struct DanmakuOverlayView: View {
         var comment: DanmakuComment
         var lane: Int
         var progress: Double // 0...1
+        /// トグルに応じた表示本文とその文字数
+        var text: String
+        var characterCount: Int
     }
 
     private func activeComments(at now: Double) -> [Active] {
@@ -898,22 +1086,37 @@ struct DanmakuOverlayView: View {
         var index = lo
         while index < comments.count, comments[index].time <= now {
             let comment = comments[index]
-            let elapsed = now - comment.time
-            if elapsed >= 0, elapsed < clampedDuration {
-                result.append(Active(
-                    comment: comment,
-                    lane: (comment.lane ?? index) % clampedLaneCount,
-                    progress: elapsed / clampedDuration))
-            }
+            let currentIndex = index
             index += 1
+            let elapsed = now - comment.time
+            guard elapsed >= 0, elapsed < clampedDuration
+            else { continue }
+            let text = imagelessEmojiOn
+                ? comment.text
+                : (comment.filteredText ?? comment.text)
+            // OFFで絵文字だけ落ちて空（空白だけ含む）に
+            // なった分は出さない
+            guard !text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+            else { continue }
+            result.append(Active(
+                comment: comment,
+                lane: (comment.lane ?? currentIndex)
+                    % clampedLaneCount,
+                progress: elapsed / clampedDuration,
+                text: text,
+                characterCount: imagelessEmojiOn
+                    ? comment.characterCount
+                    : comment.filteredCharacterCount))
         }
         return result
     }
 
     private func xPosition(for item: Active, width: CGFloat) -> CGFloat {
         // 右端の外から左端の外へ等速移動（文字幅は概算）
-        let textWidth = CGFloat(item.comment.characterCount)
+        let textWidth = CGFloat(item.characterCount)
             * CGFloat(clampedFontSize + 1)
+            + (item.comment.superChatBackground == nil ? 0 : 8)
         let total = width + textWidth
         return width - total * CGFloat(item.progress)
     }
@@ -927,16 +1130,58 @@ struct DanmakuOverlayView: View {
 private struct DanmakuTextView: View, Equatable {
     let text: String
     let fontSize: Double
+    /// メンバーは緑色。チャット欄のメンバー名と
+    /// 同じ色相で、映像上でも読めるよう明るめにする
+    let isMember: Bool
+    /// スパチャの背景色／文字色（ARGB整数）。背景色が
+    /// あれば角丸の帯を敷き、文字は指定色（無ければ
+    /// 背景の明るさで白／黒）にする。メンバーでも
+    /// 緑文字にはせず、背景色で区別する
+    let superChatBackground: UInt32?
+    let superChatText: UInt32?
+
+    private func argbColor(_ value: UInt32) -> Color {
+        let alpha = Double((value >> 24) & 0xFF) / 255
+        return Color(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255,
+            opacity: alpha == 0 ? 1 : alpha)
+    }
+
+    private var textColor: Color {
+        guard let background = superChatBackground else {
+            return isMember
+                ? Color(red: 0.30, green: 0.85, blue: 0.38)
+                : .white
+        }
+        if let superChatText {
+            return argbColor(superChatText)
+        }
+        let luminance = (0.299 * Double((background >> 16) & 0xFF)
+            + 0.587 * Double((background >> 8) & 0xFF)
+            + 0.114 * Double(background & 0xFF)) / 255
+        return luminance > 0.4 ? .black : .white
+    }
 
     var body: some View {
         Text(text)
             .font(.system(size: fontSize, weight: .bold))
-            .foregroundColor(.white)
-            .shadow(color: .black, radius: 1.5, x: 1, y: 1)
+            .foregroundColor(textColor)
+            .shadow(color: superChatBackground == nil
+                        ? .black : .clear,
+                    radius: 1.5, x: 1, y: 1)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 4)
+            .padding(.horizontal,
+                     superChatBackground == nil ? 4 : 8)
             .padding(.vertical, 3)
+            .background(
+                RoundedRectangle(
+                    cornerRadius: CGFloat(fontSize) / 2 + 3)
+                    .fill(superChatBackground.map {
+                        argbColor($0)
+                    } ?? .clear))
             .drawingGroup()
     }
 }

@@ -335,6 +335,11 @@ enum Settings {
     }
     /// ライブチャット更新間隔（0=サーバー指定、他は秒）
     static let liveChatIntervalKey = "ytlite.liveChatInterval"
+    /// 画像なし絵文字表示（デフォルトON）。画像が出せる
+    /// カスタム絵文字は常時表示し、OFFの間はライブ
+    /// チャット／リプレイ／コメント／弾幕で画像が
+    /// 取れず□になる分だけ出さない
+    static let imagelessEmojiKey = "ytlite.customEmoji"
     static let tapDelayKey = "ytlite.tapDelay"
     static let skipDurationKey = "ytlite.skipDuration"
     static let skipDelayKey = "ytlite.skipDelay"
@@ -1064,6 +1069,10 @@ struct ChannelItem: Identifiable, Hashable {
 struct EmojiTextSegment: Hashable {
     var text: String
     var emojiURL: URL? = nil
+    /// カスタム絵文字の断片か（画像URLが無い分も含む）。
+    /// 画像なし表示OFF時に、画像URLが引けない分だけ
+    /// 落とすための判定用。標準絵文字runはfalse
+    var isCustomEmoji: Bool = false
 }
 
 struct CommentItem: Identifiable, Hashable {

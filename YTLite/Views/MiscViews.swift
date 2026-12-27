@@ -2554,6 +2554,9 @@ struct SettingsSheetView: View {
     @State private var danmakuOpacity = Settings.danmakuOpacity
     @State private var danmakuFPS = Settings.danmakuFPS
     @State private var danmakuLaneCount = Settings.danmakuLaneCount
+    // ライブチャットメニューと同じ保存キー
+    @AppStorage(Settings.imagelessEmojiKey)
+    private var imagelessEmojiOn = true
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
@@ -3925,6 +3928,18 @@ struct SettingsSheetView: View {
                 .onChange(of: danmakuDefault) { _, value in
                     Settings.danmakuEnabled = value
                 }
+            // コメント／チャットにも効くため、弾幕の
+            // オンオフに関係なく常時出す
+            Toggle(isOn: $imagelessEmojiOn) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("画像なし絵文字を表示"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("画像なし絵文字を表示"),
+                            message: L("画像が出せるカスタム絵文字は常時表示します。OFFにすると、ライブチャット／リプレイ／コメント／弾幕で画像が取れず□になる分だけ表示しません。"))
+                    }
+                }
+            }
             if danmakuDefault {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {

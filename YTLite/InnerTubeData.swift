@@ -1815,8 +1815,16 @@ enum ITParse {
                 } else {
                     fallback = ""
                 }
+                // カスタム判定はisCustomEmojiが正。無ければ
+                // emojiId・画像URL・表示不可文字の有無で見る
+                // （画像なし表示OFFで落とす対象の判定用）
+                let isCustom = (emoji?["isCustomEmoji"]
+                    as? Bool)
+                    ?? (emojiID != nil || emojiURL != nil
+                        || undisplayable)
                 segments.append(.init(
-                    text: fallback, emojiURL: emojiURL))
+                    text: fallback, emojiURL: emojiURL,
+                    isCustomEmoji: isCustom))
             } else if !text.isEmpty {
                 segments.append(.init(text: sanitizedText(text)))
             }
