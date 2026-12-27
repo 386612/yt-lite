@@ -259,7 +259,10 @@ struct SyncedLyricsView: View {
                                     .font(isCurrent
                                           ? .title3.bold() : .body)
                                     // 大きさだけ0.35秒で滑らかに。
-                                    // 色はこの外側なので即切り替わる
+                                    // 色はこの外側なので即切り替わる。
+                                    // contentTransitionが無いと
+                                    // フォント切替が補間されない
+                                    .contentTransition(.interpolate)
                                     .animation(.easeInOut(duration: 0.35),
                                                value: isCurrent)
                                     .foregroundColor(
@@ -549,6 +552,8 @@ struct KaraokeLyricLineView: View {
             Text(isCurrent
                  ? attributed(at: interpolatedTime(at: context.date))
                  : dimmedText)
+            // フォント切替を補間させる
+            .contentTransition(.interpolate)
         }
         .font(isCurrent ? .title3.bold() : .body)
         // 大きさだけ0.35秒で滑らかにする

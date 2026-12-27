@@ -364,9 +364,11 @@ extension View {
     /// fallbackを渡した箇所（右下の全画面矢印など）は、既存でも
     /// 半透明黒円が敷かれて明るい映像上で見やすくなる。
     func ytGlassCircleOnly(size: CGFloat = 36,
-                           fallback: Color? = nil) -> some View {
+                           fallback: Color? = nil,
+                           enabled: Bool = true) -> some View {
         modifier(YTGlassCircleOnlyModifier(size: size,
-                                           fallback: fallback))
+                                           fallback: fallback,
+                                           enabled: enabled))
     }
 
     /// シート背景。iOS 26ではシステムがシート自体をガラス化する
@@ -382,21 +384,25 @@ extension View {
     /// 既存デザインではシステムボタンを隠して素のシェブロンに
     /// 替える（チャンネルページ・RoutePageと同じ形）。
     /// Liquid Glass時はシステムのガラスボタンのまま。
+    /// forcePlain時はLiquid Glass時も素のシェブロンにする。
     /// 自前スタック（RoutePage）内ではRoutePage側のバーが
     /// あるため何もしない
-    func ytLegacyBackButton(path: Binding<[Route]>) -> some View {
-        modifier(YTLegacyBackButtonModifier(path: path))
+    func ytLegacyBackButton(path: Binding<[Route]>,
+                            forcePlain: Bool = false) -> some View {
+        modifier(YTLegacyBackButtonModifier(path: path,
+                                            forcePlain: forcePlain))
     }
 }
 
 private struct YTLegacyBackButtonModifier: ViewModifier {
     @Binding var path: [Route]
+    var forcePlain: Bool = false
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytInCustomStack) private var inCustomStack
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if !liquidGlass && !inCustomStack {
+        if (forcePlain || !liquidGlass) && !inCustomStack {
             content
                 .navigationBarBackButtonHidden(true)
                 .toolbar {
@@ -412,7 +418,7 @@ private struct YTLegacyBackButtonModifier: ViewModifier {
                         }
                         .accessibilityLabel(L("戻る"))
                     }
-                    .ytToolbarGlass(liquidGlass)
+                    .ytToolbarGlass(false)
                 }
                 // 戻るボタンを隠すとスライドで閉じるジェスチャーも
                 // 無効化されるため、UIKit側で再度有効にする
@@ -506,6 +512,7 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     var size: CGFloat
     var fallback: Color?
     var frosted: Bool = false
+    var enabled: Bool = true
     @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytLiquidGlassTransparency)
     private var transparency
@@ -514,12 +521,12 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
-        if liquidGlass, frosted {
+        if enabled, liquidGlass, frosted {
             content.background {
                 Circle().fill(.ultraThinMaterial)
                     .frame(width: size, height: size)
             }
-        } else if liquidGlass, #available(iOS 26.0, *) {
+        } else if enabled, liquidGlass, #available(iOS 26.0, *) {
             content.background {
                 Color.clear
                     .frame(width: size, height: size)
@@ -529,7 +536,7 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
                                 interactive: true),
                         in: Circle())
             }
-        } else if let fallback {
+        } else if enabled, let fallback {
             content.background {
                 Circle()
                     .fill(fallback)
@@ -539,7 +546,7 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
             content
         }
         #else
-        if let fallback {
+        if enabled, let fallback {
             content.background {
                 Circle()
                     .fill(fallback)

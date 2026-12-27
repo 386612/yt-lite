@@ -1342,9 +1342,11 @@ private struct MusicViewContent: View {
     private func sharedBackground(undimmed: Bool = false)
         -> some View {
         let track = currentTrack
-        // 再生画面の不透明度（進捗0.9で出切る）と同じ形
-        let factor = undimmed ? 1
-            : smoothStep(nowPlayingProgress / 0.9)
+        // タブ側の黒幕は展開度に連動させず0.45固定。
+        // 展開中に曲が変わるとタブが再評価され、黒幕0で
+        // 焼き付いて戻った後に遅れてフェードで付くため。
+        // 遷移中の薄れはタブ全体のフェードで賄う
+        let factor: Double = undimmed ? 1 : 0
         let ambient = musicAmbientBackground && track != nil
         return ZStack {
             Color.black
@@ -1365,8 +1367,8 @@ private struct MusicViewContent: View {
                     endPoint: .bottom)
                     .opacity(1 - factor)
             }
-            // 設定OFF・曲なしのタブ側は単色。展開すると
-            // 単色が薄れて再生画面側のぼかし背景が出る
+            // 設定OFF・曲なしのタブ側は単色固定。展開時は
+            // 再生画面側のぼかし背景が上に出る
             // （再生画面の背景は設定によらず従来通り）
             YTColor.background
                 .opacity(track == nil ? 1
@@ -1377,10 +1379,6 @@ private struct MusicViewContent: View {
         // Musicは常時ダーク配色（タブ中身と同じく固定し、
         // ライトテーマで単色背景だけ白くならないように）
         .environment(\.colorScheme, .dark)
-        // 被せの濃さは展開アニメーションと同期させる
-        // （プル中は指追従のためアニメーションなし）
-        .animation(nowPlayingProgressAnimation,
-                   value: nowPlayingProgress)
     }
 
     /// プレイリスト詳細の背景。詳細はタブ中身の上に

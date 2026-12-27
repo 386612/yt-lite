@@ -102,6 +102,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 動画ページ詳細の保持分（ミニから戻った時に10分以内なら
     /// 詳細取得を省いて復元する。チャットトークンも含む）
     var detailSnapshot: VideoDetailSnapshot?
+    /// 動画ページのUI状態（概要欄・パネル開閉・スクロール位置）。
+    /// 最小化でページが破棄されても、戻った時に復元する。
+    /// 通知は不要（生成時に読むだけ）なので@Publishedにしない
+    var pageUIState: VideoPageUIState?
     /// 進行度・スナップ位置はtransition側が実体（購読範囲を絞るため）。
     /// ここはセッション内部の読み書き用の転送だけ
     var pageDragProgress: CGFloat {
@@ -2587,14 +2591,18 @@ struct PlayerView: View {
             // （初回フレーム待ちで黒くならない。映像と同じ16:9の
             // 範囲に収める。枠全体に広げると黒帯部分にサムネイルが
             // はみ出して見える）。
-            // 最小化の進行度では敷かない：再生中のレイヤーは
+            // 通常の最小化の進行度では敷かない：再生中のレイヤーは
             // フレームを持ち続けるため不要で、敷くと16:9でない
             // 動画の黒帯部分にサムネイルが入り、差し替え後に
             // 下敷きが外れた瞬間に上下の黒帯が一瞬目立っていた。
             // 回転ではレイヤーを張り替えないため、遷移用の
-            // 静止画・サムネイルの繋ぎは不要
+            // 静止画・サムネイルの繋ぎは不要。
+            // ただしフェード遷移ではページ側に新しいレイヤーが
+            // 作られ、停止中は初回フレームがすぐ出ないため、
+            // フェード中だけ下敷きで黒点滅を繋ぐ
             if !controller.playbackStarted
-                || transitionFlags.openProgress < 1,
+                || transitionFlags.openProgress < 1
+                || transitionFlags.isFadeTransition,
                let thumb = session.currentThumbnailURL {
                 thumbnailUnderlay(thumb)
             }
@@ -3920,12 +3928,25 @@ struct MiniPlayerView: View {
     /// 購読するのは位置だけ（進行度の毎フレーム変化で、透明な
     /// ミニ側まで再評価されないようにする）
     private let transition: PageTransitionState
+    /// フェード遷移の開始・終了で下敷き表示を切り替えるため、
+    /// 変化がまれなフラグ側だけを購読する
+    @ObservedObject private var transitionFlags: PageTransitionFlagsState
     @ObservedObject private var miniOffset: MiniOffsetState
     @State private var dragOffset: CGSize = .zero
     /// 差し替え直後だけサムネイルを映像の下に敷く
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
     /// 16:9でない動画の黒帯に残らないよう短時間で消す）
     @State private var showThumbnailUnderlay = false
+    /// フェード遷移中は、ミニ側ビューがminiRevealedの変化後に
+    /// 生成されても下敷きが出るよう、現在の状態から直接判定する
+    private var fadeThumbnailUnderlayActive: Bool {
+        session.miniRevealed && transitionFlags.isFadeTransition
+    }
+    /// 下敷きの保持タスクを、表示状態の組み合わせごとに
+    /// 張り替えるためのID
+    private var thumbnailUnderlayTaskID: String {
+        "\(session.miniRevealed)-\(transitionFlags.isFadeTransition)"
+    }
     /// タップ判定用。SwiftUIのonTapGestureには押下時間の上限が無く、
     /// 長押しして離してもタップとして拡大してしまうため、同時ドラッグ
     /// （追従開始0ptで触れた瞬間に始まる）で触れた時刻と最大移動量を
@@ -3941,6 +3962,8 @@ struct MiniPlayerView: View {
          onMusicTap: @escaping () -> Void = {}) {
         _controller = ObservedObject(wrappedValue: session.player)
         self.transition = session.transition
+        _transitionFlags = ObservedObject(
+            wrappedValue: session.transition.flags)
         _miniOffset = ObservedObject(
             wrappedValue: session.transition.miniOffset)
         self.onMusicTap = onMusicTap
@@ -3970,6 +3993,7 @@ struct MiniPlayerView: View {
                             musicArtwork(video)
                         } else {
                             if showThumbnailUnderlay
+                                || fadeThumbnailUnderlayActive
                                 || !controller.playbackStarted,
                                let thumb = session.currentThumbnailURL
                                    ?? video.thumbnailURL {
@@ -4088,17 +4112,25 @@ struct MiniPlayerView: View {
                            height: miniOffset.value.height + dragOffset.height))
             // 下へ運ぶと薄れて閉じる予告（横・上では薄れない。本家方式）
             .opacity(miniDragOpacity)
-            .onChange(of: session.miniRevealed) { _, revealed in
-                guard revealed else { return }
+            // miniRevealedの変化イベントだけに頼ると、フェード
+            // 最小化では中身の生成時点で既にtrueになっており
+            // 下敷きが出なかった。現在の表示状態でタスクを
+            // 張り替え、通常遷移の着地時とフェード終了後の
+            // どちらでも0.5秒だけ下敷きを保持する。フェード中は
+            // fadeThumbnailUnderlayActiveで直接表示する
+            .task(id: thumbnailUnderlayTaskID) {
+                guard session.miniRevealed,
+                      !transitionFlags.isFadeTransition else {
+                    return
+                }
                 showThumbnailUnderlay = true
-                Task {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    // いきなり外すと黒帯部分のサムネイルが
-                    // 急に黒へ切り替わって目立つため、映像へ
-                    // 溶けるようフェードアウトする
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        showThumbnailUnderlay = false
-                    }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                // いきなり外すと黒帯部分のサムネイルが
+                // 急に黒へ切り替わって目立つため、映像へ
+                // 溶けるようフェードアウトする
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showThumbnailUnderlay = false
                 }
             }
             // ドラッグは自由移動（四隅スナップ）。動画ページへは
@@ -4398,4 +4430,17 @@ struct VideoDetailSnapshot {
     var liveChatStartsWithTop: Bool?
     var liveChatIsReplay: Bool
     var liveChatSendParams: String?
+    /// コメント取得まで完了したか。失敗回は詳細・概要だけ
+    /// 保持し、戻った時にコメントだけ取り直す
+    var commentsFetched: Bool = true
+}
+
+/// 動画ページのUI状態（ミニ⇄ページで保持する分）
+struct VideoPageUIState {
+    var videoID: String
+    var showDescription = false
+    var showCommentsSheet = false
+    var showLiveChatSheet = false
+    var chatReplayShown = false
+    var scrollOffset: CGFloat = 0
 }

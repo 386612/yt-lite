@@ -1083,9 +1083,7 @@ struct RoutePage: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(L("戻る"))
-        // Liquid Glass時のみガラス円、既存デザインでは素のまま
-        // （他ページの戻るボタンと見た目を揃える）
-        .ytGlassCircleOnly(size: 36)
+        // ヘッダーボタンのガラス背景は付けない（素のまま）
     }
 }
 

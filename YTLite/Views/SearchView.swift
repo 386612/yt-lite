@@ -12,7 +12,6 @@ struct SearchView: View {
         voice.stop()
         if let onClose { onClose() } else { dismiss() }
     }
-    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @EnvironmentObject private var session: PlaybackSession
@@ -496,7 +495,7 @@ struct SearchView: View {
                         Task { await runSearch(query) }
                     }
                 }
-                .ytToolbarGlass(liquidGlass)
+                .ytToolbarGlass(false)
             }
         }
     }

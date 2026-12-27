@@ -1314,7 +1314,7 @@ struct VideoListView: View {
         }
         .background(YTColor.background)
         .navigationTitle(title)
-        .ytLegacyBackButton(path: $path)
+        .ytLegacyBackButton(path: $path, forcePlain: true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .alert(LK("削除できませんでした"),
@@ -1381,7 +1381,6 @@ struct VideoListView: View {
 }
 
 struct HistoryView: View {
-    @Environment(\.ytLiquidGlass) private var liquidGlass
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @Binding var path: [Route]
@@ -1519,7 +1518,7 @@ struct HistoryView: View {
         }
         .background(YTColor.background)
         .navigationTitle(LK("履歴"))
-        .ytLegacyBackButton(path: $path)
+        .ytLegacyBackButton(path: $path, forcePlain: true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
@@ -1533,12 +1532,12 @@ struct HistoryView: View {
                         videos = []
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
+                    Image(systemName: "ellipsis")
                         .foregroundColor(YTColor.primaryText)
                         .accessibilityLabel(L("その他"))
                 }
             }
-            .ytToolbarGlass(liquidGlass)
+            .ytToolbarGlass(false)
         }
     }
 
@@ -1710,7 +1709,7 @@ struct DownloadsView: View {
         }
         .background(YTColor.background)
         .navigationTitle(LK("オフライン"))
-        .ytLegacyBackButton(path: $path)
+        .ytLegacyBackButton(path: $path, forcePlain: true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
@@ -1778,7 +1777,7 @@ struct SubscribedChannelsView: View {
         }
         .background(YTColor.background)
         .navigationTitle(LK("登録チャンネル"))
-        .ytLegacyBackButton(path: $path)
+        .ytLegacyBackButton(path: $path, forcePlain: true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await load() }
@@ -2273,9 +2272,6 @@ struct MyPageView: View {
             }
             libraryRow(icon: "rectangle.stack", label: L("登録チャンネル")) {
                 path.append(.subscribedChannels)
-            }
-            libraryRow(icon: "play.rectangle", label: L("自分の動画")) {
-                alertMessage = L("未対応です。")
             }
         }
     }

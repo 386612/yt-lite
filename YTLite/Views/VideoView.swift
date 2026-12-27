@@ -179,6 +179,11 @@ struct VideoView: View {
     @State private var playerShowsOfflineNotice = false
     @ObservedObject private var offlineState = OfflineState.shared
     @State private var showDescription = false
+    /// 下部スクロール位置（ミニから戻った時の復元用）
+    @State private var pageScrollPosition = ScrollPosition()
+    /// スクロール量の保持箱（@Stateにするとスクロールの
+    /// たびにページ全体が再評価されるため箱で持つ）
+    @State private var pageScrollBox = ScrollOffsetBox()
     @State private var showCommentsSheet = false
     /// コメント／ライブチャットの入力中テキスト保持
     /// （パネルを閉じて開き直しても消えない。動画切替時は
@@ -302,6 +307,15 @@ struct VideoView: View {
                     .padding(.bottom, 24)
                 }
                 .scrollContentBackground(.hidden)
+                .scrollPosition($pageScrollPosition)
+                .onScrollGeometryChange(for: CGFloat.self) {
+                    $0.contentOffset.y
+                } action: { _, offset in
+                    if abs(offset - pageScrollBox.offset) > 1 {
+                        pageScrollBox.offset = offset
+                        savePageUIState()
+                    }
+                }
                 // 最小化ドラッグに連動して下部コンテンツがだんだん消える（公式方式。
                 // 途中で一気に消えず、進行度いっぱいまで緩やかにフェード）。
                 // 進行度はモディファイア側だけが購読し、ドラッグのたびに
@@ -491,6 +505,31 @@ struct VideoView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
         .onAppear {
+            // 概要欄・パネル開閉・スクロール位置を復元する
+            // （最小化でページが破棄されても状態を保つ）
+            if let ui = session.pageUIState,
+               ui.videoID == video.id {
+                showDescription = ui.showDescription
+                // パネルは排他。複数trueで保存されていたら、
+                // 一番上に重なって見えていたものだけ残す
+                // （リプレイ＞ライブチャット＞コメントの順）。
+                // 残すと閉じた時に下のパネルが現れてしまう
+                chatReplayShown = ui.chatReplayShown
+                showLiveChatSheet = ui.showLiveChatSheet
+                    && !ui.chatReplayShown
+                showCommentsSheet = ui.showCommentsSheet
+                    && !ui.chatReplayShown
+                    && !ui.showLiveChatSheet
+                pageScrollBox.offset = ui.scrollOffset
+                if ui.scrollOffset > 0 {
+                    // 内容が並んだ後に当てる（生成直後は
+                    // 高さが足りず先頭へ丸められるため）
+                    let target = ui.scrollOffset
+                    Task { @MainActor in
+                        pageScrollPosition.scrollTo(y: target)
+                    }
+                }
+            }
             // 関連一覧は保持分を先に出し、再取得で差し替えない
             if upNext.isEmpty, session.currentVideo?.id == video.id,
                !session.upNext.isEmpty {
@@ -532,13 +571,20 @@ struct VideoView: View {
                 liveChatIsReplay = snapshot.liveChatIsReplay
                 liveChatSendParams = snapshot.liveChatSendParams
                 detailLoading = false
-                commentsLoading = false
+                // コメント取得失敗回の保持分は、コメントだけ
+                // 取り直す（詳細・概要はそのまま出す）
+                commentsLoading = !snapshot.commentsFetched
             }
             if current.isLive, liveChatContinuation == nil,
                !detailLoading {
                 Task { await loadDetails() }
             }
         }
+        .onDisappear { savePageUIState() }
+        .onChange(of: showDescription) { _, _ in savePageUIState() }
+        .onChange(of: showCommentsSheet) { _, _ in savePageUIState() }
+        .onChange(of: showLiveChatSheet) { _, _ in savePageUIState() }
+        .onChange(of: chatReplayShown) { _, _ in savePageUIState() }
         .task {
             // 詳細・関連・コメント取得は再生解決と帯域を取り合うため、
             // 再生開始を優先して少し遅らせる（タイトル等はカードの
@@ -910,6 +956,9 @@ struct VideoView: View {
 
     private func showChatReplay() {
         withAnimation(.easeInOut(duration: 0.25)) {
+            // パネルは排他（閉じた時に下のパネルを出さない）
+            showCommentsSheet = false
+            showLiveChatSheet = false
             chatReplayShown = true
             commentPager.drag = 0
         }
@@ -1156,6 +1205,9 @@ struct VideoView: View {
                     return
                 }
                 withAnimation(.easeInOut(duration: 0.25)) {
+                    // パネルは排他（閉じた時に下のパネルを出さない）
+                    showCommentsSheet = false
+                    chatReplayShown = false
                     showLiveChatSheet = true
                 }
             }
@@ -1249,6 +1301,9 @@ struct VideoView: View {
                         return
                     }
                     withAnimation(.easeInOut(duration: 0.25)) {
+                        // パネルは排他（閉じた時に下のパネルを出さない）
+                        showLiveChatSheet = false
+                        chatReplayShown = false
                         showCommentsSheet = true
                     }
                 }
@@ -1351,6 +1406,17 @@ struct VideoView: View {
 
     // MARK: - 読み込み
 
+    /// 概要欄・パネル開閉・スクロール位置をセッションへ保存
+    private func savePageUIState() {
+        session.pageUIState = VideoPageUIState(
+            videoID: video.id,
+            showDescription: showDescription,
+            showCommentsSheet: showCommentsSheet,
+            showLiveChatSheet: showLiveChatSheet,
+            chatReplayShown: chatReplayShown,
+            scrollOffset: pageScrollBox.offset)
+    }
+
     private func loadDetails() async {
         await loadDetails(retry: 0)
     }
@@ -1360,6 +1426,7 @@ struct VideoView: View {
         // 復元できている場合は取得を省く（通信と差し替え削減）
         if retry == 0, detail != nil, !upNext.isEmpty,
            let snapshot = session.detailSnapshot,
+           snapshot.commentsFetched,
            snapshot.videoID == video.id,
            Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
             detailOfflineFailure = nil
@@ -1399,10 +1466,17 @@ struct VideoView: View {
             // フィード側の判定と、リプレイでないチャットトークンの
             // 有無で引き継ぐ。これが無いとdetail差し替え後に
             // current.isLiveがfalseへ落ち、コメント取得が終わって
-            // 空と分かるまでライブカードが出なかった
-            merged.isLive = video.isLive
-                || (page.liveChatContinuation != nil
-                    && !page.liveChatIsReplay)
+            // 空と分かるまでライブカードが出なかった。
+            // 前回detailの判定と保持済みの非リプレイトークンでも
+            // 維持する（チャット情報の無い応答が1回返っただけで
+            // 入口がコメント枠へ戻らないよう、トークン保持と対に
+            // する）。リプレイ判定が返った時だけライブ扱いを落とす
+            let retainedLive = !liveChatIsReplay
+                && (detail?.isLive == true
+                    || liveChatContinuation != nil)
+            merged.isLive = !page.liveChatIsReplay
+                && (video.isLive || retainedLive
+                    || page.liveChatContinuation != nil)
             detail = merged
             // ミニプレーヤーの表示も最新化
             if session.currentVideo?.id == video.id {
@@ -1471,6 +1545,10 @@ struct VideoView: View {
             if page.liveChatSendParams != nil {
                 liveChatSendParams = page.liveChatSendParams
             }
+        } else if page.liveChatIsReplay {
+            // トークンが取れなくてもリプレイ判定だけは反映する
+            // （isLiveを落としたのにライブ枠が残らないように）
+            liveChatIsReplay = true
         }
         // ライブなのにチャット情報が無い応答は、少し待って
         // 取り直す（最大3回）
@@ -1479,9 +1557,12 @@ struct VideoView: View {
             await loadDetails(retry: retry + 1)
             return
         }
-        chatReplayShown = false
-        commentPager.page = 0
-        commentPager.drag = 0
+        // リプレイパネルは開いたままにする（ミニから戻った時の
+        // 復元や再取得で閉じない）。ページャだけ初期化する
+        if !chatReplayShown {
+            commentPager.page = 0
+            commentPager.drag = 0
+        }
         // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
         let danmakuTask: Task<Void, Never>? = session.danmakuOn
             ? Task {
@@ -1507,10 +1588,9 @@ struct VideoView: View {
             }
         }
         commentsLoading = false
-        // コメント取得に失敗した回を新鮮な保持分として
-        // 保存すると、10分間コメント空のまま再取得が
-        // 省かれてしまうため、その回は保存しない
-        if commentsFetched {
+        // コメント取得に失敗した回も詳細・概要は保存する
+        // （戻った時に下部が空にならないよう）。ただし
+        // commentsFetched=falseとして、再取得は省かない
         session.detailSnapshot = VideoDetailSnapshot(
             videoID: video.id, fetchedAt: Date(),
             detail: detail, channel: channel,
@@ -1525,8 +1605,8 @@ struct VideoView: View {
             liveChatAllContinuation: liveChatAllContinuation,
             liveChatStartsWithTop: liveChatStartsWithTop,
             liveChatIsReplay: liveChatIsReplay,
-            liveChatSendParams: liveChatSendParams)
-        }
+            liveChatSendParams: liveChatSendParams,
+            commentsFetched: commentsFetched)
         await danmakuTask?.value
     }
 }
@@ -3556,6 +3636,11 @@ private final class CommentPanelLayoutState: ObservableObject {
 /// 購読されない保持物に置き、開き直しても消えないようにする
 /// （@Stateで持つと1文字ごとに動画ページ全体が再評価される）
 @MainActor
+/// スクロール量の保持箱（再評価を起こさないため）
+private final class ScrollOffsetBox {
+    var offset: CGFloat = 0
+}
+
 private final class InputDraftBox {
     var text = ""
     var binding: Binding<String> {
@@ -4913,6 +4998,170 @@ private struct EmojiTextView: View {
     }
 }
 
+/// ライブチャットのヘッダー（タイトル＋設定Menu）。
+/// メッセージ更新のたびに親が再評価され、UIKit-backedな
+/// Menuボタンまで更新されて点滅するため、表示入力が
+/// 変わらない間はEquatableで再評価を止める。
+/// クロージャが掴む値（modeToken・各continuation等）も
+/// 比較に入れ、変わったら作り直して古いクロージャを
+/// 使わせない
+private struct LiveChatHeaderView: View, Equatable {
+    let isReplay: Bool
+    let showingTop: Bool
+    let viewerCount: String?
+    let showsReload: Bool
+    let modeToken: String?
+    let initialContinuation: String
+    let topContinuation: String?
+    let allContinuation: String?
+    let liveChatInterval: Double
+    let imagelessEmojiOn: Bool
+    let showsHandle: Bool
+    let showsClose: Bool
+    /// テーマ（QLED等）・表示言語が変わったら色・文言を
+    /// 作り直すためのキー
+    let appearanceKey: String
+    let onReload: () -> Void
+    let onSwitchMode: (Bool) -> Void
+    let onIntervalChange: (Double) -> Void
+    let onImagelessChange: (Bool) -> Void
+    let onHide: (() -> Void)?
+
+    static func == (lhs: LiveChatHeaderView,
+                    rhs: LiveChatHeaderView) -> Bool {
+        lhs.isReplay == rhs.isReplay
+            && lhs.showingTop == rhs.showingTop
+            && lhs.viewerCount == rhs.viewerCount
+            && lhs.showsReload == rhs.showsReload
+            && lhs.modeToken == rhs.modeToken
+            && lhs.initialContinuation
+                == rhs.initialContinuation
+            && lhs.topContinuation == rhs.topContinuation
+            && lhs.allContinuation == rhs.allContinuation
+            && lhs.liveChatInterval == rhs.liveChatInterval
+            && lhs.imagelessEmojiOn == rhs.imagelessEmojiOn
+            && lhs.showsHandle == rhs.showsHandle
+            && lhs.showsClose == rhs.showsClose
+            && lhs.appearanceKey == rhs.appearanceKey
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showsHandle {
+                Capsule()
+                    .fill(YTColor.secondaryText.opacity(0.5))
+                    .frame(width: 36, height: 4)
+                    .padding(.top, 8)
+            }
+            HStack(alignment: .top, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: isReplay
+                         ? L("チャットのリプレイ") : L("チャット"))
+                        .font(.title3.bold())
+                        .foregroundColor(YTColor.primaryText)
+                    if !isReplay {
+                        HStack(spacing: 6) {
+                            Text(verbatim: showingTop
+                                 ? L("上位のメッセージ")
+                                 : L("すべてのメッセージ"))
+                            if let viewerCount {
+                                Image(systemName: "person")
+                                Text(viewerCount)
+                            }
+                        }
+                        .font(.footnote)
+                        .foregroundColor(YTColor.secondaryText)
+                    }
+                }
+                Spacer()
+                if showsReload {
+                    Button {
+                        onReload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.body)
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(L("再読み込み"))
+                    }
+                }
+                Menu {
+                    Button {
+                        onSwitchMode(true)
+                    } label: {
+                        if showingTop {
+                            Label(L("上位のメッセージ"),
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(verbatim: L("上位のメッセージ"))
+                        }
+                    }
+                    Button {
+                        onSwitchMode(false)
+                    } label: {
+                        if !showingTop {
+                            Label(L("すべてのメッセージ"),
+                                  systemImage: "checkmark")
+                        } else {
+                            Text(verbatim: L("すべてのメッセージ"))
+                        }
+                    }
+                    if !isReplay {
+                        Divider()
+                        Menu(L("更新間隔")) {
+                            ForEach([0.0, 1, 2, 5],
+                                    id: \.self) { sec in
+                                Button {
+                                    onIntervalChange(sec)
+                                } label: {
+                                    if liveChatInterval == sec {
+                                        Label(sec == 0
+                                              ? L("サーバー指定")
+                                              : "\(Int(sec))秒",
+                                              systemImage: "checkmark")
+                                    } else {
+                                        Text(verbatim: sec == 0
+                                             ? L("サーバー指定")
+                                             : "\(Int(sec))秒")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Toggle(LK("画像なし絵文字を表示"),
+                           isOn: Binding(
+                               get: { imagelessEmojiOn },
+                               set: onImagelessChange))
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.body)
+                        .foregroundColor(YTColor.primaryText)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel(L("その他"))
+                }
+                if showsClose {
+                    Button {
+                        onHide?()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.body)
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(L("閉じる"))
+                    }
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            .padding(.vertical, 4)
+        }
+    }
+}
+
 struct LiveChatView: View {
     let initialContinuation: String
     var topContinuation: String? = nil
@@ -4985,145 +5234,53 @@ struct LiveChatView: View {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    /// 上のバー＋ヘッダー（bodyの型検査が重くなりすぎたため分割）
-    @ViewBuilder
+    /// 上のバー＋ヘッダー（bodyの型検査が重くなりすぎたため分割）。
+    /// 設定MenuはEquatable子ビューに切り出し、メッセージ
+    /// 更新だけでは再評価しない（点滅防止）。ドラッグと
+    /// スパチャ滞在の記録は外側に付け、従来通り効かせる
     private var chatHeader: some View {
-            // 上のバー（ハンドル）＋ヘッダー。コメント欄と同じく
-            // ここのドラッグ（プル）でパネルを下げて閉じられる
-            VStack(spacing: 0) {
-                if defaultHeight != nil {
-                    Capsule()
-                        .fill(YTColor.secondaryText.opacity(0.5))
-                        .frame(width: 36, height: 4)
-                        .padding(.top, 8)
-                }
-                HStack(alignment: .top, spacing: 4) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: isReplay
-                         ? L("チャットのリプレイ") : L("チャット"))
-                        .font(.title3.bold())
-                        .foregroundColor(YTColor.primaryText)
-                    if !isReplay {
-                        HStack(spacing: 6) {
-                            Text(verbatim: (showingTop
-                                             ?? startsWithTop ?? true)
-                                 ? L("上位のメッセージ")
-                                 : L("すべてのメッセージ"))
-                            if let viewerCount {
-                                Image(systemName: "person")
-                                Text(viewerCount)
-                            }
-                        }
-                        .font(.footnote)
-                        .foregroundColor(YTColor.secondaryText)
-                    }
-                }
-                Spacer()
-                if messages.isEmpty {
-                    Button {
-                        LiveChatHub.shared.reset(
-                            initialToken: modeToken
-                                ?? initialContinuation)
-                        chatRefreshCounter += 1
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.body)
-                            .foregroundColor(YTColor.primaryText)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
-                            .accessibilityLabel(L("再読み込み"))
-                    }
-                }
-                Menu {
-                        Button {
-                            switchMode(top: true)
-                        } label: {
-                            if showingTop ?? startsWithTop ?? true {
-                                Label(L("上位のメッセージ"),
-                                      systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: L("上位のメッセージ"))
-                            }
-                        }
-                        Button {
-                            switchMode(top: false)
-                        } label: {
-                            if !(showingTop ?? startsWithTop ?? true) {
-                                Label(L("すべてのメッセージ"),
-                                      systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: L("すべてのメッセージ"))
-                            }
-                        }
-                        if !isReplay {
-                        Divider()
-                        Menu(L("更新間隔")) {
-                            ForEach([0.0, 1, 2, 5], id: \.self) { sec in
-                                Button {
-                                    liveChatInterval = sec
-                                } label: {
-                                    if liveChatInterval == sec {
-                                        Label(sec == 0
-                                              ? L("サーバー指定")
-                                              : "\(Int(sec))秒",
-                                              systemImage: "checkmark")
-                                    } else {
-                                        Text(verbatim: sec == 0
-                                             ? L("サーバー指定")
-                                             : "\(Int(sec))秒")
-                                    }
-                                }
-                            }
-                        }
-                        }
-                        Divider()
-                        Toggle(LK("画像なし絵文字を表示"),
-                               isOn: $imagelessEmojiOn)
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.body)
-                            .foregroundColor(YTColor.primaryText)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
-                            .accessibilityLabel(L("その他"))
-                    }
-                if let onHide {
-                    Button {
-                        onHide()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body)
-                            .foregroundColor(YTColor.primaryText)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
-                            .accessibilityLabel(L("閉じる"))
-                    }
-                }
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 4)
-                .padding(.vertical, 4)
+        LiveChatHeaderView(
+            isReplay: isReplay,
+            showingTop: showingTop ?? startsWithTop ?? true,
+            viewerCount: viewerCount,
+            showsReload: messages.isEmpty,
+            modeToken: modeToken,
+            initialContinuation: initialContinuation,
+            topContinuation: topContinuation,
+            allContinuation: allContinuation,
+            liveChatInterval: liveChatInterval,
+            imagelessEmojiOn: imagelessEmojiOn,
+            showsHandle: defaultHeight != nil,
+            showsClose: onHide != nil,
+            appearanceKey: (UserDefaults.standard.string(
+                forKey: Settings.themeModeKey) ?? "")
+                + (L10n.isEnglish ? "|en" : "|ja"),
+            onReload: { reloadChat() },
+            onSwitchMode: { switchMode(top: $0) },
+            onIntervalChange: { liveChatInterval = $0 },
+            onImagelessChange: { imagelessEmojiOn = $0 },
+            onHide: onHide)
+        .equatable()
+        .contentShape(Rectangle())
+        .gesture(panelDragGesture)
+        .onChange(of: messages) { _, newMessages in
+            for message in newMessages
+            where message.superChat != nil
+                && superChatSeenAt[message.id] == nil {
+                superChatSeenAt[message.id] = Date()
             }
-            .contentShape(Rectangle())
-            .gesture(panelDragGesture)
-            .onChange(of: messages) { _, newMessages in
-                for message in newMessages
-                where message.superChat != nil
-                    && superChatSeenAt[message.id] == nil {
-                    superChatSeenAt[message.id] = Date()
-                }
-                // 滞在表示が終わった分・一覧から消えた分を
-                // 溜め続けない（長時間配信での無期限成長防止）
-                if superChatSeenAt.count > 100 {
-                    let currentIDs = Set(newMessages.map(\.id))
-                    let cutoff = Date()
-                        .addingTimeInterval(-3600)
-                    superChatSeenAt = superChatSeenAt.filter {
-                        currentIDs.contains($0.key)
-                            && $0.value > cutoff
-                    }
+            // 滞在表示が終わった分・一覧から消えた分を
+            // 溜め続けない（長時間配信での無期限成長防止）
+            if superChatSeenAt.count > 100 {
+                let currentIDs = Set(newMessages.map(\.id))
+                let cutoff = Date()
+                    .addingTimeInterval(-3600)
+                superChatSeenAt = superChatSeenAt.filter {
+                    currentIDs.contains($0.key)
+                        && $0.value > cutoff
                 }
             }
+        }
     }
 
     /// スパチャ上部滞在（同上）
@@ -5757,6 +5914,12 @@ struct LiveChatView: View {
         }
     }
 
+    private func reloadChat() {
+        LiveChatHub.shared.reset(
+            initialToken: modeToken ?? initialContinuation)
+        chatRefreshCounter += 1
+    }
+
     private func switchMode(top: Bool) {
         guard let token = top ? topContinuation : allContinuation,
               token != (modeToken ?? initialContinuation) else {
@@ -5786,7 +5949,11 @@ struct LiveChatView: View {
                 hasNewMessages = false
             }
             let known = Set(messages.map(\.id))
-            messages += batch.filter { !known.contains($0.id) }
+            let fresh = batch.filter { !known.contains($0.id) }
+            // 新着0件では書かない（再評価の無駄と点滅防止。
+            // リセット時は上で既に空へ戻している）
+            guard !fresh.isEmpty else { return }
+            messages += fresh
             messages.sort {
                 ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
             }
@@ -5846,14 +6013,19 @@ struct LiveChatView: View {
             // 新着で内容が伸びる前の追従状態と時刻を先に
             // 記録する（末尾センチネルの押し出し消失や、
             // 伸びた直後の距離判定と区別するため）
+            let known = Set(messages.map(\.id))
+            let fresh = batch.filter { !known.contains($0.id) }
+            // 新着0件の更新では何も書かない（空配列の追加でも
+            // @State代入として全体が再評価され、ヘッダーの
+            // 設定ボタンが点滅するため）
+            guard !fresh.isEmpty else { return }
             let wasNearBottom = tracker.isNearBottom
             tracker.wasNearBottomAtGrowth = wasNearBottom
             tracker.lastGrowthAt = Date()
-            let known = Set(messages.map(\.id))
-            let fresh = batch.filter { !known.contains($0.id) }
             messages += fresh
             // 読書中に新着が来たら「新着あり」を出す
-            if !fresh.isEmpty, initialScrollDone, !wasNearBottom {
+            if initialScrollDone, !wasNearBottom,
+               !hasNewMessages {
                 hasNewMessages = true
             }
             if messages.count > 300 {

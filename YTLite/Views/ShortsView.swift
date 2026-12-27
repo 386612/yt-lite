@@ -1275,7 +1275,6 @@ private struct ShortAudioView: View {
     var initialInfo: ShortsAudioInfo?
     var onSelect: (VideoItem) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.ytLiquidGlass) private var liquidGlass
     @State private var info: ShortsAudioInfo?
     @State private var videos: [VideoItem] = []
     @State private var continuation: String?
@@ -1384,7 +1383,7 @@ private struct ShortAudioView: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(L("閉じる")) { dismiss() }
                     }
-                    .ytToolbarGlass(liquidGlass)
+                    .ytToolbarGlass(false)
                 }
             }
             .ytSheetBackground()
@@ -1986,7 +1985,6 @@ private struct ShortReportView: View {
     var title = L("報告")
     var message = L("公式ページの「…」から「報告」を選んでください。")
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.ytLiquidGlass) private var liquidGlass
 
     var body: some View {
         NavigationStack {
@@ -2005,7 +2003,7 @@ private struct ShortReportView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(L("閉じる")) { dismiss() }
                 }
-                .ytToolbarGlass(liquidGlass)
+                .ytToolbarGlass(false)
             }
         }
     }
