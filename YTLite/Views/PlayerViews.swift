@@ -72,6 +72,19 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 現在動画の関連動画（動画ページが取得して入れる。
     /// 横全画面の上プル「その他の動画」欄で使う）
     @Published var upNext: [VideoItem] = []
+    /// セッション内の動画履歴（前へ／次へ用。履歴オフ設定とは
+    /// 無関係で、ミニプレーヤーを閉じたら消える）。
+    /// ブラウザ方式：前へで戻った先から次へを押すと元の動画へ
+    /// 進み、別の動画を開くと進み先は切り捨てられる
+    @Published private(set) var videoHistory: [VideoItem] = []
+    @Published private(set) var videoHistoryIndex = -1
+    /// 前へ戻れるか
+    var canGoPreviousVideo: Bool { videoHistoryIndex > 0 }
+    /// 次へ進めるか（進み先があればそれ、無ければ関連の先頭）
+    var canGoNextVideo: Bool {
+        videoHistoryIndex + 1 < videoHistory.count
+            || upNext.contains { $0.id != currentVideo?.id }
+    }
     /// 動画ページ詳細の保持分（ミニから戻った時に10分以内なら
     /// 詳細取得を省いて復元する。チャットトークンも含む）
     var detailSnapshot: VideoDetailSnapshot?
@@ -309,16 +322,18 @@ final class PlaybackSession: NSObject, ObservableObject,
             guard let self, self.currentVideo != nil else { return }
             if self.isMusicTrack {
                 self.musicNextHandler?()
-            } else if let next = self.upNext.first {
-                self.open(next)
+            } else {
+                self.goNextVideo()
             }
         }
         center.onPrevious = { [weak self] in
             guard let self, self.currentVideo != nil else { return }
             if self.isMusicTrack {
                 self.musicPreviousHandler?()
+            } else if self.canGoPreviousVideo {
+                self.goPreviousVideo()
             } else {
-                // 通常動画は頭出し（前の動画の履歴は持たない）
+                // 前の動画が無ければ頭出し
                 self.player.seek(to: 0)
                 self.refreshNowPlaying(force: true)
             }
@@ -346,6 +361,8 @@ final class PlaybackSession: NSObject, ObservableObject,
             $currentVideo.map { _ in () }.eraseToAnyPublisher(),
             $isMusicTrack.map { _ in () }.eraseToAnyPublisher(),
             $upNext.map { _ in () }.eraseToAnyPublisher(),
+            $videoHistoryIndex.map { _ in () }
+                .eraseToAnyPublisher(),
             player.$isPlaying.map { _ in () }.eraseToAnyPublisher(),
             player.$duration.map { _ in () }.eraseToAnyPublisher(),
             player.$effectiveRate.map { _ in () }
@@ -393,7 +410,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             artworkURL: currentThumbnailURL,
             canNext: isMusicTrack
                 ? musicNextHandler != nil
-                : !upNext.isEmpty,
+                : canGoNextVideo,
             canPrevious: true,
             canSeek: !video.isLive && duration > 0,
             force: force)
@@ -412,7 +429,54 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// それ以外はカードのサムネイル位置から拡大する（公式方式）。
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
     /// 右下から画面が現れていた。
-    func open(_ video: VideoItem, fromMini: Bool = false) {
+    /// 前の動画へ戻る（セッション内履歴）
+    func goPreviousVideo() {
+        guard canGoPreviousVideo else { return }
+        videoHistoryIndex -= 1
+        open(videoHistory[videoHistoryIndex],
+             recordsHistory: false)
+    }
+
+    /// 次の動画へ進む。前へで戻った先では元の動画へ進み、
+    /// 進み先が無ければ関連一覧の先頭へ（公式方式）
+    func goNextVideo() {
+        if videoHistoryIndex + 1 < videoHistory.count {
+            videoHistoryIndex += 1
+            open(videoHistory[videoHistoryIndex],
+                 recordsHistory: false)
+        } else if let next = upNext.first(
+            where: { $0.id != currentVideo?.id }) {
+            open(next)
+        }
+    }
+
+    /// 履歴へ積む。進み先がある状態で別の動画を開いたら
+    /// 進み先は切り捨てる（ブラウザ方式）
+    private func recordVideoHistory(_ video: VideoItem) {
+        if videoHistoryIndex >= 0,
+           videoHistory[videoHistoryIndex].id == video.id {
+            if videoHistory.count > videoHistoryIndex + 1 {
+                videoHistory.removeSubrange(
+                    (videoHistoryIndex + 1)...)
+            }
+            return
+        }
+        if videoHistoryIndex + 1 < videoHistory.count {
+            videoHistory.removeSubrange(
+                max(videoHistoryIndex + 1, 0)...)
+        }
+        videoHistory.append(video)
+        videoHistoryIndex = videoHistory.count - 1
+        // 長時間の視聴で際限なく溜めない
+        let overflow = videoHistory.count - 50
+        if overflow > 0 {
+            videoHistory.removeFirst(overflow)
+            videoHistoryIndex -= overflow
+        }
+    }
+
+    func open(_ video: VideoItem, fromMini: Bool = false,
+              recordsHistory: Bool = true) {
         // 遷移に使わない開き方（ミニ起点・既表示）でも、
         // タップ時の記録を残して後から古い位置で拡大しない
         if fromMini || presentedVideo != nil {
@@ -429,6 +493,17 @@ final class PlaybackSession: NSObject, ObservableObject,
         // やめて映像付きで読み直す（同じIDでも候補が違う）
         let wasMusicTrack = isMusicTrack
         isMusicTrack = false
+        // セッション内履歴へ積む（前へ／次へ用）。
+        // 同じ動画の開き直し（ミニ拡大等）では積まない
+        if recordsHistory,
+           currentVideo?.id != video.id || wasMusicTrack {
+            if videoHistory.isEmpty, let current = currentVideo,
+               !wasMusicTrack, current.id != video.id {
+                videoHistory = [current]
+                videoHistoryIndex = 0
+            }
+            recordVideoHistory(video)
+        }
         openCounter += 1
         LocalWatchHistory.record(video)
         let wasPresented = presentedVideo != nil
@@ -569,6 +644,11 @@ final class PlaybackSession: NSObject, ObservableObject,
         // （HDRトグルの有効条件にも使っているため）
         player.sponsorBlockEnabled = true
         currentVideo = video
+        // ローカル再生は関連一覧を持たないため、前へ／次へは
+        // ここから始める（前の動画の関連を誤って開かない）
+        upNext = []
+        videoHistory = [video]
+        videoHistoryIndex = 0
         // ダウンロード一覧の明示タップなので通常openと
         // 同じく再生開始する
         player.loadFile(url: fileURL, videoID: video.id,
@@ -701,6 +781,9 @@ final class PlaybackSession: NSObject, ObservableObject,
         presentedVideo = nil
         currentVideo = nil
         isMusicTrack = false
+        // セッション内履歴は閉じたら消す
+        videoHistory = []
+        videoHistoryIndex = -1
         embedVideoID = nil
         miniBaseOffset = .zero
         pageDragProgress = 0
@@ -2256,6 +2339,10 @@ struct PlayerView: View {
     @State private var playerLayer: AVPlayerLayer?
     /// 上プルで出す「その他の動画」欄（横全画面、公式方式）
     @State private var showUpNext = false
+    /// 前へ／次へボタンの三角アニメーション開始信号
+    /// （Musicのスキップと同じ方式）
+    @State private var previousSkipTrigger = 0
+    @State private var nextSkipTrigger = 0
     /// 欄のドラッグが始まったか（縦判定を一度で固定し、
     /// 指のぶれで追従が止まらないようにする）
     @State private var upNextDragActive = false
@@ -3026,6 +3113,58 @@ struct PlayerView: View {
         showControls ? 1 : 0
     }
 
+    /// 中央の前へ／再生・一時停止／次へ（公式方式）。
+    /// 前へ・次へはMusicのスキップ三角を流用し、使えない時は
+    /// 薄くして無効化する（消すと中央がずれるため）。
+    /// 判定は56pt四方に絞り、周囲のダブルタップ±10秒を
+    /// 拾いすぎないようにする
+    private func centerControls(size: CGFloat, spacing: CGFloat,
+                                skipScale: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            skipVideoButton(direction: -1,
+                            enabled: session.canGoPreviousVideo,
+                            trigger: previousSkipTrigger,
+                            scale: skipScale) {
+                previousSkipTrigger += 1
+                session.goPreviousVideo()
+                scheduleControlsHide()
+            }
+            CenterPlayButton(isPlaying: controller.isPlaybackActive,
+                             isEnded: controller.ended, size: size) {
+                controller.togglePlayPause()
+                scheduleControlsHide()
+            }
+            skipVideoButton(direction: 1,
+                            enabled: session.canGoNextVideo,
+                            trigger: nextSkipTrigger,
+                            scale: skipScale) {
+                nextSkipTrigger += 1
+                session.goNextVideo()
+                scheduleControlsHide()
+            }
+        }
+    }
+
+    private func skipVideoButton(direction: CGFloat,
+                                 enabled: Bool, trigger: Int,
+                                 scale: CGFloat,
+                                 action: @escaping () -> Void)
+        -> some View {
+        Button(action: action) {
+            SkipTrianglesView(direction: direction,
+                              trigger: trigger)
+                .shadow(color: .black.opacity(0.4), radius: 6)
+                .scaleEffect(scale)
+                .frame(width: 56, height: 56)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.35)
+        .disabled(!enabled)
+        .accessibilityLabel(
+            L(direction < 0 ? "前の動画" : "次の動画"))
+    }
+
     private var inlineControlsOverlay: some View {
         ZStack {
           // シークバー以外はプル中フェードを外枠モディファイアに任せる
@@ -3036,17 +3175,12 @@ struct PlayerView: View {
                 .opacity(inlineControlsOpacity)
                 .allowsHitTesting(false)
 
-            // 中央: 再生・一時停止のみ（公式方式。±10秒はダブルタップ）
-            // 終了後は関連動画カードは出さず、この中央ボタンが
-            // 「もう一度見る」の記号になって残るだけにする
-            // （コントロール非表示中でも記号だけは出す）
-            CenterPlayButton(isPlaying: controller.isPlaybackActive,
-                             isEnded: controller.ended, size: 48) {
-                controller.togglePlayPause()
-                scheduleControlsHide()
-            }
-            .opacity(inlineControlsOpacity)
-            .allowsHitTesting(showControls)
+            // 中央: 前へ／再生・一時停止／次へ（公式方式。
+            // ±10秒はダブルタップ）。終了後は関連動画カードは
+            // 出さず、中央ボタンが「もう一度見る」の記号になる
+            centerControls(size: 48, spacing: 24, skipScale: 0.8)
+                .opacity(inlineControlsOpacity)
+                .allowsHitTesting(showControls)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -3224,14 +3358,12 @@ struct PlayerView: View {
                     Color.black.opacity(0.3)
                         .opacity(fullscreenControlsOpacity)
                         .allowsHitTesting(false)
-                    CenterPlayButton(isPlaying: controller.isPlaybackActive,
-                                     isEnded: controller.ended, size: 56) {
-                        controller.togglePlayPause()
-                        scheduleControlsHide()
-                    }
-                    .opacity(fullscreenControlsOpacity)
-                    .allowsHitTesting(showControls
-                                      && fullscreenOverlayPullOpacity >= 1)
+                    centerControls(size: 56, spacing: 56,
+                                   skipScale: 0.95)
+                        .opacity(fullscreenControlsOpacity)
+                        .allowsHitTesting(
+                            showControls
+                                && fullscreenOverlayPullOpacity >= 1)
                     // ライブ人数（右下・すりガラス、シークバーと
                     // 同じ高さ）。オーバーレイ表示中は消える
                     if session.currentVideo?.isLive == true,

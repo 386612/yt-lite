@@ -710,7 +710,8 @@ struct MusicAPI {
         let json: [String: Any]
         do {
             json = try await post(
-                "browse", body: ["browseId": browseID])
+                "browse", body: ["browseId": browseID],
+                cached: true)
         } catch {
             // 初回取得失敗も毎回記録し、古い成功が今回の
             // 結果に見えないようにする（IDは含めない）
@@ -727,7 +728,8 @@ struct MusicAPI {
             extract: { Self.trackItems(in: $0) }
         ) { token in
             try? await self.post(
-                "browse", body: ["continuation": token])
+                "browse", body: ["continuation": token],
+                cached: true)
         }
         Settings.musicTracksDebug =
             "route=WEB_REMIX pages=\(followed.pages)"
@@ -1515,9 +1517,48 @@ struct MusicAPI {
     /// 書き込みと個人向け取得はここでは行わない
     /// （TVHTML5＋OAuth経路を使う）
     private func post(_ endpoint: String,
-                      body: [String: Any])
+                      body: [String: Any],
+                      cached: Bool = false)
         async throws -> [String: Any] {
-        try await performPost(endpoint, body: body)
+        guard cached else {
+            return try await performPost(endpoint, body: body)
+        }
+        // プレイリスト詳細は開くたび全ページ取り直さないよう
+        // 300秒キャッシュ＋取得中合流（いいねした曲の
+        // tvBrowseと同じ方式）。continuationページも
+        // トークンを含むbodyでキー化されるので、開き直しは
+        // 全ページ通信ゼロになる。曲が取れない応答だけ
+        // 15秒にし、空で固定しない
+        let bodyData = (try? JSONSerialization.data(
+            withJSONObject: body, options: [.sortedKeys]))
+            ?? Data()
+        let key = "music|WEB_REMIX|\(endpoint)|"
+            + String(data: bodyData, encoding: .utf8)!
+        switch ResponseCache.shared.begin(
+            key, forceRefresh: false,
+            makeTask: { id in
+                Task<[String: Any], Error> {
+                    do {
+                        let json = try await performPost(
+                            endpoint, body: body)
+                        ResponseCache.shared.finish(
+                            key, id: id, json: json,
+                            ttl: Self.trackItems(in: json)
+                                .isEmpty ? 15 : 300)
+                        return json
+                    } catch {
+                        ResponseCache.shared.fail(key, id: id)
+                        throw error
+                    }
+                }
+            }) {
+        case .hit(let json):
+            return json
+        case .join(let id, let task),
+             .owner(let id, let task):
+            defer { ResponseCache.shared.leave(key, id: id) }
+            return try await task.value
+        }
     }
 
     private func performPost(_ endpoint: String,

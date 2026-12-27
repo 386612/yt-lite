@@ -310,6 +310,8 @@ enum Settings {
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
     static let skipAnimationKey = "ytlite.skipAnimation"
+    /// 間奏表示（"off" / "dots" / "bar"、デフォルトはドット）
+    static let interludeStyleKey = "ytlite.interludeStyle"
     /// ライブチャット更新間隔（0=サーバー指定、他は秒）
     static let liveChatIntervalKey = "ytlite.liveChatInterval"
     static let tapDelayKey = "ytlite.tapDelay"

@@ -16,6 +16,9 @@ struct SyncedLyricsView: View {
     /// 間奏中なら、その間奏の直前の行番号（前奏は-1）。
     /// ドットのアニメーションと追従スクロールに使う
     @State private var activeGapAfter: Int?
+    /// 間奏表示（"off" / "dots" / "bar"）
+    @AppStorage(Settings.interludeStyleKey)
+    private var interludeStyle = "dots"
 
     init(player: PlayerController, lines: [SyncedLyricLine],
          footer: String?, offset: Double, wordSyncOn: Bool) {
@@ -42,7 +45,7 @@ struct SyncedLyricsView: View {
     }
 
     /// 間奏とみなす行間の空き（秒）
-    private static let gapThreshold: Double = 8
+    private static let gapThreshold: Double = 14
 
     /// afterより後ろの最初の非空行の番号
     private func nextNonEmptyIndex(after: Int) -> Int? {
@@ -58,6 +61,7 @@ struct SyncedLyricsView: View {
     /// 間奏ドット行を入れるか。空行（♪行）で間奏を
     /// 表す歌詞でも、非空行同士の空きで判定する
     private func hasGap(after: Int) -> Bool {
+        guard interludeStyle != "off" else { return false }
         guard let next = nextNonEmptyIndex(after: after)
         else { return false }
         if after < 0 {
@@ -150,13 +154,27 @@ struct SyncedLyricsView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(rows) { row in
                         if case .gap(let after) = row {
-                            InterludeDotsView(
-                                player: player,
-                                active: activeGapAfter == after,
-                                start: gapStart(after: after)
-                                    - offset,
-                                end: gapEnd(after: after)
-                                    - offset)
+                            Group {
+                                if interludeStyle == "bar" {
+                                    InterludeBarView(
+                                        player: player,
+                                        active: activeGapAfter
+                                            == after,
+                                        start: gapStart(after: after)
+                                            - offset,
+                                        end: gapEnd(after: after)
+                                            - offset)
+                                } else {
+                                    InterludeDotsView(
+                                        player: player,
+                                        active: activeGapAfter
+                                            == after,
+                                        start: gapStart(after: after)
+                                            - offset,
+                                        end: gapEnd(after: after)
+                                            - offset)
+                                }
+                            }
                                 .frame(maxWidth: .infinity,
                                        alignment: .leading)
                                 .contentShape(Rectangle())
@@ -595,5 +613,90 @@ private struct InterludeDotsView: View {
         let local = progress * 3 - Double(index)
         guard local > 0, local < 1 else { return 0 }
         return -sin(local * .pi) * 7
+    }
+}
+
+/// 間奏の進捗バー。ドットと同じ区間・余白で、
+/// 横バーの白い部分が間奏の進行で伸びる。
+/// 間奏中かつ再生中だけ30fpsで描き直す
+private struct InterludeBarView: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject private var clock: PlaybackClock
+    let active: Bool
+    let start: Double
+    let end: Double
+
+    @State private var anchorMedia: Double = 0
+    @State private var anchorWall: Date = Date()
+    @State private var anchorRate: Double = 1
+
+    init(player: PlayerController, active: Bool,
+         start: Double, end: Double) {
+        self.player = player
+        _clock = ObservedObject(wrappedValue: player.clock)
+        self.active = active
+        self.start = start
+        self.end = end
+    }
+
+    private var playing: Bool { player.isPlaying }
+
+    var body: some View {
+        TimelineView(
+            .animation(minimumInterval: 1.0 / 30.0,
+                       paused: !(active && playing))
+        ) { context in
+            let progress = gapProgress(
+                at: interpolatedTime(at: context.date))
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.25))
+                    Capsule()
+                        .fill(Color.white.opacity(0.95))
+                        .frame(width: geo.size.width
+                               * progress)
+                }
+            }
+            .frame(height: 4)
+            .padding(.vertical, 13)
+        }
+        .onChange(of: clock.currentTime) { _, newValue in
+            let predicted = interpolatedTime(at: Date())
+            if abs(newValue - predicted) > 0.6 || !playing {
+                anchorMedia = newValue
+            } else {
+                anchorMedia = predicted
+                    + (newValue - predicted) * 0.25
+            }
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+        .onAppear {
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
+        }
+    }
+
+    private func interpolatedTime(at date: Date) -> Double {
+        guard playing else { return player.currentTime }
+        return anchorMedia
+            + date.timeIntervalSince(anchorWall) * anchorRate
+    }
+
+    /// ドットと同じ進行率（前後1秒は余白）
+    private func gapProgress(at now: Double) -> Double {
+        guard active else { return 0 }
+        let span = max(end - start, 0.1)
+        let padding = min(1, span / 4)
+        let activeSpan = span - padding * 2
+        return min(max((now - start - padding)
+                       / activeSpan, 0), 1)
     }
 }

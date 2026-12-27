@@ -749,6 +749,9 @@ private struct MusicViewContent: View {
     /// 曲切替時のアートワーク切り替え効果
     /// （既存／クロスフェード／スライド）
     @AppStorage(Settings.artworkTransitionKey) private var artworkTransition = "shuffle"
+    /// 間奏表示（"off" / "dots" / "bar"）
+    @AppStorage(Settings.interludeStyleKey)
+    private var interludeStyle = "dots"
     @AppStorage(Settings.musicArtworkAnimationKey)
     private var musicArtworkAnimation = true
     /// 再生画面のアートワーク枠を画像比率に合わせるか
@@ -1916,6 +1919,31 @@ private struct MusicViewContent: View {
             }
         }
         return songs
+    }
+
+    /// ホーム棚だけでクイックピック6件が埋まるか。
+    /// 判定はhomeDerivedのクイックピック計算と同じ
+    /// （所有曲を除いて6件、除外で空なら所有曲でも6件）。
+    /// 埋まる時は追加棚の裏読み込みをしない
+    private var homeShelvesFillQuickPicks: Bool {
+        let owned = Set(ownPlaylistTrackIDs.values.flatMap { $0 })
+        var seen = Set<String>()
+        var total = 0
+        var fresh = 0
+        for shelf in shelves {
+            for item in shelf.items {
+                guard let videoID = item.videoID,
+                      seen.insert(item.id).inserted else {
+                    continue
+                }
+                total += 1
+                if !owned.contains(videoID) {
+                    fresh += 1
+                    if fresh >= 6 { return true }
+                }
+            }
+        }
+        return fresh == 0 && total >= 6
     }
 
     /// 自分のプレイリスト（いいねした曲を含む）内の曲を
@@ -4901,6 +4929,8 @@ private struct MusicViewContent: View {
                             ?? L("設定→歌詞の取得順で取得")
                         : L("設定→歌詞の取得順で取得")
                     Section {
+                        interludeStylePicker
+                            .listRowBackground(Color.clear)
                         Toggle(isOn: Binding(
                             get: { lyricsWordSyncOn },
                             set: { setLyricsWordSyncOn($0) })) {
@@ -5163,8 +5193,41 @@ private struct MusicViewContent: View {
             forKey: Self.lyricsProviderKey)
     }
 
+    /// 間奏表示の切替（オフ／ドット／進捗バー）。
+    /// 歌詞シート内、推定で単語同期トグルの上に横向きで置く
+    private var interludeStylePicker: some View {
+        HStack(spacing: 6) {
+            interludeStyleButton("off", L("オフ"))
+            interludeStyleButton("dots", L("ドット"))
+            interludeStyleButton("bar", L("進捗バー"))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
+    }
+
+    private func interludeStyleButton(
+        _ style: String, _ label: String) -> some View {
+        Button {
+            interludeStyle = style
+        } label: {
+            Text(verbatim: label)
+                .font(.caption.bold())
+                .foregroundColor(
+                    interludeStyle == style ? .black : .white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule().fill(
+                        interludeStyle == style
+                            ? Color.white
+                            : Color.white.opacity(0.15)))
+        }
+        .buttonStyle(.plain)
+    }
+
     @ViewBuilder
     private func lyricsView(_ track: VideoItem) -> some View {
+        VStack(spacing: 0) {
         // ZStackで包んで外側の寸法を固定する。Groupのままだと
         // 中身が親VStackの子として扱われ、歌詞が出る時の
         // 高さ変化とアニメーションが曲名・操作系へ伝播する
@@ -5227,6 +5290,7 @@ private struct MusicViewContent: View {
                        ? (lyricsFailedIDs.contains(track.id)
                           ? "failed" : "loading")
                        : "loaded")
+        }
     }
 
     /// シャッフル切替でキューの残りをその場で並び替える。
@@ -6325,11 +6389,15 @@ private struct MusicViewContent: View {
         }
         await libraryTask?.value
         guard !shelves.isEmpty else { return }
-        // 追加棚も裏で読み込む。クイックピックの元曲が
-        // ホーム棚だけでは足りず、棚を開くまで出なかったため
-        Task {
-            for spec in extraShelfSpecs {
-                await loadExtraShelf(spec)
+        // 追加棚は、クイックピックの元曲がホーム棚だけでは
+        // 足りない時だけ裏で読み込む（足りないと棚を開くまで
+        // クイックピックが出なかったため）。足りている時は
+        // 棚を開いた時に取得する
+        if !homeShelvesFillQuickPicks {
+            Task {
+                for spec in extraShelfSpecs {
+                    await loadExtraShelf(spec)
+                }
             }
         }
         if Settings.isLoggedIn, myPlaylists.isEmpty {
