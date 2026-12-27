@@ -1194,19 +1194,25 @@ private final class NCSMembraneRenderer: NSObject,
     /// 立ち上がりを強調して、スプリングで滑らかにする
     /// 低音帯域のガウス重み（帯域→重み）。帯域の中心周波数は
     /// 固定なので、毎フレームpow/expを回さず一度だけ作る
-    private static let bassWeights: [(band: Int, weight: Float)] = {
+    private static let bassWeights: [(band: Int, weight: Float)] =
+        makeBassWeights()
+
+    private static func makeBassWeights()
+        -> [(band: Int, weight: Float)] {
         var result: [(band: Int, weight: Float)] = []
-        for band in 0..<WaveformAnalyzer.bandCount {
-            let hz = 40 * pow(400.0,
-                              (Double(band) + 0.5) / 64)
-            if hz > 150 { break }
-            let dist = hz - 70
-            result.append((band: band,
-                           weight: Float(exp(-(dist * dist)
-                                             / (2 * 40 * 40)))))
+        let bandCount: Int = WaveformAnalyzer.bandCount
+        for band in 0..<bandCount {
+            let exponent: Double = (Double(band) + 0.5) / 64.0
+            let hz: Double = 40.0 * pow(400.0, exponent)
+            if hz > 150.0 { break }
+            let dist: Double = hz - 70.0
+            let exponentValue: Double =
+                -(dist * dist) / 3200.0
+            let weight: Float = Float(exp(exponentValue))
+            result.append((band: band, weight: weight))
         }
         return result
-    }()
+    }
 
     private func updateAmplitude(dt: Float) -> Float {
         let levels = WaveformAnalyzer.shared

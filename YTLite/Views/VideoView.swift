@@ -3726,19 +3726,27 @@ struct CommentsSheetView: View {
         // （同数は取得順を保つ安定ソート）
         // いいね数は比較のたびに文字列解析し直さず、
         // 先に1回だけ数値化してから並べ替える
-        let ordered = sortLikes
-            ? deduped.enumerated().map { entry in
-                (offset: entry.offset,
-                 value: entry.element.likeCount
-                     ?? Format.countValue(
-                         entry.element.likeCountText),
-                 element: entry.element)
-            }.sorted { a, b in
-                a.value != b.value
-                    ? a.value > b.value
-                    : a.offset < b.offset
-            }.map(\.element)
-            : deduped
+        let ordered: [CommentItem]
+        if sortLikes {
+            var scored: [(offset: Int, value: Int64,
+                          element: CommentItem)] = []
+            scored.reserveCapacity(deduped.count)
+            for (offset, element) in deduped.enumerated() {
+                let value: Int64 = element.likeCount
+                    ?? Format.countValue(element.likeCountText)
+                scored.append((offset: offset, value: value,
+                               element: element))
+            }
+            scored.sort { a, b in
+                if a.value != b.value {
+                    return a.value > b.value
+                }
+                return a.offset < b.offset
+            }
+            ordered = scored.map { $0.element }
+        } else {
+            ordered = deduped
+        }
         return ordered.pinnedThenCreatorFirst
     }
     /// 表示分のキャッシュ。以前はbody評価のたびに重複除去と
