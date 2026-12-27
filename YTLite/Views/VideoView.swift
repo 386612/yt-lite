@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 import NaturalLanguage
 
 /// 全画面回転・プルで枠を動かすプレーヤーだけを切り出したビュー。
@@ -2258,7 +2259,9 @@ private struct SelectableEmojiTextView: View {
     var lineLimit: Int = 0
     var selectable: Bool = true
     var onSeek: ((Double) -> Void)? = nil
-    @ObservedObject private var store = EmojiImageStore.shared
+    private let store = EmojiImageStore.shared
+    /// 自分の行の絵文字が変わった時だけ増える
+    @State private var emojiRevision = 0
 
     private var requestKey: [String] {
         segments.map {
@@ -2301,8 +2304,11 @@ private struct SelectableEmojiTextView: View {
             lineLimit: lineLimit,
             linkify: linkify,
             selectable: selectable,
-            emojiRevision: store.revision,
+            emojiRevision: emojiRevision,
             onSeek: onSeek)
+            .onReceive(store.changes(for: segments)) { _ in
+                emojiRevision += 1
+            }
             .task(id: requestKey) {
                 store.request(segments)
             }
@@ -2725,13 +2731,13 @@ private struct DescriptionChipTextView:
                 // キャッシュ画像を先に読み込む
                 guard mention.externalURL == nil,
                       ITParse.isValidChannelID(
-                          mention.channelID),
-                      let avatarURL = MainActor
-                          .assumeIsolated {
-                              AvatarStore.shared.avatarURL(
-                                  for: mention.channelID)
-                          }
+                          mention.channelID)
                 else { continue }
+                let avatarURL = MainActor.assumeIsolated {
+                    AvatarStore.shared.avatarURL(
+                        for: mention.channelID)
+                }
+                guard let avatarURL else { continue }
                 let key = "avatar:" + mention.channelID
                 guard iconImages[key] == nil,
                       let cached = ImageCache.shared
@@ -4139,8 +4145,8 @@ struct SaveToPlaylistSheet: View {
 /// スクロールで行のtaskがキャンセル／再生成されると
 /// 取得完了が反映されず、同じ絵文字でも画像の行と
 /// ショートカット表記の行が混在した。取得はストア側の
-/// Taskで持ち（行の寿命に依存しない）、完了を購読中の
-/// 全行へ反映する。同じURLは1回だけ取得する。
+/// Taskで持ち（行の寿命に依存しない）、完了を関係する
+/// 行だけへ反映する。同じURLは1回だけ取得する。
 /// ショートカット→URLの対応も覚え、画像URLが付いて
 /// いない断片（ショートカット表記だけのrun）も、
 /// 他の行で覚えた対応で画像化する
@@ -4148,8 +4154,9 @@ struct SaveToPlaylistSheet: View {
 private final class EmojiImageStore: ObservableObject {
     static let shared = EmojiImageStore()
 
-    /// 画像取得・対応学習のたびに増える。全行の再描画用
-    @Published private(set) var revision = 0
+    /// 絵文字ごとの変更通知。関係する行だけ再描画する
+    private var changeSubjects:
+        [String: PassthroughSubject<Void, Never>] = [:]
     /// 16ptへ縮小済み画像（キー=URL文字列）
     private var images: [String: UIImage] = [:]
     private var inFlight: Set<String> = []
@@ -4162,6 +4169,56 @@ private final class EmojiImageStore: ObservableObject {
     private var attempts: [String: Int] = [:]
 
     private init() {}
+
+    /// segmentsに関係する絵文字の変更だけ流す
+    func changes(for segments: [EmojiTextSegment])
+        -> AnyPublisher<Void, Never> {
+        var keys = Set<String>()
+        for segment in segments {
+            if let url = segment.emojiURL {
+                keys.insert("url:" + url.absoluteString)
+            }
+            keys.insert("text:" + segment.text)
+            // 連結ショートカット中の各表記も対象にする
+            var rest = Substring(segment.text)
+            while let open = rest.firstIndex(of: ":") {
+                let afterOpen = rest.index(after: open)
+                guard afterOpen < rest.endIndex,
+                      let close = rest[afterOpen...]
+                          .firstIndex(of: ":") else { break }
+                let token = String(rest[open...close])
+                if token.count > 2 {
+                    keys.insert("text:" + token)
+                }
+                rest = rest[afterOpen...]
+            }
+        }
+        if keys.isEmpty {
+            return Empty<Void, Never>()
+                .eraseToAnyPublisher()
+        }
+        let publishers = keys.map { key in
+            subject(for: key).eraseToAnyPublisher()
+        }
+        return Publishers.MergeMany(publishers)
+            .eraseToAnyPublisher()
+    }
+
+    private func subject(for key: String)
+        -> PassthroughSubject<Void, Never> {
+        if let existing = changeSubjects[key] {
+            return existing
+        }
+        let created = PassthroughSubject<Void, Never>()
+        changeSubjects[key] = created
+        return created
+    }
+
+    private func notify(_ keys: [String]) {
+        for key in keys {
+            changeSubjects[key]?.send(())
+        }
+    }
 
     /// 断片に対応する画像（取得済みの時だけ同期で返す。
     /// bodyから呼ばれるため状態は変えない）
@@ -4234,7 +4291,7 @@ private final class EmojiImageStore: ObservableObject {
     /// 画像取得を開始する（取得自体はストアのTaskで
     /// 行い、行が消えても完了まで進む）
     func request(_ segments: [EmojiTextSegment]) {
-        var learned = false
+        var learned: [String] = []
         for segment in segments {
             if let url = segment.emojiURL,
                segment.text.hasPrefix(":"),
@@ -4242,13 +4299,12 @@ private final class EmojiImageStore: ObservableObject {
                segment.text.count > 2,
                shortcutURLs[segment.text] == nil {
                 shortcutURLs[segment.text] = url
-                learned = true
+                learned.append(segment.text)
             }
         }
-        if learned {
-            // ショートカット表記だけの行も画像化できる
-            // ようになったため全行へ反映する
-            revision += 1
+        if !learned.isEmpty {
+            // そのショートカット表記を持つ行だけ反映する
+            notify(learned.map { "text:" + $0 })
         }
         var urls = Set<URL>()
         for segment in segments {
@@ -4320,9 +4376,20 @@ private final class EmojiImageStore: ObservableObject {
 
     private func store(_ image: UIImage, for key: String) {
         // 絵文字の種類は限られるが、際限なく溜めない
-        if images.count > 256 { images.removeAll() }
+        if images.count > 256 {
+            images.removeAll()
+            // 消えた画像の行も戻すため全通知（稀）
+            for subject in changeSubjects.values {
+                subject.send(())
+            }
+        }
         images[key] = Self.resized(image)
-        revision += 1
+        var keys = ["url:" + key]
+        for (shortcut, url) in shortcutURLs
+        where url.absoluteString == key {
+            keys.append("text:" + shortcut)
+        }
+        notify(keys)
     }
 
     /// 16ptへ縮小（Textへ埋め込む表示寸法）
@@ -4348,7 +4415,7 @@ private final class EmojiImageStore: ObservableObject {
 /// 絵文字断片付き本文（チャット・コメント共通）。
 /// カスタム絵文字はEmojiImageStoreの画像をTextへ
 /// 埋め込む。未取得の間はショートカット表記で出し、
-/// 取得できたら全行まとめて差し替わる。linkify時は
+/// 取得できたらその行だけ差し替わる。linkify時は
 /// 通常テキスト断片にURL／タイムスタンプのリンク化も効く
 private struct EmojiTextView: View {
     let segments: [EmojiTextSegment]
@@ -4356,7 +4423,8 @@ private struct EmojiTextView: View {
     let text: String
     var linkify: Bool = false
     var onSeek: ((Double) -> Void)? = nil
-    @ObservedObject private var store = EmojiImageStore.shared
+    private let store = EmojiImageStore.shared
+    @State private var emojiRevision = 0
 
     /// 取得開始のきっかけ用。URL付き断片と
     /// ショートカット表記だけの断片の両方を見る
@@ -4367,7 +4435,7 @@ private struct EmojiTextView: View {
     }
 
     var body: some View {
-        let _ = store.revision
+        let _ = emojiRevision
         return composedText
             .environment(\.openURL, OpenURLAction { url in
                 if url.scheme == "ytlite-seek",
@@ -4377,10 +4445,13 @@ private struct EmojiTextView: View {
                 }
                 return .systemAction
             })
+            .onReceive(store.changes(for: segments)) { _ in
+                emojiRevision += 1
+            }
             .task(id: requestKey) {
                 // 取得はストア側Taskで行うため、この行の
                 // taskがキャンセルされても完了まで進み、
-                // revision経由で全行に反映される
+                // 関係する行だけに反映される
                 store.request(segments)
             }
     }
