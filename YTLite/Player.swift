@@ -1223,7 +1223,11 @@ final class PlayerController: ObservableObject {
             // 長くは保持しない）
             let cacheKey = Self.prefetchKey(videoID: videoID,
                                             audioOnly: audioOnly)
-            if let cached = prefetched[cacheKey],
+            // オフラインモード中は解決キャッシュも使わない
+            // （使うとストリーム取得の通信が始まってしまう。
+            // 解決側で圏外エラーになり警告表示に乗る）
+            if !Settings.offlineModeEnabled,
+               let cached = prefetched[cacheKey],
                let at = prefetchedAt[cacheKey],
                Date().timeIntervalSince(at) < 600 {
                 resolution = cached
@@ -3789,6 +3793,8 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
     /// 応答自体は使わない。
     private static var lastPreconnectAt = Date.distantPast
     static func preconnect(manifestOnly: Bool = false) {
+        // オフラインモード中は事前接続もしない
+        guard !Settings.offlineModeEnabled else { return }
         // タップのたびにHEADを飛ばすと解決・初回セグメントと
         // 接続を取り合う。接続が温かい間（60秒）は見送る
         guard Date().timeIntervalSince(lastPreconnectAt) > 60 else { return }

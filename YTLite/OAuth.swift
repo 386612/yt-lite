@@ -378,7 +378,7 @@ enum OAuth {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await AppNetwork.session.data(for: request)
+            (data, response) = try await AppNetwork.data(for: request)
         } catch {
             throw OAuthError.network(error.localizedDescription)
         }

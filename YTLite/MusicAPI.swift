@@ -343,8 +343,7 @@ struct MusicAPI {
         request.setValue("YTLite/0.4.0 (https://github.com/386612/yt-lite)",
                          forHTTPHeaderField: AppNetwork.userAgentHeader)
         do {
-            let (data, response) = try await AppNetwork.session
-                .data(for: request)
+            let (data, response) = try await AppNetwork.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 Diag.record(Diag.lyrics,
                     "LRCLIB 応答不正")

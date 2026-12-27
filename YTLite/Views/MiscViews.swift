@@ -2504,6 +2504,7 @@ struct SettingsSheetView: View {
     }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @State private var offlineMode = Settings.offlineModeEnabled
     @State private var oauthLoggedIn = OAuth.isLoggedIn
     @State private var accountInfo: AccountInfo?
     @State private var deviceCode: OAuth.DeviceCode?
@@ -2742,6 +2743,23 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
+                // オフラインモードはYTLite／Music共通のため、
+                // カテゴリとは分けて設定トップの一番上に置く
+                Section {
+                    Toggle(isOn: $offlineMode) {
+                        HStack(spacing: 2) {
+                            Text(verbatim: L("オフラインモード"))
+                            SettingsInfoButton {
+                            settingsInfo = SettingsInfo(
+                                title: L("オフラインモード"),
+                                message: L("ONの間はYTLiteとMusicの通信を止め、キャッシュ済みの内容だけで表示・再生します。"))
+                            }
+                        }
+                    }
+                        .onChange(of: offlineMode) { _, value in
+                            Settings.offlineModeEnabled = value
+                        }
+                }
                 Section {
                     NavigationLink(L("アカウント")) { accountPage }
                     NavigationLink(L("再生")) { playbackPage }
@@ -4345,7 +4363,7 @@ struct SettingsSheetView: View {
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.timeoutInterval = 15
             guard let (data, response) = try? await
-                    AppNetwork.session.data(for: request),
+                    AppNetwork.data(for: request),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = (try? JSONSerialization
                     .jsonObject(with: data)) as? [String: Any],

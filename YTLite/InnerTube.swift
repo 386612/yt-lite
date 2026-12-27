@@ -159,8 +159,9 @@ enum InnerTubeTransport {
     static func sendJSON(_ request: URLRequest)
         async throws -> (data: Data, response: URLResponse,
                          json: [String: Any]?) {
-        let (data, response) = try await AppNetwork.session
-            .data(for: request)
+        // オフラインモード中はAppNetwork.dataが送らず、
+        // 圏外時と同じURLErrorで既存のオフライン対処に乗せる
+        let (data, response) = try await AppNetwork.data(for: request)
         let json = (try? JSONSerialization.jsonObject(
             with: data)) as? [String: Any]
         if RequestTicker.enabled, let url = request.url {
@@ -1515,7 +1516,7 @@ enum InnerTube {
         if let finalURL = components?.url {
             request.url = finalURL
         }
-        _ = try? await AppNetwork.session.data(for: request)
+        _ = try? await AppNetwork.data(for: request)
     }
 
     private static func appendClientParams(
@@ -1604,8 +1605,7 @@ enum InnerTube {
                          forHTTPHeaderField: "Accept-Language")
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.session
-                .data(for: request),
+        guard let (data, response) = try? await AppNetwork.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let html = String(data: data, encoding: .utf8)
         else { return nil }
@@ -2308,8 +2308,7 @@ enum InnerTube {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await AppNetwork.session.data(
-                for: request)
+            (data, response) = try await AppNetwork.data(for: request)
         } catch {
             // キャンセル（動画切替等）は取得失敗として
             // 記録せず、直前の実結果を残す

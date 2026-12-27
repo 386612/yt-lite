@@ -118,7 +118,7 @@ enum SponsorBlock {
         var failure: String?
         do {
             let (data, response) =
-                try await AppNetwork.session.data(for: request)
+                try await AppNetwork.data(for: request)
             if let http = response as? HTTPURLResponse {
                 if http.statusCode == 200 {
                     if let array = try? JSONSerialization

@@ -364,7 +364,12 @@ final class ImageCache {
                     }
                 } else {
                     var request = AppNetwork.request(url: candidate)
-                    request.cachePolicy = .returnCacheDataElseLoad
+                    // オフラインモード中は通信せず、保存済み
+                    // キャッシュにある画像だけ表示する
+                    request.cachePolicy =
+                        Settings.offlineModeEnabled
+                        ? .returnCacheDataDontLoad
+                        : .returnCacheDataElseLoad
                     do {
                         let (loaded, response) = try await AppNetwork
                             .session.data(for: request)
@@ -385,7 +390,10 @@ final class ImageCache {
                         let nsError = error as NSError
                         lastFailure = "通信エラー "
                             + "\(nsError.domain) \(nsError.code)"
-                        failureRetry = 30
+                        // オフラインモード解除後にすぐ取り直せる
+                        // よう、負キャッシュは短くする
+                        failureRetry =
+                            Settings.offlineModeEnabled ? 5 : 30
                     }
                 }
                 guard let data,

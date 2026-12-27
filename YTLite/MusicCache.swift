@@ -130,13 +130,34 @@ final class MusicCacheStore: ObservableObject {
     /// 直列キューの上限。これを超えた自動キャッシュは
     /// 候補が古くなるため予約しない
     private static let maxQueuedDownloads = 32
-    /// 圏外（機内モード等）かどうか。NWPathMonitorで監視し、
+    /// 圏外（機内モード等）か、オフラインモード
+    /// （設定、YTLite／Music共通）かどうか。
+    /// NWPathMonitorの判定と手動設定の合成で、
     /// オフライン時はプレイリスト／いいねした曲を
     /// キャッシュ済み曲だけで再生するために使う。
-    /// 起動直後は判定前でfalseのため、取得失敗時の
-    /// キャッシュ代替（MusicView側）と併用する
-    @Published private(set) var isOffline = false
+    /// 起動直後は圏外判定前で手動設定分だけのため、
+    /// 取得失敗時のキャッシュ代替（MusicView側）と併用する
+    @Published private(set) var isOffline =
+        Settings.offlineModeEnabled
+    /// NWPathMonitor側の圏外判定（手動設定とは別に保持）
+    private var pathOffline = false
     private let pathMonitor = NWPathMonitor()
+
+    /// 圏外判定とオフラインモード設定からisOfflineを
+    /// 作り直す。オフライン→オンライン復帰時は
+    /// アートワーク補完の再試行も行う
+    private func refreshOfflineState() {
+        let offline = pathOffline
+            || Settings.offlineModeEnabled
+        let wasOffline = isOffline
+        isOffline = offline
+        if wasOffline, !offline {
+            // オフラインで失敗したアートワーク補完を
+            // オンライン復帰時に再試行する
+            artworkAttempted = []
+            refreshArtworkIfNeeded()
+        }
+    }
 
     /// 再生中の曲（上限超過の自動削除で消さない）
     var protectedID: String?
@@ -289,17 +310,19 @@ final class MusicCacheStore: ObservableObject {
             let offline = path.status == .unsatisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let wasOffline = self.isOffline
-                self.isOffline = offline
-                if wasOffline, !offline {
-                    // 圏外で失敗したアートワーク補完を
-                    // オンライン復帰時に再試行する
-                    self.artworkAttempted = []
-                    self.refreshArtworkIfNeeded()
-                }
+                self.pathOffline = offline
+                self.refreshOfflineState()
             }
         }
         pathMonitor.start(queue: .main)
+        // オフラインモードの切替をisOfflineへ即反映する
+        NotificationCenter.default.addObserver(
+            forName: .ytOfflineModeChanged,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshOfflineState()
+            }
+        }
         // 旧キャッシュ（アートワーク未保存）と、設定画質が
         // 変わった分を補う
         refreshArtworkIfNeeded()
@@ -1816,8 +1839,12 @@ final class MusicCacheStore: ObservableObject {
         }
         for candidate in candidates {
             var request = AppNetwork.request(url: candidate)
-            // 表示時に取得済みならHTTPキャッシュから使う
-            request.cachePolicy = .returnCacheDataElseLoad
+            // 表示時に取得済みならHTTPキャッシュから使う。
+            // オフラインモード中はキャッシュ分だけ使う
+            request.cachePolicy =
+                Settings.offlineModeEnabled
+                ? .returnCacheDataDontLoad
+                : .returnCacheDataElseLoad
             request.timeoutInterval = 15
             guard let (data, response) = try? await AppNetwork
                     .session.data(for: request),

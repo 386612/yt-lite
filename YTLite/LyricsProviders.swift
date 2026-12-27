@@ -287,8 +287,7 @@ extension MusicAPI {
             request.setValue(value, forHTTPHeaderField: key)
         }
         do {
-            let (data, response) = try await AppNetwork.session
-                .data(for: request)
+            let (data, response) = try await AppNetwork.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 LyricsDiagLog.noteHTTP(
                     url: url, status: nil,

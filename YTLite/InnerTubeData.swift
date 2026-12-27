@@ -3573,8 +3573,7 @@ extension InnerTubeData {
             forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.session
-                .data(for: request),
+        guard let (data, response) = try? await AppNetwork.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8)
         else { return [] }
@@ -4142,8 +4141,7 @@ extension InnerTubeData {
         oembedRequest.setValue(
             "gzip, deflate, br",
             forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.session.data(
-                  for: oembedRequest) else {
+        guard let (data, response) = try? await AppNetwork.data(for: oembedRequest) else {
             return (nil, "oEmbed通信失敗")
         }
         if let http = response as? HTTPURLResponse,

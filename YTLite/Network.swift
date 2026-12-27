@@ -21,6 +21,18 @@ enum AppNetwork {
         _ = session
     }
 
+    /// 通常取得の入口。オフラインモード中は送信せず、
+    /// 圏外時と同じURLErrorを投げて既存のオフライン
+    /// 対処（キャッシュ代替・警告表示）に乗せる。
+    /// 直接session.dataを呼ぶ経路はここへ寄せる
+    static func data(for request: URLRequest)
+        async throws -> (Data, URLResponse) {
+        if Settings.offlineModeEnabled {
+            throw URLError(.notConnectedToInternet)
+        }
+        return try await session.data(for: request)
+    }
+
     /// Cookie自動処理をしない設定。プロキシローダー等、
     /// デリゲートが要るセッションも同じ設定から作る
     static func configuration(
@@ -81,7 +93,9 @@ enum AppNetwork {
     /// 判定不能（通信エラー／キャンセル）はnil。
     /// InnerTubeのAAC末尾probeもここを使う。
     static func probeStatus(request: URLRequest) async -> Int? {
-        await HeaderProbe.shared.run(request: request)
+        // オフラインモード中は判定不能（nil）として送らない
+        if Settings.offlineModeEnabled { return nil }
+        return await HeaderProbe.shared.run(request: request)
     }
 
     private final class HeaderProbe:
@@ -211,6 +225,13 @@ enum GoogleVideoFetcher {
         maxBytes: Int64? = nil,
         freeBytes: (() -> Int64?)? = nil,
         isCurrent: @escaping () -> Bool) async -> Result {
+        // オフラインモード中は取得を始めない
+        // （途中ファイルも作らない）
+        if Settings.offlineModeEnabled {
+            return Result(ok: false, status: nil,
+                          detail: "reason=offline-mode",
+                          candidate: candidate)
+        }
         let url = candidate.url
         var chunkHalvings = 0
         var chunkRetries = 0

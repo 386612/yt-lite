@@ -262,7 +262,7 @@ final class DeArrowStore: ObservableObject {
         let http: HTTPURLResponse
         do {
             let (loaded, response) =
-                try await AppNetwork.session.data(for: request)
+                try await AppNetwork.data(for: request)
             guard let httpResponse = response as? HTTPURLResponse
             else {
                 Diag.record(Diag.dearrow,

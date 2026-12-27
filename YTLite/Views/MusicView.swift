@@ -1191,15 +1191,20 @@ private struct MusicViewContent: View {
     /// 結び付け直されて落ちた（#163・#166でも再発）ため、
     /// システムTabViewはRoot側の一つだけにした
     /// アートワーク背景（タブ・プレイリスト詳細共通）。
-    /// 設定ONで再生中はぼかし＋暗い膜、それ以外は単色
+    /// 設定ONで再生中はぼかし＋暗い膜、それ以外は単色。
+    /// 詳細側は開くたび新規生成されるため初回フェードを
+    /// 無効化する（真下のタブ背景が既に現在曲を表示して
+    /// おり、前曲からのフェード再生は二重になる）
     @ViewBuilder
-    private var ambientBackground: some View {
+    private func ambientBackground(
+        suppressInitialFade: Bool = false) -> some View {
         if musicAmbientBackground, let track = currentTrack {
             ZStack {
                 Color.black
                 MusicPlayerBackground(
                     trackID: track.id,
-                    url: artwork(track.thumbnailURL, size: 256))
+                    url: artwork(track.thumbnailURL, size: 256),
+                    suppressInitialFade: suppressInitialFade)
                 Color.black.opacity(0.45)
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.7)],
@@ -1241,7 +1246,10 @@ private struct MusicViewContent: View {
                         },
                         tapSuppressor: state.nav.detailTapSuppressor) {
                         listView(openedList)
-                            .background { ambientBackground }
+                            .background {
+                                ambientBackground(
+                                    suppressInitialFade: true)
+                            }
                     }
                 }
             }
@@ -1259,7 +1267,7 @@ private struct MusicViewContent: View {
         }
         // 背景。設定ONで再生中はプレーヤーと同じ
         // アートワークぼかし＋暗い膜、それ以外は単色
-        .background { ambientBackground }
+        .background { ambientBackground() }
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -5194,35 +5202,15 @@ private struct MusicViewContent: View {
     }
 
     /// 間奏表示の切替（オフ／ドット／進捗バー）。
-    /// 歌詞シート内、推定で単語同期トグルの上に横向きで置く
+    /// 歌詞シート内、推定で単語同期トグルの上に置く。
+    /// 波形シートと同じPicker segmented形式
     private var interludeStylePicker: some View {
-        HStack(spacing: 6) {
-            interludeStyleButton("off", L("オフ"))
-            interludeStyleButton("dots", L("ドット"))
-            interludeStyleButton("bar", L("進捗バー"))
+        Picker(LK("間奏"), selection: $interludeStyle) {
+            Text(L("オフ")).tag("off")
+            Text(L("ドット")).tag("dots")
+            Text(L("進捗バー")).tag("bar")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 2)
-    }
-
-    private func interludeStyleButton(
-        _ style: String, _ label: String) -> some View {
-        Button {
-            interludeStyle = style
-        } label: {
-            Text(verbatim: label)
-                .font(.caption.bold())
-                .foregroundColor(
-                    interludeStyle == style ? .black : .white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule().fill(
-                        interludeStyle == style
-                            ? Color.white
-                            : Color.white.opacity(0.15)))
-        }
-        .buttonStyle(.plain)
+        .pickerStyle(.segmented)
     }
 
     @ViewBuilder
@@ -7645,6 +7633,9 @@ private struct EqualizerBarsView: View {
 private struct MusicPlayerBackground: UIViewRepresentable {
     let trackID: String
     let url: URL?
+    /// プレイリスト詳細用。開くたび新規生成されるため、
+    /// 初回だけ前曲からのフェードを再生せず即時表示する
+    var suppressInitialFade = false
 
     final class Coordinator {
         var shownID: String?
@@ -7674,6 +7665,11 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             }
             return
         }
+        // このインスタンスで最初の曲か。詳細側は初回だけ
+        // フェードなしにし、開いたまま曲が変わった場合は
+        // 従来通りフェードさせる
+        let isInitialTrack = coordinator.shownID == nil
+        let animated = !(suppressInitialFade && isInitialTrack)
         coordinator.shownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
@@ -7682,9 +7678,18 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             view.backImageView.image = nil
             return
         }
+        if !animated, Self.sharedShownID == trackID,
+           let shared = Self.sharedCurrentImage,
+           view.frontImageView.image == nil {
+            // 取得完了までの黒地を避け、表示済みの現在曲
+            // 画像で前面を初期化する
+            view.frontImageView.image = shared
+            view.frontImageView.alpha = 1
+            view.backImageView.alpha = 0
+        }
         if let image = ImageCache.shared.cached(
             url, maxPixelSize: 256, allowSmaller: true) {
-            apply(image, to: view, animated: true)
+            apply(image, to: view, animated: animated)
             return
         }
         // 新曲の背景が届くまでは前曲の背景を出したまま待つ。
@@ -7694,7 +7699,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 for: url, maxPixelSize: 256),
                   coordinator.generation == generation
             else { return }
-            apply(image, to: view, animated: true)
+            apply(image, to: view, animated: animated)
         }
     }
 
@@ -7740,6 +7745,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         let previous = view.frontImageView.image
             ?? Self.sharedPreviousImage
         guard animated, previous !== image else {
+            view.pendingFade = false
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
             view.backImageView.alpha = 0

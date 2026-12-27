@@ -50,6 +50,10 @@ extension Notification.Name {
     /// PlaybackSessionがPiPコントローラの生成／破棄に使う
     static let ytPiPSettingChanged =
         Notification.Name("ytlite.piPSettingChanged")
+    /// オフラインモード設定の変更。MusicCacheStoreが
+    /// isOffline（圏外判定との合成）の更新に使う
+    static let ytOfflineModeChanged =
+        Notification.Name("ytlite.offlineModeChanged")
 }
 
 enum Settings {
@@ -312,6 +316,23 @@ enum Settings {
     static let skipAnimationKey = "ytlite.skipAnimation"
     /// 間奏表示（"off" / "dots" / "bar"、デフォルトはドット）
     static let interludeStyleKey = "ytlite.interludeStyle"
+    /// オフラインモード（デフォルトOFF）。ONの間は
+    /// YTLite／Music共通で通信を止め、キャッシュ済みの
+    /// 内容だけで表示・再生する。送信側の遮断は
+    /// InnerTubeTransport.sendJSONとAppNetwork.data、
+    /// 圏外判定への合成はMusicCacheStore.isOffline
+    static let offlineModeKey = "ytlite.offlineMode"
+    static var offlineModeEnabled: Bool {
+        get {
+            UserDefaults.standard.bool(forKey: offlineModeKey)
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: offlineModeKey)
+            NotificationCenter.default.post(
+                name: .ytOfflineModeChanged, object: nil)
+        }
+    }
     /// ライブチャット更新間隔（0=サーバー指定、他は秒）
     static let liveChatIntervalKey = "ytlite.liveChatInterval"
     static let tapDelayKey = "ytlite.tapDelay"
