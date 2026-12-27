@@ -4,71 +4,121 @@ import UIKit
 /// 公式アプリの配色（ライト/ダーク両対応、システム追従）
 enum YTColor {
     /// QLEDテーマ（有機EL向けの純黒基調で、黒い画素を
-    /// 消灯して消費電力を抑える配色）かどうか。テーマ変更で即時
-    /// 反映させるため、色はcomputedで毎回判定する
+    /// 消灯して消費電力を抑える配色）かどうか。色の取得の
+    /// たびにUserDefaultsを読まないようキャッシュし、
+    /// UserDefaults変更通知で無効化する（テーマ変更は
+    /// @AppStorage経由で書き込まれるため通知で拾える）
+    private static let qledLock = NSLock()
+    private static var cachedIsQLED: Bool?
+    private static var defaultsObserver: NSObjectProtocol?
+
     private static var isQLED: Bool {
-        UserDefaults.standard.string(
+        qledLock.lock()
+        if let cachedIsQLED {
+            qledLock.unlock()
+            return cachedIsQLED
+        }
+        let value = UserDefaults.standard.string(
             forKey: Settings.themeModeKey) == "qled"
+        cachedIsQLED = value
+        if defaultsObserver == nil {
+            defaultsObserver = NotificationCenter.default
+                .addObserver(
+                    forName: UserDefaults.didChangeNotification,
+                    object: nil, queue: nil) { _ in
+                    YTColor.qledLock.lock()
+                    YTColor.cachedIsQLED = nil
+                    YTColor.qledLock.unlock()
+                }
+        }
+        qledLock.unlock()
+        return value
     }
-    private static func dynamic(light: UIColor, dark: UIColor,
-                                qled: UIColor) -> Color {
-        if isQLED { return Color(qled) }
-        return Color(UIColor { traits in
+
+    /// 配色一式。dynamic Colorの生成は初回だけにし、
+    /// 以降は同じColorを返す（取得ごとの生成を避ける）
+    private struct Palette {
+        var background: Color
+        var surface: Color
+        var surfaceDim: Color
+        var primaryText: Color
+        var secondaryText: Color
+        var divider: Color
+        var creatorPill: Color
+        var placeholder: Color
+    }
+
+    private static func dynamic(light: UIColor,
+                                dark: UIColor) -> Color {
+        Color(UIColor { traits in
             traits.userInterfaceStyle == .dark ? dark : light
         })
     }
-    /// 背景 ダーク #0f0f0f / ライト #ffffff / QLED 純黒
-    static var background: Color {
-        dynamic(light: .white,
-                dark: UIColor(red: 0.059, green: 0.059,
-                              blue: 0.059, alpha: 1),
-                qled: .black)
+
+    private static let standardPalette = Palette(
+        // 背景 ダーク #0f0f0f / ライト #ffffff
+        background: dynamic(
+            light: .white,
+            dark: UIColor(red: 0.059, green: 0.059,
+                          blue: 0.059, alpha: 1)),
+        // チップ・ピル・検索欄などの面
+        surface: dynamic(
+            light: UIColor(red: 0.95, green: 0.95,
+                           blue: 0.95, alpha: 1),
+            dark: UIColor(red: 0.153, green: 0.153,
+                          blue: 0.153, alpha: 1)),
+        // 説明欄などの面
+        surfaceDim: dynamic(
+            light: UIColor(red: 0.96, green: 0.96,
+                           blue: 0.96, alpha: 1),
+            dark: UIColor(red: 0.122, green: 0.122,
+                          blue: 0.122, alpha: 1)),
+        primaryText: dynamic(
+            light: UIColor(red: 0.06, green: 0.06,
+                           blue: 0.06, alpha: 1),
+            dark: .white),
+        // 補助テキスト
+        secondaryText: dynamic(
+            light: UIColor(red: 0.38, green: 0.38,
+                           blue: 0.38, alpha: 1),
+            dark: UIColor(red: 0.667, green: 0.667,
+                          blue: 0.667, alpha: 1)),
+        divider: dynamic(
+            light: UIColor(white: 0.88, alpha: 1),
+            dark: UIColor(white: 0.2, alpha: 1)),
+        // 投稿主コメントの名前ピル背景（公式風）
+        creatorPill: dynamic(
+            light: UIColor(white: 0.90, alpha: 1),
+            dark: UIColor(white: 0.24, alpha: 1)),
+        placeholder: dynamic(
+            light: UIColor(white: 0.9, alpha: 1),
+            dark: UIColor(white: 0.18, alpha: 1)))
+
+    /// QLEDは純黒基調（ライト／ダークによらず固定）
+    private static let qledPalette = Palette(
+        background: Color(.black),
+        surface: Color(UIColor(white: 0.08, alpha: 1)),
+        surfaceDim: Color(UIColor(white: 0.06, alpha: 1)),
+        primaryText: Color(.white),
+        secondaryText: Color(
+            UIColor(red: 0.667, green: 0.667,
+                    blue: 0.667, alpha: 1)),
+        divider: Color(UIColor(white: 0.14, alpha: 1)),
+        creatorPill: Color(UIColor(white: 0.14, alpha: 1)),
+        placeholder: Color(UIColor(white: 0.10, alpha: 1)))
+
+    private static var palette: Palette {
+        isQLED ? qledPalette : standardPalette
     }
-    /// チップ・ピル・検索欄などの面
-    static var surface: Color {
-        dynamic(light: UIColor(red: 0.95, green: 0.95,
-                               blue: 0.95, alpha: 1),
-                dark: UIColor(red: 0.153, green: 0.153,
-                              blue: 0.153, alpha: 1),
-                qled: UIColor(white: 0.08, alpha: 1))
-    }
-    /// 説明欄などの面
-    static var surfaceDim: Color {
-        dynamic(light: UIColor(red: 0.96, green: 0.96,
-                               blue: 0.96, alpha: 1),
-                dark: UIColor(red: 0.122, green: 0.122,
-                              blue: 0.122, alpha: 1),
-                qled: UIColor(white: 0.06, alpha: 1))
-    }
-    static var primaryText: Color {
-        dynamic(light: UIColor(red: 0.06, green: 0.06,
-                               blue: 0.06, alpha: 1),
-                dark: .white, qled: .white)
-    }
-    /// 補助テキスト
-    static var secondaryText: Color {
-        dynamic(light: UIColor(red: 0.38, green: 0.38,
-                               blue: 0.38, alpha: 1),
-                dark: UIColor(red: 0.667, green: 0.667,
-                              blue: 0.667, alpha: 1),
-                qled: UIColor(red: 0.667, green: 0.667, blue: 0.667, alpha: 1))
-    }
-    static var divider: Color {
-        dynamic(light: UIColor(white: 0.88, alpha: 1),
-                dark: UIColor(white: 0.2, alpha: 1),
-                qled: UIColor(white: 0.14, alpha: 1))
-    }
-    /// 投稿主コメントの名前ピル背景（公式風）
-    static var creatorPill: Color {
-        dynamic(light: UIColor(white: 0.90, alpha: 1),
-                dark: UIColor(white: 0.24, alpha: 1),
-                qled: UIColor(white: 0.14, alpha: 1))
-    }
-    static var placeholder: Color {
-        dynamic(light: UIColor(white: 0.9, alpha: 1),
-                dark: UIColor(white: 0.18, alpha: 1),
-                qled: UIColor(white: 0.10, alpha: 1))
-    }
+
+    static var background: Color { palette.background }
+    static var surface: Color { palette.surface }
+    static var surfaceDim: Color { palette.surfaceDim }
+    static var primaryText: Color { palette.primaryText }
+    static var secondaryText: Color { palette.secondaryText }
+    static var divider: Color { palette.divider }
+    static var creatorPill: Color { palette.creatorPill }
+    static var placeholder: Color { palette.placeholder }
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)
     /// 公式のリンク・トグルON色（#3ea6ff）
     static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
@@ -676,19 +726,46 @@ final class LiveChannelStore: ObservableObject {
     @Published private(set) var liveChannelIDs: Set<String> = []
     /// チャンネルID→ライブ配信の動画（赤縁タップで開く用）
     private(set) var liveVideos: [String: VideoItem] = [:]
+    /// 最後にライブ中と確認した時刻。終了を確認できない
+    /// まま残った分（配信終了後に見に行かなかった等）が
+    /// 赤縁を出し続けないよう、古い分は失効させる。
+    /// ライブ中はカード表示・全確認のたびに再確認される
+    private var markedAt: [String: Date] = [:]
+    private static let expiry: TimeInterval = 2 * 60 * 60
+    private static let capacity = 200
 
     func markLive(_ channelID: String,
                   video: VideoItem? = nil) {
         guard !channelID.isEmpty else { return }
+        pruneExpired()
+        markedAt[channelID] = Date()
         if let video { liveVideos[channelID] = video }
         if !liveChannelIDs.contains(channelID) {
             liveChannelIDs.insert(channelID)
+        }
+        // 上限を超えたら古い確認順に落とす
+        while liveChannelIDs.count > Self.capacity,
+              let oldest = markedAt.min(
+                  by: { $0.value < $1.value })?.key {
+            markNotLive(oldest)
         }
     }
 
     func markNotLive(_ channelID: String) {
         liveChannelIDs.remove(channelID)
         liveVideos.removeValue(forKey: channelID)
+        markedAt.removeValue(forKey: channelID)
+    }
+
+    /// 失効した分を落とす。markLiveのたびに確認する
+    /// （件数は上限200のため走査は軽い）
+    private func pruneExpired() {
+        let cutoff = Date().addingTimeInterval(-Self.expiry)
+        for (channelID, at) in markedAt where at < cutoff {
+            liveChannelIDs.remove(channelID)
+            liveVideos.removeValue(forKey: channelID)
+            markedAt.removeValue(forKey: channelID)
+        }
     }
 }
 
@@ -728,55 +805,67 @@ struct AvatarView: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        // レイアウトをずらさないよう、縁は枠の外側へ重ねるだけにする
+        // レイアウトをずらさないよう、縁は枠の外側へ重ねるだけにする。
+        // ライブ判定の購読はこの重ね表示だけに閉じ込め、
+        // アバター本体が再評価されないようにする
         .overlay {
-            // ライブ判定の購読はバッジ側だけに閉じ込め、
-            // 全アバターが再評価されないようにする
-            LiveAvatarRing(isLive: isLive,
-                           channelID: channelID, size: size)
-        }
-        .overlay(alignment: .bottom) {
-            LiveAvatarBadge(isLive: isLive,
-                            channelID: channelID, size: size)
+            LiveAvatarOverlay(isLive: isLive,
+                              channelID: channelID, size: size)
         }
     }
 }
 
-private struct LiveAvatarRing: View {
+/// 赤縁＋「ライブ」バッジ。購読は1アバター1つまで。
+/// isLiveが確定している分・channelIDが無い分は購読しない
+/// （ライブ状態が変わるたびに全アバターの重ね表示が
+/// 再評価されるのを減らす）
+private struct LiveAvatarOverlay: View {
     var isLive: Bool
+    var channelID: String
+    var size: CGFloat
+
+    var body: some View {
+        if isLive {
+            LiveAvatarMark(size: size)
+        } else if !channelID.isEmpty {
+            LiveAvatarObservedMark(channelID: channelID,
+                                   size: size)
+        }
+    }
+}
+
+private struct LiveAvatarObservedMark: View {
     var channelID: String
     var size: CGFloat
     @ObservedObject private var liveStore = LiveChannelStore.shared
     var body: some View {
-        if isLive
-            || (!channelID.isEmpty
-                && liveStore.liveChannelIDs.contains(channelID)) {
+        if liveStore.liveChannelIDs.contains(channelID) {
+            LiveAvatarMark(size: size)
+        }
+    }
+}
+
+private struct LiveAvatarMark: View {
+    var size: CGFloat
+    var body: some View {
+        ZStack {
             Circle()
                 .stroke(Color.red, lineWidth: max(2, size * 0.055))
                 .frame(width: size + 6, height: size + 6)
-        }
-    }
-}
-
-private struct LiveAvatarBadge: View {
-    var isLive: Bool
-    var channelID: String
-    var size: CGFloat
-    @ObservedObject private var liveStore = LiveChannelStore.shared
-    var body: some View {
-        if isLive
-            || (!channelID.isEmpty
-                && liveStore.liveChannelIDs.contains(channelID)) {
-            Text(verbatim: L("ライブ"))
-                .font(.system(size: max(9, size * 0.3),
-                              weight: .bold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 3)
-                .background(Color.red)
-                .cornerRadius(2)
-                .offset(y: size * 0.08)
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Text(verbatim: L("ライブ"))
+                    .font(.system(size: max(9, size * 0.3),
+                                  weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 3)
+                    .background(Color.red)
+                    .cornerRadius(2)
+                    .offset(y: size * 0.08)
+            }
+            .frame(width: size, height: size)
         }
     }
 }

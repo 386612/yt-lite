@@ -102,6 +102,22 @@ final class MusicCacheStore: ObservableObject {
     /// 403で失敗した曲の再取得抑制期限。再生のたびに
     /// 取得を繰り返さない（手動追加は抑制を無視する）
     private var failureSuppression: [String: Date] = [:]
+
+    /// 抑制期限を記録する。期限切れは掃除し、件数にも
+    /// 上限を付けて無制限に溜めない
+    private func noteFailureSuppression(videoID: String) {
+        let now = Date()
+        failureSuppression = failureSuppression.filter {
+            $0.value > now
+        }
+        failureSuppression[videoID] =
+            now.addingTimeInterval(30 * 60)
+        while failureSuppression.count > 128,
+              let oldest = failureSuppression.min(
+                  by: { $0.value < $1.value })?.key {
+            failureSuppression[oldest] = nil
+        }
+    }
     /// 再生取得の流用キャプチャ。曲IDごとに1件だけ持ち、
     /// 確認（再生開始5秒後の予約、または手動追加）と
     /// 全区間取得完了の両方が揃ったら登録する
@@ -169,6 +185,10 @@ final class MusicCacheStore: ObservableObject {
     /// （マージのみ。プレイリストから外した曲のキャッシュは
     /// 上限超過の自動削除か手動削除まで残る）
     private var memberships: [String: [String]] = [:]
+    /// 曲ID→所属プレイリストID集合（逆引き）。
+    /// 所属判定・タイトル取得のたびに全プレイリスト×
+    /// 全曲を走査しないよう、memberships変更時に作り直す
+    private var ownersByVideoID: [String: Set<String>] = [:]
     private var playlistTitles: [String: String] = [:]
     /// プレイリスト所属を最後に確認した時刻。長く開いて
     /// いないプレイリストの所属は期限で落とし、削除済み・
@@ -286,6 +306,7 @@ final class MusicCacheStore: ObservableObject {
         }
         loadMembershipSeenAt()
         pruneMemberships()
+        rebuildMembershipIndex()
         if let excluded = defaults.stringArray(
             forKey: excludedKey) {
             cacheExcludedPlaylistIDs = Set(excluded)
@@ -400,10 +421,15 @@ final class MusicCacheStore: ObservableObject {
                 let raw = (try? await asset.load(.duration))?
                     .seconds ?? 0
                 guard raw.isFinite, raw > 0 else { continue }
-                let seconds = Self.isFragmentedMP4(url)
-                    ? raw / 2 : raw
-                if let index = self.items.firstIndex(
-                    where: { $0.id == item.id }),
+                // 先頭1MB読みはメインスレッドでやらない
+                let fragmented = await Task.detached(
+                    priority: .utility) {
+                    Self.isFragmentedMP4(url)
+                }.value
+                let seconds = fragmented ? raw / 2 : raw
+                if let index = self.itemIndexByID[item.id],
+                   self.items.indices.contains(index),
+                   self.items[index].id == item.id,
                    self.items[index].durationSeconds == nil {
                     self.items[index].durationSeconds =
                         Int(seconds.rounded())
@@ -413,7 +439,7 @@ final class MusicCacheStore: ObservableObject {
         }
     }
 
-    private static func isFragmentedMP4(_ url: URL) -> Bool {
+    private nonisolated static func isFragmentedMP4(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url)
         else { return false }
         defer { try? handle.close() }
@@ -580,9 +606,7 @@ final class MusicCacheStore: ObservableObject {
         // でも、所属記録があるプレイリストが全部
         // 「保存しない」指定なら保存しない。除外していない
         // プレイリストにも属していれば従来通り保存する
-        let owners = memberships.filter {
-            $0.value.contains(videoID)
-        }.map { $0.key }
+        let owners = Array(ownersByVideoID[videoID] ?? [])
         guard !owners.isEmpty else { return "no-membership" }
         return owners.contains {
             !isCacheExcluded(browseID: $0)
@@ -623,9 +647,13 @@ final class MusicCacheStore: ObservableObject {
     /// 所属はマージのみで覚えているため、プレイリストから
     /// 外した曲が混ざる場合がある
     func cachedItems(forPlaylistID id: String) -> [Item] {
-        let byID = Dictionary(items.map { ($0.id, $0) },
-                              uniquingKeysWith: { first, _ in first })
-        return (memberships[id] ?? []).compactMap { byID[$0] }
+        // 全件辞書を毎回作らず、既存の曲ID索引で引く
+        (memberships[id] ?? []).compactMap { videoID in
+            guard let index = itemIndexByID[videoID],
+                  items.indices.contains(index),
+                  items[index].id == videoID else { return nil }
+            return items[index]
+        }
     }
 
     /// キャッシュ済みなら再生用ファイルURLを返す
@@ -781,6 +809,7 @@ final class MusicCacheStore: ObservableObject {
         let membershipChanged = memberships[id] != newMembership
         if membershipChanged {
             memberships[id] = newMembership
+            rebuildMembershipIndex()
         }
         // 確認時刻は1日単位でだけ更新し、開くたびの
         // 全件JSON保存を増やさない
@@ -804,11 +833,16 @@ final class MusicCacheStore: ObservableObject {
         // 走るため、まとめて1回だけ代入する
         var changed = false
         if !title.isEmpty {
-            let trackIDSet = Set(trackIDs)
+            // 全キャッシュ走査ではなく、渡された曲IDから
+            // 索引で当たる分だけ見る
             var updated = items
-            for index in updated.indices
-            where trackIDSet.contains(updated[index].id)
-                && !updated[index].playlistTitles.contains(title) {
+            for trackID in trackIDs {
+                guard let index = itemIndexByID[trackID],
+                      updated.indices.contains(index),
+                      updated[index].id == trackID,
+                      !updated[index].playlistTitles
+                          .contains(title)
+                else { continue }
                 updated[index].playlistTitles.append(title)
                 // 改名のたびに旧名が増え続けないよう上限を付ける
                 if updated[index].playlistTitles.count > 20 {
@@ -828,11 +862,20 @@ final class MusicCacheStore: ObservableObject {
         if changed { persistItems() }
     }
 
-    private func titles(for videoID: String) -> [String] {
-        memberships.compactMap { id, trackIDs in
-            trackIDs.contains(videoID) ? playlistTitles[id] : nil
+    private func rebuildMembershipIndex() {
+        var index: [String: Set<String>] = [:]
+        for (playlistID, trackIDs) in memberships {
+            for trackID in trackIDs {
+                index[trackID, default: []].insert(playlistID)
+            }
         }
-        .sorted()
+        ownersByVideoID = index
+    }
+
+    private func titles(for videoID: String) -> [String] {
+        (ownersByVideoID[videoID] ?? [])
+            .compactMap { playlistTitles[$0] }
+            .sorted()
     }
 
     /// 再生開始時にキャプチャを始める。対象外ならnilを返し
@@ -947,8 +990,7 @@ final class MusicCacheStore: ObservableObject {
             downloadingIDs.remove(videoID)
         }
         if status == 403 {
-            failureSuppression[videoID] =
-                Date().addingTimeInterval(30 * 60)
+            noteFailureSuppression(videoID: videoID)
         }
         recordCacheReserveDiagnostic(
             "reason=capture-failed"
@@ -1460,8 +1502,7 @@ final class MusicCacheStore: ObservableObject {
                     + "\(result.status.map(String.init) ?? "none")")
             if result.status == 403 {
                 // 再生のたびに取得を繰り返さないよう抑制する
-                failureSuppression[video.id] =
-                    Date().addingTimeInterval(30 * 60)
+                noteFailureSuppression(videoID: video.id)
             }
             // 失敗時は記録を作らないため、次回は
             // オンライン再生へ落ちられる
@@ -1721,6 +1762,11 @@ final class MusicCacheStore: ObservableObject {
                 }
                 let attemptKey = "\(target.id)|\(quality)|"
                     + (target.thumbnailURL?.absoluteString ?? "")
+                // 無制限に溜めない。上限を超えたら試行済みを
+                // 忘れて再試行を許す（失敗固定より安全側）
+                if self.artworkAttempted.count > 512 {
+                    self.artworkAttempted = []
+                }
                 self.artworkAttempted.insert(attemptKey)
                 let data = await Self.fetchArtwork(
                     sourceURL: target.thumbnailURL,
@@ -1889,6 +1935,16 @@ final class MusicCacheStore: ObservableObject {
         persistItemsDebounced()
     }
 
+    /// この曲を消した時に上限判定の合計から減る分。
+    /// totalBytesは歌詞キャッシュも含むため、音声と
+    /// アートワークだけ引くと歌詞分が残ったまま数えられ、
+    /// 上限内に収まった後も余分に他曲まで消してしまう
+    private func evictableBytes(of item: Item) -> Int64 {
+        item.bytes + (item.artworkBytes ?? 0)
+            + fileSize(
+                at: Self.lyricsCacheFileURL(videoID: item.id))
+    }
+
     /// 上限超過分を、最後に再生したのが古い順に消す
     func enforceLimit() {
         let limit = Settings.musicCacheLimitBytes
@@ -1897,17 +1953,24 @@ final class MusicCacheStore: ObservableObject {
         var total = totalBytes
         guard total > limit else { return }
         var removed = false
+        // 削除のたびにitemsを全件走査し直さず、消えたIDを
+        // 集めて最後に1回だけ外す
+        var removedIDs = Set<String>()
         // 1曲だけで上限を超える曲は、他曲を全部消しても
         // 上限内に収まらないため、その曲自体を先に消す
         // （再生中の曲は消さず、他曲も巻き添えにしない）
-        for item in items
-        where item.id != protectedID
-            && item.bytes + (item.artworkBytes ?? 0) > limit {
+        for item in items where item.id != protectedID {
+            let bytes = evictableBytes(of: item)
+            guard bytes > limit else { continue }
             if removeFiles(of: item) {
-                items.removeAll { $0.id == item.id }
-                total -= item.bytes + (item.artworkBytes ?? 0)
+                removedIDs.insert(item.id)
+                total -= bytes
                 removed = true
             }
+        }
+        if !removedIDs.isEmpty {
+            items.removeAll { removedIDs.contains($0.id) }
+            removedIDs = []
         }
         if total > limit {
             // 再生中の曲だけで上限を超えている場合は、
@@ -1915,18 +1978,23 @@ final class MusicCacheStore: ObservableObject {
             let protectedBytes = items
                 .filter { $0.id == protectedID }
                 .reduce(Int64(0)) {
-                    $0 + $1.bytes + ($1.artworkBytes ?? 0)
+                    $0 + evictableBytes(of: $1)
                 }
             if protectedBytes <= limit {
                 let evictable = items
                     .filter { $0.id != protectedID }
                     .sorted { $0.lastPlayedAt < $1.lastPlayedAt }
                 for item in evictable where total > limit {
+                    let bytes = evictableBytes(of: item)
                     if removeFiles(of: item) {
-                        items.removeAll { $0.id == item.id }
-                        total -= item.bytes
-                            + (item.artworkBytes ?? 0)
+                        removedIDs.insert(item.id)
+                        total -= bytes
                         removed = true
+                    }
+                }
+                if !removedIDs.isEmpty {
+                    items.removeAll {
+                        removedIDs.contains($0.id)
                     }
                 }
             }
@@ -2066,14 +2134,26 @@ final class MusicCacheStore: ObservableObject {
                      ?? values?.fileSize ?? 0)
     }
 
+    /// 保存用直列キュー。全件JSONのエンコードと
+    /// UserDefaults書き込みをメインスレッドでやらない。
+    /// 直列なので、後から予約した新しい内容が古い内容に
+    /// 追い越されて上書きされることはない
+    private static let persistQueue = DispatchQueue(
+        label: "ytlite.music-cache-persist",
+        qos: .userInitiated)
+
     /// 即時保存。保存・削除等の確定操作はこちらを使い、
     /// 予約中の遅延保存は取り消す（古い内容で上書きしない）
     private func persistItems() {
         persistItemsTask?.cancel()
         persistItemsTask = nil
         persistItemsPendingSince = nil
-        if let data = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(data, forKey: itemsKey)
+        let snapshot = items
+        let key = itemsKey
+        Self.persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 
@@ -2140,6 +2220,7 @@ final class MusicCacheStore: ObservableObject {
         }
         guard kept.count != memberships.count else { return }
         memberships = kept
+        rebuildMembershipIndex()
         playlistTitles = playlistTitles.filter {
             kept[$0.key] != nil
         }
@@ -2150,16 +2231,27 @@ final class MusicCacheStore: ObservableObject {
     }
 
     private func persistMemberships() {
-        if let data = try? JSONEncoder().encode(memberships) {
-            UserDefaults.standard.set(data, forKey: membershipsKey)
-        }
-        if let data = try? JSONEncoder().encode(playlistTitles) {
-            UserDefaults.standard.set(data, forKey: titlesKey)
-        }
-        if let data = try? JSONEncoder()
-            .encode(membershipSeenAt) {
-            UserDefaults.standard.set(
-                data, forKey: membershipSeenAtKey)
+        let membershipsSnapshot = memberships
+        let titlesSnapshot = playlistTitles
+        let seenAtSnapshot = membershipSeenAt
+        let membershipsKey = self.membershipsKey
+        let titlesKey = self.titlesKey
+        let seenAtKey = membershipSeenAtKey
+        Self.persistQueue.async {
+            if let data = try? JSONEncoder()
+                .encode(membershipsSnapshot) {
+                UserDefaults.standard.set(
+                    data, forKey: membershipsKey)
+            }
+            if let data = try? JSONEncoder()
+                .encode(titlesSnapshot) {
+                UserDefaults.standard.set(data, forKey: titlesKey)
+            }
+            if let data = try? JSONEncoder()
+                .encode(seenAtSnapshot) {
+                UserDefaults.standard.set(
+                    data, forKey: seenAtKey)
+            }
         }
     }
 }
@@ -2248,20 +2340,33 @@ final class MusicCacheCaptureWriter {
         checkCompletion()
     }
 
+    /// 区間は常に開始順・統合済みで保つ。書き込みのたびに
+    /// 全区間をsort＋再構築せず、挿入位置の前後だけ統合する
     private func addInterval(start: Int64, end: Int64) {
-        intervals.append((start, end))
-        intervals.sort { $0.start < $1.start }
-        var merged: [(start: Int64, end: Int64)] = []
-        for interval in intervals {
-            if let last = merged.last,
-               interval.start <= last.end {
-                merged[merged.count - 1].end =
-                    max(last.end, interval.end)
-            } else {
-                merged.append(interval)
-            }
+        var newStart = start
+        var newEnd = end
+        // 挿入位置（開始がnewStart以下で最後の区間の次）
+        var insertAt = intervals.count
+        for index in intervals.indices
+        where intervals[index].start > newStart {
+            insertAt = index
+            break
         }
-        intervals = merged
+        // 前の区間と重なる／接するなら取り込む
+        if insertAt > 0,
+           intervals[insertAt - 1].end >= newStart {
+            insertAt -= 1
+            newStart = min(newStart, intervals[insertAt].start)
+            newEnd = max(newEnd, intervals[insertAt].end)
+            intervals.remove(at: insertAt)
+        }
+        // 後ろの区間と重なる／接する分も取り込む
+        while insertAt < intervals.count,
+              intervals[insertAt].start <= newEnd {
+            newEnd = max(newEnd, intervals[insertAt].end)
+            intervals.remove(at: insertAt)
+        }
+        intervals.insert((newStart, newEnd), at: insertAt)
     }
 
     private func checkCompletion() {
@@ -2328,20 +2433,35 @@ final class MusicCacheCaptureLoader: NSObject,
         var status: Int?
     }
     private var pending: [Int: Pending] = [:]
-    private lazy var session: URLSession = {
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 4
-        queue.underlyingQueue = Self.queue
-        return AppNetwork.makeSession(
-            delegate: self, delegateQueue: queue,
-            timeoutIntervalForRequest: 20,
-            httpMaximumConnectionsPerHost: 4)
-    }()
+    /// URLSessionはdelegate（このローダー自身）を強く
+    /// 保持するため、ローダーがsessionを強く持つと循環
+    /// 参照で解放されず、再生を離れても取得が止まらない。
+    /// 再生側が手放す時にinvalidate()で必ず切る。
+    /// 未使用のまま終わる場合にsessionを作らないよう、
+    /// 最初のデータ要求で生成する（pending・session・
+    /// invalidatedへのアクセスは全てSelf.queue上）
+    private var session: URLSession?
+    private var invalidated = false
 
     init(candidate: InnerTube.StreamCandidate,
          writer: MusicCacheCaptureWriter) {
         self.candidate = candidate
         self.writer = writer
+    }
+
+    /// 再生側がこのローダーを手放す時の後始末。進行中の
+    /// 取得は止め、sessionとdelegateの循環を切る。
+    /// pendingはキャンセル完了通知（didComplete）で
+    /// loadingRequestを閉じさせるため残す。以後の要求は
+    /// 受け付けない（捨てたアセットからの要求でsessionを
+    /// 作り直すと再びリークするため）
+    func invalidate() {
+        Self.queue.async { [self] in
+            guard !invalidated else { return }
+            invalidated = true
+            session?.invalidateAndCancel()
+            session = nil
+        }
     }
 
     static func proxied(_ url: URL) -> URL {
@@ -2356,6 +2476,14 @@ final class MusicCacheCaptureLoader: NSObject,
         shouldWaitForLoadingOfRequestedResource
             loadingRequest: AVAssetResourceLoadingRequest)
         -> Bool {
+        guard !invalidated else {
+            loadingRequest.finishLoading(
+                with: NSError(
+                    domain: "YTLiteStream", code: -6,
+                    userInfo: [NSLocalizedDescriptionKey:
+                                "Capture loader invalidated"]))
+            return true
+        }
         guard let dataRequest = loadingRequest.dataRequest
         else {
             // 種別・全体長だけの要求。候補の全体長で答える
@@ -2387,7 +2515,20 @@ final class MusicCacheCaptureLoader: NSObject,
             request.setValue("bytes=\(start)-",
                              forHTTPHeaderField: "Range")
         }
-        let task = session.dataTask(with: request)
+        let activeSession: URLSession
+        if let session {
+            activeSession = session
+        } else {
+            let queue = OperationQueue()
+            queue.maxConcurrentOperationCount = 4
+            queue.underlyingQueue = Self.queue
+            activeSession = AppNetwork.makeSession(
+                delegate: self, delegateQueue: queue,
+                timeoutIntervalForRequest: 20,
+                httpMaximumConnectionsPerHost: 4)
+            session = activeSession
+        }
+        let task = activeSession.dataTask(with: request)
         pending[task.taskIdentifier] = Pending(
             loadingRequest: loadingRequest, task: task,
             nextOffset: start, skipBytes: 0,

@@ -11,21 +11,32 @@ private struct SettingsInfo: Identifiable {
 
 private struct PulsingDot: View {
     @State private var pulsing = false
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     var body: some View {
         ZStack {
-            Circle().fill(Color.green.opacity(0.5))
-                .frame(width: 8, height: 8)
-                .scaleEffect(pulsing ? 2.2 : 1)
-                .opacity(pulsing ? 0 : 0.7)
+            if !reduceMotion {
+                Circle().fill(Color.green.opacity(0.5))
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(pulsing ? 2.2 : 1)
+                    .opacity(pulsing ? 0 : 0.7)
+            }
             Circle().fill(Color.green)
                 .frame(width: 8, height: 8)
         }
         .frame(width: 12, height: 12)
         .onAppear {
+            guard !reduceMotion else { return }
             withAnimation(.easeOut(duration: 1.4)
                 .repeatForever(autoreverses: false)) {
                 pulsing = true
             }
+        }
+        .onDisappear {
+            // 無限アニメーションを画面外に残さない
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { pulsing = false }
         }
     }
 }
@@ -260,16 +271,16 @@ struct SubscriptionsView: View {
                 + channelLiveVideos.values.flatMap { $0 }
                 + channelVideos.values.flatMap { $0 })
                 .filter { seen.insert($0.id).inserted }
-            func publishedDate(_ video: VideoItem) -> Date {
-                video.publishedAt
-                    ?? Format.estimatedPublishedDate(
-                        text: video.publishedText)
-                    ?? .distantPast
-            }
-            // ライブ開始時刻も投稿時刻と同じ扱い
-            result.sort {
-                publishedDate($0) > publishedDate($1)
-            }
+            // 比較のたびに相対時刻を解析しないよう、
+            // 投稿時刻は動画ごとに1回だけ求めて並べる
+            // （ライブ開始時刻も投稿時刻と同じ扱い）
+            result = result.map { video in
+                (video: video,
+                 date: video.publishedAt
+                     ?? Format.estimatedPublishedDate(
+                         text: video.publishedText)
+                     ?? .distantPast)
+            }.sorted { $0.date > $1.date }.map { $0.video }
         }
         if let selectedChannelID {
             // そのチャンネルから直接読み込んだ分（ライブ中→新着順）を
@@ -353,7 +364,9 @@ struct SubscriptionsView: View {
     /// 登録してないチャンネルのアイコンが出てしまうため、登録一覧が
     /// 取れている時は一覧に含まれるチャンネルだけを出す。
     /// 一覧取得に失敗した時だけ従来通りフィード分で表示する
-    private var displayChannels: [(id: String, title: String, avatar: URL?, isLive: Bool)] {
+    private func displayChannels(
+        latest: [String: Date]
+    ) -> [(id: String, title: String, avatar: URL?, isLive: Bool)] {
         // 全確認・選択時取得でライブ中と分かったチャンネル
         // （フィードに現れない長期ライブの赤丸用）
         var liveIDs = Set(allLiveVideos.map(\.channelID))
@@ -396,7 +409,6 @@ struct SubscriptionsView: View {
         // 各チャンネルの最新動画時刻で並べ替える。
         // ライブ開始時刻も通常動画の投稿時刻と同じ扱いで、
         // 新しい方をそのチャンネルの時刻にする
-        let latest = latestPublishedAtByChannel
         func latestDate(_ channel: (id: String, title: String,
                                     avatar: URL?, isLive: Bool)) -> Date {
             latest[channel.id]
@@ -415,15 +427,13 @@ struct SubscriptionsView: View {
                current >= date { continue }
             liveStart[video.channelID] = date
         }
-        func activityDate(
-            _ channel: (id: String, title: String,
-                        avatar: URL?, isLive: Bool)) -> Date {
-            max(latestDate(channel),
-                liveStart[channel.id] ?? .distantPast)
-        }
-        return result.sorted {
-            activityDate($0) > activityDate($1)
-        }
+        // 比較のたびに辞書引きを繰り返さないよう、
+        // 活動時刻はチャンネルごとに1回だけ求める
+        return result.map { channel in
+            (channel: channel,
+             date: max(latestDate(channel),
+                       liveStart[channel.id] ?? .distantPast))
+        }.sorted { $0.date > $1.date }.map { $0.channel }
     }
 
     /// 最下部で続きを読み込めるか（選択チャンネルの続き優先）
@@ -751,11 +761,12 @@ struct SubscriptionsView: View {
     /// しても右端に固定表示され、タップで全一覧へ行く
     private var channelAvatarRow: some View {
         let latestPublished = latestPublishedAtByChannel
+        let channels = displayChannels(latest: latestPublished)
         return HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
             // 登録チャンネル全部を出すため、画面外まで全部作らない
             LazyHStack(spacing: 16) {
-                ForEach(displayChannels, id: \.id) { channel in
+                ForEach(channels, id: \.id) { channel in
                     Button {
                         // 公式方式：タップでそのチャンネルの動画だけに絞り込む。
                         // フィードに無いチャンネルでも、そのチャンネルの
@@ -948,12 +959,13 @@ struct SubscriptionsView: View {
             // アバター行が名前順になる原因切り分け用。
             // フィード側チャンネルが一覧と照合できているか
             let listedIDs = Set(channels.map(\.id))
+            let feed = feedChannels
             Diag.record(
                 Diag.data,
                 "subsAvatar: videos=\(videos.count)"
                     + " channelID有=\(videos.filter { !$0.channelID.isEmpty }.count)"
-                    + " feedChannels=\(feedChannels.count)"
-                    + " 一覧一致=\(feedChannels.filter { listedIDs.contains($0.id) }.count)"
+                    + " feedChannels=\(feed.count)"
+                    + " 一覧一致=\(feed.filter { listedIDs.contains($0.id) }.count)"
                     + " 一覧=\(channels.count)")
             avatarStore.seedFromChannels(channels)
             // 選択中チャンネルが登録一覧に無ければ絞り込みを外す
@@ -974,7 +986,8 @@ struct SubscriptionsView: View {
         // 記録が無い＝新着ありとして扱う
         if feedLoaded && !channelSeenInitialized && !videos.isEmpty {
             let now = Date().timeIntervalSince1970
-            for channel in displayChannels {
+            for channel in displayChannels(
+                latest: latestPublishedAtByChannel) {
                 channelLastSeenAt[channel.id] = now
             }
             saveChannelLastSeenAt()
@@ -1027,7 +1040,8 @@ struct SubscriptionsView: View {
         // 登録一覧が取れていれば全件、無ければアバター行の分
         var ids = allChannels.map(\.id).filter { !$0.isEmpty }
         if ids.isEmpty {
-            ids = displayChannels.map(\.id)
+            ids = displayChannels(
+                latest: latestPublishedAtByChannel).map(\.id)
         }
         var seenIDs = Set<String>()
         ids = ids.filter { seenIDs.insert($0).inserted }
@@ -1165,7 +1179,10 @@ struct SubscriptionsView: View {
                     .map(\.id))
                 let fresh = page.videos.filter { !known.contains($0.id) }
                 channelVideos[selectedChannelID, default: []] += fresh
-                if fresh.isEmpty && page.continuation == token {
+                if (channelVideos[selectedChannelID]?.count ?? 0) >= 600 {
+                    // 無制限に溜めない
+                    channelContinuations.removeValue(forKey: selectedChannelID)
+                } else if fresh.isEmpty && page.continuation == token {
                     channelContinuations.removeValue(forKey: selectedChannelID)
                 } else if let next = page.continuation {
                     channelContinuations[selectedChannelID] = next
@@ -1189,6 +1206,7 @@ struct SubscriptionsView: View {
             let fresh = page.videos.filter { !known.contains($0.id) }
             videos += fresh
             continuation = (fresh.isEmpty && page.continuation == token)
+                || videos.count >= 600
                 ? nil : page.continuation
             // 絞り込み結果が増えなければ自動読み込みは止める
             // （最下部の目印が見えたまま連鎖しないように）
@@ -1353,7 +1371,8 @@ struct VideoListView: View {
             let known = Set(videos.map(\.id))
             videos += page.videos.filter { !known.contains($0.id) }
             AvatarStore.shared.seedFromVideos(page.videos)
-            continuation = page.continuation
+            continuation = videos.count >= 1000
+                ? nil : page.continuation
         } else {
             continuation = nil
         }
@@ -1506,14 +1525,13 @@ struct HistoryView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button(L("表示中の履歴をすべて非表示"), role: .destructive) {
-                        for video in videos {
-                            Settings.hideHistoryItem(video.id)
-                        }
+                        Settings.hideHistoryItems(videos.map(\.id))
                         videos = []
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .foregroundColor(YTColor.primaryText)
+                        .accessibilityLabel(L("その他"))
                 }
             }
             .ytToolbarGlass(liquidGlass)
@@ -1605,7 +1623,8 @@ struct HistoryView: View {
             videos += page.videos.filter {
                 !known.contains($0.id) && !hidden.contains($0.id)
             }
-            continuation = page.continuation
+            continuation = videos.count >= 1000
+                ? nil : page.continuation
         } else {
             continuation = nil
         }
@@ -2980,11 +2999,10 @@ struct SettingsSheetView: View {
     /// 通信。HUD・リクエスト履歴とそのプレビュー
     private var networkPage: some View {
         let _ = diagRevision
-        let history = UserDefaults.standard
-            .stringArray(forKey: "ytlite.requestHistory.lines")
-            ?? []
-        let polling = UserDefaults.standard.integer(
-            forKey: "ytlite.requestHistory.polling")
+        // 未書き出し分も含むメモリ側の現在値を見る
+        let snapshot = RequestHistory.snapshot()
+        let history = snapshot.lines
+        let polling = snapshot.polling
         return Form {
             Section {
                 Toggle(LK("リクエスト履歴記録"),
@@ -3007,6 +3025,7 @@ struct SettingsSheetView: View {
                         diagRevision += 1
                     } label: {
                         Image(systemName: "arrow.clockwise")
+                            .accessibilityLabel(L("再読み込み"))
                     }
                 }
                 Button(L("履歴をコピー")) {
@@ -3034,10 +3053,7 @@ struct SettingsSheetView: View {
                     }
                 }
                 Button(L("履歴をクリア"), role: .destructive) {
-                    UserDefaults.standard.removeObject(
-                        forKey: "ytlite.requestHistory.lines")
-                    UserDefaults.standard.removeObject(
-                        forKey: "ytlite.requestHistory.polling")
+                    RequestHistory.clear()
                     diagRevision += 1
                 }
             }
@@ -3972,10 +3988,12 @@ struct SettingsSheetView: View {
                         Text("\(Int(danmakuFontSize))")
                             .foregroundColor(YTColor.secondaryText)
                     }
-                    Slider(value: $danmakuFontSize, in: 10...30, step: 1)
-                }
-                .onChange(of: danmakuFontSize) { _, value in
-                    Settings.danmakuFontSize = value
+                    // ドラッグ中の刻みごとに保存せず、
+                    // 指を離した時に1回だけ書く
+                    Slider(value: $danmakuFontSize, in: 10...30, step: 1,
+                           onEditingChanged: { editing in
+                               if !editing { Settings.danmakuFontSize = danmakuFontSize }
+                           })
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -3984,10 +4002,12 @@ struct SettingsSheetView: View {
                         Text(verbatim: Lf("%@秒", "\(danmakuDuration.formatted())"))
                             .foregroundColor(YTColor.secondaryText)
                     }
-                    Slider(value: $danmakuDuration, in: 3...12, step: 0.5)
-                }
-                .onChange(of: danmakuDuration) { _, value in
-                    Settings.danmakuDuration = value
+                    // ドラッグ中の刻みごとに保存せず、
+                    // 指を離した時に1回だけ書く
+                    Slider(value: $danmakuDuration, in: 3...12, step: 0.5,
+                           onEditingChanged: { editing in
+                               if !editing { Settings.danmakuDuration = danmakuDuration }
+                           })
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -3996,10 +4016,12 @@ struct SettingsSheetView: View {
                         Text("\(Int((danmakuOpacity * 100).rounded()))%")
                             .foregroundColor(YTColor.secondaryText)
                     }
-                    Slider(value: $danmakuOpacity, in: 0.2...1, step: 0.05)
-                }
-                .onChange(of: danmakuOpacity) { _, value in
-                    Settings.danmakuOpacity = value
+                    // ドラッグ中の刻みごとに保存せず、
+                    // 指を離した時に1回だけ書く
+                    Slider(value: $danmakuOpacity, in: 0.2...1, step: 0.05,
+                           onEditingChanged: { editing in
+                               if !editing { Settings.danmakuOpacity = danmakuOpacity }
+                           })
                 }
                 Picker(LK("描画fps"), selection: $danmakuFPS) {
                     Text("30fps").tag(30)

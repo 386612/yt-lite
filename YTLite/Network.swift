@@ -74,6 +74,180 @@ enum AppNetwork {
         return try await session.data(for: request)
     }
 
+    /// サイズ上限付き取得。上限を超えたら受信途中で
+    /// 打ち切ってURLErrorを投げる（本文を全量メモリへ
+    /// 載せてから測るのでは上限の意味が無いため、
+    /// デリゲートで数えながら受ける）
+    static func data(for request: URLRequest,
+                     maxBytes: Int)
+        async throws -> (Data, URLResponse) {
+        if Settings.offlineModeEnabled {
+            throw URLError(.notConnectedToInternet)
+        }
+        return try await CappedFetcher.shared.run(
+            request: request, maxBytes: maxBytes)
+    }
+
+    private final class CappedFetcher:
+        NSObject, URLSessionDataDelegate {
+        static let shared = CappedFetcher()
+
+        private struct Entry {
+            var data = Data()
+            var response: URLResponse?
+            var maxBytes: Int
+            var continuation:
+                CheckedContinuation<
+                    (Data, URLResponse), Error>
+        }
+        private let lock = NSLock()
+        private var entries: [Int: Entry] = [:]
+        private static let sharedSession: URLSession =
+            AppNetwork.makeSession(
+                delegate: CappedFetcher.shared,
+                delegateQueue: nil)
+
+        func run(request: URLRequest, maxBytes: Int)
+            async throws -> (Data, URLResponse) {
+            final class TaskBox {
+                var task: URLSessionDataTask?
+                var cancelled = false
+            }
+            let box = TaskBox()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation {
+                    continuation in
+                    let task = Self.sharedSession.dataTask(
+                        with: request)
+                    self.lock.lock()
+                    self.entries[task.taskIdentifier] = Entry(
+                        maxBytes: maxBytes,
+                        continuation: continuation)
+                    box.task = task
+                    let cancelled = box.cancelled
+                    self.lock.unlock()
+                    if cancelled {
+                        task.cancel()
+                    } else {
+                        task.resume()
+                    }
+                }
+            } onCancel: {
+                self.lock.lock()
+                box.cancelled = true
+                let task = box.task
+                self.lock.unlock()
+                task?.cancel()
+            }
+        }
+
+        private func finish(
+            taskID: Int,
+            result: Result<(Data, URLResponse), Error>) {
+            lock.lock()
+            let entry = entries.removeValue(forKey: taskID)
+            lock.unlock()
+            entry?.continuation.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler:
+                @escaping (URLSession.ResponseDisposition)
+                -> Void) {
+            lock.lock()
+            var entry = entries[dataTask.taskIdentifier]
+            entry?.response = response
+            if let entry {
+                entries[dataTask.taskIdentifier] = entry
+            }
+            let overLimit = entry.map {
+                response.expectedContentLength
+                    > Int64($0.maxBytes)
+            } ?? false
+            lock.unlock()
+            if overLimit {
+                completionHandler(.cancel)
+                finish(
+                    taskID: dataTask.taskIdentifier,
+                    result: .failure(
+                        URLError(.dataLengthExceedsMaximum)))
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive data: Data) {
+            lock.lock()
+            guard var entry =
+                    entries[dataTask.taskIdentifier]
+            else {
+                lock.unlock()
+                return
+            }
+            entry.data.append(data)
+            let overLimit = entry.data.count > entry.maxBytes
+            if overLimit {
+                entries[dataTask.taskIdentifier] = nil
+            } else {
+                entries[dataTask.taskIdentifier] = entry
+            }
+            lock.unlock()
+            if overLimit {
+                dataTask.cancel()
+                entry.continuation.resume(
+                    throwing:
+                        URLError(.dataLengthExceedsMaximum))
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: Error?) {
+            lock.lock()
+            let entry = entries.removeValue(
+                forKey: task.taskIdentifier)
+            lock.unlock()
+            guard let entry else { return }
+            if let error {
+                entry.continuation.resume(throwing: error)
+            } else if let response = entry.response {
+                entry.continuation.resume(
+                    returning: (entry.data, response))
+            } else {
+                entry.continuation.resume(
+                    throwing: URLError(.badServerResponse))
+            }
+        }
+    }
+
+    /// アプリ専用HTTPキャッシュ。URLCache.sharedを
+    /// 共有すると、認証付き応答や個人向け画像が
+    /// 他のURLSession利用箇所と混ざり、ストレージ
+    /// 管理の消去対象も曖昧になるため、専用
+    /// ディレクトリで持つ
+    static let urlCache: URLCache = {
+        let directory = FileManager.default.urls(
+            for: .cachesDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent(
+                "AppNetworkURLCache", isDirectory: true)
+        return URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 128 * 1024 * 1024,
+            directoryURL: directory)
+    }()
+
+    /// 専用HTTPキャッシュの消去（ストレージ管理用）
+    static func clearURLCache() {
+        urlCache.removeAllCachedResponses()
+    }
+
     /// Cookie自動処理をしない設定。プロキシローダー等、
     /// デリゲートが要るセッションも同じ設定から作る
     static func configuration(
@@ -84,10 +258,12 @@ enum AppNetwork {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
-        // HTTPキャッシュは従来通り共有する（画像の
-        // returnCacheDataElseLoad等）。Cookieとは別物で、
-        // 認証応答はCache-Controlに従って扱われる
-        configuration.urlCache = URLCache.shared
+        // HTTPキャッシュはアプリ専用キャッシュを使う
+        // （画像のreturnCacheDataElseLoad等）。
+        // URLCache.sharedとは共有しない
+        configuration.urlCache = urlCache
+        configuration.requestCachePolicy =
+            .useProtocolCachePolicy
         if let timeoutIntervalForRequest {
             configuration.timeoutIntervalForRequest =
                 timeoutIntervalForRequest
@@ -375,6 +551,11 @@ enum GoogleVideoFetcher {
                 min(offset + chunkBytes, $0) - 1
             } ?? (offset + chunkBytes - 1)
             var request = AppNetwork.request(url: url)
+            // チャンク取得の無通信タイムアウト。既定60秒
+            // のままだと詰まったチャンクの再試行開始が
+            // 遅れるため30秒にする（全体の上限は
+            // downloadChunk側のウォッチドッグで見る）
+            request.timeoutInterval = 30
             request.setValue(candidate.userAgent,
                              forHTTPHeaderField: AppNetwork.userAgentHeader)
             request.setValue("bytes=\(offset)-\(end)",
@@ -387,7 +568,8 @@ enum GoogleVideoFetcher {
             while !chunkDone {
                 attempt += 1
                 let outcome = await downloadChunk(
-                    request: request, isCurrent: isCurrent)
+                    request: request, isCurrent: isCurrent,
+                    chunkBytes: chunkBytes)
                 switch outcome {
                 case .superseded:
                     return fail("superseded-or-excluded",
@@ -579,9 +761,32 @@ enum GoogleVideoFetcher {
             return fail("superseded-or-excluded", lastStatus)
         }
         do {
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: partialURL,
-                                             to: destination)
+            // 旧ファイルを先に消してから移すと、move失敗
+            // 時に旧ファイルまで失う。退避してから移し、
+            // 失敗したら退避分を戻す
+            let backupURL = directory.appendingPathComponent(
+                ".\(destination.lastPathComponent)"
+                    + ".backup-\(UUID().uuidString)")
+            let hadDestination = FileManager.default
+                .fileExists(atPath: destination.path)
+            if hadDestination {
+                try FileManager.default.moveItem(
+                    at: destination, to: backupURL)
+            }
+            do {
+                try FileManager.default.moveItem(
+                    at: partialURL, to: destination)
+            } catch {
+                if hadDestination {
+                    try? FileManager.default.moveItem(
+                        at: backupURL, to: destination)
+                }
+                throw error
+            }
+            if hadDestination {
+                try? FileManager.default.removeItem(
+                    at: backupURL)
+            }
             try? FileManager.default.removeItem(at: metaURL)
         } catch {
             return fail("write-move-failed", lastStatus)
@@ -602,7 +807,8 @@ enum GoogleVideoFetcher {
     /// チャンク間・他経路と再利用される
     private static func downloadChunk(
         request: URLRequest,
-        isCurrent: @escaping () -> Bool) async -> ChunkOutcome {
+        isCurrent: @escaping () -> Bool,
+        chunkBytes: Int64) async -> ChunkOutcome {
         await withTaskGroup(of: ChunkOutcome.self) { group in
             group.addTask {
                 do {
@@ -655,6 +861,26 @@ enum GoogleVideoFetcher {
                 }
                 return .superseded
             }
+            group.addTask {
+                // 全体ウォッチドッグ。細く流れ続けて
+                // 無通信タイムアウトに掛からないまま
+                // 際限なく待つチャンクを、サイズ比例の
+                // 上限（最低60秒・最大300秒）で再試行へ
+                // 回す
+                let limit = min(
+                    300.0,
+                    max(60.0,
+                        Double(chunkBytes) / 65536.0))
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(
+                            limit * 1_000_000_000))
+                } catch {
+                    return .superseded
+                }
+                return .failed(code: "chunk-timeout",
+                               retryable: true)
+            }
             let first = await group.next() ?? .superseded
             group.cancelAll()
             // 残りの子タスク（監視側／取得側）の終了を
@@ -667,7 +893,8 @@ enum GoogleVideoFetcher {
             // 監視側が先に無効化を返したが取得側も同時に
             // 完了していた場合、その一時ファイルは使わず
             // 消す（部分ファイルへは追記しない）
-            if case .superseded = first {
+            if case .downloaded = first {
+            } else {
                 for outcome in drained {
                     if case .downloaded(let tempURL, _) =
                         outcome {

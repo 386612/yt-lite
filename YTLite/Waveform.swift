@@ -86,8 +86,8 @@ enum MembraneFPSLevel: Int, CaseIterable {
 /// 半分重ねる）。ただし音声タップのコールバックは塊で
 /// 届くため、表示への通知は実効約20回/秒しか来ず、その
 /// まま描くと体感20fpsになる（実機報告）。表示側で
-/// 前回値から最新値へ補間し、60fpsで描き直して滑らかに
-/// 見せる（棒・膜とも）。
+/// 前回値から最新値へ補間して描き直し滑らかに見せる
+/// （棒は30fps、膜は設定fps）。
 /// FFT自体は軽く、常時回しても負荷は小さい
 /// （実機未実測）。ただし解析は波形が見えている時だけ
 /// 行い、見えていない間はタップのコールバックを素通り
@@ -161,6 +161,14 @@ final class WaveformAnalyzer: ObservableObject {
         Array(repeating: 0, count: bandCount)
     private var lastPublish = Date.distantPast
     private var decayTask: Task<Void, Never>?
+    /// 一時停止の畳み込み中か（lockで守る）。解析サンプルが
+    /// 再び届いたらprocess側で落とし、decayが解析結果を
+    /// 上書きし続けないようにする
+    private var decayActive = false
+    /// FFT入力用スクラッチ（オーディオスレッドで
+    /// Array(pending.prefix)を確保しない）
+    private var scratchBlock = [Float](
+        repeating: 0, count: WaveformAnalyzer.fftSize)
 
     private let fftSetup = vDSP_create_fftsetup(
         WaveformAnalyzer.log2n, FFTRadix(kFFTRadix2))
@@ -218,6 +226,11 @@ final class WaveformAnalyzer: ObservableObject {
         lock.lock()
         let wasAnalyzing = isAnalyzing
         isAnalyzing = shouldAnalyze
+        if wasAnalyzing != shouldAnalyze {
+            // 解析再開・停止のどちらでも、進行中の畳み込みが
+            // 後から表示値を上書きしないよう止める
+            decayActive = false
+        }
         if wasAnalyzing, !shouldAnalyze {
             // 古いサンプルを持ち越さない。次に解析を再開
             // した時は0から立ち上がる
@@ -226,6 +239,10 @@ final class WaveformAnalyzer: ObservableObject {
                              count: Self.bandCount)
         }
         lock.unlock()
+        if wasAnalyzing != shouldAnalyze {
+            decayTask?.cancel()
+            decayTask = nil
+        }
         if wasAnalyzing, !shouldAnalyze {
             publishLevels(
                 Array(repeating: 0,
@@ -278,16 +295,31 @@ final class WaveformAnalyzer: ObservableObject {
     /// 波形が固まったままにならないよう滑らかに畳む
     func decayToZero() {
         decayTask?.cancel()
+        lock.lock()
+        decayActive = true
+        lock.unlock()
         decayTask = Task { @MainActor [weak self] in
             for _ in 0..<24 {
                 try? await Task.sleep(nanoseconds: 16_700_000)
                 guard let self, !Task.isCancelled else { return }
                 self.lock.lock()
-                self.smoothed = self.smoothed.map { $0 * 0.82 }
+                // 解析が再開していたら畳み込みをやめる
+                // （process側がdecayActiveを落とす）
+                guard self.decayActive else {
+                    self.lock.unlock()
+                    return
+                }
+                for index in self.smoothed.indices {
+                    self.smoothed[index] *= 0.82
+                }
                 let current = self.smoothed
                 self.lock.unlock()
                 self.publishLevels(current)
             }
+            guard let self else { return }
+            self.lock.lock()
+            self.decayActive = false
+            self.lock.unlock()
         }
     }
 
@@ -352,35 +384,51 @@ final class WaveformAnalyzer: ObservableObject {
     private func process(
         bufferList: UnsafeMutablePointer<AudioBufferList>,
         frames: Int) {
-        lock.lock()
+        // オーディオスレッドを止めない。lockが取れなければ
+        // この塊の解析だけ捨てる（音声自体は既に通っている）
+        guard lock.try() else { return }
         defer { lock.unlock() }
         // 波形が見えていない間は解析せず素通りする
         // （タップ自体は付けっぱなし）
         guard isAnalyzing, isFloat else { return }
+        // サンプルが再び届いた＝再生再開。一時停止の
+        // 畳み込みが解析結果を上書きしないよう止める
+        decayActive = false
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         guard !buffers.isEmpty else { return }
         if isInterleaved {
             guard let data = buffers[0].mData else { return }
-            let samples = data.assumingMemoryBound(to: Float.self)
             let ch = channels
+            // prepare時のチャンネル数前提で範囲外を読まない
+            guard ch > 0,
+                  Int(buffers[0].mDataByteSize)
+                      >= frames * ch * MemoryLayout<Float>.size
+            else { return }
+            let samples = data.assumingMemoryBound(to: Float.self)
+            let scale = 1 / Float(ch)
             for frame in 0..<frames {
                 var sum: Float = 0
                 for c in 0..<ch {
                     sum += samples[frame * ch + c]
                 }
-                pending.append(sum / Float(ch))
+                pending.append(sum * scale)
             }
         } else {
-            var pointers: [UnsafeMutablePointer<Float>] = []
+            let count = buffers.count
             for buffer in buffers {
-                guard let data = buffer.mData else { return }
-                pointers.append(
-                    data.assumingMemoryBound(to: Float.self))
+                guard buffer.mData != nil,
+                      Int(buffer.mDataByteSize)
+                          >= frames * MemoryLayout<Float>.size
+                else { return }
             }
+            let scale = 1 / Float(count)
             for frame in 0..<frames {
                 var sum: Float = 0
-                for pointer in pointers { sum += pointer[frame] }
-                pending.append(sum / Float(pointers.count))
+                for buffer in buffers {
+                    sum += buffer.mData!
+                        .assumingMemoryBound(to: Float.self)[frame]
+                }
+                pending.append(sum * scale)
             }
         }
         // 溜まり過ぎたら古い方を捨てる（遅延を持ち越さない）
@@ -388,9 +436,13 @@ final class WaveformAnalyzer: ObservableObject {
             pending.removeFirst(pending.count - Self.fftSize)
         }
         while pending.count >= Self.fftSize {
-            let block = Array(pending.prefix(Self.fftSize))
+            // 確保済みスクラッチへ写してから進める
+            // （Array(pending.prefix)の確保を避ける）
+            for index in 0..<Self.fftSize {
+                scratchBlock[index] = pending[index]
+            }
             pending.removeFirst(Self.hopSize)
-            analyze(block)
+            analyze(scratchBlock)
         }
     }
 
@@ -517,9 +569,9 @@ struct CircularWaveformView: View {
     var membraneParticles: MembraneParticleLevel = .high
     var membraneResolution: MembraneResolutionLevel = .high
     var membraneFPS: MembraneFPSLevel = .high
-    /// 60fpsで描き直すか。膜は展開しきって静止した時
-    /// だけ挿入される（遷移中はレイヤー自体が無い）。
-    /// 棒は展開途中から描く
+    /// 描き直すか（見えているか）。膜は展開しきって
+    /// 静止した時だけ挿入される（遷移中はレイヤー
+    /// 自体が無い）。棒は展開途中から描く
     var isActive = true
 
     var body: some View {
@@ -536,11 +588,8 @@ struct CircularWaveformView: View {
                                 fps: membraneFPS,
                                 metalHUD: metalHUDEnabled)
             } else if isActive {
-                // 解析更新は約20回/秒しか来ないため、表示
-                // リフレッシュごとに補間値を描いて60fpsに
-                // 見せる
                 TimelineView(
-                    .animation(minimumInterval: 1.0 / 60.0)
+                    .animation(minimumInterval: 1.0 / 30.0)
                 ) { timeline in
                     barsCanvas(
                         levels: analyzer.interpolatedLevels(
@@ -1117,18 +1166,29 @@ private final class NCSMembraneRenderer: NSObject,
     /// 低音振幅。帯域レベル（40Hz〜16kHz対数64帯域）から
     /// 20〜150Hzを70Hz中心・σ40Hzのガウス重みでRMS化し、
     /// 立ち上がりを強調して、スプリングで滑らかにする
+    /// 低音帯域のガウス重み（帯域→重み）。帯域の中心周波数は
+    /// 固定なので、毎フレームpow/expを回さず一度だけ作る
+    private static let bassWeights: [(band: Int, weight: Float)] = {
+        var result: [(band: Int, weight: Float)] = []
+        for band in 0..<WaveformAnalyzer.bandCount {
+            let hz = 40 * pow(400.0,
+                              (Double(band) + 0.5) / 64)
+            if hz > 150 { break }
+            let dist = hz - 70
+            result.append((band: band,
+                           weight: Float(exp(-(dist * dist)
+                                             / (2 * 40 * 40)))))
+        }
+        return result
+    }()
+
     private func updateAmplitude(dt: Float) -> Float {
         let levels = WaveformAnalyzer.shared
             .interpolatedLevels(at: Date())
         var sumSq: Float = 0
         var weightSum: Float = 0
-        for band in levels.indices {
-            let hz = 40 * pow(400.0,
-                              (Double(band) + 0.5) / 64)
-            if hz > 150 { break }
-            let dist = hz - 70
-            let weight = Float(exp(-(dist * dist)
-                                   / (2 * 40 * 40)))
+        for (band, weight) in Self.bassWeights
+        where band < levels.count {
             let value = levels[band]
             sumSq += value * value * weight
             weightSum += weight

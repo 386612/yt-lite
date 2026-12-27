@@ -2,19 +2,13 @@ import SwiftUI
 import WebKit
 
 private extension View {
-    /// スクロールが止まった（idle）かどうかを伝える。
-    /// onScrollPhaseChangeはiOS 18以降のため、未満では何もしない
-    /// （従来通り現在ページ切替と同時に再生開始）
-    @ViewBuilder
+    /// スクロールが止まった（idle）かどうかを伝える
+    /// （最低OSはiOS 18のため分岐は不要）
     func onShortsScrollSettledChange(
         _ action: @escaping (Bool) -> Void
     ) -> some View {
-        if #available(iOS 18.0, *) {
-            self.onScrollPhaseChange { _, phase in
-                action(phase == .idle)
-            }
-        } else {
-            self
+        self.onScrollPhaseChange { _, phase in
+            action(phase == .idle)
         }
     }
 }
@@ -226,9 +220,13 @@ struct ShortsView: View {
         continuation = nil
         do {
             var page = try await api.shorts()
+            // 補充ページの取得中に新しいloadが始まったら、
+            // 古い結果で一覧・continuation・再生を上書きしない。
+            // continuationも確定するまでローカルに持ち、
+            // 途中で状態へ書かない（loadMoreとの競合防止）
             guard generation == loadGeneration else { return }
             var videos = page.videos
-            continuation = page.continuation
+            var nextContinuation = page.continuation
             // 再起動のたび同じショートが流れないよう、視聴済みを除外する。
             // 除外で足りなくなったらcontinuationを辿って補充する（最大3ページ）
             var fresh = videos.filter {
@@ -236,10 +234,12 @@ struct ShortsView: View {
                     && !NotInterestedShorts.contains($0.id)
             }
             var hops = 0
-            while fresh.count < 5, let token = continuation, hops < 3 {
+            while fresh.count < 5, let token = nextContinuation,
+                  hops < 3 {
                 hops += 1
                 page = try await api.shorts(continuation: token)
-                continuation = page.continuation
+                guard generation == loadGeneration else { return }
+                nextContinuation = page.continuation
                 let known = Set(videos.map(\.id))
                 videos += page.videos.filter { !known.contains($0.id) }
                 fresh = videos.filter {
@@ -247,6 +247,8 @@ struct ShortsView: View {
                         && !NotInterestedShorts.contains($0.id)
                 }
             }
+            guard generation == loadGeneration else { return }
+            continuation = nextContinuation
             // 検索の並びは毎回ほぼ同じなので、初回ページは混ぜて変化をつける。
             // 全部視聴済みなら除外なしで出す（空にしない）
             shorts = Self.diversified((fresh.isEmpty
@@ -260,6 +262,8 @@ struct ShortsView: View {
                     hasContinuation: { continuation != nil })
             }
         } catch {
+            // 古いloadの失敗で新しいloadの表示を消さない
+            guard generation == loadGeneration else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
             let nsError = error as NSError
@@ -267,7 +271,7 @@ struct ShortsView: View {
                 Diag.shorts,
                 "フィード取得失敗: \(nsError.domain) \(nsError.code)")
         }
-        isLoading = false
+        if generation == loadGeneration { isLoading = false }
     }
 
     /// 同じチャンネルが固まらないよう、チャンネルごとに
@@ -297,9 +301,13 @@ struct ShortsView: View {
 
     private func loadMore() async {
         guard let token = continuation else { return }
+        let generation = loadGeneration
         continuation = nil
         do {
             let page = try await api.shorts(continuation: token)
+            // 取得中にloadで一覧が作り直されていたら、
+            // 古いページを新しい一覧へ足さない
+            guard generation == loadGeneration else { return }
             let known = Set(shorts.map(\.id))
             shorts += Self.diversified(page.videos.filter {
                 !known.contains($0.id) && !SeenShorts.contains($0.id)
@@ -363,7 +371,7 @@ private struct ShortsFeedView: View {
     /// スクロールが止まっているか。scrollPositionの現在ページは
     /// 移動途中で切り替わるため、そのまま再生を始めると
     /// スクロールしきる前に次のショートが鳴り始める。
-    /// 止まるまで再生開始を保留する（iOS 18未満は従来通り即時）
+    /// 止まるまで再生開始を保留する
     @State private var scrollSettled = true
     @State private var pendingPlayID: String?
     /// タブを離れた時に再生中だったか（戻った時の再開判定）
@@ -462,10 +470,15 @@ private struct ShortsFeedView: View {
             } else {
                 Task {
                     await onLoadMore()
-                    if index + 1 < videos.count {
-                        withAnimation {
-                            currentID = videos[index + 1].id
-                        }
+                    // 取得中に手で移動／「興味なし」で一覧が
+                    // 変わっていたら、古い位置基準で進めない
+                    guard currentID == id,
+                          let index = videos.firstIndex(
+                              where: { $0.id == id }),
+                          index + 1 < videos.count
+                    else { return }
+                    withAnimation {
+                        currentID = videos[index + 1].id
                     }
                 }
             }
@@ -620,6 +633,7 @@ private struct ShortPageView: View {
     var onCommentsChange: (Bool) -> Void = { _ in }
 
     @State private var likeState = 0
+    @State private var likeBusy = false
     @State private var alertMessage: String?
     /// シークバー操作中の位置（0〜1、nilなら通常表示）
     @State private var scrubFraction: Double? = nil
@@ -643,6 +657,11 @@ private struct ShortPageView: View {
     /// 音源名・サムネイル（reel_item_watch応答から。
     /// 取れるまでは「オリジナル音源」＋チャンネルアイコン表示）
     @State private var audioInfo: ShortsAudioInfo?
+    /// 音源情報の取得を試したか。コメント数・いいね数が
+    /// フィード項目に既にあると取得自体が走らず、音源だけ
+    /// 取り漏れていたため、音源未取得も取得条件に含める。
+    /// 音源が本当に無い動画で毎回取り直さないよう試行を覚える
+    @State private var audioFetchAttempted = false
     @ObservedObject private var avatarStore = AvatarStore.shared
     private let api = InnerTubeData()
 
@@ -810,8 +829,13 @@ private struct ShortPageView: View {
             guard isCurrent,
                   (shortCommentCount ?? short.commentCount) == nil
                     || (shortLikeCountText ?? short.likeCountText) == nil
+                    || (audioInfo == nil && !audioFetchAttempted)
             else { return }
             let counts = await api.shortsCounts(videoID: short.id)
+            // 高速スワイプでキャンセルされた分を試行済みに
+            // しない（戻ってきた時に取り直せるように）
+            guard !Task.isCancelled else { return }
+            audioFetchAttempted = true
             if shortCommentCount == nil {
                 shortCommentCount = counts.commentCount
             }
@@ -1123,6 +1147,10 @@ private struct ShortPageView: View {
             alertMessage = L("この操作にはログインが必要です。マイページからログインしてください。")
             return
         }
+        // 連打で同じ切替を二重送信しない
+        guard !likeBusy else { return }
+        likeBusy = true
+        defer { likeBusy = false }
         let newState = (likeState == 1) ? 0 : 1
         let action: InnerTubeData.RateAction =
             newState == 0 ? .remove : .like
@@ -1143,6 +1171,9 @@ private final class ShortIDRecord {
     private let cap: Int
     private var cached: [String]?
     private var cachedSet: Set<String>?
+    /// 永続化の間引き予約。記録のたびに最大600〜1000件の
+    /// 配列を全件書き戻さず、短時間の連続記録をまとめる
+    private var pendingWrite: DispatchWorkItem?
 
     init(key: String, cap: Int) {
         self.key = key
@@ -1163,6 +1194,8 @@ private final class ShortIDRecord {
     }
 
     func clear() {
+        pendingWrite?.cancel()
+        pendingWrite = nil
         cached = []
         cachedSet = []
         UserDefaults.standard.removeObject(forKey: key)
@@ -1170,12 +1203,34 @@ private final class ShortIDRecord {
 
     func record(_ id: String) {
         var list = ids
-        list.removeAll { $0 == id }
+        // 既に末尾（直近）なら順序も中身も変わらない
+        if list.last == id { return }
+        if let index = list.firstIndex(of: id) {
+            list.remove(at: index)
+        } else {
+            cachedSet?.insert(id)
+        }
         list.append(id)
-        if list.count > cap { list.removeFirst(list.count - cap) }
+        if list.count > cap {
+            let evicted = list.prefix(list.count - cap)
+            for old in evicted { cachedSet?.remove(old) }
+            list.removeFirst(list.count - cap)
+        }
         cached = list
-        cachedSet = Set(list)
-        UserDefaults.standard.set(list, forKey: key)
+        scheduleWrite()
+    }
+
+    private func scheduleWrite() {
+        pendingWrite?.cancel()
+        let key = self.key
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let cached = self.cached else { return }
+            UserDefaults.standard.set(cached, forKey: key)
+            self.pendingWrite = nil
+        }
+        pendingWrite = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 1.5, execute: work)
     }
 }
 
@@ -1215,6 +1270,7 @@ private struct ShortAudioView: View {
     @State private var loading = true
     @State private var loadingMore = false
     @State private var failed = false
+    @State private var loadGeneration = 0
     private let api = InnerTubeData()
 
     var body: some View {
@@ -1320,25 +1376,35 @@ private struct ShortAudioView: View {
                 }
             }
             .ytSheetBackground()
-            .task { await load() }
+            .task(id: videoID) { await load() }
         }
     }
 
     private func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        loading = true
+        failed = false
+        videos = []
+        continuation = nil
         var resolved = initialInfo
         if resolved?.continuation == nil {
             resolved = await api.shortsAudio(videoID: videoID) ?? resolved
         }
+        guard generation == loadGeneration else { return }
         info = resolved
         guard let token = resolved?.continuation,
               let page = try? await api.shortsAudioPage(
                   continuation: token),
               !page.videos.isEmpty
         else {
-            failed = true
-            loading = false
+            if generation == loadGeneration {
+                failed = true
+                loading = false
+            }
             return
         }
+        guard generation == loadGeneration else { return }
         videos = page.videos
         continuation = page.continuation
         loading = false
@@ -1346,15 +1412,17 @@ private struct ShortAudioView: View {
 
     private func loadMore() async {
         guard let token = continuation, !loadingMore else { return }
+        let generation = loadGeneration
         loadingMore = true
         continuation = nil
         if let page = try? await api.shortsAudioPage(
-            continuation: token) {
+            continuation: token),
+           generation == loadGeneration {
             let known = Set(videos.map(\.id))
             videos += page.videos.filter { !known.contains($0.id) }
             continuation = page.continuation
         }
-        loadingMore = false
+        if generation == loadGeneration { loadingMore = false }
     }
 }
 
@@ -1402,6 +1470,9 @@ private struct CreatorChannelPageView: View {
     /// 他クリエイターのショートをグリッドへ混ぜないため）
     @State private var feedVideos: [VideoItem] = []
     @State private var feedCurrentID: String?
+    /// 閉じて別のクリエイターを開き直した時に、前の取得結果が
+    /// 新しいページへ書き込まれないようにする世代
+    @State private var loadGeneration = 0
     private let api = InnerTubeData()
 
     private enum SortOrder: String, CaseIterable {
@@ -1497,7 +1568,7 @@ private struct CreatorChannelPageView: View {
                     onClose()
                 }
         )
-        .task {
+        .task(id: videoID + "\u{1}" + channelID) {
             // 別ページ内フィードも元のフィードと同じ再生条件
             feedPlayer.sponsorBlockEnabled = false
             feedPlayer.setRate(1.0)
@@ -1706,11 +1777,18 @@ private struct CreatorChannelPageView: View {
         }
         guard !actionBusy, ITParse.isValidChannelID(resolvedID)
         else { return }
+        let generation = loadGeneration
+        let targetID = resolvedID
         actionBusy = true
         subscribeTouched = true
         let target = !isSubscribed
-        if await api.setSubscribed(channelID: resolvedID,
-                                   subscribed: target) {
+        let succeeded = await api.setSubscribed(
+            channelID: targetID, subscribed: target)
+        // 送信中に別のクリエイターへ切り替わっていたら、
+        // そのページの登録状態・案内を上書きしない
+        guard generation == loadGeneration,
+              resolvedID == targetID else { return }
+        if succeeded {
             isSubscribed = target
         } else {
             alertMessage = L("操作に失敗しました。ログイン状態を確認してください。")
@@ -1735,16 +1813,33 @@ private struct CreatorChannelPageView: View {
     }
 
     private func load() async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        // 前のクリエイターの表示・操作状態を引き継がない
+        channel = nil
+        videos = []
+        continuation = nil
+        loading = true
+        loadingMore = false
+        isSubscribed = false
+        subscribeTouched = false
+        actionBusy = false
+        showFeed = false
+        feedVideos = []
+        feedCurrentID = nil
+        feedPlayer.pause()
         resolvedID = channelID
         // ショート項目はチャンネルIDを持たないことがあり、
         // アバター解決が間に合っていない場合はここで解決する
         if !ITParse.isValidChannelID(resolvedID),
            let info = await api.channelInfo(forVideo: videoID) {
+            guard generation == loadGeneration else { return }
             resolvedID = info.channelID
             AvatarStore.shared.seedVideoChannels(
                 [(videoID: videoID, channelID: info.channelID,
                   channelTitle: info.channelTitle)])
         }
+        guard generation == loadGeneration else { return }
         guard ITParse.isValidChannelID(resolvedID) else {
             loading = false
             return
@@ -1760,6 +1855,7 @@ private struct CreatorChannelPageView: View {
         }()
         let shorts = await shortsPage
         let header = await headerPage
+        guard generation == loadGeneration else { return }
         channel = Self.mergedChannel(header?.channel, shorts?.channel)
         if !subscribeTouched {
             if let state = header?.isSubscribed
@@ -1769,9 +1865,12 @@ private struct CreatorChannelPageView: View {
             if Settings.isLoggedIn, !isSubscribed {
                 // チャンネルページと同じく、登録一覧で照合して
                 // 登録済みなら上書きする（表示は待たせない）
+                let targetID = resolvedID
                 Task {
                     if let state = await api.subscriptionState(
-                        channelID: resolvedID),
+                        channelID: targetID),
+                       generation == loadGeneration,
+                       resolvedID == targetID,
                        !subscribeTouched, state {
                         isSubscribed = true
                     }
@@ -1808,11 +1907,14 @@ private struct CreatorChannelPageView: View {
     private func loadMore() async {
         guard let token = continuation, !loadingMore,
               ITParse.isValidChannelID(resolvedID) else { return }
+        let generation = loadGeneration
+        let targetID = resolvedID
         loadingMore = true
         continuation = nil
-        if let page = try? await api.channel(id: resolvedID,
+        if let page = try? await api.channel(id: targetID,
                                              tab: .shorts,
-                                             continuation: token) {
+                                             continuation: token),
+           generation == loadGeneration, resolvedID == targetID {
             let known = Set(videos.map(\.id))
             let newItems = enriched(page.videos.filter {
                 !known.contains($0.id)
@@ -1831,7 +1933,7 @@ private struct CreatorChannelPageView: View {
             }
             continuation = page.continuation
         }
-        loadingMore = false
+        if generation == loadGeneration { loadingMore = false }
     }
 
     /// 「1.2万回視聴」等の再生数テキストを数値化する（人気順用）

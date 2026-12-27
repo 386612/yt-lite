@@ -137,6 +137,27 @@ struct InnerTubeData {
         // 実測(2026-12-14 VM): guest browse 0.5s(空) / search 1.3s・1.1MB。
         // ゲストの FEwhat_to_watch は空が確定しているので最初から検索へ。
         let lastSourceKey = "ytlite.homeSource"
+        // 記憶はアカウントごとに分け6時間で期限切れ。
+        // 以前はアカウント非依存で"search"記憶を次回
+        // 消していたため二重取得が1回おきに再発していた
+        func rememberedSource() -> String? {
+            guard let raw = UserDefaults.standard
+                    .string(forKey: lastSourceKey)
+            else { return nil }
+            let parts = raw.split(separator: "|", maxSplits: 2)
+            guard parts.count == 3,
+                  String(parts[1]) == Auth.loginScope,
+                  let at = Double(parts[2]),
+                  Date().timeIntervalSince1970 - at < 6 * 3600
+            else { return nil }
+            return String(parts[0])
+        }
+        func rememberSource(_ value: String) {
+            UserDefaults.standard.set(
+                value + "|" + Auth.loginScope + "|"
+                    + String(Date().timeIntervalSince1970),
+                forKey: lastSourceKey)
+        }
         if continuation != nil, source == "tv" {
             let tvPage = try await feed(browseID: "FEwhat_to_watch",
                                         continuation: continuation,
@@ -147,7 +168,7 @@ struct InnerTubeData {
                             continuationSource: "tv")
         }
         if continuation == nil {
-            let last = UserDefaults.standard.string(forKey: lastSourceKey)
+            let last = rememberedSource()
             if Settings.isLoggedIn && last != "search" {
                 do {
                     let tvPage = try await feed(browseID: "FEwhat_to_watch",
@@ -157,7 +178,7 @@ struct InnerTubeData {
                     let usable = tvPage.videos.filter { !$0.title.isEmpty }
                     Settings.homeDebug = "TVホーム: 取得\(tvPage.videos.count)件 有効\(usable.count)件"
                     if !usable.isEmpty {
-                        UserDefaults.standard.set("tv", forKey: lastSourceKey)
+                        rememberSource("tv")
                         return FeedPage(videos: usable,
                                         continuation: tvPage.continuation,
                                         continuationSource: "tv")
@@ -176,7 +197,7 @@ struct InnerTubeData {
                             + " \(Self.diagErrorText(error))"
                             + "→検索代替")
                 }
-                UserDefaults.standard.set("search", forKey: lastSourceKey)
+                rememberSource("search")
                 if Settings.homeDebug.isEmpty || !Settings.homeDebug.hasPrefix("TVホーム: 取得") {
                     Settings.homeDebug = "TVホーム: 取得失敗→検索代替"
                 } else {
@@ -185,9 +206,9 @@ struct InnerTubeData {
             } else if !Settings.isLoggedIn {
                 Settings.homeDebug = "未ログイン→検索代替"
             } else {
-                Settings.homeDebug = "前回TV空のため検索代替（再試行は次回起動時）"
-                UserDefaults.standard.removeObject(forKey: lastSourceKey)
+                Settings.homeDebug = "前回TV空のため検索代替（6時間後に再試行）"
             }
+            if Task.isCancelled { throw CancellationError() }
             // ゲスト / TVが空だった場合は検索フィード直行
             // （従来の guest browse 0.5s 分の空振りを削除）
             return try await search(query: "人気動画",
@@ -454,6 +475,12 @@ struct InnerTubeData {
                 lightweight: true,
                 diagName: "comments:mweb")
             let parsed = ITParse.comments(in: json)
+            if parsed.isEmpty,
+               Self.emptyFallbackSuppressed("comments") {
+                let meta = ITParse.commentsPageMeta(in: json)
+                return ([], meta.continuation,
+                        meta.commentCount, meta.sortTokens)
+            }
             if !parsed.isEmpty {
                 Self.recordDiagLine(
                     key: Diag.data, label: "comments:replies",
@@ -461,9 +488,9 @@ struct InnerTubeData {
                         + "\(parsed.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
                         + "／全\(parsed.count)件 token"
                         + "\(parsed.filter { $0.repliesToken != nil }.count)件")
-                return (parsed, ITParse.feedContinuation(in: json),
-                        ITParse.commentCount(in: json),
-                        ITParse.commentSortTokens(in: json))
+                let meta = ITParse.commentsPageMeta(in: json)
+                return (parsed, meta.continuation,
+                        meta.commentCount, meta.sortTokens)
             }
             Self.recordDiagLine(
                 key: Diag.data, label: "comments:fallback",
@@ -476,6 +503,7 @@ struct InnerTubeData {
                     + " \(Self.diagErrorText(error))→WEB")
         }
         }
+        if Task.isCancelled { throw CancellationError() }
         let json = try await post(
             "next", body: ["continuation": continuation],
             diagName: "comments:web")
@@ -488,15 +516,19 @@ struct InnerTubeData {
                     + "／全\(comments.count)件 token"
                     + "\(comments.filter { $0.repliesToken != nil }.count)件")
         }
+        let meta = ITParse.commentsPageMeta(in: json)
+        if !forceWeb {
+            Self.recordEmptyFallback(
+                "comments", bothEmpty: comments.isEmpty)
+        }
         if comments.isEmpty {
             Self.recordDataZero(
                 label: "comments:web", json: json,
                 detail: "continuation有無="
-                    + "\(ITParse.feedContinuation(in: json) != nil)")
+                    + "\(meta.continuation != nil)")
         }
-        return (comments, ITParse.feedContinuation(in: json),
-                ITParse.commentCount(in: json),
-                ITParse.commentSortTokens(in: json))
+        return (comments, meta.continuation,
+                meta.commentCount, meta.sortTokens)
     }
 
     // MARK: - チャンネル
@@ -544,11 +576,18 @@ struct InnerTubeData {
         var json = try await channelBrowse(
             body: body, forceRefresh: forceRefresh)
         var page = ITParse.channelPage(in: json, channelID: id)
-        // 動画タブで取れなければトップ（ホームタブ）で再試行
-        if continuation == nil && page.videos.isEmpty {
+        // 動画タブで取れなければトップ（ホームタブ）で再試行。
+        // 両方空だったチャンネルは一定時間省略する
+        if continuation == nil && page.videos.isEmpty,
+           forceRefresh
+               || !Self.emptyFallbackSuppressed(
+                   "channel:\(id)") {
             json = try await channelBrowse(
                 body: ["browseId": id], forceRefresh: forceRefresh)
             let retry = ITParse.channelPage(in: json, channelID: id)
+            Self.recordEmptyFallback(
+                "channel:\(id)",
+                bothEmpty: retry.videos.isEmpty)
             if !retry.videos.isEmpty || page.channel == nil {
                 page = retry
             }
@@ -615,6 +654,9 @@ struct InnerTubeData {
                 || meta.cacheHit
             postMetas[label] = existing
         } else {
+            if postMetas.count >= 64 {
+                postMetas.removeAll()
+            }
             postMetas[label] = meta
         }
         postMetaLock.unlock()
@@ -681,6 +723,12 @@ struct InnerTubeData {
             return
         }
         diagLastAt[throttleKey] = Date()
+        if diagLastAt.count > 256 {
+            let cutoff = Date().addingTimeInterval(-3600)
+            diagLastAt = diagLastAt.filter {
+                $0.value > cutoff
+            }
+        }
         var lines = diagLines[key] ?? []
         lines.removeAll { $0.label == label }
         lines.append((label, line))
@@ -707,6 +755,15 @@ struct InnerTubeData {
     /// タイトル・IDは含めない
     static func recordLiveBadgeDiag(source: String,
                                     json: [String: Any]) {
+        // 診断専用の全走査は同じ取得元で1時間に1回まで
+        diagLock.lock()
+        let throttleKey = Diag.data + "|liveBadge:" + source
+        if let last = diagLastAt[throttleKey],
+           Date().timeIntervalSince(last) < 3600 {
+            diagLock.unlock()
+            return
+        }
+        diagLock.unlock()
         var liveBadge = 0
         var liveBadgeRenderer = 0
         var liveNowStyle = 0
@@ -784,6 +841,7 @@ struct InnerTubeData {
             || endpoint.hasPrefix("comment/")
             || endpoint == "browse/edit_playlist"
             || endpoint == "playlist/create"
+            || endpoint == "live_chat/send_message"
     }
 
     /// 診断用ラベル。browseIdはFE系（画面名）だけ出し、
@@ -858,18 +916,70 @@ struct InnerTubeData {
                 + " oauth=\(OAuth.isLoggedIn)")
     }
 
-    private static func jsonContainsKey(
-        _ value: Any, _ key: String) -> Bool {
-        if let dict = value as? [String: Any] {
-            if dict[key] != nil { return true }
-            return dict.values.contains {
-                jsonContainsKey($0, key)
+    // MARK: 空結果フォールバックの抑制
+
+    /// 空結果で別経路へ落とすフォールバックが、対象が
+    /// 本当に空の場合に毎回二重取得になるのを抑える
+    /// 記憶。両経路とも空だった回数を数え、閾値に
+    /// 達したら一定時間省略する。片方で取れたら消す
+    private static let emptyFallbackLock = NSLock()
+    private static var emptyFallbacks:
+        [String: (count: Int, until: Date)] = [:]
+
+    private static func emptyFallbackSuppressed(
+        _ key: String) -> Bool {
+        emptyFallbackLock.lock()
+        defer { emptyFallbackLock.unlock() }
+        guard let entry = emptyFallbacks[key] else {
+            return false
+        }
+        if entry.until <= Date() {
+            emptyFallbacks[key] = nil
+            return false
+        }
+        return entry.count >= 2
+    }
+
+    private static func recordEmptyFallback(
+        _ key: String, bothEmpty: Bool,
+        suppressFor: TimeInterval = 1800) {
+        emptyFallbackLock.lock()
+        defer { emptyFallbackLock.unlock() }
+        if !bothEmpty {
+            emptyFallbacks[key] = nil
+            return
+        }
+        let count = (emptyFallbacks[key]?.count ?? 0) + 1
+        emptyFallbacks[key] = (
+            count, Date().addingTimeInterval(suppressFor))
+        if emptyFallbacks.count > 128 {
+            let now = Date()
+            emptyFallbacks = emptyFallbacks.filter {
+                $0.value.until > now
+            }
+            if emptyFallbacks.count > 128 {
+                emptyFallbacks.removeAll()
+                emptyFallbacks[key] = (
+                    count,
+                    Date().addingTimeInterval(suppressFor))
             }
         }
-        if let array = value as? [Any] {
-            return array.contains { jsonContainsKey($0, key) }
+    }
+
+    private static func jsonContainsKey(
+        _ value: Any, _ key: String) -> Bool {
+        jsonContainsAnyKey(value, [key])
+    }
+
+    /// 複数キーのいずれかを含むかを1回走査・早期終了で見る
+    private static func jsonContainsAnyKey(
+        _ value: Any, _ keys: Set<String>) -> Bool {
+        var found = false
+        ITParse.walkUntil(value) { dict in
+            found = !keys.isDisjoint(with: dict.keys)
+            return found
         }
-        return false
+        return found
     }
 
     private func post(_ endpoint: String, body: [String: Any],
@@ -881,8 +991,7 @@ struct InnerTubeData {
                       diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
                       cacheScope: String? = nil,
-                      mwebAuthenticated: Bool = false,
-                      authProfile: InnerTubeTransport.Profile? = nil)
+                      mwebAuthenticated: Bool = false)
         async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -898,8 +1007,7 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName,
-                                         mwebAuthenticated: mwebAuthenticated,
-                                         authProfile: authProfile)
+                                         mwebAuthenticated: mwebAuthenticated).json
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -908,8 +1016,9 @@ struct InnerTubeData {
         // アカウント状態をキーに含める。含めないとログイン／
         // ログアウト／切替直後も最大TTL（guide・account_menuは
         // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
-        var key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|"
-            + String(data: bodyData, encoding: .utf8)!
+        var key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(mwebAuthenticated)|"
+            + (String(data: bodyData, encoding: .utf8)
+                ?? bodyData.base64EncodedString())
         // 世代スコープ付き取得（いいね全件・プレイリスト詳細・
         // 登録フィード等）は世代をキーへ含める。continuation
         // 取得のキーはトークンのみで対象を特定できないため、
@@ -929,12 +1038,24 @@ struct InnerTubeData {
             makeTask: { id in
                 Task<[String: Any], Error> {
                     do {
-                        let json = try await performPost(
+                        let result = try await performPost(
                             endpoint, body: body,
                             authenticated: authenticated,
                             lightweight: lightweight,
                             diagnosticLabel: diagnosticLabel,
-                            diagName: diagName)
+                            diagName: diagName,
+                            mwebAuthenticated: mwebAuthenticated)
+                        let json = result.json
+                        // 認証を要求したのにBearerが付かなかった
+                        // 応答（トークン更新失敗時のゲスト応答等）と
+                        // error形状の応答はキャッシュしない。
+                        // 待ち手へは今回分だけ返し、次回取り直す
+                        // （認証が回復してもTTL内ゲスト応答で
+                        // 固定されないため）
+                        guard result.cacheable else {
+                            ResponseCache.shared.fail(key, id: id)
+                            return json
+                        }
                         // 空結果だけ短いTTLにする等の判定を
                         // 呼び出し側に任せる（空のまま
                         // 120〜600秒固定されないため）
@@ -979,7 +1100,7 @@ struct InnerTubeData {
     /// 待ち手ならResponseCacheが取得自体を止める）。
     /// 非構造化Taskのvalueを直接待つと、呼び出し元の
     /// キャンセルでは目覚めず取得が完走してしまう
-    private static func awaitShared(
+    static func awaitShared(
         _ task: Task<[String: Any], Error>,
         key: String, id: UUID) async throws -> [String: Any] {
         defer { ResponseCache.shared.leave(key, id: id) }
@@ -1024,14 +1145,19 @@ struct InnerTubeData {
         }
     }
 
+    /// cacheableは応答キャッシュへ入れてよいか。認証を
+    /// 要求したのにBearerが付かなかった応答と、HTTP 200でも
+    /// error形状の応答はfalse（post側でキャッシュしない）。
+    /// Bearerを付ける文脈はTVHTML5とMWEB（ライブチャット
+    /// 投稿params取得・取得フォールバック）だけに限る。
+    /// WEB／VISIONOS文脈へTV発行Bearerを送る試行はしない
     private func performPost(_ endpoint: String, body: [String: Any],
                              authenticated: Bool = false,
                              lightweight: Bool = false,
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil,
-                             mwebAuthenticated: Bool = false,
-                             authProfile: InnerTubeTransport.Profile? = nil)
-        async throws -> [String: Any] {
+                             mwebAuthenticated: Bool = false)
+        async throws -> (json: [String: Any], cacheable: Bool) {
         let diagStartedAt = Date()
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1041,10 +1167,10 @@ struct InnerTubeData {
         // TV発行Bearerを付ける」食い違いが起きる
         let hasOAuth = OAuth.isLoggedIn
         let useTV = hasOAuth && authenticated
-            && !mwebAuthenticated && authProfile == nil
+            && !mwebAuthenticated
         // 書き込みはTVHTML5＋OAuth固定。未ログインでは送らない
         if Self.isWriteEndpoint(endpoint), !useTV,
-            !mwebAuthenticated, authProfile == nil {
+            !mwebAuthenticated {
             Self.recordWriteGuard(
                 action: diagLabel,
                 reason: "デバイスコード未ログイン")
@@ -1058,17 +1184,13 @@ struct InnerTubeData {
         // 経路選択だけここで行い、定義・ヘッダー・context・
         // visitorData対・圧縮・タイムアウト（15秒。以前は
         // 未設定で既定60秒だった）はtransportに任せる
-        // WEB_REMIXはmusic.youtube.com宛て、それ以外はwww
-        let host = authProfile == .webRemix
-            ? "music.youtube.com" : "www.youtube.com"
         guard let url = URL(
-            string: "https://\(host)/youtubei/v1/\(endpoint)")
+            string: "https://www.youtube.com/youtubei/v1/\(endpoint)")
         else {
             throw APIError.badResponse
         }
         let profile: InnerTubeTransport.Profile =
-            authProfile
-            ?? (useMWEB ? .mweb : (useTV ? .tv : .webData))
+            useMWEB ? .mweb : (useTV ? .tv : .webData)
         // MWEB／WEB読み取りはゲスト固定でゲスト用visitorData
         // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
@@ -1078,7 +1200,8 @@ struct InnerTubeData {
             url: url, profile: profile, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
-        if useTV || mwebAuthenticated || authProfile != nil {
+        let authRequested = useTV || mwebAuthenticated
+        if authRequested {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
             // 同じOAuthが2台に見えないようにする
@@ -1155,6 +1278,7 @@ struct InnerTubeData {
         let response: URLResponse
         let json: [String: Any]?
         do {
+            try Task.checkCancellation()
             (data, response, json) = try await InnerTubeTransport
                 .sendJSON(request)
         } catch {
@@ -1210,11 +1334,10 @@ struct InnerTubeData {
             // HTTP 200でもSTATUS_FAILEDで拒否される形がある。
             // トップレベルキーも添えて形状不一致と区別する
             var rejected = false
-            ITParse.walk(json) { dict in
-                if (dict["status"] as? String)
-                    == "STATUS_FAILED" {
-                    rejected = true
-                }
+            ITParse.walkUntil(json) { dict in
+                rejected = (dict["status"] as? String)
+                    == "STATUS_FAILED"
+                return rejected
             }
             // keysは拒否時の形状切り分け用だけ
             let keys = rejected
@@ -1241,7 +1364,9 @@ struct InnerTubeData {
                as? [String: Any])?["visitorData"] as? String {
             Settings.storeVisitorDataIfEmpty(visitor)
         }
-        return json
+        let cacheable = !(authRequested && !authApplied)
+            && json["error"] == nil
+        return (json, cacheable)
     }
 }
 
@@ -1258,16 +1383,19 @@ enum ITParse {
     static func string(_ value: Any?) -> String? { value as? String }
 
     /// InnerTube のテキスト表現（simpleText / runs / content / 素の文字列）を平文化
-    static func text(_ node: Any?) -> String? {
+    static func text(_ node: Any?,
+                     includeFallbacks: Bool = true) -> String? {
         if let s = node as? String { return s.isEmpty ? nil : s }
         guard let d = dict(node) else { return nil }
         if let s = string(d["simpleText"]), !s.isEmpty { return s }
-        if let s = string(d["content"]), !s.isEmpty { return s }
+        if includeFallbacks,
+           let s = string(d["content"]), !s.isEmpty { return s }
         if let runs = d["runs"] as? [Any] {
             let joined = runs.compactMap { string(dict($0)?["text"]) }.joined()
             if !joined.isEmpty { return joined }
         }
-        if let label = string(dict(dict(d["accessibility"])?["accessibilityData"])?["label"]),
+        if includeFallbacks,
+           let label = string(dict(dict(d["accessibility"])?["accessibilityData"])?["label"]),
            !label.isEmpty {
             return label
         }
@@ -1294,6 +1422,7 @@ enum ITParse {
         guard let d = dict(node) else { return [] }
         var mentions: [DescriptionMention] = []
         if let content = string(d["content"]) {
+            let contentViews = MentionContentViews(content)
             for raw in array(d["commandRuns"]) {
                 guard let run = dict(raw),
                       let start = (run["startIndex"]
@@ -1308,7 +1437,7 @@ enum ITParse {
                 guard channelID != nil
                         || externalURL != nil,
                       let text = mentionText(
-                        in: content, start: start,
+                        in: contentViews, start: start,
                         length: length,
                         target: channelID
                             ?? externalURL?.absoluteString
@@ -1354,27 +1483,39 @@ enum ITParse {
     /// メンションらしいもの（@始まり・/始まり・
     /// ハンドルを含む）を優先して採用する。
     /// ハッシュタグ・URL・空白だけの区間は対象外
-    private static func mentionText(
-        in content: String, start: Int,
-        length: Int, target: String) -> String? {
-        guard start >= 0 else { return nil }
-        var candidates: [String] = []
-        let ns = content as NSString
-        if start + length <= ns.length {
-            candidates.append(ns.substring(with: NSRange(
-                location: start, length: length)))
+    private struct MentionContentViews {
+        let ns: NSString
+        let scalars: [Unicode.Scalar]
+        let chars: [Character]
+        init(_ content: String) {
+            ns = content as NSString
+            scalars = Array(content.unicodeScalars)
+            chars = Array(content)
         }
-        let scalars = Array(content.unicodeScalars)
-        if start + length <= scalars.count {
+    }
+
+    private static func mentionText(
+        in views: MentionContentViews, start: Int,
+        length: Int, target: String) -> String? {
+        guard start >= 0, length > 0 else { return nil }
+        var candidates: [String] = []
+        if start <= views.ns.length,
+           length <= views.ns.length - start {
+            candidates.append(views.ns.substring(
+                with: NSRange(location: start,
+                              length: length)))
+        }
+        if start <= views.scalars.count,
+           length <= views.scalars.count - start {
             var text = ""
-            text.unicodeScalars.append(
-                contentsOf: scalars[start..<(start + length)])
+            text.unicodeScalars.append(contentsOf:
+                views.scalars[start..<(start + length)])
             candidates.append(text)
         }
-        let chars = Array(content)
-        if start + length <= chars.count {
-            candidates.append(
-                String(chars[start..<(start + length)]))
+        if start <= views.chars.count,
+           length <= views.chars.count - start {
+            candidates.append(String(
+                views.chars[start..<(start + length)]))
         }
         let handle: String?
         if target.hasPrefix("@") {
@@ -1457,8 +1598,15 @@ enum ITParse {
 
     /// youtube.com/@handle・/channel/UC… 形式のURLから
     /// チャンネル宛先を取り出す。それ以外はnil
+    private static func isHost(_ host: String,
+                               domain: String) -> Bool {
+        host == domain || host.hasSuffix("." + domain)
+    }
+
     private static func channelTarget(
-        fromURL urlText: String) -> String? {
+        fromURL urlText: String,
+        depth: Int = 0) -> String? {
+        guard depth < 5 else { return nil }
         // 相対パス（/@handle等）やリダイレクト経由
         // （google.com/url?q=…）の形にも備える
         var text = urlText
@@ -1469,19 +1617,19 @@ enum ITParse {
             return nil
         }
         if let host = url.host?.lowercased(),
-           host.hasSuffix("google.com")
-            || host.hasSuffix("youtube.com"),
+           isHost(host, domain: "google.com")
+            || isHost(host, domain: "youtube.com"),
            url.path.contains("redirect")
-            || host.hasSuffix("google.com"),
+            || isHost(host, domain: "google.com"),
            let query = URLComponents(
                url: url, resolvingAgainstBaseURL: false)?
                .queryItems?
                .first(where: { $0.name == "q" })?.value {
-            return channelTarget(fromURL: query)
+            return channelTarget(fromURL: query,
+                                 depth: depth + 1)
         }
         guard let host = url.host?.lowercased(),
-              host == "youtube.com"
-                || host.hasSuffix(".youtube.com")
+              isHost(host, domain: "youtube.com")
                 || host == "youtu.be"
         else { return nil }
         let parts = url.pathComponents.filter { $0 != "/" }
@@ -1526,7 +1674,8 @@ enum ITParse {
     }
 
     private static func normalizedExternalURL(
-        from urlText: String) -> URL? {
+        from urlText: String, depth: Int = 0) -> URL? {
+        guard depth < 5 else { return nil }
         var text = urlText.trimmingCharacters(
             in: .whitespacesAndNewlines)
         if text.hasPrefix("//") {
@@ -1541,20 +1690,20 @@ enum ITParse {
               !host.isEmpty
         else { return nil }
         // リダイレクト経由は実際の飛び先へ展開
-        if host.hasSuffix("google.com")
-            || host.hasSuffix("youtube.com"),
+        if isHost(host, domain: "google.com")
+            || isHost(host, domain: "youtube.com"),
            url.path.contains("redirect")
-            || host.hasSuffix("google.com"),
+            || isHost(host, domain: "google.com"),
            let query = URLComponents(
                url: url, resolvingAgainstBaseURL: false)?
                .queryItems?
                .first(where: { $0.name == "q" })?.value,
            !query.isEmpty {
-            return normalizedExternalURL(from: query)
+            return normalizedExternalURL(
+                from: query, depth: depth + 1)
         }
         // YouTube内部は外部リンクにしない
-        if host == "youtube.com"
-            || host.hasSuffix(".youtube.com")
+        if isHost(host, domain: "youtube.com")
             || host == "youtu.be" {
             return nil
         }
@@ -1690,9 +1839,8 @@ enum ITParse {
         id: String, url: URL, shortcut: String) {
         emojiImageLock.lock()
         defer { emojiImageLock.unlock() }
-        if emojiImages[id] == nil {
-            emojiImageOrder.append(id)
-        }
+        emojiImageOrder.removeAll { $0 == id }
+        emojiImageOrder.append(id)
         let keptShortcut = shortcut.isEmpty
             ? (emojiImages[id]?.shortcut ?? "") : shortcut
         emojiImages[id] = (url: url, shortcut: keptShortcut)
@@ -1706,7 +1854,10 @@ enum ITParse {
         id: String) -> (url: URL, shortcut: String)? {
         emojiImageLock.lock()
         defer { emojiImageLock.unlock() }
-        return emojiImages[id]
+        guard let found = emojiImages[id] else { return nil }
+        emojiImageOrder.removeAll { $0 == id }
+        emojiImageOrder.append(id)
+        return found
     }
 
     /// 応答全体を走査し、emojiIdと画像を両方持つ辞書
@@ -2049,8 +2200,20 @@ enum ITParse {
         return false
     }
 
-    /// thumbnails / sources 配列から最大幅のURL
-    static func imageURL(_ node: Any?) -> URL? {
+    /// 剪定付き走査。visitがtrueを返した辞書の配下は辿らない
+    static func walkPruning(_ node: Any?,
+                            _ visit: (JDict) -> Bool) {
+        if let d = dict(node) {
+            if visit(d) { return }
+            for value in d.values { walkPruning(value, visit) }
+        } else if let a = node as? [Any] {
+            for value in a { walkPruning(value, visit) }
+        }
+    }
+
+    /// thumbnails / sources 配列から表示サイズに見合う幅のURL
+    static func imageURL(_ node: Any?,
+                         maxWidth: Int = 1280) -> URL? {
         var candidates: [JDict] = []
         if let d = dict(node) {
             for key in ["thumbnails", "sources"] {
@@ -2072,7 +2235,7 @@ enum ITParse {
         var smallest: JDict?
         for candidate in candidates {
             let width = (candidate["width"] as? Int) ?? 0
-            if width <= 1280,
+            if width <= maxWidth,
                width >= ((best?["width"] as? Int) ?? -1) { best = candidate }
             if smallest == nil
                 || width < ((smallest?["width"] as? Int) ?? Int.max) {
@@ -2081,7 +2244,8 @@ enum ITParse {
         }
         guard var urlText = string((best ?? smallest)?["url"]) else { return nil }
         if urlText.hasPrefix("//") { urlText = "https:" + urlText }
-        if urlText.contains("i.ytimg.com/vi/") {
+        if maxWidth >= 1280,
+           urlText.contains("i.ytimg.com/vi/") {
             for name in ["hqdefault", "mqdefault", "sddefault",
                          "hq720", "default"] {
                 if let range = urlText.range(of: "/\(name).jpg") {
@@ -2306,76 +2470,106 @@ enum ITParse {
         }
     }
 
-    /// 形式ごとに欠けるメタ表記の共通フォールバック
+    private static let metaScanSkipKeys: Set<String> = [
+        "title", "headline", "description",
+        "attributedDescriptionBodyText", "ownerText",
+        "shortBylineText", "longBylineText", "byline",
+        "authorText", "accessibility",
+        "accessibilityData", "channelTitle",
+    ]
+
+    /// 形式ごとに欠けるメタ表記の共通フォールバック。
+    /// キー順に辿り最初に一致したものを採用する
+    /// （以前は全走査で最後の一致が勝ち辞書順不定だった）。
+    /// タイトル・概要欄等の配下は見ない
     private static func fallbackMetaText(
         in node: Any?, matching: (String) -> Bool) -> String? {
         var found: String?
-        walk(node) { d in
-            for value in d.values {
-                if let t = string(value), matching(t) {
-                    found = t
+        func scan(_ node: Any?) {
+            if found != nil { return }
+            if let d = dict(node) {
+                for key in d.keys.sorted()
+                where !metaScanSkipKeys.contains(key) {
+                    let value = d[key]
+                    if let t = string(value), matching(t) {
+                        found = t
+                        return
+                    }
+                    scan(value)
+                    if found != nil { return }
+                }
+            } else if let a = node as? [Any] {
+                for value in a {
+                    scan(value)
+                    if found != nil { return }
                 }
             }
         }
+        scan(node)
         return found
     }
 
-    /// メンバー限定・配信予定・開始予定時刻を1回の走査で判定する。
-    /// 判定条件は従来の個別走査（isMembersOnly／isUpcoming／
-    /// scheduledStart）と同じで、全部揃えば打ち切る
+    /// メンバー限定・配信予定・開始予定時刻を1回の走査で判定。
+    /// タイトル・概要欄等の配下は見ない（本文中の文字列で
+    /// 誤判定しないため）
     private static func videoFlags(in node: Any?)
         -> (isMembersOnly: Bool, isUpcoming: Bool,
             scheduledStartAt: Date?) {
         var membersOnly = false
         var upcoming = false
         var scheduled: Date?
-        walkUntil(node) { d in
-            if d["upcomingEventData"] != nil {
-                upcoming = true
-                if scheduled == nil,
-                   let event = dict(d["upcomingEventData"]) {
-                    if let text = string(event["startTime"]),
-                       let epoch = Double(text), epoch > 0 {
-                        scheduled = Date(
-                            timeIntervalSince1970: epoch)
-                    } else if let epoch =
-                        event["startTime"] as? Double,
-                              epoch > 0 {
-                        scheduled = Date(
-                            timeIntervalSince1970: epoch)
+        func scan(_ node: Any?) {
+            if membersOnly, upcoming, scheduled != nil {
+                return
+            }
+            if let d = dict(node) {
+                if d["upcomingEventData"] != nil {
+                    upcoming = true
+                    if scheduled == nil,
+                       let event = dict(d["upcomingEventData"]) {
+                        if let text = string(event["startTime"]),
+                           let epoch = Double(text), epoch > 0 {
+                            scheduled = Date(
+                                timeIntervalSince1970: epoch)
+                        } else if let epoch =
+                            event["startTime"] as? Double,
+                                  epoch > 0 {
+                            scheduled = Date(
+                                timeIntervalSince1970: epoch)
+                        }
                     }
                 }
-            }
-            if string(d["style"]) == "UPCOMING" {
-                upcoming = true
-            }
-            if !membersOnly || !upcoming {
-                for value in d.values {
-                    guard let t = string(value) else {
-                        continue
-                    }
-                    if !membersOnly,
-                       t.contains("メンバー限定")
-                        || t.lowercased()
-                            .contains("members only")
-                        || t.lowercased()
-                            .contains("members-only") {
-                        membersOnly = true
-                    }
-                    if !upcoming,
-                       t.contains("配信予定")
-                        || t.contains("公開予定")
-                        || t.lowercased()
-                            .contains("scheduled for")
-                        || t.lowercased() == "upcoming" {
-                        upcoming = true
-                    }
-                    if membersOnly, upcoming { break }
+                if string(d["style"]) == "UPCOMING" {
+                    upcoming = true
                 }
+                for key in d.keys.sorted()
+                where !metaScanSkipKeys.contains(key) {
+                    let value = d[key]
+                    if let t = string(value) {
+                        let lower = t.lowercased()
+                        if !membersOnly,
+                           t.contains("メンバー限定")
+                            || lower.contains("members only")
+                            || lower.contains("members-only") {
+                            membersOnly = true
+                        }
+                        if !upcoming,
+                           t.contains("配信予定")
+                            || t.contains("公開予定")
+                            || lower.contains("scheduled for")
+                            || lower == "upcoming" {
+                            upcoming = true
+                        }
+                    }
+                    scan(value)
+                    if membersOnly, upcoming,
+                       scheduled != nil { return }
+                }
+            } else if let a = node as? [Any] {
+                for value in a { scan(value) }
             }
-            return membersOnly && upcoming
-                && scheduled != nil
         }
+        scan(node)
         return (membersOnly, upcoming, scheduled)
     }
 
@@ -2430,7 +2624,7 @@ enum ITParse {
             channelID: channelID,
             channelTitle: channelTitle,
             thumbnailURL: imageURL(r["thumbnail"]),
-            channelAvatarURL: imageURL(avatarNode),
+            channelAvatarURL: imageURL(avatarNode, maxWidth: 176),
             publishedText: text(r["publishedTimeText"])
                 ?? text(r["publishedTime"]) ?? text(r["relativeDateText"]),
             viewCountText: viewText,
@@ -2649,7 +2843,7 @@ enum ITParse {
             channelID: channelID,
             channelTitle: channelTitle,
             thumbnailURL: imageURL(thumbnailNode),
-            channelAvatarURL: imageURL(avatarNode),
+            channelAvatarURL: imageURL(avatarNode, maxWidth: 176),
             publishedText: publishedText,
             viewCountText: viewText,
             durationSeconds: parseDurationText(durationText),
@@ -2662,34 +2856,18 @@ enum ITParse {
         )
     }
 
-    /// フィード末尾の continuation トークン（最後のものを採用）
+    /// フィード末尾の continuation トークン。優先順位は
+    /// captureContinuationと同じ（標準形式の最後、無ければ
+    /// 変形形式の最初）
     static func feedContinuation(in json: JDict) -> String? {
-        var token: String?
+        var continuation: String?
+        var fallback: String?
         walk(json) { d in
-            // 標準: continuationItemRenderer > continuationEndpoint > continuationCommand
-            if let item = dict(d["continuationItemRenderer"]),
-               let endpoint = dict(item["continuationEndpoint"]),
-               let command = dict(endpoint["continuationCommand"]),
-               let t = string(command["token"]) {
-                token = t
-            }
-            // TV等の変形: continuationCommand 直下
-            if token == nil,
-               let command = dict(d["continuationCommand"]),
-               let t = string(command["token"]) {
-                token = t
-            }
-            // 旧形式: nextContinuationData / reloadContinuationData
-            if token == nil {
-                for key in ["nextContinuationData", "reloadContinuationData"] {
-                    if let data = dict(d[key]),
-                       let t = string(data["continuation"]) {
-                        token = t
-                    }
-                }
-            }
+            captureContinuation(
+                d, continuation: &continuation,
+                fallback: &fallback)
         }
-        return token
+        return continuation ?? fallback
     }
 
     // MARK: 動画ページ（next）
@@ -2799,7 +2977,7 @@ enum ITParse {
                 title: text(primary["title"]) ?? "",
                 channelID: channelID(in: owner) ?? "",
                 channelTitle: text(owner?["title"]) ?? "",
-                channelAvatarURL: imageURL(owner?["thumbnail"]),
+                channelAvatarURL: imageURL(owner?["thumbnail"], maxWidth: 176),
                 publishedText: text(primary["dateText"]) ?? text(primary["relativeDateText"]),
                 viewCountText: viewText,
                 likeCountText: likeCountText(in: primary),
@@ -2815,7 +2993,7 @@ enum ITParse {
                 id: channelID(in: owner) ?? "",
                 title: text(owner["title"]) ?? "",
                 descriptionText: "",
-                avatarURL: imageURL(owner["thumbnail"]),
+                avatarURL: imageURL(owner["thumbnail"], maxWidth: 352),
                 bannerURL: nil,
                 subscriberText: text(owner["subscriberCountText"])
             )
@@ -2935,7 +3113,84 @@ enum ITParse {
                          liveChatSendParams: liveChatSendParams)
     }
 
-    /// コメント数（commentsHeaderRendererのcountTextから）
+    /// 「12 本の動画」「0曲」等の件数表現だけを抜き出す
+    static func countPhrase(in raw: String?) -> String? {
+        guard var text = raw else { return nil }
+        for (full, half) in zip("０１２３４５６７８９",
+                                "0123456789") {
+            text = text.replacingOccurrences(
+                of: String(full), with: String(half))
+        }
+        let lower = text.lowercased()
+        if lower.contains("動画なし") || lower.contains("曲なし")
+            || lower.contains("no videos")
+            || lower.contains("no songs") {
+            return text
+        }
+        let units = ["本の動画", "videos", "video", "songs",
+                     "song", "tracks", "track", "items",
+                     "item", "episodes", "episode",
+                     "本", "曲", "件", "個"]
+        let chars = Array(lower)
+        for i in chars.indices where chars[i].isNumber {
+            if i > 0, chars[i - 1].isNumber
+                || chars[i - 1] == "," { continue }
+            var j = i
+            while j < chars.count,
+                  chars[j].isNumber || chars[j] == "," {
+                j += 1
+            }
+            var k = j
+            while k < chars.count, chars[k] == " " { k += 1 }
+            guard k < chars.count else { continue }
+            let rest = String(chars[k...])
+            if let unit = units.first(
+                where: { rest.hasPrefix($0) }) {
+                return String(chars[i..<j]) + unit
+            }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty,
+           trimmed.allSatisfy({ $0.isNumber || $0 == "," }) {
+            return trimmed
+        }
+        return nil
+    }
+
+    /// 件数表記を数値にする。「1.2万件」等に対応
+    /// （以前は数字だけ拾い12になっていた）
+    static func parseCountText(_ text: String?) -> Int64? {
+        guard let text else { return nil }
+        let normalized = text.replacingOccurrences(
+            of: ",", with: "")
+        var numberText = ""
+        var multiplier: Double = 1
+        var started = false
+        for character in normalized {
+            if character.isNumber || character == "." {
+                numberText.append(character)
+                started = true
+                continue
+            }
+            if started {
+                switch character {
+                case "万": multiplier = 10_000
+                case "億": multiplier = 100_000_000
+                case "千": multiplier = 1_000
+                case "K", "k": multiplier = 1_000
+                case "M", "m": multiplier = 1_000_000
+                case "B", "b": multiplier = 1_000_000_000
+                default: break
+                }
+                break
+            }
+        }
+        guard let value = Double(numberText), value >= 0,
+              value * multiplier < 9.0e18
+        else { return nil }
+        return Int64((value * multiplier).rounded())
+    }
+
     static func commentCount(in json: JDict) -> Int64? {
         commentCount(header: findValue(
             in: json, key: "commentsHeaderRenderer"))
@@ -2945,64 +3200,98 @@ enum ITParse {
         guard let header,
               let headerText = findText(in: header, key: "countText")
         else { return nil }
-        let digits = headerText.filter { $0.isNumber }
-        return Int64(digits)
+        return parseCountText(headerText)
     }
 
-    /// ショートのコメント数（reel_item_watch応答のコメントボタンから）。
-    /// accessibilityText「5,450 件のコメントを表示」の数字を拾う。
-    /// titleは短縮表記（「1.2万」等）の可能性があるため使わない
-    static func shortsCommentCount(in json: JDict) -> Int64? {
-        var count: Int64?
-        walk(json) { d in
-            guard count == nil,
-                  string(d["accessibilityId"]) == "id.reel_comment_button",
-                  let label = string(d["accessibilityText"])
-            else { return }
-            let digits = label.filter { $0.isNumber }
-            count = Int64(digits)
-        }
-        return count
-    }
-
-    /// ショートのいいね数（reel_item_watch応答のいいねボタンから）。
-    /// titleが表示用表記（「5408」「2.7万」等、VM実測2026-12-17）
-    static func shortsLikeCountText(in json: JDict) -> String? {
-        var title: String?
-        walk(json) { d in
-            guard title == nil,
-                  string(d["accessibilityId"]) == "id.reel_like_button",
-                  let value = string(d["title"]), !value.isEmpty
-            else { return }
-            title = value
-        }
-        return title
-    }
-
-    /// ショートの音源情報。曲名・サムネイルは
-    /// pivotButtonViewModel、一覧用トークンは
-    /// engagement-panel-shorts-audio-pivot パネル内の
-    /// continuationItemRenderer から取る
-    /// （VM実測2026-12-19: WEB文脈reel_item_watch応答。
-    /// browse継続でshortsLockupViewModel一覧が返る）。
-    /// 形状が合わなければnil（呼び出し側でWeb表示へ落とす）
-    static func shortsAudioInfo(in json: JDict) -> ShortsAudioInfo? {
-        guard let pivot = dict(findValue(in: json,
-                                         key: "pivotButtonViewModel"))
-        else { return nil }
-        let title = text(pivot["soundAttributionTitle"]) ?? L("オリジナル音源")
+    /// コメントページ付随情報を1回走査で取る
+    static func commentsPageMeta(in json: JDict)
+        -> (continuation: String?, commentCount: Int64?,
+            sortTokens: CommentSortTokens?) {
         var continuation: String?
-        walk(json["engagementPanels"]) { d in
-            guard continuation == nil,
-                  let panel = dict(d["engagementPanelSectionListRenderer"]),
-                  string(panel["targetId"])
-                    == "engagement-panel-shorts-audio-pivot"
-            else { return }
-            continuation = feedContinuation(in: panel)
+        var fallback: String?
+        var header: Any?
+        var sortItems: [JDict] = []
+        walk(json) { d in
+            captureContinuation(
+                d, continuation: &continuation,
+                fallback: &fallback)
+            if header == nil,
+               let value = d["commentsHeaderRenderer"] {
+                header = value
+            }
+            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
+                for entry in array(menu["subMenuItems"]) {
+                    if let item = dict(entry) {
+                        sortItems.append(
+                            dict(item["sortFilterSubMenuItemRenderer"])
+                                ?? item)
+                    }
+                }
+            }
+            if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
+                sortItems.append(item)
+            }
         }
-        return ShortsAudioInfo(title: title,
-                               thumbnailURL: imageURL(pivot["thumbnail"]),
-                               continuation: continuation)
+        return (continuation ?? fallback,
+                commentCount(header: header),
+                commentSortTokens(items: sortItems))
+    }
+
+    /// ショートのコメント数・いいね数・音源情報を1回走査で取る
+    static func shortsMeta(in json: JDict)
+        -> (commentCount: Int64?, likeCountText: String?,
+            audio: ShortsAudioInfo?) {
+        var commentCount: Int64?
+        var likeTitle: String?
+        var pivot: JDict?
+        var audioContinuation: String?
+        walk(json) { d in
+            if commentCount == nil,
+               string(d["accessibilityId"])
+                   == "id.reel_comment_button",
+               let label = string(d["accessibilityText"]) {
+                commentCount = parseCountText(label)
+            }
+            if likeTitle == nil,
+               string(d["accessibilityId"])
+                   == "id.reel_like_button",
+               let value = string(d["title"]),
+               !value.isEmpty {
+                likeTitle = value
+            }
+            if pivot == nil,
+               let value = dict(d["pivotButtonViewModel"]) {
+                pivot = value
+            }
+            if audioContinuation == nil,
+               let panel = dict(
+                   d["engagementPanelSectionListRenderer"]),
+               string(panel["targetId"])
+                   == "engagement-panel-shorts-audio-pivot" {
+                audioContinuation =
+                    feedContinuation(in: panel)
+            }
+        }
+        let audio = pivot.map {
+            ShortsAudioInfo(
+                title: text($0["soundAttributionTitle"])
+                    ?? L("オリジナル音源"),
+                thumbnailURL: imageURL($0["thumbnail"]),
+                continuation: audioContinuation)
+        }
+        return (commentCount, likeTitle, audio)
+    }
+
+    static func shortsCommentCount(in json: JDict) -> Int64? {
+        shortsMeta(in: json).commentCount
+    }
+
+    static func shortsLikeCountText(in json: JDict) -> String? {
+        shortsMeta(in: json).likeCountText
+    }
+
+    static func shortsAudioInfo(in json: JDict) -> ShortsAudioInfo? {
+        shortsMeta(in: json).audio
     }
 
     /// ライブチャットの継続トークン・表示モード切替トークンを
@@ -3073,10 +3362,11 @@ enum ITParse {
             return 0
         }
         var toggled: Bool?
-        walk(likeButton) { d in
-            if toggled == nil, let value = d["isToggled"] as? Bool {
+        walkUntil(likeButton) { d in
+            if let value = d["isToggled"] as? Bool {
                 toggled = value
             }
+            return toggled != nil
         }
         return (toggled == true) ? 1 : 0
     }
@@ -3150,9 +3440,39 @@ enum ITParse {
     // MARK: コメント
 
     static func comments(in json: JDict) -> [CommentItem] {
-        // 本文runのemojiIdを補えるよう、先に応答内の
-        // customEmojis一覧等を対応表へ登録する
-        let emojiFound = registerEmojiImages(in: json)
+        // 走査は1回だけ。絵文字登録と3形式の素材を集め、
+        // 解析は登録後に行う（以前は最大5回全体走査）
+        var emojiFound = 0
+        var threads: [JDict] = []
+        var singles: [JDict] = []
+        var payloads: [JDict] = []
+        var heartStates: [String: Bool] = [:]
+        walk(json) { d in
+            if registerEmojiImageIfPresent(in: d) {
+                emojiFound += 1
+            }
+            if let thread = dict(d["commentThreadRenderer"]) {
+                threads.append(thread)
+            }
+            if let renderer = dict(d["commentRenderer"]) {
+                singles.append(renderer)
+            }
+            if let payload = dict(d["commentEntityPayload"]) {
+                payloads.append(payload)
+            }
+            if let state = dict(
+                d["engagementToolbarStateEntityPayload"]),
+               let heartState = string(state["heartState"]) {
+                let hearted =
+                    heartState == "TOOLBAR_HEART_STATE_HEARTED"
+                if let key = string(state["key"]) {
+                    heartStates[key] = hearted
+                }
+                if let key = string(d["entityKey"]) {
+                    heartStates[key] = hearted
+                }
+            }
+        }
         InnerTubeData.recordDiagLine(
             key: Diag.liveChat, label: "emoji:registry:comments",
             line: "emojiRegistry(コメント応答): "
@@ -3160,17 +3480,17 @@ enum ITParse {
             minInterval: 3600)
         var result: [CommentItem] = []
         var seen = Set<String>()
-
-        // commentThreadRenderer（返信数テキスト付き）
-        walk(json) { d in
-            guard let thread = dict(d["commentThreadRenderer"]) else { return }
-            let commentNode = findValue(in: thread["comment"], key: "commentRenderer")
+        for thread in threads {
+            let commentNode = findValue(
+                in: thread["comment"], key: "commentRenderer")
             guard let renderer = dict(commentNode),
                   let comment = parseCommentRenderer(renderer),
-                  !seen.contains(comment.id) else { return }
+                  !seen.contains(comment.id) else { continue }
             var item = comment
-            if let viewReplies = findValue(in: thread["replies"], key: "viewReplies"),
-               let replyText = findText(in: viewReplies, key: "text") {
+            if let viewReplies = findValue(
+                in: thread["replies"], key: "viewReplies"),
+               let replyText = findText(
+                   in: viewReplies, key: "text") {
                 item.replyCountText = replyText
             }
             item.repliesToken = repliesToken(in: thread)
@@ -3178,63 +3498,32 @@ enum ITParse {
             result.append(item)
         }
         if !result.isEmpty { return result }
-
-        // 単体の commentRenderer
-        walk(json) { d in
-            guard let renderer = dict(d["commentRenderer"]),
-                  let comment = parseCommentRenderer(renderer),
-                  !seen.contains(comment.id) else { return }
+        for renderer in singles {
+            guard let comment = parseCommentRenderer(renderer),
+                  !seen.contains(comment.id) else { continue }
             seen.insert(comment.id)
             result.append(comment)
         }
         if !result.isEmpty { return result }
-
-        // 新形式: entity payload（WEB）。thread側は
-        // commentViewModel形式で上の走査に掛からないため、
-        // viewReplies件数テキスト・返信トークン・固定判定は
-        // threadの出現順で割り当てる（VM実測2026-12-24）
         var threadInfos: [(text: String?, token: String?,
                            isPinned: Bool)] = []
-        walk(json) { d in
-            guard let thread = dict(d["commentThreadRenderer"])
-            else { return }
+        for thread in threads {
             var replyText: String?
             if let viewReplies = findValue(
                 in: thread["replies"], key: "viewReplies") {
                 replyText = findText(in: viewReplies, key: "text")
             }
-            // 固定表示はentity側ではなくcommentViewModel側の
-            // pinnedTextで示される。返信側を拾わないよう
-            // commentViewModel配下だけを見る
             let isPinned = findValue(
                 in: thread["commentViewModel"],
                 key: "pinnedText") != nil
-            threadInfos.append((replyText, repliesToken(in: thread),
+            threadInfos.append((replyText,
+                                repliesToken(in: thread),
                                 isPinned))
         }
-        // ハート状態はcommentEntityPayload内ではなく、
-        // 別entity（engagementToolbarStateEntityPayload）の
-        // heartStateに入る。toolbarStateKeyで突き合わせる
-        var heartStates: [String: Bool] = [:]
-        walk(json) { d in
-            guard let state = dict(
-                d["engagementToolbarStateEntityPayload"]),
-                  let heartState = string(state["heartState"])
-            else { return }
-            let hearted =
-                heartState == "TOOLBAR_HEART_STATE_HEARTED"
-            if let key = string(state["key"]) {
-                heartStates[key] = hearted
-            }
-            if let key = string(d["entityKey"]) {
-                heartStates[key] = hearted
-            }
-        }
-        walk(json) { d in
-            guard let payload = dict(d["commentEntityPayload"]),
-                  let comment = parseCommentEntity(
+        for payload in payloads {
+            guard let comment = parseCommentEntity(
                       payload, heartStates: heartStates),
-                  !seen.contains(comment.id) else { return }
+                  !seen.contains(comment.id) else { continue }
             var item = comment
             let index = result.count
             if index < threadInfos.count {
@@ -3325,7 +3614,7 @@ enum ITParse {
         return CommentItem(
             id: id,
             authorName: text(r["authorText"]) ?? "",
-            authorAvatarURL: imageURL(r["authorThumbnail"]),
+            authorAvatarURL: imageURL(r["authorThumbnail"], maxWidth: 176),
             // 平文は絵文字をショートカット表記に
             // （翻訳・弾幕で豆腐にしない）
             text: segments.isEmpty
@@ -3421,7 +3710,7 @@ enum ITParse {
             id: string(metadata?["externalId"]) ?? channelID,
             title: string(metadata?["title"]) ?? "",
             descriptionText: string(metadata?["description"]) ?? "",
-            avatarURL: imageURL(metadata?["avatar"]),
+            avatarURL: imageURL(metadata?["avatar"], maxWidth: 352),
             bannerURL: nil
         )
         if let vanity = string(metadata?["vanityChannelUrl"]),
@@ -3432,7 +3721,7 @@ enum ITParse {
         // 旧ヘッダー
         if let header = dict(found["c4TabbedHeaderRenderer"]) {
             if channel.title.isEmpty { channel.title = text(header["title"]) ?? "" }
-            channel.avatarURL = imageURL(header["avatar"]) ?? channel.avatarURL
+            channel.avatarURL = imageURL(header["avatar"], maxWidth: 352) ?? channel.avatarURL
             channel.bannerURL = imageURL(header["banner"]) ?? imageURL(header["tvBanner"])
             channel.subscriberText = text(header["subscriberCountText"])
             channel.videoCountText = text(header["videosCountText"])
@@ -3452,7 +3741,7 @@ enum ITParse {
                 channel.bannerURL = imageURL(bannerNode) ?? channel.bannerURL
             }
             if let avatarNode = findValue(in: viewModel?["image"], key: "image") {
-                channel.avatarURL = imageURL(avatarNode) ?? channel.avatarURL
+                channel.avatarURL = imageURL(avatarNode, maxWidth: 352) ?? channel.avatarURL
             }
             // メタ行: @handle / 登録者数 / 動画本数
             var parts: [String] = []
@@ -3650,7 +3939,8 @@ extension InnerTubeData {
             forHTTPHeaderField: AppNetwork.userAgentHeader)
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.data(for: request),
+        guard let (data, response) = try? await AppNetwork.data(
+                  for: request, maxBytes: 1024 * 1024),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let text = String(data: data, encoding: .utf8)
         else { return [] }
@@ -3673,6 +3963,8 @@ extension InnerTubeData {
             suggestionsCacheOrder.removeAll { $0 == query }
             return nil
         }
+        suggestionsCacheOrder.removeAll { $0 == query }
+        suggestionsCacheOrder.append(query)
         return entry.values
     }
 
@@ -3696,6 +3988,7 @@ extension InnerTubeData {
     /// ショートフィード。FEshorts → ホームのショート棚 → 検索フィルタの順に試す。
     func shorts(continuation: String? = nil,
                 allowHome: Bool = true) async throws -> FeedPage {
+        if Task.isCancelled { throw CancellationError() }
         // 実測(2026-12-14 VM): FEshortsは400、ゲストFEwhat_to_watchはショート0件。
         // 空振り2段（約1秒）を省き、最初からショート絞り込み検索へ。
         // 同じクエリ固定だと再起動のたび同じ並びが流れるため、
@@ -3716,6 +4009,8 @@ extension InnerTubeData {
                         .map { "home:" + $0 })
             }
         }
+        // try?でキャンセルを握り潰して検索代替へ落とさない
+        if Task.isCancelled { throw CancellationError() }
         if let continuation, continuation.hasPrefix("home:") {
             let token = String(continuation.dropFirst(5))
             if let homeJSON = try? await post(
@@ -3773,9 +4068,7 @@ extension InnerTubeData {
                    "playerRequest": ["videoId": videoID],
                    "disablePlayerResponse": true])
         else { return (nil, nil, nil) }
-        return (ITParse.shortsCommentCount(in: json),
-                ITParse.shortsLikeCountText(in: json),
-                ITParse.shortsAudioInfo(in: json))
+        return ITParse.shortsMeta(in: json)
     }
 
     /// ショートの音源情報だけ取る（件数取得済みで
@@ -3834,6 +4127,11 @@ extension InnerTubeData {
             // continuationも同じ順で試す（トークンの発行元
             // 文脈と合わない場合は空・失敗になり、次へ進む）
             var guestPage: FeedPage?
+            let skipGuest = OAuth.isLoggedIn
+                && !forceRefresh
+                && Self.emptyFallbackSuppressed(
+                    "playlistRoute:\(bareID)")
+            if !skipGuest {
             do {
                 let json = try await post(
                     "browse", body: body, authenticated: false,
@@ -3842,6 +4140,9 @@ extension InnerTubeData {
                     cacheScope: "playlist:\(bareID)")
                 let parsed = ITParse.feedVideos(in: json)
                 if !parsed.videos.isEmpty {
+                    Self.recordEmptyFallback(
+                        "playlistRoute:\(bareID)",
+                        bothEmpty: false)
                     return FeedPage(
                         videos: parsed.videos,
                         continuation: parsed.continuation)
@@ -3853,6 +4154,8 @@ extension InnerTubeData {
                 if error is CancellationError { throw error }
                 if !OAuth.isLoggedIn { throw error }
             }
+            }
+            if Task.isCancelled { throw CancellationError() }
             if OAuth.isLoggedIn {
                 let json = try await post(
                     "browse", body: body, authenticated: true,
@@ -3860,6 +4163,12 @@ extension InnerTubeData {
                     diagName: diagName,
                     cacheScope: "playlist:\(bareID)")
                 let parsed = ITParse.feedVideos(in: json)
+                if !skipGuest {
+                    Self.recordEmptyFallback(
+                        "playlistRoute:\(bareID)",
+                        bothEmpty: true,
+                        suppressFor: 6 * 3600)
+                }
                 if parsed.videos.isEmpty {
                     Self.recordDataZero(
                         label: "playlist:\(kind)", json: json,
@@ -3904,6 +4213,7 @@ extension InnerTubeData {
         // ゲスト→TVの順（playlist() のリンク分と同じ）
         for authenticated in [false, true]
         where !authenticated || OAuth.isLoggedIn {
+            if Task.isCancelled { return nil }
             guard let json = try? await post(
                 "browse", body: ["browseId": "VL" + bareID],
                 authenticated: authenticated,
@@ -3968,10 +4278,10 @@ extension InnerTubeData {
     /// HTTP 200でもSTATUS_FAILEDで拒否される形を失敗にする
     private static func writeSucceeded(_ json: [String: Any]) -> Bool {
         var failed = false
-        ITParse.walk(json) { dict in
-            if (dict["status"] as? String) == "STATUS_FAILED" {
-                failed = true
-            }
+        ITParse.walkUntil(json) { dict in
+            failed = (dict["status"] as? String)
+                == "STATUS_FAILED"
+            return failed
         }
         return !failed
     }
@@ -3979,7 +4289,7 @@ extension InnerTubeData {
     /// 書き込み後、関係する応答キャッシュだけ無効化する。
     /// 以前は全破棄（無関係な画面まで再取得）か破棄なし
     /// （最大120〜600秒変更前が残る）が混在していた。
-    /// キーは scope|endpoint|認証|軽量|bodyJSON の形で、
+    /// キーは scope|endpoint|認証|軽量|MWEB認証|bodyJSON の形で、
     /// browseIdはbody内のJSON文字列で照合する。
     /// continuation取得のキーはトークンのみで対象を特定
     /// できないため残る（続きページは初回ページ再取得後の
@@ -4001,9 +4311,19 @@ extension InnerTubeData {
     }
 
     private static func bumpCacheGeneration(_ scope: String) {
-        cacheGenerationLock.lock(); defer { cacheGenerationLock.unlock() }
+        cacheGenerationLock.lock()
         cacheGenerations[scope] =
             (cacheGenerations[scope] ?? 0) + 1
+        let overflow = cacheGenerations.count > 256
+        if overflow {
+            cacheGenerations = [scope: cacheGenerations[scope] ?? 1]
+        }
+        cacheGenerationLock.unlock()
+        if overflow {
+            ResponseCache.shared.invalidate {
+                $0.contains("|gen:")
+            }
+        }
     }
 
     private static func invalidateEndpoint(_ endpoint: String) {
@@ -4043,10 +4363,13 @@ extension InnerTubeData {
         // Music「いいねした曲」全件キャッシュ（120秒）も
         // ここで消えるため、ハート直後の再訪で反映される
         Self.invalidateBrowse(
-            ["VLLL", "VLLM", MusicCacheStore.likedBrowseID])
+            ["VLLL", "VLLM", MusicCacheStore.likedBrowseID,
+             "FEhistory", "FEwhat_to_watch"])
         Self.invalidateEndpoint("guide")
+        Self.invalidateEndpoint("next")
         Self.bumpCacheGeneration("liked")
         Self.bumpCacheGeneration("playlist:LL")
+        MusicAPI.invalidateDetailCache()
         return true
     }
 
@@ -4076,8 +4399,10 @@ extension InnerTubeData {
             // 登録一覧・登録フィード・当該チャンネル・guide
             // だけ無効化し、照合用ID集合も即時更新する
             Self.invalidateBrowse(
-                ["FEchannels", "FEsubscriptions", channelID])
+                ["FEchannels", "FEsubscriptions", channelID,
+                 "FEwhat_to_watch"])
             Self.invalidateEndpoint("guide")
+            Self.invalidateEndpoint("next")
             Self.bumpCacheGeneration("subscriptions")
             Self.updateSubscribedIDs(
                 channelID: channelID, subscribed: subscribed)
@@ -4171,6 +4496,7 @@ extension InnerTubeData {
         Self.invalidateEndpoint("guide")
         Self.bumpCacheGeneration("playlist:\(bareID)")
         Self.bumpCacheGeneration("myPlaylists")
+        MusicAPI.invalidateDetailCache()
         return true
     }
 
@@ -4218,7 +4544,8 @@ extension InnerTubeData {
         oembedRequest.setValue(
             "gzip, deflate, br",
             forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.data(for: oembedRequest) else {
+        guard let (data, response) = try? await AppNetwork.data(
+            for: oembedRequest, maxBytes: 256 * 1024) else {
             return (nil, "oEmbed通信失敗")
         }
         if let http = response as? HTTPURLResponse,
@@ -4279,8 +4606,8 @@ extension InnerTubeData {
             authenticated: true,
             diagnosticLabel: "browse:\(browseID):tv",
             resultTTL: { json in
-                Self.jsonContainsKey(json, "videoRenderer")
-                    || Self.jsonContainsKey(json, "lockupViewModel")
+                Self.jsonContainsAnyKey(
+                    json, ["videoRenderer", "lockupViewModel"])
                     ? 120 : 15
             },
             cacheScope: "liked")
@@ -4343,6 +4670,9 @@ extension InnerTubeData {
         let library = await libraryTask
         let aggregation = await aggregationTask
         let guide = await guideTask
+        // キャンセル時は部分結果で診断・空再試行状態を
+        // 上書きしない
+        if Task.isCancelled { return nil }
         diagnostics.append(library.diagnostic)
         diagnostics.append(aggregation.diagnostic)
         diagnostics.append(guide.diagnostic)
@@ -4465,7 +4795,8 @@ extension InnerTubeData {
                         + "]"
                 }
             }
-            if let tiles = ITParse.tileDiagnostic(in: json) {
+            if itemCount == 0,
+               let tiles = ITParse.tileDiagnostic(in: json) {
                 line += " " + tiles
             }
         }
@@ -4506,7 +4837,7 @@ extension InnerTubeData {
     }
 
     /// 再生リスト一覧の取得先1つ分。初回ページ＋
-    /// continuation（最大10ページ）まで辿る。
+    /// continuation（最大50ページ）まで辿る。
     /// 同じトークンの繰り返し、新規追加なしのページでは
     /// その先を辿らない。continuation取得に失敗した場合は
     /// 取れた分までを成功として返す（初回失敗だけ失敗扱い）。
@@ -4515,7 +4846,7 @@ extension InnerTubeData {
                                 forceRefresh: Bool)
         async -> (items: [PlaylistItem], succeeded: Bool,
                   diagnostic: String) {
-        let maxPages = 10
+        let maxPages = 50
         let label = "browse:\(browseID)"
         let sourceName = browseID
         var result: [PlaylistItem] = []
@@ -4556,9 +4887,9 @@ extension InnerTubeData {
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
                 resultTTL: { json in
-                    Self.jsonContainsKey(json, "playlistRenderer")
-                        || Self.jsonContainsKey(
-                            json, "lockupViewModel")
+                    Self.jsonContainsAnyKey(
+                        json,
+                        ["playlistRenderer", "lockupViewModel"])
                         ? 120 : 15
                 },
                 cacheScope: "myPlaylists")
@@ -4574,6 +4905,7 @@ extension InnerTubeData {
         var seenTokens = Set<String>()
         var pages = 1
         while pages < maxPages, !queue.isEmpty {
+            if Task.isCancelled { break }
             let token = queue.removeFirst()
             guard seenTokens.insert(token).inserted else {
                 continue
@@ -4588,14 +4920,15 @@ extension InnerTubeData {
                     diagnosticLabel: label,
                     diagName: "browse:\(browseID):cont",
                     resultTTL: { json in
-                        Self.jsonContainsKey(
-                            json, "playlistRenderer")
-                            || Self.jsonContainsKey(
-                                json, "lockupViewModel")
+                        Self.jsonContainsAnyKey(
+                            json,
+                            ["playlistRenderer",
+                             "lockupViewModel"])
                             ? 120 : 15
                     },
                     cacheScope: "myPlaylists")
             } catch {
+                if Task.isCancelled { break }
                 // continuation途中失敗は部分取得として返す
                 // （従来は無言で打ち切られ、全件取れた形と
                 // 区別できなかった）
@@ -4698,17 +5031,45 @@ extension InnerTubeData {
                 line: "browse:FEchannels: 未ログインで中止")
             throw APIError.loginRequired
         }
-        let json = try await post("browse", body: ["browseId": "FEchannels"],
-                                  authenticated: true,
-                                  forceRefresh: forceRefresh)
-        Self.recordLiveBadgeDiag(source: "FEchannels",
-                                 json: json)
-        let channels = ITParse.channels(
-            in: json, requireTitle: !includeTitleless)
-        if channels.isEmpty {
-            Self.recordDataZero(
-                label: "browse:FEchannels", json: json,
-                detail: "includeTitleless=\(includeTitleless)")
+        // 登録数が多いと初回ページだけでは照合で誤判定
+        // するためcontinuationを辿る（最大50ページ）
+        var channels: [ChannelItem] = []
+        var seenIDs = Set<String>()
+        var seenTokens = Set<String>()
+        var body: [String: Any] = ["browseId": "FEchannels"]
+        var pages = 0
+        while pages < 50 {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            let json = try await post(
+                "browse", body: body,
+                authenticated: true,
+                forceRefresh: forceRefresh,
+                cacheScope: "subscriptions")
+            pages += 1
+            if pages == 1 {
+                Self.recordLiveBadgeDiag(
+                    source: "FEchannels", json: json)
+            }
+            var added = 0
+            for channel in ITParse.channels(
+                in: json, requireTitle: !includeTitleless)
+            where seenIDs.insert(channel.id).inserted {
+                channels.append(channel)
+                added += 1
+            }
+            if channels.isEmpty {
+                Self.recordDataZero(
+                    label: "browse:FEchannels", json: json,
+                    detail: "includeTitleless=\(includeTitleless)")
+                break
+            }
+            guard added > 0,
+                  let token = ITParse.feedContinuation(in: json),
+                  seenTokens.insert(token).inserted
+            else { break }
+            body = ["continuation": token]
         }
         return channels
     }
@@ -4781,20 +5142,18 @@ extension InnerTubeData {
     func liveChatSendParams(continuation: String) async
         -> (params: String?, restriction: String?) {
         guard OAuth.isLoggedIn else { return (nil, nil) }
-        // 通常文脈で入力欄が返らなければ他文脈でも試す
-        let attempts: [(mweb: Bool,
-                        profile: InnerTubeTransport.Profile?)] = [
-            (false, nil), (true, nil),
-            (false, .webData), (false, .web), (false, .visionOS),
-        ]
-        for attempt in attempts {
+        // TVHTML5で入力欄が返らなければMWEBでも試す2段だけ。
+        // WEB／VISIONOS文脈へTV発行Bearerを送る試行はしない
+        // （文脈不一致で400になる経路を増やすだけのため。
+        // 投稿paramsが取れる可能性はTV／MWEBで残す）
+        for mweb in [false, true] {
+            if Task.isCancelled { return (nil, nil) }
             guard let json = try? await post(
                 "live_chat/get_live_chat",
                 body: ["continuation": continuation],
-                authenticated: !attempt.mweb,
+                authenticated: !mweb,
                 diagName: "liveChatSendParams",
-                mwebAuthenticated: attempt.mweb,
-                authProfile: attempt.profile)
+                mwebAuthenticated: mweb)
             else { continue }
             // 投稿制限（メンバー限定・スローモード等）の文言
             var restriction: String?
@@ -4921,7 +5280,7 @@ extension InnerTubeData {
                     ITParse.text(r["message"]) ?? "")
                 : segments.map(\.text).joined(),
             segments: segments,
-            avatarURL: ITParse.imageURL(r["authorPhoto"]),
+            avatarURL: ITParse.imageURL(r["authorPhoto"], maxWidth: 176),
             isOwner: isOwner,
             isModerator: isModerator,
             isMember: isMember,
@@ -4945,7 +5304,7 @@ extension InnerTubeData {
             "live_chat/get_live_chat",
             body: ["continuation": continuation],
             diagName: "liveChat")
-        if json == nil {
+        if json == nil, !Task.isCancelled {
             json = try? await post(
                 "live_chat/get_live_chat",
                 body: ["continuation": continuation],
@@ -4955,8 +5314,10 @@ extension InnerTubeData {
         guard let json else { return ([], nil, 5000) }
         var messages: [LiveChatMessage] = []
         var seenIDs = Set<String>()
-        // 固定メッセージのIDを先に集める
         var pinnedIDs = Set<String>()
+        var tickerDurations: [String: Double] = [:]
+        // 固定・ticker・本文を1回走査で集める
+        // （固定/tickerの反映は走査後にまとめて行う）
         ITParse.walk(json) { d in
             if let banner = ITParse.dict(d["liveChatBannerRenderer"]),
                let contents = ITParse.dict(banner["contents"]),
@@ -4965,23 +5326,18 @@ extension InnerTubeData {
                let id = ITParse.string(r["id"]) {
                 pinnedIDs.insert(id)
             }
-        }
-        // スパチャの上部滞在時間（ticker）
-        var tickerDurations: [String: Double] = [:]
-        ITParse.walk(json) { d in
-            guard let ticker = ITParse.dict(
+            if let ticker = ITParse.dict(
                 d["liveChatTickerPaidMessageItemRenderer"]),
-                let duration = (ticker["duration"] as? NSNumber)?
-                    .doubleValue else { return }
-            ITParse.walk(ticker) { inner in
-                if let r = ITParse.dict(
-                    inner["liveChatPaidMessageRenderer"]),
-                   let id = ITParse.string(r["id"]) {
-                    tickerDurations[id] = duration
+               let duration = (ticker["duration"] as? NSNumber)?
+                   .doubleValue {
+                ITParse.walk(ticker) { inner in
+                    if let r = ITParse.dict(
+                        inner["liveChatPaidMessageRenderer"]),
+                       let id = ITParse.string(r["id"]) {
+                        tickerDurations[id] = duration
+                    }
                 }
             }
-        }
-        ITParse.walk(json) { d in
             // バナー内などに同じrendererが重複して
             // 入る場合があるためidで重複を除く
             let message: LiveChatMessage?
@@ -4993,13 +5349,16 @@ extension InnerTubeData {
             } else {
                 message = nil
             }
-            if var message, seenIDs.insert(message.id).inserted {
-                message.isPinned = pinnedIDs.contains(message.id)
-                if message.superChat != nil {
-                    message.superChat?.tickerDurationSec =
-                        tickerDurations[message.id]
-                }
+            if let message, seenIDs.insert(message.id).inserted {
                 messages.append(message)
+            }
+        }
+        for index in messages.indices {
+            messages[index].isPinned =
+                pinnedIDs.contains(messages[index].id)
+            if messages[index].superChat != nil {
+                messages[index].superChat?.tickerDurationSec =
+                    tickerDurations[messages[index].id]
             }
         }
         var next: String?
@@ -5067,19 +5426,18 @@ extension InnerTubeData {
         var seenIDs = Set<String>()
         var tickerDurations: [String: Double] = [:]
         ITParse.walk(json) { d in
-            guard let ticker = ITParse.dict(
+            if let ticker = ITParse.dict(
                 d["liveChatTickerPaidMessageItemRenderer"]),
-                let duration = (ticker["duration"] as? NSNumber)?
-                    .doubleValue else { return }
-            ITParse.walk(ticker) { inner in
-                if let r = ITParse.dict(
-                    inner["liveChatPaidMessageRenderer"]),
-                   let id = ITParse.string(r["id"]) {
-                    tickerDurations[id] = duration
+               let duration = (ticker["duration"] as? NSNumber)?
+                   .doubleValue {
+                ITParse.walk(ticker) { inner in
+                    if let r = ITParse.dict(
+                        inner["liveChatPaidMessageRenderer"]),
+                       let id = ITParse.string(r["id"]) {
+                        tickerDurations[id] = duration
+                    }
                 }
             }
-        }
-        ITParse.walk(json) { d in
             guard let action = ITParse.dict(d["replayChatItemAction"])
             else { return }
             let offset = Int64(ITParse.string(
@@ -5314,7 +5672,7 @@ extension ITParse {
                     id: id,
                     title: text(r["title"]) ?? "",
                     descriptionText: "",
-                    avatarURL: imageURL(r["thumbnail"]),
+                    avatarURL: imageURL(r["thumbnail"], maxWidth: 352),
                     subscriberText: text(r["subscriberCountText"])
                         ?? text(r["videoCountText"])))
             }
@@ -5331,7 +5689,7 @@ extension ITParse {
                     id: id,
                     title: text(metadata?["title"]) ?? "",
                     descriptionText: "",
-                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"))))
+                    avatarURL: imageURL(findValue(in: tile["header"], key: "thumbnail"), maxWidth: 352)))
             }
         }
         return requireTitle
@@ -5350,32 +5708,8 @@ extension ITParse {
         var title: String?
         var thumbnailURL: URL?
         var countText: String?
-        func countPhrase(in raw: String?) -> String? {
-            guard let raw else { return nil }
-            let units = ["本の動画", "videos", "video",
-                         "songs", "song", "tracks", "track",
-                         "items", "item", "本", "曲", "件", "個"]
-            let chars = Array(raw.lowercased())
-            for i in chars.indices where chars[i].isNumber {
-                if i > 0, chars[i - 1].isNumber
-                    || chars[i - 1] == "," { continue }
-                var j = i
-                while j < chars.count,
-                      chars[j].isNumber || chars[j] == "," {
-                    j += 1
-                }
-                var k = j
-                while k < chars.count, chars[k] == " " { k += 1 }
-                guard k < chars.count else { continue }
-                let rest = String(chars[k...])
-                if let unit = units.first(
-                    where: { rest.hasPrefix($0) }) {
-                    return String(chars[i..<j]) + unit
-                }
-            }
-            return nil
-        }
-        walk(json) { d in
+
+        walkUntil(json) { d in
             for key in ["playlistHeaderRenderer",
                         "playlistSidebarPrimaryInfoRenderer",
                         "microformatDataRenderer"] {
@@ -5406,6 +5740,8 @@ extension ITParse {
                     }
                 }
             }
+            return title != nil && thumbnailURL != nil
+                && countText != nil
         }
         // ヘッダー形式が合わなければ、一覧形式で同じIDの
         // 項目が拾えるかも見る（サイドバー等）
@@ -5522,52 +5858,7 @@ extension ITParse {
                 result.append(item)
             }
         }
-        // 「12 本の動画」「0曲」等の件数表現だけを抜き出す。
-        // 数と単位が別々の部品に分かれている形式もあるため、
-        // 呼び出し側で部品を結合してから渡す
-        func countPhrase(in raw: String?) -> String? {
-            guard var text = raw else { return nil }
-            for (full, half) in zip("０１２３４５６７８９",
-                                    "0123456789") {
-                text = text.replacingOccurrences(
-                    of: String(full), with: String(half))
-            }
-            let lower = text.lowercased()
-            if lower.contains("動画なし") || lower.contains("曲なし")
-                || lower.contains("no videos")
-                || lower.contains("no songs") {
-                return text
-            }
-            let units = ["本の動画", "videos", "video", "songs",
-                         "song", "tracks", "track", "items",
-                         "item", "episodes", "episode",
-                         "本", "曲", "件", "個"]
-            let chars = Array(lower)
-            for i in chars.indices where chars[i].isNumber {
-                if i > 0, chars[i - 1].isNumber
-                    || chars[i - 1] == "," { continue }
-                var j = i
-                while j < chars.count,
-                      chars[j].isNumber || chars[j] == "," {
-                    j += 1
-                }
-                var k = j
-                while k < chars.count, chars[k] == " " { k += 1 }
-                guard k < chars.count else { continue }
-                let rest = String(chars[k...])
-                if let unit = units.first(
-                    where: { rest.hasPrefix($0) }) {
-                    return String(chars[i..<j]) + unit
-                }
-            }
-            let trimmed = text.trimmingCharacters(
-                in: .whitespaces)
-            if !trimmed.isEmpty,
-               trimmed.allSatisfy({ $0.isNumber || $0 == "," }) {
-                return trimmed
-            }
-            return nil
-        }
+
         // TV tileのプレイリスト判定。contentTypeが
         // TILE_CONTENT_TYPE_PLAYLIST等なら、contentIdの
         // 接頭辞・長さが既知の形でなくてもプレイリストとして
@@ -5654,6 +5945,125 @@ extension ITParse {
             }
             return countPhrase(in: parts.joined(separator: " "))
         }
+        // 汎用スキャン（自分のプレイリスト一覧取得時だけ）。
+        // 既存renderer形式で拾えない応答でも、プレイリスト
+        // IDらしい値と近傍のタイトルが同じ辞書にあれば拾う。
+        // 動画項目（videoId持ち）と、watchEndpoint内の
+        // playlistId（再生中リスト）は拾わない。チャンネル
+        // 項目（UC…／CHANNEL）もID形で除外される
+            func genericTitle(_ d: JDict) -> String? {
+                if let title = text(d["title"])
+                    ?? text(d["headline"])
+                    ?? text(d["name"])
+                    ?? text(d["formattedTitle"])
+                    ?? text(d["accessibility"]) {
+                    return title
+                }
+                let metadata = dict(d["metadata"])
+                return text(metadata?["title"])
+                    ?? text(dict(metadata?[
+                        "lockupMetadataViewModel"])?["title"])
+                    ?? text(dict(metadata?[
+                        "tileMetadataRenderer"])?["title"])
+            }
+            func endpointCandidate(_ node: Any?) -> String? {
+                guard let d = dict(node) else { return nil }
+                // browse遷移先VL…／playlistEndpointは
+                // プレイリスト遷移そのものなので、IDの
+                // 接頭辞が既知の形でなくても拾う
+                if let browse = dict(d["browseEndpoint"]),
+                   let id = string(browse["browseId"]),
+                   id.hasPrefix("VL"), id.count > 2 {
+                    return normalized(id)
+                }
+                for key in ["playlistEndpoint",
+                            "watchPlaylistEndpoint"] {
+                    if let playlist = dict(d[key]),
+                       let id = string(playlist["playlistId"]),
+                       !id.isEmpty {
+                        return normalized(id)
+                    }
+                }
+                // commandExecutorCommand.commands[*] の中に
+                // 遷移先が入るTV形式
+                if let executor = dict(
+                    d["commandExecutorCommand"]) {
+                    for command in array(executor["commands"]) {
+                        if let found = endpointCandidate(command) {
+                            return found
+                        }
+                    }
+                }
+                return nil
+            }
+            func genericCandidate(_ d: JDict) {
+                if d["videoId"] == nil,
+                   string(d["contentType"])?
+                       .contains("CHANNEL") != true {
+                    var candidate: String?
+                    for key in ["playlistId", "contentId"] {
+                        if let id = string(d[key]),
+                           isPlaylistLikeID(id) {
+                            candidate = normalized(id)
+                            break
+                        }
+                    }
+                    if candidate == nil,
+                       let id = string(d["browseId"]),
+                       id.hasPrefix("VL"), id.count > 2 {
+                        candidate = normalized(id)
+                    }
+                    // contentTypeがプレイリスト系なら
+                    // contentIdの形を問わない
+                    if candidate == nil,
+                       let type = string(d["contentType"]),
+                       ["PLAYLIST", "ALBUM", "PODCAST",
+                        "SHOW", "COURSE"].contains(
+                            where: { type.contains($0) }),
+                       let id = string(d["contentId"]),
+                       !id.isEmpty, !id.hasPrefix("UC") {
+                        candidate = normalized(id)
+                    }
+                    if candidate == nil {
+                        for key in ["navigationEndpoint", "onTap",
+                                    "onSelectCommand", "command",
+                                    "endpoint"] {
+                            if let found = endpointCandidate(
+                                d[key]) {
+                                candidate = found
+                                break
+                            }
+                        }
+                    }
+                    if let candidate,
+                       let title = genericTitle(d),
+                       !title.isEmpty,
+                       !["再生リストに保存", "保存", "共有",
+                         "Save to playlist", "Save", "Share"]
+                           .contains(title) {
+                        add(PlaylistItem(
+                            id: candidate,
+                            title: title,
+                            videoCountText: countPhrase(
+                                in: text(d["videoCountText"]))
+                                ?? countPhrase(
+                                    in: text(
+                                        d["videoCountShortText"]))
+                                ?? badgeCountText(
+                                    in: d["thumbnailOverlays"])
+                                ?? metadataCountText(
+                                    in: dict(d["metadata"])?[
+                                        "lines"]),
+                            thumbnailURL: imageURL(d["thumbnail"])
+                                ?? imageURL(findValue(
+                                    in: d["contentImage"],
+                                    key: "image"))
+                                ?? imageURL(findValue(
+                                    in: d["header"],
+                                    key: "thumbnail"))))
+                    }
+                }
+            }
         walk(json) { d in
             // チャンネル取得はMWEB文脈のため、再生リストタブは
             // compactPlaylistRendererで返る（VM実測2026-12-21）。
@@ -5754,134 +6164,11 @@ extension ITParse {
                             in: r["icon"], key: "thumbnails"))
                 ))
             }
-        }
-        // 汎用スキャン（自分のプレイリスト一覧取得時だけ）。
-        // 既存renderer形式で拾えない応答でも、プレイリスト
-        // IDらしい値と近傍のタイトルが同じ辞書にあれば拾う。
-        // 動画項目（videoId持ち）と、watchEndpoint内の
-        // playlistId（再生中リスト）は拾わない。チャンネル
-        // 項目（UC…／CHANNEL）もID形で除外される
-        if genericScan {
-            func genericTitle(_ d: JDict) -> String? {
-                if let title = text(d["title"])
-                    ?? text(d["headline"])
-                    ?? text(d["name"])
-                    ?? text(d["formattedTitle"])
-                    ?? text(d["accessibility"]) {
-                    return title
-                }
-                let metadata = dict(d["metadata"])
-                return text(metadata?["title"])
-                    ?? text(dict(metadata?[
-                        "lockupMetadataViewModel"])?["title"])
-                    ?? text(dict(metadata?[
-                        "tileMetadataRenderer"])?["title"])
+            // 汎用スキャンも同じ走査で判定する
+            // （応答全体を2回歩かない）
+            if genericScan {
+                genericCandidate(d)
             }
-            func endpointCandidate(_ node: Any?) -> String? {
-                guard let d = dict(node) else { return nil }
-                // browse遷移先VL…／playlistEndpointは
-                // プレイリスト遷移そのものなので、IDの
-                // 接頭辞が既知の形でなくても拾う
-                if let browse = dict(d["browseEndpoint"]),
-                   let id = string(browse["browseId"]),
-                   id.hasPrefix("VL"), id.count > 2 {
-                    return normalized(id)
-                }
-                for key in ["playlistEndpoint",
-                            "watchPlaylistEndpoint"] {
-                    if let playlist = dict(d[key]),
-                       let id = string(playlist["playlistId"]),
-                       !id.isEmpty {
-                        return normalized(id)
-                    }
-                }
-                // commandExecutorCommand.commands[*] の中に
-                // 遷移先が入るTV形式
-                if let executor = dict(
-                    d["commandExecutorCommand"]) {
-                    for command in array(executor["commands"]) {
-                        if let found = endpointCandidate(command) {
-                            return found
-                        }
-                    }
-                }
-                return nil
-            }
-            func scan(_ node: Any?) {
-                if let array = node as? [Any] {
-                    for element in array { scan(element) }
-                    return
-                }
-                guard let d = dict(node) else { return }
-                if d["videoId"] == nil,
-                   string(d["contentType"])?
-                       .contains("CHANNEL") != true {
-                    var candidate: String?
-                    for key in ["playlistId", "contentId"] {
-                        if let id = string(d[key]),
-                           isPlaylistLikeID(id) {
-                            candidate = normalized(id)
-                            break
-                        }
-                    }
-                    if candidate == nil,
-                       let id = string(d["browseId"]),
-                       id.hasPrefix("VL"), id.count > 2 {
-                        candidate = normalized(id)
-                    }
-                    // contentTypeがプレイリスト系なら
-                    // contentIdの形を問わない
-                    if candidate == nil,
-                       let type = string(d["contentType"]),
-                       ["PLAYLIST", "ALBUM", "PODCAST",
-                        "SHOW", "COURSE"].contains(
-                            where: { type.contains($0) }),
-                       let id = string(d["contentId"]),
-                       !id.isEmpty, !id.hasPrefix("UC") {
-                        candidate = normalized(id)
-                    }
-                    if candidate == nil {
-                        for key in ["navigationEndpoint", "onTap",
-                                    "onSelectCommand", "command",
-                                    "endpoint"] {
-                            if let found = endpointCandidate(
-                                d[key]) {
-                                candidate = found
-                                break
-                            }
-                        }
-                    }
-                    if let candidate,
-                       let title = genericTitle(d),
-                       !title.isEmpty,
-                       !["再生リストに保存", "保存", "共有",
-                         "Save to playlist", "Save", "Share"]
-                           .contains(title) {
-                        add(PlaylistItem(
-                            id: candidate,
-                            title: title,
-                            videoCountText: countPhrase(
-                                in: text(d["videoCountText"]))
-                                ?? countPhrase(
-                                    in: text(
-                                        d["videoCountShortText"]))
-                                ?? badgeCountText(
-                                    in: d["thumbnailOverlays"])
-                                ?? metadataCountText(
-                                    in: dict(d["metadata"])?[
-                                        "lines"]),
-                            thumbnailURL: imageURL(d["thumbnail"])
-                                ?? imageURL(findValue(
-                                    in: d["contentImage"],
-                                    key: "image"))
-                                ?? imageURL(findValue(
-                                    in: d["header"],
-                                    key: "thumbnail"))))
-                    }
-                }
-                for value in d.values { scan(value) }
-            }
-            scan(json)
         }
         // タイトルがどの経路でも取れない項目も落とさない。
         // 空表示のままでは保存先選択等で選べないため、
@@ -6090,7 +6377,9 @@ extension ITParse {
     /// レスポンス内の thumbnails 配列を汎用走査し、
     /// アカウント画像らしいホスト（yt3/googleusercontent）の最大画像を拾う
     static func largestThumbnail(in json: JDict) -> URL? {
+        // アカウント画像用。352幅以下で最大のものを選ぶ
         var best: (width: Int, url: URL)?
+        var smallest: (width: Int, url: URL)?
         walk(json) { d in
             for thumb in array(d["thumbnails"]).compactMap({ dict($0) }) {
                 guard let urlText = string(thumb["url"]),
@@ -6098,13 +6387,19 @@ extension ITParse {
                 else { continue }
                 let width = (thumb["width"] as? Int) ?? 0
                 let normalized = urlText.hasPrefix("//") ? "https:" + urlText : urlText
-                if let url = URL(string: normalized),
-                   width > (best?.width ?? -1) {
+                guard let url = URL(string: normalized)
+                else { continue }
+                if width <= 352,
+                   width >= (best?.width ?? -1) {
                     best = (width, url)
+                }
+                if smallest == nil
+                    || width < (smallest?.width ?? Int.max) {
+                    smallest = (width, url)
                 }
             }
         }
-        return best?.url
+        return (best ?? smallest)?.url
     }
 
     /// アカウント情報（activeAccountHeaderRenderer）
@@ -6116,9 +6411,9 @@ extension ITParse {
             ?? text(header["channelName"])
             ?? findText(in: header, key: "accountName")
             ?? ""
-        let avatar = imageURL(header["accountPhoto"])
-            ?? imageURL(findValue(in: header, key: "accountPhoto"))
-            ?? imageURL(findValue(in: header, key: "avatar"))
+        let avatar = imageURL(header["accountPhoto"], maxWidth: 352)
+            ?? imageURL(findValue(in: header, key: "accountPhoto"), maxWidth: 352)
+            ?? imageURL(findValue(in: header, key: "avatar"), maxWidth: 352)
             ?? largestThumbnail(in: json)
         guard !name.isEmpty || avatar != nil else { return nil }
         return AccountInfo(

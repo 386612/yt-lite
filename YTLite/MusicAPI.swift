@@ -37,13 +37,16 @@ struct MusicAPI {
     func homeShelves() async throws -> [MusicShelf] {
         let json = try await post("browse", body: ["browseId": "FEmusic_home"])
         var shelves: [MusicShelf] = []
-        Self.walk(json) { dict in
+        // 棚を処理したら配下は外側走査で歩き直さない
+        ITParse.walkPruning(json) { dict in
             // カルーセル棚と通常棚（個人向けホームで混在し得る）
             let carousel = dict["musicCarouselShelfRenderer"]
                 as? [String: Any]
             let plain = dict["musicShelfRenderer"]
                 as? [String: Any]
-            guard let shelf = carousel ?? plain else { return }
+            guard let shelf = carousel ?? plain else {
+                return false
+            }
             let header = ((shelf["header"] as? [String: Any])?[
                 "musicCarouselShelfBasicHeaderRenderer"]
                 as? [String: Any])
@@ -64,6 +67,7 @@ struct MusicAPI {
             if !title.isEmpty, !items.isEmpty {
                 shelves.append(MusicShelf(title: title, items: items))
             }
+            return true
         }
         return shelves
     }
@@ -144,6 +148,7 @@ struct MusicAPI {
             for provider in providers
             where provider == .youtubeCaptions
                 || provider == .official {
+                if Task.isCancelled { return (nil, unavailable) }
                 if let hit = await lyricsResult(
                     provider: provider, query: nil, track: track,
                     duration: duration,
@@ -162,6 +167,7 @@ struct MusicAPI {
         var unavailable: Set<LyricsProvider> = []
         var index = 0
         while index < providers.count {
+            if Task.isCancelled { break }
             let batch = Array(providers[index..<min(index + 4,
                                                      providers.count)])
             index += batch.count
@@ -343,7 +349,8 @@ struct MusicAPI {
         request.setValue("YTLite/0.4.0 (https://github.com/386612/yt-lite)",
                          forHTTPHeaderField: AppNetwork.userAgentHeader)
         do {
-            let (data, response) = try await AppNetwork.data(for: request)
+            let (data, response) = try await AppNetwork.data(
+                for: request, maxBytes: 4 * 1024 * 1024)
             guard let http = response as? HTTPURLResponse else {
                 Diag.record(Diag.lyrics,
                     "LRCLIB 応答不正")
@@ -670,31 +677,57 @@ struct MusicAPI {
             "next", body: ["videoId": videoID, "isAudioOnly": true])
         else { return nil }
         var browseID: String?
-        Self.walk(next) { dict in
-            if browseID == nil,
-               let id = dict["browseId"] as? String,
+        ITParse.walkUntil(next) { dict in
+            if let id = dict["browseId"] as? String,
                id.hasPrefix("MPLYt") {
                 browseID = id
             }
+            return browseID != nil
         }
-        guard let browseID,
+        guard let browseID, !Task.isCancelled,
               let json = try? await post(
                 "browse", body: ["browseId": browseID])
         else { return nil }
         var result: MusicLyrics?
-        Self.walk(json) { dict in
-            guard result == nil,
-                  let shelf = dict["musicDescriptionShelfRenderer"]
+        ITParse.walkUntil(json) { dict in
+            guard let shelf = dict["musicDescriptionShelfRenderer"]
                       as? [String: Any],
                   let body = Self.text(shelf["description"])
-            else { return }
+            else { return false }
             result = MusicLyrics(text: body,
                                  footer: Self.text(shelf["footer"]))
+            return true
         }
         return result
     }
 
-    func tracks(browseID: String) async -> [MusicItem] {
+    /// Music詳細（プレイリスト／アルバム）応答
+    /// キャッシュの世代。continuationページのキーは
+    /// トークンのみで対象を特定できないため、無効化
+    /// 時は世代を進めて全ページを孤児化する
+    private static let detailCacheLock = NSLock()
+    private static var detailCacheGeneration = 0
+
+    private static var currentDetailCacheGeneration: Int {
+        detailCacheLock.lock()
+        defer { detailCacheLock.unlock() }
+        return detailCacheGeneration
+    }
+
+    /// Music詳細キャッシュを無効化する（プレイリスト
+    /// 編集・いいね変更後など）。次回tracks()で
+    /// 取り直す
+    static func invalidateDetailCache() {
+        detailCacheLock.lock()
+        detailCacheGeneration += 1
+        detailCacheLock.unlock()
+        ResponseCache.shared.invalidate {
+            $0.hasPrefix("music|")
+        }
+    }
+
+    func tracks(browseID: String,
+                forceRefresh: Bool = false) async -> [MusicItem] {
         let isLiked = browseID == MusicCacheStore.likedBrowseID
         // いいねした曲はTVHTML5＋OAuth取得へ統一
         // 未ログイン
@@ -710,8 +743,10 @@ struct MusicAPI {
         do {
             json = try await post(
                 "browse", body: ["browseId": browseID],
-                cached: true)
+                cached: true, forceRefresh: forceRefresh)
         } catch {
+            if Task.isCancelled
+                || error is CancellationError { return [] }
             // 初回取得失敗も毎回記録し、古い成功が今回の
             // 結果に見えないようにする（IDは含めない）
             Settings.musicTracksDebug =
@@ -724,12 +759,14 @@ struct MusicAPI {
         // 切れるため、continuationを辿って全件取る
         let followed = await followTrackContinuation(
             firstJSON: json,
-            extract: { Self.trackItems(in: $0) }
+            extractPage: { Self.trackPage(in: $0) }
         ) { token in
             try? await self.post(
                 "browse", body: ["continuation": token],
-                cached: true)
+                cached: true, forceRefresh: forceRefresh)
         }
+        // キャンセル時は部分取得を全件のように返さない
+        if Task.isCancelled { return [] }
         Settings.musicTracksDebug =
             "route=WEB_REMIX pages=\(followed.pages)"
             + " items=\(followed.items.count)"
@@ -761,7 +798,7 @@ struct MusicAPI {
         return result
     }
 
-    private func tvLikedFetch(maxPages: Int = 20) async
+    private func tvLikedFetch(maxPages: Int = 100) async
         -> (items: [MusicItem], complete: Bool) {
         guard OAuth.isLoggedIn else {
             // 対象外（未ログイン）も毎回
@@ -777,11 +814,6 @@ struct MusicAPI {
                 let json = try await InnerTubeData()
                     .tvBrowse(browseID: browseID)
                 let firstPage = Self.tvLikedPage(in: json)
-                // renderer集計は0件の切り分け用だけに出す
-                let renderers = ITParse.rendererCounts(in: json)
-                    .prefix(5)
-                    .map { "\($0.key):\($0.value)" }
-                    .joined(separator: ",")
                 if !firstPage.items.isEmpty {
                     // 詳細・シャッフル・ショートカット再生が
                     // 初回ページ分だけにならないよう続きも取る。
@@ -789,11 +821,12 @@ struct MusicAPI {
                     // 使い、別棚の続きを辿らない
                     let followed = await followTrackContinuation(
                         firstJSON: json, maxPages: maxPages,
-                        extract: {
-                            Self.tvLikedPage(in: $0).items
-                        },
-                        continuation: {
-                            Self.tvLikedPage(in: $0).continuation
+                        firstPage: (firstPage.items,
+                                    firstPage.continuation),
+                        extractPage: {
+                            let page = Self.tvLikedPage(in: $0)
+                            return (page.items,
+                                    page.continuation)
                         }
                     ) { token in
                         try? await InnerTubeData().tvBrowse(
@@ -810,6 +843,12 @@ struct MusicAPI {
                         lines.joined(separator: "\n")
                     return (followed.items, followed.exhausted)
                 }
+                // renderer集計（全走査）は0件の
+                // 切り分け時だけ行う
+                let renderers = ITParse.rendererCounts(in: json)
+                    .prefix(5)
+                    .map { "\($0.key):\($0.value)" }
+                    .joined(separator: ",")
                 lines.append(
                     "\(browseID): items=0"
                     + " scope=\(firstPage.scope)"
@@ -824,6 +863,10 @@ struct MusicAPI {
                     return ([], true)
                 }
             } catch {
+                if Task.isCancelled
+                    || error is CancellationError {
+                    return ([], false)
+                }
                 lines.append(
                     "\(browseID): error="
                     + "\(Self.diagError(error))")
@@ -1267,19 +1310,20 @@ struct MusicAPI {
     }
 
     /// continuationを辿って曲一覧を統合する。初回応答を
-    /// 渡し、続きはfetchで取る。上限20ページ、ID重複は
+    /// 渡し、続きはfetchで取る。上限100ページ、ID重複は
     /// 除去。トークン繰り返し・新規0件・取得失敗で
     /// 打ち切り、取得済み分を返す。exhaustedは続きが
     /// 残っていない場合だけtrue（空判定に使う）。
-    /// continuationを渡した場合はその抽出だけを使い、
-    /// nilでも全体走査へ落とさない（TVいいねした曲で
-    /// 別棚の続きを辿らないため）
+    /// 1ページ分の項目と続きトークンはextractPageで
+    /// まとめて取り、同じページを2回解析しない。
+    /// firstPageを渡した場合は初回ページの再解析も省く
     private func followTrackContinuation(
         firstJSON: [String: Any],
-        maxPages: Int = 20,
-        extract: ([String: Any]) -> [MusicItem],
-        continuation:
-            (([String: Any]) -> String?)? = nil,
+        maxPages: Int = 100,
+        firstPage: (items: [MusicItem],
+                    continuation: String?)? = nil,
+        extractPage: ([String: Any])
+            -> (items: [MusicItem], continuation: String?),
         fetch: (String) async -> [String: Any]?
     ) async -> (items: [MusicItem], pages: Int,
                 exhausted: Bool) {
@@ -1294,59 +1338,47 @@ struct MusicAPI {
             }
             return added
         }
-        func nextToken(_ json: [String: Any]) -> String? {
-            if let continuation {
-                return continuation(json)
-            }
-            return Self.trackContinuation(in: json)
-        }
-        _ = merge(extract(firstJSON))
+        let first = firstPage ?? extractPage(firstJSON)
+        _ = merge(first.items)
         var pages = 1
-        var json = firstJSON
+        var token = first.continuation
         var seenTokens = Set<String>()
         while pages < maxPages {
-            guard let token = nextToken(json)
-            else { return (items, pages, true) }
-            guard seenTokens.insert(token).inserted else {
+            if Task.isCancelled {
                 return (items, pages, false)
             }
-            guard let next = await fetch(token) else {
+            guard let current = token
+            else { return (items, pages, true) }
+            guard seenTokens.insert(current).inserted else {
+                return (items, pages, false)
+            }
+            guard let next = await fetch(current) else {
                 return (items, pages, false)
             }
             pages += 1
-            json = next
-            if merge(extract(next)) == 0 {
+            let page = extractPage(next)
+            token = page.continuation
+            if merge(page.items) == 0 {
                 // 新規が無いページで止める（別棚のトークンを
                 // 辿った場合や形式不一致での無限取得防止）。
                 // 続きが残るかは分からないのでexhausted=false
                 return (items, pages, false)
             }
         }
-        return (items, pages, nextToken(json) == nil)
+        return (items, pages, token == nil)
     }
 
-    /// 曲一覧のcontinuationトークン。本体の棚がある応答
-    /// では棚の中のトークンだけを使い、おすすめ等の後続棚
-    /// の続きを辿らない。棚が無い形式（TV文脈・continuation
-    /// 応答）では応答全体から拾う
-    private static func trackContinuation(
-        in json: [String: Any]) -> String? {
-        if mainShelfContents(in: json) != nil {
-            return mainShelfContinuation(in: json)
-        }
-        return mainShelfContinuation(in: json)
-            ?? ITParse.feedVideos(in: json).continuation
-    }
-
-    /// 本体の棚（trackItemsが見る棚）の中にある
-    /// continuationトークン。おすすめ等の後続棚の続きを
-    /// プレイリスト本体の続きとして辿らない
-    private static func mainShelfContinuation(
-        in json: [String: Any]) -> String? {
+    /// 曲一覧1ページ分（項目＋続きトークン）を、本体の
+    /// 棚の特定を1回だけ行って取る。本体の棚がある応答
+    /// では棚の中のトークンだけを使い、おすすめ等の
+    /// 後続棚の続きを辿らない。棚が無い形式では応答
+    /// 全体から拾う
+    private static func trackPage(
+        in json: [String: Any])
+        -> (items: [MusicItem], continuation: String?) {
         func token(in node: Any?) -> String? {
             var found: String?
-            walk(node) { dict in
-                guard found == nil else { return }
+            ITParse.walkUntil(node) { dict in
                 if let item = dict["continuationItemRenderer"]
                     as? [String: Any],
                    let endpoint = item["continuationEndpoint"]
@@ -1356,26 +1388,16 @@ struct MusicAPI {
                    let value = command["token"] as? String {
                     found = value
                 }
+                return found != nil
             }
             return found
         }
         if let contents = mainShelfContents(in: json) {
-            return token(in: contents)
+            return (shelfItems(contents).filter {
+                        $0.videoID != nil
+                    },
+                    token(in: contents))
         }
-        return token(in: json)
-    }
-
-    private static func trackItems(
-        in json: [String: Any]) -> [MusicItem] {
-        // 応答全体を走査すると、プレイリスト本体の後ろに
-        // 付くおすすめ棚等の曲まで一覧に混ざる（知らない曲
-        // が表示される）。本体の棚の中だけを見る
-        if let contents = mainShelfContents(in: json) {
-            return shelfItems(contents).filter {
-                $0.videoID != nil
-            }
-        }
-        // 棚が見つからない形式では従来通り全体から拾う
         var items: [MusicItem] = []
         var seen = Set<String>()
         walk(json) { dict in
@@ -1385,7 +1407,14 @@ struct MusicAPI {
                 items.append(item)
             }
         }
-        return items
+        return (items,
+                token(in: json)
+                    ?? ITParse.feedContinuation(in: json))
+    }
+
+    private static func trackItems(
+        in json: [String: Any]) -> [MusicItem] {
+        trackPage(in: json).items
     }
 
     /// 本体の棚（プレイリスト／アルバム／いいねした曲等）
@@ -1517,7 +1546,8 @@ struct MusicAPI {
     /// （TVHTML5＋OAuth経路を使う）
     private func post(_ endpoint: String,
                       body: [String: Any],
-                      cached: Bool = false)
+                      cached: Bool = false,
+                      forceRefresh: Bool = false)
         async throws -> [String: Any] {
         guard cached else {
             return try await performPost(endpoint, body: body)
@@ -1531,19 +1561,39 @@ struct MusicAPI {
         let bodyData = (try? JSONSerialization.data(
             withJSONObject: body, options: [.sortedKeys]))
             ?? Data()
-        let key = "music|WEB_REMIX|\(endpoint)|"
-            + String(data: bodyData, encoding: .utf8)!
+        let key = "music|WEB_REMIX|\(endpoint)"
+            + "|gen=\(Self.currentDetailCacheGeneration)|"
+            + (String(data: bodyData, encoding: .utf8)
+                ?? bodyData.base64EncodedString())
         switch ResponseCache.shared.begin(
-            key, forceRefresh: false,
+            key, forceRefresh: forceRefresh,
             makeTask: { id in
                 Task<[String: Any], Error> {
                     do {
                         let json = try await performPost(
                             endpoint, body: body)
+                        // HTTP 200でもerror形状の応答は
+                        // キャッシュしない（次回取り直す）
+                        guard json["error"] == nil else {
+                            ResponseCache.shared.fail(key, id: id)
+                            return json
+                        }
+                        // 空判定は項目rendererの有無だけ
+                        // 早期終了走査で見る（全件解析を
+                        // ここでもう1回しない）
+                        var hasItems = false
+                        ITParse.walkUntil(json) { dict in
+                            hasItems = dict[
+                                "musicResponsiveListItemRenderer"]
+                                != nil
+                                || dict[
+                                    "musicTwoRowItemRenderer"]
+                                    != nil
+                            return hasItems
+                        }
                         ResponseCache.shared.finish(
                             key, id: id, json: json,
-                            ttl: Self.trackItems(in: json)
-                                .isEmpty ? 15 : 300)
+                            ttl: hasItems ? 300 : 15)
                         return json
                     } catch {
                         ResponseCache.shared.fail(key, id: id)
@@ -1555,8 +1605,12 @@ struct MusicAPI {
             return json
         case .join(let id, let task),
              .owner(let id, let task):
-            defer { ResponseCache.shared.leave(key, id: id) }
-            return try await task.value
+            // task.value直接待ちだと呼び出し元のキャンセルで
+            // 目覚めず、共有取得が完走するまで待ってしまう。
+            // InnerTubeData側と同じ待ち方で離脱する
+            // （最後の待ち手なら取得自体も止まる）
+            return try await InnerTubeData.awaitShared(
+                task, key: key, id: id)
         }
     }
 
@@ -1582,9 +1636,14 @@ struct MusicAPI {
         let response: URLResponse
         let json: [String: Any]?
         do {
+            try Task.checkCancellation()
             (_, response, json) = try await InnerTubeTransport
                 .sendJSON(request)
         } catch {
+            if error is CancellationError
+                || (error as? URLError)?.code == .cancelled {
+                throw CancellationError()
+            }
             throw InnerTubeData.APIError.network(error.localizedDescription)
         }
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -1602,27 +1661,17 @@ struct MusicAPI {
 
     // MARK: パース
 
+    /// 走査・テキスト平文化はITParseへ寄せる
+    /// （Music側の重複定義を残さない）。textは
+    /// accessibility/contentを含めない従来の
+    /// Music側の意味を保つ
     private static func walk(_ node: Any?,
                              _ visit: ([String: Any]) -> Void) {
-        if let dict = node as? [String: Any] {
-            visit(dict)
-            for value in dict.values { walk(value, visit) }
-        } else if let array = node as? [Any] {
-            for value in array { walk(value, visit) }
-        }
+        ITParse.walk(node, visit)
     }
 
     private static func text(_ node: Any?) -> String? {
-        if let s = node as? String { return s.isEmpty ? nil : s }
-        guard let dict = node as? [String: Any] else { return nil }
-        if let s = dict["simpleText"] as? String, !s.isEmpty { return s }
-        if let runs = dict["runs"] as? [Any] {
-            let joined = runs.compactMap {
-                ($0 as? [String: Any])?["text"] as? String
-            }.joined()
-            if !joined.isEmpty { return joined }
-        }
-        return nil
+        ITParse.text(node, includeFallbacks: false)
     }
 
     private static func thumbnailURL(in renderer: [String: Any]) -> URL? {
@@ -1631,18 +1680,26 @@ struct MusicAPI {
             guard found == nil,
                   let thumbnails = dict["thumbnails"] as? [Any]
             else { return }
-            // 最大のものを選ぶ
+            // 表示最大でも全画面アートワーク程度のため、
+            // 1080幅以下で最大のものを選ぶ（無ければ
+            // 最小のもの）。原寸級を一律に取らない
             var best: (width: Int, url: URL)?
+            var smallest: (width: Int, url: URL)?
             for entry in thumbnails {
                 guard let d = entry as? [String: Any],
                       let urlString = d["url"] as? String,
                       let url = URL(string: urlString) else { continue }
                 let width = d["width"] as? Int ?? 0
-                if best == nil || width > best!.width {
+                if width <= 1080,
+                   width >= (best?.width ?? -1) {
                     best = (width, url)
                 }
+                if smallest == nil
+                    || width < (smallest?.width ?? Int.max) {
+                    smallest = (width, url)
+                }
             }
-            found = best?.url
+            found = (best ?? smallest)?.url
         }
         return found
     }

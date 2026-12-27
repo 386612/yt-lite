@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// InnerTube共通transport。クライアント定義とPOST生成・
@@ -138,8 +139,18 @@ enum InnerTubeTransport {
         }
         var payload = body
         payload["context"] = context
-        request.httpBody = try? JSONSerialization.data(
-            withJSONObject: payload)
+        // 直列化できない値が混ざっても本文なしPOSTにしない。
+        // その場合はcontextだけの本文で送り、サーバー側の
+        // エラーとして表面化させる（無言の空POSTを避ける）
+        request.httpBody = (try? JSONSerialization.data(
+            withJSONObject: payload))
+            ?? (try? JSONSerialization.data(
+                withJSONObject: ["context": context]))
+            ?? Data("{}".utf8)
+        // 認証付き・個人向け応答がURLCacheへ残らないよう、
+        // InnerTube POSTはHTTPキャッシュを使わない
+        // （応答キャッシュはResponseCache側で管理する）
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         return request
     }
 
@@ -161,7 +172,12 @@ enum InnerTubeTransport {
                          json: [String: Any]?) {
         // オフラインモード中はAppNetwork.dataが送らず、
         // 圏外時と同じURLErrorで既存のオフライン対処に乗せる
-        let (data, response) = try await AppNetwork.data(for: request)
+        // 応答サイズ上限。異常に大きい応答でメモリを
+        // 圧迫しないよう、受信途中で打ち切る
+        // （通常のwatch応答は展開後1MB級、チャンネル
+        // トップでも数MB級のため24MBを上限にする）
+        let (data, response) = try await AppNetwork.data(
+            for: request, maxBytes: 24 * 1024 * 1024)
         let json = (try? JSONSerialization.jsonObject(
             with: data)) as? [String: Any]
         if RequestTicker.enabled, let url = request.url {
@@ -397,15 +413,63 @@ enum InnerTube {
         let priority: Int
         let sequence: Int
         let minInterval: TimeInterval
+        let continuation:
+            CheckedContinuation<Void, Error>
     }
     private static var playerGateWaiters: [PlayerGateWaiter] = []
     private static var playerGateSequence = 0
+    private static var playerGateTimer: Task<Void, Never>?
+    private static var playerGateTimerGeneration = 0
+
+    /// ゲート状態を評価する（gateLock保持中に呼ぶ）。
+    /// 先頭（優先度→先着順）の待ち手が送信可能なら
+    /// その継続を返し、まだなら送信可能時刻に起きる
+    /// タイマーを1つだけ仕掛ける。以前は全待ち手が
+    /// 20〜50ms間隔でポーリング起床していた
+    private static func evaluatePlayerGateLocked()
+        -> CheckedContinuation<Void, Error>? {
+        playerGateTimer?.cancel()
+        playerGateTimer = nil
+        playerGateTimerGeneration += 1
+        guard let head = playerGateWaiters.min(by: {
+            $0.priority != $1.priority
+                ? $0.priority > $1.priority
+                : $0.sequence < $1.sequence
+        }) else { return nil }
+        let earliest = lastPlayerRequestAt
+            .addingTimeInterval(head.minInterval)
+        let now = Date()
+        if now >= earliest {
+            playerGateWaiters.removeAll { $0.id == head.id }
+            lastPlayerRequestAt = now
+            return head.continuation
+        }
+        let generation = playerGateTimerGeneration
+        let delay = earliest.timeIntervalSince(now)
+        playerGateTimer = Task {
+            try? await Task.sleep(
+                nanoseconds: UInt64(
+                    max(delay, 0.001) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            gateLock.lock()
+            guard generation
+                    == playerGateTimerGeneration else {
+                gateLock.unlock()
+                return
+            }
+            let granted = evaluatePlayerGateLocked()
+            gateLock.unlock()
+            granted?.resume()
+        }
+        return nil
+    }
 
     /// 未来時刻の枠を先に予約する方式だと、先読みが予約した
     /// 枠の後ろへ後から来た対話再生が並んでしまう。待ち行列
     /// 方式にし、送信可能になった時点で優先度の高い待ち手
     /// （同優先度では先着）から送る。キャンセルされた待ち手は
-    /// 行列から外すため、送らなかった予約が後続を遅らせない
+    /// 行列から外すため、送らなかった予約が後続を遅らせない。
+    /// 起床は継続＋タイマー1つで、ポーリングはしない
     private static func waitForPlayerSlot(minInterval: TimeInterval) async throws {
         // 切替・先読み取消し後は枠を予約せず、後続候補も送らない
         try Task.checkCancellation()
@@ -413,46 +477,44 @@ enum InnerTube {
         let priority = minInterval <= 0.3 ? 2
             : (minInterval < 2.0 ? 1 : 0)
         let id = UUID()
-        gateLock.lock()
-        playerGateSequence += 1
-        let sequence = playerGateSequence
-        playerGateWaiters.append(PlayerGateWaiter(
-            id: id, priority: priority,
-            sequence: sequence,
-            minInterval: minInterval))
-        gateLock.unlock()
-        do {
-            while true {
-                try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation {
+                (continuation:
+                    CheckedContinuation<Void, Error>) in
                 gateLock.lock()
-                let now = Date()
-                let blockedByOther = playerGateWaiters.contains {
-                    $0.id != id
-                        && ($0.priority > priority
-                            || ($0.priority == priority
-                                && $0.sequence < sequence))
-                }
-                let earliest = lastPlayerRequestAt
-                    .addingTimeInterval(minInterval)
-                if !blockedByOther, now >= earliest {
-                    playerGateWaiters.removeAll { $0.id == id }
-                    lastPlayerRequestAt = now
+                if Task.isCancelled {
                     gateLock.unlock()
+                    continuation.resume(
+                        throwing: CancellationError())
                     return
                 }
+                playerGateSequence += 1
+                playerGateWaiters.append(PlayerGateWaiter(
+                    id: id, priority: priority,
+                    sequence: playerGateSequence,
+                    minInterval: minInterval,
+                    continuation: continuation))
+                let granted = evaluatePlayerGateLocked()
                 gateLock.unlock()
-                let wait = blockedByOther
-                    ? 0.02
-                    : min(max(earliest.timeIntervalSinceNow, 0.005),
-                          0.05)
-                try await Task.sleep(
-                    nanoseconds: UInt64(wait * 1_000_000_000))
+                granted?.resume()
             }
-        } catch {
+        } onCancel: {
             gateLock.lock()
-            playerGateWaiters.removeAll { $0.id == id }
+            var cancelled:
+                CheckedContinuation<Void, Error>?
+            if let index = playerGateWaiters.firstIndex(
+                where: { $0.id == id }) {
+                cancelled =
+                    playerGateWaiters.remove(at: index)
+                        .continuation
+            }
+            // 先頭が外れたら次の待ち手を評価し直す
+            let granted = cancelled == nil
+                ? nil : evaluatePlayerGateLocked()
             gateLock.unlock()
-            throw CancellationError()
+            cancelled?.resume(
+                throwing: CancellationError())
+            granted?.resume()
         }
     }
 
@@ -702,9 +764,23 @@ enum InnerTube {
            let firstClient = first.routeSource?.clientName,
            firstClient == "VISIONOS",
            let total = first.contentLength,
-           total > 1024 * 1024 {
+           total > 1024 * 1024,
+           // 良好と実測済みのvisitor（24時間以内）は
+           // 毎曲probeしない。割当が変わる可能性に備え
+           // 24時間で再実測する
+           !Self.isKnownGoodVisitor(
+               Settings.guestVisitorData)
+               || first.routeSource?.auth != .guest {
             var probeStatus = await Self.probeMediaTail(
                 candidate: first)
+            if probeStatus == 200 || probeStatus == 206,
+               first.routeSource?.auth == .guest {
+                Self.rememberGoodVisitor(
+                    Settings.guestVisitorData)
+            } else if probeStatus == 403,
+                      first.routeSource?.auth == .guest {
+                Self.forgetGoodVisitor()
+            }
             var rotations = 0
             let originalCandidates = resolution.candidates
             var attemptedFresh: Set<String> = []
@@ -738,6 +814,7 @@ enum InnerTube {
                     // 末尾まで取得できた個体だけを保存し、
                     // 以後の解決・データ取得でも使い続ける
                     Settings.guestVisitorData = fresh
+                    Self.rememberGoodVisitor(fresh)
                     break
                 }
                 if probeStatus != 403 {
@@ -1155,6 +1232,55 @@ enum InnerTube {
     /// ここは既存参照用の転送だけ残す
     private typealias Client = InnerTubeTransport.Profile
 
+    // MARK: - 合流Taskのキャンセル応答
+
+    /// 合流した共有Taskを待つ。呼び出し元がキャンセル
+    /// されたら共有Taskの完了を待たずcancelledValueで
+    /// 即座に戻る（共有Task自体は他の待ち手のために
+    /// 止めない）。以前はtask.value直接待ちで、
+    /// キャンセルしても取得完走まで目覚めなかった
+    private final class CoalescedBox<T> {
+        let lock = NSLock()
+        var continuation: CheckedContinuation<T, Never>?
+        var result: T?
+        func resume(with value: T) {
+            lock.lock()
+            if result != nil {
+                lock.unlock()
+                return
+            }
+            result = value
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: value)
+        }
+    }
+
+    private static func awaitCoalesced<T>(
+        _ task: Task<T, Never>,
+        cancelledValue: T) async -> T {
+        if Task.isCancelled { return cancelledValue }
+        let box = CoalescedBox<T>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation:
+                    CheckedContinuation<T, Never>) in
+                box.lock.lock()
+                if let result = box.result {
+                    box.lock.unlock()
+                    continuation.resume(returning: result)
+                    return
+                }
+                box.continuation = continuation
+                box.lock.unlock()
+                Task { box.resume(with: await task.value) }
+            }
+        } onCancel: {
+            box.resume(with: cancelledValue)
+        }
+    }
+
     // MARK: - visitorData（ゲスト専用）
 
     private static let visitorFetchLock = NSLock()
@@ -1185,8 +1311,9 @@ enum InnerTube {
         }
         if let inFlight = visitorFetchTask {
             visitorFetchLock.unlock()
-            let fetched = await inFlight.task.value
-            if fetched.isEmpty {
+            let fetched = await awaitCoalesced(
+                inFlight.task, cancelledValue: "")
+            if fetched.isEmpty, !Task.isCancelled {
                 Diag.record(
                     Diag.token,
                     "visitorData取得失敗: context=guest"
@@ -1195,21 +1322,26 @@ enum InnerTube {
             return fetched
         }
         let id = UUID()
+        // 後片付け（登録解除・失敗時刻）はTask自身が
+        // 行う。所有者がキャンセルで先に離れても、
+        // 失敗抑制が効かなくなることがない
         let task = Task<String, Never> {
-            await fetchVisitorData()
+            let fetched = await fetchVisitorData()
+            visitorFetchLock.lock()
+            if visitorFetchTask?.id == id {
+                visitorFetchTask = nil
+            }
+            if fetched.isEmpty {
+                visitorFetchFailedAt = Date()
+            }
+            visitorFetchLock.unlock()
+            return fetched
         }
         visitorFetchTask = (id, task)
         visitorFetchLock.unlock()
-        let fetched = await task.value
-        visitorFetchLock.lock()
-        if visitorFetchTask?.id == id {
-            visitorFetchTask = nil
-        }
-        if fetched.isEmpty {
-            visitorFetchFailedAt = Date()
-        }
-        visitorFetchLock.unlock()
-        if fetched.isEmpty {
+        let fetched = await awaitCoalesced(
+            task, cancelledValue: "")
+        if fetched.isEmpty, !Task.isCancelled {
             Diag.record(
                 Diag.token,
                 "visitorData取得失敗: context=guest"
@@ -1267,6 +1399,50 @@ enum InnerTube {
         return true
     }
 
+    // MARK: - AAC良好visitorの記憶
+
+    /// 末尾probeを通ったvisitorの指紋と時刻。同じ
+    /// visitorでは24時間probeを省略する（毎曲の
+    /// Rangeリクエストと再生開始遅延を避けるため）。
+    /// visitor自体は保存せず指紋だけ持つ
+    private static let goodVisitorKey =
+        "ytlite.aacGoodVisitorFingerprint"
+    private static let goodVisitorAtKey =
+        "ytlite.aacGoodVisitorAt"
+
+    private static func visitorFingerprint(
+        _ visitor: String) -> String {
+        SHA256.hash(data: Data(visitor.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func isKnownGoodVisitor(
+        _ visitor: String) -> Bool {
+        guard !visitor.isEmpty else { return false }
+        let defaults = UserDefaults.standard
+        let at = defaults.double(forKey: goodVisitorAtKey)
+        return Date().timeIntervalSince1970 - at
+                < 24 * 3600
+            && defaults.string(forKey: goodVisitorKey)
+                == visitorFingerprint(visitor)
+    }
+
+    private static func rememberGoodVisitor(
+        _ visitor: String) {
+        guard !visitor.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(visitorFingerprint(visitor),
+                     forKey: goodVisitorKey)
+        defaults.set(Date().timeIntervalSince1970,
+                     forKey: goodVisitorAtKey)
+    }
+
+    private static func forgetGoodVisitor() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: goodVisitorKey)
+        defaults.removeObject(forKey: goodVisitorAtKey)
+    }
+
     /// 候補URLの末尾1バイトを取得できるか実測する。
     /// visitor割当が駄目な個体では先頭約1MiBだけ出て
     /// 以降403になるため、末尾probeで全長取得可否が
@@ -1297,7 +1473,11 @@ enum InnerTube {
     static func makeCPN() -> String {
         let alphabet = Array(
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-        return String((0..<16).map { _ in alphabet.randomElement()! })
+        var generator = SystemRandomNumberGenerator()
+        return String((0..<16).map { _ in
+            alphabet[Int(generator.next()
+                % UInt64(alphabet.count))]
+        })
     }
 
     // MARK: - 視聴記録（サーバー履歴）
@@ -1612,22 +1792,28 @@ enum InnerTube {
         }
         if let entry = signatureTimestampTask {
             signatureTimestampLock.unlock()
-            return await entry.task.value ?? stale
+            return await awaitCoalesced(
+                entry.task, cancelledValue: nil) ?? stale
         }
-        let task = Task { await fetchSignatureTimestamp() }
         let taskID = UUID()
+        // 後片付けはTask自身が行う（所有者がキャンセルで
+        // 先に離れても失敗抑制が効くように）
+        let task = Task<Int?, Never> {
+            let fetched = await fetchSignatureTimestamp()
+            signatureTimestampLock.lock()
+            if signatureTimestampTask?.id == taskID {
+                signatureTimestampTask = nil
+            }
+            if fetched == nil {
+                signatureTimestampFailedAt = Date()
+            }
+            signatureTimestampLock.unlock()
+            return fetched
+        }
         signatureTimestampTask = (id: taskID, task: task)
         signatureTimestampLock.unlock()
-        let fetched = await task.value
-        signatureTimestampLock.lock()
-        if signatureTimestampTask?.id == taskID {
-            signatureTimestampTask = nil
-        }
-        if fetched == nil {
-            signatureTimestampFailedAt = Date()
-        }
-        signatureTimestampLock.unlock()
-        return fetched ?? stale
+        return await awaitCoalesced(
+            task, cancelledValue: nil) ?? stale
     }
 
     private static func fetchSignatureTimestamp()
@@ -1644,7 +1830,8 @@ enum InnerTube {
                          forHTTPHeaderField: "Accept-Language")
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
-        guard let (data, response) = try? await AppNetwork.data(for: request),
+        guard let (data, response) = try? await AppNetwork.data(
+                for: request, maxBytes: 8 * 1024 * 1024),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let html = String(data: data, encoding: .utf8)
         else { return nil }
@@ -2301,34 +2488,44 @@ enum InnerTube {
         let key = captionCacheKey(track: track)
         captionCacheLock.lock()
         if let cached = captionCache[key] {
+            // LRU: 使ったものを最近使用へ移す
+            // （FIFOだと頻繁に使う字幕が先に落ちる）
+            captionCacheOrder.removeAll { $0 == key }
+            captionCacheOrder.append(key)
             captionCacheLock.unlock()
             return cached
         }
         if let inFlight = captionInFlight[key] {
             captionCacheLock.unlock()
-            return await inFlight.value
+            return await awaitCoalesced(
+                inFlight, cancelledValue: [])
         }
         // 集約用タスクは呼び出し側のキャンセルで止めない
-        // （合流した側まで空にならないため）
-        let task = Task { await fetchCaptionCues(track: track) }
+        // （合流した側まで空にならないため）。後片付けと
+        // キャッシュ保存はTask自身が行う（所有者が
+        // キャンセルで先に離れても保存されるように）
+        let task = Task<[CaptionCue], Never> {
+            let cues = await fetchCaptionCues(track: track)
+            captionCacheLock.lock()
+            captionInFlight[key] = nil
+            if !cues.isEmpty {
+                captionCacheOrder.removeAll { $0 == key }
+                captionCacheOrder.append(key)
+                captionCache[key] = cues
+                // セッション内でも際限なく溜めない
+                while captionCacheOrder.count > 32 {
+                    let oldest =
+                        captionCacheOrder.removeFirst()
+                    captionCache[oldest] = nil
+                }
+            }
+            captionCacheLock.unlock()
+            return cues
+        }
         captionInFlight[key] = task
         captionCacheLock.unlock()
-        let cues = await task.value
-        captionCacheLock.lock()
-        captionInFlight[key] = nil
-        if !cues.isEmpty {
-            if captionCache[key] == nil {
-                captionCacheOrder.append(key)
-            }
-            captionCache[key] = cues
-            // セッション内でも際限なく溜めない（古い順に落とす）
-            while captionCacheOrder.count > 32 {
-                let oldest = captionCacheOrder.removeFirst()
-                captionCache[oldest] = nil
-            }
-        }
-        captionCacheLock.unlock()
-        return cues
+        return await awaitCoalesced(
+            task, cancelledValue: [])
     }
 
     /// timedtext（json3形式）を取得して字幕キューにする。
@@ -2358,7 +2555,8 @@ enum InnerTube {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await AppNetwork.data(for: request)
+            (data, response) = try await AppNetwork.data(
+                for: request, maxBytes: 8 * 1024 * 1024)
         } catch {
             // キャンセル（動画切替等）は取得失敗として
             // 記録せず、直前の実結果を残す

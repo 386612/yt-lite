@@ -1203,34 +1203,78 @@ struct OpenFromThumbnail: ViewModifier {
 private struct TabBarTitleHider: UIViewRepresentable {
     var enabled: Bool
 
+    /// 予約中の走査。更新のたびに全階層走査を3回分
+    /// 積まないよう、前回分を取り消してから予約する
+    final class Coordinator {
+        var pending: [DispatchWorkItem] = []
+
+        func cancelPending() {
+            pending.forEach { $0.cancel() }
+            pending = []
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.isUserInteractionEnabled = false
         view.backgroundColor = .clear
-        apply(from: view)
+        apply(from: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ view: UIView, context: Context) {
-        apply(from: view)
+        apply(from: view, coordinator: context.coordinator)
     }
 
-    private func apply(from view: UIView) {
+    static func dismantleUIView(_ view: UIView,
+                                coordinator: Coordinator) {
+        coordinator.cancelPending()
+    }
+
+    private func apply(from view: UIView,
+                       coordinator: Coordinator) {
+        coordinator.cancelPending()
         guard enabled else { return }
         // タブバーがまだ階層に入っていない／項目が作り直された
-        // 直後の場合があるため、少し置いてからも当てる
-        for delay in [0.0, 0.1, 0.5] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                guard let window = view.window,
-                      let tabBar = Self.findTabBar(in: window)
-                else { return }
-                for item in tabBar.items ?? [] {
-                    if item.title != nil {
-                        item.title = nil
-                    }
+        // 直後の場合があるため、見つからない・タイトルが
+        // 残っていた時だけ少し置いてもう一度当てる。
+        // 既に消えている通常時は走査1回で終わる
+        schedule(from: view, coordinator: coordinator,
+                 delay: 0, retry: true)
+    }
+
+    private func schedule(from view: UIView,
+                          coordinator: Coordinator,
+                          delay: TimeInterval, retry: Bool) {
+        let work = DispatchWorkItem { [weak view] in
+            guard let view else { return }
+            guard let window = view.window,
+                  let tabBar = Self.findTabBar(in: window)
+            else {
+                if retry {
+                    schedule(from: view,
+                             coordinator: coordinator,
+                             delay: 0.35, retry: false)
+                }
+                return
+            }
+            var hadTitle = false
+            for item in tabBar.items ?? [] {
+                if item.title != nil {
+                    item.title = nil
+                    hadTitle = true
                 }
             }
+            if retry, hadTitle {
+                schedule(from: view, coordinator: coordinator,
+                         delay: 0.35, retry: false)
+            }
         }
+        coordinator.pending.append(work)
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay, execute: work)
     }
 
     private static func findTabBar(in view: UIView) -> UITabBar? {

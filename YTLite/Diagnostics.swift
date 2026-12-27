@@ -114,6 +114,8 @@ enum Diag {
     /// 場合だけ、直近の記録が残らない
     private static var pending: [String: String] = [:]
     private static var flushWork: DispatchWorkItem?
+    /// clear後に古い書き出しが書き戻らないための世代
+    private static var flushGeneration = 0
     /// UserDefaultsへの書き出し自体を直列化する。
     /// recordLockとは分ける（書き出し中の変更通知が
     /// SwiftUI側のロック待ちになっても、record側が
@@ -348,6 +350,7 @@ enum Diag {
 /// トークン値は含めない。最大300件
 enum RequestHistory {
     private static let key = "ytlite.requestHistory.lines"
+    private static let pollingKey = "ytlite.requestHistory.polling"
     private static let lock = NSLock()
     private static let formatter: DateFormatter = {
         let f = DateFormatter()
@@ -356,18 +359,87 @@ enum RequestHistory {
         return f
     }()
 
+    /// メモリ上の履歴。リクエストのたびにUserDefaultsの
+    /// 全履歴（最大300行）を読み書きしないよう、初回だけ
+    /// 読み込み、書き出しは2秒にまとめる。表示・コピーは
+    /// メモリ側を見るため最新が返る。書き出し前にアプリが
+    /// 終了した場合だけ直近分が残らない
+    private static var cachedLines: [String]?
+    private static var cachedPolling: Int?
+    private static var flushWork: DispatchWorkItem?
+
     static var enabled: Bool {
         UserDefaults.standard.bool(
             forKey: Settings.requestHistoryEnabledKey)
     }
 
+    /// lock保持下で初回読み込みする
+    private static func loadLocked() {
+        if cachedLines == nil {
+            cachedLines = UserDefaults.standard
+                .stringArray(forKey: key) ?? []
+        }
+        if cachedPolling == nil {
+            cachedPolling = UserDefaults.standard
+                .integer(forKey: pollingKey)
+        }
+    }
+
+    /// lock保持下で書き出しを予約する（連続記録をまとめる）
+    private static func scheduleFlushLocked() {
+        guard flushWork == nil else { return }
+        let generation = flushGeneration
+        let work = DispatchWorkItem { flush(generation: generation) }
+        flushWork = work
+        DispatchQueue.main
+            .asyncAfter(deadline: .now() + 2, execute: work)
+    }
+
+    private static func flush(generation: Int) {
+        lock.lock()
+        flushWork = nil
+        guard generation == flushGeneration else {
+            lock.unlock()
+            return
+        }
+        let lines = cachedLines
+        let polling = cachedPolling
+        lock.unlock()
+        if let lines {
+            UserDefaults.standard.set(lines, forKey: key)
+        }
+        if let polling {
+            UserDefaults.standard.set(polling, forKey: pollingKey)
+        }
+    }
+
+    /// 現在の履歴とポーリング件数（通信ページの表示用。
+    /// UserDefaultsを直接読むと未書き出し分が欠ける）
+    static func snapshot() -> (lines: [String], polling: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        loadLocked()
+        return (cachedLines ?? [], cachedPolling ?? 0)
+    }
+
+    /// 履歴を消す。メモリ側も消し、予約中の書き出しが
+    /// 消去後に書き戻らないようにする
+    static func clear() {
+        lock.lock()
+        flushWork?.cancel()
+        flushWork = nil
+        flushGeneration += 1
+        cachedLines = []
+        cachedPolling = 0
+        lock.unlock()
+        UserDefaults.standard.removeObject(forKey: key)
+        UserDefaults.standard.removeObject(forKey: pollingKey)
+    }
+
     /// 履歴だけのテキスト（通信ページのコピー／
     /// エクスポート用。診断全部とは分ける）
     static func text() -> String {
-        let history = UserDefaults.standard
-            .stringArray(forKey: key) ?? []
-        let polling = UserDefaults.standard.integer(
-            forKey: "ytlite.requestHistory.polling")
+        let (history, polling) = snapshot()
         var lines = ["[リクエスト履歴 \(history.count)件"
             + "・ポーリング\(polling)件]"]
         lines.append(contentsOf: history)
@@ -380,34 +452,30 @@ enum RequestHistory {
         let endpoint = url.path
             .replacingOccurrences(of: "/youtubei/v1/",
                                   with: "")
+        lock.lock()
+        defer { lock.unlock() }
+        loadLocked()
         // ライブチャットポーリングは行に残さず件数だけ
         if endpoint.hasPrefix("live_chat/") {
-            lock.lock()
-            let count = UserDefaults.standard.integer(
-                forKey: "ytlite.requestHistory.polling") + 1
-            UserDefaults.standard.set(
-                count,
-                forKey: "ytlite.requestHistory.polling")
-            lock.unlock()
+            cachedPolling = (cachedPolling ?? 0) + 1
+            scheduleFlushLocked()
             return
         }
         let auth = request.value(
             forHTTPHeaderField: "Authorization") != nil
-        lock.lock()
         let time = formatter.string(from: Date())
         var line = "\(time) \(url.host ?? "?")/\(endpoint)"
             + " http=\(http) auth=\(auth ? "yes" : "no")"
         if let playability {
             line += " playability=\(playability)"
         }
-        var lines = UserDefaults.standard
-            .stringArray(forKey: key) ?? []
+        var lines = cachedLines ?? []
         lines.append(line)
         if lines.count > 300 {
             lines.removeFirst(lines.count - 300)
         }
-        UserDefaults.standard.set(lines, forKey: key)
-        lock.unlock()
+        cachedLines = lines
+        scheduleFlushLocked()
     }
 }
 

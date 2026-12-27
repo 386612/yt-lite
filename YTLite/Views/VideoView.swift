@@ -184,6 +184,10 @@ struct VideoView: View {
     @State private var isSubscribed = false
     @State private var subscribeTouched = false
     @State private var likeState = 0 // 0=なし 1=いいね 2=低評価
+    /// いいね／低評価を自分で操作したか。詳細取得の完了が
+    /// 操作後の表示を古い応答で上書きしないための照合用
+    /// （登録側のsubscribeTouchedと同じ役割）
+    @State private var likeTouched = false
     @State private var actionBusy = false
     @State private var alertMessage: String?
 
@@ -483,7 +487,10 @@ struct VideoView: View {
             // チャットトークンもここで戻る）
             if detail == nil,
                let snapshot = session.detailSnapshot,
-               snapshot.videoID == video.id {
+               snapshot.videoID == video.id,
+               // 古い保持分（いいね・登録・チャットトークン等が
+               // 変わっている可能性）は復元せず取り直す
+               Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
                 detail = snapshot.detail
                 channel = snapshot.channel
                 comments = snapshot.comments
@@ -491,8 +498,14 @@ struct VideoView: View {
                     upNext = snapshot.upNext
                 }
                 commentsNextToken = snapshot.commentsNextToken
-                isSubscribed = snapshot.isSubscribed
-                likeState = snapshot.likeState
+                // 自分で操作済みの分は保持分で上書きしない
+                // （詳細取得完了時の照合と揃える）
+                if !subscribeTouched {
+                    isSubscribed = snapshot.isSubscribed
+                }
+                if !likeTouched {
+                    likeState = snapshot.likeState
+                }
                 timedToken = snapshot.timedToken
                 commentsToken = snapshot.commentsToken
                 commentsSortTokens = snapshot.commentsSortTokens
@@ -544,14 +557,26 @@ struct VideoView: View {
             }
         }
         .onReceive(session.player.$ended) { ended in
-            // 自動再生：終了後少し待って次の動画へ（公式方式）
+            // 自動再生：終了後少し待って次の動画へ（公式方式）。
+            // 動画ページが全面表示中の時だけ始める
             guard ended, Settings.autoplayNext,
                   session.player.currentVideoID == video.id,
+                  session.presentedVideo?.id == video.id,
+                  !session.isMinimizing,
                   let next = upNext.first else { return }
             Task {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
+                // 待機中に閉じる／最小化する／別の動画へ
+                // 移った場合は開かない。このTaskはビューが
+                // 消えてもキャンセルされないため、表示状態を
+                // ここで再確認する（最小化遷移中は
+                // presentedVideoが残るのでisMinimizingも見る）
                 guard session.player.ended,
                       session.player.currentVideoID == video.id,
+                      session.currentVideo?.id == video.id,
+                      session.presentedVideo?.id == video.id,
+                      !session.isMinimizing,
+                      !session.isMusicTrack,
                       Settings.autoplayNext else { return }
                 session.open(next)
             }
@@ -1267,6 +1292,9 @@ struct VideoView: View {
     private func toggleLike(_ target: Int) async {
         guard requireLogin(), !actionBusy else { return }
         actionBusy = true
+        // 送信前から立てる。送信中に詳細取得が完了しても
+        // 古い応答で操作結果を上書きさせない
+        likeTouched = true
         let newState = (likeState == target) ? 0 : target
         let action: InnerTubeData.RateAction =
             newState == 0 ? .remove : (newState == 1 ? .like : .dislike)
@@ -1376,7 +1404,11 @@ struct VideoView: View {
         if session.player.currentVideoID == video.id {
             session.player.chapters = Chapter.parse(from: description)
         }
-        isSubscribed = page.isSubscribed
+        // 自分で登録／解除した後は、取得開始時点の古い応答で
+        // 上書きしない（下の二次確認も同じ照合を持つ）
+        if !subscribeTouched {
+            isSubscribed = page.isSubscribed
+        }
         // 動画ページ応答の登録状態は、取得経路や
         // 応答形状によって登録済みでも false になることがある。
         // 登録チャンネル一覧に含まれていれば登録済みとして上書きする
@@ -1394,7 +1426,9 @@ struct VideoView: View {
                 }
             }
         }
-        likeState = page.likeState
+        if !likeTouched {
+            likeState = page.likeState
+        }
         commentsToken = page.commentsContinuation
         commentsSortTokens = page.commentsSortTokens
         timedToken = page.commentsTimedContinuation
@@ -1543,8 +1577,12 @@ struct LinkedTextView: View {
         [String: AttributedString] = [:]
     private static let urlRegex = try? NSRegularExpression(
         pattern: "https?://[^\\s]+|www\\.[^\\s]+")
+    // 秒は00〜59、時:分:秒の分も00〜59。分:秒の分は
+    // 90:00のような表記があるため2桁まで許す。数字や
+    // コロンに隣接する並び（比率・版数等）は拾わない
     private static let timeRegex = try? NSRegularExpression(
-        pattern: "(?<![0-9:])(?:[0-9]{1,2}:)?[0-9]{1,2}:[0-5][0-9](?![0-9:])")
+        pattern: "(?<![0-9:])(?:[0-9]{1,3}:[0-5][0-9]"
+            + "|[0-9]{1,2}):[0-5][0-9](?![0-9:])")
 
     /// 本文にタイムスタンプ（0:12 / 1:23:45等）が含まれるか。
     /// 秒は2桁必須のため16:9等の比率は拾わない。URL内の
@@ -3247,7 +3285,8 @@ struct CommentRowView: View {
             Task {
                 _ = await CommentTranslator.translate(
                     id: comment.id, text: comment.text,
-                    targetLanguage: translationLanguage)
+                    targetLanguage: translationLanguage,
+                    isPretranslate: true)
             }
         }
     }
@@ -3282,8 +3321,10 @@ struct CommentRowView: View {
         if let fetched = try? await api.commentsPage(continuation: token) {
             let known = Set(replies.map(\.id))
             replies += fetched.comments.filter { !known.contains($0.id) }
+            // 無制限に溜めない（表示・メモリ負荷の上限）
             repliesNextToken = (fetched.continuation == token
-                                || fetched.comments.isEmpty)
+                                || fetched.comments.isEmpty
+                                || replies.count >= 500)
                 ? nil : fetched.continuation
         }
         loadingReplies = false
@@ -3319,6 +3360,15 @@ enum CommentTranslator {
     private static var foreignCache: [String: Bool] = [:]
     private static var translationCache: [String: String] = [:]
     private static var inFlight: [String: Task<String?, Never>] = [:]
+    /// 翻訳失敗の記録（負キャッシュ）。事前翻訳は行が
+    /// 出るたびに失敗を再試行しないよう、しばらく空ける。
+    /// 手動の「翻訳」押下は対象外で即再試行できる
+    private static var failureCache: [String: Date] = [:]
+    private static let failureRetryInterval: TimeInterval = 300
+    /// 事前翻訳の同時実行上限。表示された行を全件一斉に
+    /// 先読みせず、溢れた分は手動押下時に取る
+    private static var pretranslateInFlight = 0
+    private static let pretranslateLimit = 3
 
     /// 未知の言語コードは日本語に落とす
     private static func normalized(_ targetLanguage: String) -> String {
@@ -3387,13 +3437,26 @@ enum CommentTranslator {
         return !hasKana
     }
 
-    /// 選択言語への訳を返す。失敗時はnil
+    /// 選択言語への訳を返す。失敗時はnil。
+    /// isPretranslate時は失敗直後の再試行と同時実行数を
+    /// 抑える（溢れた分・失敗分は手動押下で取り直せる）
     static func translate(id: String, text: String,
-                          targetLanguage: String) async -> String? {
+                          targetLanguage: String,
+                          isPretranslate: Bool = false) async -> String? {
         let target = normalized(targetLanguage)
         let key = "\(target)|\(id)"
         if let cached = translationCache[key] { return cached }
         if let running = inFlight[key] { return await running.value }
+        if isPretranslate {
+            if let failedAt = failureCache[key],
+               Date().timeIntervalSince(failedAt)
+                   < failureRetryInterval {
+                return nil
+            }
+            guard pretranslateInFlight < pretranslateLimit
+            else { return nil }
+            pretranslateInFlight += 1
+        }
         let task = Task<String?, Never> {
             await fetchTranslation(id: id, text: text,
                                    target: target, key: key)
@@ -3401,6 +3464,13 @@ enum CommentTranslator {
         inFlight[key] = task
         let result = await task.value
         inFlight[key] = nil
+        if isPretranslate { pretranslateInFlight -= 1 }
+        if result == nil {
+            if failureCache.count > 500 { failureCache.removeAll() }
+            failureCache[key] = Date()
+        } else {
+            failureCache[key] = nil
+        }
         return result
     }
 
@@ -3675,6 +3745,7 @@ struct CommentsSheetView: View {
                                 .foregroundColor(YTColor.primaryText)
                                 .frame(width: 32, height: 32)
                                 .contentShape(Rectangle())
+                                .accessibilityLabel(L("閉じる"))
                         }
                     }
                 }
@@ -4049,7 +4120,9 @@ struct CommentsSheetView: View {
             let added = fetched.comments.filter { !known.contains($0.id) }
             extraComments += added
             refreshDisplayedCache()
-            nextToken = (fetched.continuation == token || added.isEmpty)
+            // 無制限に溜めない（表示・メモリ負荷の上限）
+            nextToken = (fetched.continuation == token || added.isEmpty
+                         || known.count + added.count >= 1000)
                 ? nil : fetched.continuation
         } else {
             loadMoreFailed = true
@@ -4113,6 +4186,7 @@ struct CommentsSheetView: View {
     }
 
     private func post() async {
+        let sentDraft = draft
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         posting = true
@@ -4132,7 +4206,8 @@ struct CommentsSheetView: View {
                 return
             }
             if await api.postReply(params: params, text: text) {
-                draft = ""
+                // 投稿中に書き足した分は消さない
+                if draft == sentDraft { draft = "" }
                 self.replyTarget = nil
                 replySent = true
             } else {
@@ -4155,7 +4230,7 @@ struct CommentsSheetView: View {
         if await api.postComment(params: params, text: text) {
             postedTexts.insert(text, at: 0)
             refreshDisplayedCache()
-            draft = ""
+            if draft == sentDraft { draft = "" }
         } else {
             postError = L("投稿に失敗しました。ログイン状態を確認してください。")
         }
@@ -4283,7 +4358,13 @@ final class EmojiImageStore: ObservableObject {
 
     private init() {}
 
-    /// segmentsに関係する絵文字の変更だけ流す
+    /// segmentsに関係する絵文字の変更だけ流す。
+    /// Subjectは絵文字キー（画像URL／カスタム絵文字の
+    /// ショートカット／既知ショートカット）だけに作る。
+    /// 通常テキスト断片ごとに作ると、チャットの全行分の
+    /// 文字列が辞書に際限なく溜まるため。通常文中に
+    /// 埋まった未知の :表記: は対象にしない（対応を
+    /// 覚えた後の再描画で画像化される）
     func changes(for segments: [EmojiTextSegment])
         -> AnyPublisher<Void, Never> {
         var keys = Set<String>()
@@ -4291,8 +4372,11 @@ final class EmojiImageStore: ObservableObject {
             if let url = segment.emojiURL {
                 keys.insert("url:" + url.absoluteString)
             }
-            keys.insert("text:" + segment.text)
-            // 連結ショートカット中の各表記も対象にする
+            // 連結ショートカット中の各表記も対象にする。
+            // ただしSubjectを作るのは、カスタム絵文字断片・
+            // 画像URL付き断片の表記と、既に対応を覚えて
+            // いる表記だけ（通常文中の任意の :文字列: や
+            // 通常テキスト断片そのものでは増やさない）
             var rest = Substring(segment.text)
             while let open = rest.firstIndex(of: ":") {
                 let afterOpen = rest.index(after: open)
@@ -4300,7 +4384,10 @@ final class EmojiImageStore: ObservableObject {
                       let close = rest[afterOpen...]
                           .firstIndex(of: ":") else { break }
                 let token = String(rest[open...close])
-                if token.count > 2 {
+                if token.count > 2,
+                   segment.isCustomEmoji
+                       || segment.emojiURL != nil
+                       || shortcutURLs[token] != nil {
                     keys.insert("text:" + token)
                 }
                 rest = rest[afterOpen...]
@@ -4852,6 +4939,7 @@ struct LiveChatView: View {
                             .foregroundColor(YTColor.primaryText)
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
+                            .accessibilityLabel(L("再読み込み"))
                     }
                 }
                 Menu {
@@ -4905,6 +4993,7 @@ struct LiveChatView: View {
                             .foregroundColor(YTColor.primaryText)
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
+                            .accessibilityLabel(L("その他"))
                     }
                 if let onHide {
                     Button {
@@ -4915,6 +5004,7 @@ struct LiveChatView: View {
                             .foregroundColor(YTColor.primaryText)
                             .frame(width: 36, height: 36)
                             .contentShape(Rectangle())
+                            .accessibilityLabel(L("閉じる"))
                     }
                 }
                 }
@@ -4930,13 +5020,30 @@ struct LiveChatView: View {
                     && superChatSeenAt[message.id] == nil {
                     superChatSeenAt[message.id] = Date()
                 }
+                // 滞在表示が終わった分・一覧から消えた分を
+                // 溜め続けない（長時間配信での無期限成長防止）
+                if superChatSeenAt.count > 100 {
+                    let currentIDs = Set(newMessages.map(\.id))
+                    let cutoff = Date()
+                        .addingTimeInterval(-3600)
+                    superChatSeenAt = superChatSeenAt.filter {
+                        currentIDs.contains($0.key)
+                            && $0.value > cutoff
+                    }
+                }
             }
     }
 
     /// スパチャ上部滞在（同上）
     @ViewBuilder
     private var superChatTicker: some View {
-            // スパチャは指定時間だけ上部に残す
+            // スパチャが無い間はTimelineView自体を置かず、
+            // 0.5秒ごとの起床・全件filterを止める。
+            // 滞在中の分がある時だけ指定時間残す
+            if messages.contains(where: {
+                $0.superChat?.tickerDurationSec != nil
+                    && superChatSeenAt[$0.id] != nil
+            }) {
             TimelineView(.periodic(from: .now, by: 0.5)) { context in
                 let active = messages.filter { message in
                     guard let paid = message.superChat,
@@ -5009,6 +5116,7 @@ struct LiveChatView: View {
                     Divider().background(YTColor.divider)
                 }
             }
+            }
     }
 
     private var pinnedID: String? {
@@ -5046,6 +5154,7 @@ struct LiveChatView: View {
                             .foregroundColor(.gray)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
+                            .accessibilityLabel(L("閉じる"))
                     }
                 }
                 .padding(.horizontal, 12)
@@ -5337,6 +5446,7 @@ struct LiveChatView: View {
     }
 
     private func sendChat() {
+        let sentDraft = draft
         let text = draft.trimmingCharacters(
             in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
@@ -5352,7 +5462,7 @@ struct LiveChatView: View {
             if let sendParams,
                await api.postLiveChat(params: sendParams,
                                       text: text) {
-                draft = ""
+                if draft == sentDraft { draft = "" }
             } else {
                 sendError = L("投稿に失敗しました。ログイン状態を確認してください。")
             }
@@ -5654,7 +5764,11 @@ struct LiveChatView: View {
         // 上位モードで空のままなら全件モードへ自動切替
         var waited = 0
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // 自動切替の判定は最初の3秒だけ。以後は購読を
+            // 保つだけなので長く眠る（1秒起床を続けない）
+            try? await Task.sleep(
+                nanoseconds: waited < 3
+                    ? 1_000_000_000 : 60_000_000_000)
             waited += 1
             if waited == 3, messages.isEmpty,
                showingTop ?? startsWithTop ?? true,

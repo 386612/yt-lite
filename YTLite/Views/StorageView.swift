@@ -250,6 +250,7 @@ enum StorageScanner {
 
     static func clearCacheFolder() async -> [String] {
         URLCache.shared.removeAllCachedResponses()
+        AppNetwork.clearURLCache()
         return await Task.detached(priority: .utility) {
             StorageScanner.clearContents(
                 of: StorageScanner.cachesURL,
@@ -261,6 +262,7 @@ enum StorageScanner {
 
     static func clearCacheEntry(_ name: String) async -> [String] {
         URLCache.shared.removeAllCachedResponses()
+        AppNetwork.clearURLCache()
         return await Task.detached(priority: .utility) {
             // システム管理項目は消せないため対象外
             // （一覧にも出していない）
@@ -882,6 +884,7 @@ struct StorageManagementView: View {
             AvatarStore.shared.clearAll()
             DeArrowStore.shared.clearAll()
             URLCache.shared.removeAllCachedResponses()
+            AppNetwork.clearURLCache()
             // 永続記録が消えたか直後に照合する
             // （遅延永続化が後から書き戻す分と区別するため）
             let remainingKeys = [

@@ -60,7 +60,24 @@ enum MusicShortcutCommand: Equatable {
 final class MusicShortcutCenter: ObservableObject {
     static let shared = MusicShortcutCenter()
 
-    @Published private(set) var pending: MusicShortcutCommand?
+    private var pendingCommand: MusicShortcutCommand?
+    private var pendingAt: Date?
+    /// 未消費のコマンド。30秒を過ぎた分は期限切れとして
+    /// 無いものにする（コールド起動で画面が生成されず
+    /// 残ったコマンドが、後でアプリを開いた時に突然
+    /// 再生を始めるのを防ぐ）。画面側の反応はcounterの
+    /// 変化で受けるため、こちらは@Publishedにしない
+    var pending: MusicShortcutCommand? {
+        guard let pendingCommand, let pendingAt else { return nil }
+        if Date().timeIntervalSince(pendingAt) > 30 {
+            self.pendingCommand = nil
+            self.pendingAt = nil
+            Diag.record(Diag.shortcut,
+                        "コマンド期限切れ（30秒）で破棄")
+            return nil
+        }
+        return pendingCommand
+    }
     /// pendingが差し替わるたびに増える信号
     /// （同じコマンドの連続実行でも画面側が反応できるように）
     @Published private(set) var counter = 0
@@ -72,13 +89,31 @@ final class MusicShortcutCenter: ObservableObject {
     private init() {}
 
     func enqueue(_ command: MusicShortcutCommand) {
-        pending = command
+        pendingCommand = command
+        pendingAt = Date()
         counter += 1
+        // 期限が来たら残さず消す（誰も取りに来ない場合も
+        // 古いコマンドを保持し続けない）。途中で新しい
+        // コマンドに差し替わっていたらそちらは消さない
+        let enqueuedCounter = counter
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard let self, self.counter == enqueuedCounter,
+                  self.pendingCommand != nil else { return }
+            self.pendingCommand = nil
+            self.pendingAt = nil
+            Diag.record(Diag.shortcut,
+                        "コマンド期限切れ（30秒）で破棄")
+        }
     }
 
-    /// 未消費のコマンドを取り出す（取り出したら消える）
+    /// 未消費のコマンドを取り出す（取り出したら消える）。
+    /// 期限切れの分は取り出せない
     func consume() -> MusicShortcutCommand? {
-        defer { pending = nil }
+        defer {
+            pendingCommand = nil
+            pendingAt = nil
+        }
         return pending
     }
 
@@ -171,8 +206,33 @@ struct MusicPlaylistEntity: AppEntity {
 struct MusicPlaylistQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws
         -> [MusicPlaylistEntity] {
+        let usedSaved = Settings.isLoggedIn
+            && Self.savedPlaylists() != nil
         var entities = await allPlaylists()
             .filter { identifiers.contains($0.id) }
+        // 保存済み一覧で解決できないIDがある場合だけ
+        // その場で取り直す（保存後に作られたプレイリストを
+        // 指すショートカットが、TTL切れまで解決できない
+        // 状態にしない）。通常の解決では通信しない
+        let specialIDs = [MusicPlaylistEntity.offlineID,
+                          MusicPlaylistEntity.likedID]
+        if usedSaved,
+           identifiers.contains(where: { id in
+               !specialIDs.contains(id)
+                   && !entities.contains { $0.id == id }
+           }),
+           let fetched = await Self.fetchAndSavePlaylists() {
+            entities += fetched
+                .filter { identifiers.contains($0.id) }
+                .map {
+                    MusicPlaylistEntity(
+                        id: $0.id, title: $0.title,
+                        countText: $0.videoCountText)
+                }
+                .filter { entity in
+                    !entities.contains { $0.id == entity.id }
+                }
+        }
         // 保存済みショートカットが「オフライン」を指している
         // 場合は、キャッシュが空でも解決できるようにする
         // （実行時は曲が無ければMusicView側で案内を出す）
@@ -216,11 +276,19 @@ struct MusicPlaylistQuery: EntityStringQuery {
         await allPlaylists()
     }
 
-    /// 自分のプレイリスト一覧（ライブラリと同じ取得経路。
-    /// ログインしていないと空になる）。キャッシュ済み曲が
+    /// 自分のプレイリスト一覧。キャッシュ済み曲が
     /// 1曲でもあれば、先頭に自動プレイリスト「オフライン」
     /// を出し（ログイン不要）、ログイン時はその次に
-    /// 「いいねした曲」を出す
+    /// 「いいねした曲」を出す。
+    ///
+    /// 解決のたびにネットワーク取得（browse×2＋guide）へ
+    /// 行かないよう、保存済み一覧（MusicViewと共通の
+    /// UserDefaults）が同じアカウントの分ならそれを即返し、
+    /// 6時間以上古い時だけ裏で取り直して保存し直す。
+    /// 保存済みが無い／別アカウントの分しか無い時は
+    /// 従来通りその場で取得する（初回・切替直後）。
+    /// 未ログイン時はmyPlaylistsがリンク追加分だけを
+    /// ローカルで返すため、そのまま呼ぶ
     private func allPlaylists() async -> [MusicPlaylistEntity] {
         let cachedCount = await MainActor.run {
             MusicCacheStore.shared.items.count
@@ -240,31 +308,118 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 id: MusicPlaylistEntity.likedID,
                 title: "いいねした曲", countText: nil))
         }
-        let fetched = await InnerTubeData().myPlaylists()
-        if fetched == nil {
-            Diag.record(
-                Diag.shortcut,
-                "プレイリスト一覧取得失敗"
-                    + "（オフライン／いいねした曲のみ候補"
-                    + " cached=\(cachedCount)"
-                    + " loggedIn=\(Settings.isLoggedIn)）")
+        let playlists: [PlaylistItem]
+        if Settings.isLoggedIn,
+           let saved = Self.savedPlaylists() {
+            playlists = saved
+            if Self.savedPlaylistsStale {
+                Self.refreshSavedPlaylistsInBackground()
+            }
+        } else {
+            playlists = await Self.fetchAndSavePlaylists()
+                ?? Self.savedPlaylists() ?? []
+            if playlists.isEmpty {
+                Diag.record(
+                    Diag.shortcut,
+                    "プレイリスト一覧取得失敗"
+                        + "（オフライン／いいねした曲のみ候補"
+                        + " cached=\(cachedCount)"
+                        + " loggedIn=\(Settings.isLoggedIn)）")
+            }
         }
-        // 取得失敗時は保存済み一覧を使う
-        // （オフラインでも候補に出る）
-        let saved: [PlaylistItem] = {
-            guard let data = UserDefaults.standard.data(
-                forKey: "ytlite.musicMyPlaylists"),
-                  let decoded = try? JSONDecoder().decode(
-                      [PlaylistItem].self, from: data)
-            else { return [] }
-            return decoded
-        }()
-        let playlists = fetched ?? saved
         entities += playlists.map {
             MusicPlaylistEntity(id: $0.id, title: $0.title,
                                 countText: $0.videoCountText)
         }
         return entities
+    }
+
+    // MARK: 保存済み一覧（TTL付き）
+
+    private static let savedKey = "ytlite.musicMyPlaylists"
+    private static let savedAtKey =
+        "ytlite.musicMyPlaylistsSavedAt"
+    private static let savedScopeKey =
+        "ytlite.musicMyPlaylistsSavedScope"
+    /// 保存済み一覧をそのまま使う期間。これを過ぎたら
+    /// 裏で取り直す（候補表示自体は待たせない）
+    private static let savedTTL: TimeInterval = 6 * 3600
+
+    /// 同じアカウントで保存された一覧だけ返す。
+    /// MusicView側の保存にはアカウント識別子が無いため、
+    /// 識別子はこちらの取得時に書き、切替後は一致せず
+    /// その場取得へ落ちる（前アカウントの一覧を候補に
+    /// 出さない）。未ログイン時は保存済みを使わない
+    private static func savedPlaylists() -> [PlaylistItem]? {
+        guard Settings.isLoggedIn,
+              UserDefaults.standard.string(forKey: savedScopeKey)
+                == Auth.loginScope,
+              let data = UserDefaults.standard.data(
+                  forKey: savedKey),
+              let decoded = try? JSONDecoder().decode(
+                  [PlaylistItem].self, from: data)
+        else { return nil }
+        return decoded
+    }
+
+    private static var savedPlaylistsStale: Bool {
+        let savedAt = UserDefaults.standard.double(
+            forKey: savedAtKey)
+        return savedAt <= 0
+            || Date().timeIntervalSince1970 - savedAt > savedTTL
+    }
+
+    /// その場で取得し、成功したら保存済み一覧と
+    /// 保存時刻・アカウント識別子を更新する。
+    /// 取得失敗（nil）では保存済みを消さない。
+    /// 未ログイン時の戻り（リンク追加分だけ）で
+    /// 保存済みのアカウント一覧を潰さないよう、
+    /// 保存はログイン時だけ行う
+    private static func fetchAndSavePlaylists()
+        async -> [PlaylistItem]? {
+        let scope = Auth.loginScope
+        guard let fetched = await InnerTubeData().myPlaylists()
+        else { return nil }
+        if Settings.isLoggedIn, Auth.loginScope == scope,
+           let data = try? JSONEncoder().encode(fetched) {
+            UserDefaults.standard.set(data, forKey: savedKey)
+            UserDefaults.standard.set(
+                Date().timeIntervalSince1970, forKey: savedAtKey)
+            UserDefaults.standard.set(scope, forKey: savedScopeKey)
+        }
+        return fetched
+    }
+
+    /// 裏更新の多重起動防止
+    private static let refreshLock = NSLock()
+    private static var refreshing = false
+
+    private static func beginRefresh() -> Bool {
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        if refreshing { return false }
+        refreshing = true
+        return true
+    }
+
+    private static func endRefresh() {
+        refreshLock.lock()
+        refreshing = false
+        refreshLock.unlock()
+    }
+
+    private static func refreshSavedPlaylistsInBackground() {
+        guard beginRefresh() else { return }
+        Task.detached(priority: .utility) {
+            let fetched = await fetchAndSavePlaylists()
+            endRefresh()
+            if fetched != nil {
+                // Siriの候補名も新しい一覧に合わせる
+                await MainActor.run {
+                    SiriShortcutUpdater.refresh()
+                }
+            }
+        }
     }
 }
 

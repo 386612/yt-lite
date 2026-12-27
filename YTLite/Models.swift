@@ -515,9 +515,20 @@ enum Settings {
     }
 
     static func hideHistoryItem(_ videoID: String) {
-        if !hiddenHistoryIDs.contains(videoID) {
-            hiddenHistoryIDs += [videoID]
+        hideHistoryItems([videoID])
+    }
+
+    /// 一括非表示。1件ずつだとUserDefaultsの読み書きと
+    /// contains走査が件数の二乗になるため、読み書きは1回だけ
+    static func hideHistoryItems(_ videoIDs: [String]) {
+        var current = hiddenHistoryIDs
+        var known = Set(current)
+        var changed = false
+        for videoID in videoIDs where known.insert(videoID).inserted {
+            current.append(videoID)
+            changed = true
         }
+        if changed { hiddenHistoryIDs = current }
     }
 
     private static let danmakuKey = "ytlite.danmakuEnabled"
@@ -1355,12 +1366,26 @@ enum FeedCache {
         return !name.isEmpty && name.allSatisfy { ".•・·-|/".contains($0) }
     }
 
+    /// 掃除済みのscope。load/saveのたびにUserDefaultsの
+    /// 全キーを走査しないよう、scopeが変わった時だけ掃除する
+    private static var purgedScope: String?
+    private static let purgeLock = NSLock()
+
     /// 現在のアカウント以外のキーを掃除する。ログアウトした
     /// アカウントや、refresh token更新で変わった旧scopeの
     /// フィードを端末内に残し続けないため
     private static func purgeOtherScopes() {
+        let scope = Auth.loginScope
+        purgeLock.lock()
+        if purgedScope == scope {
+            purgeLock.unlock()
+            return
+        }
+        purgedScope = scope
+        purgeLock.unlock()
         let current = Set([
-            storageKey("home"), storageKey("subscriptions"),
+            storageKey("home", scope: scope),
+            storageKey("subscriptions", scope: scope),
         ])
         for key in UserDefaults.standard
             .dictionaryRepresentation().keys
@@ -1387,6 +1412,9 @@ enum FeedCache {
     }
 
     static func clear() {
+        purgeLock.lock()
+        purgedScope = nil
+        purgeLock.unlock()
         // アカウント分離後のキーも含め、フィードキャッシュを
         // 全て消す（ストレージ管理からの削除用）
         for key in UserDefaults.standard.dictionaryRepresentation().keys

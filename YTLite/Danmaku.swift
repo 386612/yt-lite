@@ -16,6 +16,9 @@ struct DanmakuComment: Identifiable {
     /// 移動距離の概算用。毎フレームtext.countを数え直さない
     let characterCount: Int
     let filteredCharacterCount: Int
+    /// OFF時本文が空白だけか。毎フレームtrimmingCharacters
+    /// しないよう生成時に判定しておく
+    let filteredIsBlank: Bool
     /// 表示行。チャット由来は追加時に割り当てる（後から配列が
     /// 増減しても行が跳ばない）。時刻付きコメントは nil で、
     /// 表示側が並び順から決める
@@ -42,6 +45,9 @@ struct DanmakuComment: Identifiable {
         self.characterCount = text.count
         self.filteredCharacterCount =
             (filteredText ?? text).count
+        self.filteredIsBlank = (filteredText ?? text)
+            .trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
         self.lane = lane
         self.isMember = isMember
         self.superChatBackground = superChatBackground
@@ -130,13 +136,28 @@ final class LiveChatHub {
         }
     }
 
+    /// 保持分と継続トークンを捨てて初期トークンから
+    /// 取り直す。購読者は残したままポーリングだけ
+    /// 再開する（以前はセッションごと消していたため、
+    /// チャット欄の再購読に乗らない弾幕側が孤児化し、
+    /// 購読中扱いのまま二度と届かなくなっていた。
+    /// チャット欄は再購読で新しい購読を足すが、古い
+    /// 購読はタスク終了時のunsubscribeで外れる）
     func reset(initialToken: String) {
-        if let session = sessions[initialToken] {
-            session.pollGeneration += 1
-            session.task?.cancel()
-            session.retentionTask?.cancel()
+        guard let session = sessions[initialToken] else { return }
+        session.pollGeneration += 1
+        session.task?.cancel()
+        session.task = nil
+        session.retentionTask?.cancel()
+        session.retentionTask = nil
+        session.history = []
+        session.token = initialToken
+        if session.subscribers.isEmpty {
+            sessions.removeValue(forKey: initialToken)
+        } else {
+            startPoll(initialToken: initialToken,
+                      session: session)
         }
-        sessions.removeValue(forKey: initialToken)
     }
 
     func unsubscribe(initialToken: String, id: UUID) {
@@ -158,11 +179,13 @@ final class LiveChatHub {
                 // 戻ってきた時に保持分をそのまま使える
                 var remaining = 600
                 while remaining > 0, !Task.isCancelled {
-                    if AppVisibility.isActive {
-                        remaining -= 1
-                    }
+                    // 5秒刻みで数える（1秒ごとの起床を避ける。
+                    // 保持時間の精度は数秒ずれても問題ない）
                     try? await Task.sleep(
-                        nanoseconds: 1_000_000_000)
+                        nanoseconds: 5_000_000_000)
+                    if AppVisibility.isActive {
+                        remaining -= 5
+                    }
                 }
                 guard let self, let session,
                       session.subscribers.isEmpty,
@@ -334,6 +357,10 @@ final class LiveChatReplayHub {
         var started = false
         var lastPosition: Double = -1
         var endDiagRecorded = false
+        /// 初回取得が空＋継続トークン無し（取得失敗の
+        /// 可能性）だった時の再試行回数と次回時刻
+        var emptyRetries = 0
+        var nextEmptyRetryAt: Date?
     }
 
     private var sessions: [String: Session] = [:]
@@ -399,9 +426,23 @@ final class LiveChatReplayHub {
                 && (position < session.lastPosition - 10
                     || (position > session.lastPosition + 10
                         && positionMs > bufferedEnd + 60_000))
-            if !session.started || seeked {
+            // 初回取得が失敗（空＋継続トークン無し）した
+            // まま固定されないよう、間隔を空けて最大3回
+            // 取り直す（本当に末尾・空でも無駄取得は3回まで）
+            let retryDue = session.started
+                && session.token == nil
+                && session.history.isEmpty
+                && session.emptyRetries < 3
+                && (session.nextEmptyRetryAt.map {
+                    Date() >= $0
+                } ?? false)
+            if !session.started || seeked || retryDue {
                 session.started = true
-                if seeked { session.endDiagRecorded = false }
+                if seeked {
+                    session.endDiagRecorded = false
+                    session.emptyRetries = 0
+                    session.nextEmptyRetryAt = nil
+                }
                 let result = await api.liveChatReplay(
                     continuation: initialToken,
                     offsetMs: positionMs)
@@ -415,6 +456,17 @@ final class LiveChatReplayHub {
                     ($0.offsetMs ?? 0) < ($1.offsetMs ?? 0)
                 }
                 session.token = result.continuation
+                if result.continuation == nil,
+                   result.messages.isEmpty {
+                    session.emptyRetries += 1
+                    let waitSec = [15.0, 30.0, 60.0][
+                        min(session.emptyRetries, 3) - 1]
+                    session.nextEmptyRetryAt =
+                        Date().addingTimeInterval(waitSec)
+                } else {
+                    session.emptyRetries = 0
+                    session.nextEmptyRetryAt = nil
+                }
                 recordEndDiagIfNeeded(session,
                                       count: result.messages.count)
                 notify(session, session.history, reset: true)
@@ -477,6 +529,9 @@ final class DanmakuController: ObservableObject {
         case chatReplay
     }
     private var loadedSource: Source = .none
+    /// 時刻付きコメントの取得が完了したか。取得中に
+    /// stopされた分を「取得済み」として固定しないため
+    private var timedLoadCompleted = false
     /// 動画切替・停止で古い取得タスクの結果を捨てるための世代
     private var generation = 0
     private var pollTask: Task<Void, Never>?
@@ -505,6 +560,31 @@ final class DanmakuController: ObservableObject {
     }
     private var liveQueue: [QueuedMessage] = []
     private var seenMessageIDs = Set<String>()
+    /// 既読IDの到着順（LRU）。上限超過で全消しすると
+    /// 再送分が重複弾幕になるため、古い方から落とす
+    private var seenMessageOrder: [String] = []
+
+    /// 未読なら既読にしてtrue。既読集合は直近3000件だけ
+    /// 保持し、溢れたら古い1000件を落とす
+    private func markSeen(_ id: String) -> Bool {
+        guard seenMessageIDs.insert(id).inserted else {
+            return false
+        }
+        seenMessageOrder.append(id)
+        if seenMessageOrder.count > 3000 {
+            let drop = seenMessageOrder.count - 2000
+            for old in seenMessageOrder.prefix(drop) {
+                seenMessageIDs.remove(old)
+            }
+            seenMessageOrder.removeFirst(drop)
+        }
+        return true
+    }
+
+    private func resetSeen() {
+        seenMessageIDs = []
+        seenMessageOrder = []
+    }
     private var nextLane = 0
 
     /// 弾幕の取得を開始する。ライブ／リプレイの継続トークンが
@@ -535,10 +615,11 @@ final class DanmakuController: ObservableObject {
         cancelTasks()
         loadedVideoID = videoID
         loadedSource = source
+        timedLoadCompleted = false
         self.player = player
         comments = []
         liveQueue = []
-        seenMessageIDs = []
+        resetSeen()
         nextLane = 0
 
         switch source {
@@ -564,6 +645,7 @@ final class DanmakuController: ObservableObject {
             }
             var collected: [DanmakuComment] = []
             var seen = Set<String>()
+            var fetchFailed = false
             // 最大4ページまで（負荷抑制）
             var nextToken: String? = token
             var pagesFetched = 0
@@ -577,6 +659,7 @@ final class DanmakuController: ObservableObject {
                     page = try await api.commentsPage(
                         continuation: current)
                 } catch {
+                    fetchFailed = true
                     let nsError = error as NSError
                     Diag.record(
                         Diag.liveChat,
@@ -625,7 +708,17 @@ final class DanmakuController: ObservableObject {
                         + "時刻付きが無い動画の可能性）")
             }
             guard generation == gen else { return }
+            timedLoadCompleted = true
             comments = collected.sorted { $0.time < $1.time }
+            if fetchFailed, collected.isEmpty {
+                // 何も取れていないのに「取得済み」として
+                // 固定しない。次回load（弾幕ONし直し等）で
+                // 再取得できるようloadedを戻す。一部でも
+                // 取れていればその分を保持し、再取得で
+                // 消したり重複させたりしない
+                loadedVideoID = nil
+                loadedSource = .none
+            }
         }
     }
 
@@ -635,6 +728,12 @@ final class DanmakuController: ObservableObject {
         generation += 1
         cancelTasks()
         liveQueue = []
+        if loadedSource == .timedComments, !timedLoadCompleted {
+            // 取得完了前に止めた分は取得済みにしない
+            // （次回ONで取り直す）
+            loadedVideoID = nil
+            loadedSource = .none
+        }
     }
 
     private func cancelTasks() {
@@ -997,11 +1096,7 @@ final class DanmakuController: ObservableObject {
 
     private func enqueueLive(_ messages: [InnerTubeData.LiveChatMessage],
                              firstBatch: Bool) {
-        var unseen: [InnerTubeData.LiveChatMessage] = []
-        for message in messages where !seenMessageIDs.contains(message.id) {
-            seenMessageIDs.insert(message.id)
-            unseen.append(message)
-        }
+        let unseen = messages.filter { markSeen($0.id) }
         // 塊の中で対応を覚えてから判定する
         for message in unseen {
             EmojiImageStore.shared
@@ -1020,11 +1115,6 @@ final class DanmakuController: ObservableObject {
                     message.isMember,
                     colors?.background, colors?.text))
             }
-        }
-        if seenMessageIDs.count > 3000 {
-            // 長時間配信で際限なく増やさない。消した分が
-            // 再送されても待ち行列の上限で吸収する
-            seenMessageIDs.removeAll()
         }
         if firstBatch, fresh.count > 6 {
             // 初回は過去分が塊で返るため直近だけ残す
@@ -1069,7 +1159,9 @@ final class DanmakuController: ObservableObject {
             // （空キューで200ms確認を続けない）
             if liveEnded, liveQueue.isEmpty { return }
             guard let player, player.isPlaying, !liveQueue.isEmpty else {
-                try? await Task.sleep(nanoseconds: 200_000_000)
+                // 一時停止中・待ち無しは起床を粗くする
+                // （再開・新着の反映は最大0.5秒遅れるだけ）
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 continue
             }
             let duration = Settings.danmakuDuration
@@ -1122,7 +1214,7 @@ final class DanmakuController: ObservableObject {
             guard let self, self.generation == gen else { return }
             if isReset {
                 self.comments = []
-                self.seenMessageIDs = []
+                self.resetSeen()
             }
             self.appendReplay(messages)
         }
@@ -1159,11 +1251,7 @@ final class DanmakuController: ObservableObject {
     }
 
     private func appendReplay(_ messages: [InnerTubeData.LiveChatMessage]) {
-        var unseen: [InnerTubeData.LiveChatMessage] = []
-        for message in messages where !seenMessageIDs.contains(message.id) {
-            seenMessageIDs.insert(message.id)
-            unseen.append(message)
-        }
+        let unseen = messages.filter { markSeen($0.id) }
         // 塊の中で対応を覚えてから判定する
         for message in unseen {
             EmojiImageStore.shared
@@ -1183,16 +1271,21 @@ final class DanmakuController: ObservableObject {
                 superChatBackground: colors?.background,
                 superChatText: colors?.text))
         }
-        if seenMessageIDs.count > 5000 {
-            seenMessageIDs.removeAll()
-        }
         guard !fresh.isEmpty else { return }
         fresh.sort { $0.time < $1.time }
         // 同じ秒に集中する分は間引く（最大3件/秒。既存分も
-        // 数える）。混雑した配信でも画面が埋まらないように
+        // 数える）。混雑した配信でも画面が埋まらないように。
+        // 既存分の集計は新規分の時刻範囲だけに絞る
+        // （追加のたびに全件を数え直さない）
         var perSecond: [Int: Int] = [:]
-        for comment in comments {
-            perSecond[Int(comment.time), default: 0] += 1
+        if let first = fresh.first, let last = fresh.last {
+            let loSecond = Int(first.time)
+            let hiSecond = Int(last.time)
+            for comment in comments
+            where Int(comment.time) >= loSecond
+                && Int(comment.time) <= hiSecond {
+                perSecond[Int(comment.time), default: 0] += 1
+            }
         }
         var accepted: [DanmakuComment] = []
         for var comment in fresh {
@@ -1203,14 +1296,39 @@ final class DanmakuController: ObservableObject {
             comment.lane = assignLane()
             accepted.append(comment)
         }
-        comments += accepted
-        comments.sort { $0.time < $1.time }
+        // 既存・新規とも時刻順のため、全体を並び直さず
+        // マージする（追加のたびの全件ソートを避ける）
+        var merged: [DanmakuComment] = []
+        merged.reserveCapacity(comments.count + accepted.count)
+        var existingIndex = 0
+        var acceptedIndex = 0
+        while existingIndex < comments.count,
+              acceptedIndex < accepted.count {
+            if comments[existingIndex].time
+                <= accepted[acceptedIndex].time {
+                merged.append(comments[existingIndex])
+                existingIndex += 1
+            } else {
+                merged.append(accepted[acceptedIndex])
+                acceptedIndex += 1
+            }
+        }
+        merged += comments[existingIndex...]
+        merged += accepted[acceptedIndex...]
+        comments = merged
     }
+
+    /// 時刻付きコメントの正規表現（毎回コンパイルしない）。
+    /// 秒は00〜59、時:分:秒の分も00〜59に限り、数字や
+    /// コロンに隣接する並び（比率・版数・IP等）は拾わない。
+    /// 分:秒の分は90:00のような表記があるため2桁まで許す
+    private static let timedRegex = try? NSRegularExpression(
+        pattern: "(?<![0-9:])(?:(\\d{1,3}):([0-5]\\d)"
+            + "|(\\d{1,2})):([0-5]\\d)(?![0-9:])")
 
     /// "12:34 ここ好き" / "1:02:03 ..." 形式から時刻と本文を抜く
     static func parseTimed(_ text: String) -> DanmakuComment? {
-        let pattern = #"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
+        guard let regex = timedRegex,
               let match = regex.firstMatch(
                 in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range, in: text) else { return nil }
@@ -1220,7 +1338,9 @@ final class DanmakuController: ObservableObject {
                   let r = Range(match.range(at: index), in: text) else { return 0 }
             return Int(text[r]) ?? 0
         }
-        let seconds = group(1) * 3600 + group(2) * 60 + group(3)
+        // (時, 分, 秒) か (分, 秒) のどちらかで入る
+        let seconds = group(1) * 3600
+            + (group(2) + group(3)) * 60 + group(4)
         var body = text
         body.removeSubrange(range)
         body = replacingStandardEmojiShortcuts(body)
@@ -1379,9 +1499,8 @@ struct DanmakuOverlayView: View {
                 ? comment.text
                 : (comment.filteredText ?? comment.text)
             // OFFで絵文字だけ落ちて空（空白だけ含む）に
-            // なった分は出さない
-            guard !text.trimmingCharacters(
-                in: .whitespacesAndNewlines).isEmpty
+            // なった分は出さない（判定は生成時に済ませてある）
+            guard imagelessEmojiOn || !comment.filteredIsBlank
             else { continue }
             result.append(Active(
                 comment: comment,

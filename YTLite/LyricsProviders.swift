@@ -1,5 +1,62 @@
 import Foundation
 
+/// 歌詞解析で繰り返し使う正規表現。extension内には
+/// static stored propertyを置けないためファイル内型に持ち、
+/// 行・spanごとの再コンパイルを避ける
+private enum LyricsRegex {
+    static let htmlEntity = try? NSRegularExpression(
+        pattern: "&(amp|lt|gt|quot|apos|nbsp|#39"
+            + "|#x[0-9A-Fa-f]+|#[0-9]+);")
+    static let htmlTag = try? NSRegularExpression(
+        pattern: "<[^>]+>")
+    static let ttmlParagraph = try? NSRegularExpression(
+        pattern: "<p\\b[^>]*?\\bbegin=[\"']([^\"']+)[\"']"
+            + "[^>]*>(.*?)</p>",
+        options: [.dotMatchesLineSeparators])
+    static let ttmlSpan = try? NSRegularExpression(
+        pattern: "<span\\b([^>]*)>(.*?)</span>",
+        options: [.dotMatchesLineSeparators])
+    static let ttmlBegin = try? NSRegularExpression(
+        pattern: "\\bbegin=[\"']([^\"']+)[\"']")
+    static let ttmlEnd = try? NSRegularExpression(
+        pattern: "\\bend=[\"']([^\"']+)[\"']")
+}
+
+/// Musixmatch匿名トークンの再利用。曲ごとにtoken.getを
+/// 叩かず、期限内は同じトークン＋guidを使い回す。
+/// 取得失敗時は呼び出し側がinvalidateして次回取り直す
+private final class MusixmatchTokenCache {
+    static let shared = MusixmatchTokenCache()
+    private let lock = NSLock()
+    private var token: String?
+    private var guid: String?
+    private var expiresAt = Date.distantPast
+
+    func cached() -> (token: String, guid: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let token, let guid, expiresAt > Date()
+        else { return nil }
+        return (token, guid)
+    }
+
+    func store(token: String, guid: String) {
+        lock.lock()
+        self.token = token
+        self.guid = guid
+        expiresAt = Date().addingTimeInterval(3600)
+        lock.unlock()
+    }
+
+    func invalidate() {
+        lock.lock()
+        token = nil
+        guid = nil
+        expiresAt = .distantPast
+        lock.unlock()
+    }
+}
+
 /// 歌詞提供元の追加分（BitChordが併用する提供元のうち、
 /// キー無しで使えるもの）。取得順と有効/無効は設定
 /// （設定→歌詞）で並び替えでき、MusicAPI.lyrics が
@@ -299,6 +356,14 @@ extension MusicAPI {
                                    error: nil, bytes: data.count)
             guard http.statusCode == 200, !data.isEmpty
             else { return nil }
+            // 歌詞応答として異常に大きいものは解析へ渡さない
+            // （GeniusのHTMLでも通常この範囲に収まる）
+            guard data.count <= 8 * 1024 * 1024 else {
+                LyricsDiagLog.noteHTTP(
+                    url: url, status: http.statusCode,
+                    error: "応答過大", bytes: data.count)
+                return nil
+            }
             return data
         } catch {
             let nsError = error as NSError
@@ -331,6 +396,16 @@ extension MusicAPI {
             .filter { !$0.1.isEmpty }
             .map { URLQueryItem(name: $0.0, value: $0.1) }
         return components?.url
+    }
+
+    /// 応答由来の値をURLパスへ入れる時のエンコード
+    /// （ISRC・候補ID等に / や ? が混ざってもパスを
+    /// 壊したり別経路へ飛ばしたりしない）
+    static func lyricsPathComponent(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(
+            withAllowedCharacters: allowed) ?? value
     }
 
     /// 同期行を整えて MusicLyrics にする。行数が少なすぎる
@@ -434,61 +509,70 @@ extension MusicAPI {
     /// JSONを再帰的に歩いて、指定キーの文字列値を集める
     static func collectStrings(_ node: Any?,
                                keys: Set<String>,
-                               into: inout [String: String]) {
+                               into: inout [String: String],
+                               depth: Int = 0) {
+        // 異常に入れ子深いJSONで再帰が暴れないよう上限を付ける。
+        // 探すキーは全て見つかったらそれ以上歩かない
+        guard depth < 24, into.count < keys.count else { return }
         if let dict = node as? [String: Any] {
             for (key, value) in dict {
                 if keys.contains(key), into[key] == nil,
                    let text = value as? String, !text.isEmpty {
                     into[key] = text
                 }
-                collectStrings(value, keys: keys, into: &into)
+                collectStrings(value, keys: keys, into: &into,
+                               depth: depth + 1)
             }
         } else if let array = node as? [Any] {
             for value in array {
-                collectStrings(value, keys: keys, into: &into)
+                collectStrings(value, keys: keys, into: &into,
+                               depth: depth + 1)
             }
         }
     }
 
+    /// HTMLエンティティを1回だけ解く。&amp;を先に置換する
+    /// 逐次置換だと &amp;lt; が &lt; を経て < まで二重に
+    /// 解けてしまうため、単一パスで写す
     static func decodeHTMLEntities(_ text: String) -> String {
-        var result = text
-        let named: [(String, String)] = [
-            ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
-            ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
-            ("&nbsp;", " "),
-        ]
-        for (entity, replacement) in named {
-            result = result.replacingOccurrences(of: entity,
-                                                 with: replacement)
-        }
-        // 数値文字参照 &#123; / &#x1F600;
-        if let regex = try? NSRegularExpression(
-            pattern: "&#(x[0-9A-Fa-f]+|[0-9]+);") {
-            let ns = result as NSString
-            var output = ""
-            var last = 0
-            for match in regex.matches(
-                in: result,
-                range: NSRange(location: 0, length: ns.length)) {
-                output += ns.substring(
-                    with: NSRange(location: last,
-                                  length: match.range.location - last))
-                let code = ns.substring(with: match.range(at: 1))
+        guard text.contains("&"),
+              let regex = LyricsRegex.htmlEntity else { return text }
+        let ns = text as NSString
+        var output = ""
+        var last = 0
+        for match in regex.matches(
+            in: text,
+            range: NSRange(location: 0, length: ns.length)) {
+            output += ns.substring(
+                with: NSRange(location: last,
+                              length: match.range.location - last))
+            let code = ns.substring(with: match.range(at: 1))
+            switch code {
+            case "amp": output += "&"
+            case "lt": output += "<"
+            case "gt": output += ">"
+            case "quot": output += "\""
+            case "apos", "#39": output += "'"
+            case "nbsp": output += " "
+            default:
                 let value: UInt32?
-                if code.hasPrefix("x") {
-                    value = UInt32(code.dropFirst(), radix: 16)
+                if code.hasPrefix("#x") {
+                    value = UInt32(code.dropFirst(2), radix: 16)
+                } else if code.hasPrefix("#") {
+                    value = UInt32(code.dropFirst())
                 } else {
-                    value = UInt32(code)
+                    value = nil
                 }
                 if let value, let scalar = UnicodeScalar(value) {
                     output += String(scalar)
+                } else {
+                    output += ns.substring(with: match.range)
                 }
-                last = match.range.location + match.range.length
             }
-            output += ns.substring(from: last)
-            result = output
+            last = match.range.location + match.range.length
         }
-        return result
+        output += ns.substring(from: last)
+        return output
     }
 
     static func stripHTMLTags(_ html: String) -> String {
@@ -496,8 +580,7 @@ extension MusicAPI {
         for tag in ["<br>", "<br/>", "<br />"] {
             text = text.replacingOccurrences(of: tag, with: "\n")
         }
-        if let regex = try? NSRegularExpression(
-            pattern: "<[^>]+>") {
+        if let regex = LyricsRegex.htmlTag {
             text = regex.stringByReplacingMatches(
                 in: text,
                 range: NSRange(location: 0,
@@ -510,10 +593,7 @@ extension MusicAPI {
     /// TTML（Apple Music形式）のパース。spanのbegin/endが
     /// あれば単語時刻として拾う
     static func parseTTML(_ ttml: String) -> [SyncedLyricLine] {
-        guard let regex = try? NSRegularExpression(
-            pattern: "<p\\b[^>]*?\\bbegin=[\"']([^\"']+)[\"']"
-                + "[^>]*>(.*?)</p>",
-            options: [.dotMatchesLineSeparators])
+        guard let regex = LyricsRegex.ttmlParagraph
         else { return [] }
         let ns = ttml as NSString
         var lines: [SyncedLyricLine] = []
@@ -529,9 +609,7 @@ extension MusicAPI {
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             var words: [SyncedLyricWord] = []
-            if let spanRegex = try? NSRegularExpression(
-                pattern: "<span\\b([^>]*)>(.*?)</span>",
-                options: [.dotMatchesLineSeparators]) {
+            if let spanRegex = LyricsRegex.ttmlSpan {
                 let bodyNS = rawBody as NSString
                 for span in spanRegex.matches(
                     in: rawBody,
@@ -540,9 +618,10 @@ extension MusicAPI {
                     let attrs = bodyNS.substring(
                         with: span.range(at: 1))
                     func attr(_ name: String) -> String? {
-                        guard let regex = try? NSRegularExpression(
-                            pattern: "\\b" + name
-                                + "=[\"']([^\"']+)[\"']"),
+                        let regex = name == "begin"
+                            ? LyricsRegex.ttmlBegin
+                            : LyricsRegex.ttmlEnd
+                        guard let regex,
                               let match = regex.firstMatch(
                                 in: attrs,
                                 range: NSRange(
@@ -671,7 +750,7 @@ extension MusicAPI {
         ]
         guard let url = URL(
             string: "https://api-lyrics.simpmusic.org/v1/"
-                + query.videoID),
+                + Self.lyricsPathComponent(query.videoID)),
               let json = await Self.lyricsJSON(url, headers: headers),
               let tracks = json["data"] as? [[String: Any]],
               !tracks.isEmpty
@@ -692,9 +771,15 @@ extension MusicAPI {
                 guard let body = track[key] as? String,
                       !body.isEmpty
                 else { continue }
-                // richSyncはHTMLエスケープされて返ることがある
+                // richSyncはHTMLエスケープされて返ることがある。
+                // ただし無条件に先行デコードすると、本文中の
+                // &amp; 等が後段（stripHTMLTags）でもう一度
+                // 解けて二重デコードになるため、エスケープ
+                // されたマークアップが見える時だけ解く
+                let decoded = body.contains("&lt;")
+                    ? Self.decodeHTMLEntities(body) : body
                 if let result = Self.lyricsFromText(
-                    Self.decodeHTMLEntities(body),
+                    decoded,
                     footer: L("同期歌詞: SimpMusic")) {
                     return result
                 }
@@ -737,7 +822,9 @@ extension MusicAPI {
             tried += 1
             if tried > 3 { break }
             guard let ttmlURL = URL(
-                      string: "https://lrc.red/s/\(isrc).ttml"),
+                      string: "https://lrc.red/s/"
+                        + Self.lyricsPathComponent(isrc)
+                        + ".ttml"),
                   let data = await Self.lyricsHTTP(ttmlURL),
                   let body = String(data: data, encoding: .utf8),
                   let result = Self.lyricsFromText(
@@ -779,9 +866,17 @@ extension MusicAPI {
             return result
         }
         for key in ["lyricsUrl", "lyricsURL", "url"] {
+            // 応答が指す任意URLへは飛ばない。既知の歌詞
+            // 提供元ホスト（とそのサブドメイン）だけ許可する
             guard let link = found[key],
                   let linkURL = URL(string: link),
                   linkURL.scheme == "https",
+                  let host = linkURL.host?.lowercased(),
+                  ["binimum.org", "lrc.red",
+                   "betterlyrics.org", "boidu.dev",
+                   "prjktla.my.id"].contains(where: {
+                       host == $0 || host.hasSuffix("." + $0)
+                   }),
                   let bodyData = await Self.lyricsHTTP(linkURL),
                   let body = String(data: bodyData,
                                     encoding: .utf8),
@@ -792,7 +887,8 @@ extension MusicAPI {
         }
         if let isrc = found["isrc"],
            let ttmlURL = URL(
-               string: "https://lrc.red/s/\(isrc).ttml"),
+               string: "https://lrc.red/s/"
+                   + Self.lyricsPathComponent(isrc) + ".ttml"),
            let bodyData = await Self.lyricsHTTP(ttmlURL),
            let body = String(data: bodyData, encoding: .utf8),
            let result = Self.lyricsFromText(
@@ -811,27 +907,33 @@ extension MusicAPI {
     func betterLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
         LyricsDiagLog.noteQuery(provider: "betterLyrics",
                                 query: query)
-        for base in ["https://api.betterlyrics.org/getLyrics",
-                     "https://lyrics-api.boidu.dev/getLyrics"] {
-            guard let url = Self.lyricsURL(base, [
-                ("s", query.title),
-                ("a", query.artist),
-                ("d", query.duration > 0
-                    ? String(Int(query.duration.rounded())) : ""),
-                ("videoId", query.videoID),
-            ]),
-                  let json = await Self.lyricsJSON(url)
+        let bases = ["https://api.betterlyrics.org/getLyrics",
+                     "https://lyrics-api.boidu.dev/getLyrics"]
+        return await Self.firstMirrorResult(bases.map { base in
+            { await self.betterLyricsMirror(base, query: query) }
+        })
+    }
+
+    private func betterLyricsMirror(
+        _ base: String, query: LyricsQuery) async -> MusicLyrics? {
+        guard let url = Self.lyricsURL(base, [
+            ("s", query.title),
+            ("a", query.artist),
+            ("d", query.duration > 0
+                ? String(Int(query.duration.rounded())) : ""),
+            ("videoId", query.videoID),
+        ]),
+              let json = await Self.lyricsJSON(url)
+        else { return nil }
+        var found: [String: String] = [:]
+        Self.collectStrings(json, keys: ["ttml", "lyrics"],
+                            into: &found)
+        for key in ["ttml", "lyrics"] {
+            guard let body = found[key],
+                  let result = Self.lyricsFromText(
+                      body, footer: L("同期歌詞: BetterLyrics"))
             else { continue }
-            var found: [String: String] = [:]
-            Self.collectStrings(json, keys: ["ttml", "lyrics"],
-                                into: &found)
-            for key in ["ttml", "lyrics"] {
-                guard let body = found[key],
-                      let result = Self.lyricsFromText(
-                          body, footer: L("同期歌詞: BetterLyrics"))
-                else { continue }
-                return result
-            }
+            return result
         }
         return nil
     }
@@ -840,75 +942,81 @@ extension MusicAPI {
     func lyricsPlusLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
         LyricsDiagLog.noteQuery(provider: "lyricsPlus",
                                 query: query)
-        for base in ["https://lyricsplus.binimum.org",
-                     "https://lyricsplus.prjktla.my.id"] {
-            guard let url = Self.lyricsURL(
-                base + "/v2/lyrics/get", [
-                    ("title", query.title),
-                    ("artist", query.artist),
-                    ("duration", query.duration > 0
-                        ? String(Int(query.duration.rounded())) : ""),
-                    ("source",
-                     "apple,lyricsplus,qq,musixmatch-word,deezer"),
-                ]),
-                  let json = await Self.lyricsJSON(url, timeout: 10)
-            else { continue }
-            if let metadata = json["metadata"] as? [String: Any],
-               let gotTitle = metadata["title"] as? String,
-               !gotTitle.isEmpty,
-               !Self.lyricsNameMatches(
-                   candidateTitle: gotTitle,
-                   candidateArtist:
-                       metadata["artist"] as? String ?? "",
-                   query: query) {
-                continue
+        let bases = ["https://lyricsplus.binimum.org",
+                     "https://lyricsplus.prjktla.my.id"]
+        return await Self.firstMirrorResult(bases.map { base in
+            { await self.lyricsPlusMirror(base, query: query) }
+        })
+    }
+
+    private func lyricsPlusMirror(
+        _ base: String, query: LyricsQuery) async -> MusicLyrics? {
+        guard let url = Self.lyricsURL(
+            base + "/v2/lyrics/get", [
+                ("title", query.title),
+                ("artist", query.artist),
+                ("duration", query.duration > 0
+                    ? String(Int(query.duration.rounded())) : ""),
+                ("source",
+                 "apple,lyricsplus,qq,musixmatch-word,deezer"),
+            ]),
+              let json = await Self.lyricsJSON(url, timeout: 10)
+        else { return nil }
+        if let metadata = json["metadata"] as? [String: Any],
+           let gotTitle = metadata["title"] as? String,
+           !gotTitle.isEmpty,
+           !Self.lyricsNameMatches(
+               candidateTitle: gotTitle,
+               candidateArtist:
+                   metadata["artist"] as? String ?? "",
+               query: query) {
+            return nil
+        }
+        guard let rows = json["lyrics"] as? [[String: Any]]
+        else { return nil }
+        var lines: [SyncedLyricLine] = []
+        for row in rows {
+            let syllables = (row["syllabus"] as? [[String: Any]])
+                ?? (row["syllables"] as? [[String: Any]])
+                ?? []
+            var text = row["text"] as? String ?? ""
+            if text.isEmpty, !syllables.isEmpty {
+                text = syllables.compactMap {
+                    ($0["text"] as? String)
+                        ?? ($0["syllable"] as? String)
+                        ?? ($0["word"] as? String)
+                }.joined()
             }
-            guard let rows = json["lyrics"] as? [[String: Any]]
-            else { continue }
-            var lines: [SyncedLyricLine] = []
-            for row in rows {
-                let syllables = (row["syllabus"] as? [[String: Any]])
-                    ?? (row["syllables"] as? [[String: Any]])
-                    ?? []
-                var text = row["text"] as? String ?? ""
-                if text.isEmpty, !syllables.isEmpty {
-                    text = syllables.compactMap {
-                        ($0["text"] as? String)
-                            ?? ($0["syllable"] as? String)
-                            ?? ($0["word"] as? String)
-                    }.joined()
-                }
-                var time = Self.lyricsTimeValue(row, query: query)
-                if time == nil, let first = syllables.first {
-                    time = Self.lyricsTimeValue(first, query: query)
-                }
-                guard let time else { continue }
-                var words: [SyncedLyricWord] = []
-                for syllable in syllables {
-                    guard let wordTime = Self.lyricsTimeValue(
-                            syllable, query: query),
-                          let wordText =
-                            (syllable["text"] as? String)
-                            ?? (syllable["syllable"] as? String)
-                            ?? (syllable["word"] as? String),
-                          !wordText.isEmpty else { continue }
-                    words.append(SyncedLyricWord(
-                        time: wordTime, end: wordTime + 0.4,
-                        text: wordText))
-                }
-                for index in words.indices
-                where index + 1 < words.count {
-                    words[index].end = words[index + 1].time
-                }
-                lines.append(SyncedLyricLine(id: lines.count,
-                                             time: time,
-                                             text: text,
-                                             words: words))
+            var time = Self.lyricsTimeValue(row, query: query)
+            if time == nil, let first = syllables.first {
+                time = Self.lyricsTimeValue(first, query: query)
             }
-            if let result = Self.syncedLyricsResult(
-                lines, footer: L("同期歌詞: LyricsPlus")) {
-                return result
+            guard let time else { continue }
+            var words: [SyncedLyricWord] = []
+            for syllable in syllables {
+                guard let wordTime = Self.lyricsTimeValue(
+                        syllable, query: query),
+                      let wordText =
+                        (syllable["text"] as? String)
+                        ?? (syllable["syllable"] as? String)
+                        ?? (syllable["word"] as? String),
+                      !wordText.isEmpty else { continue }
+                words.append(SyncedLyricWord(
+                    time: wordTime, end: wordTime + 0.4,
+                    text: wordText))
             }
+            for index in words.indices
+            where index + 1 < words.count {
+                words[index].end = words[index + 1].time
+            }
+            lines.append(SyncedLyricLine(id: lines.count,
+                                         time: time,
+                                         text: text,
+                                         words: words))
+        }
+        if let result = Self.syncedLyricsResult(
+            lines, footer: L("同期歌詞: LyricsPlus")) {
+            return result
         }
         return nil
     }
@@ -919,13 +1027,18 @@ extension MusicAPI {
         for key in ["time", "startTime", "start", "timestamp",
                     "begin", "start_time", "offset"] {
             guard let value = (row[key] as? NSNumber)?
-                    .doubleValue else { continue }
-            if value > 1000
-                || (query.duration > 0
-                    && value > query.duration * 2 + 60) {
+                    .doubleValue,
+                  value.isFinite, value >= 0 else { continue }
+            // 1000超を一律msにすると、1000秒超の曲の秒表記を
+            // 潰してしまう。曲長が分かれば、秒として収まる
+            // 値は秒、収まらずmsとして収まる値はmsとみなす
+            if query.duration > 0 {
+                let limit = query.duration * 1.5 + 60
+                if value <= limit { return value }
+                if value / 1000 <= limit { return value / 1000 }
                 return value / 1000
             }
-            return value
+            return value > 1000 ? value / 1000 : value
         }
         return nil
     }
@@ -1010,12 +1123,31 @@ extension MusicAPI {
             AppNetwork.userAgentHeader: "Dalvik/2.1.0 (Linux; U; Android 14; "
                 + "Pixel 8 Build/AP1A.240405.002)",
         ]
-        guard let tokenURL = Self.lyricsURL(
+        // トークンは期限内再利用し、曲ごとにtoken.getを
+        // 叩かない。再利用トークンでmacro取得自体が
+        // 失敗した時だけ捨てて1回取り直す（失効対策。
+        // 照合不一致では取り直さない）
+        if let cached = MusixmatchTokenCache.shared.cached() {
+            let attempt = await musixmatchFetch(
+                query, headers: headers, token: cached.token)
+            if attempt.macroFetched { return attempt.result }
+            MusixmatchTokenCache.shared.invalidate()
+        }
+        guard let fresh = await Self.musixmatchToken(
+            headers: headers) else { return nil }
+        return await musixmatchFetch(
+            query, headers: headers, token: fresh).result
+    }
+
+    private static func musixmatchToken(
+        headers: [String: String]) async -> String? {
+        let guid = UUID().uuidString
+        guard let tokenURL = lyricsURL(
             "https://apic.musixmatch.com/ws/1.1/token.get",
             [("app_id", "android-player-v1.0"),
-             ("guid", UUID().uuidString),
+             ("guid", guid),
              ("format", "json")]),
-              let tokenJSON = await Self.lyricsJSON(
+              let tokenJSON = await lyricsJSON(
                   tokenURL, headers: headers),
               let token = (((tokenJSON["message"]
                   as? [String: Any])?["body"]
@@ -1023,8 +1155,21 @@ extension MusicAPI {
               !token.isEmpty,
               // プレースホルダ（ゼロ並び・UpgradeOnly）は捨てる
               !token.allSatisfy({ $0 == "0" }),
-              !token.contains("UpgradeOnly"),
-              let url = Self.lyricsURL(
+              !token.contains("UpgradeOnly")
+        else { return nil }
+        MusixmatchTokenCache.shared.store(token: token,
+                                          guid: guid)
+        return token
+    }
+
+    /// macroFetched=falseは応答自体が取れなかった場合
+    /// （トークン失効の可能性）。照合不一致・歌詞無しは
+    /// macroFetched=trueでresult=nil
+    private func musixmatchFetch(
+        _ query: LyricsQuery, headers: [String: String],
+        token: String)
+        async -> (result: MusicLyrics?, macroFetched: Bool) {
+        guard let url = Self.lyricsURL(
                   "https://apic.musixmatch.com/ws/1.1/"
                       + "macro.subtitles.get", [
                       ("format", "json"),
@@ -1044,7 +1189,7 @@ extension MusicAPI {
                   as? [String: Any])?["body"]
                   as? [String: Any])?["macro_calls"]
                   as? [String: Any])
-        else { return nil }
+        else { return (nil, false) }
         // 別曲を掴んでいないか、matcher側の曲情報で確認する
         if let trackCall = macroCalls["matcher.track.get"]
                 as? [String: Any],
@@ -1058,7 +1203,7 @@ extension MusicAPI {
                candidateArtist:
                    track["artist_name"] as? String ?? "",
                query: query) {
-            return nil
+            return (nil, true)
         }
         var found: [String: String] = [:]
         Self.collectStrings(
@@ -1066,12 +1211,14 @@ extension MusicAPI {
             into: &found)
         // 同期が無い曲はプレーン本文だけ返ることがある
         if let body = found["subtitle_body"] {
-            return Self.lyricsFromText(
-                body, footer: L("同期歌詞: Musixmatch"))
+            return (Self.lyricsFromText(
+                body, footer: L("同期歌詞: Musixmatch")), true)
         }
-        guard let body = found["lyrics_body"] else { return nil }
-        return Self.lyricsFromText(body,
-                                   footer: L("歌詞: Musixmatch"))
+        guard let body = found["lyrics_body"] else {
+            return (nil, true)
+        }
+        return (Self.lyricsFromText(
+            body, footer: L("歌詞: Musixmatch")), true)
     }
 
     /// KuGou。曲検索→歌詞候補→LRCダウンロード（base64）
@@ -1194,7 +1341,8 @@ extension MusicAPI {
             if tried > 3 { break }
             guard let lrcURL = Self.lyricsURL(
                 "https://api.megalobiz.com/api/public/v1/lrc/"
-                    + id, [("format", "lrc")]),
+                    + Self.lyricsPathComponent(id),
+                [("format", "lrc")]),
                   let data = await Self.lyricsHTTP(lrcURL),
                   let text = String(data: data, encoding: .utf8)
             else { continue }
@@ -1227,15 +1375,14 @@ extension MusicAPI {
 
     static func lrcTagValue(_ text: String,
                             tag: String) -> String? {
-        guard let regex = try? NSRegularExpression(
-            pattern: "\\[\(tag):([^\\]]+)\\]")
+        // [ti:...] / [length:...] の単純走査（正規表現を
+        // 候補ごとにコンパイルしない）
+        let prefix = "[\(tag):"
+        guard let start = text.range(of: prefix),
+              let end = text.range(
+                  of: "]", range: start.upperBound..<text.endIndex)
         else { return nil }
-        let ns = text as NSString
-        guard let match = regex.firstMatch(
-            in: text,
-            range: NSRange(location: 0, length: ns.length))
-        else { return nil }
-        return ns.substring(with: match.range(at: 1))
+        return String(text[start.upperBound..<end.lowerBound])
             .trimmingCharacters(in: .whitespaces)
     }
 
@@ -1260,21 +1407,29 @@ extension MusicAPI {
             }
             return rank(a) < rank(b)
         }
-        guard let track = ranked.first else { return nil }
-        let cues = await InnerTube.captionCues(track: track)
-        if cues.isEmpty {
-            LyricsDiagLog.note("captions:cue0件")
+        // 最上位トラックのcueが空・解析できない場合は
+        // 次点トラックも試す（上位3件まで）
+        for track in ranked.prefix(3) {
+            let cues = await InnerTube.captionCues(track: track)
+            if cues.isEmpty {
+                LyricsDiagLog.note("captions:cue0件")
+                continue
+            }
+            let lines = cues.map { cue in
+                SyncedLyricLine(
+                    id: 0, time: cue.start,
+                    text: cue.text
+                        .replacingOccurrences(of: "\n", with: " "))
+            }
+            let footer = track.isAutoGenerated
+                ? L("同期歌詞: YouTube字幕（自動生成）")
+                : L("同期歌詞: YouTube字幕")
+            if let result = Self.syncedLyricsResult(
+                lines, footer: footer) {
+                return result
+            }
         }
-        let lines = cues.map { cue in
-            SyncedLyricLine(
-                id: 0, time: cue.start,
-                text: cue.text
-                    .replacingOccurrences(of: "\n", with: " "))
-        }
-        let footer = track.isAutoGenerated
-            ? L("同期歌詞: YouTube字幕（自動生成）")
-            : L("同期歌詞: YouTube字幕")
-        return Self.syncedLyricsResult(lines, footer: footer)
+        return nil
     }
 
     // MARK: - Genius（プレーン）
@@ -1322,7 +1477,9 @@ extension MusicAPI {
                                   as? String) ?? "",
                           query: query),
                       let link = result["url"] as? String,
-                      let url = URL(string: link)
+                      let url = URL(string: link),
+                      url.scheme == "https",
+                      url.host?.lowercased() == "genius.com"
                 else { continue }
                 pageURL = url
                 break
@@ -1353,6 +1510,40 @@ extension MusicAPI {
                                       footer: L("歌詞: Genius"))
     }
 
+    /// ミラー複数を並行に問い合わせ、最初に取れた結果を
+    /// 返す。直列だと先頭ミラーのタイムアウト（8〜10秒）を
+    /// 待ってから次へ進むため、遅いミラー1件で全体が
+    /// 引きずられていた。確定後は残りを取り消す
+    /// （lyricsHTTP側のキャンセル確認で次の候補取得も出ない）
+    static func firstMirrorResult(
+        _ mirrors: [() async -> MusicLyrics?]
+    ) async -> MusicLyrics? {
+        guard !mirrors.isEmpty, !Task.isCancelled else {
+            return nil
+        }
+        let (stream, continuation) = AsyncStream<
+            MusicLyrics?>.makeStream()
+        let tasks = mirrors.map { mirror in
+            Task { continuation.yield(await mirror()) }
+        }
+        return await withTaskCancellationHandler {
+            var finished = 0
+            for await result in stream {
+                finished += 1
+                if let result {
+                    for task in tasks { task.cancel() }
+                    continuation.finish()
+                    return result
+                }
+                if finished == mirrors.count { break }
+            }
+            return nil
+        } onCancel: {
+            for task in tasks { task.cancel() }
+            continuation.finish()
+        }
+    }
+
     // MARK: - 段階内並行取得
 
     /// 同じ段階の提供元を並行に問い合わせ、優先順位順で
@@ -1369,17 +1560,35 @@ extension MusicAPI {
         _ providers: [() async -> MusicLyrics?]
     ) async -> (synced: MusicLyrics?, plain: MusicLyrics?,
                 failed: [Int]) {
-        await withTaskGroup(
-            of: (Int, MusicLyrics?).self
-        ) { group -> (synced: MusicLyrics?,
-                      plain: MusicLyrics?, failed: [Int]) in
-            for (index, provider) in providers.enumerated() {
-                group.addTask { (index, await provider()) }
+        guard !providers.isEmpty, !Task.isCancelled else {
+            return (nil, nil, [])
+        }
+        // withTaskGroupはcancelAll後も全子タスクの終了を
+        // 待つため、キャンセルに反応しにくい提供元
+        // （共有取得待ち等）が1つあると確定後も離脱
+        // できない。非構造化タスク＋AsyncStreamで受け、
+        // 確定時点で下位を取り消して待たずに返す。
+        // 取り消した下位が後から完了しても結果は捨てられ、
+        // lyricsHTTP側のキャンセル確認で次のリクエストも
+        // 出ない。呼び出し元キャンセル時も同様に全て
+        // 取り消して即座に離脱する（未完了分はfailedに
+        // 含めない。試し切っていないため）
+        let (stream, continuation) = AsyncStream<
+            (Int, MusicLyrics?)>.makeStream()
+        let tasks = providers.enumerated().map { index, provider in
+            Task {
+                continuation.yield((index, await provider()))
             }
+        }
+        func cancelRemaining() {
+            for task in tasks { task.cancel() }
+            continuation.finish()
+        }
+        return await withTaskCancellationHandler {
             var finished: Set<Int> = []
             var results: [Int: MusicLyrics] = [:]
             var failed: [Int] = []
-            for await (index, result) in group {
+            for await (index, result) in stream {
                 finished.insert(index)
                 if let result {
                     results[index] = result
@@ -1395,7 +1604,7 @@ extension MusicAPI {
                    (0..<winner).allSatisfy({
                        finished.contains($0)
                    }) {
-                    group.cancelAll()
+                    cancelRemaining()
                     let plain = (0..<winner)
                         .compactMap { results[$0] }
                         .first { $0.lines.isEmpty }
@@ -1406,15 +1615,21 @@ extension MusicAPI {
                     return (results[winner], plain,
                             failed.sorted())
                 }
+                if finished.count == providers.count { break }
             }
+            // 全件終了、または呼び出し元キャンセルで
+            // streamが閉じた場合
             let plain = results.keys.sorted()
                 .compactMap { results[$0] }
                 .first { $0.lines.isEmpty }
             LyricsDiagLog.note(
-                "race終了[失敗添字=\(failed.sorted())"
+                (Task.isCancelled ? "race中断" : "race終了")
+                    + "[失敗添字=\(failed.sorted())"
                     + " 同期=無 プレーン="
                     + (plain == nil ? "無" : "有") + "]")
             return (nil, plain, failed.sorted())
+        } onCancel: {
+            cancelRemaining()
         }
     }
 }

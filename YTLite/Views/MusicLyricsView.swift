@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct SyncedLyricsView: View {
-    @ObservedObject var player: PlayerController
+    /// player全体を購読すると再生状態の変化のたびに
+    /// 歌詞一覧全体が再評価される。位置はclockの
+    /// onReceiveで受け、行が変わった時だけ状態を書く
+    let player: PlayerController
     let lines: [SyncedLyricLine]
     let footer: String?
     /// 誤差調整（秒）。正で歌詞を早める
@@ -16,6 +19,9 @@ struct SyncedLyricsView: View {
     /// 間奏中なら、その間奏の直前の行番号（前奏は-1）。
     /// ドットのアニメーションと追従スクロールに使う
     @State private var activeGapAfter: Int?
+    /// 手動スクロールで自動追従を止めた分。止めている間に
+    /// 行が進んだ／5秒経った時点で現在位置へ戻すため
+    @State private var needsRescroll = false
     /// 間奏表示（"off" / "dots" / "bar"）
     @AppStorage(Settings.interludeStyleKey)
     private var interludeStyle = "dots"
@@ -79,10 +85,13 @@ struct SyncedLyricsView: View {
     /// 目安からドットを動かし始める。単語時刻があれば
     /// 最後の単語の終わり、無ければ文字数からの推定
     /// （カラオケ色付けの上限と同じ係数）
-    private func gapStart(after: Int) -> Double {
+    private func gapStart(after: Int,
+                          nextIndex: Int? = nil) -> Double {
         if after < 0 { return offset }
         let line = lines[after]
-        let gap = gapEnd(after: after) - line.time
+        let end = nextIndex.map { lines[$0].time }
+            ?? gapEnd(after: after)
+        let gap = end - line.time
         let sung: Double
         if let lastEnd = line.words.map(\.end).max(),
            lastEnd > line.time {
@@ -118,27 +127,69 @@ struct SyncedLyricsView: View {
         return after
     }
 
-    /// 歌詞行と間奏ドット行を混ぜた表示行
+    /// 歌詞行と間奏ドット行を混ぜた表示行。
+    /// 次の非空行を後ろから1回で求めておく
+    /// （行ごとに前方走査すると空行が多い歌詞で
+    /// O(n²)になる）。間奏の開始・終了もここで
+    /// 求めて行に持たせ、bodyで再計算しない
     private var rows: [LyricRow] {
-        var result: [LyricRow] = []
-        if hasGap(after: -1) {
-            result.append(.gap(after: -1))
+        guard interludeStyle != "off" else {
+            return lines.map { .line($0) }
         }
-        var previousNonEmpty = -1
+        // nextNonEmpty[i] = i以降の最初の非空行番号
+        var nextNonEmpty = [Int?](repeating: nil,
+                                  count: lines.count + 1)
+        var next: Int?
+        for index in stride(from: lines.count - 1,
+                            through: 0, by: -1) {
+            if !lines[index].text.isEmpty { next = index }
+            nextNonEmpty[index] = next
+        }
+        func gap(after: Int) -> LyricRow? {
+            let nextIndex = after + 1 < lines.count
+                ? nextNonEmpty[after + 1] : nil
+            guard let nextIndex else { return nil }
+            if after < 0 {
+                guard lines[nextIndex].time - offset
+                        >= Self.gapThreshold else { return nil }
+                return .gap(after: -1,
+                            start: 0,
+                            end: lines[nextIndex].time - offset)
+            }
+            guard !lines[after].text.isEmpty,
+                  lines[nextIndex].time - lines[after].time
+                      >= Self.gapThreshold else { return nil }
+            return .gap(after: after,
+                        start: gapStart(after: after,
+                                        nextIndex: nextIndex)
+                            - offset,
+                        end: lines[nextIndex].time - offset)
+        }
+        var result: [LyricRow] = []
+        result.reserveCapacity(lines.count + 4)
+        // 間奏内かどうかは直前の非空行で決まるため、
+        // 同じ判定を空行ごとに繰り返さない
+        var previousHasGap = false
+        if let row = gap(after: -1) {
+            result.append(row)
+            previousHasGap = true
+        }
         for (index, line) in lines.enumerated() {
             if line.text.isEmpty {
                 // ドットを出す間奏内の空行は♪と
                 // 二重表示になるため出さない
-                if !hasGap(after: previousNonEmpty) {
+                if !previousHasGap {
                     result.append(.line(line))
                 }
                 continue
             }
             result.append(.line(line))
-            if hasGap(after: index) {
-                result.append(.gap(after: index))
+            if let row = gap(after: index) {
+                result.append(row)
+                previousHasGap = true
+            } else {
+                previousHasGap = false
             }
-            previousNonEmpty = index
         }
         return result
     }
@@ -153,35 +204,28 @@ struct SyncedLyricsView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     ForEach(rows) { row in
-                        if case .gap(let after) = row {
+                        if case .gap(let after, let start,
+                                     let end) = row {
                             Group {
                                 if interludeStyle == "bar" {
                                     InterludeBarView(
                                         player: player,
                                         active: activeGapAfter
                                             == after,
-                                        start: gapStart(after: after)
-                                            - offset,
-                                        end: gapEnd(after: after)
-                                            - offset)
+                                        start: start, end: end)
                                 } else {
                                     InterludeDotsView(
                                         player: player,
                                         active: activeGapAfter
                                             == after,
-                                        start: gapStart(after: after)
-                                            - offset,
-                                        end: gapEnd(after: after)
-                                            - offset)
+                                        start: start, end: end)
                                 }
                             }
                                 .frame(maxWidth: .infinity,
                                        alignment: .leading)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    player.seek(to: max(
-                                        gapStart(after: after)
-                                            - offset, 0))
+                                    player.seek(to: max(start, 0))
                                     if !player.isPlaying {
                                         player.play()
                                     }
@@ -254,15 +298,38 @@ struct SyncedLyricsView: View {
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8)
-                    .onChanged { _ in manualScrollAt = Date() })
+                    .onChanged { _ in
+                        // 移動のたびに状態を書くと一覧全体が
+                        // 再評価される。0.75秒に1回で十分
+                        // （自動追従の停止は5秒なので、
+                        // ドラッグ中は更新され続ける）
+                        let now = Date()
+                        if manualScrollAt.map({
+                            now.timeIntervalSince($0) >= 0.75
+                        }) ?? true {
+                            manualScrollAt = now
+                        }
+                    }
+                    .onEnded { _ in
+                        manualScrollAt = Date()
+                        needsRescroll = true
+                    })
             .onChange(of: currentIndex) { _, index in
-                guard index >= 0, shouldAutoScroll else { return }
+                guard index >= 0 else { return }
+                guard shouldAutoScroll else {
+                    needsRescroll = true
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo(index, anchor: .center)
                 }
             }
             .onChange(of: activeGapAfter) { _, gap in
-                guard let gap, shouldAutoScroll else { return }
+                guard let gap else { return }
+                guard shouldAutoScroll else {
+                    needsRescroll = true
+                    return
+                }
                 withAnimation(.easeInOut(duration: 0.35)) {
                     proxy.scrollTo("gap-\(gap)", anchor: .center)
                 }
@@ -275,6 +342,21 @@ struct SyncedLyricsView: View {
                 let gap = activeGap(at: time, index: index)
                 if gap != activeGapAfter {
                     activeGapAfter = gap
+                }
+                // 手動スクロールで止めた追従は、行が
+                // 変わらなくても5秒経ったら現在位置へ戻す
+                // （長い行・間奏で戻らない穴を塞ぐ）
+                if needsRescroll, shouldAutoScroll {
+                    needsRescroll = false
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        if let gap {
+                            proxy.scrollTo("gap-\(gap)",
+                                           anchor: .center)
+                        } else if index >= 0 {
+                            proxy.scrollTo(index,
+                                           anchor: .center)
+                        }
+                    }
                 }
             }
             .onAppear {
@@ -291,14 +373,53 @@ struct SyncedLyricsView: View {
     }
 }
 
+/// 補間アンカー（メディア時刻、その時点の壁時計、実速度）。
+/// カラオケ行・間奏ドット・間奏バーで共通に使う
+private struct InterpolatedAnchor {
+    var media: Double = 0
+    var wall: Date = Date()
+    var rate: Double = 1
+
+    mutating func reset(media: Double, rate: Double) {
+        self.media = media
+        wall = Date()
+        self.rate = rate
+    }
+
+    /// clock更新への追従。大きな跳びは即合わせ、
+    /// 通常は緩やかに寄せる（補正を強くすると
+    /// 色・ドットの進みが跳んで見える）
+    mutating func follow(clockTime: Double, playing: Bool,
+                         rate: Double) {
+        let predicted = time(at: Date(), playing: true,
+                             fallback: clockTime)
+        if abs(clockTime - predicted) > 0.6 || !playing {
+            media = clockTime
+        } else {
+            media = predicted + (clockTime - predicted) * 0.25
+        }
+        wall = Date()
+        self.rate = rate
+    }
+
+    func time(at date: Date, playing: Bool,
+              fallback: Double) -> Double {
+        guard playing else { return fallback }
+        return media + date.timeIntervalSince(wall) * rate
+    }
+}
+
 /// 現在行の文字追従。行の開始〜次行開始の時間を文字数で
 /// 割り、再生位置に応じて歌い終わった文字から白くしていく。
 /// 位置は0.25秒ごとのPlaybackClock更新をアンカーに実速度で
 /// 補間し（弾幕と同じ方式）、現在行だけ30fpsで描き直す。
 /// 一時停止中はTimelineViewを止めるので負荷はほぼ無い
 struct KaraokeLyricLineView: View {
-    @ObservedObject var player: PlayerController
-    @ObservedObject private var clock: PlaybackClock
+    /// player／clockを購読すると非現在行まで0.25秒ごとに
+    /// 再評価される。onReceiveで受け、現在行の時だけ
+    /// 状態を書く（非現在行は再描画されない）
+    let player: PlayerController
+    @State private var isPlaying: Bool
     /// 現在行でなければ薄い通常表示にし、30fps描画も止める
     let isCurrent: Bool
     let text: String
@@ -311,17 +432,26 @@ struct KaraokeLyricLineView: View {
     private let cumulativeWeights: [Double]
     private let totalWeight: Double
 
-    // 補間アンカー: (メディア時刻, その時点の壁時計, 実速度)
-    @State private var anchorMedia: Double = 0
-    @State private var anchorWall: Date = Date()
-    @State private var anchorRate: Double = 1
+    @State private var anchor = InterpolatedAnchor()
+    /// 単語表示の前計算（接頭辞除去・空白補い済み）。
+    /// 30fpsの再描画で文字列処理を繰り返さない
+    private let preparedWords: [PreparedWord]
+    /// 単語が時刻順に重ならず並んでいるか。
+    /// 並んでいれば歌い終わり／境界／未了の3区間で描ける
+    private let wordsAreSequential: Bool
+
+    private struct PreparedWord {
+        let time: Double
+        let end: Double
+        let text: String
+    }
 
     init(player: PlayerController, isCurrent: Bool,
          text: String,
          words: [SyncedLyricWord] = [],
          start: Double, end: Double) {
         self.player = player
-        _clock = ObservedObject(wrappedValue: player.clock)
+        _isPlaying = State(initialValue: player.isPlaying)
         self.isCurrent = isCurrent
         self.text = text
         self.words = words
@@ -338,6 +468,43 @@ struct KaraokeLyricLineView: View {
         self.characters = characters
         self.cumulativeWeights = cumulative
         self.totalWeight = running
+        var prepared: [PreparedWord] = []
+        prepared.reserveCapacity(words.count)
+        for (index, word) in words.enumerated() {
+            // 保存済み歌詞の単語側 "v1:" 接頭辞を落とす
+            var wordText = word.text
+            if index == 0 {
+                let trimmed = wordText.trimmingCharacters(
+                    in: .whitespaces)
+                if trimmed.count >= 3,
+                   trimmed.hasPrefix("v"),
+                   trimmed[trimmed.index(
+                       trimmed.startIndex,
+                       offsetBy: 1)].isNumber,
+                   trimmed[trimmed.index(
+                       trimmed.startIndex,
+                       offsetBy: 2)] == ":" {
+                    wordText = String(trimmed.dropFirst(3))
+                        .trimmingCharacters(in: .whitespaces)
+                }
+            }
+            if wordText.isEmpty { continue }
+            // 提供先の単語に末尾スペースが無いと英語が
+            // 詰まって見えるため、単語間に補う
+            if index > 0,
+               let prev = words[index - 1].text.last,
+               let first = word.text.first,
+               !prev.isWhitespace, !first.isWhitespace,
+               prev.isASCII, first.isASCII {
+                wordText = " " + wordText
+            }
+            prepared.append(PreparedWord(
+                time: word.time, end: word.end,
+                text: wordText))
+        }
+        self.preparedWords = prepared
+        self.wordsAreSequential = zip(prepared, prepared.dropFirst())
+            .allSatisfy { $0.end <= $1.time + 0.001 }
     }
 
     /// 現在行でない間の表示。カラオケ開始直後の
@@ -350,7 +517,7 @@ struct KaraokeLyricLineView: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: !player.isPlaying
+                                paused: !isPlaying
                                     || !isCurrent)) { context in
             Text(isCurrent
                  ? attributed(at: interpolatedTime(at: context.date))
@@ -363,44 +530,35 @@ struct KaraokeLyricLineView: View {
             // 現在行になった時点で補間アンカーを合わせ直す
             // （非現在行の間はclock更新を受けていない）
             guard current else { return }
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
-        .onChange(of: clock.currentTime) { _, newValue in
+        .onReceive(player.clock.$currentTime) { newValue in
             guard isCurrent else { return }
-            // シーク等の大きな跳びは即アンカー更新、通常は緩やかに
-            // 寄せる（補正を強くすると色の進みが跳んで見える）
-            let predicted = interpolatedTime(at: Date())
-            if abs(newValue - predicted) > 0.6 || !player.isPlaying {
-                anchorMedia = newValue
-            } else {
-                anchorMedia = predicted + (newValue - predicted) * 0.25
-            }
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+            anchor.follow(clockTime: newValue,
+                          playing: isPlaying,
+                          rate: Double(player.effectiveRate))
         }
-        .onChange(of: player.effectiveRate) { _, newRate in
-            anchorMedia = interpolatedTime(at: Date())
-            anchorWall = Date()
-            anchorRate = Double(newRate)
+        .onReceive(player.$effectiveRate) { newRate in
+            guard isCurrent else { return }
+            anchor.reset(media: interpolatedTime(at: Date()),
+                         rate: Double(newRate))
         }
-        .onChange(of: player.isPlaying) { _, _ in
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+        .onReceive(player.$isPlaying) { playing in
+            if isPlaying != playing { isPlaying = playing }
+            guard isCurrent else { return }
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
         .onAppear {
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
     }
 
     private func interpolatedTime(at date: Date) -> Double {
-        guard player.isPlaying else { return player.currentTime }
-        return anchorMedia
-            + date.timeIntervalSince(anchorWall) * anchorRate
+        anchor.time(at: date, playing: isPlaying,
+                    fallback: player.currentTime)
     }
 
     /// 文字種で重み付けする。拗音・促音は短く、長音は
@@ -423,40 +581,55 @@ struct KaraokeLyricLineView: View {
     }
 
     private func attributed(at now: Double) -> AttributedString {
-        // 提供先の単語時刻がある行は推定せずそのまま使う
-        if !words.isEmpty {
-            var result = AttributedString()
-            for (index, word) in words.enumerated() {
-                // 保存済み歌詞の単語側 "v1:" 接頭辞を落とす
-                var wordText = word.text
-                if index == 0 {
-                    let trimmed = wordText.trimmingCharacters(
-                        in: .whitespaces)
-                    if trimmed.count >= 3,
-                       trimmed.hasPrefix("v"),
-                       trimmed[trimmed.index(
-                           trimmed.startIndex,
-                           offsetBy: 1)].isNumber,
-                       trimmed[trimmed.index(
-                           trimmed.startIndex,
-                           offsetBy: 2)] == ":" {
-                        wordText = String(
-                            trimmed.dropFirst(3))
-                            .trimmingCharacters(
-                                in: .whitespaces)
+        // 提供先の単語時刻がある行は推定せずそのまま使う。
+        // 文字列処理は前計算済み。単語が重ならず並んで
+        // いれば、色は歌い終わり／境界の1単語／未了の
+        // 3区間しかないため、30fpsで全単語分の
+        // AttributedStringを作らない
+        if !preparedWords.isEmpty {
+            if wordsAreSequential {
+                var lo = 0
+                var hi = preparedWords.count
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    if preparedWords[mid].end <= now {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
                     }
                 }
-                if wordText.isEmpty { continue }
-                // 提供先の単語に末尾スペースが無いと英語が
-                // 詰まって見えるため、単語間に補う
-                if index > 0,
-                   let prev = words[index - 1].text.last,
-                   let first = word.text.first,
-                   !prev.isWhitespace, !first.isWhitespace,
-                   prev.isASCII, first.isASCII {
-                    result += AttributedString(" ")
+                let boundary = lo
+                var result = AttributedString()
+                if boundary > 0 {
+                    var sung = AttributedString(
+                        preparedWords[..<boundary]
+                            .map(\.text).joined())
+                    sung.foregroundColor = Color.white
+                    result += sung
                 }
-                var part = AttributedString(wordText)
+                if boundary < preparedWords.count {
+                    let word = preparedWords[boundary]
+                    let span = max(word.end - word.time, 0.05)
+                    let progress = min(
+                        max((now - word.time) / span, 0), 1)
+                    var current = AttributedString(word.text)
+                    current.foregroundColor = Color.white
+                        .opacity(0.45 + 0.55 * progress)
+                    result += current
+                }
+                if boundary + 1 < preparedWords.count {
+                    var rest = AttributedString(
+                        preparedWords[(boundary + 1)...]
+                            .map(\.text).joined())
+                    rest.foregroundColor = Color.white
+                        .opacity(0.45)
+                    result += rest
+                }
+                return result
+            }
+            var result = AttributedString()
+            for word in preparedWords {
+                var part = AttributedString(word.text)
                 let span = max(word.end - word.time, 0.05)
                 let progress = min(
                     max((now - word.time) / span, 0), 1)
@@ -524,12 +697,13 @@ struct KaraokeLyricLineView: View {
 /// （前奏は-1）
 private enum LyricRow: Identifiable {
     case line(SyncedLyricLine)
-    case gap(after: Int)
+    /// 間奏（直前の行番号、開始・終了のメディア時刻）
+    case gap(after: Int, start: Double, end: Double)
 
     var id: String {
         switch self {
         case .line(let line): return "line-\(line.id)"
-        case .gap(let after): return "gap-\(after)"
+        case .gap(let after, _, _): return "gap-\(after)"
         }
     }
 }
@@ -543,27 +717,27 @@ private enum LyricRow: Identifiable {
 /// 生成されない。再生位置はカラオケ行と同じく
 /// 0.25秒ごとのclock更新をアンカーに補間する
 private struct InterludeDotsView: View {
-    @ObservedObject var player: PlayerController
-    @ObservedObject private var clock: PlaybackClock
+    /// 非アクティブな間奏までclockで再描画しないよう
+    /// 購読せずonReceiveで受ける（アクティブ時だけ書く）
+    let player: PlayerController
+    @State private var isPlaying: Bool
     let active: Bool
     /// 間奏の開始・終了（メディア時刻）
     let start: Double
     let end: Double
 
-    @State private var anchorMedia: Double = 0
-    @State private var anchorWall: Date = Date()
-    @State private var anchorRate: Double = 1
+    @State private var anchor = InterpolatedAnchor()
 
     init(player: PlayerController, active: Bool,
          start: Double, end: Double) {
         self.player = player
-        _clock = ObservedObject(wrappedValue: player.clock)
+        _isPlaying = State(initialValue: player.isPlaying)
         self.active = active
         self.start = start
         self.end = end
     }
 
-    private var playing: Bool { player.isPlaying }
+    private var playing: Bool { isPlaying }
 
     var body: some View {
         TimelineView(
@@ -585,33 +759,40 @@ private struct InterludeDotsView: View {
             }
             .frame(height: 30)
         }
-        .onChange(of: clock.currentTime) { _, newValue in
-            let predicted = interpolatedTime(at: Date())
-            if abs(newValue - predicted) > 0.6 || !playing {
-                anchorMedia = newValue
-            } else {
-                anchorMedia = predicted
-                    + (newValue - predicted) * 0.25
-            }
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+        .onChange(of: active) { _, nowActive in
+            // アクティブになった時点でアンカーを合わせ直す
+            // （非アクティブの間はclock更新を受けていない）
+            guard nowActive else { return }
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
-        .onChange(of: player.isPlaying) { _, _ in
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+        .onReceive(player.clock.$currentTime) { newValue in
+            guard active else { return }
+            anchor.follow(clockTime: newValue,
+                          playing: playing,
+                          rate: Double(player.effectiveRate))
+        }
+        .onReceive(player.$effectiveRate) { newRate in
+            // 再生速度の変更に間奏の進みも追従させる
+            guard active else { return }
+            anchor.reset(media: interpolatedTime(at: Date()),
+                         rate: Double(newRate))
+        }
+        .onReceive(player.$isPlaying) { playing in
+            if isPlaying != playing { isPlaying = playing }
+            guard active else { return }
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
         .onAppear {
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
     }
 
     private func interpolatedTime(at date: Date) -> Double {
-        guard playing else { return player.currentTime }
-        return anchorMedia
-            + date.timeIntervalSince(anchorWall) * anchorRate
+        anchor.time(at: date, playing: playing,
+                    fallback: player.currentTime)
     }
 
     /// 間奏の進行率0〜1。間奏中でなければ0。
@@ -654,26 +835,26 @@ private struct InterludeDotsView: View {
 /// 横バーの白い部分が間奏の進行で伸びる。
 /// 間奏中かつ再生中だけ30fpsで描き直す
 private struct InterludeBarView: View {
-    @ObservedObject var player: PlayerController
-    @ObservedObject private var clock: PlaybackClock
+    /// 非アクティブな間奏までclockで再描画しないよう
+    /// 購読せずonReceiveで受ける（アクティブ時だけ書く）
+    let player: PlayerController
+    @State private var isPlaying: Bool
     let active: Bool
     let start: Double
     let end: Double
 
-    @State private var anchorMedia: Double = 0
-    @State private var anchorWall: Date = Date()
-    @State private var anchorRate: Double = 1
+    @State private var anchor = InterpolatedAnchor()
 
     init(player: PlayerController, active: Bool,
          start: Double, end: Double) {
         self.player = player
-        _clock = ObservedObject(wrappedValue: player.clock)
+        _isPlaying = State(initialValue: player.isPlaying)
         self.active = active
         self.start = start
         self.end = end
     }
 
-    private var playing: Bool { player.isPlaying }
+    private var playing: Bool { isPlaying }
 
     var body: some View {
         TimelineView(
@@ -695,33 +876,40 @@ private struct InterludeBarView: View {
             .frame(height: 4)
             .padding(.vertical, 13)
         }
-        .onChange(of: clock.currentTime) { _, newValue in
-            let predicted = interpolatedTime(at: Date())
-            if abs(newValue - predicted) > 0.6 || !playing {
-                anchorMedia = newValue
-            } else {
-                anchorMedia = predicted
-                    + (newValue - predicted) * 0.25
-            }
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+        .onChange(of: active) { _, nowActive in
+            // アクティブになった時点でアンカーを合わせ直す
+            // （非アクティブの間はclock更新を受けていない）
+            guard nowActive else { return }
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
-        .onChange(of: player.isPlaying) { _, _ in
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+        .onReceive(player.clock.$currentTime) { newValue in
+            guard active else { return }
+            anchor.follow(clockTime: newValue,
+                          playing: playing,
+                          rate: Double(player.effectiveRate))
+        }
+        .onReceive(player.$effectiveRate) { newRate in
+            // 再生速度の変更に間奏の進みも追従させる
+            guard active else { return }
+            anchor.reset(media: interpolatedTime(at: Date()),
+                         rate: Double(newRate))
+        }
+        .onReceive(player.$isPlaying) { playing in
+            if isPlaying != playing { isPlaying = playing }
+            guard active else { return }
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
         .onAppear {
-            anchorMedia = player.currentTime
-            anchorWall = Date()
-            anchorRate = Double(player.effectiveRate)
+            anchor.reset(media: player.currentTime,
+                         rate: Double(player.effectiveRate))
         }
     }
 
     private func interpolatedTime(at date: Date) -> Double {
-        guard playing else { return player.currentTime }
-        return anchorMedia
-            + date.timeIntervalSince(anchorWall) * anchorRate
+        anchor.time(at: date, playing: playing,
+                    fallback: player.currentTime)
     }
 
     /// ドットと同じ進行率（前後1秒は余白）

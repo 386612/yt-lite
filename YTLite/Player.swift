@@ -139,6 +139,24 @@ final class PlayerController: ObservableObject {
     var sponsorBlockEnabled = true
     private var sponsorSegments: [SponsorBlock.Segment] = []
     private var skipNoticeTask: Task<Void, Never>? = nil
+    /// 候補準備タイムアウト。保持して候補切替・ready・
+    /// 停止で取り消す（候補ごとにsleepタスクが積み上がらない）
+    private var candidateTimeoutTask: Task<Void, Never>? = nil
+    private var sponsorBlockTask: Task<Void, Never>? = nil
+    private var captionTask: Task<Void, Never>? = nil
+    private var delayedPlayTask: Task<Void, Never>? = nil
+    private var mediaResetTask: Task<Void, Never>? = nil
+    private var audioTracksTask: Task<Void, Never>? = nil
+
+    /// 音声トラック一覧の取り直しを保持して行う。
+    /// アイテム差し替えのたびに前の取り直しを取り消し、
+    /// 古いアイテム向けの取得を積み上げない
+    private func scheduleRefreshAudioTracks() {
+        audioTracksTask?.cancel()
+        audioTracksTask = Task { [weak self] in
+            await self?.refreshAudioTracks()
+        }
+    }
     @Published var captionTracks: [InnerTube.CaptionTrackInfo] = []
     @Published var selectedCaptionID: String? = nil // nil=字幕OFF
     /// HLSマスターの音声レンディション（複数音声の吹き替え等）。
@@ -220,6 +238,15 @@ final class PlayerController: ObservableObject {
     private var streamLoader: StreamProxyLoader?
     /// Musicキャッシュ流用キャプチャのローダー保持
     private var captureLoader: MusicCacheCaptureLoader?
+
+    /// キャプチャローダーを手放す。URLSessionがdelegate
+    /// （ローダー自身）を保持するため、nil代入だけでは
+    /// 循環参照で解放されず取得も止まらない。手放す
+    /// 箇所は必ずここを通す
+    private func releaseCaptureLoader() {
+        captureLoader?.invalidate()
+        captureLoader = nil
+    }
     /// Music再生のキャッシュ対象判定用コンテキスト。
     /// MusicViewがload時に渡し、通常再生ではnil
     private var musicCacheContext:
@@ -586,6 +613,10 @@ final class PlayerController: ObservableObject {
                     self.lastLoaderStatusCandidateURL = candidateURL
                 }
             }
+            // 再読み込み等で同じwriterのままローダーだけ
+            // 作り直す場合、旧ローダーを先に止める
+            // （上書きだけだと旧sessionがリークする）
+            releaseCaptureLoader()
             captureLoader = capture
             asset = AVURLAsset(
                 url: MusicCacheCaptureLoader.proxied(url),
@@ -1121,7 +1152,7 @@ final class PlayerController: ObservableObject {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: previousID)
         }
-        captureLoader = nil
+        releaseCaptureLoader()
         musicCacheContext = audioOnly
             ? musicCacheVideo.map {
                 (video: $0,
@@ -1129,6 +1160,16 @@ final class PlayerController: ObservableObject {
             } : nil
         loadTask?.cancel()
         loadTask = nil
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
+        sponsorBlockTask?.cancel()
+        sponsorBlockTask = nil
+        captionTask?.cancel()
+        captionTask = nil
+        delayedPlayTask?.cancel()
+        delayedPlayTask = nil
+        mediaResetTask?.cancel()
+        mediaResetTask = nil
         flushWatchHistory()
         // 画面が先に次の動画／曲へ変わるため、解決が終わるまで
         // 前のアイテムを残すと新画面で旧動画が流れ、位置監視が
@@ -1143,6 +1184,9 @@ final class PlayerController: ObservableObject {
         isPlaying = false
         boosting = false
         boostWasPlaying = false
+        // 長押し2倍速中に切り替えた場合、effectiveRateに
+        // 2.0が残ると新曲の再開処理が2倍速で始めてしまう
+        effectiveRate = rate
         if currentVideoID != videoID {
             mediaResetRetryCount = 0
         }
@@ -1154,11 +1198,17 @@ final class PlayerController: ObservableObject {
         prefetchTask?.cancel()
         seekResumeTask?.cancel()
         seekResumeTask = nil
+        // 旧曲のシーク完了が新曲を再生しないよう世代を
+        // 進める（完了側のitem照合と二重に守る）
+        seekGeneration += 1
         pendingSeekTarget = nil
         isLoading = true
         isBuffering = false
         errorMessage = nil
         currentTime = 0
+        // 前動画のバッファ割合・ライブ遅れを持ち越さない
+        bufferedFraction = 0
+        clock.liveBehind = nil
         duration = 0
         self.expectedDuration = 0
         pendingExpectedDuration = audioOnly ? expectedDuration : 0
@@ -1330,17 +1380,22 @@ final class PlayerController: ObservableObject {
             if let track { selectCaption(track) }
         }
         if sponsorBlockEnabled {
-            Task { [weak self] in
+            sponsorBlockTask?.cancel()
+            sponsorBlockTask = Task { [weak self] in
                 // 初回セグメント取得と帯域・接続を取り合わないよう
                 // 再生が実際に始まってから取る（最大2秒待ち）。
                 // 準備完了（isLoading解除）時点では初回セグメント
                 // 取得の最中なので、そこで始めると競合する
                 for _ in 0..<20 {
                     guard let self, self.currentVideoID == videoID else { return }
-                    if self.playbackStarted
-                        || self.errorMessage != nil { break }
+                    // 再生がエラーで止まったら取得しない
+                    // （表示されない区間の取得で帯域を使わない）
+                    if self.errorMessage != nil { return }
+                    if self.playbackStarted { break }
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
+                guard let self, self.currentVideoID == videoID,
+                      self.errorMessage == nil else { return }
                 let segments = await SponsorBlock.segments(videoID: videoID)
                 guard let self, self.currentVideoID == videoID else { return }
                 self.sponsorSegments = segments
@@ -1406,6 +1461,12 @@ final class PlayerController: ObservableObject {
                 currentAttemptProxied = true
             }
         }
+        if captureWriter == nil {
+            // キャプチャ対象でない候補へ移る場合、旧
+            // ローダーを残さない（makeAsset側はキャプチャ
+            // 時の差し替えだけを見るため）
+            releaseCaptureLoader()
+        }
         let (item, loader) = makeItem(
             attempt: attempt, captureWriter: captureWriter)
         streamLoader = loader
@@ -1464,7 +1525,7 @@ final class PlayerController: ObservableObject {
            let videoID = currentVideoID {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: videoID)
-            captureLoader = nil
+            releaseCaptureLoader()
         }
         if currentTime > 1 {
             pendingResumeTime = currentTime
@@ -1559,13 +1620,15 @@ final class PlayerController: ObservableObject {
         // タイムアウト（15秒）に合わせて長く待ってから
         // エラー化する（無限ローディング防止）
         let hasNext = candidateIndex + 1 < attempts.count
-        Task {
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = Task { [weak self] in
             try? await Task.sleep(
                 nanoseconds: hasNext
                     ? (attempt.candidate.isFilteredHLS
                         ? 6_000_000_000 : 4_000_000_000)
                     : 15_000_000_000)
-            guard generation == loadGeneration,
+            guard let self, !Task.isCancelled,
+                  generation == loadGeneration,
                   currentAttemptGeneration == attemptGeneration,
                   attemptIndex == candidateIndex,
                   item === player.currentItem,
@@ -1588,6 +1651,8 @@ final class PlayerController: ObservableObject {
                 == attempt.candidate.url,
               readyHandledItem !== item else { return }
         readyHandledItem = item
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
         isLoading = false
         readyAt = Date()
         // トラック一覧はready後に揃うことがあるため、
@@ -1595,7 +1660,7 @@ final class PlayerController: ObservableObject {
         applyVideoTrackState(to: item)
         // 音声レンディション一覧はアイテム準備後にしか
         // 取れないため、ready時点で取り直す
-        Task { await refreshAudioTracks() }
+        scheduleRefreshAudioTracks()
         Settings.playbackDebug = String(
             format: L("タップ→準備完了 %.2f秒（%@）/ 解決: %@"),
             Date().timeIntervalSince(loadStartedAt),
@@ -1616,7 +1681,8 @@ final class PlayerController: ObservableObject {
             if currentAudioOnly, !resumed {
                 // 曲冒頭が音声経路の立ち上がりに食われない
                 // よう、開始だけ少し遅らせる
-                Task { [weak self] in
+                delayedPlayTask?.cancel()
+                delayedPlayTask = Task { [weak self] in
                     try? await Task.sleep(
                         nanoseconds: 250_000_000)
                     guard let self,
@@ -1849,6 +1915,8 @@ final class PlayerController: ObservableObject {
                 == attempt.candidate.url,
               failedHandledItem !== item else { return }
         failedHandledItem = item
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
         // 失敗したURL種別の切り分け用（無ければ従来表示のまま）
         let diagnostic = Self.sanitizedErrorComment(
             item.errorLog()?.events.last?.errorComment)
@@ -1889,9 +1957,11 @@ final class PlayerController: ObservableObject {
                mediaResetRetryCount < 2 {
                 mediaResetRetryCount += 1
                 errorMessage = nil
-                Task { @MainActor [weak self] in
+                mediaResetTask?.cancel()
+                mediaResetTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(
                         nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else { return }
                     self?.reloadCurrentPlayback()
                 }
                 return
@@ -2230,7 +2300,7 @@ final class PlayerController: ObservableObject {
                      expectedDuration: expectedDuration,
                      autoplay: shouldPlay)
             preferredAudioTrackID = savedAudioTrackID
-            Task { await refreshAudioTracks() }
+            scheduleRefreshAudioTracks()
             chapters = savedChapters
             if savedDuration > 0 { duration = savedDuration }
             bufferedFraction = 0
@@ -2393,9 +2463,11 @@ final class PlayerController: ObservableObject {
         selectedCaptionID = track?.id
         captionCues = []
         currentCaption = nil
+        captionTask?.cancel()
+        captionTask = nil
         guard let track else { return }
         let videoID = currentVideoID
-        Task {
+        captionTask = Task { [weak self] in
             let cues = await InnerTube.captionCues(track: track)
             // 字幕取得本体（timedtext取得・解析）は
             // InnerTube.captionCues側で、HTTP失敗・空応答・
@@ -2411,7 +2483,9 @@ final class PlayerController: ObservableObject {
                     : "字幕取得: \(cues.count)件"
                         + " lang=\(track.languageCode)"
                         + " auto=\(track.isAutoGenerated)")
-            guard currentVideoID == videoID, selectedCaptionID == track.id else { return }
+            guard let self, !Task.isCancelled,
+                  currentVideoID == videoID,
+                  selectedCaptionID == track.id else { return }
             captionCues = cues
             updateCaption(at: currentTime)
         }
@@ -2610,12 +2684,16 @@ final class PlayerController: ObservableObject {
                   audioOnly: Bool = false,
                   expectedDuration: Double = 0,
                   autoplay: Bool = true) {
-        if let previousID = currentVideoID,
-           previousID != videoID {
+        // 同じ曲のキャッシュファイル再生へ移る場合も
+        // キャプチャを捨てる。ファイル再生では取得データが
+        // もう流れてこないため、未確認・未完了のキャプチャは
+        // 完了できず孤児化する（確認済みで完了済みの分は
+        // cancelPlaybackCapture側が登録を続ける）
+        if let previousID = currentVideoID {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: previousID)
         }
-        captureLoader = nil
+        releaseCaptureLoader()
         musicCacheContext = nil
         // ローカル再生はサーバー履歴に送らない
         // （trackingURLを取るための解決をしないため）
@@ -2625,6 +2703,16 @@ final class PlayerController: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         prefetchTask?.cancel()
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
+        sponsorBlockTask?.cancel()
+        sponsorBlockTask = nil
+        captionTask?.cancel()
+        captionTask = nil
+        delayedPlayTask?.cancel()
+        delayedPlayTask = nil
+        mediaResetTask?.cancel()
+        mediaResetTask = nil
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
         seekResumeTask?.cancel()
@@ -2634,6 +2722,7 @@ final class PlayerController: ObservableObject {
         pendingResumeTime = 0
         boosting = false
         boostWasPlaying = false
+        effectiveRate = rate
         // 前アイテムを止め、一時停止保持なら最初から
         // 再生意図なしで開く（ready時の自動再生も効かない）
         player.pause()
@@ -2693,6 +2782,7 @@ final class PlayerController: ObservableObject {
         ended = false
         currentTime = 0
         bufferedFraction = 0
+        clock.liveBehind = nil
         // キャッシュした音声のみ形式も長さ2倍誤認があり得る。
         // 曲情報の実長を渡し、表示・終端補正に使う
         // （終端を切るのは誤認を確認した時だけ。位置監視側）
@@ -2716,7 +2806,7 @@ final class PlayerController: ObservableObject {
                     // バックグラウンド音声継続中はreadyでも
                     // 映像無効化を適用する（attach側と同等）
                     self.applyVideoTrackState(to: item)
-                    Task { await self.refreshAudioTracks() }
+                    self.scheduleRefreshAudioTracks()
                     if self.wantsToPlay, self.player.rate == 0 {
                         self.play()
                     }
@@ -2755,7 +2845,7 @@ final class PlayerController: ObservableObject {
         if item.status == .readyToPlay {
             isLoading = false
             readyAt = Date()
-            Task { await refreshAudioTracks() }
+            scheduleRefreshAudioTracks()
         }
         if autoplay {
             play()
@@ -2780,8 +2870,13 @@ final class PlayerController: ObservableObject {
         boostWasPlaying = false
         wantsToPlay = true
         // 音声セッションは再生開始時に有効化する（起動時に有効化すると
-        // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）
-        try? AVAudioSession.sharedInstance().setActive(true)
+        // 他アプリの音楽を止めてしまうため、App側ではカテゴリ設定のみ）。
+        // load開始時に裏で有効化済みなら、再生のたびに
+        // メインスレッドで同期setActiveしない
+        if !audioSessionActivated {
+            audioSessionActivated = true
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
         if ended {
             ended = false
             player.seek(to: .zero)
@@ -2842,6 +2937,11 @@ final class PlayerController: ObservableObject {
 
     func setRate(_ newRate: Float) {
         rate = newRate
+        // rateが0（読み込み・stall・シーク待ち）でも
+        // effectiveRateを即更新する。古いままだとシーク
+        // 完了・再開監視が旧速度で再生を再開し、弾幕の
+        // 補間速度とも食い違う
+        effectiveRate = newRate
         if player.rate > 0 { applyRate() }
     }
 
@@ -2883,6 +2983,11 @@ final class PlayerController: ObservableObject {
         ended = false
         seekGeneration += 1
         let generation = seekGeneration
+        // 完了通知はこのアイテムのものだけ受ける。
+        // load/stopの世代更新に加え、候補切替・画質切替・
+        // 再読み込みでアイテムが替わった場合も旧シークの
+        // 完了が新アイテムを再生しないようにする
+        let seekItem = player.currentItem
         pendingSeekTarget = seconds
         pendingSeekStartedAt = Date()
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
@@ -2908,7 +3013,10 @@ final class PlayerController: ObservableObject {
             [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self,
-                      generation == self.seekGeneration else { return }
+                      generation == self.seekGeneration,
+                      let seekItem,
+                      seekItem === self.player.currentItem
+                else { return }
                 self.pendingSeekTarget = nil
                 // finished=falseでも再開を試みる。直後の
                 // playImmediately等でシークが中断扱いになると
@@ -2926,7 +3034,8 @@ final class PlayerController: ObservableObject {
         if wantsToPlay {
             player.playImmediately(atRate: effectiveRate)
             refreshBuffering()
-            startSeekResumeWatchdog(generation: generation)
+            startSeekResumeWatchdog(
+                generation: generation, item: seekItem)
         } else {
             seekResumeTask?.cancel()
             seekResumeTask = nil
@@ -2941,13 +3050,17 @@ final class PlayerController: ObservableObject {
     /// ままになるため、シーク時だけ最大30秒・0.5秒間隔で
     /// 確認する（再生状態になれば即終了。一時停止・停止・
     /// 読み直し・次のシークで打ち切る）
-    private func startSeekResumeWatchdog(generation: Int) {
+    private func startSeekResumeWatchdog(
+        generation: Int, item seekItem: AVPlayerItem?) {
         seekResumeTask?.cancel()
         seekResumeTask = Task { [weak self] in
             for tick in 0..<60 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard let self, !Task.isCancelled,
-                      generation == self.seekGeneration else { return }
+                      generation == self.seekGeneration,
+                      let seekItem,
+                      seekItem === self.player.currentItem
+                else { return }
                 if !self.wantsToPlay || self.ended
                     || self.errorMessage != nil {
                     return
@@ -2989,7 +3102,9 @@ final class PlayerController: ObservableObject {
     struct PlaybackStat: Identifiable {
         var label: String
         var value: String
-        var id: String { label }
+        /// 同名ラベル（映像／音声トラックが複数ある場合等）でも
+        /// 重複しないID。add側で連番を付ける
+        var id: String
     }
 
     /// 映像の実アスペクト比（幅÷高さ）。未取得ならnil。
@@ -3170,7 +3285,13 @@ final class PlayerController: ObservableObject {
         var rows: [PlaybackStat] = []
         func add(_ label: String, _ value: String?) {
             if let value, !value.isEmpty {
-                rows.append(PlaybackStat(label: label, value: value))
+                let duplicateCount = rows.filter {
+                    $0.label == label
+                }.count
+                rows.append(PlaybackStat(
+                    label: label, value: value,
+                    id: duplicateCount == 0
+                        ? label : "\(label)#\(duplicateCount)"))
             }
         }
         func bitrate(_ bps: Double) -> String? {
@@ -3433,12 +3554,15 @@ final class PlayerController: ObservableObject {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: previousID)
         }
-        captureLoader = nil
+        releaseCaptureLoader()
         musicCacheContext = nil
         flushWatchHistory()
         wantsToPlay = false
         seekResumeTask?.cancel()
         seekResumeTask = nil
+        // 停止前のシーク完了が次の再生を始めないよう
+        // 世代を進める（完了側のitem照合と二重に守る）
+        seekGeneration += 1
         pendingSeekTarget = nil
         pendingResumeTime = 0
         loadGeneration += 1
@@ -3456,6 +3580,16 @@ final class PlayerController: ObservableObject {
         skipNoticeTask?.cancel()
         skipNoticeTask = nil
         skipNotice = nil
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
+        sponsorBlockTask?.cancel()
+        sponsorBlockTask = nil
+        captionTask?.cancel()
+        captionTask = nil
+        delayedPlayTask?.cancel()
+        delayedPlayTask = nil
+        mediaResetTask?.cancel()
+        mediaResetTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
         // プロキシ側のvariant先読み・応答キャッシュ（最大4MB）
@@ -3488,6 +3622,7 @@ final class PlayerController: ObservableObject {
         resetAudioTracks()
         boosting = false
         boostWasPlaying = false
+        effectiveRate = rate
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentVideoID = nil
@@ -3500,6 +3635,7 @@ final class PlayerController: ObservableObject {
         duration = 0
         currentTime = 0
         bufferedFraction = 0
+        clock.liveBehind = nil
         isPlaying = false
         isLoading = false
         isBuffering = false
@@ -3735,6 +3871,18 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         var waiters: [Waiter] = []
     }
     private static var responseCache: [String: CachedResponse] = [:]
+    /// serve時の書き換え済みプレイリスト。同じ内容への
+    /// 再要求（範囲違い・再取得）で全文の絞り込み＋
+    /// URL書き換えを繰り返さない。キーは元データそのもの
+    /// （等値判定付き）＋絞り込み条件で、内容が変われば
+    /// 当たらない。Self.queue上でのみ触る
+    private struct ServeCacheKey: Hashable {
+        var data: Data
+        var selection: String
+        var excludeHDR: Bool
+    }
+    private static var servePayloadCache:
+        [ServeCacheKey: Data] = [:]
     private static var prefetches: [Int: Prefetch] = [:]
     private static var prefetchByKey: [String: Int] = [:]
     /// 先読み世代。stop()で進め、旧世代の完了処理が
@@ -3750,6 +3898,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         queue.async {
             Self.prefetchGeneration += 1
             Self.responseCache = [:]
+            Self.servePayloadCache = [:]
             for (id, prefetch) in Self.prefetches
             where prefetch.waiters.isEmpty {
                 prefetch.task.cancel()
@@ -3955,6 +4104,78 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
         mimeType: String?,
         hlsSelection: HLSVariantSelection? = nil,
         excludeHDRVariants: Bool = false) {
+        let selectionKey: String
+        switch hlsSelection {
+        case .vp9(let hdr, let maxHeight):
+            selectionKey = "vp9:\(hdr):\(maxHeight ?? -1)"
+        case nil:
+            selectionKey = "none"
+        }
+        let cacheKey = ServeCacheKey(
+            data: data, selection: selectionKey,
+            excludeHDR: excludeHDRVariants)
+        var payload: Data
+        if let cached = servePayloadCache[cacheKey] {
+            payload = cached
+        } else {
+            guard let computed = rewrittenPayload(
+                data, hlsSelection: hlsSelection,
+                excludeHDRVariants: excludeHDRVariants)
+            else {
+                loadingRequest.finishLoading(
+                    with: NSError(
+                        domain: "YTLiteStream", code: -2,
+                        userInfo: [NSLocalizedDescriptionKey:
+                                    "No matching variant"]))
+                return
+            }
+            payload = computed
+            // 上限を超えたら古い分ごと捨てる（単純化。
+            // マスター＋variant数件分あれば十分）
+            if servePayloadCache.count >= 8 {
+                servePayloadCache = [:]
+            }
+            servePayloadCache[cacheKey] = payload
+        }
+        if let info = loadingRequest.contentInformationRequest {
+            if let mimeType,
+               let uti = UTType(mimeType: mimeType)?.identifier {
+                info.contentType = uti
+            } else {
+                // MIMEが取れない／変換できないプレイリストでも
+                // HLSとして認識させる（種別不明のまま渡すと
+                // -12881で失敗し得る）
+                info.contentType = "public.m3u-playlist"
+            }
+            info.isByteRangeAccessSupported = true
+            info.contentLength = Int64(payload.count)
+        }
+        if let dataRequest = loadingRequest.dataRequest {
+            let offset = Int(dataRequest.requestedOffset)
+            if offset < payload.count {
+                // 要求長を尊重する。全文を渡すとAVPlayer側の
+                // 範囲管理と食い違い、余分な保持・再要求の
+                // 元になる（終端まで要求の時だけ全文）
+                let end = dataRequest
+                    .requestsAllDataToEndOfResource
+                    ? payload.count
+                    : min(payload.count,
+                          offset + dataRequest.requestedLength)
+                if end > offset {
+                    dataRequest.respond(
+                        with: payload.subdata(in: offset..<end))
+                }
+            }
+        }
+        loadingRequest.finishLoading()
+    }
+
+    /// プレイリスト本文の絞り込み＋URL書き換え。
+    /// 合うvariantが無い場合はnil（serve側で失敗にする）
+    private static func rewrittenPayload(
+        _ data: Data,
+        hlsSelection: HLSVariantSelection?,
+        excludeHDRVariants: Bool) -> Data? {
         var payload = data
         if let text = String(data: data, encoding: .utf8) {
             var playlistText = text
@@ -3963,14 +4184,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                     guard let filtered = filteredSelectionMaster(
                         text, selection: hlsSelection),
                           !filtered.isEmpty
-                    else {
-                        loadingRequest.finishLoading(
-                            with: NSError(
-                                domain: "YTLiteStream", code: -2,
-                                userInfo: [NSLocalizedDescriptionKey:
-                                            "No matching variant"]))
-                        return
-                    }
+                    else { return nil }
                     playlistText = filtered
                 } else if excludeHDRVariants,
                           let filtered = filteredSDRMaster(text),
@@ -4005,27 +4219,7 @@ final class StreamProxyLoader: NSObject, AVAssetResourceLoaderDelegate,
                 payload = rewrittenData
             }
         }
-        if let info = loadingRequest.contentInformationRequest {
-            if let mimeType,
-               let uti = UTType(mimeType: mimeType)?.identifier {
-                info.contentType = uti
-            } else {
-                // MIMEが取れない／変換できないプレイリストでも
-                // HLSとして認識させる（種別不明のまま渡すと
-                // -12881で失敗し得る）
-                info.contentType = "public.m3u-playlist"
-            }
-            info.isByteRangeAccessSupported = true
-            info.contentLength = Int64(payload.count)
-        }
-        if let dataRequest = loadingRequest.dataRequest {
-            let offset = Int(dataRequest.requestedOffset)
-            if offset < payload.count {
-                dataRequest.respond(
-                    with: payload.subdata(in: offset..<payload.count))
-            }
-        }
-        loadingRequest.finishLoading()
+        return payload
     }
 
     /// HLSマスターの属性列を解析する。CODECS="vp09...,mp4a..."
