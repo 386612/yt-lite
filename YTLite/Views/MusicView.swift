@@ -8809,7 +8809,19 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                        generation: Int) {
         if let cached = Self.blurredCache.object(
             forKey: trackID as NSString) {
-            present(cached, to: view, instant: instant)
+            // キャッシュ命中でもSwiftUI更新の中で同期に
+            // presentしない。alpha=0の描画とフェード開始が
+            // 同じトランザクションへ合体し、透明→不透明が
+            // 無変化として即時適用されてフェードが消えるため、
+            // 常に更新の外でpresentする
+            let trackID = self.trackID
+            DispatchQueue.main.async { [weak view] in
+                guard let view,
+                      coordinator.generation == generation,
+                      coordinator.shownID == trackID
+                else { return }
+                present(cached, to: view, instant: instant)
+            }
             return
         }
         // ぼかし生成はメインスレッドでやらない
@@ -8852,11 +8864,14 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         view.frontImageView.image = image
         view.frontImageView.alpha = 0
         if view.canFadeNow {
-            // SwiftUIの更新直後に始めるとalpha=0の描画と
-            // 合体して即時切替に見えることがあるため、
-            // 1サイクル置いてから始める。置いている間に
-            // 覆われたら保留へ回す
-            DispatchQueue.main.async { [weak view] in
+            // alpha=0が実際に1フレーム提示されてから
+            // フェードを始める。同一ランループ周期内の
+            // asyncでは提示前に開始が合体し、透明→不透明が
+            // 無変化として即時適用されることがあるため、
+            // 1フレーム分（60Hzで約16.7ms）より長く置く。
+            // 置いている間に覆われたら保留へ回す
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.02) { [weak view] in
                 guard let view,
                       view.frontImageView.image === image
                 else { return }

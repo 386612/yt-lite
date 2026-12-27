@@ -1024,6 +1024,9 @@ struct VideoItem: Identifiable, Hashable, Codable {
     /// Optional。nilなら従来通り平文表示）
     var descriptionMentions: [DescriptionMention]? = nil
     var isLive: Bool
+    /// ショート形式（reelItemRenderer／shortsLockupViewModel等）
+    /// 由来の印。旧キャッシュ互換のためOptional（nil=不明）
+    var isShort: Bool? = nil
     var isMembersOnly: Bool = false
     /// 配信・プレミア公開予定（まだ再生できない）
     var isUpcoming: Bool = false
@@ -1046,7 +1049,8 @@ struct VideoItem: Identifiable, Hashable, Codable {
          durationSeconds: Int? = nil, durationText: String? = nil,
          descriptionText: String = "",
          descriptionMentions: [DescriptionMention]? = nil,
-         isLive: Bool = false, isMembersOnly: Bool = false,
+         isLive: Bool = false, isShort: Bool? = nil,
+         isMembersOnly: Bool = false,
          isUpcoming: Bool = false,
          scheduledStartAt: Date? = nil,
          watchedPercent: Int? = nil,
@@ -1069,6 +1073,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.descriptionText = descriptionText
         self.descriptionMentions = descriptionMentions
         self.isLive = isLive
+        self.isShort = isShort
         self.isMembersOnly = isMembersOnly
         self.isUpcoming = isUpcoming
         self.scheduledStartAt = scheduledStartAt

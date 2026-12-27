@@ -1610,6 +1610,37 @@ struct PlayerGestureLayer: View {
     /// 引っかかったり、止まってから跳んだりするのを防ぐ）
     @State private var verticalDragActive = false
     @State private var pendingHideTask: Task<Void, Never>? = nil
+    /// ジェスチャーがシステム都合でキャンセルされると
+    /// onEndedが呼ばれないことがある。GestureStateは
+    /// 終了・キャンセルのどちらでも自動で戻るため、
+    /// その変化で取りこぼした終了処理を補う
+    /// （半透明のまま固まるのを防ぐ）
+    @GestureState private var verticalTouchActive = false
+    @GestureState private var boostTouchActive = false
+    /// キャンセル時に終了判定へ渡す最後のドラッグ量
+    @State private var lastVerticalDown: CGFloat = 0
+    @State private var lastVerticalPredicted: CGFloat = 0
+
+    /// 縦ドラッグ終了処理を一度だけ実行する。
+    /// 通常終了とキャンセル補完のどちらが先に来ても、
+    /// verticalDragActiveを先に落とすことで二重実行しない
+    private func finishVerticalDrag(down: CGFloat,
+                                    predicted: CGFloat) {
+        guard verticalDragActive else { return }
+        verticalDragActive = false
+        onVerticalDragEnded?(down, predicted)
+    }
+
+    /// 長押し倍速の後始末。キャンセルで終了を取りこぼしても
+    /// 倍速が残って以後のプルを弾き続けないようにする
+    private func finishBoost() {
+        boostTask?.cancel()
+        boostTask = nil
+        if isBoosting {
+            isBoosting = false
+            controller.setBoosting(false)
+        }
+    }
 
     /// ドラッグ量を「プレーヤーにとっての下方向」へ変換する。
     /// 座標はglobalで取る：プレーヤー自体が指に追従して動くため、
@@ -1731,6 +1762,9 @@ struct PlayerGestureLayer: View {
             // プルで最小化・全画面化しないようにする）
             .highPriorityGesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($boostTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard tapsEnabled else { return }
                         // 倍速中は移動で解除しない。離すまで倍速のまま
@@ -1752,12 +1786,7 @@ struct PlayerGestureLayer: View {
                         }
                     }
                     .onEnded { _ in
-                        boostTask?.cancel()
-                        boostTask = nil
-                        if isBoosting {
-                            isBoosting = false
-                            controller.setBoosting(false)
-                        }
+                        finishBoost()
                     }
             )
             // 縦ドラッグで指追従遷移（上=全画面 / 下=最小化・全画面解除、公式方式）
@@ -1766,6 +1795,9 @@ struct PlayerGestureLayer: View {
                 // 動き出すまで間が空き、その分だけ一気に跳んで
                 // 引っかかったように感じるため短くする
                 DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                    .updating($verticalTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         // 長押し倍速中はプルを受け付けない。倍速は
                         // 移動で解除されないため、同じタッチの途中で
@@ -1780,16 +1812,19 @@ struct PlayerGestureLayer: View {
                             boostTask?.cancel()
                             boostTask = nil
                         }
-                        onVerticalDragChanged?(downAmount(value.translation))
+                        lastVerticalDown =
+                            downAmount(value.translation)
+                        lastVerticalPredicted = downAmount(
+                            value.predictedEndTranslation)
+                        onVerticalDragChanged?(lastVerticalDown)
                     }
                     .onEnded { value in
                         // 縦ドラッグとして始まっていないもの（横移動等）で
                         // 終了処理を走らせない
-                        guard verticalDragActive else { return }
-                        verticalDragActive = false
-                        onVerticalDragEnded?(
-                            downAmount(value.translation),
-                            downAmount(value.predictedEndTranslation))
+                        finishVerticalDrag(
+                            down: downAmount(value.translation),
+                            predicted: downAmount(
+                                value.predictedEndTranslation))
                     }
             )
             // ピンチでズーム（画面いっぱいに拡大 / 戻す、公式方式）
@@ -1804,6 +1839,17 @@ struct PlayerGestureLayer: View {
                         }
                     }
             )
+            // キャンセルでonEndedを取りこぼした場合の補完。
+            // 通常終了では先に後始末済みのため何もしない
+            .onChange(of: verticalTouchActive) { _, active in
+                guard !active else { return }
+                finishVerticalDrag(down: lastVerticalDown,
+                                   predicted: lastVerticalPredicted)
+            }
+            .onChange(of: boostTouchActive) { _, active in
+                guard !active else { return }
+                finishBoost()
+            }
     }
 }
 
@@ -2455,6 +2501,12 @@ struct PlayerView: View {
     // 再生開始時はコントロールを出さない（公式方式。タップで表示）
     @State private var showControls = false
     @State private var controlsHideTask: Task<Void, Never>? = nil
+    /// 縦ドラッグ（最小化・全画面・その他の動画）中か。
+    /// ドラッグ中にコントロールが自動で消えると
+    /// ジェスチャー層の下パディングが変わり、ドラッグが
+    /// キャンセルされて半透明で固まることがあるため、
+    /// 自動非表示はドラッグ終了まで止める
+    @State private var verticalDragInProgress = false
     @State private var isScrubbing = false
     /// ドラッグ中位置。@Stateで参照だけ保持し購読しない
     /// （購読するとドラッグのたびにプレーヤー全体が再評価
@@ -2629,6 +2681,11 @@ struct PlayerView: View {
                 onShowControls: { setControls(true) },
                 onHideControls: { setControls(false) },
                 onVerticalDragChanged: { rawHeight in
+                    if !verticalDragInProgress {
+                        verticalDragInProgress = true
+                        controlsHideTask?.cancel()
+                        controlsHideTask = nil
+                    }
                     if isFullscreenMode {
                         fullscreenDragChanged(rawHeight)
                         return
@@ -2670,6 +2727,9 @@ struct PlayerView: View {
                     }
                 },
                 onVerticalDragEnded: { rawHeight, rawPredicted in
+                    verticalDragInProgress = false
+                    // ドラッグ中止めていた自動非表示を再開する
+                    scheduleControlsHide()
                     if isFullscreenMode {
                         fullscreenDragEnded(rawHeight, rawPredicted)
                         return
@@ -3285,12 +3345,16 @@ struct PlayerView: View {
 
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
-        guard showControls else { return }
+        // 縦ドラッグ中は自動非表示しない（配置変化で
+        // ドラッグがキャンセルされるのを防ぐ）。
+        // 終了時に改めて呼ばれる
+        guard showControls, !verticalDragInProgress else { return }
         controlsHideTask = Task {
             // 自動非表示は2秒（3秒だとタッチしてから閉じるまで遅く感じる）
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard !Task.isCancelled, controller.isPlaying,
-                  !isScrubbing, !showSettings else { return }
+                  !isScrubbing, !showSettings,
+                  !verticalDragInProgress else { return }
             withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
                 session.fullscreenControlsVisible = false
@@ -4009,6 +4073,7 @@ struct MiniPlayerView: View {
                                 let underlay = miniUnderlaySize
                                 CachedImage(url: thumb, maxPixelSize: 720,
                                             usesCachedImageOnly: true,
+                                            fadesIn: false,
                                             cropsBlackBars: false)
                                     .frame(width: underlay.width,
                                            height: underlay.height)
@@ -4117,13 +4182,16 @@ struct MiniPlayerView: View {
             // 下敷きが出なかった。現在の表示状態でタスクを
             // 張り替え、通常遷移の着地時とフェード終了後の
             // どちらでも0.5秒だけ下敷きを保持する。フェード中は
-            // fadeThumbnailUnderlayActiveで直接表示する
+            // fadeThumbnailUnderlayActiveで直接表示しつつ、
+            // showThumbnailUnderlayも先に立てておく。立てないと
+            // フェード完了の瞬間に直接表示が切れ、タスクが
+            // 立てるまでの1フレーム下敷きが抜けて点滅する
             .task(id: thumbnailUnderlayTaskID) {
-                guard session.miniRevealed,
-                      !transitionFlags.isFadeTransition else {
+                guard session.miniRevealed else { return }
+                showThumbnailUnderlay = true
+                guard !transitionFlags.isFadeTransition else {
                     return
                 }
-                showThumbnailUnderlay = true
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled else { return }
                 // いきなり外すと黒帯部分のサムネイルが

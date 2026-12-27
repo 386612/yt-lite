@@ -1410,12 +1410,12 @@ struct HistoryView: View {
     private func kind(of video: VideoItem,
                       recordMap: [String: WatchRecord]) -> String {
         if video.isLive { return "ライブ" }
+        if video.isShort == true { return "ショート" }
         if let record = recordMap[video.id], record.isShort {
             return "ショート"
         }
-        if let duration = video.durationSeconds, duration > 0, duration <= 60 {
-            return "ショート"
-        }
+        // 長さだけでは判定しない（60秒以下の通常動画が
+        // ショートに混ざるため）
         return "動画"
     }
 

@@ -243,10 +243,10 @@ struct InnerTubeData {
                 line: "browse:FEhistory: 未ログインで中止")
             throw APIError.loginRequired
         }
-        return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true, forceRefresh: forceRefresh)
+        return try await feed(browseID: "FEhistory", continuation: continuation, authenticated: true, forceRefresh: forceRefresh, includeShorts: true)
     }
 
-    private func feed(browseID: String, continuation: String?, authenticated: Bool = false, forceRefresh: Bool = false, cacheScope: String? = nil) async throws -> FeedPage {
+    private func feed(browseID: String, continuation: String?, authenticated: Bool = false, forceRefresh: Bool = false, cacheScope: String? = nil, includeShorts: Bool = false) async throws -> FeedPage {
         var body: [String: Any] = [:]
         if let continuation {
             body["continuation"] = continuation
@@ -256,7 +256,7 @@ struct InnerTubeData {
         let json = try await post("browse", body: body, authenticated: authenticated,
                                   forceRefresh: forceRefresh,
                                   cacheScope: cacheScope)
-        let parsed = ITParse.feedVideos(in: json)
+        let parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
         // サーバー視聴進捗％がTV応答に含まれるかの実機確認用
         let progressCount = parsed.videos.filter {
             ($0.watchedPercent ?? 0) > 0
@@ -2360,14 +2360,15 @@ enum ITParse {
 
     /// 動画一覧と continuation を1回の走査で取る。
     /// 以前は videos() と feedContinuation() で応答全体を2回歩いていた。
-    static func feedVideos(in json: JDict)
+    static func feedVideos(in json: JDict, includeShorts: Bool = false)
         -> (videos: [VideoItem], continuation: String?) {
         var result: [VideoItem] = []
         var seen = Set<String>()
         var continuation: String?
         var fallback: String?
         collectVideos(node: json, into: &result, seen: &seen,
-                      continuation: &continuation, fallback: &fallback)
+                      continuation: &continuation, fallback: &fallback,
+                      includeShorts: includeShorts)
         return (result, continuation ?? fallback)
     }
 
@@ -2421,7 +2422,8 @@ enum ITParse {
     private static func collectVideos(node: Any?, into result: inout [VideoItem],
                                       seen: inout Set<String>,
                                       continuation: inout String?,
-                                      fallback: inout String?) {
+                                      fallback: inout String?,
+                                      includeShorts: Bool = false) {
         if let d = dict(node) {
             captureContinuation(d, continuation: &continuation,
                                 fallback: &fallback)
@@ -2444,6 +2446,26 @@ enum ITParse {
                     return // レンダラー内部は再帰しない
                 }
             }
+            if includeShorts {
+                // 履歴等ではショート形式も収集し、印を付ける。
+                // 通常フィードでは棚のショートを混ぜない
+                if let reel = dict(d["reelItemRenderer"]) {
+                    if let video = parseReelItem(reel),
+                       !seen.contains(video.id) {
+                        seen.insert(video.id)
+                        result.append(video)
+                    }
+                    return
+                }
+                if let lockup = dict(d["shortsLockupViewModel"]) {
+                    if let video = parseShortsLockup(lockup),
+                       !seen.contains(video.id) {
+                        seen.insert(video.id)
+                        result.append(video)
+                    }
+                    return
+                }
+            }
             if let tile = dict(d["tileRenderer"]) {
                 if let video = parseTile(tile), !seen.contains(video.id) {
                     seen.insert(video.id)
@@ -2460,12 +2482,14 @@ enum ITParse {
             }
             for value in d.values {
                 collectVideos(node: value, into: &result, seen: &seen,
-                              continuation: &continuation, fallback: &fallback)
+                              continuation: &continuation, fallback: &fallback,
+                              includeShorts: includeShorts)
             }
         } else if let a = node as? [Any] {
             for value in a {
                 collectVideos(node: value, into: &result, seen: &seen,
-                              continuation: &continuation, fallback: &fallback)
+                              continuation: &continuation, fallback: &fallback,
+                              includeShorts: includeShorts)
             }
         }
     }
@@ -2646,7 +2670,9 @@ enum ITParse {
     /// TVHTML5 文脈の tileRenderer（登録チャンネル/履歴等）
     private static func parseTile(_ r: JDict) -> VideoItem? {
         let contentType = string(r["contentType"]) ?? ""
-        guard contentType.isEmpty || contentType.contains("VIDEO") else { return nil }
+        let tileIsShort = contentType.contains("SHORT")
+        guard contentType.isEmpty || contentType.contains("VIDEO")
+                || tileIsShort else { return nil }
         var videoID = string(r["contentId"]) ?? ""
         if videoID.count != 11 {
             if let watch = findValue(in: r["onSelectCommand"], key: "watchEndpoint") as? JDict,
@@ -2715,13 +2741,19 @@ enum ITParse {
         }
         var durationText = findText(in: header["thumbnailOverlays"], key: "simpleText")
         if durationText == nil || parseDurationText(durationText) == nil {
-            walk(header) { d in
+            // バッジ位置（thumbnailOverlays配下）だけを探し、
+            // 最初に見つけた時間形式を採用する。全体走査の
+            // 最後勝ちだと無関係な時間文字列を拾う
+            durationText = nil
+            walk(header["thumbnailOverlays"]) { d in
+                guard durationText == nil else { return }
                 for value in d.values {
                     if let t = string(value) ?? text(value),
                        parseDurationText(t.trimmingCharacters(
                            in: .whitespaces)) != nil {
                         durationText = t.trimmingCharacters(
                             in: .whitespaces)
+                        break
                     }
                 }
             }
@@ -2743,6 +2775,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            isShort: tileIsShort ? true : nil,
             isMembersOnly: flags.isMembersOnly,
             isUpcoming: flags.isUpcoming,
             scheduledStartAt: flags.scheduledStartAt,
@@ -2753,7 +2786,9 @@ enum ITParse {
     /// 新形式 lockupViewModel（ホームフィードで多用される）
     private static func parseLockup(_ r: JDict) -> VideoItem? {
         let contentType = string(r["contentType"]) ?? ""
-        guard contentType.isEmpty || contentType.contains("VIDEO") else { return nil }
+        let lockupIsShort = contentType.contains("SHORT")
+        guard contentType.isEmpty || contentType.contains("VIDEO")
+                || lockupIsShort else { return nil }
         guard let videoID = string(r["contentId"]), videoID.count == 11 else { return nil }
 
         let metadata = dict(dict(r["metadata"])?["lockupMetadataViewModel"])
@@ -2811,10 +2846,10 @@ enum ITParse {
         let thumbnailNode = findValue(in: r["contentImage"], key: "image")
         var durationText: String?
         var isLive = false
-        walk(r) { d in
-            // バッジのキー名・置き場所は形式で変わるため、
-            // lockup全体の文字列から時間形式
-            // （mm:ss／h:mm:ss）を拾う
+        // バッジはサムネイル側（contentImage配下）だけを探し、
+        // 最初に見つけた時間形式を採用する。全体走査の
+        // 最後勝ちだとタイトル等の時間文字列を拾う
+        walk(r["contentImage"]) { d in
             for value in d.values {
                 guard let badgeText = string(value)
                         ?? text(value) else {
@@ -2822,7 +2857,8 @@ enum ITParse {
                 }
                 let trimmed = badgeText.trimmingCharacters(
                     in: .whitespaces)
-                if parseDurationText(trimmed) != nil {
+                if durationText == nil,
+                   parseDurationText(trimmed) != nil {
                     durationText = trimmed
                 } else if badgeText.contains("ライブ")
                             || badgeText.uppercased() == "LIVE" {
@@ -2849,6 +2885,7 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
+            isShort: lockupIsShort ? true : nil,
             isMembersOnly: flags.isMembersOnly,
             isUpcoming: flags.isUpcoming,
             scheduledStartAt: flags.scheduledStartAt,
@@ -5622,7 +5659,8 @@ extension ITParse {
             channelID: "",
             channelTitle: "",
             thumbnailURL: shortsThumbnailURL(videoID: videoID),
-            viewCountText: text(r["viewCountText"])
+            viewCountText: text(r["viewCountText"]),
+            isShort: true
         )
     }
 
@@ -5648,7 +5686,8 @@ extension ITParse {
             channelID: "",
             channelTitle: "",
             thumbnailURL: shortsThumbnailURL(videoID: videoID),
-            viewCountText: viewText
+            viewCountText: viewText,
+            isShort: true
         )
     }
 
