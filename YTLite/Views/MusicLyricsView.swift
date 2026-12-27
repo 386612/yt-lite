@@ -209,16 +209,16 @@ struct SyncedLyricsView: View {
                                 Text(line.text.isEmpty ? "♪" : line.text)
                                     .font(isCurrent
                                           ? .title3.bold() : .body)
+                                    // 大きさだけ0.35秒で滑らかに。
+                                    // 色はこの外側なので即切り替わる
+                                    .animation(.easeInOut(duration: 0.35),
+                                               value: isCurrent)
                                     .foregroundColor(
                                         isCurrent
                                             ? .white
                                             : Color.white.opacity(0.45))
                             }
                         }
-                            // ハイライトの色・大きさの切り替えを
-                            // スクロールと同じ0.35秒で滑らかにする
-                            .animation(.easeInOut(duration: 0.35),
-                                       value: isCurrent)
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity,
                                    alignment: .leading)
@@ -270,9 +270,7 @@ struct SyncedLyricsView: View {
             .onReceive(player.clock.$currentTime) { time in
                 let index = index(at: time)
                 if index != currentIndex {
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        currentIndex = index
-                    }
+                    currentIndex = index
                 }
                 let gap = activeGap(at: time, index: index)
                 if gap != activeGapAfter {
@@ -301,9 +299,7 @@ struct SyncedLyricsView: View {
 struct KaraokeLyricLineView: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
-    /// 現在行でなければ薄い通常表示にし、30fps描画も止める。
-    /// 現在行への切り替えは呼び出し側のアニメーションで
-    /// 色・大きさが滑らかに変わる
+    /// 現在行でなければ薄い通常表示にし、30fps描画も止める
     let isCurrent: Bool
     let text: String
     var words: [SyncedLyricWord] = []
@@ -359,8 +355,10 @@ struct KaraokeLyricLineView: View {
             Text(isCurrent
                  ? attributed(at: interpolatedTime(at: context.date))
                  : dimmedText)
-                .font(isCurrent ? .title3.bold() : .body)
         }
+        .font(isCurrent ? .title3.bold() : .body)
+        // 大きさだけ0.35秒で滑らかにする
+        .animation(.easeInOut(duration: 0.35), value: isCurrent)
         .onChange(of: isCurrent) { _, current in
             // 現在行になった時点で補間アンカーを合わせ直す
             // （非現在行の間はclock更新を受けていない）

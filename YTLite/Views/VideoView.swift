@@ -1477,10 +1477,18 @@ private struct PageTransitionFadeModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        if flags.isFadeTransition {
+            // フェード遷移（遷移アニメーションOFF）：位置は
+            // 動かさず、ページ全体のフェードに任せる
+            // （ここでも薄くすると二重にフェードする）
+            content
+                .opacity(Double(flags.openProgress))
+                .allowsHitTesting(!hitTestingOnlyAtRest
+                                  || drag.value == 0)
         // 完全透明の間は描画自体を止める（遷移の重さ対策）。
         // ミニからの拡大中は進行度が開始時点で0になるため、
         // 後半まで復帰を遅らせるフラグでも止める
-        if drag.value >= 0.25
+        } else if drag.value >= 0.25
             || flags.openProgress == 0
             || flags.lowerContentDeferred {
             Color.clear
@@ -1498,14 +1506,19 @@ private struct PageTransitionFadeModifier: ViewModifier {
 /// 最小化ドラッグに連動する動画ページ背景のフェード（同上）
 private struct PageTransitionBackgroundModifier: ViewModifier {
     @ObservedObject private var drag: PageDragProgressState
+    @ObservedObject private var flags: PageTransitionFlagsState
 
     init(transition: PageTransitionState) {
         _drag = ObservedObject(wrappedValue: transition.drag)
+        _flags = ObservedObject(wrappedValue: transition.flags)
     }
 
     func body(content: Content) -> some View {
+        // フェード遷移ではページ全体が薄れるため、背景は
+        // 先に消さずそのままにする（二重フェード防止）
         content.background(YTColor.background.opacity(
-            1.0 - min(drag.value * 3.0, 1.0)))
+            flags.isFadeTransition
+                ? 1.0 : 1.0 - min(drag.value * 3.0, 1.0)))
     }
 }
 

@@ -340,6 +340,18 @@ enum Settings {
     /// チャット／リプレイ／コメント／弾幕で画像が
     /// 取れず□になる分だけ出さない
     static let imagelessEmojiKey = "ytlite.customEmoji"
+    /// ミニプレーヤー遷移アニメーション（デフォルトON）。
+    /// OFFでは位置・大きさを補間せず、Musicプレーヤーの
+    /// 進捗と同じく不透明度だけのフェードで切り替える
+    /// （遷移中の描画が減る分軽い）
+    static let miniTransitionAnimationKey =
+        "ytlite.miniTransitionAnimation"
+    static var miniTransitionAnimationEnabled: Bool {
+        UserDefaults.standard.object(
+            forKey: miniTransitionAnimationKey) == nil
+            || UserDefaults.standard.bool(
+                forKey: miniTransitionAnimationKey)
+    }
     static let tapDelayKey = "ytlite.tapDelay"
     static let skipDurationKey = "ytlite.skipDuration"
     static let skipDelayKey = "ytlite.skipDelay"

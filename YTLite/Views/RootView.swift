@@ -504,7 +504,11 @@ struct RootView: View {
     private func musicTabContent(_ index: Int) -> some View {
         MusicView(isPresented: $musicMode, player: session.player,
                   state: musicState, part: .tab(index))
-            .modifier(YTHideSystemTabBar(hidden: showCustomBar))
+            // 再生画面の展開中はタブバーも隠す（共有背景の
+            // 上にタブバーだけ残らないように）
+            .modifier(MusicPlayerTabBarHideModifier(
+                nowPlaying: musicState.nowPlaying,
+                baseHidden: showCustomBar))
     }
 
     /// システムタブバーのボタン。Liquid Glass時はラベル文字を
@@ -640,6 +644,24 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
+            // Musicの共有背景1枚。ホーム／探す／ライブラリ／
+            // 再生画面はこの上に乗り、画面ごとに背景を
+            // 持たない（ホームでフェードした後に再生画面を
+            // 開いても二重にフェードしない。詳細だけは下を
+            // 隠すため別に持ち、初回フェードを抑制する）。
+            // iOS 17では
+            // Music全体（.all）の中に同じ1枚が入る
+            if musicOpened, modernTabs {
+                MusicView(isPresented: $musicMode,
+                          player: session.player,
+                          state: musicState, part: .background)
+                    .modifier(ModeSwitchModifier(
+                        phase: modeSwitchPhase,
+                        style: modeSwitchAnimation,
+                        isMusic: musicMode))
+                    .opacity(musicMode ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
             Group {
                 if #available(iOS 18.0, *) {
                     modernTabView
@@ -686,6 +708,14 @@ struct RootView: View {
                             classicTabBar
                         }
                     }
+                        // 再生画面の展開中は自前タブバーも消す
+                        // （共有背景の上にバーだけ残らないように。
+                        // iOS 17ではMusic全体が上に重なるため不要）
+                        .modifier(MusicPlayerExpansionFadeModifier(
+                            nowPlaying: musicState.nowPlaying,
+                            enabled: modernTabs && musicMode
+                                && session.isMusicTrack
+                                && session.currentVideo != nil))
                         .background {
                             GeometryReader { geo in
                                 Color.clear
@@ -762,8 +792,13 @@ struct RootView: View {
                     // 消去時はminiClosingでフェードアウトしてから
                     // 階層から外れる（いきなり消えない）
                     // Music表示中はMusic側の再生バーが出るため隠す
-                    .opacity((session.showsMiniPlayer || session.miniRevealed)
-                             && !session.miniClosing && !musicMode ? 1 : 0)
+                    .modifier(MiniTransitionFadeModifier(
+                        transition: session.transition,
+                        isMiniPlayer: true,
+                        suppressed: session.miniClosing || musicMode,
+                        restingOpacity:
+                            (session.showsMiniPlayer
+                             || session.miniRevealed) ? 1 : 0))
                     .animation(nil, value: session.showsMiniPlayer)
                     .animation(nil, value: session.miniRevealed)
                     .animation(.easeOut(duration: 0.25),
@@ -799,6 +834,11 @@ struct RootView: View {
                     // フェードしても黒が残り、裏のフィードが透けない）
                     .modifier(OpenFromThumbnail(session: session,
                                             transition: session.transition))
+                    .modifier(MiniTransitionFadeModifier(
+                        transition: session.transition,
+                        isMiniPlayer: false,
+                        suppressed: false,
+                        restingOpacity: 1))
                     .transition(.opacity)
                     .zIndex(10)
             }
@@ -1076,6 +1116,50 @@ struct RouteDestination: View {
 /// カードのサムネイル位置・大きさから動画ページへ拡大する遷移（公式方式）。
 /// ページ上端のプレーヤーがサムネイルに重なる姿から始め、
 /// 下部コンテンツはVideoView側でフェードインする。
+/// ミニプレーヤー遷移アニメーションOFF時のフェード。
+/// Musicプレーヤーの進捗（nowPlayingProgress）と同じ形で、
+/// 進行度から不透明度だけを決める：再生バー側は進捗0.6で
+/// 消え、再生画面側は進捗0.9で出切る。ここでは進行度
+/// pageDragProgress（0=動画ページ 1=ミニ）を反転して
+/// Music側の進捗に合わせる。進行度だけを購読し、
+/// RootView全体は再評価しない
+private struct MiniTransitionFadeModifier: ViewModifier {
+    @ObservedObject private var drag: PageDragProgressState
+    @ObservedObject private var flags: PageTransitionFlagsState
+    var isMiniPlayer: Bool
+    var suppressed: Bool
+    var restingOpacity: Double
+
+    init(transition: PageTransitionState,
+         isMiniPlayer: Bool,
+         suppressed: Bool,
+         restingOpacity: Double) {
+        _drag = ObservedObject(wrappedValue: transition.drag)
+        _flags = ObservedObject(wrappedValue: transition.flags)
+        self.isMiniPlayer = isMiniPlayer
+        self.suppressed = suppressed
+        self.restingOpacity = restingOpacity
+    }
+
+    /// Music側と同じsmoothstep（両端を緩やかにする）
+    private func smoothStep(_ value: Double) -> Double {
+        let t = min(max(value, 0), 1)
+        return t * t * (3 - 2 * t)
+    }
+
+    func body(content: Content) -> some View {
+        if flags.isFadeTransition, !suppressed {
+            // Music側の進捗（0=ミニ 1=動画ページ）
+            let progress = 1.0 - Double(min(max(drag.value, 0), 1))
+            content.opacity(isMiniPlayer
+                ? 1 - smoothStep(progress / 0.6)
+                : smoothStep(progress / 0.9))
+        } else {
+            content.opacity(suppressed ? 0 : restingOpacity)
+        }
+    }
+}
+
 struct OpenFromThumbnail: ViewModifier {
     @ObservedObject var session: PlaybackSession
     /// 拡大進行度だけを購読する（セッション全体の再評価を避ける）

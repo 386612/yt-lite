@@ -451,6 +451,27 @@ final class PlaybackSession: NSObject, ObservableObject,
         transition.isExpandingFromMini = false
         transition.lowerContentDeferred = false
         transition.dragActive = false
+        transition.isFadeTransition = false
+    }
+
+    /// 遷移アニメーションOFFのフェード遷移を始める。
+    /// ミニ側の中身（映像レイヤー＋下敷き）を先に戻し、
+    /// 進行度で不透明度だけを変えられるようにする
+    /// （位置・大きさは補間しない）
+    func beginFadeTransition() {
+        transition.isFadeTransition = true
+        miniLayerWarmed = true
+        miniRevealed = true
+    }
+
+    /// フェード遷移を終える。動画ページ表示中はミニ側の
+    /// 中身も外して、透明なまま合成が走らないようにする
+    func endFadeTransition() {
+        transition.isFadeTransition = false
+        if presentedVideo != nil {
+            miniLayerWarmed = false
+            miniRevealed = false
+        }
     }
 
     /// fromMini=true はミニプレーヤーのタップ拡大（進行度補間）。
@@ -556,7 +577,41 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         miniLayerWarmed = false
         cancelExpandDeferral()
-        if fromMini, !wasPresented {
+        if fromMini, !wasPresented,
+           !Settings.miniTransitionAnimationEnabled {
+            // 遷移アニメーションOFF：位置・大きさは補間せず、
+            // Musicプレーヤーの進捗と同じく進行度で
+            // 不透明度だけを変えるフェードで拡大する
+            // （下部コンテンツ・弾幕の遅延復帰もしない）
+            openSourceFrame = nil
+            openProgress = 1
+            beginFadeTransition()
+            pageDragProgress = 1
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                presentedVideo = video
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.presentedVideo?.id == video.id,
+                      !self.isMinimizing else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    self.pageDragProgress = 0
+                }
+            }
+            expandTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, !Task.isCancelled,
+                      self.presentedVideo?.id == video.id,
+                      !self.isMinimizing,
+                      self.pageDragProgress == 0 else { return }
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) {
+                    self.endFadeTransition()
+                }
+            }
+        } else if fromMini, !wasPresented {
             // ミニプレーヤーの実位置・実サイズに重なった姿（進行度1）で
             // 挿入してから0へ進め、枠と映像一体で拡大する。
             // matched geometryは映像部分だけが動いて枠とずれるため使わない
@@ -701,6 +756,40 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ最小化でも着地位置が跳ばないようにする。
     func minimize(initialVelocity: Double = 2.5) {
         guard presentedVideo != nil, !isMinimizing else { return }
+        if !Settings.miniTransitionAnimationEnabled {
+            // 遷移アニメーションOFF：着地までの位置・大きさの
+            // 補間はせず、Musicプレーヤーの進捗と同じく
+            // 進行度で不透明度だけを変えるフェードで最小化する。
+            // miniRevealedを立てて下敷きサムネイルで映像
+            // レイヤーの初回フレーム待ちを繋ぐ
+            closeTask?.cancel()
+            miniClosing = false
+            cancelExpandDeferral()
+            minimizeTask?.cancel()
+            isMinimizing = true
+            openSourceFrame = nil
+            openProgress = 1
+            miniBaseOffset = .zero
+            beginFadeTransition()
+            withAnimation(.easeInOut(duration: 0.25)) {
+                pageDragProgress = 1
+            }
+            minimizeTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, !Task.isCancelled,
+                      self.isMinimizing else { return }
+                self.isMinimizing = false
+                // フェード完了時点で動画ページは透明なので、
+                // 除去遷移を重ねずアニメーションなしで外す
+                var transaction = Transaction()
+                transaction.animation = nil
+                withTransaction(transaction) {
+                    self.presentedVideo = nil
+                    self.endFadeTransition()
+                }
+            }
+            return
+        }
         closeTask?.cancel()
         miniClosing = false
         cancelExpandDeferral()
@@ -2151,6 +2240,7 @@ struct CaptionOverlayView: View {
 /// このモディファイアだけが毎フレーム再評価される
 private struct MiniTransitionTransformModifier: ViewModifier {
     @ObservedObject var drag: PageDragProgressState
+    @ObservedObject var flags: PageTransitionFlagsState
     @ObservedObject var miniOffset: MiniOffsetState
     var fullscreenPull: CGFloat
     var isScrubbing: Bool
@@ -2168,7 +2258,10 @@ private struct MiniTransitionTransformModifier: ViewModifier {
     /// 遷移進行度（スプリングの行き過ぎで1を超えても
     /// 着地位置より下＝タブバーへ侵入しないよう丸める）
     private var progress: CGFloat {
-        min(max(drag.value, 0), 1)
+        // フェード遷移（遷移アニメーションOFF）では進行度を
+        // 不透明度だけに使い、位置・大きさは補間しない
+        flags.isFadeTransition
+            ? 0 : min(max(drag.value, 0), 1)
     }
     private var scale: CGFloat {
         // 進行度1でちょうどミニプレーヤー幅になる倍率まで縮小する。
@@ -2245,7 +2338,7 @@ private struct MiniTransitionTransformModifier: ViewModifier {
                 // こちらを消す。残すとミニ側ボタンと二重に重なって
                 // 背景が濃くなり、動画ページ除去で戻る分だけ
                 // 灰色が一瞬変わって見えていた
-                if showMiniButtons {
+                if showMiniButtons, !flags.isFadeTransition {
                     let appear = min(max(
                         (drag.value - 0.45) / 0.3, 0), 1)
                     // 背景は着地先のミニ側ボタンと全く同じガラス円に
@@ -2529,9 +2622,15 @@ struct PlayerView: View {
                     let height = lockedPortraitDrag(rawHeight)
                     if height > 0 {
                         // 下ドラッグ: ミニプレーヤーへ指追従で縮小
+                        // （遷移アニメーションOFFでは縮小せず、
+                        // 進行度で不透明度だけが変わる）
                         fullscreenPull = 0
                         if !transition.dragActive {
                             transition.dragActive = true
+                        }
+                        if !Settings.miniTransitionAnimationEnabled,
+                           !transition.isFadeTransition {
+                            session.beginFadeTransition()
                         }
                         transition.pageDragProgress = min(height / 460, 1)
                     } else {
@@ -2585,10 +2684,25 @@ struct PlayerView: View {
                                 1 - transition.pageDragProgress, 0.1)
                             onMinimize?(min(max(
                                 velocity / remaining, 1.5), 6))
-                        } else {
+                        } else if Settings
+                            .miniTransitionAnimationEnabled {
                             withAnimation(.spring(response: 0.38,
                                                   dampingFraction: 0.86)) {
                                 transition.pageDragProgress = 0
+                            }
+                        } else {
+                            // 遷移アニメーションOFF：キャンセル時は
+                            // 位置を動かさずフェードで戻す
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                transition.pageDragProgress = 0
+                            }
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 0.3) {
+                                guard session.presentedVideo != nil,
+                                      !transition.dragActive,
+                                      transition.pageDragProgress == 0
+                                else { return }
+                                session.endFadeTransition()
                             }
                         }
                     } else if height < 0 {
@@ -2617,13 +2731,29 @@ struct PlayerView: View {
                             animation: nil)) {
                             fullscreenPull = 0
                         }
-                    } else {
+                    } else if Settings
+                        .miniTransitionAnimationEnabled {
                         // 原点まで戻して離した（キャンセル）。
                         // 拡大・縮小のどちらも元の位置へ戻す
                         withAnimation(.spring(response: 0.38,
                                               dampingFraction: 0.86)) {
                             transition.pageDragProgress = 0
                             fullscreenPull = 0
+                        }
+                    } else {
+                        // 遷移アニメーションOFFのキャンセルは
+                        // フェードで戻す
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            transition.pageDragProgress = 0
+                            fullscreenPull = 0
+                        }
+                        DispatchQueue.main.asyncAfter(
+                            deadline: .now() + 0.3) {
+                            guard session.presentedVideo != nil,
+                                  !transition.dragActive,
+                                  transition.pageDragProgress == 0
+                            else { return }
+                            session.endFadeTransition()
                         }
                     }
                 }
@@ -2965,6 +3095,7 @@ struct PlayerView: View {
         // コントロールまで再評価されるため
         .modifier(MiniTransitionTransformModifier(
             drag: transition.drag,
+            flags: transition.flags,
             miniOffset: transition.miniOffset,
             fullscreenPull: fullscreenPull,
             isScrubbing: isScrubbing,

@@ -2563,6 +2563,8 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.skipAnimationKey) private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.tapDelayKey) private var tapDelay = false
+    @AppStorage(Settings.miniTransitionAnimationKey)
+    private var miniTransitionAnimation = true
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
     @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
     @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
@@ -3868,6 +3870,16 @@ struct SettingsSheetView: View {
                 }
             Toggle(LK("ボタン遅延表示方式"),
                    isOn: $tapDelay)
+            Toggle(isOn: $miniTransitionAnimation) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("ミニプレーヤー遷移アニメーション"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("ミニプレーヤー遷移アニメーション"),
+                            message: L("OFFにすると、ミニプレーヤーへの縮小と動画ページへの拡大を、位置や大きさを動かさずフェードだけで切り替えます。遷移中の描画が減る分、軽くなります。"))
+                    }
+                }
+            }
         }
     }
 

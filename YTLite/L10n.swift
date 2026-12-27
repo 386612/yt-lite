@@ -77,6 +77,8 @@ enum L10n {
         "Musicの歌詞をどの提供元から取るかの順番と有効/無効。": "The order and enabled/disabled state of the providers Music lyrics are fetched from.",
         "Musicアートワーク": "Music artwork",
         "アートワーク遷移アニメーション": "Artwork transition animation",
+        "ミニプレーヤー遷移アニメーション": "Mini player transition animation",
+        "OFFにすると、ミニプレーヤーへの縮小と動画ページへの拡大を、位置や大きさを動かさずフェードだけで切り替えます。遷移中の描画が減る分、軽くなります。": "When OFF, minimizing to the mini player and expanding to the video page switch with a fade only, without moving or resizing, which is lighter.",
         "Musicアートワーク画質": "Music artwork quality",
         "Musicキャッシュ": "Music cache",
         "Musicキャッシュをすべて削除": "Delete all Music cache",

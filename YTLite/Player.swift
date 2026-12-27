@@ -3581,6 +3581,10 @@ final class PageTransitionFlagsState: ObservableObject {
     /// 弾幕・描画倍率・タップ可否を切り替える（切り替わりは
     /// ドラッグ開始／終了の2回だけなので再評価もその分だけ）
     @Published var dragActive = false
+    /// ミニプレーヤー遷移アニメーションOFF時のフェード遷移中か。
+    /// 進行度（pageDragProgress）は位置・大きさの補間には使わず、
+    /// Musicプレーヤーの進捗と同じく不透明度だけを駆動する
+    @Published var isFadeTransition = false
 }
 
 /// ミニプレーヤー遷移の状態の束。購読範囲を絞るため、進行度・
@@ -3619,6 +3623,10 @@ final class PageTransitionState {
     var dragActive: Bool {
         get { flags.dragActive }
         set { flags.dragActive = newValue }
+    }
+    var isFadeTransition: Bool {
+        get { flags.isFadeTransition }
+        set { flags.isFadeTransition = newValue }
     }
 }
 

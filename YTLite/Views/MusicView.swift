@@ -338,6 +338,11 @@ struct MusicView: View {
         case tab(Int)
         /// 再生バー／再生画面／シート等のオーバーレイ
         case chrome
+        /// ホーム／探す／ライブラリ／再生画面で
+        /// 共有する背景（Root側でTabViewの背面に1枚だけ置く。
+        /// 画面ごとに持つと、ホームでフェードした後に
+        /// 再生画面を開いた時にもう一度フェードしてしまう）
+        case background
         /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
         case all
     }
@@ -383,6 +388,11 @@ struct MusicView: View {
                        state.chrome.objectWillChange,
                        state.waveform.objectWillChange,
                        state.lyricsState.objectWillChange]
+        case .background:
+            // 共有背景（曲と展開度だけを見る。シートで
+            // 覆われているかは可視判定の参照読みで足りる）
+            objects = [state.queueState.objectWillChange,
+                       state.nowPlaying.objectWillChange]
         case .all:
             // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
             // 一つの画面で全部表示するため全グループを購読する
@@ -406,6 +416,76 @@ struct MusicView: View {
                              player: player, state: state,
                              part: part)
         }
+    }
+}
+
+/// 再生画面の展開度に合わせてタブ中身（と自前タブバー）を
+/// フェードアウトする。背景はTabViewの背面の共有1枚に
+/// なったため、展開中はタブ中身を消して背景と再生画面
+/// だけを見せる（以前は再生画面側の不透明な背景が
+/// タブ中身を覆っていた）。展開度だけを購読し、
+/// タブ中身自体は再評価しない
+struct MusicPlayerExpansionFadeModifier: ViewModifier {
+    @ObservedObject private var nowPlaying: MusicNowPlayingState
+    @AppStorage(Settings.musicArtworkAnimationKey)
+    private var musicArtworkAnimation = true
+    var enabled: Bool
+
+    init(nowPlaying: MusicNowPlayingState, enabled: Bool) {
+        _nowPlaying = ObservedObject(wrappedValue: nowPlaying)
+        self.enabled = enabled
+    }
+
+    /// 再生画面側の不透明度（進捗0.9で出切る）と同じ形で
+    /// 逆向きに消す。アニメーションも再生画面側と揃える
+    /// （プル中は指追従、離した直後は初速度付きバネ）
+    private var animation: Animation? {
+        if nowPlaying.nowPlayingPullLocked == true {
+            return nil
+        }
+        guard musicArtworkAnimation else {
+            return .easeInOut(duration: 0.25)
+        }
+        if let release = nowPlaying.releaseSpring {
+            return .interpolatingSpring(
+                mass: 1,
+                stiffness: pow(2 * Double.pi
+                               / release.response, 2),
+                damping: 4 * Double.pi * release.damping
+                    / release.response,
+                initialVelocity: release.velocity)
+        }
+        return .spring(response: 0.55, dampingFraction: 0.92)
+    }
+
+    func body(content: Content) -> some View {
+        let progress = nowPlaying.nowPlayingProgress
+        let t = min(max(progress / 0.9, 0), 1)
+        let factor = t * t * (3 - 2 * t)
+        content
+            .opacity(enabled ? 1 - factor : 1)
+            .allowsHitTesting(!enabled || progress < 0.5)
+            .animation(animation, value: progress)
+    }
+}
+
+/// 再生画面の展開中はシステムタブバーを隠す。背景が
+/// TabViewの背面の共有1枚になったため、隠さないと
+/// 展開中もタブバーだけが背景の上に残って見える
+/// （以前は再生画面側の背景が覆っていた）
+struct MusicPlayerTabBarHideModifier: ViewModifier {
+    @ObservedObject private var nowPlaying: MusicNowPlayingState
+    var baseHidden: Bool
+
+    init(nowPlaying: MusicNowPlayingState, baseHidden: Bool) {
+        _nowPlaying = ObservedObject(wrappedValue: nowPlaying)
+        self.baseHidden = baseHidden
+    }
+
+    func body(content: Content) -> some View {
+        content.modifier(YTHideSystemTabBar(
+            hidden: baseHidden
+                || nowPlaying.nowPlayingProgress > 0.5))
     }
 }
 
@@ -1175,10 +1255,13 @@ private struct MusicViewContent: View {
             tabBody(index)
         case .chrome:
             chromeBody
+        case .background:
+            sharedBackground
         case .all:
-            // iOS 17用。タブ中身の上に再生バー等を重ねる
-            // （ボタンはRoot側の従来型タブバーが担う）
+            // iOS 17用。共有背景の上にタブ中身と再生バー等を
+            // 重ねる（ボタンはRoot側の従来型タブバーが担う）
             ZStack {
+                sharedBackground
                 tabBody(tab)
                 chromeBody
             }
@@ -1205,59 +1288,87 @@ private struct MusicViewContent: View {
             || state.lyricsState.showLyricsProviderPicker
     }
 
-    /// タブ／詳細背景が実際に見えているかの判定。
-    /// UIView側のalpha・windowだけでは「プレーヤー展開で
-    /// 覆われている」「詳細の下」「別タブ」「シートの下」
-    /// を見分けられず、裏でフェードが終わってしまう。
+    /// 共有背景が実際に見えているかの判定。背景は
+    /// ホーム／探す／ライブラリ／再生画面の
+    /// どれでも同じ1枚が見えているため、Music表示中で
+    /// シートに覆われていなければフェードしてよい。
     /// 状態は参照で読むため、再評価が来なくても
     /// 保留中のフェードが表示開始を検知できる
-    private func backgroundVisibility(tabIndex: Int,
-                                      detail: Bool)
-        -> () -> Bool {
+    private func sharedBackgroundVisibility() -> () -> Bool {
         let presented = $isPresented
         let musicState = state
         return {
             presented.wrappedValue
-                && musicState.nav.tab == tabIndex
-                && (musicState.nav.openedList != nil) == detail
-                && musicState.nowPlaying.nowPlayingProgress < 0.5
                 && !Self.sheetCovering(musicState)
         }
     }
 
-    /// 再生画面背景が実際に見えているかの判定。
-    /// 展開アニメーションが終わって静止するまでは
-    /// 保留し、見えるようになってからフェードさせる
-    private func playerBackgroundVisibility() -> () -> Bool {
-        let presented = $isPresented
-        let musicState = state
-        return {
-            presented.wrappedValue
-                && musicState.nowPlaying
-                    .nowPlayingExpandedSettled
-                && musicState.nowPlaying.nowPlayingProgress
-                    >= 0.999
-                && !Self.sheetCovering(musicState)
+    /// ホーム／探す／ライブラリ／再生画面で共有する
+    /// 背景1枚。以前はタブ・再生画面がそれぞれ背景を
+    /// 持ち、ホームでフェードした後に再生画面を開くと
+    /// もう一度フェードしていた。プレイリスト詳細だけは
+    /// 下のタブ中身を隠す必要があるため別に持ち、
+    /// 初回フェード抑制（下記）で二重フェードを避ける。
+    /// 見た目の差は被せで出す：タブ側は暗い膜＋下部
+    /// グラデーション（設定OFF・曲なしは単色）、再生画面
+    /// 側は被せなし。展開度で被せを薄くして移す
+    private var sharedBackground: some View {
+        let track = currentTrack
+        // 再生画面の不透明度（進捗0.9で出切る）と同じ形
+        let factor = smoothStep(nowPlayingProgress / 0.9)
+        let ambient = musicAmbientBackground && track != nil
+        return ZStack {
+            Color.black
+            // 曲が無い時は空IDで前面・背面を消す
+            // （再再生時に前セッションの背景が残らない）
+            MusicPlayerBackground(
+                trackID: track?.id ?? "",
+                url: track.flatMap {
+                    artwork($0.thumbnailURL, size: 256)
+                },
+                isVisible: sharedBackgroundVisibility())
+            if ambient {
+                Color.black.opacity(0.45 * (1 - factor))
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.7)],
+                    startPoint: .center,
+                    endPoint: .bottom)
+                    .opacity(1 - factor)
+            }
+            // 設定OFF・曲なしのタブ側は単色。展開すると
+            // 単色が薄れて再生画面側のぼかし背景が出る
+            // （再生画面の背景は設定によらず従来通り）
+            YTColor.background
+                .opacity(track == nil ? 1
+                         : ambient ? 0 : 1 - factor)
         }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        // Musicは常時ダーク配色（タブ中身と同じく固定し、
+        // ライトテーマで単色背景だけ白くならないように）
+        .environment(\.colorScheme, .dark)
+        // 被せの濃さは展開アニメーションと同期させる
+        // （プル中は指追従のためアニメーションなし）
+        .animation(nowPlayingProgressAnimation,
+                   value: nowPlayingProgress)
     }
 
-    /// アートワーク背景（タブ・プレイリスト詳細共通）。
-    /// 設定ONで再生中はぼかし＋暗い膜、それ以外は単色。
-    /// 詳細側は開くたび新規生成されるため初回フェードを
-    /// 無効化する（真下のタブ背景が既に現在曲を表示して
-    /// おり、前曲からのフェード再生は二重になる）
+    /// プレイリスト詳細の背景。詳細はタブ中身の上に
+    /// 重なるため、下が透けないよう自分の背景を持つ。
+    /// 開くたび新規生成されるので初回だけフェードを
+    /// 抑制し、共有背景で表示済みの現在曲を即時出す
+    /// （開いたまま曲が変わった場合は通常通りフェード）
     @ViewBuilder
-    private func ambientBackground(
-        suppressInitialFade: Bool = false,
-        isVisible: @escaping () -> Bool) -> some View {
+    private func detailBackground(tabIndex: Int) -> some View {
         if musicAmbientBackground, let track = currentTrack {
             ZStack {
                 Color.black
                 MusicPlayerBackground(
                     trackID: track.id,
                     url: artwork(track.thumbnailURL, size: 256),
-                    suppressInitialFade: suppressInitialFade,
-                    isVisible: isVisible)
+                    instantInitial: true,
+                    isVisible: detailBackgroundVisibility(
+                        tabIndex: tabIndex))
                 Color.black.opacity(0.45)
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.7)],
@@ -1267,6 +1378,21 @@ private struct MusicViewContent: View {
             .ignoresSafeArea()
         } else {
             YTColor.background.ignoresSafeArea()
+        }
+    }
+
+    /// 詳細背景が実際に見えているかの判定（詳細表示中・
+    /// 再生画面未展開・シートなし）。状態は参照で読む
+    private func detailBackgroundVisibility(tabIndex: Int)
+        -> () -> Bool {
+        let presented = $isPresented
+        let musicState = state
+        return {
+            presented.wrappedValue
+                && musicState.nav.tab == tabIndex
+                && musicState.nav.openedList != nil
+                && musicState.nowPlaying.nowPlayingProgress < 0.5
+                && !Self.sheetCovering(musicState)
         }
     }
 
@@ -1286,6 +1412,7 @@ private struct MusicViewContent: View {
                 // 右スワイプでも戻れる（指に追従し、一定量
                 // または勢いで離すと閉じ、それ以外は戻る）。
                 // 背景ごとずらして下のタブ中身を見せる
+                // （詳細背景の初回フェードは抑制済み）
                 if index == tab, let openedList {
                     // 追従量はラッパー側に閉じ込める（指の
                     // 移動でタブ中身全体を再評価させない）
@@ -1300,12 +1427,7 @@ private struct MusicViewContent: View {
                         tapSuppressor: state.nav.detailTapSuppressor) {
                         listView(openedList)
                             .background {
-                                ambientBackground(
-                                    suppressInitialFade: true,
-                                    isVisible:
-                                        backgroundVisibility(
-                                            tabIndex: index,
-                                            detail: true))
+                                detailBackground(tabIndex: index)
                             }
                     }
                 }
@@ -1322,13 +1444,7 @@ private struct MusicViewContent: View {
                     .ignoresSafeArea(edges: .top)
             }
         }
-        // 背景。設定ONで再生中はプレーヤーと同じ
-        // アートワークぼかし＋暗い膜、それ以外は単色
-        .background {
-            ambientBackground(
-                isVisible: backgroundVisibility(
-                    tabIndex: index, detail: false))
-        }
+        // 背景は持たない（TabView背面の共有1枚が透ける）
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -1362,6 +1478,11 @@ private struct MusicViewContent: View {
                 searchFocused = false
             }
         }
+        // 再生画面の展開中はタブ中身を消し、共有背景と
+        // 再生画面だけを見せる（曲が無い時は消さない）
+        .modifier(MusicPlayerExpansionFadeModifier(
+            nowPlaying: state.nowPlaying,
+            enabled: currentTrack != nil))
     }
 
     /// 再生バー／再生画面／トースト／シートのオーバーレイ。
@@ -1602,14 +1723,6 @@ private struct MusicViewContent: View {
         }
         .onChange(of: libraryLoadRequest) { _, _ in
             Task { await loadLibrary() }
-        }
-        .onChange(of: currentTrack?.id) { _, newID in
-            // セッション終了で背景の共有状態を消す。
-            // 残すと再再生時に新規背景が前曲画像を
-            // 背面に敷いて一瞬前の背景が見える
-            if newID == nil {
-                MusicPlayerBackground.resetShared()
-            }
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
             if let track = currentTrack {
@@ -4448,17 +4561,8 @@ private struct MusicViewContent: View {
             .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            // Apple Music風にアートワーク自体を大きく
-            // ぼかして背景にする（下地は黒）。256pxは
-            // アートワーク本体とキャッシュを共有でき、
-            // 切替時に即座に表示できる
-            MusicPlayerBackground(
-                trackID: track.id,
-                url: artwork(track.thumbnailURL, size: 256),
-                isVisible: playerBackgroundVisibility())
-                .ignoresSafeArea()
-        }
+        // 背景は持たない（共有背景1枚が透ける。256pxは
+        // アートワーク本体とキャッシュを共有できる）
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
                    value: artworkPalettes[track.id])
@@ -8072,7 +8176,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     let url: URL?
     /// プレイリスト詳細用。開くたび新規生成されるため、
     /// 初回だけ前曲からのフェードを再生せず即時表示する
-    var suppressInitialFade = false
+    var instantInitial = false
     /// 実際に見えているかの判定。覆われている間は
     /// フェードを保留し、表示されてから始める
     var isVisible: () -> Bool = { true }
@@ -8080,20 +8184,6 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     final class Coordinator {
         var shownID: String?
         var generation = 0
-    }
-
-    /// どこかの背景で表示済みの曲。タブ側の初回でも
-    /// プレーヤー側で表示済みならフェードさせるため共有する
-    private static var sharedShownID: String?
-    private static var sharedCurrentImage: UIImage?
-    private static var sharedPreviousImage: UIImage?
-
-    /// セッション終了時に共有状態を消す。再再生時の
-    /// 新規背景が前セッションの曲を背面に敷かないため
-    static func resetShared() {
-        sharedShownID = nil
-        sharedCurrentImage = nil
-        sharedPreviousImage = nil
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -8125,11 +8215,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             }
             return
         }
-        // このインスタンスで最初の曲か。詳細側は初回だけ
-        // フェードなしにし、開いたまま曲が変わった場合は
-        // 従来通りフェードさせる
-        let isInitialTrack = coordinator.shownID == nil
-        let animated = !(suppressInitialFade && isInitialTrack)
+        let instant = instantInitial
+            && coordinator.shownID == nil
         coordinator.shownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
@@ -8139,19 +8226,9 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             view.backImageView.image = nil
             return
         }
-        if !animated, Self.sharedShownID == trackID,
-           let shared = Self.sharedCurrentImage,
-           view.frontImageView.image == nil {
-            // 取得完了までの黒地を避け、表示済みの現在曲
-            // 画像で前面を初期化する
-            view.frontImageView.image = shared
-            view.frontImageView.alpha = 1
-            view.backImageView.alpha = 0
-        }
         if let image = ImageCache.shared.cached(
             url, maxPixelSize: 256, allowSmaller: true) {
-            apply(image, to: view, animated: animated,
-                  isInitialTrack: isInitialTrack)
+            apply(image, to: view, instant: instant)
             return
         }
         // 新曲の背景が届くまでは前曲の背景を出したまま待つ。
@@ -8161,8 +8238,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 for: url, maxPixelSize: 256),
                   coordinator.generation == generation
             else { return }
-            apply(image, to: view, animated: animated,
-                  isInitialTrack: isInitialTrack)
+            apply(image, to: view, instant: instant)
         }
     }
 
@@ -8190,8 +8266,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
 
     private func apply(_ rawImage: UIImage,
                        to view: PlayerBackgroundUIView,
-                       animated: Bool,
-                       isInitialTrack: Bool) {
+                       instant: Bool) {
         let image: UIImage
         if let cached = Self.blurredCache.object(
             forKey: trackID as NSString) {
@@ -8201,22 +8276,11 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             Self.blurredCache.setObject(
                 image, forKey: trackID as NSString)
         }
-        if Self.sharedShownID != trackID {
-            // 初回生成時は共有の前曲を引き継がない
-            // （前セッションの残りが背面に出るため）
-            Self.sharedPreviousImage = isInitialTrack
-                ? nil : Self.sharedCurrentImage
-            Self.sharedShownID = trackID
-            Self.sharedCurrentImage = image
-        }
-        // 初回は前面画像のみ（新規ならnil＝黒からの
-        // フェード）。連続再生中の曲替わりは従来通り
-        // 共有の前曲画像も背面に敷く
-        let previous = isInitialTrack
-            ? view.frontImageView.image
-            : view.frontImageView.image
-                ?? Self.sharedPreviousImage
-        guard animated, previous !== image else {
+        // 背景は共有1枚だけなので、前曲は前面に残って
+        // いる分がそのまま背面になる（初回・曲なしの
+        // 後はnil＝黒からのフェード）
+        let previous = view.frontImageView.image
+        guard !instant, previous !== image else {
             view.pendingFade = false
             view.frontImageView.image = image
             view.frontImageView.alpha = 1
