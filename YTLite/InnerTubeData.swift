@@ -5354,11 +5354,14 @@ extension InnerTubeData {
             }
         }
         for index in messages.indices {
-            messages[index].isPinned =
-                pinnedIDs.contains(messages[index].id)
+            // 代入先（特にオプショナル連鎖）と右辺で
+            // messagesへ重なってアクセスしないよう
+            // idを先にローカルへコピーする
+            let id = messages[index].id
+            messages[index].isPinned = pinnedIDs.contains(id)
             if messages[index].superChat != nil {
                 messages[index].superChat?.tickerDurationSec =
-                    tickerDurations[messages[index].id]
+                    tickerDurations[id]
             }
         }
         var next: String?
