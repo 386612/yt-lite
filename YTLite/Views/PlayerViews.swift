@@ -2423,7 +2423,9 @@ struct CenterPlayButton: View {
 }
 
 /// 字幕オーバーレイ。CaptionStateだけを購読し、字幕行の
-/// 切替でPlayerView全体が再評価されないようにする
+/// 切替でPlayerView全体が再評価されないようにする。
+/// 位置は下固定で、コントロール表示中はフェードで消す
+/// （上に逃がすと表示切替のたびに跳ねて煩わしいため）
 struct CaptionOverlayView: View {
     @ObservedObject var captionState: CaptionState
     var isFullscreenMode: Bool
@@ -2443,10 +2445,14 @@ struct CaptionOverlayView: View {
                     .background(Color.black.opacity(0.75))
                     .cornerRadius(4)
                     .padding(.horizontal, isFullscreenMode ? 32 : 16)
-                    .padding(.bottom, showControls
-                             ? (isFullscreenMode ? 56 : 62)
-                             : (isFullscreenMode ? 16 : 12))
+                    .padding(.bottom,
+                             isFullscreenMode ? 16 : 12)
             }
+            .opacity(showControls ? 0 : 1)
+            .animation(.easeInOut(duration: showControls
+                                  ? (isFullscreenMode ? 0.15 : 0.12)
+                                  : 0.08),
+                       value: showControls)
             .allowsHitTesting(false)
         }
     }

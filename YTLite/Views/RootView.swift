@@ -409,6 +409,14 @@ struct RootView: View {
     /// MusicViewが信号で受ける）。「アプリを開く」が
     /// オフの再生ではMusic画面へは切り替えず、実行系だけ
     /// 入れて裏で再生を始める（表示はYTLite側のまま）
+    /// ショートカットのコールド起動で再生開始まで
+    /// タブ中身の生成を後回しにしているか。実行系
+    /// （Music chrome）だけ先に入れ、YTLite／Musicの
+    /// タブ中身は再生が始まってから作る
+    private var tabContentDeferred: Bool {
+        shortcutCenter.deferTabContent
+    }
+
     private func openMusicForShortcutIfNeeded() {
         guard let command = shortcutCenter.pending,
               command.needsMusicExecution else { return }
@@ -434,7 +442,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var homeTabContent: some View {
-        if ytliteOpened {
+        if ytliteOpened, !tabContentDeferred {
             HomeView(onLogoTap: {
                      musicOpened = true
                      withAnimation(.easeInOut(duration: 0.25)) {
@@ -452,7 +460,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var shortsTabContent: some View {
-        if ytliteOpened {
+        if ytliteOpened, !tabContentDeferred {
         // safeAreaInsetはTabView自体に付けてもタブ内コンテンツへ
         // 伝わらず、自前タブバーが下部に重なる。ショートは
         // ページ下端にUIが固定されるため、バーの高さ分を
@@ -476,7 +484,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var subscriptionsTabContent: some View {
-        if ytliteOpened {
+        if ytliteOpened, !tabContentDeferred {
             SubscriptionsView(selectedTab: $selectedTab,
                           onLogoTap: {
                               musicOpened = true
@@ -495,7 +503,7 @@ struct RootView: View {
 
     @ViewBuilder
     private var myPageTabContent: some View {
-        if ytliteOpened {
+        if ytliteOpened, !tabContentDeferred {
             MyPageView(scrollTopSignal: scrollTopSignals[4],
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0)
@@ -507,14 +515,25 @@ struct RootView: View {
         }
     }
 
+    @ViewBuilder
     private func musicTabContent(_ index: Int) -> some View {
-        MusicView(isPresented: $musicMode, player: session.player,
-                  state: musicState, part: .tab(index))
-            // 再生画面の展開中はタブバーも隠す（再生画面の
-            // 背景の上にタブバーだけ残らないように）
-            .modifier(MusicPlayerTabBarHideModifier(
-                nowPlaying: musicState.nowPlaying,
-                baseHidden: showCustomBar))
+        if tabContentDeferred {
+            // 再生開始までタブ中身を作らない（実行系は
+            // chrome側が担う）。背景だけ敷いておく
+            Color.black
+                .modifier(MusicPlayerTabBarHideModifier(
+                    nowPlaying: musicState.nowPlaying,
+                    baseHidden: showCustomBar))
+        } else {
+            MusicView(isPresented: $musicMode,
+                      player: session.player,
+                      state: musicState, part: .tab(index))
+                // 再生画面の展開中はタブバーも隠す（再生画面の
+                // 背景の上にタブバーだけ残らないように）
+                .modifier(MusicPlayerTabBarHideModifier(
+                    nowPlaying: musicState.nowPlaying,
+                    baseHidden: showCustomBar))
+        }
     }
 
     /// システムタブバーのボタン。Liquid Glass時はラベル文字を
@@ -916,6 +935,7 @@ struct RootView: View {
             // 未消費の再生コマンドが残っているのでMusicを開く
             // （実行自体はMusicView側が表示時に取りに来る）
             shortcutCenter.session = session
+            shortcutCenter.noteRootAppeared()
             openMusicForShortcutIfNeeded()
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
@@ -975,10 +995,21 @@ struct RootView: View {
         // アイコンを消した分、取得はここで行う（応答キャッシュ
         // 600秒）。ログイン・ログアウト後の更新はアカウント
         // 取得側と設定画面側で保持URLへ反映される
-        .task {
+        .task(id: tabContentDeferred) {
+            // ショートカット再生開始まではアカウント取得も
+            // 後回しにする（解放後に取り直す）
+            guard !tabContentDeferred else { return }
             if Settings.isLoggedIn {
                 _ = await InnerTubeData().account()
             }
+        }
+        .task(id: shortcutCenter.deferTabContent) {
+            // 再生が始まらないままタブ中身を出し続けない
+            // よう、上限時間で生成を解放する
+            guard shortcutCenter.deferTabContent else { return }
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard !Task.isCancelled else { return }
+            shortcutCenter.releaseTabDeferral()
         }
         .task(id: accountAvatarURLString) {
             guard let url = accountAvatarURL else {

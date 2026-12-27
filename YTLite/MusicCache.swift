@@ -237,54 +237,38 @@ final class MusicCacheStore: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         // 記録が存在して読めた場合だけ掃除する。記録自体が
-        // 無い場合に実ファイルまで全削除しない
+        // 無い場合に実ファイルまで全削除しない。
+        // 全曲のファイル存在・実サイズ確認と孤児掃除は
+        // 起動・ショートカット再生開始を遅らせるため、
+        // ここでは記録をそのまま読み、確認は後回しにする
+        // （scheduleDeferredVerification）。消えたファイルの
+        // 記録が短時間残っても、再生時はfileURLの存在確認で
+        // オンライン再生へ落ちる
         var canCleanup = false
+        var orphanCandidates: [String] = []
         if let data = defaults.data(forKey: itemsKey) {
             if let decoded = try? JSONDecoder()
                 .decode([Item].self, from: data) {
                 canCleanup = true
-                items = decoded.compactMap { item in
-                    var item = item
-                    guard DownloadManager.isSafeFileName(
-                        item.fileName) else { return nil }
-                    let url = directory
-                        .appendingPathComponent(item.fileName)
-                    let size = (try? FileManager.default
-                        .attributesOfItem(atPath: url.path)[.size]
-                        as? Int) ?? 0
-                    // 消えた・空のファイルの記録は残さない
-                    // （オンライン再生へ落ちられるようにする）
-                    guard size > 0 else { return nil }
-                    // 容量記録を実ファイルへ合わせる
-                    item.bytes = fileSize(at: url)
-                    // アートワークだけ消えていたら未保存に
-                    // 戻し、補完の対象にする
-                    if let artworkFileName = item.artworkFileName {
-                        let artworkURL = directory
-                            .appendingPathComponent(artworkFileName)
-                        if DownloadManager.isSafeFileName(
-                            artworkFileName),
-                           FileManager.default.fileExists(
-                            atPath: artworkURL.path) {
-                            item.artworkBytes =
-                                fileSize(at: artworkURL)
-                        } else {
-                            item.artworkFileName = nil
-                            item.artworkBytes = nil
-                            item.artworkQuality = nil
-                        }
-                    }
-                    return item
+                items = decoded.filter {
+                    DownloadManager.isSafeFileName($0.fileName)
                 }
+                // 孤児掃除の対象は初期化時点で存在した
+                // ファイルだけに限る（遅延実行の間に始まった
+                // 取得中ファイルを消さないため）。名前一覧の
+                // 取得だけなら全曲のstatよりずっと軽い
+                var referenced = Set(items.map(\.fileName))
+                referenced.formUnion(
+                    items.compactMap(\.artworkFileName))
+                orphanCandidates = ((try? FileManager.default
+                    .contentsOfDirectory(atPath: directory.path))
+                    ?? []).filter { !referenced.contains($0) }
             } else {
                 // 記録自体が読めない場合は実ファイルを消さず、
                 // 上書きで失われる前に退避しておく
                 PersistedDataGuard.backupCorrupt(
                     key: itemsKey, data: data)
             }
-        }
-        if canCleanup {
-            cleanupOrphanFiles()
         }
         if let data = defaults.data(forKey: membershipsKey) {
             if let decoded = try? JSONDecoder().decode(
@@ -313,7 +297,6 @@ final class MusicCacheStore: ObservableObject {
         }
         rebuildArtworkLookup()
         rebuildItemIndex()
-        backfillDurations()
         // 遅延保存分はアプリが前面を離れる時に書き切る
         // （強制終了・クラッシュ時だけ直近分が残らない）
         NotificationCenter.default.addObserver(
@@ -344,9 +327,145 @@ final class MusicCacheStore: ObservableObject {
                 self?.refreshOfflineState()
             }
         }
-        // 旧キャッシュ（アートワーク未保存）と、設定画質が
-        // 変わった分を補う
-        refreshArtworkIfNeeded()
+        if canCleanup {
+            // 実ファイル確認・孤児掃除・実長補完・
+            // アートワーク補完は再生開始の後へ回す
+            scheduleDeferredVerification(
+                orphanCandidates: orphanCandidates)
+        } else {
+            backfillDurations()
+            // 旧キャッシュ（アートワーク未保存）と、
+            // 設定画質が変わった分を補う
+            refreshArtworkIfNeeded()
+        }
+    }
+
+    /// 起動時の実ファイル確認を遅延実行する。全曲の
+    /// 存在・実サイズ確認は裏スレッドで行い、結果だけを
+    /// メインへ戻して記録へ反映する。確認の間に再取得
+    /// された曲（cachedAtが変わった分）は触らない。
+    /// 孤児掃除は初期化時点の候補だけを、現在の参照と
+    /// 取得中曲を除いて消す
+    private func scheduleDeferredVerification(
+        orphanCandidates: [String]) {
+        let snapshot = items
+        let dir = directory
+        Task.detached(priority: .utility) {
+            // 再生開始とIOを取り合わないよう少し置く
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // 実容量が0以下はファイル消失・空として扱う
+            var verified: [String: DeferredVerification] = [:]
+            for item in snapshot {
+                let url = dir.appendingPathComponent(
+                    item.fileName)
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: url.path)[.size]
+                    as? Int) ?? 0
+                var artworkBytes: Int64?
+                if size > 0,
+                   let artworkFileName = item.artworkFileName,
+                   DownloadManager.isSafeFileName(
+                       artworkFileName) {
+                    let artworkURL = dir.appendingPathComponent(
+                        artworkFileName)
+                    if FileManager.default.fileExists(
+                        atPath: artworkURL.path) {
+                        artworkBytes = Self.fileSizeValue(
+                            at: artworkURL)
+                    }
+                }
+                verified[item.id] = DeferredVerification(
+                    fileName: item.fileName,
+                    cachedAt: item.cachedAt,
+                    bytes: size > 0
+                        ? Self.fileSizeValue(at: url) : 0,
+                    artworkFileName: item.artworkFileName,
+                    artworkBytes: artworkBytes)
+            }
+            await MainActor.run {
+                Self.shared.applyDeferredVerification(
+                    verified: verified,
+                    orphanCandidates: orphanCandidates,
+                    directory: dir)
+            }
+        }
+    }
+
+    /// 遅延確認の結果（曲ごと）
+    private struct DeferredVerification {
+        var fileName: String
+        var cachedAt: Date
+        var bytes: Int64
+        var artworkFileName: String?
+        var artworkBytes: Int64?
+    }
+
+    /// 遅延確認の結果を記録へ反映し、孤児掃除と
+    /// 実長・アートワーク補完を始める
+    private func applyDeferredVerification(
+        verified: [String: DeferredVerification],
+        orphanCandidates: [String], directory dir: URL) {
+                var changed = false
+                let updated = self.items.compactMap {
+                    item -> Item? in
+                    guard let result = verified[item.id],
+                          result.fileName == item.fileName,
+                          result.cachedAt == item.cachedAt
+                    else { return item }
+                    // 消えた・空のファイルの記録は残さない
+                    // （オンライン再生へ落ちられるようにする）
+                    guard result.bytes > 0 else {
+                        changed = true
+                        return nil
+                    }
+                    var item = item
+                    // 容量記録を実ファイルへ合わせる
+                    if item.bytes != result.bytes {
+                        item.bytes = result.bytes
+                        changed = true
+                    }
+                    if item.artworkFileName
+                        == result.artworkFileName {
+                        if let artworkBytes =
+                            result.artworkBytes {
+                            if item.artworkBytes
+                                != artworkBytes {
+                                item.artworkBytes =
+                                    artworkBytes
+                                changed = true
+                            }
+                        } else if item.artworkFileName != nil {
+                            // アートワークだけ消えていたら
+                            // 未保存に戻し、補完の対象にする
+                            item.artworkFileName = nil
+                            item.artworkBytes = nil
+                            item.artworkQuality = nil
+                            changed = true
+                        }
+                    }
+                    return item
+                }
+                if changed {
+                    self.items = updated
+                    self.persistItems()
+                }
+                // 孤児掃除（初期化時点の候補のみ。現在の
+                // 参照と取得中曲のファイルは消さない）
+                var referenced = Set(
+                    self.items.map(\.fileName))
+                referenced.formUnion(
+                    self.items.compactMap(\.artworkFileName))
+                for name in orphanCandidates
+                where !referenced.contains(name)
+                    && !self.downloadingIDs.contains(
+                        where: { name.contains($0) }) {
+                    try? FileManager.default.removeItem(
+                        at: dir.appendingPathComponent(name))
+                }
+                self.backfillDurations()
+                // 旧キャッシュ（アートワーク未保存）と、
+                // 設定画質が変わった分を補う
+                self.refreshArtworkIfNeeded()
     }
 
     /// 記録から参照されていないファイル（取得途中・
@@ -2128,6 +2247,12 @@ final class MusicCacheStore: ObservableObject {
     }
 
     private func fileSize(at url: URL) -> Int64 {
+        Self.fileSizeValue(at: url)
+    }
+
+    /// 実ファイル容量（遅延確認の裏スレッドからも使う）
+    nonisolated static func fileSizeValue(at url: URL)
+        -> Int64 {
         let values = try? url.resourceValues(
             forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
         return Int64(values?.totalFileAllocatedSize

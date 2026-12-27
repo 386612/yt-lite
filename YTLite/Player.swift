@@ -740,6 +740,8 @@ final class PlayerController: ObservableObject {
 
     private var endObserver: NSObjectProtocol?
     private var stallObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
 
     init() {
         // バッファが十分になるまで待たず、最初のフレームで再生開始する
@@ -960,6 +962,53 @@ final class PlayerController: ObservableObject {
                 self.refreshBuffering()
             }
         }
+        // 外部要因（他アプリ再生・着信等）で止められた時、
+        // 実状態（isPlaying）だけ落ちて再生意図（wantsToPlay）が
+        // 残ると、ボタンが再生中のままになり、1回タップしても
+        // 一時停止として処理されて再開しない。意図も落とす。
+        // 割り込み終了時の自動再開はしない（他アプリから
+        // 戻った時に勝手に鳴り出すのを避ける）
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let type = (note.userInfo?[
+                AVAudioSessionInterruptionTypeKey] as? NSNumber)
+                .flatMap {
+                    AVAudioSession.InterruptionType(
+                        rawValue: $0.uintValue)
+                }
+            guard type == .began else { return }
+            Task { @MainActor [weak self] in
+                self?.handleExternalStop()
+            }
+        }
+        // イヤホンを外した時もシステムが止めるが、通知は
+        // routeChange側で来る（oldDeviceUnavailable）
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let reason = (note.userInfo?[
+                AVAudioSessionRouteChangeReasonKey] as? NSNumber)
+                .flatMap {
+                    AVAudioSession.RouteChangeReason(
+                        rawValue: $0.uintValue)
+                }
+            guard reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor [weak self] in
+                self?.handleExternalStop()
+            }
+        }
+    }
+
+    /// 外部要因で止められた時の後始末。再生意図も落として
+    /// ボタン表示と次のタップ（再開）を実状態に合わせる
+    private func handleExternalStop() {
+        guard wantsToPlay || isPlaying else { return }
+        wantsToPlay = false
+        isPlaying = false
+        isBuffering = false
     }
 
     /// 音声セッションを有効化済みか。初回setActiveは数百msかかることが

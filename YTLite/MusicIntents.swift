@@ -72,6 +72,8 @@ final class MusicShortcutCenter: ObservableObject {
         if Date().timeIntervalSince(pendingAt) > 30 {
             self.pendingCommand = nil
             self.pendingAt = nil
+            self.playbackTimingStart = nil
+            self.deferTabContent = false
             Diag.record(Diag.shortcut,
                         "コマンド期限切れ（30秒）で破棄")
             return nil
@@ -82,16 +84,48 @@ final class MusicShortcutCenter: ObservableObject {
     /// （同じコマンドの連続実行でも画面側が反応できるように）
     @Published private(set) var counter = 0
 
+    /// ショートカットのコールド起動で、再生開始まで
+    /// タブ中身の生成を後回しにするか。アプリを開かない
+    /// 再生コマンドがRootView表示前に入った時だけ立てる
+    /// （開く場合は通常通り生成し、暖機時は既に生成済みの
+    /// 画面を消さないため立てない）。再生開始・失敗・
+    /// 期限切れ・RootView側の上限時間で下ろす
+    @Published private(set) var deferTabContent = false
+    /// RootViewが一度でも表示されたか（暖機判定用）
+    private var rootAppeared = false
+    /// 再生コマンドのenqueue時刻と種別（診断の計測用。
+    /// プレイリストID・名前は含めない）
+    private var playbackTimingStart: Date?
+    private var playbackTimingLabel = ""
+
     /// 再生／一時停止を画面を介さず直接行うための参照。
     /// RootViewが表示時に登録する
     weak var session: PlaybackSession?
 
     private init() {}
 
+    /// RootView表示を記録する。以後のコマンドでは
+    /// タブ中身の生成を後回しにしない
+    func noteRootAppeared() {
+        rootAppeared = true
+    }
+
     func enqueue(_ command: MusicShortcutCommand) {
         pendingCommand = command
         pendingAt = Date()
         counter += 1
+        if case .playPlaylist(let id, _, let opensMusic) = command {
+            playbackTimingStart = Date()
+            playbackTimingLabel =
+                id == MusicPlaylistEntity.offlineID
+                ? "オフライン"
+                : id == MusicPlaylistEntity.likedID
+                    ? "いいねした曲" : "通常プレイリスト"
+            // アプリを開く場合は通常通り生成する。後回しは
+            // 開かないコールド起動だけ（開くコマンドで
+            // 差し替わった場合も後回しを解除する）
+            deferTabContent = !rootAppeared && !opensMusic
+        }
         // 期限が来たら残さず消す（誰も取りに来ない場合も
         // 古いコマンドを保持し続けない）。途中で新しい
         // コマンドに差し替わっていたらそちらは消さない
@@ -102,6 +136,8 @@ final class MusicShortcutCenter: ObservableObject {
                   self.pendingCommand != nil else { return }
             self.pendingCommand = nil
             self.pendingAt = nil
+            self.playbackTimingStart = nil
+            self.deferTabContent = false
             Diag.record(Diag.shortcut,
                         "コマンド期限切れ（30秒）で破棄")
         }
@@ -115,6 +151,39 @@ final class MusicShortcutCenter: ObservableObject {
             pendingAt = nil
         }
         return pending
+    }
+
+    /// 再生が始まったことを記録し、タブ中身の生成を
+    /// 解放する。enqueueからの経過を診断へ残す
+    /// （ショートカット爆速化の実測用）
+    func notePlaybackStarted() {
+        deferTabContent = false
+        guard let start = playbackTimingStart else { return }
+        playbackTimingStart = nil
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        Diag.record(
+            Diag.shortcut,
+            "再生開始まで\(ms)ms [\(playbackTimingLabel)]"
+                + " enqueue→再生開始")
+    }
+
+    /// 再生開始に至らなかったことを記録し、タブ中身の
+    /// 生成を解放する（曲なし・取得失敗等）
+    func notePlaybackStartFailed(_ reason: String) {
+        deferTabContent = false
+        guard let start = playbackTimingStart else { return }
+        playbackTimingStart = nil
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        Diag.record(
+            Diag.shortcut,
+            "再生開始せず\(ms)ms [\(playbackTimingLabel)]"
+                + " \(reason)")
+    }
+
+    /// 上限時間でタブ中身の生成だけ解放する。計測は
+    /// 残し、後から再生が始まればその時点で記録する
+    func releaseTabDeferral() {
+        deferTabContent = false
     }
 
     /// 再生中の曲がある時だけ再生／一時停止を切り替える。
@@ -206,6 +275,28 @@ struct MusicPlaylistEntity: AppEntity {
 struct MusicPlaylistQuery: EntityStringQuery {
     func entities(for identifiers: [String]) async throws
         -> [MusicPlaylistEntity] {
+        // 「オフライン」「いいねした曲」だけの解決は即返す。
+        // 一覧取得・保存済み一覧のデコード・キャッシュ
+        // ストア初期化（全曲のファイル確認）を踏まないため、
+        // ショートカット実行時の解決が速くなる。曲数は
+        // 候補表示でしか使わないので付けない
+        let specialOnly = !identifiers.isEmpty
+            && identifiers.allSatisfy {
+                $0 == MusicPlaylistEntity.offlineID
+                    || $0 == MusicPlaylistEntity.likedID
+            }
+        if specialOnly {
+            var seen = Set<String>()
+            return identifiers.filter {
+                seen.insert($0).inserted
+            }.map { id in
+                MusicPlaylistEntity(
+                    id: id,
+                    title: id == MusicPlaylistEntity.offlineID
+                        ? L("オフライン") : L("いいねした曲"),
+                    countText: nil)
+            }
+        }
         let usedSaved = Settings.isLoggedIn
             && Self.savedPlaylists() != nil
         var entities = await allPlaylists()

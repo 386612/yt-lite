@@ -1748,15 +1748,16 @@ private struct MusicViewContent: View {
         }
         .onChange(of: isPresented) { _, presented in
             updateWaveformAnalyzer()
-            if presented {
-                // 旧キャッシュのアートワーク補完・画質変更分の
-                // 取り直し（失敗分はセッション内で繰り返さない）
-                musicCache.refreshArtworkIfNeeded()
-                loadPersisted()
-                if !didLoadHome {
-                    didLoadHome = true
-                    Task { await loadHome() }
-                }
+            // ショートカットのコールド起動では再生開始まで
+            // ホーム取得を後回しにする（解放時に下で拾う）
+            if presented, !shortcutCenter.deferTabContent {
+                loadMusicHomeIfNeeded()
+            }
+        }
+        .onChange(of: shortcutCenter.deferTabContent) {
+            _, deferred in
+            if !deferred, isPresented {
+                loadMusicHomeIfNeeded()
             }
         }
         .onChange(of: tab) { _, newTab in
@@ -1789,6 +1790,8 @@ private struct MusicViewContent: View {
         .onChange(of: player.isPlaying) { _, playing in
             if playing {
                 state.queueState.consecutiveFailureCount = 0
+                // ショートカット計測とタブ中身生成の解放
+                shortcutCenter.notePlaybackStarted()
             }
             // 一時停止中は波形が固まらないよう畳む
             if !playing, waveformStyle != .off {
@@ -1815,6 +1818,8 @@ private struct MusicViewContent: View {
             // bot判定時は叩くほど悪化するため即止める
             if error.contains("bot")
                 || error.contains("LOGIN_REQUIRED") {
+                shortcutCenter.notePlaybackStartFailed(
+                    "bot判定で停止")
                 showToast(L("再生できませんでした"))
                 return
             }
@@ -1822,6 +1827,8 @@ private struct MusicViewContent: View {
             let limit = min(queue.count, 10)
             guard state.queueState.consecutiveFailureCount
                     < limit else {
+                shortcutCenter.notePlaybackStartFailed(
+                    "連続失敗で停止")
                 showToast(L("再生できませんでした"))
                 return
             }
@@ -1861,22 +1868,23 @@ private struct MusicViewContent: View {
                 openNowPlaying()
             }
             // 初回表示時にisPresentedの変化を取りこぼしても
-            // ホームを取得する
-            if isPresented {
-                loadPersisted()
-                if !didLoadHome {
-                    didLoadHome = true
-                    Task { await loadHome() }
-                }
+            // ホームを取得する（ショートカット再生開始までは
+            // 後回しにし、解放時のonChangeで拾う）
+            if isPresented, !shortcutCenter.deferTabContent {
+                loadMusicHomeIfNeeded()
             }
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
             handleShortcutCommand()
         }
         .onChange(of: player.playbackStarted) { _, started in
-            // プレイリスト内の曲なら、再生が始まった時点で
-            // キャッシュ保存を予約する（対象判定はストア側）
-            if started { scheduleMusicCache() }
+            if started {
+                // isPlayingの変化を取りこぼした場合の保険
+                shortcutCenter.notePlaybackStarted()
+                // プレイリスト内の曲なら、再生が始まった時点で
+                // キャッシュ保存を予約する（対象判定はストア側）
+                scheduleMusicCache()
+            }
         }
     }
 
@@ -1892,14 +1900,12 @@ private struct MusicViewContent: View {
     private var header: some View {
         HStack(spacing: 18) {
             Button {
-                if openedList != nil {
-                    openedList = nil
-                    openedTracks = []
-                } else {
-                    // 入る時（RootView側）と同じ0.25秒でフェードアウト
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        isPresented = false
-                    }
+                // 詳細表示中でもYTLiteへ戻る。openedListは保持し、
+                // Musicへ戻った時に詳細画面のままにする
+                // （詳細を閉じるのは左端スワイプ等）。
+                // 入る時（RootView側）と同じ0.25秒でフェードアウト
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isPresented = false
                 }
             } label: {
                 HStack(spacing: 5) {
@@ -2310,9 +2316,12 @@ private struct MusicViewContent: View {
             if homeSongs.count > 1 {
                 Button {
                     // ホームの曲をまとめてシャッフル再生
-                    // （並び自体を混ぜるためshuffle状態は
-                    // オフのまま＝混ぜた順に最後まで進む）
-                    playQueue(homeSongs.shuffled(), startAt: 0)
+                    // （他のシャッフル開始と同じく、開始曲を
+                    // 先頭に残りを混ぜた並びで順送りする）
+                    playQueue(homeSongs,
+                              startAt: Int.random(
+                                in: 0..<homeSongs.count),
+                              shuffle: true)
                 } label: {
                     Label(L("シャッフル再生"), systemImage: "shuffle")
                         .font(.subheadline.bold())
@@ -5777,9 +5786,11 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// シャッフル切替でキューの残りをその場で並び替える。
-    /// 現在の曲より前は触らない。オフではシャッフル前の
-    /// 並び（プレイリストのデフォルト順）に戻す
+    /// シャッフル切替でキュー自体を並び替える。オンでは
+    /// 現在曲を先頭に固定し、残り全部を混ぜる（次曲は
+    /// その並びの順送りで、シートの並び＝再生順になる）。
+    /// オフではシャッフル前の並び（プレイリストの
+    /// デフォルト順）に戻し、現在位置も元の位置へ移す
     private func toggleShuffleReorderingQueue() {
         shuffleOn.toggle()
         if !shuffleOn {
@@ -5800,23 +5811,21 @@ private struct MusicViewContent: View {
             state.queueState.queueSourcesBeforeShuffle =
                 queueSourceBrowseIDs
         }
-        guard queue.count > queueIndex + 2 else { return }
+        guard queue.indices.contains(queueIndex) else { return }
         withAnimation(.easeInOut(duration: 0.3)) {
-            var indices = Array((queueIndex + 1)..<queue.count)
-            indices.shuffle()
+            var rest = Array(queue.indices)
+            rest.remove(at: queueIndex)
+            rest.shuffle()
+            let order = [queueIndex] + rest
             let oldQueue = queue
             let oldSources = queueSourceBrowseIDs
-            for (offset, sourceIndex) in indices.enumerated() {
-                queue[queueIndex + 1 + offset] =
-                    oldQueue[sourceIndex]
-                if oldSources.indices.contains(sourceIndex),
-                   queueSourceBrowseIDs.indices.contains(
-                       queueIndex + 1 + offset) {
-                    queueSourceBrowseIDs[
-                        queueIndex + 1 + offset] =
-                        oldSources[sourceIndex]
+            queue = order.map { oldQueue[$0] }
+            if oldSources.count == oldQueue.count {
+                queueSourceBrowseIDs = order.map {
+                    oldSources[$0]
                 }
             }
+            queueIndex = 0
         }
     }
 
@@ -6701,6 +6710,19 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// Music表示時のホーム取得（初回だけ）。ショートカット
+    /// のコールド起動では再生開始後に呼ばれる
+    private func loadMusicHomeIfNeeded() {
+        // 旧キャッシュのアートワーク補完・画質変更分の
+        // 取り直し（失敗分はセッション内で繰り返さない）
+        musicCache.refreshArtworkIfNeeded()
+        loadPersisted()
+        if !didLoadHome {
+            didLoadHome = true
+            Task { await loadHome() }
+        }
+    }
+
     /// ショートカット（App Intents）からの操作を実行する。
     /// 再生系はRootViewがMusic画面を開いた上でここへ来る
     private func handleShortcutCommand() {
@@ -6710,11 +6732,15 @@ private struct MusicViewContent: View {
             if id == Self.cachedPlaylistID {
                 // 「オフライン」はサーバー取得なしで
                 // キャッシュ済み曲をそのまま再生する
-                guard !cachedTracks.isEmpty else {
+                // （全件変換は1回だけ行う）
+                let tracks = cachedTracks
+                guard !tracks.isEmpty else {
+                    shortcutCenter.notePlaybackStartFailed(
+                        "キャッシュ済みの曲なし")
                     showToast(L("キャッシュ済みの曲がありません"))
                     return
                 }
-                playShortcutTracks(cachedTracks, shuffle: shuffle)
+                playShortcutTracks(tracks, shuffle: shuffle)
             } else {
                 // 「いいねした曲」はbrowseIDそのものがIDで、
                 // VL接頭辞を付けない（取得経路・キャッシュ代替・
@@ -6726,7 +6752,11 @@ private struct MusicViewContent: View {
                 Task {
                     var tracks = await api.tracks(browseID: browseID)
                     guard isCurrentPlaybackRequest(generation)
-                    else { return }
+                    else {
+                        shortcutCenter.notePlaybackStartFailed(
+                            "別の再生に置き換え")
+                        return
+                    }
                     registerPlaylistTracks(
                         browseID: browseID,
                         title: id == Self.likedPlaylistID
@@ -6762,6 +6792,8 @@ private struct MusicViewContent: View {
                                     sourceBrowseID: String? = nil) {
         let songs = tracks.filter { $0.videoID != nil }
         guard !songs.isEmpty else {
+            shortcutCenter.notePlaybackStartFailed(
+                "曲を取得できず")
             showToast(L("曲を取得できませんでした"))
             return
         }
@@ -6823,6 +6855,8 @@ private struct MusicViewContent: View {
             // 再生元は全曲共通のため、絞り込み後も同じ値を
             // 並べ直すだけでよい（下のqueue代入時）
             guard !videos.isEmpty else {
+                shortcutCenter.notePlaybackStartFailed(
+                    "オフラインでキャッシュ済み曲なし")
                 showToast(L("オフラインではキャッシュ済みの曲だけ再生できます"))
                 return
             }
@@ -6838,6 +6872,19 @@ private struct MusicViewContent: View {
                 start = shuffleOn
                     ? Int.random(in: 0..<videos.count) : 0
             }
+        }
+        if shuffle {
+            // 元の並びを保存し（オフで戻す用）、開始曲を
+            // 先頭に固定して残りを混ぜる。次曲はこの並びの
+            // 順送りで、シートの並び＝再生順になる
+            state.queueState.queueBeforeShuffle = videos
+            state.queueState.queueSourcesBeforeShuffle = Array(
+                repeating: sourceBrowseID, count: videos.count)
+            var rest = videos
+            let first = rest.remove(at: start)
+            rest.shuffle()
+            videos = [first] + rest
+            start = 0
         }
         queue = videos
         queueSourceBrowseIDs = Array(
@@ -6927,14 +6974,9 @@ private struct MusicViewContent: View {
                 musicCache.fileURL(for: queue[$0].id) != nil
             }
             guard !cached.isEmpty else { return }
-            if shuffleOn, cached.count > 1 {
-                var next = queueIndex
-                while next == queueIndex {
-                    next = cached[Int.random(
-                        in: 0..<cached.count)]
-                }
-                queueIndex = next
-            } else if let next = cached.first(
+            // シャッフル中も並び順の順送り。未キャッシュ曲は
+            // 飛ばして次のキャッシュ済み曲へ進む
+            if let next = cached.first(
                 where: { $0 > queueIndex }) {
                 queueIndex = next
             } else if repeatMode == 1 || !auto {
@@ -6945,13 +6987,11 @@ private struct MusicViewContent: View {
             startCurrent()
             return
         }
-        if shuffleOn, queue.count > 1 {
-            var next = queueIndex
-            while next == queueIndex {
-                next = Int.random(in: 0..<queue.count)
-            }
-            queueIndex = next
-        } else if queueIndex + 1 < queue.count {
+        // シャッフル中も並び順の順送り（シャッフルは
+        // 開始・オン時に並び自体を混ぜてある）。末尾は
+        // リピート全体／手動スキップで先頭へ戻り、
+        // リピートオフの自動送りでは止まる
+        if queueIndex + 1 < queue.count {
             queueIndex += 1
         } else if repeatMode == 1 || !auto {
             queueIndex = 0
