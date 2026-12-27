@@ -1524,7 +1524,45 @@ private struct MusicViewContent: View {
     /// 展開度で薄れて出るため、閉じている間はタブ中身が
     /// そのまま見え、タッチもタブ中身へ通る
     private var chromeBody: some View {
+        chromeChangeModifiers(
+            chromeSheetModifiers(chromeMain))
+    }
+
+    /// chromeBodyの土台（型推論タイムアウト回避のため分割）。
+    /// 適用順は従来通り：土台→シート→変化監視
+    private var chromeMain: some View {
         GeometryReader { geo in
+            chromeStack(geo)
+        }
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.footnote.bold()).foregroundColor(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(Color(white: 0.22))
+                    .clipShape(Capsule())
+                    .padding(.bottom, tabBarFootprint
+                             + (currentTrack == nil ? 13 : 81))
+                    .transition(.opacity)
+            }
+        }
+        // 展開度の変化を明示的にアニメーションさせる。
+        // 状態通知経由の再評価ではwithAnimationの
+        // トランザクションが伝わらず即時切替になるため。
+        // プル中は指追従を優先してアニメーションを切る
+        .animation(nowPlayingProgressAnimation,
+                   value: nowPlayingProgress)
+        .animation(.easeInOut(duration: 0.3), value: showLyrics)
+        .animation(.easeInOut(duration: 0.3),
+                   value: waveformStyle)
+        .animation(.easeInOut(duration: 0.3),
+                   value: artworkPosition)
+        .animation(.easeInOut(duration: 0.2), value: toast)
+    }
+
+    @ViewBuilder
+    private func chromeStack(_ geo: GeometryProxy)
+        -> some View {
         ZStack(alignment: .bottom) {
             // 再生画面の背景。閉じている間も曲切替に合わせて
             // 裏でフェードしておくため常駐させ、表示だけ
@@ -1551,93 +1589,7 @@ private struct MusicViewContent: View {
                     .opacity(smoothStep(nowPlayingProgress / 0.9))
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
-                // 円形波形とアートワークの上下はアートワーク
-                // 位置設定で決まる（最前面だけ波形が下、
-                // 粒の前・輪の後ろと最後面は波形が上で
-                // 円内の粒をシェーダーで消す）。膜は大きな
-                // Metalレイヤーの合成が
-                // 遷移とGPUで競合してカクつくため、遷移中は
-                // レイヤー自体を外し、展開しきって静止してから
-                // フェードインさせる（解析は遷移中も続ける）。
-                // 判定にnowPlayingProgressは使えない（目標値へ
-                // 即座に変わり見た目だけ補間されるため、押した
-                // 瞬間に描画が始まってしまう）。アニメーション
-                // 完了で立つnowPlayingExpandedSettledで判定する。
-                // 棒は軽いので従来通り遷移中も出す
-                if waveformStyle != .off, !showLyrics,
-                   fullArtworkFrame != .zero {
-                    CircularWaveformView(
-                        style: waveformStyle,
-                        color: waveformColor(track),
-                        // アートワークを消すと膜の中心の
-                        // 粒子まで見える
-                        showsArtwork: waveformArtworkOn,
-                        artworkPosition: artworkPosition,
-                        // 膜の円形消し込みは、比率枠では
-                        // 枠に内接する円までに抑える
-                        // （円全体を消すと横長枠の上下に
-                        // 粒の無い円形の穴が残るため）
-                        artworkScale: (!artworkPaused
-                            ? 1 : 0.94)
-                            * min(artworkAspect(track),
-                                  1 / artworkAspect(track)),
-                        rainbow: waveformRainbowOn,
-                        membraneRainbow: membraneRainbowOn,
-                        membraneParticles: membraneParticles,
-                        membraneResolution: membraneResolution,
-                        membraneFPS: membraneFPS,
-                        // 膜は展開しきって静止した時だけ挿入
-                        // されるので常時描画。ただしシート表示中は
-                        // 裏でMetal描画を続けても見えない分が
-                        // 無駄なので止める（棒は軽いので続ける）。
-                        // 棒は展開途中から描き、閉じている間は
-                        // 60fps描画を止める
-                        isActive: waveformStyle == .membrane
-                            ? nowPlayingExpandedSettled
-                                && nowPlayingProgress >= 0.999
-                                && !showWaveformSettings
-                                && !showQueue
-                            : nowPlayingProgress > 0.55)
-                        // アートワークを小さくした分、波形の
-                        // 外側の広がりは従来と同程度に保つ
-                        // （268×1.42≒381）。比率枠では長辺を
-                        // 基準にし、中心は枠の中心に合わせる
-                        .frame(width: max(fullArtworkFrame.width,
-                                          fullArtworkFrame.height)
-                                   * 1.42,
-                               height: max(fullArtworkFrame.width,
-                                           fullArtworkFrame.height)
-                                   * 1.42)
-                        .position(x: fullArtworkFrame.midX,
-                                  y: fullArtworkFrame.midY)
-                        // 膜は取り外し遷移だと描画停止と同時に
-                        // 消えてしまうため、常駐させて透明度で
-                        // フェードする
-                        .opacity(waveformStyle == .membrane
-                                 && !nowPlayingExpandedSettled
-                                 ? 0
-                                 : min(max(
-                                     (nowPlayingProgress - 0.6)
-                                         / 0.4, 0), 1))
-                        .animation(.easeInOut(duration: 0.3),
-                                   value: nowPlayingExpandedSettled)
-                        // 曲が変わる／抽出が終わると波形の色も
-                        // 背景と同じ速さで滑らかに移る
-                        .animation(.easeInOut(duration: 0.6),
-                                   value: artworkPalettes[track.id])
-                        .allowsHitTesting(false)
-                        // 膜の挿入／取り外しはフェードで
-                        // （取り外し後はレイヤーごと消える）
-                        .transition(.opacity)
-                        // 最前面の時だけ移動アートワーク
-                        // （zIndex 3）の下。それ以外は上で、
-                        // 円内の粒は膜の合成で消す。アニメー
-                        // ションオフ時の静止アートワークは
-                        // 再生画面内（zIndex 2）にあるため、
-                        // 最前面でも円内はシェーダーで消す
-                        .zIndex(artworkPosition == .front
-                                ? 2.5 : 3.5)
-                }
+                chromeWaveform(track)
                 // アートワークオフ時・歌詞表示中・
                 // アニメーションオフ時は移動レイヤー自体を
                 // 出さない。ミニ画像は再生バーの枠に常時
@@ -1677,31 +1629,103 @@ private struct MusicViewContent: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func chromeWaveform(_ track: VideoItem)
+        -> some View {
+        // 円形波形とアートワークの上下はアートワーク
+        // 位置設定で決まる（最前面だけ波形が下、
+        // 粒の前・輪の後ろと最後面は波形が上で
+        // 円内の粒をシェーダーで消す）。膜は大きな
+        // Metalレイヤーの合成が
+        // 遷移とGPUで競合してカクつくため、遷移中は
+        // レイヤー自体を外し、展開しきって静止してから
+        // フェードインさせる（解析は遷移中も続ける）。
+        // 判定にnowPlayingProgressは使えない（目標値へ
+        // 即座に変わり見た目だけ補間されるため、押した
+        // 瞬間に描画が始まってしまう）。アニメーション
+        // 完了で立つnowPlayingExpandedSettledで判定する。
+        // 棒は軽いので従来通り遷移中も出す
+        if waveformStyle != .off, !showLyrics,
+           fullArtworkFrame != .zero {
+            CircularWaveformView(
+                style: waveformStyle,
+                color: waveformColor(track),
+                // アートワークを消すと膜の中心の
+                // 粒子まで見える
+                showsArtwork: waveformArtworkOn,
+                artworkPosition: artworkPosition,
+                // 膜の円形消し込みは、比率枠では
+                // 枠に内接する円までに抑える
+                // （円全体を消すと横長枠の上下に
+                // 粒の無い円形の穴が残るため）
+                artworkScale: (!artworkPaused
+                    ? 1 : 0.94)
+                    * min(artworkAspect(track),
+                          1 / artworkAspect(track)),
+                rainbow: waveformRainbowOn,
+                membraneRainbow: membraneRainbowOn,
+                membraneParticles: membraneParticles,
+                membraneResolution: membraneResolution,
+                membraneFPS: membraneFPS,
+                // 膜は展開しきって静止した時だけ挿入
+                // されるので常時描画。ただしシート表示中は
+                // 裏でMetal描画を続けても見えない分が
+                // 無駄なので止める（棒は軽いので続ける）。
+                // 棒は展開途中から描き、閉じている間は
+                // 60fps描画を止める
+                isActive: waveformStyle == .membrane
+                    ? nowPlayingExpandedSettled
+                        && nowPlayingProgress >= 0.999
+                        && !showWaveformSettings
+                        && !showQueue
+                    : nowPlayingProgress > 0.55)
+                // アートワークを小さくした分、波形の
+                // 外側の広がりは従来と同程度に保つ
+                // （268×1.42≒381）。比率枠では長辺を
+                // 基準にし、中心は枠の中心に合わせる
+                .frame(width: max(fullArtworkFrame.width,
+                                  fullArtworkFrame.height)
+                           * 1.42,
+                       height: max(fullArtworkFrame.width,
+                                   fullArtworkFrame.height)
+                           * 1.42)
+                .position(x: fullArtworkFrame.midX,
+                          y: fullArtworkFrame.midY)
+                // 膜は取り外し遷移だと描画停止と同時に
+                // 消えてしまうため、常駐させて透明度で
+                // フェードする
+                .opacity(waveformStyle == .membrane
+                         && !nowPlayingExpandedSettled
+                         ? 0
+                         : min(max(
+                             (nowPlayingProgress - 0.6)
+                                 / 0.4, 0), 1))
+                .animation(.easeInOut(duration: 0.3),
+                           value: nowPlayingExpandedSettled)
+                // 曲が変わる／抽出が終わると波形の色も
+                // 背景と同じ速さで滑らかに移る
+                .animation(.easeInOut(duration: 0.6),
+                           value: artworkPalettes[track.id])
+                .allowsHitTesting(false)
+                // 膜の挿入／取り外しはフェードで
+                // （取り外し後はレイヤーごと消える）
+                .transition(.opacity)
+                // 最前面の時だけ移動アートワーク
+                // （zIndex 3）の下。それ以外は上で、
+                // 円内の粒は膜の合成で消す。アニメー
+                // ションオフ時の静止アートワークは
+                // 再生画面内（zIndex 2）にあるため、
+                // 最前面でも円内はシェーダーで消す
+                .zIndex(artworkPosition == .front
+                        ? 2.5 : 3.5)
         }
-        .overlay(alignment: .bottom) {
-            if let toast {
-                Text(toast)
-                    .font(.footnote.bold()).foregroundColor(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 10)
-                    .background(Color(white: 0.22))
-                    .clipShape(Capsule())
-                    .padding(.bottom, tabBarFootprint
-                             + (currentTrack == nil ? 13 : 81))
-                    .transition(.opacity)
-            }
-        }
-        // 展開度の変化を明示的にアニメーションさせる。
-        // 状態通知経由の再評価ではwithAnimationの
-        // トランザクションが伝わらず即時切替になるため。
-        // プル中は指追従を優先してアニメーションを切る
-        .animation(nowPlayingProgressAnimation,
-                   value: nowPlayingProgress)
-        .animation(.easeInOut(duration: 0.3), value: showLyrics)
-        .animation(.easeInOut(duration: 0.3),
-                   value: waveformStyle)
-        .animation(.easeInOut(duration: 0.3),
-                   value: artworkPosition)
-        .animation(.easeInOut(duration: 0.2), value: toast)
+    }
+
+    private func chromeSheetModifiers<Content: View>(
+        _ content: Content) -> some View {
+        content
         .sheet(isPresented: Binding(
             get: { showSettings },
             set: { showSettings = $0 }), onDismiss: {
@@ -1746,6 +1770,11 @@ private struct MusicViewContent: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+    }
+
+    private func chromeChangeModifiers<Content: View>(
+        _ content: Content) -> some View {
+        content
         .onChange(of: isPresented) { _, presented in
             updateWaveformAnalyzer()
             // ショートカットのコールド起動では再生開始まで
