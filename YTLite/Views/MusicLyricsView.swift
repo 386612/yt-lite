@@ -44,20 +44,30 @@ struct SyncedLyricsView: View {
     /// 間奏とみなす行間の空き（秒）
     private static let gapThreshold: Double = 8
 
-    /// 行 after の後ろ（after=-1 は冒頭の前奏）に
-    /// 間奏ドット行を入れるか
-    private func hasGap(after: Int) -> Bool {
-        if after < 0 {
-            guard let first = lines.first,
-                  !first.text.isEmpty else { return false }
-            return first.time - offset >= Self.gapThreshold
+    /// afterより後ろの最初の非空行の番号
+    private func nextNonEmptyIndex(after: Int) -> Int? {
+        var index = after + 1
+        while index < lines.count {
+            if !lines[index].text.isEmpty { return index }
+            index += 1
         }
-        guard after + 1 < lines.count,
-              !lines[after].text.isEmpty,
-              !lines[after + 1].text.isEmpty else {
+        return nil
+    }
+
+    /// 行 after の後ろ（after=-1 は冒頭の前奏）に
+    /// 間奏ドット行を入れるか。空行（♪行）で間奏を
+    /// 表す歌詞でも、非空行同士の空きで判定する
+    private func hasGap(after: Int) -> Bool {
+        guard let next = nextNonEmptyIndex(after: after)
+        else { return false }
+        if after < 0 {
+            return lines[next].time - offset
+                >= Self.gapThreshold
+        }
+        guard !lines[after].text.isEmpty else {
             return false
         }
-        return lines[after + 1].time - lines[after].time
+        return lines[next].time - lines[after].time
             >= Self.gapThreshold
     }
 
@@ -68,7 +78,7 @@ struct SyncedLyricsView: View {
     private func gapStart(after: Int) -> Double {
         if after < 0 { return offset }
         let line = lines[after]
-        let gap = lines[after + 1].time - line.time
+        let gap = gapEnd(after: after) - line.time
         let sung: Double
         if let lastEnd = line.words.map(\.end).max(),
            lastEnd > line.time {
@@ -79,10 +89,11 @@ struct SyncedLyricsView: View {
         return line.time + min(sung, max(gap - 1.5, 0))
     }
 
-    /// 間奏の終了時刻（歌詞時刻系）。次行の開始
+    /// 間奏の終了時刻（歌詞時刻系）。次の非空行の開始
     private func gapEnd(after: Int) -> Double {
-        if after < 0 { return lines.first?.time ?? offset }
-        return lines[after + 1].time
+        guard let next = nextNonEmptyIndex(after: after)
+        else { return offset }
+        return lines[next].time
     }
 
     /// 再生位置 time で間奏中なら直前の行番号を返す
@@ -91,11 +102,16 @@ struct SyncedLyricsView: View {
         if index < 0 {
             return hasGap(after: -1) ? -1 : nil
         }
-        guard hasGap(after: index),
-              time + offset >= gapStart(after: index) else {
+        // 空行の間は直前の非空行の間奏として扱う
+        var after = index
+        while after >= 0, lines[after].text.isEmpty {
+            after -= 1
+        }
+        guard hasGap(after: after),
+              time + offset >= gapStart(after: after) else {
             return nil
         }
-        return index
+        return after
     }
 
     /// 歌詞行と間奏ドット行を混ぜた表示行
@@ -104,11 +120,21 @@ struct SyncedLyricsView: View {
         if hasGap(after: -1) {
             result.append(.gap(after: -1))
         }
+        var previousNonEmpty = -1
         for (index, line) in lines.enumerated() {
+            if line.text.isEmpty {
+                // ドットを出す間奏内の空行は♪と
+                // 二重表示になるため出さない
+                if !hasGap(after: previousNonEmpty) {
+                    result.append(.line(line))
+                }
+                continue
+            }
             result.append(.line(line))
             if hasGap(after: index) {
                 result.append(.gap(after: index))
             }
+            previousNonEmpty = index
         }
         return result
     }
@@ -559,7 +585,7 @@ private struct InterludeDotsView: View {
 
     /// 濃くなるのと同じ進行で順に弾む。進行率を
     /// 3等分し、自分の区間（8秒の間奏なら前後の
-    /// 余白を引いて2秒）の間だけ2回弾んで、
+    /// 余白を引いて2秒）の間だけ1回弾んで、
     /// 区間の終わりで着地する。
     /// 前後のドットは静止する。一時停止中は進行率が
     /// 止まるので、弾みもその位置で止まる
@@ -568,6 +594,6 @@ private struct InterludeDotsView: View {
         guard active else { return 0 }
         let local = progress * 3 - Double(index)
         guard local > 0, local < 1 else { return 0 }
-        return -abs(sin(local * .pi * 2)) * 7
+        return -sin(local * .pi) * 7
     }
 }

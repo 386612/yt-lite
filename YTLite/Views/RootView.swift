@@ -18,6 +18,11 @@ struct RootView: View {
     /// 通常UIへ戻っても続けるため。表示はopacityで切り替える）。
     /// 起動画面がMusicの時は最初から開いた扱いにする
     @State private var musicOpened = Settings.startScreenIsMusic
+    /// 一度でもYTLiteを開いたら階層に残す（musicOpenedの
+    /// 対称形）。起動画面がMusicの時は、初回切替まで
+    /// YTLite各タブの中身を作らず、裏での取得を避ける
+    @State private var ytliteOpened =
+        !Settings.startScreenIsMusic
     /// Musicのナビゲーション状態だけを購読する（タブ選択・
     /// 詳細表示をタブバーへ反映するため）。検索入力や再生画面
     /// プルでRoot全体が再評価されないよう、MusicState全体は
@@ -421,8 +426,10 @@ struct RootView: View {
 
     // MARK: - タブ中身
 
+    @ViewBuilder
     private var homeTabContent: some View {
-        HomeView(onLogoTap: {
+        if ytliteOpened {
+            HomeView(onLogoTap: {
                      musicOpened = true
                      withAnimation(.easeInOut(duration: 0.25)) {
                          musicMode = true
@@ -430,9 +437,16 @@ struct RootView: View {
                  },
                  scrollTopSignal: scrollTopSignals[0])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
+        } else {
+            Color.clear
+                .modifier(YTHideSystemTabBar(
+                    hidden: showCustomBar))
+        }
     }
 
+    @ViewBuilder
     private var shortsTabContent: some View {
+        if ytliteOpened {
         // safeAreaInsetはTabView自体に付けてもタブ内コンテンツへ
         // 伝わらず、自前タブバーが下部に重なる。ショートは
         // ページ下端にUIが固定されるため、バーの高さ分を
@@ -442,6 +456,11 @@ struct RootView: View {
                        ? customTabBarHeight : 0,
                    tabBarGap: shortsTabBarGap)
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
+        } else {
+            Color.clear
+                .modifier(YTHideSystemTabBar(
+                    hidden: showCustomBar))
+        }
     }
 
     private var createTabContent: some View {
@@ -449,8 +468,10 @@ struct RootView: View {
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
     }
 
+    @ViewBuilder
     private var subscriptionsTabContent: some View {
-        SubscriptionsView(selectedTab: $selectedTab,
+        if ytliteOpened {
+            SubscriptionsView(selectedTab: $selectedTab,
                           onLogoTap: {
                               musicOpened = true
                               withAnimation(.easeInOut(duration: 0.25)) {
@@ -459,13 +480,25 @@ struct RootView: View {
                           },
                           scrollTopSignal: scrollTopSignals[3])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
+        } else {
+            Color.clear
+                .modifier(YTHideSystemTabBar(
+                    hidden: showCustomBar))
+        }
     }
 
+    @ViewBuilder
     private var myPageTabContent: some View {
-        MyPageView(scrollTopSignal: scrollTopSignals[4],
+        if ytliteOpened {
+            MyPageView(scrollTopSignal: scrollTopSignals[4],
                    bottomInset: useCustomTabBar
                        ? customTabBarHeight : 0)
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
+        } else {
+            Color.clear
+                .modifier(YTHideSystemTabBar(
+                    hidden: showCustomBar))
+        }
     }
 
     private func musicTabContent(_ index: Int) -> some View {
@@ -840,6 +873,7 @@ struct RootView: View {
             openMusicForShortcutIfNeeded()
         }
         .onChange(of: musicMode) { _, toMusic in
+            if !toMusic { ytliteOpened = true }
             ModeSwitchTracker.lastSwitchAt = Date()
             guard modeSwitchAnimation != "none" else {
                 modeSwitchPhase = 1

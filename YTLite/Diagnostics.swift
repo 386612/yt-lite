@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// 診断の中央ストア（設定→診断）。
 ///
@@ -496,6 +497,10 @@ struct RequestTickerView: View {
                                 bgOpacity = value
                             }
                         }
+                    }
+                    Button(L("コピー")) {
+                        UIPasteboard.general.string =
+                            shown.joined(separator: "\n")
                     }
                     Button(L("クリア")) { ticker.clear() }
                     Button(L("オフ"), role: .destructive) {

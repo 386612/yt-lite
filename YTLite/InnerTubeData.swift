@@ -1714,19 +1714,29 @@ enum ITParse {
     static func registerEmojiImages(in json: Any?) -> Int {
         var found = 0
         walk(json) { d in
-            guard let id = string(d["emojiId"]),
-                  !id.isEmpty,
-                  d["image"] != nil
-                    || d["thumbnail"] != nil
-                    || d["thumbnails"] != nil,
-                  let url = emojiImageURL(emoji: d, run: [:])
-            else { return }
-            registerEmojiImage(
-                id: id, url: url,
-                shortcut: emojiShortcut(emoji: d, run: [:]))
-            found += 1
+            if registerEmojiImageIfPresent(in: d) {
+                found += 1
+            }
         }
         return found
+    }
+
+    /// 辞書1件がemojiId＋画像を持てば対応表へ登録する。
+    /// watchPageの統合走査からも使う
+    @discardableResult
+    private static func registerEmojiImageIfPresent(
+        in d: JDict) -> Bool {
+        guard let id = string(d["emojiId"]),
+              !id.isEmpty,
+              d["image"] != nil
+                || d["thumbnail"] != nil
+                || d["thumbnails"] != nil,
+              let url = emojiImageURL(emoji: d, run: [:])
+        else { return false }
+        registerEmojiImage(
+            id: id, url: url,
+            shortcut: emojiShortcut(emoji: d, run: [:]))
+        return true
     }
 
     /// 本文runsを断片へ。カスタム絵文字runはtextが
@@ -2239,57 +2249,63 @@ enum ITParse {
         return found
     }
 
-    private static func isMembersOnly(in node: Any?) -> Bool {
-        var found = false
-        walk(node) { d in
-            for value in d.values {
-                if let t = string(value),
-                   t.contains("メンバー限定")
-                    || t.lowercased().contains("members only")
-                    || t.lowercased().contains("members-only") {
-                    found = true
+    /// メンバー限定・配信予定・開始予定時刻を1回の走査で判定する。
+    /// 判定条件は従来の個別走査（isMembersOnly／isUpcoming／
+    /// scheduledStart）と同じで、全部揃えば打ち切る
+    private static func videoFlags(in node: Any?)
+        -> (isMembersOnly: Bool, isUpcoming: Bool,
+            scheduledStartAt: Date?) {
+        var membersOnly = false
+        var upcoming = false
+        var scheduled: Date?
+        walkUntil(node) { d in
+            if d["upcomingEventData"] != nil {
+                upcoming = true
+                if scheduled == nil,
+                   let event = dict(d["upcomingEventData"]) {
+                    if let text = string(event["startTime"]),
+                       let epoch = Double(text), epoch > 0 {
+                        scheduled = Date(
+                            timeIntervalSince1970: epoch)
+                    } else if let epoch =
+                        event["startTime"] as? Double,
+                              epoch > 0 {
+                        scheduled = Date(
+                            timeIntervalSince1970: epoch)
+                    }
                 }
             }
-        }
-        return found
-    }
-
-    /// 配信・プレミア公開予定か。upcomingEventData／
-    /// style=UPCOMING／「配信予定」等のバッジ文言で判定する
-    private static func isUpcoming(in node: Any?) -> Bool {
-        var found = false
-        walk(node) { d in
-            if d["upcomingEventData"] != nil { found = true }
-            if string(d["style"]) == "UPCOMING" { found = true }
-            for value in d.values {
-                if let t = string(value),
-                   t.contains("配信予定")
-                    || t.contains("公開予定")
-                    || t.lowercased().contains("scheduled for")
-                    || t.lowercased() == "upcoming" {
-                    found = true
+            if string(d["style"]) == "UPCOMING" {
+                upcoming = true
+            }
+            if !membersOnly || !upcoming {
+                for value in d.values {
+                    guard let t = string(value) else {
+                        continue
+                    }
+                    if !membersOnly,
+                       t.contains("メンバー限定")
+                        || t.lowercased()
+                            .contains("members only")
+                        || t.lowercased()
+                            .contains("members-only") {
+                        membersOnly = true
+                    }
+                    if !upcoming,
+                       t.contains("配信予定")
+                        || t.contains("公開予定")
+                        || t.lowercased()
+                            .contains("scheduled for")
+                        || t.lowercased() == "upcoming" {
+                        upcoming = true
+                    }
+                    if membersOnly, upcoming { break }
                 }
             }
+            return membersOnly && upcoming
+                && scheduled != nil
         }
-        return found
-    }
-
-    /// 配信・プレミア公開の開始予定時刻。
-    /// upcomingEventData.startTime（epoch秒）から取る
-    private static func scheduledStart(in node: Any?) -> Date? {
-        var found: Date?
-        walk(node) { d in
-            guard found == nil,
-                  let event = dict(d["upcomingEventData"]) else { return }
-            if let text = string(event["startTime"]),
-               let epoch = Double(text), epoch > 0 {
-                found = Date(timeIntervalSince1970: epoch)
-            } else if let epoch = event["startTime"] as? Double,
-                      epoch > 0 {
-                found = Date(timeIntervalSince1970: epoch)
-            }
-        }
-        return found
+        return (membersOnly, upcoming, scheduled)
     }
 
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
@@ -2336,6 +2352,7 @@ enum ITParse {
         }
         if let viewText, viewText.contains("視聴中") { isLive = true }
 
+        let flags = videoFlags(in: r)
         return VideoItem(
             id: videoID,
             title: title,
@@ -2349,9 +2366,9 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
-            isMembersOnly: isMembersOnly(in: r),
-            isUpcoming: isUpcoming(in: r),
-            scheduledStartAt: scheduledStart(in: r),
+            isMembersOnly: flags.isMembersOnly,
+            isUpcoming: flags.isUpcoming,
+            scheduledStartAt: flags.scheduledStartAt,
             watchedPercent: watchedPercent(in: r["thumbnailOverlays"]),
             // 再生リスト項目の削除用ID。直下に無い形式では
             // メニューの削除エンドポイント内から拾う
@@ -2446,6 +2463,7 @@ enum ITParse {
         }
         let isLive = metaLine.contains("視聴中")
             || (findText(in: header["thumbnailOverlays"], key: "style") == "LIVE")
+        let flags = videoFlags(in: r)
         return VideoItem(
             id: videoID,
             title: text(metadata["title"]) ?? "",
@@ -2460,9 +2478,9 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
-            isMembersOnly: isMembersOnly(in: r),
-            isUpcoming: isUpcoming(in: r),
-            scheduledStartAt: scheduledStart(in: r),
+            isMembersOnly: flags.isMembersOnly,
+            isUpcoming: flags.isUpcoming,
+            scheduledStartAt: flags.scheduledStartAt,
             watchedPercent: watchedPercent(in: header)
         )
     }
@@ -2553,6 +2571,7 @@ enum ITParse {
         let avatarNode = findValue(in: metadata?["image"], key: "image")
         let channelID = channelID(in: metadata) ?? ""
 
+        let flags = videoFlags(in: r)
         return VideoItem(
             id: videoID,
             title: title,
@@ -2565,9 +2584,9 @@ enum ITParse {
             durationSeconds: parseDurationText(durationText),
             durationText: durationText,
             isLive: isLive,
-            isMembersOnly: isMembersOnly(in: r),
-            isUpcoming: isUpcoming(in: r),
-            scheduledStartAt: scheduledStart(in: r),
+            isMembersOnly: flags.isMembersOnly,
+            isUpcoming: flags.isUpcoming,
+            scheduledStartAt: flags.scheduledStartAt,
             watchedPercent: watchedPercent(in: r["contentImage"])
         )
     }
@@ -2605,11 +2624,14 @@ enum ITParse {
     // MARK: 動画ページ（next）
 
     static func watchPage(in json: JDict, videoID: String) -> WatchPage {
-        // customEmojis一覧がwatch応答側にある形に備え、
-        // コメント取得より先に対応表へ登録しておく
-        registerEmojiImages(in: json)
-        // 項目ごとの全体走査を避け、必要なキーを1回で拾う
-        let found = findFirstValues(in: json, keys: [
+        // 応答全体（1MB級）の走査は1回だけにし、必要な
+        // キー・トークン・絵文字登録をまとめて拾う。
+        // 各キーは最初に見つけた値を採用する（従来の
+        // 個別走査と同じ先勝ち）。createCommentParamsは
+        // ゲスト応答に無く常に空振りだったため探索しない
+        // （投稿時は別途構築／取得する）。
+        // sendLiveChatMessageEndpointはライブ時のみ後追い
+        let keys: Set<String> = [
             "videoPrimaryInfoRenderer",
             "videoSecondaryInfoRenderer",
             "videoMetadataViewModel",
@@ -2617,9 +2639,66 @@ enum ITParse {
             "factoidIfIndifferent",
             "secondaryResults",
             "attributedDescriptionBodyText",
-            "createCommentParams",
-            "sendLiveChatMessageEndpoint",
-        ])
+            "commentsHeaderRenderer",
+            "liveChatRenderer",
+            "subscribeButtonRenderer",
+            "subscribeState",
+            "likeButtonViewModel",
+        ]
+        var found: [String: Any] = [:]
+        var sortItems: [JDict] = []
+        var timedToken: String?
+        var commentsContinuation: String?
+        walk(json) { d in
+            // customEmojis一覧がwatch応答側にある形に備え、
+            // コメント取得より先に対応表へ登録しておく
+            registerEmojiImageIfPresent(in: d)
+            for key in keys where found[key] == nil {
+                if let value = d[key] { found[key] = value }
+            }
+            // コメント並び替えメニューの項目
+            // （commentSortTokensと同じ集め方）
+            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
+                for entry in array(menu["subMenuItems"]) {
+                    if let item = dict(entry) {
+                        sortItems.append(
+                            dict(item["sortFilterSubMenuItemRenderer"])
+                                ?? item)
+                    }
+                }
+            }
+            if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
+                sortItems.append(item)
+                // 「時刻に合わせて」のトークン（先勝ち）
+                if timedToken == nil {
+                    let title = text(item["title"]) ?? ""
+                    if title.contains("時刻")
+                        || title.lowercased()
+                            .contains("timestamp") {
+                        timedToken = feedContinuation(in: item)
+                            ?? string(dict(dict(
+                                item["serviceEndpoint"])?[
+                                    "continuationCommand"])?["token"])
+                    }
+                }
+            }
+            // コメント継続トークン（先勝ち）
+            if commentsContinuation == nil {
+                if let section = dict(d["itemSectionRenderer"]),
+                   let identifier =
+                    string(section["sectionIdentifier"]),
+                   identifier.contains("comment") {
+                    commentsContinuation =
+                        feedContinuation(in: section)
+                } else if let panel = dict(
+                    d["engagementPanelSectionListRenderer"]),
+                          let target = string(panel["targetId"]),
+                          target.contains("comment") {
+                    commentsContinuation =
+                        feedContinuation(in: panel)
+                }
+            }
+        }
         let primary = dict(found["videoPrimaryInfoRenderer"])
         let secondary = dict(found["videoSecondaryInfoRenderer"])
         let owner = dict(findValue(in: secondary, key: "videoOwnerRenderer"))
@@ -2751,31 +2830,48 @@ enum ITParse {
         // コメント数（見出しテキストから数字だけ拾う。
         // MWEBのwatch応答には無いためコメント取得時に補う）
         if video != nil {
-            video?.commentCount = commentCount(in: json)
+            video?.commentCount = commentCount(
+                header: found["commentsHeaderRenderer"])
         }
 
-        let chat = liveChatInfo(in: json)
+        let chat = liveChatInfo(
+            renderer: dict(found["liveChatRenderer"]))
+        // 投稿用paramsはライブ／リプレイ時のみ後追いで探す
+        // （通常動画では全体走査の空振りになるため）
+        var liveChatSendParams: String?
+        if found["liveChatRenderer"] != nil {
+            liveChatSendParams = ITParse.findText(
+                in: findValue(
+                    in: json,
+                    key: "sendLiveChatMessageEndpoint"),
+                key: "params")
+        }
         return WatchPage(video: video, channel: channel, upNext: upNext,
-                         commentsContinuation: commentsToken(in: json),
-                         commentsSortTokens: commentSortTokens(in: json),
-                         commentsTimedContinuation: timedCommentsToken(in: json),
-                         isSubscribed: subscribedState(in: json) ?? false,
-                         likeState: likeState(in: json),
-                         createCommentParams: text(found["createCommentParams"]),
+                         commentsContinuation: commentsContinuation,
+                         commentsSortTokens: commentSortTokens(
+                             items: sortItems),
+                         commentsTimedContinuation: timedToken,
+                         isSubscribed: subscribedState(found: found)
+                             ?? false,
+                         likeState: likeState(
+                             button: found["likeButtonViewModel"]),
+                         createCommentParams: nil,
                          liveChatContinuation: chat.continuation,
                          liveChatTopContinuation: chat.top,
                          liveChatAllContinuation: chat.all,
                          liveChatStartsWithTop: chat.startsWithTop,
                          liveChatIsReplay: chat.isReplay,
-                         liveChatSendParams: ITParse.findText(
-                             in: found["sendLiveChatMessageEndpoint"],
-                             key: "params"))
+                         liveChatSendParams: liveChatSendParams)
     }
 
     /// コメント数（commentsHeaderRendererのcountTextから）
     static func commentCount(in json: JDict) -> Int64? {
-        guard let header = findValue(in: json,
-                                     key: "commentsHeaderRenderer"),
+        commentCount(header: findValue(
+            in: json, key: "commentsHeaderRenderer"))
+    }
+
+    private static func commentCount(header: Any?) -> Int64? {
+        guard let header,
               let headerText = findText(in: header, key: "countText")
         else { return nil }
         let digits = headerText.filter { $0.isNumber }
@@ -2841,10 +2937,10 @@ enum ITParse {
     /// ライブチャットの継続トークン・表示モード切替トークンを
     /// liveChatRenderer からまとめて読む。
     /// 形状が合わない部分は nil のまま劣化させる
-    private static func liveChatInfo(in json: JDict)
+    private static func liveChatInfo(renderer: JDict?)
         -> (continuation: String?, top: String?, all: String?,
             startsWithTop: Bool?, isReplay: Bool) {
-        guard let renderer = dict(findValue(in: json, key: "liveChatRenderer")) else {
+        guard let renderer else {
             return (nil, nil, nil, nil, false)
         }
         var top: String?
@@ -2895,8 +2991,8 @@ enum ITParse {
     }
 
     /// いいね状態（新形式 toggleButtonViewModel の isToggled をベストエフォートで読む）
-    private static func likeState(in json: JDict) -> Int {
-        guard let likeButton = findValue(in: json, key: "likeButtonViewModel") else {
+    private static func likeState(button: Any?) -> Int {
+        guard let likeButton = button else {
             return 0
         }
         var toggled: Bool?
@@ -2908,30 +3004,12 @@ enum ITParse {
         return (toggled == true) ? 1 : 0
     }
 
-    /// コメント並び替えメニューから「時刻に合わせて」のトークンを探す
-    private static func timedCommentsToken(in json: JDict) -> String? {
-        var token: String?
-        walkUntil(json) { d in
-            guard let item = dict(d["sortFilterSubMenuItemRenderer"])
-            else { return false }
-            let title = text(item["title"]) ?? ""
-            if title.contains("時刻") || title.lowercased().contains("timestamp") {
-                token = feedContinuation(in: item)
-                    ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
-            }
-            return token != nil
-        }
-        return token
-    }
-
     /// コメント並び替えメニューから人気順／新しい順のトークンを拾う。
     /// ライブチャットの表示モードメニュー（トップチャット等）と
     /// 混ざらないよう、チャット系タイトルは除外する。
     /// 初期順は人気順（WEB応答でselected。VM実測2026-12-24）
     static func commentSortTokens(in json: JDict)
         -> CommentSortTokens? {
-        var top: String?
-        var newest: String?
         // 実形状はsortFilterSubMenuRenderer.subMenuItemsの
         // 直接の辞書（title/serviceEndpoint）。旧来想定の
         // sortFilterSubMenuItemRenderer包みも受ける
@@ -2951,6 +3029,13 @@ enum ITParse {
                 items.append(item)
             }
         }
+        return commentSortTokens(items: items)
+    }
+
+    private static func commentSortTokens(items: [JDict])
+        -> CommentSortTokens? {
+        var top: String?
+        var newest: String?
         for item in items {
             let title = text(item["title"]) ?? ""
             if title.contains("チャット")
@@ -2983,27 +3068,6 @@ enum ITParse {
             return defaultText
         }
         return nil
-    }
-
-    private static func commentsToken(in json: JDict) -> String? {
-        var token: String?
-        walkUntil(json) { d in
-            // コメント用 itemSectionRenderer
-            if let section = dict(d["itemSectionRenderer"]),
-               let identifier = string(section["sectionIdentifier"]),
-               identifier.contains("comment") {
-                token = feedContinuation(in: section)
-                return token != nil
-            }
-            // engagement panel 形式
-            if let panel = dict(d["engagementPanelSectionListRenderer"]),
-               let target = string(panel["targetId"]),
-               target.contains("comment") {
-                token = feedContinuation(in: panel)
-            }
-            return token != nil
-        }
-        return token
     }
 
     // MARK: コメント

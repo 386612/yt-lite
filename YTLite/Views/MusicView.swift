@@ -3810,21 +3810,43 @@ private struct MusicViewContent: View {
             Button {
                 player.togglePlayPause()
             } label: {
-                Image(systemName: player.isPlaybackActive
-                      ? "pause.fill" : "play.fill")
-                    .font(.title2).foregroundColor(.white)
-                    .frame(width: 40, height: 44)
+                // 再生画面と同じ、重ねたアイコンの
+                // 縮小＋フェードで切り替える
+                ZStack {
+                    Image(systemName: "play.fill")
+                        .opacity(player.isPlaybackActive ? 0 : 1)
+                        .scaleEffect(player.isPlaybackActive
+                                     ? 0.85 : 1)
+                    Image(systemName: "pause.fill")
+                        .opacity(player.isPlaybackActive ? 1 : 0)
+                        .scaleEffect(player.isPlaybackActive
+                                     ? 1 : 0.85)
+                }
+                .font(.title2).foregroundColor(.white)
+                .frame(width: 40, height: 44)
+                .animation(.easeInOut(duration: 0.25),
+                           value: player.isPlaybackActive)
+                .contentShape(Rectangle())
             }
             .accessibilityLabel(
                 L(player.isPlaybackActive ? "一時停止" : "再生"))
+            .buttonStyle(.plain)
             Button {
+                state.nowPlaying.skipNextTrigger += 1
                 playNext(auto: false)
             } label: {
-                Image(systemName: "forward.fill")
-                    .font(.title3).foregroundColor(.white)
+                // 再生画面と同じ三角アニメーションを、
+                // ミニのtitle3相当（20/24）に縮小して使う
+                SkipTrianglesView(
+                    direction: 1,
+                    trigger: state.nowPlaying
+                        .skipNextTrigger)
+                    .scaleEffect(20.0 / 24.0)
                     .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(L("次の曲"))
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
