@@ -1318,7 +1318,10 @@ struct VideoView: View {
         defer {
             if retry == 0 { loadDetailsRunning = false }
         }
-        guard let page = try? await api.watch(videoID: video.id) else {
+        // チャット欠落の再試行は180秒キャッシュを
+        // 読むと同じ応答になるため、再試行だけ取り直す
+        guard let page = try? await api.watch(
+            videoID: video.id, forceRefresh: retry > 0) else {
             // 失敗時も読み込み中表示を残さない。
             // オフライン起因なら無言で空にせず表示を出す
             // （通常の失敗は従来通り無言）

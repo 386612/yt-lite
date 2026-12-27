@@ -338,11 +338,6 @@ struct MusicView: View {
         case tab(Int)
         /// 再生バー／再生画面／シート等のオーバーレイ
         case chrome
-        /// ホーム／探す／ライブラリ／再生画面で
-        /// 共有する背景（Root側でTabViewの背面に1枚だけ置く。
-        /// 画面ごとに持つと、ホームでフェードした後に
-        /// 再生画面を開いた時にもう一度フェードしてしまう）
-        case background
         /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
         case all
     }
@@ -388,11 +383,6 @@ struct MusicView: View {
                        state.chrome.objectWillChange,
                        state.waveform.objectWillChange,
                        state.lyricsState.objectWillChange]
-        case .background:
-            // 共有背景（曲と展開度だけを見る。シートで
-            // 覆われているかは可視判定の参照読みで足りる）
-            objects = [state.queueState.objectWillChange,
-                       state.nowPlaying.objectWillChange]
         case .all:
             // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
             // 一つの画面で全部表示するため全グループを購読する
@@ -420,10 +410,9 @@ struct MusicView: View {
 }
 
 /// 再生画面の展開度に合わせてタブ中身（と自前タブバー）を
-/// フェードアウトする。背景はTabViewの背面の共有1枚に
-/// なったため、展開中はタブ中身を消して背景と再生画面
-/// だけを見せる（以前は再生画面側の不透明な背景が
-/// タブ中身を覆っていた）。展開度だけを購読し、
+/// フェードアウトする。展開中はタブ中身（背景含む）を
+/// 消して、再生画面側の背景と再生画面だけを見せる。
+/// 展開度だけを購読し、
 /// タブ中身自体は再評価しない
 struct MusicPlayerExpansionFadeModifier: ViewModifier {
     @ObservedObject private var nowPlaying: MusicNowPlayingState
@@ -469,10 +458,8 @@ struct MusicPlayerExpansionFadeModifier: ViewModifier {
     }
 }
 
-/// 再生画面の展開中はシステムタブバーを隠す。背景が
-/// TabViewの背面の共有1枚になったため、隠さないと
-/// 展開中もタブバーだけが背景の上に残って見える
-/// （以前は再生画面側の背景が覆っていた）
+/// 再生画面の展開中はシステムタブバーを隠す。隠さないと
+/// 展開中もタブバーだけが再生画面の背景の上に残って見える
 struct MusicPlayerTabBarHideModifier: ViewModifier {
     @ObservedObject private var nowPlaying: MusicNowPlayingState
     var baseHidden: Bool
@@ -1255,13 +1242,11 @@ private struct MusicViewContent: View {
             tabBody(index)
         case .chrome:
             chromeBody
-        case .background:
-            sharedBackground
         case .all:
-            // iOS 17用。共有背景の上にタブ中身と再生バー等を
-            // 重ねる（ボタンはRoot側の従来型タブバーが担う）
+            // iOS 17用。タブ中身と再生バー等を重ねる
+            // （背景はタブ中身と再生画面側がそれぞれ持ち、
+            // ボタンはRoot側の従来型タブバーが担う）
             ZStack {
-                sharedBackground
                 tabBody(tab)
                 chromeBody
             }
@@ -1288,10 +1273,11 @@ private struct MusicViewContent: View {
             || state.lyricsState.showLyricsProviderPicker
     }
 
-    /// 共有背景が実際に見えているかの判定。背景は
-    /// ホーム／探す／ライブラリ／再生画面の
-    /// どれでも同じ1枚が見えているため、Music表示中で
-    /// シートに覆われていなければフェードしてよい。
+    /// 背景フェードを始めてよいかの判定。各タブと
+    /// 再生画面の背景は同時にフェードさせるため、
+    /// Music表示中でシートに覆われていなければ、
+    /// その画面自体が見えていなくてもフェードしてよい
+    /// （開いた時に二重にフェードしないため）。
     /// 状態は参照で読むため、再評価が来なくても
     /// 保留中のフェードが表示開始を検知できる
     private func sharedBackgroundVisibility() -> () -> Bool {
@@ -1303,19 +1289,24 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// ホーム／探す／ライブラリ／再生画面で共有する
-    /// 背景1枚。以前はタブ・再生画面がそれぞれ背景を
-    /// 持ち、ホームでフェードした後に再生画面を開くと
-    /// もう一度フェードしていた。プレイリスト詳細だけは
-    /// 下のタブ中身を隠す必要があるため別に持ち、
-    /// 初回フェード抑制（下記）で二重フェードを避ける。
+    /// ホーム／探す／ライブラリ／再生画面の背景。
+    /// TabViewの背面に1枚だけ置く形は、TabView自体の
+    /// 不透明描画に隠れて真っ暗なままになったため、
+    /// 各タブと再生画面側がそれぞれ持つ。二重フェードは、
+    /// 見えていない画面でも同時にフェードさせることと、
+    /// 後から生成された画面は表示済みの曲を即時出すこと
+    /// （MusicPlayerBackground側）で避ける。
+    /// プレイリスト詳細だけは下のタブ中身を隠す必要が
+    /// あるため別に持ち、初回フェードを抑制する。
     /// 見た目の差は被せで出す：タブ側は暗い膜＋下部
     /// グラデーション（設定OFF・曲なしは単色）、再生画面
-    /// 側は被せなし。展開度で被せを薄くして移す
-    private var sharedBackground: some View {
+    /// 側（undimmed）は被せなしで、展開度で薄れて出る
+    private func sharedBackground(undimmed: Bool = false)
+        -> some View {
         let track = currentTrack
         // 再生画面の不透明度（進捗0.9で出切る）と同じ形
-        let factor = smoothStep(nowPlayingProgress / 0.9)
+        let factor = undimmed ? 1
+            : smoothStep(nowPlayingProgress / 0.9)
         let ambient = musicAmbientBackground && track != nil
         return ZStack {
             Color.black
@@ -1326,7 +1317,8 @@ private struct MusicViewContent: View {
                 url: track.flatMap {
                     artwork($0.thumbnailURL, size: 256)
                 },
-                isVisible: sharedBackgroundVisibility())
+                isVisible: sharedBackgroundVisibility(),
+                fadesWhileHidden: true)
             if ambient {
                 Color.black.opacity(0.45 * (1 - factor))
                 LinearGradient(
@@ -1432,6 +1424,11 @@ private struct MusicViewContent: View {
                     }
                 }
             }
+        // 背景はタブ中身自身が持つ（TabViewの背面に置くと
+        // TabViewの不透明描画に隠れて見えない）
+        .background {
+            sharedBackground()
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 header
@@ -1444,7 +1441,7 @@ private struct MusicViewContent: View {
                     .ignoresSafeArea(edges: .top)
             }
         }
-        // 背景は持たない（TabView背面の共有1枚が透ける）
+        // 背景は上の.backgroundで敷く
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -1478,19 +1475,28 @@ private struct MusicViewContent: View {
                 searchFocused = false
             }
         }
-        // 再生画面の展開中はタブ中身を消し、共有背景と
-        // 再生画面だけを見せる（曲が無い時は消さない）
+        // 再生画面の展開中はタブ中身（背景含む）を消し、
+        // 再生画面側の背景と再生画面だけを見せる
+        // （曲が無い時は消さない）
         .modifier(MusicPlayerExpansionFadeModifier(
             nowPlaying: state.nowPlaying,
             enabled: currentTrack != nil))
     }
 
     /// 再生バー／再生画面／トースト／シートのオーバーレイ。
-    /// Root側でタブ中身の上に重ねる。背景を持たないため、
-    /// 再生バー等の無い場所のタッチはタブ中身へ通る
+    /// Root側でタブ中身の上に重ねる。再生画面の背景は
+    /// 展開度で薄れて出るため、閉じている間はタブ中身が
+    /// そのまま見え、タッチもタブ中身へ通る
     private var chromeBody: some View {
         GeometryReader { geo in
         ZStack(alignment: .bottom) {
+            // 再生画面の背景。閉じている間も曲切替に合わせて
+            // 裏でフェードしておくため常駐させ、表示だけ
+            // 展開度で切り替える（開いた時に二重に
+            // フェードしない）。曲が無い時は出さない
+            sharedBackground(undimmed: true)
+                .opacity(currentTrack == nil ? 0
+                         : smoothStep(nowPlayingProgress / 0.9))
             if currentTrack != nil {
                 nowPlayingBar
                     .padding(.horizontal, 8)
@@ -4561,7 +4567,7 @@ private struct MusicViewContent: View {
             .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // 背景は持たない（共有背景1枚が透ける。256pxは
+        // 背景はchromeBody側の1枚が担う（256pxは
         // アートワーク本体とキャッシュを共有できる）
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
         .animation(.easeInOut(duration: 0.6),
@@ -7998,9 +8004,16 @@ private final class PlayerBackgroundUIView: UIView {
     required init?(coder: NSCoder) { nil }
 
     /// 非表示中に来た切替。表示された時にフェードを始める
-    /// （隠れたままアニメーションを終えると、タブを
-    /// 開いた時に即時切替に見えるため）
+    /// （詳細背景用。タブ・再生画面の背景は
+    /// fadesWhileHiddenで裏でも同時にフェードさせる）
     var pendingFade = false
+
+    /// この画面自体が見えていなくてもフェードしてよいか。
+    /// 各タブと再生画面の背景を同時にフェードさせ、
+    /// 画面を切り替えた時に二重にフェードしないため。
+    /// Music表示中かどうか・シートに覆われているかは
+    /// fadeVisibilityCheck側で判定する
+    var fadesWhileHidden = false
 
     /// SwiftUI側の実態可視判定（プレーヤー展開・詳細・
     /// シート等で覆われていないか）。alphaとwindowだけでは
@@ -8027,7 +8040,7 @@ private final class PlayerBackgroundUIView: UIView {
     /// バックグラウンドの間は始めず、表示されてから
     /// フェードさせる（強制完了はしない）
     var canFadeNow: Bool {
-        isEffectivelyVisible
+        (fadesWhileHidden || isEffectivelyVisible)
             && UIApplication.shared.applicationState == .active
             && (fadeVisibilityCheck?() ?? true)
     }
@@ -8180,6 +8193,16 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     /// 実際に見えているかの判定。覆われている間は
     /// フェードを保留し、表示されてから始める
     var isVisible: () -> Bool = { true }
+    /// この画面自体が見えていなくても同時にフェード
+    /// させるか（各タブ・再生画面の背景用）
+    var fadesWhileHidden = false
+
+    /// どこかの画面で表示（フェード開始）済みの曲。
+    /// 後から生成された画面（未訪問タブ等）が同じ曲を
+    /// もう一度フェードしないよう、初回だけ即時出す。
+    /// 曲が無くなったら消すため、前セッションの背景が
+    /// 再再生時に残ることはない
+    private static var sharedShownTrackID: String?
 
     final class Coordinator {
         var shownID: String?
@@ -8206,6 +8229,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         // 可視判定は毎回最新のものを渡す（保留中の
         // フェードが表示開始を検知できるように）
         view.fadeVisibilityCheck = isVisible
+        view.fadesWhileHidden = fadesWhileHidden
         let coordinator = context.coordinator
         guard coordinator.shownID != trackID else {
             // 非表示中に保留したフェードは、表示されて
@@ -8215,12 +8239,17 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             }
             return
         }
-        let instant = instantInitial
-            && coordinator.shownID == nil
+        let instant = coordinator.shownID == nil
+            && (instantInitial
+                || (!trackID.isEmpty
+                    && Self.sharedShownTrackID == trackID))
         coordinator.shownID = trackID
         coordinator.generation += 1
         let generation = coordinator.generation
         guard let url else {
+            if trackID.isEmpty {
+                Self.sharedShownTrackID = nil
+            }
             view.pendingFade = false
             view.frontImageView.image = nil
             view.backImageView.image = nil
@@ -8267,6 +8296,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     private func apply(_ rawImage: UIImage,
                        to view: PlayerBackgroundUIView,
                        instant: Bool) {
+        Self.sharedShownTrackID = trackID
         let image: UIImage
         if let cached = Self.blurredCache.object(
             forKey: trackID as NSString) {
@@ -8276,9 +8306,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             Self.blurredCache.setObject(
                 image, forKey: trackID as NSString)
         }
-        // 背景は共有1枚だけなので、前曲は前面に残って
-        // いる分がそのまま背面になる（初回・曲なしの
-        // 後はnil＝黒からのフェード）
+        // 前曲は前面に残っている分がそのまま背面になる
+        // （初回・曲なしの後はnil＝黒からのフェード）
         let previous = view.frontImageView.image
         guard !instant, previous !== image else {
             view.pendingFade = false

@@ -587,8 +587,14 @@ final class PlaybackSession: NSObject, ObservableObject,
             openProgress = 1
             beginFadeTransition()
             pageDragProgress = 1
+            // animation=nilだけではRootViewの
+            // .animation(value: presentedVideo?.id)による
+            // 暗黙アニメーションが残り、挿入時のレイアウトが
+            // springで補間されてプレーヤーが一瞬上に動いて
+            // から下がっていた。フェードは進行度で駆動する
+            // ため、挿入自体のアニメーションは完全に止める
             var transaction = Transaction()
-            transaction.animation = nil
+            transaction.disablesAnimations = true
             withTransaction(transaction) {
                 presentedVideo = video
             }
@@ -606,7 +612,7 @@ final class PlaybackSession: NSObject, ObservableObject,
                       !self.isMinimizing,
                       self.pageDragProgress == 0 else { return }
                 var transaction = Transaction()
-                transaction.animation = nil
+                transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     self.endFadeTransition()
                 }
@@ -780,9 +786,12 @@ final class PlaybackSession: NSObject, ObservableObject,
                       self.isMinimizing else { return }
                 self.isMinimizing = false
                 // フェード完了時点で動画ページは透明なので、
-                // 除去遷移を重ねずアニメーションなしで外す
+                // 除去遷移を重ねずアニメーションなしで外す。
+                // animation=nilだけではRootViewの暗黙
+                // アニメーションが残って位置が補間されるため
+                // 完全に止める（拡大側と同じ理由）
                 var transaction = Transaction()
-                transaction.animation = nil
+                transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     self.presentedVideo = nil
                     self.endFadeTransition()

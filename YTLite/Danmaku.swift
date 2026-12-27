@@ -56,7 +56,10 @@ struct DanmakuComment: Identifiable {
 /// 同じ購読者は1本のポーリングを共有し、後から参加した
 /// 購読者には保持分（直近300件）を初回分として渡す。
 /// トップ／すべての切替など初期トークンが違う場合は
-/// 別セッションになる。リプレイは下のLiveChatReplayHub
+/// 別セッションになる。購読者がいなくなったら取得を
+/// 止め、保持分と継続トークンだけ10分残して再開に使う
+/// （弾幕OFF＋チャット欄を閉じている間は取得しない）。
+/// リプレイは下のLiveChatReplayHub
 @MainActor
 final class LiveChatHub {
     static let shared = LiveChatHub()
@@ -72,6 +75,9 @@ final class LiveChatHub {
         var subscribers: [UUID: Handler] = [:]
         var deliveredFirst = Set<UUID>()
         var task: Task<Void, Never>?
+        var retentionTask: Task<Void, Never>?
+        /// 停止・再開で古いポーリングの結果を捨てる世代
+        var pollGeneration = 0
     }
 
     private var sessions: [String: Session] = [:]
@@ -83,10 +89,25 @@ final class LiveChatHub {
                    handler: @escaping Handler) -> UUID {
         let id = UUID()
         if let session = sessions[initialToken] {
+            session.retentionTask?.cancel()
+            session.retentionTask = nil
             session.subscribers[id] = handler
             if !session.history.isEmpty {
                 session.deliveredFirst.insert(id)
                 handler(session.history, true, false)
+            }
+            // 自動再購読の待ち中（トークン無し）に
+            // 離れて戻った場合は初期トークンへ戻す
+            if session.token == nil {
+                session.token = initialToken
+            }
+            // 購読者ゼロで止めていた分を再開する
+            if session.subscribers[id] != nil,
+               sessions[initialToken] === session,
+               session.task == nil
+                || session.task?.isCancelled == true {
+                startPoll(initialToken: initialToken,
+                          session: session)
             }
             return id
         }
@@ -94,15 +115,27 @@ final class LiveChatHub {
         session.token = initialToken
         session.subscribers[id] = handler
         sessions[initialToken] = session
-        session.task = Task { [weak self] in
-            await self?.poll(initialToken: initialToken,
-                             session: session)
-        }
+        startPoll(initialToken: initialToken, session: session)
         return id
     }
 
+    private func startPoll(initialToken: String,
+                           session: Session) {
+        session.pollGeneration += 1
+        let generation = session.pollGeneration
+        session.task = Task { [weak self] in
+            await self?.poll(initialToken: initialToken,
+                             session: session,
+                             generation: generation)
+        }
+    }
+
     func reset(initialToken: String) {
-        sessions[initialToken]?.task?.cancel()
+        if let session = sessions[initialToken] {
+            session.pollGeneration += 1
+            session.task?.cancel()
+            session.retentionTask?.cancel()
+        }
         sessions.removeValue(forKey: initialToken)
     }
 
@@ -112,9 +145,14 @@ final class LiveChatHub {
         else { return }
         session.deliveredFirst.remove(id)
         if session.subscribers.isEmpty {
-            // 開閉でトークンが古くなって再開できないため、
-            // 10分間は取得を続けて保持する
-            Task { [weak self, weak session] in
+            // 誰も見ていない間は取得しない。保持分と
+            // 継続トークンだけ10分残し、再購読で再開する
+            session.pollGeneration += 1
+            session.task?.cancel()
+            session.task = nil
+            session.retentionTask?.cancel()
+            session.retentionTask = Task {
+                [weak self, weak session] in
                 // 保持10分は前面にいる間だけ数える。
                 // バックグラウンドでは取得も止まるため、
                 // 戻ってきた時に保持分をそのまま使える
@@ -130,16 +168,39 @@ final class LiveChatHub {
                       session.subscribers.isEmpty,
                       self.sessions[initialToken] === session
                 else { return }
-                session.task?.cancel()
                 self.sessions.removeValue(forKey: initialToken)
             }
         }
     }
 
+    /// 新着だけ保持分へ足して購読者へ配る
+    private func deliver(session: Session,
+                         messages: [InnerTubeData.LiveChatMessage],
+                         ended: Bool) {
+        let known = Set(session.history.map(\.id))
+        let fresh = messages.filter { !known.contains($0.id) }
+        session.history += fresh
+        if session.history.count > 300 {
+            session.history = Array(session.history.suffix(300))
+        }
+        for (id, handler) in Array(session.subscribers) {
+            let isFirst = !session.deliveredFirst.contains(id)
+            if !fresh.isEmpty {
+                session.deliveredFirst.insert(id)
+            }
+            handler(fresh, isFirst, ended)
+        }
+    }
+
     private func poll(initialToken: String,
-                      session: Session) async {
+                      session: Session,
+                      generation: Int) async {
         var failures = 0
-        while !Task.isCancelled, let current = session.token {
+        var restartedFromInitial = false
+        var resubscribes = 0
+        while !Task.isCancelled,
+              session.pollGeneration == generation,
+              let current = session.token {
             // バックグラウンドでは取得しない（PiP中も
             // チャットは見えない）。復帰したら即取得し、
             // 古いトークンでも再試行回数を数え直す
@@ -149,39 +210,74 @@ final class LiveChatHub {
                 continue
             }
             let result = await api.liveChat(continuation: current)
+            guard !Task.isCancelled,
+                  session.pollGeneration == generation
+            else { return }
             // 取得失敗で即終了すると読み込み中のまま固まるため、
             // 数回は間隔を空けて同じトークンで再試行する
             if result.continuation == nil, failures < 5 {
+                // 継続トークンだけ読めなくても、来た
+                // メッセージは捨てずに配る
+                if !result.messages.isEmpty {
+                    deliver(session: session,
+                            messages: result.messages,
+                            ended: false)
+                }
                 failures += 1
                 try? await Task.sleep(
                     nanoseconds: UInt64(failures) * 2_000_000_000)
                 continue
             }
-            if result.continuation != nil { failures = 0 }
-            guard !Task.isCancelled else { return }
-            let known = Set(session.history.map(\.id))
-            session.history += result.messages.filter {
-                !known.contains($0.id)
+            if result.continuation != nil {
+                failures = 0
+                resubscribes = 0
             }
-            if session.history.count > 300 {
-                session.history = Array(
-                    session.history.suffix(300))
+            // 止めている間に継続トークンが古くなった等で
+            // 進めなくなったら、初期トークンから1回だけ
+            // 取り直す（重複は保持分・購読者側で除かれる）
+            if result.continuation == nil, failures >= 5,
+               current != initialToken, !restartedFromInitial {
+                if !result.messages.isEmpty {
+                    deliver(session: session,
+                            messages: result.messages,
+                            ended: false)
+                }
+                restartedFromInitial = true
+                failures = 0
+                session.token = initialToken
+                continue
             }
+            guard !Task.isCancelled,
+                  session.pollGeneration == generation
+            else { return }
             session.token = result.continuation
             let ended = result.continuation == nil
-            // 配信中に購読解除されても安全なよう写しを回す
-            for (id, handler) in Array(session.subscribers) {
-                let isFirst = !session.deliveredFirst.contains(id)
-                if !result.messages.isEmpty {
-                    session.deliveredFirst.insert(id)
-                }
-                handler(result.messages, isFirst, ended)
+            // 取得失敗と配信終了は同じ形で区別できない。
+            // 一時的な失敗で止まったままにならないよう、
+            // 購読者がいる間は間隔を空けて初期トークン
+            // から最大3回だけ自動で取り直す（配信終了
+            // 後でも無駄取得はその3回まで）
+            if ended, resubscribes < 3,
+               !session.subscribers.isEmpty {
+                deliver(session: session,
+                        messages: result.messages, ended: false)
+                resubscribes += 1
+                failures = 0
+                restartedFromInitial = false
+                let waitSec = [30, 45, 60][resubscribes - 1]
+                try? await Task.sleep(
+                    nanoseconds: UInt64(waitSec) * 1_000_000_000)
+                guard !Task.isCancelled,
+                      session.pollGeneration == generation,
+                      sessions[initialToken] === session,
+                      !session.subscribers.isEmpty
+                else { return }
+                session.token = initialToken
+                continue
             }
+            deliver(session: session,
+                    messages: result.messages, ended: ended)
             if ended {
-                // 取得失敗も配信終了も同じ形で返るため
-                // 区別できない。ここでポーリングを終える
-                // （購読者が残っていても、再表示時は
-                // 新しいセッションで取り直す）
                 if sessions[initialToken] === session {
                     sessions.removeValue(forKey: initialToken)
                 }
@@ -192,13 +288,9 @@ final class LiveChatHub {
             // 下限は暴走防止の0.5秒だけ
             let custom = UserDefaults.standard.double(
                 forKey: Settings.liveChatIntervalKey)
-            var waitMs = custom > 0
+            let waitMs = custom > 0
                 ? Int(custom * 1000)
                 : min(max(result.timeoutMs, 500), 15000)
-            // 誰も見ていない間は最短5秒に落とす
-            if session.subscribers.isEmpty {
-                waitMs = max(waitMs, 5000)
-            }
             // 待機中にバックグラウンドへ行ったら、復帰時に
             // 残り時間を待たずすぐ取得する
             var waitedMs = 0

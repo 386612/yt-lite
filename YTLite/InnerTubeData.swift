@@ -293,8 +293,10 @@ struct InnerTubeData {
     /// 判定できない（2026-12-26実測: gkubheGDwiE）。
     /// 読み取りはゲスト固定のため、登録/いいね初期状態は
     /// ゲスト表示になる（登録状態はFEchannels照合）
-    func watch(videoID: String) async throws -> WatchPage {
+    func watch(videoID: String,
+               forceRefresh: Bool = false) async throws -> WatchPage {
         let json = try await post("next", body: ["videoId": videoID],
+                                  forceRefresh: forceRefresh,
                                   diagName: "watch:web")
         let page = ITParse.watchPage(in: json, videoID: videoID)
         if (page.video?.title ?? "").isEmpty
@@ -3032,7 +3034,13 @@ enum ITParse {
                 if isAll, !isTop { startsWithTop = false }
             }
         }
-        return (findText(in: renderer, key: "continuation"),
+        // 本体の継続トークンは continuations[0] 配下。
+        // renderer全体の走査は辞書順不定で、メニュー側の
+        // トークンを拾うことがあるため後回しにする
+        let primary = array(renderer["continuations"]).first
+            .flatMap { findText(in: $0, key: "continuation") }
+        return (primary
+                    ?? findText(in: renderer, key: "continuation"),
                 top, all, startsWithTop,
                 renderer["isReplay"] as? Bool ?? false)
     }
@@ -4999,14 +5007,26 @@ extension InnerTubeData {
         if let contents = ITParse.dict(json["continuationContents"]),
            let chat = ITParse.dict(contents["liveChatContinuation"]),
            let continuations = chat["continuations"] as? [[String: Any]] {
-            for entry in continuations {
-                for key in ["timedContinuationData", "invalidationContinuationData",
-                            "liveChatReplayContinuationData"] {
-                    if let data = ITParse.dict(entry[key]) {
-                        next = ITParse.string(data["continuation"]) ?? next
-                        if let ms = data["timeoutMs"] as? Int { timeout = ms }
+            // timedを優先し、他形式は無い時だけ使う
+            // （最後のエントリが勝つ形だとinvalidation等で
+            // 次を取ることになる）
+            for key in ["timedContinuationData",
+                        "invalidationContinuationData",
+                        "reloadContinuationData",
+                        "playerSeekContinuationData",
+                        "liveChatReplayContinuationData"] {
+                for entry in continuations {
+                    if let data = ITParse.dict(entry[key]),
+                       let token = ITParse.string(
+                           data["continuation"]) {
+                        next = token
+                        if let ms = data["timeoutMs"] as? Int {
+                            timeout = ms
+                        }
+                        break
                     }
                 }
+                if next != nil { break }
             }
         }
         if next == nil {
@@ -5091,11 +5111,19 @@ extension InnerTubeData {
         if let contents = ITParse.dict(json["continuationContents"]),
            let chat = ITParse.dict(contents["liveChatContinuation"]),
            let continuations = chat["continuations"] as? [[String: Any]] {
-            for entry in continuations {
-                if let data = ITParse.dict(
-                    entry["liveChatReplayContinuationData"]) {
-                    next = ITParse.string(data["continuation"]) ?? next
+            for key in ["liveChatReplayContinuationData",
+                        "reloadContinuationData",
+                        "playerSeekContinuationData",
+                        "timedContinuationData"] {
+                for entry in continuations {
+                    if let data = ITParse.dict(entry[key]),
+                       let token = ITParse.string(
+                           data["continuation"]) {
+                        next = token
+                        break
+                    }
                 }
+                if next != nil { break }
             }
         }
         if messages.isEmpty, next == nil,

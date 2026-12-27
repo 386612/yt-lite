@@ -504,8 +504,8 @@ struct RootView: View {
     private func musicTabContent(_ index: Int) -> some View {
         MusicView(isPresented: $musicMode, player: session.player,
                   state: musicState, part: .tab(index))
-            // 再生画面の展開中はタブバーも隠す（共有背景の
-            // 上にタブバーだけ残らないように）
+            // 再生画面の展開中はタブバーも隠す（再生画面の
+            // 背景の上にタブバーだけ残らないように）
             .modifier(MusicPlayerTabBarHideModifier(
                 nowPlaying: musicState.nowPlaying,
                 baseHidden: showCustomBar))
@@ -644,24 +644,9 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            // Musicの共有背景1枚。ホーム／探す／ライブラリ／
-            // 再生画面はこの上に乗り、画面ごとに背景を
-            // 持たない（ホームでフェードした後に再生画面を
-            // 開いても二重にフェードしない。詳細だけは下を
-            // 隠すため別に持ち、初回フェードを抑制する）。
-            // iOS 17では
-            // Music全体（.all）の中に同じ1枚が入る
-            if musicOpened, modernTabs {
-                MusicView(isPresented: $musicMode,
-                          player: session.player,
-                          state: musicState, part: .background)
-                    .modifier(ModeSwitchModifier(
-                        phase: modeSwitchPhase,
-                        style: modeSwitchAnimation,
-                        isMusic: musicMode))
-                    .opacity(musicMode ? 1 : 0)
-                    .allowsHitTesting(false)
-            }
+            // Musicの背景は各タブと再生画面側が持つ。
+            // TabViewの背面に1枚置く形は、TabView自体の
+            // 不透明描画に隠れて真っ暗なままになった
             Group {
                 if #available(iOS 18.0, *) {
                     modernTabView
@@ -709,8 +694,9 @@ struct RootView: View {
                         }
                     }
                         // 再生画面の展開中は自前タブバーも消す
-                        // （共有背景の上にバーだけ残らないように。
-                        // iOS 17ではMusic全体が上に重なるため不要）
+                        // （再生画面の背景の上にバーだけ
+                        // 残らないように。iOS 17ではMusic全体が
+                        // 上に重なるため不要）
                         .modifier(MusicPlayerExpansionFadeModifier(
                             nowPlaying: musicState.nowPlaying,
                             enabled: modernTabs && musicMode
@@ -811,8 +797,13 @@ struct RootView: View {
 
             // 最小化遷移中のタッチ吸収。遷移中に触ると動画ページ側の
             // ドラッグ判定が進行度を0へ戻し、急に動画ページが
-            // 再表示されてしまうため、完了までタッチを受け付けない
-            if session.isMinimizing {
+            // 再表示されてしまうため、完了までタッチを受け付けない。
+            // フェード最小化（遷移アニメーションOFF）では動画ページ
+            // 自体が既にタップ無効で進行度も戻らないため吸収層は
+            // 置かず、フェード中から背景をタップできるようにする
+            // （完了までの300ms待たされて長く感じていた）
+            if session.isMinimizing,
+               !session.transition.isFadeTransition {
                 Color.clear
                     .contentShape(Rectangle())
                     .zIndex(15)
