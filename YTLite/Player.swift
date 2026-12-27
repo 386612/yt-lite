@@ -1896,15 +1896,28 @@ final class PlayerController: ObservableObject {
                 }
                 return
             }
-            let status = loaderStatus(for: attempt)
-            errorMessage = L("再生エラー: ")
-                + (item.error?.localizedDescription ?? L("不明"))
-                + (nsError.map { " (\($0.domain) \($0.code))" } ?? "")
-                + (status.isEmpty
-                   ? "" : Lf(" / 取得: %@", "\(status)"))
-                + (diagnostic.map {
-                    Lf(" / 詳細: %@", "\($0)")
-                } ?? "")
+            // オフライン起因の失敗は生のエラー文ではなく、
+            // 解決失敗時と同じ注意文（理由だけ）にする。
+            // 診断は上のrecordStallDiagに残っている
+            if Settings.offlineModeEnabled {
+                errorMessage = L("オフラインモードです") + "\n"
+                    + L("オフラインモードのため再生できません")
+            } else if OfflineState.shared.isOffline {
+                errorMessage = L("オフラインです") + "\n"
+                    + L("インターネット接続を確認してください")
+            } else {
+                let status = loaderStatus(for: attempt)
+                errorMessage = L("再生エラー: ")
+                    + (item.error?.localizedDescription ?? L("不明"))
+                    + (nsError.map {
+                        " (\($0.domain) \($0.code))"
+                    } ?? "")
+                    + (status.isEmpty
+                       ? "" : Lf(" / 取得: %@", "\(status)"))
+                    + (diagnostic.map {
+                        Lf(" / 詳細: %@", "\($0)")
+                    } ?? "")
+            }
         }
     }
 

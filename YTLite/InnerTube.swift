@@ -280,6 +280,9 @@ enum InnerTube {
         /// 履歴用TV取得など、通常候補と違うリクエスト形を
         /// 実機診断で切り分けるための短い表示（通常は空）
         var requestShape: String = ""
+        /// 圏外系のURLErrorで失敗したか。表示は診断文では
+        /// なくオフライン注意文に寄せるための判定用
+        var isOfflineError = false
         var line: String {
             var parts = ["\(label):"]
             if let httpStatus { parts.append("HTTP\(httpStatus)") }
@@ -509,6 +512,24 @@ enum InnerTube {
                                 audioOnly: Bool = false)
         async -> PlaybackResolution {
         var resolution = PlaybackResolution()
+        // オフラインモード中は解決自体を行わず、メン限時と
+        // 同じ形の注意文（理由だけ）で止める。診断行や
+        // エラーコードは出さない
+        if Settings.offlineModeEnabled {
+            resolution.error = ResolveError.diagnostic(
+                L("オフラインモードです") + "\n"
+                + L("オフラインモードのため再生できません"))
+            recordResolveDiag(
+                result: "オフラインモード",
+                audioOnly: audioOnly,
+                isPrefetch: isPrefetch, diags: [])
+            if audioOnly {
+                recordMusicStreamFailure(
+                    reason: "オフラインモード",
+                    isPrefetch: isPrefetch, diags: [])
+            }
+            return resolution
+        }
         // クールダウン中はplayerリクエストを一切送らない
         let cooldown = cooldownRemainingMinutes
         if cooldown > 0 {
@@ -756,6 +777,24 @@ enum InnerTube {
             return resolution
         }
 
+        // 圏外で全滅した時は診断文ではなく、メン限時と
+        // 同じ形のオフライン注意文だけにする
+        if diags.contains(where: { $0.isOfflineError }) {
+            resolution.error = ResolveError.diagnostic(
+                L("オフラインです") + "\n"
+                + L("インターネット接続を確認してください"))
+            recordResolveDiag(
+                result: "オフライン", audioOnly: audioOnly,
+                isPrefetch: isPrefetch, diags: diags)
+            if audioOnly {
+                recordMusicStreamFailure(
+                    reason: "オフライン",
+                    isPrefetch: isPrefetch, diags: diags)
+            }
+            resolution.timing =
+                diags.map(\.line).joined(separator: " / ")
+            return resolution
+        }
         var lines = [L("再生できません"), Lf("診断: %@", "\(OAuth.diagnostic)")]
         lines.append(contentsOf: diags.map(\.line))
         if diags.contains(where: {
@@ -1778,6 +1817,17 @@ enum InnerTube {
             throw CancellationError()
         } catch {
             diag.detail = error.localizedDescription
+            if let urlError = error as? URLError {
+                switch urlError.code {
+                case .notConnectedToInternet,
+                     .dataNotAllowed,
+                     .internationalRoamingOff,
+                     .networkConnectionLost:
+                    diag.isOfflineError = true
+                default:
+                    break
+                }
+            }
             throw AttemptFailure(
                 diag: diag, resolveError: .network(error.localizedDescription))
         }

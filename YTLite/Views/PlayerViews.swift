@@ -2685,9 +2685,32 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
             }
 
+            // オフラインモードで再生できない時の注意文。
+            // メン限時と同じ形で、理由だけここに出す
+            if !isFullscreenMode,
+               let error = controller.errorMessage,
+               error.contains("オフラインモード")
+                || error.lowercased().contains("offline mode") {
+                Color.black.opacity(0.45)
+                    .allowsHitTesting(false)
+                VStack(spacing: 8) {
+                    Image(systemName: "wifi.slash")
+                        .font(.largeTitle)
+                    Text(verbatim: L("オフラインモードです"))
+                        .font(.subheadline.bold())
+                    Text(verbatim: L("オフラインモードのため再生できません"))
+                        .font(.footnote)
+                }
+                .foregroundColor(.white)
+                .padding()
+                .allowsHitTesting(false)
+            }
+
             // オフラインで再生できない時の注意文
             if !isFullscreenMode,
                let error = controller.errorMessage,
+               !error.contains("オフラインモード"),
+               !error.lowercased().contains("offline mode"),
                error.contains("オフライン")
                 || error.lowercased().contains("offline") {
                 Color.black.opacity(0.45)

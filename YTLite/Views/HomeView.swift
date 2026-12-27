@@ -104,9 +104,16 @@ struct HomeView: View {
     // MARK: - 上部バー
 
     private var topBar: some View {
-        YTLogoSearchBar(onLogoTap: onLogoTap) {
-            showSearch = true
-        }
+        YTLogoSearchBar(onLogoTap: onLogoTap,
+                        onSearchTap: { showSearch = true },
+                        onLoginScopeChanged: {
+            // 設定でログイン状態が変わったら個人向け表示を
+            // 取り直す（Music側の歯車と同じ扱い）
+            Task {
+                await load(forceReplace: true,
+                           forceRefresh: true)
+            }
+        })
     }
 
     private var chipsRow: some View {
@@ -371,13 +378,22 @@ struct HomeView: View {
     }
 }
 
-/// ホーム／登録チャンネル共通の上部バー（ロゴ＋虫眼鏡だけ）。
+/// ホーム／登録チャンネル共通の上部バー
+/// （ロゴ＋虫眼鏡＋歯車。歯車はMusicヘッダーと同じ位置）。
 /// アバターはタブバーにあるため置かない。すりガラス背景は
 /// 呼び出し側で付ける（ホームはチップ行も含めて一体）
 struct YTLogoSearchBar: View {
     var onLogoTap: () -> Void = {}
     var onSearchTap: () -> Void = {}
+    /// 設定を閉じた時にログイン状態が変わっていた場合の通知
+    /// （呼び出し側で個人向け表示を取り直す用）
+    var onLoginScopeChanged: () -> Void = {}
     @AppStorage(Settings.logoTextKey) private var logoText = ""
+    /// オフライン時（圏外／オフラインモード）は虫眼鏡を
+    /// wifi.slashに替えて知らせる（Musicヘッダーと同じ）
+    @ObservedObject private var offlineState = OfflineState.shared
+    @State private var showSettings = false
+    @State private var settingsLoginScope: String?
 
     var body: some View {
         HStack(spacing: 18) {
@@ -400,31 +416,85 @@ struct YTLogoSearchBar: View {
             Button {
                 onSearchTap()
             } label: {
-                Image(systemName: "magnifyingglass")
+                // オフライン時は検索が通信できないため、
+                // 虫眼鏡の位置にwifi.slashを出して無効にする
+                Image(systemName: offlineState.isOffline
+                      ? "wifi.slash" : "magnifyingglass")
                     .foregroundColor(YTColor.primaryText)
             }
-            .accessibilityLabel(L("検索"))
+            .buttonStyle(.plain)
+            .disabled(offlineState.isOffline)
+            .accessibilityLabel(offlineState.isOffline
+                ? L(Settings.offlineModeEnabled
+                    ? "オフラインモードです" : "オフラインです")
+                : L("検索"))
+            // Musicヘッダーと同じく虫眼鏡の右に歯車（設定）。
+            // HStackのspacing 18・上下padding 8・title3は
+            // Music側と揃えてあるため位置も同じになる
+            Button {
+                // 閉じた時にログイン変更があったか比べるため、
+                // 開く直前のログイン状態を覚えておく
+                settingsLoginScope = Auth.loginScope
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .foregroundColor(YTColor.primaryText)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("設定"))
         }
         .font(.title3)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        .sheet(isPresented: $showSettings, onDismiss: {
+            // 設定を開いた時からログイン状態が変わった時だけ
+            // 呼び出し側へ知らせる（Music側と同じ扱い）
+            let scopeAtOpen = settingsLoginScope
+            settingsLoginScope = nil
+            guard scopeAtOpen != Auth.loginScope else { return }
+            onLoginScopeChanged()
+        }) {
+            SettingsSheetView { }
+                .ytSheetBackground()
+        }
     }
 }
 
 struct ErrorStateView: View {
     let message: String
     var onRetry: () -> Void
+    /// オフライン時（圏外／オフラインモード）は生の
+    /// エラー文ではなく、Musicホーム・検索と同じ
+    /// オフライン表示に差し替える
+    @ObservedObject private var offlineState = OfflineState.shared
 
     var body: some View {
         VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.largeTitle)
-                .foregroundColor(.gray)
-            Text(message)
-                .font(.footnote)
-                .foregroundColor(.gray)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+            if offlineState.isOffline {
+                Image(systemName: "wifi.slash")
+                    .font(.largeTitle)
+                    .foregroundColor(YTColor.primaryText)
+                Text(verbatim: L(Settings.offlineModeEnabled
+                    ? "オフラインモードです" : "オフラインです"))
+                    .font(.subheadline.bold())
+                    .foregroundColor(YTColor.primaryText)
+                Text(verbatim: L(Settings.offlineModeEnabled
+                    ? "オフラインモードのため表示できません"
+                    : "インターネット接続を確認してください"))
+                    .font(.footnote)
+                    .foregroundColor(YTColor.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            } else {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.largeTitle)
+                    .foregroundColor(.gray)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
             Button(L("再試行")) { onRetry() }
                 .font(.subheadline.bold())
                 .foregroundColor(YTColor.background)

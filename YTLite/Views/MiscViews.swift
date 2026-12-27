@@ -122,6 +122,8 @@ struct SubscriptionsView: View {
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
+    /// オフライン時は脚注の生エラー文を出さない
+    @ObservedObject private var offlineState = OfflineState.shared
     @State private var path: [Route] = []
     @State private var selectedFilter = "すべて"
     @State private var selectedChannelID: String? = nil
@@ -435,7 +437,7 @@ struct SubscriptionsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            // 固定上部はホームと同じロゴ＋虫眼鏡だけ
+            // 固定上部はホームと同じロゴ＋虫眼鏡＋歯車
             // （カテゴリチップは付けない）。safeAreaInsetで
             // 浮かせ、フィードがその下をスクロールする形。
             // 背景はホーム上部と同じすりガラスで、デザインに
@@ -446,9 +448,28 @@ struct SubscriptionsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
-                YTLogoSearchBar(onLogoTap: onLogoTap) {
-                    showSearch = true
-                }
+                YTLogoSearchBar(onLogoTap: onLogoTap,
+                                onSearchTap: { showSearch = true },
+                                onLoginScopeChanged: {
+                    // 設定でログイン状態が変わったら、旧アカウントの
+                    // 保持分（チャンネル別動画・ライブ確認等）を捨てて
+                    // 取り直す（Music側の歯車と同じ扱い）
+                    selectedChannelID = nil
+                    channelVideos = [:]
+                    channelLiveVideos = [:]
+                    channelContinuations = [:]
+                    channelCacheOrder = []
+                    allLiveVideos = []
+                    liveSweepAt = nil
+                    if Settings.isLoggedIn {
+                        Task { await load(forceRefresh: true) }
+                    } else {
+                        videos = []
+                        allChannels = []
+                        allChannelsLoaded = false
+                        continuation = nil
+                    }
+                })
                 .background {
                     YTFrostedBackground()
                         .ignoresSafeArea(edges: .top)
@@ -590,9 +611,15 @@ struct SubscriptionsView: View {
                         Text(selectedChannelID != nil
                              && channelLoadFailed.contains(selectedChannelID!)
                              ? L("このチャンネルの動画を取得できませんでした")
-                             : (selectedChannelID == nil && videos.isEmpty
-                                ? (errorMessage ?? L("該当する動画がありません"))
-                                : L("該当する動画がありません")))
+                             : (offlineState.isOffline
+                                ? L(Settings.offlineModeEnabled
+                                    ? "オフラインモードです"
+                                    : "オフラインです")
+                                : (selectedChannelID == nil
+                                   && videos.isEmpty
+                                   ? (errorMessage
+                                      ?? L("該当する動画がありません"))
+                                   : L("該当する動画がありません"))))
                             .font(.footnote)
                             .foregroundColor(YTColor.secondaryText)
                             .padding(.vertical, 32)
@@ -4588,8 +4615,21 @@ struct SettingsSheetView: View {
             } catch {
                 deviceCode = nil
                 if !Task.isCancelled {
-                    loginError = (error as? LocalizedError)?.errorDescription
-                        ?? error.localizedDescription
+                    // オフライン時は生のエラー文ではなく
+                    // オフライン表示の文面にする
+                    let urlCode = (error as? URLError)?.code
+                    if Settings.offlineModeEnabled {
+                        loginError = L("オフラインモードです")
+                    } else if urlCode == .notConnectedToInternet
+                        || urlCode == .dataNotAllowed
+                        || urlCode == .internationalRoamingOff
+                        || urlCode == .networkConnectionLost {
+                        loginError = L("オフラインです")
+                    } else {
+                        loginError = (error as? LocalizedError)?
+                            .errorDescription
+                            ?? error.localizedDescription
+                    }
                 }
             }
             loginTask = nil

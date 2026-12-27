@@ -1690,12 +1690,20 @@ private struct MusicViewContent: View {
                         searchFocusRequest += 1
                     }
                 } label: {
-                    Image(systemName: "magnifyingglass")
+                    // オフライン時は検索が通信できないため、
+                    // 虫眼鏡の位置にwifi.slashを出して無効にする
+                    // （YTLiteヘッダーと同じ）
+                    Image(systemName: musicCache.isOffline
+                          ? "wifi.slash" : "magnifyingglass")
                         .font(.title3)
                         .foregroundColor(.white)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(L("検索"))
+                .disabled(musicCache.isOffline)
+                .accessibilityLabel(musicCache.isOffline
+                    ? L(Settings.offlineModeEnabled
+                        ? "オフラインモードです" : "オフラインです")
+                    : L("検索"))
             }
             // 旧「YTLiteへ」の場所に歯車（設定）
             Button {
@@ -1773,6 +1781,18 @@ private struct MusicViewContent: View {
 
     // MARK: - ホーム
 
+    /// ホーム棚が取れなくても出せる手元の内容
+    /// （自分のプレイリスト棚の中身）があるか。
+    /// オフライン起動時にエラーだけの画面にしないため
+    private var hasHomeLocalContent: Bool {
+        !visibleMyPlaylists.isEmpty
+            || !musicCache.items.isEmpty
+            || !(likedShelf?.items.isEmpty ?? true)
+            || !musicCache.cachedItems(
+                forPlaylistID: Self.likedPlaylistID)
+                .isEmpty
+    }
+
     @ViewBuilder
     private var homeView: some View {
         if isLoadingHome && shelves.isEmpty {
@@ -1807,13 +1827,37 @@ private struct MusicViewContent: View {
                 .padding(.vertical, 14)
             }
             .disabled(true)
-        } else if shelves.isEmpty {
+        } else if shelves.isEmpty && !hasHomeLocalContent {
             VStack(spacing: 12) {
                 Spacer()
-                Text(homeError ?? L("取得できませんでした"))
-                    .font(.footnote).foregroundColor(.gray)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                if Settings.offlineModeEnabled {
+                    Image(systemName: "wifi.slash")
+                        .font(.largeTitle)
+                        .foregroundColor(.white)
+                    Text(verbatim: L("オフラインモードです"))
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text(verbatim: L("オフラインモードのため表示できません"))
+                        .font(.footnote).foregroundColor(.gray)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                } else if musicCache.isOffline {
+                    Image(systemName: "wifi.slash")
+                        .font(.largeTitle)
+                        .foregroundColor(.white)
+                    Text(verbatim: L("オフラインです"))
+                        .font(.subheadline.bold())
+                        .foregroundColor(.white)
+                    Text(verbatim: L("インターネット接続を確認してください"))
+                        .font(.footnote).foregroundColor(.gray)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                } else {
+                    Text(homeError ?? L("取得できませんでした"))
+                        .font(.footnote).foregroundColor(.gray)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
                 Button(L("再試行")) { Task { await loadHome() } }
                     .font(.subheadline.bold()).foregroundColor(.black)
                     .padding(.horizontal, 18).padding(.vertical, 10)
@@ -1842,12 +1886,7 @@ private struct MusicViewContent: View {
                        !officialPicksVisible {
                         quickPicksSection(derived.picks)
                     }
-                    if !visibleMyPlaylists.isEmpty
-                        || !musicCache.items.isEmpty
-                        || !(likedShelf?.items.isEmpty ?? true)
-                        || !musicCache.cachedItems(
-                            forPlaylistID: Self.likedPlaylistID)
-                            .isEmpty {
+                    if hasHomeLocalContent {
                         myPlaylistsShelf
                     }
                     ForEach(Array(shelves.enumerated()),
@@ -1868,8 +1907,12 @@ private struct MusicViewContent: View {
                                 ownedTrackIDs: derived.owned)
                         }
                     }
-                    ForEach(extraShelfSpecs) { spec in
-                        extraShelfSection(spec)
+                    // 棚が取れていない時（オフライン等）は
+                    // 検索が要る追加棚を出さない
+                    if !shelves.isEmpty {
+                        ForEach(extraShelfSpecs) { spec in
+                            extraShelfSection(spec)
+                        }
                     }
                 }
                 .padding(.vertical, 14)
@@ -2696,6 +2739,27 @@ private struct MusicViewContent: View {
 
     // MARK: - 検索
 
+    /// ホームと同じ形のオフライン表示
+    /// （wifi.slash＋見出し＋説明）
+    private var searchOfflineNotice: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wifi.slash")
+                .font(.largeTitle)
+                .foregroundColor(.white)
+            Text(verbatim: L(Settings.offlineModeEnabled
+                ? "オフラインモードです" : "オフラインです"))
+                .font(.subheadline.bold())
+                .foregroundColor(.white)
+            Text(verbatim: L(Settings.offlineModeEnabled
+                ? "オフラインモードのため表示できません"
+                : "インターネット接続を確認してください"))
+                .font(.footnote).foregroundColor(.gray)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private var searchView: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -2759,8 +2823,13 @@ private struct MusicViewContent: View {
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
                     Spacer()
-                    Text(searchError ?? L("曲名やアーティスト名で検索"))
-                        .font(.footnote).foregroundColor(.gray)
+                    if musicCache.isOffline {
+                        searchOfflineNotice
+                    } else {
+                        Text(searchError
+                             ?? L("曲名やアーティスト名で検索"))
+                            .font(.footnote).foregroundColor(.gray)
+                    }
                     Spacer()
                 } else {
                     ScrollView {
@@ -2793,8 +2862,16 @@ private struct MusicViewContent: View {
                                 .buttonStyle(.plain)
                             }
                             if let searchError {
-                                Text(searchError)
-                                    .font(.footnote).foregroundColor(.gray)
+                                if musicCache.isOffline {
+                                    // 履歴は残したまま、エラー文だけ
+                                    // ホームと同じオフライン表示にする
+                                    searchOfflineNotice
+                                        .padding(.top, 12)
+                                } else {
+                                    Text(searchError)
+                                        .font(.footnote)
+                                        .foregroundColor(.gray)
+                                }
                             }
                         }
                         .padding(14)
@@ -6354,12 +6431,23 @@ private struct MusicViewContent: View {
             guard generation == state.home.homeLoadGeneration
             else { return }
             shelves = fetched
+            // 取得できた＝オンラインなので、オフライン時の
+            // プレイリスト絞り込みを解除する
+            playlistsOfflineOnly = false
             if shelves.isEmpty { homeError = L("取得できませんでした") }
         } catch {
             guard generation == state.home.homeLoadGeneration
             else { return }
             homeError = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
+            // オフライン（圏外／オフラインモード）では
+            // ライブラリ取得を待たず、保存分プレイリストを
+            // キャッシュ曲がある分だけに絞る。ホームは
+            // 手元の内容（オフライン／いいね／保存分）を
+            // 出し、エラーだけの画面にしない
+            if musicCache.isOffline, !myPlaylists.isEmpty {
+                playlistsOfflineOnly = true
+            }
         }
         isLoadingHome = false
         if forceRefresh {

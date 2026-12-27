@@ -1,4 +1,45 @@
+import Combine
 import Foundation
+import Network
+
+/// 圏外（機内モード等）とオフラインモード設定の合成。
+/// ヘッダーの虫眼鏡をwifi.slashへ替える表示判定用で、
+/// MusicCacheStore.isOfflineと同じ合成を軽量に行う
+/// （YTLite起動時にMusic側ストアを生成しないため別に持つ）
+@MainActor
+final class OfflineState: ObservableObject {
+    static let shared = OfflineState()
+
+    @Published private(set) var isOffline =
+        Settings.offlineModeEnabled
+    private var pathOffline = false
+    private let pathMonitor = NWPathMonitor()
+
+    private init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status == .unsatisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pathOffline = offline
+                self.refresh()
+            }
+        }
+        pathMonitor.start(queue: .main)
+        // オフラインモードの切替を即反映する
+        NotificationCenter.default.addObserver(
+            forName: .ytOfflineModeChanged,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+
+    private func refresh() {
+        isOffline = pathOffline
+            || Settings.offlineModeEnabled
+    }
+}
 
 /// アプリ内の全URLSession取得で共有する、Cookie自動処理を
 /// しないセッション。認証は手動ヘッダー（Bearer）だけで付ける。

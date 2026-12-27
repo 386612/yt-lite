@@ -16,6 +16,9 @@ struct SearchView: View {
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
     @EnvironmentObject private var session: PlaybackSession
+    /// オフライン時（圏外／オフラインモード）はエラー文の
+    /// 代わりにMusicホームと同じオフライン表示を出す
+    @ObservedObject private var offlineState = OfflineState.shared
 
     @State private var query = ""
     @State private var suggestions: [String] = []
@@ -215,8 +218,12 @@ struct SearchView: View {
             Spacer()
         } else if let errorMessage {
             Spacer()
-            ErrorStateView(message: errorMessage) {
-                Task { await runSearch(query) }
+            if offlineState.isOffline {
+                offlineErrorView(showRetry: true)
+            } else {
+                ErrorStateView(message: errorMessage) {
+                    Task { await runSearch(query) }
+                }
             }
             Spacer()
         } else if hasSearched {
@@ -263,6 +270,13 @@ struct SearchView: View {
                 }
             }
         } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
+            if offlineState.isOffline
+                && Settings.searchHistory.isEmpty {
+                // 履歴が無い時は空白にせずオフライン表示
+                Spacer()
+                offlineErrorView(showRetry: false)
+                Spacer()
+            } else {
             // 検索履歴（公式の未入力状態）
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -273,6 +287,13 @@ struct SearchView: View {
                 .padding(.top, 4)
                 .padding(.bottom, tabBarBottomInset)
             }
+            }
+        } else if offlineState.isOffline
+            && suggestions.isEmpty {
+            // 候補が取れない時は空白にせずオフライン表示
+            Spacer()
+            offlineErrorView(showRetry: false)
+            Spacer()
         } else {
             // 検索候補
             ScrollView {
@@ -283,6 +304,39 @@ struct SearchView: View {
                 }
                 .padding(.top, 4)
                 .padding(.bottom, tabBarBottomInset)
+            }
+        }
+    }
+
+    /// Musicホームと同じ形のオフライン表示
+    /// （wifi.slash＋見出し＋説明）。色だけテーマに合わせる
+    private func offlineErrorView(
+        showRetry: Bool) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "wifi.slash")
+                .font(.largeTitle)
+                .foregroundColor(YTColor.primaryText)
+            Text(verbatim: L(Settings.offlineModeEnabled
+                ? "オフラインモードです" : "オフラインです"))
+                .font(.subheadline.bold())
+                .foregroundColor(YTColor.primaryText)
+            Text(verbatim: L(Settings.offlineModeEnabled
+                ? "オフラインモードのため表示できません"
+                : "インターネット接続を確認してください"))
+                .font(.footnote)
+                .foregroundColor(YTColor.secondaryText)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            if showRetry {
+                Button(L("再試行")) {
+                    Task { await runSearch(query) }
+                }
+                .font(.subheadline.bold())
+                .foregroundColor(YTColor.background)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(YTColor.primaryText)
+                .cornerRadius(20)
             }
         }
     }

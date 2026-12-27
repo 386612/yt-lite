@@ -170,6 +170,14 @@ struct VideoView: View {
     @State private var detailLoading = true
     @State private var loadDetailsRunning = false
     @State private var commentsLoading = true
+    /// 詳細取得がオフラインで失敗した時の種別
+    /// （true=オフラインモード、false=圏外、nil=失敗なし）。
+    /// 復旧後も再試行できるよう、失敗時点の種別を保持する
+    @State private var detailOfflineFailure: Bool?
+    /// プレーヤー側にオフライン注意文が出ているか
+    /// （下部に同じ表示を二重に出さないため）
+    @State private var playerShowsOfflineNotice = false
+    @ObservedObject private var offlineState = OfflineState.shared
     @State private var showDescription = false
     @State private var showCommentsSheet = false
 
@@ -252,6 +260,9 @@ struct VideoView: View {
                         actionRow
                         descriptionBlock
                         commentsBlock
+                        if showsOfflineDetailNotice {
+                            offlineDetailNotice
+                        }
                         if upNext.isEmpty, detailLoading {
                             // 動画一覧のスケルトン（大カードと同じ寸法で、
                             // 取得完了時のレイアウト跳ねを小さくする）
@@ -544,6 +555,15 @@ struct VideoView: View {
                       Settings.autoplayNext else { return }
                 session.open(next)
             }
+        }
+        .onReceive(session.player.$errorMessage) { error in
+            // プレーヤー側の注意文判定（PlayerViews）と同じ条件。
+            // 出ている間は下部のオフライン表示を出さない
+            let text = error ?? ""
+            playerShowsOfflineNotice =
+                session.player.currentVideoID == video.id
+                && (text.contains("オフライン")
+                    || text.lowercased().contains("offline"))
         }
         .onChange(of: session.danmakuOn) { _, on in
             Settings.danmakuEnabled = on
@@ -992,6 +1012,49 @@ struct VideoView: View {
         }
     }
 
+    /// 詳細が取れず関連・コメントが空のままの時だけ出す。
+    /// プレーヤー側のオフライン注意文とは二重に出さない
+    private var showsOfflineDetailNotice: Bool {
+        detailOfflineFailure != nil
+            && detail == nil
+            && upNext.isEmpty
+            && comments.isEmpty
+            && !playerShowsOfflineNotice
+    }
+
+    /// Musicホーム・検索と同じ形のオフライン表示
+    /// （wifi.slash＋見出し＋説明＋再試行）
+    private var offlineDetailNotice: some View {
+        let offlineMode = detailOfflineFailure ?? false
+        return VStack(spacing: 12) {
+            Image(systemName: "wifi.slash")
+                .font(.largeTitle)
+                .foregroundColor(YTColor.primaryText)
+            Text(verbatim: L(offlineMode
+                ? "オフラインモードです" : "オフラインです"))
+                .font(.subheadline.bold())
+                .foregroundColor(YTColor.primaryText)
+            Text(verbatim: L(offlineMode
+                ? "オフラインモードのため表示できません"
+                : "インターネット接続を確認してください"))
+                .font(.footnote)
+                .foregroundColor(YTColor.secondaryText)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button(L("再試行")) {
+                Task { await loadDetails() }
+            }
+            .font(.subheadline.bold())
+            .foregroundColor(YTColor.background)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
+            .background(YTColor.primaryText)
+            .cornerRadius(20)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
     @ViewBuilder
     private var commentsBlock: some View {
         if !liveChatIsReplay,
@@ -1245,6 +1308,7 @@ struct VideoView: View {
            let snapshot = session.detailSnapshot,
            snapshot.videoID == video.id,
            Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
+            detailOfflineFailure = nil
             detailLoading = false
             commentsLoading = false
             return
@@ -1257,11 +1321,16 @@ struct VideoView: View {
             if retry == 0 { loadDetailsRunning = false }
         }
         guard let page = try? await api.watch(videoID: video.id) else {
-            // 失敗時も読み込み中表示を残さない
+            // 失敗時も読み込み中表示を残さない。
+            // オフライン起因なら無言で空にせず表示を出す
+            // （通常の失敗は従来通り無言）
+            detailOfflineFailure = offlineState.isOffline
+                ? Settings.offlineModeEnabled : nil
             detailLoading = false
             commentsLoading = false
             return
         }
+        detailOfflineFailure = nil
         if let fetched = page.video {
             var merged = fetched
             if merged.thumbnailURL == nil { merged.thumbnailURL = video.thumbnailURL }
