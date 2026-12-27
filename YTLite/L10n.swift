@@ -236,6 +236,8 @@ enum L10n {
         "コメント翻訳言語": "Comment translation language",
         "事前に翻訳": "Translate in advance",
         "アートワーク背景": "Artwork background",
+        "アイコンを再生中の曲にする": "Playlist icon shows the playing song",
+        "ONにすると、再生元プレイリストのアイコンが再生中の曲のアートワークにフェードで切り替わります。OFFでは元のプレイリストアイコンのままです。": "When ON, the icon of the playlist being played fades to the artwork of the song currently playing. When OFF, it keeps the original playlist icon.",
         "コンパクト": "Compact",
         "コードの有効期限が切れました。もう一度お試しください。": "This code has expired. Please try again.",
         "コードをコピー": "Copy code",

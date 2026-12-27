@@ -2595,6 +2595,8 @@ struct SettingsSheetView: View {
     private var musicArtworkMatchAspect = false
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
+    @AppStorage(Settings.musicPlaylistIconFollowTrackKey)
+    private var playlistIconFollowTrack = false
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -3875,6 +3877,16 @@ struct SettingsSheetView: View {
         Section(LK("音楽")) {
             Toggle(LK("アートワーク背景"),
                    isOn: $musicAmbientBackground)
+            Toggle(isOn: $playlistIconFollowTrack) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("アイコンを再生中の曲にする"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("アイコンを再生中の曲にする"),
+                            message: L("ONにすると、再生元プレイリストのアイコンが再生中の曲のアートワークにフェードで切り替わります。OFFでは元のプレイリストアイコンのままです。"))
+                    }
+                }
+            }
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)

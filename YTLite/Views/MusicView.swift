@@ -1157,6 +1157,9 @@ private struct MusicViewContent: View {
     private let dataAPI = InnerTubeData()
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
+    // プレイリストアイコンの再生中曲への追従（デフォルトOFF）
+    @AppStorage(Settings.musicPlaylistIconFollowTrackKey)
+    private var playlistIconFollowTrack = false
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1190,6 +1193,54 @@ private struct MusicViewContent: View {
     /// 生きる形で画面（UIViewController）が複数のUITabへ
     /// 結び付け直されて落ちた（#163・#166でも再発）ため、
     /// システムTabViewはRoot側の一つだけにした
+    /// シートが画面を覆っているか。覆われている間に
+    /// 背景フェードを完了させると、戻った時に即時切替に
+    /// 見えるため、可視判定に含める
+    private static func sheetCovering(_ state: MusicState)
+        -> Bool {
+        state.chrome.showSettings
+            || state.chrome.showQueue
+            || state.chrome.showWaveformSettings
+            || state.chrome.saveTarget != nil
+            || state.lyricsState.showLyricsProviderPicker
+    }
+
+    /// タブ／詳細背景が実際に見えているかの判定。
+    /// UIView側のalpha・windowだけでは「プレーヤー展開で
+    /// 覆われている」「詳細の下」「別タブ」「シートの下」
+    /// を見分けられず、裏でフェードが終わってしまう。
+    /// 状態は参照で読むため、再評価が来なくても
+    /// 保留中のフェードが表示開始を検知できる
+    private func backgroundVisibility(tabIndex: Int,
+                                      detail: Bool)
+        -> () -> Bool {
+        let presented = $isPresented
+        let musicState = state
+        return {
+            presented.wrappedValue
+                && musicState.nav.tab == tabIndex
+                && (musicState.nav.openedList != nil) == detail
+                && musicState.nowPlaying.nowPlayingProgress < 0.5
+                && !Self.sheetCovering(musicState)
+        }
+    }
+
+    /// 再生画面背景が実際に見えているかの判定。
+    /// 展開アニメーションが終わって静止するまでは
+    /// 保留し、見えるようになってからフェードさせる
+    private func playerBackgroundVisibility() -> () -> Bool {
+        let presented = $isPresented
+        let musicState = state
+        return {
+            presented.wrappedValue
+                && musicState.nowPlaying
+                    .nowPlayingExpandedSettled
+                && musicState.nowPlaying.nowPlayingProgress
+                    >= 0.999
+                && !Self.sheetCovering(musicState)
+        }
+    }
+
     /// アートワーク背景（タブ・プレイリスト詳細共通）。
     /// 設定ONで再生中はぼかし＋暗い膜、それ以外は単色。
     /// 詳細側は開くたび新規生成されるため初回フェードを
@@ -1197,14 +1248,16 @@ private struct MusicViewContent: View {
     /// おり、前曲からのフェード再生は二重になる）
     @ViewBuilder
     private func ambientBackground(
-        suppressInitialFade: Bool = false) -> some View {
+        suppressInitialFade: Bool = false,
+        isVisible: @escaping () -> Bool) -> some View {
         if musicAmbientBackground, let track = currentTrack {
             ZStack {
                 Color.black
                 MusicPlayerBackground(
                     trackID: track.id,
                     url: artwork(track.thumbnailURL, size: 256),
-                    suppressInitialFade: suppressInitialFade)
+                    suppressInitialFade: suppressInitialFade,
+                    isVisible: isVisible)
                 Color.black.opacity(0.45)
                 LinearGradient(
                     colors: [.clear, .black.opacity(0.7)],
@@ -1248,7 +1301,11 @@ private struct MusicViewContent: View {
                         listView(openedList)
                             .background {
                                 ambientBackground(
-                                    suppressInitialFade: true)
+                                    suppressInitialFade: true,
+                                    isVisible:
+                                        backgroundVisibility(
+                                            tabIndex: index,
+                                            detail: true))
                             }
                     }
                 }
@@ -1267,7 +1324,11 @@ private struct MusicViewContent: View {
         }
         // 背景。設定ONで再生中はプレーヤーと同じ
         // アートワークぼかし＋暗い膜、それ以外は単色
-        .background { ambientBackground() }
+        .background {
+            ambientBackground(
+                isVisible: backgroundVisibility(
+                    tabIndex: index, detail: false))
+        }
         .foregroundColor(.white)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
@@ -2170,10 +2231,11 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// プレイリストのアイコン。再生元になっている間は
-    /// 再生中の曲のアートワークに追従し、曲替わり・
-    /// 再生終了で0.25秒フェードして切り替わる。
-    /// 再生中でない時は従来のプレイリスト画像のまま
+    /// プレイリストのアイコン。設定ONで再生元に
+    /// なっている間は再生中の曲のアートワークに追従し、
+    /// 曲替わり・再生終了で0.25秒フェードして切り替わる。
+    /// 設定OFF（デフォルト）と再生中でない時は従来の
+    /// プレイリスト画像のまま
     private func playlistArtwork(baseURL: URL?,
                                  isPlayingSource: Bool,
                                  size: Int,
@@ -2181,26 +2243,16 @@ private struct MusicViewContent: View {
                                  cornerRadius: CGFloat,
                                  isCircular: Bool = false)
         -> some View {
-        let effectiveURL = artwork(
-            isPlayingSource
-                ? currentTrack?.thumbnailURL ?? baseURL
-                : baseURL,
-            size: size)
-        return ZStack {
-            CachedImage(url: effectiveURL,
-                        maxPixelSize: size)
-                .id(effectiveURL)
-                .transition(.opacity)
-        }
-        .frame(width: dimension, height: dimension)
-        .background(Color(white: 0.15))
-        .clipShape(isCircular
-                   ? AnyShape(Circle())
-                   : AnyShape(RoundedRectangle(
-                        cornerRadius: cornerRadius)))
-        .clipped()
-        .animation(.easeInOut(duration: 0.25),
-                   value: effectiveURL)
+        PlaylistArtworkView(
+            url: artwork(
+                isPlayingSource && playlistIconFollowTrack
+                    ? currentTrack?.thumbnailURL ?? baseURL
+                    : baseURL,
+                size: size),
+            size: size,
+            dimension: dimension,
+            cornerRadius: cornerRadius,
+            isCircular: isCircular)
     }
 
     /// アイコン右下の再生中バー（下地付き）
@@ -4403,7 +4455,8 @@ private struct MusicViewContent: View {
             // 切替時に即座に表示できる
             MusicPlayerBackground(
                 trackID: track.id,
-                url: artwork(track.thumbnailURL, size: 256))
+                url: artwork(track.thumbnailURL, size: 256),
+                isVisible: playerBackgroundVisibility())
                 .ignoresSafeArea()
         }
         // 曲が変わる／抽出が終わると背景色が滑らかに移る
@@ -7652,6 +7705,168 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
     }
 }
 
+/// プレイリストアイコン。URLが変わっても旧アイコンを
+/// 下に残し、新画像の取得が完了してから上に重ねて
+/// クロスフェードする。URL変更時点で旧を捨てる形だと、
+/// キャッシュ未命中時に旧が先に消えてグレー地になり、
+/// フェードに見えないため
+private struct PlaylistArtworkView: View {
+    let url: URL?
+    let size: Int
+    let dimension: CGFloat
+    let cornerRadius: CGFloat
+    let isCircular: Bool
+
+    @State private var shownURL: URL?
+    @State private var shownImage: UIImage?
+    @State private var shownOpacity: Double = 1
+    @State private var incomingURL: URL?
+    @State private var incomingImage: UIImage?
+    @State private var incomingOpacity: Double = 0
+
+    init(url: URL?, size: Int, dimension: CGFloat,
+         cornerRadius: CGFloat, isCircular: Bool) {
+        self.url = url
+        self.size = size
+        self.dimension = dimension
+        self.cornerRadius = cornerRadius
+        self.isCircular = isCircular
+        // キャッシュ済みなら初回描画から出す
+        let cached = url.flatMap {
+            ImageCache.shared.cached(
+                $0, maxPixelSize: size, allowSmaller: true)
+        }
+        _shownURL = State(initialValue: cached == nil ? nil : url)
+        _shownImage = State(initialValue: cached)
+    }
+
+    var body: some View {
+        ZStack {
+            if let shownImage {
+                Image(uiImage: shownImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .opacity(shownOpacity)
+            }
+            if let incomingImage {
+                Image(uiImage: incomingImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .opacity(incomingOpacity)
+            }
+        }
+        .frame(width: dimension, height: dimension)
+        .background(Color(white: 0.15))
+        .clipShape(isCircular
+                   ? AnyShape(Circle())
+                   : AnyShape(RoundedRectangle(
+                        cornerRadius: cornerRadius)))
+        .clipped()
+        .task(id: url) { await transition(to: url) }
+    }
+
+    private func transition(to target: URL?) async {
+        // フェード途中の新アイコンがあれば、それを
+        // 表示中として確定してから次へ移る
+        // （古いアイコンへ跳ね戻らないため）
+        if let incomingImage, let incomingURL {
+            shownImage = incomingImage
+            shownURL = incomingURL
+            shownOpacity = 1
+            self.incomingImage = nil
+            self.incomingURL = nil
+            incomingOpacity = 0
+        }
+        if target == shownURL {
+            if shownImage != nil, shownOpacity < 1 {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    shownOpacity = 1
+                }
+            }
+            if let target { await refine(target) }
+            return
+        }
+        guard let target else {
+            await fadeOutShown()
+            return
+        }
+        if let cached = ImageCache.shared.cached(
+            target, maxPixelSize: size, allowSmaller: true) {
+            await crossfade(to: cached, url: target)
+            await refine(target)
+            return
+        }
+        // 取得が終わるまで旧アイコンを出したまま待つ
+        let fetched = await ImageCache.shared.image(
+            for: target, maxPixelSize: size)
+        guard !Task.isCancelled else { return }
+        guard let fetched else {
+            await fadeOutShown()
+            return
+        }
+        await crossfade(to: fetched, url: target)
+    }
+
+    /// 新画像を旧アイコンの上に重ねてフェードインし、
+    /// 終わったら表示中へ昇格させる
+    private func crossfade(to image: UIImage,
+                           url target: URL) async {
+        incomingImage = image
+        incomingURL = target
+        incomingOpacity = 0
+        // alpha 0のフレームを確実に提示してから始める
+        // （挿入とアニメーション開始が合体すると
+        // 即時表示に見えるため）
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        guard !Task.isCancelled, incomingURL == target
+        else { return }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            incomingOpacity = 1
+            shownOpacity = 1
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !Task.isCancelled, incomingURL == target
+        else { return }
+        shownImage = image
+        shownURL = target
+        shownOpacity = 1
+        incomingImage = nil
+        incomingURL = nil
+        incomingOpacity = 0
+    }
+
+    /// 表示先が無い／取得失敗時はグレー地へフェードする
+    private func fadeOutShown() async {
+        guard shownImage != nil else {
+            shownURL = nil
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            shownOpacity = 0
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !Task.isCancelled else { return }
+        shownImage = nil
+        shownURL = nil
+        shownOpacity = 1
+    }
+
+    /// 小さい寸法で表示した分は、本来の寸法を取り直して
+    /// 同じ絵のまま鮮明化する（CachedImage従来挙動）
+    private func refine(_ target: URL) async {
+        guard ImageCache.shared.cached(
+            target, maxPixelSize: size) == nil else { return }
+        let fetched = await ImageCache.shared.image(
+            for: target, maxPixelSize: size)
+        guard !Task.isCancelled, let fetched else { return }
+        if incomingURL == target {
+            incomingImage = fetched
+        } else if shownURL == target {
+            shownImage = fetched
+        }
+    }
+}
+
 private final class PlayerBackgroundUIView: UIView {
     let backImageView = UIImageView()
     let frontImageView = UIImageView()
@@ -7683,6 +7898,15 @@ private final class PlayerBackgroundUIView: UIView {
     /// 開いた時に即時切替に見えるため）
     var pendingFade = false
 
+    /// SwiftUI側の実態可視判定（プレーヤー展開・詳細・
+    /// シート等で覆われていないか）。alphaとwindowだけでは
+    /// 覆われている状態を見分けられないため外から渡す
+    var fadeVisibilityCheck: (() -> Bool)?
+
+    /// 保留フェードの確認ループが走っているか
+    /// （updateUIViewのたびに多重に予約しないため）
+    private var pendingFadeScheduled = false
+
     var isEffectivelyVisible: Bool {
         guard window != nil else { return false }
         var view: UIView? = self
@@ -7693,6 +7917,15 @@ private final class PlayerBackgroundUIView: UIView {
             view = current.superview
         }
         return true
+    }
+
+    /// 今フェードを始めて見えるか。覆われている・
+    /// バックグラウンドの間は始めず、表示されてから
+    /// フェードさせる（強制完了はしない）
+    var canFadeNow: Bool {
+        isEffectivelyVisible
+            && UIApplication.shared.applicationState == .active
+            && (fadeVisibilityCheck?() ?? true)
     }
 
     func runFade() {
@@ -7719,15 +7952,23 @@ private final class PlayerBackgroundUIView: UIView {
         }
     }
 
-    /// 表示されるまで少し待ってフェードを始める。
-    /// プレーヤー展開中など透明な間は保留し、一定時間
-    /// 経っても表示されなければ強制的に完了させる
-    /// （frontが透明のまま残って背景が出ない事故防止）
+    /// 表示されるまで待ってフェードを始める。
+    /// 覆われている間は強制完了させず保留し続け、
+    /// 見えるようになった時点でフェードさせる。
+    /// 表示開始の通知が来ない経路（プレーヤーを閉じる等で
+    /// タブ側が再評価されない）でも拾えるよう、
+    /// 保留中は定期的に可視判定を確認する
     func schedulePendingFade(attempt: Int = 0) {
+        guard pendingFade, !pendingFadeScheduled else { return }
+        pendingFadeScheduled = true
+        // 表示直後は細かく、長く隠れている間は間引く
+        let interval = attempt < 30 ? 0.1 : 0.25
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + 0.1) { [weak self] in
-            guard let self, self.pendingFade else { return }
-            if self.isEffectivelyVisible || attempt >= 20 {
+            deadline: .now() + interval) { [weak self] in
+            guard let self else { return }
+            self.pendingFadeScheduled = false
+            guard self.pendingFade else { return }
+            if self.canFadeNow {
                 self.runFade()
             } else {
                 self.schedulePendingFade(attempt: attempt + 1)
@@ -7748,28 +7989,80 @@ private final class PlayerBackgroundUIView: UIView {
 }
 
 /// 再生中表示のイコライザーバー（公式風の見せかけ。
-/// 音には連動しない）。停止中は低いまま静止する
+/// 音には連動しない）。停止中は低いまま静止する。
+/// 一時停止・再開は振幅を0.45秒かけて畳む／開くので、
+/// 即静止・即全開にならない。畳み終わったら
+/// TimelineViewを止めるため、停止中の負荷は従来通り
 private struct EqualizerBarsView: View {
     let playing: Bool
     var color: Color = .white
 
+    /// 振幅の遷移（0=静止、1=全開）。表示開始時は
+    /// 現在の再生状態に合わせ、スクロールで生成される
+    /// たびにアニメーションしない
+    @State private var envelopeFrom: Double
+    @State private var envelopeTo: Double
+    @State private var envelopeStart: Date?
+    /// 畳んでいる間だけTimelineViewを回し続ける
+    @State private var decaying = false
+    @State private var transitionID = 0
+
+    private static let envelopeDuration = 0.45
+
+    init(playing: Bool, color: Color = .white) {
+        self.playing = playing
+        self.color = color
+        _envelopeFrom = State(initialValue: playing ? 1 : 0)
+        _envelopeTo = State(initialValue: playing ? 1 : 0)
+    }
+
+    private func envelope(at date: Date) -> Double {
+        guard let envelopeStart else { return envelopeTo }
+        let progress = min(
+            max(date.timeIntervalSince(envelopeStart)
+                / Self.envelopeDuration, 0), 1)
+        // smoothstepで両端の速度を落とす
+        let eased = progress * progress * (3 - 2 * progress)
+        return envelopeFrom
+            + (envelopeTo - envelopeFrom) * eased
+    }
+
     var body: some View {
         TimelineView(.animation(
-            minimumInterval: playing ? 1.0 / 30.0 : nil,
-            paused: !playing)) { context in
+            minimumInterval: playing || decaying
+                ? 1.0 / 30.0 : nil,
+            paused: !playing && !decaying)) { context in
             let t = context.date.timeIntervalSinceReferenceDate
+            let amplitude = envelope(at: context.date)
             HStack(alignment: .bottom, spacing: 2.5) {
                 ForEach(0..<3, id: \.self) { index in
                     let phase = Double(index) * 2.1
-                    let level = playing
-                        ? 0.35 + 0.65 * abs(sin(t * 5.2 + phase))
-                        : 0.25
+                    let wave = 0.35
+                        + 0.65 * abs(sin(t * 4.0 + phase))
+                    let level = 0.25
+                        + amplitude * (wave - 0.25)
                     Capsule()
                         .fill(color)
                         .frame(width: 3, height: 16 * level)
                 }
             }
             .frame(width: 20, height: 16, alignment: .bottom)
+        }
+        .onChange(of: playing) { _, newValue in
+            let now = Date()
+            envelopeFrom = envelope(at: now)
+            envelopeTo = newValue ? 1 : 0
+            envelopeStart = now
+            decaying = !newValue
+            transitionID += 1
+        }
+        .task(id: transitionID) {
+            guard transitionID > 0, !playing else { return }
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, !playing else { return }
+            decaying = false
+            envelopeStart = nil
+            envelopeFrom = 0
         }
     }
 }
@@ -7780,6 +8073,9 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     /// プレイリスト詳細用。開くたび新規生成されるため、
     /// 初回だけ前曲からのフェードを再生せず即時表示する
     var suppressInitialFade = false
+    /// 実際に見えているかの判定。覆われている間は
+    /// フェードを保留し、表示されてから始める
+    var isVisible: () -> Bool = { true }
 
     final class Coordinator {
         var shownID: String?
@@ -7810,12 +8106,16 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         _ uiView: PlayerBackgroundUIView,
         coordinator: Coordinator) {
         uiView.pendingFade = false
+        uiView.fadeVisibilityCheck = nil
         uiView.frontImageView.image = nil
         uiView.backImageView.image = nil
     }
 
     func updateUIView(_ view: PlayerBackgroundUIView,
                       context: Context) {
+        // 可視判定は毎回最新のものを渡す（保留中の
+        // フェードが表示開始を検知できるように）
+        view.fadeVisibilityCheck = isVisible
         let coordinator = context.coordinator
         guard coordinator.shownID != trackID else {
             // 非表示中に保留したフェードは、表示されて
@@ -7928,15 +8228,21 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         view.backImageView.alpha = previous == nil ? 0 : 1
         view.frontImageView.image = image
         view.frontImageView.alpha = 0
-        if view.isEffectivelyVisible {
+        if view.canFadeNow {
             // SwiftUIの更新直後に始めるとalpha=0の描画と
             // 合体して即時切替に見えることがあるため、
-            // 1サイクル置いてから始める
+            // 1サイクル置いてから始める。置いている間に
+            // 覆われたら保留へ回す
             DispatchQueue.main.async { [weak view] in
                 guard let view,
                       view.frontImageView.image === image
                 else { return }
-                view.runFade()
+                if view.canFadeNow {
+                    view.runFade()
+                } else {
+                    view.pendingFade = true
+                    view.schedulePendingFade()
+                }
             }
         } else {
             view.pendingFade = true

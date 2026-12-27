@@ -190,11 +190,15 @@ struct SyncedLyricsView: View {
                         } else if case .line(let line) = row {
                         let isCurrent = line.id == currentIndex
                         Group {
-                            if isCurrent,
-                               wordSyncOn || !line.words.isEmpty,
+                            if wordSyncOn || !line.words.isEmpty,
                                !line.text.isEmpty {
+                                // 現在行かどうかでビューを
+                                // 差し替えると色・大きさの
+                                // 変化が跳ぶため、同じビューで
+                                // isCurrentだけ切り替える
                                 KaraokeLyricLineView(
                                     player: player,
+                                    isCurrent: isCurrent,
                                     text: line.text,
                                     words: line.words.map { SyncedLyricWord(time: $0.time - offset, end: $0.end - offset, text: $0.text) },
                                     start: line.time - offset,
@@ -211,6 +215,10 @@ struct SyncedLyricsView: View {
                                             : Color.white.opacity(0.45))
                             }
                         }
+                            // ハイライトの色・大きさの切り替えを
+                            // スクロールと同じ0.35秒で滑らかにする
+                            .animation(.easeInOut(duration: 0.35),
+                                       value: isCurrent)
                             .lineSpacing(4)
                             .frame(maxWidth: .infinity,
                                    alignment: .leading)
@@ -262,7 +270,9 @@ struct SyncedLyricsView: View {
             .onReceive(player.clock.$currentTime) { time in
                 let index = index(at: time)
                 if index != currentIndex {
-                    currentIndex = index
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        currentIndex = index
+                    }
                 }
                 let gap = activeGap(at: time, index: index)
                 if gap != activeGapAfter {
@@ -291,6 +301,10 @@ struct SyncedLyricsView: View {
 struct KaraokeLyricLineView: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
+    /// 現在行でなければ薄い通常表示にし、30fps描画も止める。
+    /// 現在行への切り替えは呼び出し側のアニメーションで
+    /// 色・大きさが滑らかに変わる
+    let isCurrent: Bool
     let text: String
     var words: [SyncedLyricWord] = []
     let start: Double
@@ -306,11 +320,13 @@ struct KaraokeLyricLineView: View {
     @State private var anchorWall: Date = Date()
     @State private var anchorRate: Double = 1
 
-    init(player: PlayerController, text: String,
+    init(player: PlayerController, isCurrent: Bool,
+         text: String,
          words: [SyncedLyricWord] = [],
          start: Double, end: Double) {
         self.player = player
         _clock = ObservedObject(wrappedValue: player.clock)
+        self.isCurrent = isCurrent
         self.text = text
         self.words = words
         self.start = start
@@ -328,13 +344,33 @@ struct KaraokeLyricLineView: View {
         self.totalWeight = running
     }
 
+    /// 現在行でない間の表示。カラオケ開始直後の
+    /// 未了色（白45%）と揃え、切り替えで色が跳ばない
+    private var dimmedText: AttributedString {
+        var result = AttributedString(text)
+        result.foregroundColor = Color.white.opacity(0.45)
+        return result
+    }
+
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0,
-                                paused: !player.isPlaying)) { context in
-            Text(attributed(at: interpolatedTime(at: context.date)))
-                .font(.title3.bold())
+                                paused: !player.isPlaying
+                                    || !isCurrent)) { context in
+            Text(isCurrent
+                 ? attributed(at: interpolatedTime(at: context.date))
+                 : dimmedText)
+                .font(isCurrent ? .title3.bold() : .body)
+        }
+        .onChange(of: isCurrent) { _, current in
+            // 現在行になった時点で補間アンカーを合わせ直す
+            // （非現在行の間はclock更新を受けていない）
+            guard current else { return }
+            anchorMedia = player.currentTime
+            anchorWall = Date()
+            anchorRate = Double(player.effectiveRate)
         }
         .onChange(of: clock.currentTime) { _, newValue in
+            guard isCurrent else { return }
             // シーク等の大きな跳びは即アンカー更新、通常は緩やかに
             // 寄せる（補正を強くすると色の進みが跳んで見える）
             let predicted = interpolatedTime(at: Date())

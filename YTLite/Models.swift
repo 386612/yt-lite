@@ -717,6 +717,13 @@ enum Settings {
     static let musicAmbientBackgroundKey =
         "ytlite.musicAmbientBackground"
 
+    /// プレイリストアイコンを再生中の曲に追従させる
+    /// （デフォルトOFF）。ONの間は再生元プレイリストの
+    /// アイコンが再生中の曲のアートワークにフェードで
+    /// 切り替わり、OFFでは元のアイコンのまま
+    static let musicPlaylistIconFollowTrackKey =
+        "ytlite.musicPlaylistIconFollowTrack"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"
