@@ -102,25 +102,37 @@ struct MusicWidgetView: View {
         }
     }
 
-    @ViewBuilder
+    // 枠をウィジェット寸法に固定して切り抜く。固定しないと
+    // scaledToFillのはみ出し量がアートワークの縦横比で変わり、
+    // 曲切替の遷移アニメーションで背景が伸びて見える。
+    // 枠が一定なら遷移はフェードだけになる。
     private var background: some View {
-        if family == .accessoryCircular
-            || family == .accessoryInline
-            || family == .accessoryRectangular {
-            Color.clear
-        } else if let artwork = entry.artwork {
-            Image(uiImage: artwork)
-                .resizable()
-                .scaledToFill()
-                .overlay(Color.black.opacity(0.45))
-        } else {
-            LinearGradient(
-                colors: [Color(red: 0.98, green: 0.18,
-                               blue: 0.34),
-                         Color(red: 0.49, green: 0.23,
-                               blue: 1.0)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing)
+        GeometryReader { geo in
+            ZStack {
+                if family == .accessoryCircular
+                    || family == .accessoryInline
+                    || family == .accessoryRectangular {
+                    Color.clear
+                } else if let artwork = entry.artwork {
+                    Image(uiImage: artwork)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        .overlay(Color.black.opacity(0.45))
+                } else {
+                    LinearGradient(
+                        colors: [Color(red: 0.98, green: 0.18,
+                                       blue: 0.34),
+                                 Color(red: 0.49, green: 0.23,
+                                       blue: 1.0)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing)
+                }
+            }
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
+            .clipped()
         }
     }
 

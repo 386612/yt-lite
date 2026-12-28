@@ -558,30 +558,63 @@ struct InnerTubeData {
     /// GIF添付URL無しページをWEBで取り直し、
     /// コメントIDが一致する分だけ添付URL・縦横比を
     /// マージする。本文・順序・継続トークンはMWEB側を
-    /// そのまま使う。WEB取得に失敗してもMWEB分を
-    /// 返し、コメント表示自体は落とさない
-    /// （キャンセルだけは投げる）。WEB応答は通常の
-    /// 応答キャッシュ（180秒）に乗るため、同じページの
-    /// 再表示では実通信にならない
+    /// そのまま使う。同じトークンでもMWEBとWEBで
+    /// ページ境界がずれ、対象コメントがWEB側の
+    /// 次ページへ回ることがある（実機診断2026-12-28:
+    /// URL無し3件→マージ2件）ため、未マージ分が
+    /// 残る時だけWEB次ページを1回だけ引いて探す。
+    /// WEB取得に失敗してもMWEB分（次ページ失敗時は
+    /// 1ページ目でマージできた分）を返し、コメント
+    /// 表示自体は落とさない（キャンセルだけは投げる）。
+    /// WEB応答は通常の応答キャッシュ（180秒）に乗る
+    /// ため、同じページの再表示では実通信にならない
     private func mergingWebAttachmentURLs(
         into comments: [CommentItem],
         continuation: String) async throws
         -> [CommentItem] {
         let missing = comments.filter(
             \.hasAttachmentWithoutURL).count
-        do {
-            let json = try await post(
-                "next", body: ["continuation": continuation],
-                diagName: "comments:web")
+        var merged = comments
+        var filled = 0
+        var token: String? = continuation
+        var fetchedPages = 0
+        while let current = token, fetchedPages < 2,
+              merged.contains(
+                where: \.hasAttachmentWithoutURL) {
+            let json: [String: Any]
+            do {
+                json = try await post(
+                    "next",
+                    body: ["continuation": current],
+                    diagName: fetchedPages == 0
+                        ? "comments:web"
+                        : "comments:webNext")
+            } catch {
+                if error is CancellationError {
+                    throw error
+                }
+                Self.recordDiagLine(
+                    key: Diag.data,
+                    label: "comments:gifMerge",
+                    line: "comments:gifMerge: WEB"
+                        + (fetchedPages == 0
+                            ? "取り直し" : "次ページ")
+                        + "失敗"
+                        + " \(Self.diagErrorText(error))"
+                        + " URL無し\(missing)件"
+                        + "→WEBマージ\(filled)件のまま")
+                return merged
+            }
+            fetchedPages += 1
             Self.recordCommentGifDiag(
-                source: "web", json: json)
+                source: fetchedPages > 1
+                    ? "webNext" : "web",
+                json: json)
             var byID: [String: CommentItem] = [:]
             for comment in ITParse.comments(in: json)
             where comment.attachmentURL != nil {
                 byID[comment.id] = comment
             }
-            var merged = comments
-            var filled = 0
             for index in merged.indices
             where merged[index].hasAttachmentWithoutURL {
                 guard let web = byID[merged[index].id]
@@ -594,20 +627,19 @@ struct InnerTubeData {
                     false
                 filled += 1
             }
-            Self.recordDiagLine(
-                key: Diag.data, label: "comments:gifMerge",
-                line: "comments:gifMerge: URL無し\(missing)件"
-                    + "→WEBマージ\(filled)件")
-            return merged
-        } catch {
-            if error is CancellationError { throw error }
-            Self.recordDiagLine(
-                key: Diag.data, label: "comments:gifMerge",
-                line: "comments:gifMerge: WEB取り直し失敗"
-                    + " \(Self.diagErrorText(error))"
-                    + " URL無し\(missing)件のまま")
-            return comments
+            // 未マージ分が残る時だけ次ページへ。
+            // 同じトークンが返ったら打ち切る
+            let next = ITParse.commentsPageMeta(
+                in: json).continuation
+            token = next == current ? nil : next
         }
+        Self.recordDiagLine(
+            key: Diag.data, label: "comments:gifMerge",
+            line: "comments:gifMerge: URL無し\(missing)件"
+                + "→WEBマージ\(filled)件"
+                + (fetchedPages > 1
+                    ? "（次ページ含む）" : ""))
+        return merged
     }
 
     /// 時刻順コメントを自作トークンで取る。

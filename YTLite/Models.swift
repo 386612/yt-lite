@@ -728,6 +728,17 @@ enum Settings {
     /// 起動時に開く画面（"ytlite" / "music"、デフォルトYTLite）
     static let startScreenKey = "ytlite.startScreen"
 
+    /// Musicの初期タブをライブラリにするか（デフォルトOFF）。
+    /// ONの間は次回起動時のMusic初期タブがライブラリになり、
+    /// ホームの取得はホームタブを開くまで行わない
+    static let initialMusicTabIsLibraryKey =
+        "ytlite.initialMusicTabIsLibrary"
+
+    static var initialMusicTabIsLibrary: Bool {
+        UserDefaults.standard.bool(
+            forKey: initialMusicTabIsLibraryKey)
+    }
+
     /// Music⇔YTLite切替アニメーション
     /// （"fade" / "slide" / "circle" / "none"、デフォルトfade）
     static let modeSwitchAnimationKey = "ytlite.modeSwitchAnimation"

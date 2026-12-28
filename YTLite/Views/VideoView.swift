@@ -3508,7 +3508,7 @@ struct CommentRowView: View {
                 || (comment.repliesToken != nil
                     && replyCountLabel != nil) {
                 Rectangle()
-                    .fill(YTColor.primaryText.opacity(0.35))
+                    .fill(YTColor.primaryText.opacity(0.22))
                     .frame(width: 1)
                     .padding(.leading, 15.5)
                     .padding(.top, 36)

@@ -426,6 +426,8 @@ enum L10n {
         "フィードキャッシュ": "Feed cache",
         "フィードと起動": "Feed & startup",
         "フィード密度": "Feed density",
+        "初期タブをライブラリにする": "Start Music on Library tab",
+        "ONにすると、次回起動時にMusicの初期タブがライブラリになります。Musicホームの取得はホームタブを開くまで行いません。": "When on, Music starts on the Library tab next time the app launches. The Music home feed is not fetched until you open the Home tab.",
         "フラグが解けるまで待つか、回線を変えてください。": "Wait for the flag to clear, or switch to a different network.",
         "フランス語": "French",
         "フレームレート": "Frame rate",

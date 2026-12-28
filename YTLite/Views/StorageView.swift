@@ -1418,10 +1418,34 @@ struct MusicCacheListView: View {
     /// 描画のたびにファイルを読まないよう一覧表示時に
     /// まとめて測り、画質変更でファイルが替わったら測り直す
     @State private var artworkSizes: [String: String] = [:]
-    /// 行の実ファイル容量と歌詞有無。描画のたびに行ごとに
-    /// statし直さず、上と同じ測定でまとめて求める
+    /// 行の実ファイル容量と歌詞提供元。描画のたびに行ごとに
+    /// statし直さず、上と同じ測定でまとめて求める。
+    /// 提供元はキー無し=歌詞なし、空文字=提供元不明、
+    /// それ以外はLyricsProviderのrawValueか保存済み提供元名
     @State private var rowFileSizes: [String: Int64] = [:]
-    @State private var rowHasLyrics: [String: Bool] = [:]
+    @State private var rowLyricsProvider: [String: String] = [:]
+
+    /// 歌詞キャッシュJSONから提供元だけ読むための軽量形
+    private struct LyricsCacheProvider: Decodable {
+        var providerName: String?
+        var provider: LyricsProvider?
+    }
+
+    /// 歌詞キャッシュがあれば提供元（不明なら空文字）、
+    /// 無ければnil
+    nonisolated private static func lyricsProvider(
+        videoID: String) -> String? {
+        let url = MusicCacheStore
+            .lyricsCacheFileURL(videoID: videoID)
+        guard FileManager.default
+            .fileExists(atPath: url.path) else { return nil }
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(
+                LyricsCacheProvider.self, from: data)
+        else { return "" }
+        return decoded.provider?.rawValue
+            ?? decoded.providerName ?? ""
+    }
 
     private var artworkSignature: String {
         musicCache.items.map {
@@ -1498,21 +1522,28 @@ struct MusicCacheListView: View {
             }
         }
         .task(id: artworkSignature) {
-            // 行容量・歌詞有無はここで1回だけ測り、
-            // 描画のたびのstatを避ける
+            // 行容量・歌詞提供元はここで1回だけ測り、
+            // 描画のたびのstatを避ける。提供元は歌詞JSONを
+            // 曲数分読むためメインスレッドでは読まない
             rowFileSizes = Dictionary(
                 musicCache.items.map {
                     ($0.id, musicCache.fileSize(for: $0))
                 },
                 uniquingKeysWith: { first, _ in first })
-            rowHasLyrics = Dictionary(
-                musicCache.items.map {
-                    ($0.id, FileManager.default.fileExists(
-                        atPath: MusicCacheStore
-                            .lyricsCacheFileURL(
-                                videoID: $0.id).path))
-                },
-                uniquingKeysWith: { first, _ in first })
+            let lyricsIDs = musicCache.items.map(\.id)
+            rowLyricsProvider = await Task.detached(
+                priority: .utility) { () -> [String: String] in
+                var result: [String: String] = [:]
+                for id in lyricsIDs {
+                    if Task.isCancelled { break }
+                    if let provider = Self.lyricsProvider(
+                        videoID: id) {
+                        result[id] = provider
+                    }
+                }
+                return result
+            }.value
+            guard !Task.isCancelled else { return }
             let targets: [(String, URL)] =
                 musicCache.items.compactMap { item in
                     guard let url = musicCache
@@ -1593,8 +1624,18 @@ struct MusicCacheListView: View {
         } else if let size = artworkSizes[artworkKey(item)] {
             parts.append(size)
         }
-        parts.append(L(rowHasLyrics[item.id] == true
-            ? "歌詞あり" : "歌詞なし"))
+        // 歌詞が無い曲は区切りごと出さない。ある曲は
+        // 提供元名（不明な旧キャッシュは「歌詞あり」）
+        if let provider = rowLyricsProvider[item.id] {
+            if provider.isEmpty {
+                parts.append(L("歌詞あり"))
+            } else if let known = LyricsProvider(
+                rawValue: provider) {
+                parts.append(known.displayName)
+            } else {
+                parts.append(provider)
+            }
+        }
         return parts.joined(separator: " / ")
     }
 }

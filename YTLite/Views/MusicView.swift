@@ -24,7 +24,10 @@ import CoreImage
 
 /// タブ・詳細表示など、Rootも見るナビゲーション状態
 final class MusicNavigationState: ObservableObject {
-    @Published var tab: Int = 0
+    /// 初期タブ（設定→表示→フィードと起動。
+    /// ライブラリ指定時は2、通常はホームの0）
+    @Published var tab: Int =
+        Settings.initialMusicTabIsLibrary ? 2 : 0
     @Published var openedList: MusicItem? {
         // 同じ詳細の開き直しでも進める。スワイプ戻りの
         // 遅延クローズが、途中で開いた別の詳細（同じ
@@ -1813,10 +1816,18 @@ private struct MusicViewContent: View {
             settingsLoginScope = nil
             guard scopeAtOpen != Auth.loginScope else { return }
             // アカウントが変わっていたら前アカウント分を
-            // 消してから取り直す
+            // 消してから取り直す。ホーム未表示（初期タブが
+            // ライブラリ等）の間はホーム取得を始めず、
+            // ホームタブを開いた時に新しいアカウントで取る
             loadPersisted()
+            let shouldLoadHome = tab == 0
+            if !shouldLoadHome {
+                didLoadHome = false
+            }
             Task {
-                await loadHome()
+                if shouldLoadHome {
+                    await loadHome()
+                }
                 await loadLibrary()
             }
         }) {
@@ -1873,18 +1884,24 @@ private struct MusicViewContent: View {
         .onChange(of: isPresented) { _, presented in
             updateWaveformAnalyzer()
             // ショートカットのコールド起動では再生開始まで
-            // ホーム取得を後回しにする（解放時に下で拾う）
+            // 初期タブの取得を後回しにする（解放時に下で拾う）
             if presented, !shortcutCenter.deferTabContent {
-                loadMusicHomeIfNeeded()
+                loadInitialMusicTabIfNeeded()
             }
         }
         .onChange(of: shortcutCenter.deferTabContent) {
             _, deferred in
             if !deferred, isPresented {
-                loadMusicHomeIfNeeded()
+                loadInitialMusicTabIfNeeded()
             }
         }
         .onChange(of: tab) { _, newTab in
+            // 初期タブがライブラリの間はホーム取得を始めず、
+            // ホームタブを開いた時に初めて取る
+            if newTab == 0, isPresented,
+               !shortcutCenter.deferTabContent {
+                loadMusicHomeIfNeeded()
+            }
             // ライブラリタブへ移るたびに取り直す
             // （従来のタブボタンと同じ挙動）
             if newTab == 2 {
@@ -2032,10 +2049,10 @@ private struct MusicViewContent: View {
                 openNowPlaying()
             }
             // 初回表示時にisPresentedの変化を取りこぼしても
-            // ホームを取得する（ショートカット再生開始までは
+            // 初期タブを取得する（ショートカット再生開始までは
             // 後回しにし、解放時のonChangeで拾う）
             if isPresented, !shortcutCenter.deferTabContent {
-                loadMusicHomeIfNeeded()
+                loadInitialMusicTabIfNeeded()
             }
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
@@ -7241,14 +7258,26 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// Music表示時のホーム取得（初回だけ）。ショートカット
-    /// のコールド起動では再生開始後に呼ばれる
+    /// Music表示時の初期タブ取得。初期タブがライブラリの
+    /// 間はホーム取得を始めず、ライブラリだけを取る
+    /// （ホームはホームタブを開いた時に取る）。
+    /// ショートカットのコールド起動では再生開始後に呼ばれる
+    private func loadInitialMusicTabIfNeeded() {
+        loadMusicHomeIfNeeded()
+        if tab == 2 {
+            Task { await loadLibrary() }
+        }
+    }
+
+    /// Music表示時のホーム取得（初回だけ、ホームタブ
+    /// 表示中のみ）。保存分の読み込み自体は初期タブが
+    /// ライブラリでも必要なので常に行う
     private func loadMusicHomeIfNeeded() {
         // 旧キャッシュのアートワーク補完・画質変更分の
         // 取り直し（失敗分はセッション内で繰り返さない）
         musicCache.refreshArtworkIfNeeded()
         loadPersisted()
-        if !didLoadHome {
+        if tab == 0, !didLoadHome {
             didLoadHome = true
             Task { await loadHome() }
         }

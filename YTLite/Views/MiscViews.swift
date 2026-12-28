@@ -2623,6 +2623,8 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.logoTextKey) private var logoText = ""
     @AppStorage(Settings.feedDensityKey) private var feedDensity = "standard"
     @AppStorage(Settings.startScreenKey) private var startScreen = "ytlite"
+    @AppStorage(Settings.initialMusicTabIsLibraryKey)
+    private var initialMusicTabIsLibrary = false
     @AppStorage(Settings.modeSwitchAnimationKey)
     private var modeSwitchAnimation = "fade"
     @AppStorage(Settings.musicArtworkQualityKey)
@@ -4187,6 +4189,16 @@ struct SettingsSheetView: View {
                 Picker(LK("起動画面"), selection: $startScreen) {
                     Text("YTLite").tag("ytlite")
                     Text("Music").tag("music")
+                }
+                Toggle(isOn: $initialMusicTabIsLibrary) {
+                    HStack(spacing: 2) {
+                        Text(verbatim: L("初期タブをライブラリにする"))
+                        SettingsInfoButton {
+                            settingsInfo = SettingsInfo(
+                                title: L("初期タブをライブラリにする"),
+                                message: L("ONにすると、次回起動時にMusicの初期タブがライブラリになります。Musicホームの取得はホームタブを開くまで行いません。"))
+                        }
+                    }
                 }
                 Picker(LK("切替アニメーション"),
                        selection: $modeSwitchAnimation) {
