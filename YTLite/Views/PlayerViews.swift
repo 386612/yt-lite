@@ -205,8 +205,6 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 広げてインターフェース自体も横向きに回転させる（公式方式）。
     /// レイヤーを張り替えないため回転の繋ぎ（静止画等）は不要
     @Published var isFullscreen = false
-    /// 横全画面コントロール表示中か（チャットボタン連動用）
-    @Published var fullscreenControlsVisible = false
     /// インターフェースが実際に横向きになっているか（RootViewが実寸で更新）。
     /// ジェスチャー座標の変換と、全画面解除時のオーバーレイ除去判定に使う
     @Published var interfaceIsLandscape = false {
@@ -2694,6 +2692,22 @@ private struct InlinePullFadeModifier: ViewModifier {
     }
 }
 
+/// 横全画面ライブチャット欄の表示内容。欄は設定パネルと
+/// 同じプレーヤー内層へ置き、動画ページ側は開閉状態と
+/// チャット取得に必要な値だけを渡す
+struct FullscreenLiveChatPanel {
+    let initialContinuation: String
+    let topContinuation: String?
+    let allContinuation: String?
+    let startsWithTop: Bool?
+    let initialSendParams: String?
+    let viewerCountText: String?
+    let isReplay: Bool
+    let width: CGFloat
+    let onHide: () -> Void
+    let externalDraft: Binding<String>
+}
+
 struct PlayerView: View {
     @ObservedObject var controller: PlayerController
     /// ミニプレーヤー遷移の状態。進行度そのものは購読しない
@@ -2711,13 +2725,29 @@ struct PlayerView: View {
     /// インターフェース自体が横向きか（全画面コントロールの
     /// セーフエリア回避に使う）
     var interfaceLandscape: Bool = false
+    /// 横全画面のライブチャット吹き出しを出すか。歯車と同じ
+    /// コントロール層に置くため、表示可否と開閉だけ外から渡す
+    /// （外側オーバーレイだと設定パネル・その他の動画欄を
+    /// 貫通して上に描画・タップできてしまう）
+    var showsFullscreenChatButton: Bool = false
+    var onFullscreenChatTap: (() -> Void)? = nil
+    /// 横全画面のライブチャット欄。設定パネルと同じ
+    /// プレーヤー内層に置く（動画ページ外側のオーバーレイだと
+    /// 設定パネルやその他の動画欄との前後関係がずれる）
+    var fullscreenChatPanel: FullscreenLiveChatPanel? = nil
+    /// 従来の右端位置を保つための画面右端からの余白
+    var fullscreenChatTrailingInset: CGFloat = 0
 
     init(controller: PlayerController,
          transition: PageTransitionState,
          fullscreenTransition: FullscreenTransitionState,
          onMinimize: ((Double) -> Void)? = nil,
          danmakuEnabled: Binding<Bool>? = nil,
-         interfaceLandscape: Bool = false) {
+         interfaceLandscape: Bool = false,
+         showsFullscreenChatButton: Bool = false,
+         onFullscreenChatTap: (() -> Void)? = nil,
+         fullscreenChatPanel: FullscreenLiveChatPanel? = nil,
+         fullscreenChatTrailingInset: CGFloat = 0) {
         _controller = ObservedObject(wrappedValue: controller)
         self.transition = transition
         _transitionFlags = ObservedObject(
@@ -2727,6 +2757,11 @@ struct PlayerView: View {
         self.onMinimize = onMinimize
         self.danmakuEnabled = danmakuEnabled
         self.interfaceLandscape = interfaceLandscape
+        self.showsFullscreenChatButton = showsFullscreenChatButton
+        self.onFullscreenChatTap = onFullscreenChatTap
+        self.fullscreenChatPanel = fullscreenChatPanel
+        self.fullscreenChatTrailingInset =
+            fullscreenChatTrailingInset
     }
 
     // 再生開始時はコントロールを出さない（公式方式。タップで表示）
@@ -3355,46 +3390,86 @@ struct PlayerView: View {
                 .transition(.opacity)
             }
 
+            // 横全画面のライブチャット欄。設定パネルと同じ
+            // プレーヤー内層に置き、幅・右端位置・背景は
+            // 動画ページ外側にあった時と揃える
+            if isFullscreenMode, let panel = fullscreenChatPanel {
+                HStack(spacing: 0) {
+                    Spacer()
+                    LiveChatView(
+                        initialContinuation:
+                            panel.initialContinuation,
+                        topContinuation: panel.topContinuation,
+                        allContinuation: panel.allContinuation,
+                        startsWithTop: panel.startsWithTop,
+                        initialSendParams:
+                            panel.initialSendParams,
+                        viewerCountText: panel.viewerCountText,
+                        isReplay: panel.isReplay,
+                        player: controller,
+                        onHide: panel.onHide,
+                        externalDraft: panel.externalDraft)
+                        .frame(width: panel.width)
+                        .frame(maxHeight: .infinity)
+                        .background(Color.black)
+                }
+                .padding(.trailing, fullscreenChatTrailingInset)
+                .ignoresSafeArea()
+                // HStackは画面全幅のため.move(edge:)だと移動量が
+                // 画面幅分になる。欄の幅＋右余白分だけずらし、
+                // 従来の右からスライドする見た目を保つ
+                .transition(.offset(
+                    x: panel.width + fullscreenChatTrailingInset)
+                    .combined(with: .opacity))
+            }
+
             // 横全画面の設定はシートではなく右側パネル
             // （横向きのまま表示される。公式の全画面設定に寄せた形。
             // インラインでは下のfullScreenCoverボトムパネルを使う）
+            // パネル外は透明のタップ層だけ置き、暗幕は敷かない。
+            // transitionは条件分岐で挿入されるビュー自体に付ける
+            // 必要があるため、タップ層とパネルは別々のifで置く
+            // （まとめたZStackの子に付けても拾われず、全体が
+            // 既定のフェードになっていた）
             if isFullscreenMode, showSettings {
-                // 暗幕はフェードのみ、パネルだけ右からスライド
-                // （一体でスライドさせると黒幕が画面を横切って見える）
-                ZStack {
-                    Color.black.opacity(0.35)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSettings = false
-                            }
-                        }
-                        .transition(.opacity)
-                    HStack(spacing: 0) {
-                        Spacer()
-                        PlayerSettingsSheet(controller: controller,
-                                            danmakuEnabled: $session.danmakuOn) {
-                            withAnimation(.easeInOut(duration: 0.25)) {
-                                showSettings = false
-                            }
-                        }
-                        .frame(width: 380)
-                        .frame(maxHeight: .infinity)
-                        // セーフエリア分だけ内容を内側へ寄せ、
-                        // 背景は上下・右の画面端まで伸ばす
-                        // （端が空いて見えないように）
-                        .padding(.trailing,
-                                 interfaceLandscape ? windowSafeInsets.right : 0)
-                        .padding(.top,
-                                 interfaceLandscape ? windowSafeInsets.top : 0)
-                        .padding(.bottom,
-                                 interfaceLandscape ? windowSafeInsets.bottom : 0)
-                        .background(YTColor.background)
-                    }
+                Color.clear
                     .ignoresSafeArea()
-                    .transition(.move(edge: .trailing))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showSettings = false
+                        }
+                    }
+            }
+            if isFullscreenMode, showSettings {
+                HStack(spacing: 0) {
+                    Spacer()
+                    PlayerSettingsSheet(controller: controller,
+                                        danmakuEnabled: $session.danmakuOn) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showSettings = false
+                        }
+                    }
+                    .frame(width: 380)
+                    .frame(maxHeight: .infinity)
+                    // セーフエリア分だけ内容を内側へ寄せ、
+                    // 背景は上下・右の画面端まで伸ばす
+                    // （端が空いて見えないように）
+                    .padding(.trailing,
+                             interfaceLandscape ? windowSafeInsets.right : 0)
+                    .padding(.top,
+                             interfaceLandscape ? windowSafeInsets.top : 0)
+                    .padding(.bottom,
+                             interfaceLandscape ? windowSafeInsets.bottom : 0)
+                    .background(YTColor.background)
                 }
+                .ignoresSafeArea()
+                // HStackは画面全幅のため.move(edge:)だと移動量が
+                // 画面幅分になり、パネルが見えるのは後半だけになる。
+                // パネル幅（380＋右セーフエリア）分だけずらす
+                .transition(.offset(
+                    x: 380 + (interfaceLandscape
+                              ? windowSafeInsets.right : 0)))
             }
 
         }
@@ -3604,23 +3679,22 @@ struct PlayerView: View {
                                  ? (isFullscreenMode ? 0.15 : 0.12)
                                  : 0.08)) {
             showControls = visible
-            session.fullscreenControlsVisible =
-                visible && isFullscreenMode
         }
         scheduleControlsHide()
     }
 
-    /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
+    /// ウィンドウのセーフエリア。回転で値が変わるため都度読む
+    /// （静的キャッシュだと初回アクセス時の縦向きの値＝上約59pt・
+    /// 左右0が固定され、横全画面の設定パネルがその分下へ下がり、
+    /// ダイナミックアイランド側の左右回避も効かなかった。
+    /// 横向きの左右反転でも左右が入れ替わる）
     private var windowSafeInsets: UIEdgeInsets {
-        Self.cachedSafeInsets
-    }
-
-    private static var cachedSafeInsets: UIEdgeInsets = {
         UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets ?? .zero
-    }()
+    }
 
+    /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
         // 縦ドラッグ中は自動非表示しない（配置変化で
@@ -3635,7 +3709,6 @@ struct PlayerView: View {
                   !verticalDragInProgress else { return }
             withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
-                session.fullscreenControlsVisible = false
             }
         }
     }
@@ -3940,7 +4013,11 @@ struct PlayerView: View {
                         .padding(.bottom, 20)
                     }
                     VStack {
-                        HStack(spacing: 4) {
+                        // 間隔2pt＋歯車枠内の円の余白4ptで、
+                        // 吹き出し円と歯車円の見た目の間隔は6pt。
+                        // 吹き出し44ptは歯車48ptに対して上下中央に
+                        // 収まり、上端10pt・中心32ptで従来通り
+                        HStack(spacing: 2) {
                             Button { session.exitFullscreen() } label: {
                                 Image(systemName: "chevron.down")
                                     .foregroundColor(.white)
@@ -3950,6 +4027,19 @@ struct PlayerView: View {
                                     .contentShape(Rectangle())
                             }
                             Spacer()
+                            if showsFullscreenChatButton {
+                                Button {
+                                    onFullscreenChatTap?()
+                                } label: {
+                                    Image(systemName: "text.bubble")
+                                        .foregroundColor(.white)
+                                        .font(.title3)
+                                        .frame(width: 44, height: 44)
+                                        .ytFrostedCircle()
+                                        .contentShape(Circle())
+                                }
+                                .accessibilityLabel(L("ライブチャット"))
+                            }
                             Button {
                                 withAnimation(.easeInOut(duration: 0.25)) {
                                     showSettings = true

@@ -12,6 +12,14 @@ private struct UnifiedPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject var fullscreenTransition: FullscreenTransitionState
     let geo: GeometryProxy
+    /// 横全画面のライブチャット吹き出しを出すか。吹き出し自体は
+    /// 歯車と同じプレーヤー内コントロール層に置くため、
+    /// 表示可否とタップ時の開閉だけを動画ページから渡す
+    var showsFullscreenChatButton = false
+    var onFullscreenChatTap: (() -> Void)? = nil
+    /// 横全画面のライブチャット欄。設定パネルと同じ
+    /// プレーヤー内層へ置くため、表示内容だけを渡す
+    var fullscreenChatPanel: FullscreenLiveChatPanel? = nil
 
     /// インライン／横全画面共通の単一プレーヤー。
     /// 同じPlayerView（＝同じAVPlayerLayer）を常駐させ、
@@ -29,6 +37,11 @@ private struct UnifiedPlayerView: View {
         let fullSize = window?.bounds.size ?? geo.size
         let windowTopInset = window?.safeAreaInsets.top ?? 0
         let origin = geo.frame(in: .global).origin
+        // チャット欄の右端は従来の動画ページ側オーバーレイと
+        // 同じ位置に保つ。プレーヤー内層は画面端基準のため、
+        // geo右端から画面右端までの分を余白として渡す
+        let fullscreenChatTrailingInset = max(
+            0, fullSize.width - (origin.x + geo.size.width))
 
         // インライン配置（セーフエリア下の16:9）
         var frameWidth = geo.size.width
@@ -99,7 +112,12 @@ private struct UnifiedPlayerView: View {
                 fullscreenTransition: session.fullscreenTransition,
                 onMinimize: { session.minimize(initialVelocity: $0) },
                 danmakuEnabled: $session.danmakuOn,
-                interfaceLandscape: fullSize.width > fullSize.height
+                interfaceLandscape: fullSize.width > fullSize.height,
+                showsFullscreenChatButton: showsFullscreenChatButton,
+                onFullscreenChatTap: onFullscreenChatTap,
+                fullscreenChatPanel: fullscreenChatPanel,
+                fullscreenChatTrailingInset:
+                    fullscreenChatTrailingInset
             )
             .frame(width: frameWidth, height: frameHeight)
             .offset(x: frameX, y: frameY)
@@ -244,6 +262,31 @@ struct VideoView: View {
 
     private let api = InnerTubeData()
     private var current: VideoItem { detail ?? video }
+
+    /// 横全画面チャット欄の表示内容。欄自体は設定パネルと
+    /// 同じプレーヤー内層で描くため、ここでは条件と値だけを
+    /// まとめる（幅・開閉・下書きは従来通り）
+    private func fullscreenChatPanel(
+        width: CGFloat
+    ) -> FullscreenLiveChatPanel? {
+        guard session.isFullscreen, fullscreenChatOpen,
+              let liveChatContinuation else { return nil }
+        return FullscreenLiveChatPanel(
+            initialContinuation: liveChatContinuation,
+            topContinuation: liveChatTopContinuation,
+            allContinuation: liveChatAllContinuation,
+            startsWithTop: liveChatStartsWithTop,
+            initialSendParams: liveChatSendParams,
+            viewerCountText: current.viewCountText,
+            isReplay: liveChatIsReplay,
+            width: width,
+            onHide: {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    fullscreenChatOpen = false
+                }
+            },
+            externalDraft: session.chatDraftBox.binding)
+    }
 
     init(video: VideoItem, path: Binding<[Route]>) {
         self.video = video
@@ -441,66 +484,19 @@ struct VideoView: View {
             .overlay(alignment: .top) {
                 UnifiedPlayerView(
                     fullscreenTransition: session.fullscreenTransition,
-                    geo: geo)
-            }
-            // 横全画面のライブチャット（公式同様、右上のチャット
-            // アイコンで右側パネルを開閉する）
-            .overlay(alignment: .trailing) {
-                if session.isFullscreen, fullscreenChatOpen,
-                   let liveChatContinuation {
-                    LiveChatView(
-                        initialContinuation: liveChatContinuation,
-                        topContinuation: liveChatTopContinuation,
-                        allContinuation: liveChatAllContinuation,
-                        startsWithTop: liveChatStartsWithTop,
-                        initialSendParams: liveChatSendParams,
-                        viewerCountText: current.viewCountText,
-                        isReplay: liveChatIsReplay,
-                        player: session.player,
-                        onHide: {
-                            withAnimation(
-                                .easeInOut(duration: 0.25)) {
-                                fullscreenChatOpen = false
-                            }
-                        },
-                        externalDraft: session.chatDraftBox.binding)
-                        .frame(width: min(340, geo.size.width * 0.42))
-                        .frame(maxHeight: .infinity)
-                        .background(Color.black)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if session.isFullscreen, !fullscreenChatOpen,
-                   liveChatContinuation != nil {
-                    Button {
+                    geo: geo,
+                    showsFullscreenChatButton:
+                        !fullscreenChatOpen
+                        && liveChatContinuation != nil,
+                    onFullscreenChatTap: {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             fullscreenChatOpen = true
                         }
-                    } label: {
-                        Image(systemName: "text.bubble")
-                            .foregroundColor(.white)
-                            .font(.title3)
-                            .frame(width: 44, height: 44)
-                            .ytFrostedCircle()
-                            .contentShape(Circle())
-                    }
-                    .accessibilityLabel(L("ライブチャット"))
-                    .opacity(session.fullscreenControlsVisible
-                             ? 1 : 0)
-                    .allowsHitTesting(
-                        session.fullscreenControlsVisible)
-                    .animation(.easeInOut(duration: 0.15),
-                               value: session
-                                   .fullscreenControlsVisible)
-                    // 歯車はセーフエリア無視の画面端基準のため、
-                    // こちらも無視して歯車の左6ptに置く
-                    // （歯車の円左端は右端から56pt）
-                    .padding(.trailing, 62)
-                    .padding(.top, 10)
-                    .ignoresSafeArea(.container,
-                                     edges: [.top, .trailing])
-                }
+                    },
+                    // 横全画面のライブチャット欄も、吹き出しと
+                    // 同じく設定パネルと同じプレーヤー内層で描く
+                    fullscreenChatPanel: fullscreenChatPanel(
+                        width: min(340, geo.size.width * 0.42)))
             }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内。
