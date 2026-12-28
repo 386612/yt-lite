@@ -49,6 +49,99 @@ struct MusicWidgetState: Codable, Equatable {
     }
 }
 
+/// 配置を変えられるウィジェットの部品
+enum MusicWidgetPart: String, CaseIterable {
+    case artwork
+    case title
+    case artist
+    case controls
+}
+
+struct MusicWidgetConfig: Codable, Equatable {
+    var showArtwork = true
+    var showTitle = true
+    var showArtist = true
+    var showControls = true
+    var blurredBackground = true
+    /// 部品の配置。キーは「サイズ.部品」
+    /// （small／medium／large）、値は3列×5行の
+    /// 区切り枠の番号（行×3＋列、0〜14）。
+    /// 無い分はサイズごとの既定配置を使う
+    var placements: [String: Int] = [:]
+
+    init() {}
+
+    // 保存済みの旧形式（placements無し）も読めるよう、
+    // 欠けたキーは既定値で補う
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        showArtwork = try container.decodeIfPresent(
+            Bool.self, forKey: .showArtwork) ?? true
+        showTitle = try container.decodeIfPresent(
+            Bool.self, forKey: .showTitle) ?? true
+        showArtist = try container.decodeIfPresent(
+            Bool.self, forKey: .showArtist) ?? true
+        showControls = try container.decodeIfPresent(
+            Bool.self, forKey: .showControls) ?? true
+        blurredBackground = try container.decodeIfPresent(
+            Bool.self, forKey: .blurredBackground) ?? true
+        placements = try container.decodeIfPresent(
+            [String: Int].self, forKey: .placements) ?? [:]
+    }
+
+    static let gridColumns = 3
+    static let gridRows = 5
+
+    /// サイズごとの既定配置（従来の見た目に寄せた枠）
+    static func defaultPlacement(
+        part: MusicWidgetPart, sizeKey: String) -> Int {
+        switch (sizeKey, part) {
+        case ("small", .artwork): return 0
+        case ("small", .title): return 6
+        case ("small", .artist): return 9
+        case ("small", .controls): return 14
+        case ("large", .artwork): return 4
+        case ("large", .title): return 9
+        case ("large", .artist): return 12
+        case ("large", .controls): return 13
+        // medium（既定）
+        case (_, .artwork): return 6
+        case (_, .title): return 5
+        case (_, .artist): return 8
+        case (_, .controls): return 14
+        }
+    }
+
+    func placement(part: MusicWidgetPart,
+                   sizeKey: String) -> Int {
+        let value = placements["\(sizeKey).\(part.rawValue)"]
+            ?? Self.defaultPlacement(part: part,
+                                     sizeKey: sizeKey)
+        return min(max(value, 0),
+                   Self.gridColumns * Self.gridRows - 1)
+    }
+
+    /// 部品を指定の枠へ移す。移動先に別の部品が居たら
+    /// その部品と枠を入れ替える（重なりを作らない）
+    mutating func move(part: MusicWidgetPart,
+                       sizeKey: String, to cell: Int) {
+        let target = min(max(cell, 0),
+                         Self.gridColumns * Self.gridRows - 1)
+        let source = placement(part: part, sizeKey: sizeKey)
+        guard source != target else { return }
+        for other in MusicWidgetPart.allCases
+        where other != part {
+            if placement(part: other, sizeKey: sizeKey)
+                == target {
+                placements["\(sizeKey).\(other.rawValue)"]
+                    = source
+            }
+        }
+        placements["\(sizeKey).\(part.rawValue)"] = target
+    }
+}
+
 enum MusicWidgetStore {
     /// entitlementsに宣言するApp Group ID
     static let declaredGroupID = "group.com.386612.ytlite"
@@ -387,6 +480,23 @@ enum MusicWidgetStore {
     static var containerURL: URL? {
         FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: groupID)
+    }
+
+    static func loadConfig(slot: Int) -> MusicWidgetConfig {
+        guard let data = defaults?.data(
+            forKey: "ytlite.musicWidgetConfig\(slot)"),
+              let config = try? JSONDecoder().decode(
+                MusicWidgetConfig.self, from: data)
+        else { return MusicWidgetConfig() }
+        return config
+    }
+
+    static func saveConfig(_ config: MusicWidgetConfig,
+                           slot: Int) {
+        guard let data = try? JSONEncoder().encode(config)
+        else { return }
+        defaults?.set(
+            data, forKey: "ytlite.musicWidgetConfig\(slot)")
     }
 
     static func load() -> MusicWidgetState? {

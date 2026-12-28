@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import WidgetKit
 
 /// 設定の説明文。常時出さずⓘからシートで出す
 private struct SettingsInfo: Identifiable {
@@ -2551,6 +2552,209 @@ private struct OfficialTabBarValueRow: View {
     }
 }
 
+
+/// ウィジェット部品の配置編集。3列×5行の区切り枠へ
+/// チップをドラッグして移す（完全自由配置ではなく
+/// 枠へ吸着する離散配置）。サイズごとに別配置で、
+/// 移動先に部品が居たら入れ替わる
+private struct WidgetLayoutEditor: View {
+    @Binding var config: MusicWidgetConfig
+    @State private var sizeKey = "medium"
+    @State private var dragging: MusicWidgetPart?
+    @State private var dragTranslation = CGSize.zero
+
+    private var aspect: CGFloat {
+        switch sizeKey {
+        case "small": return 1
+        case "large": return 0.93
+        default: return 2.12
+        }
+    }
+
+    private func label(_ part: MusicWidgetPart) -> String {
+        switch part {
+        case .artwork: return L("アートワーク")
+        case .title: return L("曲名")
+        case .artist: return L("アーティスト")
+        case .controls: return L("操作ボタン")
+        }
+    }
+
+    private func isVisible(_ part: MusicWidgetPart) -> Bool {
+        switch part {
+        case .artwork: return config.showArtwork
+        case .title: return config.showTitle
+        case .artist: return config.showArtist
+        case .controls: return config.showControls
+        }
+    }
+
+    private func cellCenter(_ cell: Int,
+                            size: CGSize) -> CGPoint {
+        let column = cell % MusicWidgetConfig.gridColumns
+        let row = cell / MusicWidgetConfig.gridColumns
+        return CGPoint(
+            x: size.width * (CGFloat(column) + 0.5)
+                / CGFloat(MusicWidgetConfig.gridColumns),
+            y: size.height * (CGFloat(row) + 0.5)
+                / CGFloat(MusicWidgetConfig.gridRows))
+    }
+
+    private func targetCell(part: MusicWidgetPart,
+                            size: CGSize) -> Int {
+        let center = cellCenter(
+            config.placement(part: part, sizeKey: sizeKey),
+            size: size)
+        let x = center.x + dragTranslation.width
+        let y = center.y + dragTranslation.height
+        let column = min(
+            max(Int(x / size.width
+                    * CGFloat(MusicWidgetConfig.gridColumns)),
+                0),
+            MusicWidgetConfig.gridColumns - 1)
+        let row = min(
+            max(Int(y / size.height
+                    * CGFloat(MusicWidgetConfig.gridRows)),
+                0),
+            MusicWidgetConfig.gridRows - 1)
+        return row * MusicWidgetConfig.gridColumns + column
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker(L("サイズ"), selection: $sizeKey) {
+                Text(verbatim: L("小")).tag("small")
+                Text(verbatim: L("中")).tag("medium")
+                Text(verbatim: L("大")).tag("large")
+            }
+            .pickerStyle(.segmented)
+            GeometryReader { geo in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16,
+                                     style: .continuous)
+                        .fill(YTColor.placeholder)
+                    gridLines(size: geo.size)
+                    if let dragging {
+                        let cell = targetCell(
+                            part: dragging, size: geo.size)
+                        RoundedRectangle(cornerRadius: 8,
+                                         style: .continuous)
+                            .fill(YTColor.blue.opacity(0.25))
+                            .frame(
+                                width: geo.size.width
+                                    / CGFloat(
+                                        MusicWidgetConfig
+                                            .gridColumns) - 4,
+                                height: geo.size.height
+                                    / CGFloat(
+                                        MusicWidgetConfig
+                                            .gridRows) - 4)
+                            .position(cellCenter(
+                                cell, size: geo.size))
+                    }
+                    ForEach(MusicWidgetPart.allCases,
+                            id: \.rawValue) { part in
+                        chip(part, size: geo.size)
+                    }
+                }
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 16, style: .continuous))
+            }
+            .aspectRatio(aspect, contentMode: .fit)
+            HStack {
+                Text(verbatim: L(
+                    "部品をドラッグして枠へ移動"))
+                    .font(.caption)
+                    .foregroundColor(YTColor.secondaryText)
+                Spacer()
+                Button(L("配置を戻す")) {
+                    var updated = config
+                    for part in MusicWidgetPart.allCases {
+                        updated.placements.removeValue(
+                            forKey: "\(sizeKey).\(part.rawValue)")
+                    }
+                    config = updated
+                }
+                .font(.caption)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func gridLines(size: CGSize) -> some View {
+        ZStack {
+            ForEach(1..<MusicWidgetConfig.gridColumns,
+                    id: \.self) { column in
+                Rectangle()
+                    .fill(YTColor.primaryText.opacity(0.15))
+                    .frame(width: 1, height: size.height)
+                    .position(
+                        x: size.width * CGFloat(column)
+                            / CGFloat(
+                                MusicWidgetConfig.gridColumns),
+                        y: size.height / 2)
+            }
+            ForEach(1..<MusicWidgetConfig.gridRows,
+                    id: \.self) { row in
+                Rectangle()
+                    .fill(YTColor.primaryText.opacity(0.15))
+                    .frame(width: size.width, height: 1)
+                    .position(
+                        x: size.width / 2,
+                        y: size.height * CGFloat(row)
+                            / CGFloat(
+                                MusicWidgetConfig.gridRows))
+            }
+        }
+    }
+
+    private func chip(_ part: MusicWidgetPart,
+                      size: CGSize) -> some View {
+        let center = cellCenter(
+            config.placement(part: part, sizeKey: sizeKey),
+            size: size)
+        let isDragging = dragging == part
+        return Text(verbatim: label(part))
+            .font(.caption2.weight(.semibold))
+            .foregroundColor(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                Capsule().fill(
+                    isDragging
+                        ? YTColor.blue
+                        : YTColor.primaryText.opacity(0.55)))
+            .opacity(isVisible(part) ? 1 : 0.35)
+            .position(
+                x: center.x + (isDragging
+                    ? dragTranslation.width : 0),
+                y: center.y + (isDragging
+                    ? dragTranslation.height : 0))
+            .zIndex(isDragging ? 1 : 0)
+            // Formのスクロールよりドラッグを優先する
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { value in
+                        dragging = part
+                        dragTranslation = value.translation
+                    }
+                    .onEnded { _ in
+                        let cell = targetCell(
+                            part: part, size: size)
+                        withAnimation(
+                            .easeInOut(duration: 0.2)) {
+                            var updated = config
+                            updated.move(
+                                part: part, sizeKey: sizeKey,
+                                to: cell)
+                            config = updated
+                            dragging = nil
+                            dragTranslation = .zero
+                        }
+                    })
+    }
+}
+
 // MARK: - 設定シート（カテゴリ分け、公式設定画面寄せのコンパクトな行）
 
 struct SettingsSheetView: View {
@@ -2564,6 +2768,10 @@ struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var offlineMode = Settings.offlineModeEnabled
+    @State private var widgetConfig1 =
+        MusicWidgetStore.loadConfig(slot: 1)
+    @State private var widgetConfig2 =
+        MusicWidgetStore.loadConfig(slot: 2)
     @State private var oauthLoggedIn = OAuth.isLoggedIn
     @State private var accountInfo: AccountInfo?
     @State private var deviceCode: OAuth.DeviceCode?
@@ -2845,6 +3053,7 @@ struct SettingsSheetView: View {
                     NavigationLink(L("表示")) { displayPage }
                     NavigationLink(L("ショート")) { shortsPage }
                     NavigationLink(L("音楽")) { musicPage }
+                    NavigationLink(L("ウィジェット")) { widgetPage }
                     NavigationLink(L("その他")) { otherPage }
                 }
                 Section {
@@ -2970,6 +3179,44 @@ struct SettingsSheetView: View {
         .navigationTitle(LK("音楽"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+    }
+
+
+    private var widgetPage: some View {
+        Form {
+            widgetSection(slot: 1, config: $widgetConfig1)
+            widgetSection(slot: 2, config: $widgetConfig2)
+        }
+        .scrollContentBackground(.hidden)
+        .listRowBackground(YTColor.surface)
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(LK("ウィジェット"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background, for: .navigationBar)
+        .onChange(of: widgetConfig1) { _, value in
+            MusicWidgetStore.saveConfig(value, slot: 1)
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        .onChange(of: widgetConfig2) { _, value in
+            MusicWidgetStore.saveConfig(value, slot: 2)
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    private func widgetSection(
+        slot: Int,
+        config: Binding<MusicWidgetConfig>
+    ) -> some View {
+        Section(L("ウィジェット") + " \(slot)") {
+            Toggle(L("アートワーク"), isOn: config.showArtwork)
+            Toggle(L("曲名"), isOn: config.showTitle)
+            Toggle(L("アーティスト"), isOn: config.showArtist)
+            Toggle(L("操作ボタン"), isOn: config.showControls)
+            Toggle(L("ぼかし背景"),
+                   isOn: config.blurredBackground)
+            WidgetLayoutEditor(config: config)
+        }
     }
 
     private var otherPage: some View {

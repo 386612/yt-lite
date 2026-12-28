@@ -15,9 +15,11 @@ struct MusicWidgetEntry: TimelineEntry {
     let date: Date
     let state: MusicWidgetState
     let artwork: UIImage?
+    var config = MusicWidgetConfig()
 }
 
 struct MusicWidgetProvider: TimelineProvider {
+    var slot = 1
     func placeholder(in context: Context) -> MusicWidgetEntry {
         MusicWidgetEntry(
             date: Date(),
@@ -64,7 +66,8 @@ struct MusicWidgetProvider: TimelineProvider {
             }
         }
         return MusicWidgetEntry(date: Date(), state: state,
-                                artwork: artwork)
+                                artwork: artwork,
+                                config: MusicWidgetStore.loadConfig(slot: slot))
     }
 }
 
@@ -73,6 +76,7 @@ struct MusicWidgetView: View {
     let entry: MusicWidgetEntry
 
     private var state: MusicWidgetState { entry.state }
+    private var config: MusicWidgetConfig { entry.config }
 
     var body: some View {
         content
@@ -113,7 +117,7 @@ struct MusicWidgetView: View {
                     || family == .accessoryInline
                     || family == .accessoryRectangular {
                     Color.clear
-                } else if let artwork = entry.artwork {
+                } else if config.blurredBackground, let artwork = entry.artwork {
                     Image(uiImage: artwork)
                         .resizable()
                         .scaledToFill()
@@ -139,55 +143,207 @@ struct MusicWidgetView: View {
     // MARK: サイズ別
 
     private var smallView: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            artworkView(size: 44, corner: 8)
-            titleText(size: 14)
-            artistText(size: 12)
-            Spacer(minLength: 0)
-            HStack {
-                Spacer()
-                toggleButton(size: 30)
-            }
-        }
-        .foregroundStyle(.white)
+        gridView(sizeKey: "small", artworkSize: 44,
+                 artworkCorner: 8, titleSize: 14,
+                 artistSize: 12, controlSize: 30,
+                 transport: false, showProgress: false)
     }
 
     private var mediumView: some View {
-        HStack(spacing: 14) {
-            artworkView(size: 104, corner: 12)
-            VStack(alignment: .leading, spacing: 4) {
-                titleText(size: 16)
-                artistText(size: 13)
-                Spacer(minLength: 0)
-                transportButtons(size: 28)
+        gridView(sizeKey: "medium", artworkSize: 104,
+                 artworkCorner: 12, titleSize: 16,
+                 artistSize: 13, controlSize: 28,
+                 transport: true, showProgress: false)
+    }
+
+    private var largeView: some View {
+        gridView(sizeKey: "large", artworkSize: 168,
+                 artworkCorner: 16, titleSize: 19,
+                 artistSize: 15, controlSize: 34,
+                 transport: true, showProgress: true)
+    }
+
+    /// 部品を設定の区切り枠（3列×5行）へ置く。
+    /// 枠の中心を基準に、部品がはみ出さない範囲へ寄せる
+    private func gridView(sizeKey: String,
+                          artworkSize: CGFloat,
+                          artworkCorner: CGFloat,
+                          titleSize: CGFloat,
+                          artistSize: CGFloat,
+                          controlSize: CGFloat,
+                          transport: Bool,
+                          showProgress: Bool) -> some View {
+        GeometryReader { geo in
+            ZStack {
+                if showProgress {
+                    progressView
+                        .frame(width: max(0, geo.size.width - 8))
+                        .position(x: geo.size.width / 2,
+                                  y: geo.size.height * 0.78)
+                }
+                ForEach(MusicWidgetPart.allCases,
+                        id: \.rawValue) { part in
+                    if isVisible(part) {
+                        partView(part, sizeKey: sizeKey,
+                                 artworkSize: artworkSize,
+                                 artworkCorner: artworkCorner,
+                                 titleSize: titleSize,
+                                 artistSize: artistSize,
+                                 controlSize: controlSize,
+                                 transport: transport,
+                                 width: geo.size.width)
+                            .position(
+                                anchor(part: part,
+                                       sizeKey: sizeKey,
+                                       geoSize: geo.size,
+                                       artworkSize: artworkSize,
+                                       titleSize: titleSize,
+                                       artistSize: artistSize,
+                                       controlSize: controlSize,
+                                       transport: transport))
+                    }
+                }
             }
-            Spacer(minLength: 0)
+            .frame(width: geo.size.width,
+                   height: geo.size.height)
         }
         .foregroundStyle(.white)
     }
 
-    private var largeView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            artworkView(size: 168, corner: 16)
-                .frame(maxWidth: .infinity)
-            titleText(size: 19)
-            artistText(size: 15)
-            progressView
-            transportButtons(size: 34)
-                .frame(maxWidth: .infinity)
+    private func isVisible(_ part: MusicWidgetPart) -> Bool {
+        switch part {
+        case .artwork: return config.showArtwork
+        case .title: return config.showTitle
+        case .artist: return config.showArtist
+        case .controls: return config.showControls
         }
-        .foregroundStyle(.white)
+    }
+
+    @ViewBuilder
+    private func partView(_ part: MusicWidgetPart,
+                          sizeKey: String,
+                          artworkSize: CGFloat,
+                          artworkCorner: CGFloat,
+                          titleSize: CGFloat,
+                          artistSize: CGFloat,
+                          controlSize: CGFloat,
+                          transport: Bool,
+                          width: CGFloat) -> some View {
+        switch part {
+        case .artwork:
+            artworkView(size: artworkSize,
+                        corner: artworkCorner)
+        case .title:
+            titleText(size: titleSize)
+                .frame(width: textWidth(sizeKey: sizeKey,
+                                        width: width),
+                       alignment: .leading)
+        case .artist:
+            artistText(size: artistSize)
+                .frame(width: textWidth(sizeKey: sizeKey,
+                                        width: width),
+                       alignment: .leading)
+        case .controls:
+            if transport {
+                transportButtons(size: controlSize)
+            } else {
+                toggleButton(size: controlSize)
+            }
+        }
+    }
+
+    private func textWidth(sizeKey: String,
+                           width: CGFloat) -> CGFloat {
+        switch sizeKey {
+        case "small": return width * 0.78
+        case "large": return min(width * 0.78, 240)
+        default: return width * 0.58
+        }
+    }
+
+    /// 部品の概算サイズ。枠中心への配置で
+    /// はみ出しを抑えるために使う
+    private func partSize(_ part: MusicWidgetPart,
+                          sizeKey: String,
+                          geoSize: CGSize,
+                          artworkSize: CGFloat,
+                          titleSize: CGFloat,
+                          artistSize: CGFloat,
+                          controlSize: CGFloat,
+                          transport: Bool) -> CGSize {
+        switch part {
+        case .artwork:
+            return CGSize(width: artworkSize,
+                          height: artworkSize)
+        case .title:
+            return CGSize(
+                width: textWidth(sizeKey: sizeKey,
+                                 width: geoSize.width),
+                height: titleSize * 2.6)
+        case .artist:
+            return CGSize(
+                width: textWidth(sizeKey: sizeKey,
+                                 width: geoSize.width),
+                height: artistSize * 1.5)
+        case .controls:
+            return CGSize(
+                width: transport ? controlSize * 3.8
+                    : controlSize,
+                height: controlSize)
+        }
+    }
+
+    private func anchor(part: MusicWidgetPart,
+                        sizeKey: String,
+                        geoSize: CGSize,
+                        artworkSize: CGFloat,
+                        titleSize: CGFloat,
+                        artistSize: CGFloat,
+                        controlSize: CGFloat,
+                        transport: Bool) -> CGPoint {
+        let cell = config.placement(part: part,
+                                    sizeKey: sizeKey)
+        let column = cell % MusicWidgetConfig.gridColumns
+        let row = cell / MusicWidgetConfig.gridColumns
+        let size = partSize(part, sizeKey: sizeKey,
+                            geoSize: geoSize,
+                            artworkSize: artworkSize,
+                            titleSize: titleSize,
+                            artistSize: artistSize,
+                            controlSize: controlSize,
+                            transport: transport)
+        var x = geoSize.width
+            * (CGFloat(column) + 0.5)
+            / CGFloat(MusicWidgetConfig.gridColumns)
+        var y = geoSize.height
+            * (CGFloat(row) + 0.5)
+            / CGFloat(MusicWidgetConfig.gridRows)
+        if size.width < geoSize.width {
+            x = min(max(x, size.width / 2),
+                    geoSize.width - size.width / 2)
+        } else {
+            x = geoSize.width / 2
+        }
+        if size.height < geoSize.height {
+            y = min(max(y, size.height / 2),
+                    geoSize.height - size.height / 2)
+        } else {
+            y = geoSize.height / 2
+        }
+        return CGPoint(x: x, y: y)
     }
 
     private var rectangularView: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                titleText(size: 14)
-                artistText(size: 12)
+                if config.showTitle { titleText(size: 14) }
+                if config.showArtist { artistText(size: 12) }
             }
             Spacer(minLength: 0)
-            toggleButton(size: 24)
-            nextButton(size: 20)
+            if config.showControls {
+                toggleButton(size: 24)
+                nextButton(size: 20)
+            }
         }
     }
 
@@ -313,15 +469,18 @@ struct MusicWidgetView: View {
 }
 
 struct MusicWidget: Widget {
-    let kind = "YTLiteMusicWidget"
+    var slot = 1
+    var kind: String {
+        slot == 1 ? "YTLiteMusicWidget" : "YTLiteMusicWidget2"
+    }
 
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind,
-                            provider: MusicWidgetProvider()) {
+                            provider: MusicWidgetProvider(slot: slot)) {
             entry in
             MusicWidgetView(entry: entry)
         }
-        .configurationDisplayName("Music")
+        .configurationDisplayName(slot == 1 ? "Music 1" : "Music 2")
         .description("再生中の曲を表示し、再生／一時停止・前後の曲へ操作できます。")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
@@ -334,6 +493,7 @@ struct MusicWidget: Widget {
 @main
 struct YTLiteWidgetBundle: WidgetBundle {
     var body: some Widget {
-        MusicWidget()
+        MusicWidget(slot: 1)
+        MusicWidget(slot: 2)
     }
 }
