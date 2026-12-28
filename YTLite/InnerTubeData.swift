@@ -4384,8 +4384,9 @@ enum ITParse {
         for index in items.indices
         where items[index].hasAttachmentWithoutURL {
             let entry = payloads.first {
-                string(dict($0.payload["properties"])?
-                    ["commentId"]) == items[index].id
+                let properties = dict($0.payload["properties"])
+                return string(properties?["commentId"])
+                    == items[index].id
             }
             if let entry,
                let attachment = commentAttachment(
