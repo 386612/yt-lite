@@ -21,6 +21,19 @@ YTLite 本体のソースコードは MIT License（[LICENSE](LICENSE)）です�
   表示（BY）・非営利（NC）・継承（SA）条件に従ってください。
 - アプリ内でも設定画面（DeArrow・SponsorBlock）に同旨を表示しています。
 
+## Return YouTube Dislike
+
+- プロジェクト: [Return YouTube Dislike](https://returnyoutubedislike.com/)
+  （API: <https://returnyoutubedislikeapi.com/>）
+- 用途: 動画ページの低評価ボタンへの低評価数の表示
+  （設定→表示でオン／オフ可能）。
+- 数は Return YouTube Dislike の推定値で、YouTube 公式の
+  実数ではありません。動画を開いた時に動画IDを送って取得し、
+  取得できない時は数なしで表示します。
+- データの権利は Return YouTube Dislike とその貢献者に帰属します。
+- アプリ内でも設定画面（DeArrow・SponsorBlock・低評価数）に
+  同旨を表示しています。
+
 ## 歌詞提供元（同期・プレーン）
 
 - 用途: YouTube Music 再生画面での歌詞（同期・文字追従表示）の取得。

@@ -2345,6 +2345,12 @@ private struct MusicViewContent: View {
                         myPlaylistsShelf(
                             visiblePlaylists: visiblePlaylists)
                     }
+                    // オフライン時は未キャッシュ曲が再生
+                    // できないため、折りたたみ棚も隠す
+                    // （自分のプレイリスト棚は残す）。
+                    // 棚データは保持するので、オンライン
+                    // 復帰で通信なしに再表示される
+                    if !musicCache.isOffline {
                     ForEach(Array(shelves.enumerated()),
                             id: \.offset) { index, shelf in
                         // 自分のプレイリスト（上）とクイック
@@ -2369,9 +2375,11 @@ private struct MusicViewContent: View {
                                     quickPickItemsByShelf[index])
                         }
                     }
-                    // 棚が取れていない時（オフライン等）は
+                    }
+                    // 棚が取れていない時やオフライン時は
                     // 検索が要る追加棚を出さない
-                    if !shelves.isEmpty {
+                    if !shelves.isEmpty,
+                       !musicCache.isOffline {
                         ForEach(extraShelfSpecs) { spec in
                             extraShelfSection(spec)
                         }
@@ -4139,7 +4147,25 @@ private struct MusicViewContent: View {
         // 一覧ではなく今のキャッシュ内容をそのまま出す
         // （曲行「…」で削除したら一覧からも消える）
         let isCachedList = list.id == Self.cachedPlaylistID
-        let tracks = isCachedList ? cachedTracks : openedTracks
+        // オンラインで開いた詳細の途中でオフラインに
+        // なっても未キャッシュ曲が残らないよう、表示側
+        // だけキャッシュ済みに絞る。openedTracks自体は
+        // 保持するので、オンライン復帰で通信なしに
+        // 全曲表示へ戻る。開き直し時の応答キャッシュ
+        // 命中（全曲返る）もここで吸収できる
+        let tracks = isCachedList
+            ? cachedTracks
+            : musicCache.isOffline
+                ? openedTracks.filter {
+                    $0.videoID.map { musicCache.isCached($0) }
+                        ?? false
+                }
+                : openedTracks
+        // オフライン中はサーバー由来の副題（全曲数）と
+        // 絞り込み後の表示曲数が食い違うため、副題は
+        // 表示曲数に差し替える
+        let showsOfflineCount = !isCachedList
+            && musicCache.isOffline
         // オフライン詳細はbrowseIDを持たないため、
         // 再生元判定には自動プレイリストのIDを使う
         let listSourceBrowseID = isCachedList
@@ -4172,8 +4198,9 @@ private struct MusicViewContent: View {
                         .font(.headline)
                         .foregroundColor(.white)
                         .lineLimit(3)
-                    if isCachedList || !list.subtitle.isEmpty {
-                        Text(isCachedList
+                    if isCachedList || showsOfflineCount
+                        || !list.subtitle.isEmpty {
+                        Text(isCachedList || showsOfflineCount
                              ? Lf("%@曲", "\(tracks.count)") : list.subtitle)
                             .font(.caption).foregroundColor(.gray)
                             .lineLimit(2)
@@ -4229,7 +4256,9 @@ private struct MusicViewContent: View {
                 Spacer()
             } else if tracks.isEmpty {
                 Spacer()
-                Text(isCachedList
+                // オフラインで0曲なのは取得失敗ではなく
+                // キャッシュ済みが無いためなので、文面を分ける
+                Text(isCachedList || showsOfflineCount
                      ? L("キャッシュ済みの曲がありません")
                      : L("曲を取得できませんでした"))
                     .font(.footnote).foregroundColor(.gray)

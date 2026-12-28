@@ -13,7 +13,7 @@ SwiftUI 製、サードパーティ依存なし。バージョンは 0.4.\<CI �
 - 動画再生（画質・速度・字幕・チャプター、全画面、ミニプレーヤー、PiP、Now Playing）
 - コメント、ライブチャット／チャットリプレイ、弾幕
 - YouTube Music 専用 UI（音声のみ再生、同期歌詞、円形波形、曲キャッシュ）
-- ダウンロード（オフライン再生）、DeArrow、SponsorBlock
+- ダウンロード（オフライン再生）、DeArrow、SponsorBlock、低評価数表示
 - ログイン（デバイスコード）、テーマ・Liquid Glass 切替
 
 アップロード・ライブ配信・投稿作成・通知・プレイリスト作成は未対応。
@@ -30,6 +30,11 @@ SwiftUI 製、サードパーティ依存なし。バージョンは 0.4.\<CI �
 
 GitHub Actions で未署名 IPA をビルドし、固定リリース `ytlite-latest` に上書き公開する。
 LiveContainer／サイドロードで再署名して使う。
+
+Music ウィジェットを使う場合は、SideStore／AltStore のインストール時に
+**Keep App Extensions (Register App ID for Each Extension)** を選ぶこと。
+Use Main Profile や拡張の削除を選ぶと、App Group が共有されず
+ウィジェットに再生中の曲が表示されない（拡張分の App ID を追加で消費する）。
 
 ```sh
 brew install xcodegen

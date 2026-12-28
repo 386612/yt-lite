@@ -1246,15 +1246,19 @@ private struct MiniTransitionFadeModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if flags.isFadeTransition, !suppressed {
-            // Music側の進捗（0=ミニ 1=動画ページ）
-            let progress = 1.0 - Double(min(max(drag.value, 0), 1))
-            content.opacity(isMiniPlayer
-                ? 1 - smoothStep(progress / 0.6)
-                : smoothStep(progress / 0.9))
-        } else {
-            content.opacity(suppressed ? 0 : restingOpacity)
-        }
+        // 分岐でcontentの置き場所を変えると同一性が変わり
+        // 配下が破棄・再生成される（OFFドラッグ開始・終了で
+        // 動画ページ全体が作り直されていた）。単一チェーンで
+        // 不透明度の値だけを条件計算する
+        // Music側の進捗（0=ミニ 1=動画ページ）
+        let progress = 1.0 - Double(min(max(drag.value, 0), 1))
+        let fadeOpacity = isMiniPlayer
+            ? 1 - smoothStep(progress / 0.6)
+            : smoothStep(progress / 0.9)
+        let opacity = flags.isFadeTransition && !suppressed
+            ? fadeOpacity
+            : (suppressed ? 0 : restingOpacity)
+        content.opacity(opacity)
     }
 }
 

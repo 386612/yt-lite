@@ -106,6 +106,36 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 最小化でページが破棄されても、戻った時に復元する。
     /// 通知は不要（生成時に読むだけ）なので@Publishedにしない
     var pageUIState: VideoPageUIState?
+    /// コメント表示状態（スクロール位置・追加取得分・
+    /// チップ選択）と入力下書き。最小化で動画ページが
+    /// 破棄されても、同じ動画へ戻った時に復元する。
+    /// 通知は不要（保持箱は購読されない）ため
+    /// @Publishedにしない。動画が変わったら初期化する
+    let commentsRetained = CommentsRetainedState()
+    let commentDraftBox = InputDraftBox()
+    let commentReplyBox = ReplyTargetBox()
+    let chatDraftBox = InputDraftBox()
+    private var commentsRetainedVideoID: String?
+
+    /// 動画ページ表示時に呼ぶ。別動画なら前の動画の
+    /// コメント状態・下書きを持ち込まない
+    func prepareCommentsRetained(videoID: String) {
+        guard commentsRetainedVideoID != videoID else { return }
+        commentsRetainedVideoID = videoID
+        commentsRetained.reset()
+        commentDraftBox.text = ""
+        commentReplyBox.target = nil
+        chatDraftBox.text = ""
+    }
+
+    /// 再生終了時にコメント状態・下書きを捨てる
+    func clearCommentsRetained() {
+        commentsRetainedVideoID = nil
+        commentsRetained.reset()
+        commentDraftBox.text = ""
+        commentReplyBox.target = nil
+        chatDraftBox.text = ""
+    }
     /// 進行度・スナップ位置はtransition側が実体（購読範囲を絞るため）。
     /// ここはセッション内部の読み書き用の転送だけ
     var pageDragProgress: CGFloat {
@@ -1047,6 +1077,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         videoHistory = []
         videoHistoryIndex = -1
         embedVideoID = nil
+        clearCommentsRetained()
         miniBaseOffset = .zero
         pageDragProgress = 0
         miniClosing = false

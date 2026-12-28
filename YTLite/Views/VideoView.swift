@@ -185,12 +185,12 @@ struct VideoView: View {
     /// たびにページ全体が再評価されるため箱で持つ）
     @State private var pageScrollBox = ScrollOffsetBox()
     @State private var showCommentsSheet = false
-    /// コメント／ライブチャットの入力中テキスト保持
-    /// （パネルを閉じて開き直しても消えない。動画切替時は
-    /// VideoView自体が.id(video.id)で作り直される）
-    @State private var commentDraftBox = InputDraftBox()
-    @State private var commentReplyBox = ReplyTargetBox()
-    @State private var chatDraftBox = InputDraftBox()
+    /// スクロール位置の復元中か。復元が当たる前に
+    /// 生成直後のoffset=0を拾って保存済み位置を
+    /// 上書きしないためのガード
+    @State private var restoringPageScroll = false
+    // コメント表示状態・下書きはセッション側で保持する
+    // （最小化でVideoViewが破棄されても戻れるように）
 
     @State private var isSubscribed = false
     @State private var subscribeTouched = false
@@ -313,6 +313,9 @@ struct VideoView: View {
                 .onScrollGeometryChange(for: CGFloat.self) {
                     $0.contentOffset.y
                 } action: { _, offset in
+                    // 復元中は生成直後のoffset=0等で
+                    // 保存済み位置を上書きしない
+                    guard !restoringPageScroll else { return }
                     if abs(offset - pageScrollBox.offset) > 1 {
                         pageScrollBox.offset = offset
                         savePageUIState()
@@ -351,9 +354,11 @@ struct VideoView: View {
                                           }
                                       },
                                       externalDraft:
-                                          commentDraftBox.binding,
+                                          session.commentDraftBox.binding,
                                       externalReplyTarget:
-                                          commentReplyBox.binding)
+                                          session.commentReplyBox.binding,
+                                      externalRetained:
+                                          session.commentsRetained)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     // 最小化ドラッグに連動してコンテンツと同じくフェードする。
                     // 残したままだとミニプレーヤー遷移中もコメントが残り、
@@ -389,7 +394,7 @@ struct VideoView: View {
                                 showLiveChatSheet = false
                             }
                         },
-                        externalDraft: chatDraftBox.binding)
+                        externalDraft: session.chatDraftBox.binding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottom)
                     .modifier(PageTransitionFadeModifier(
@@ -458,7 +463,7 @@ struct VideoView: View {
                                 fullscreenChatOpen = false
                             }
                         },
-                        externalDraft: chatDraftBox.binding)
+                        externalDraft: session.chatDraftBox.binding)
                         .frame(width: min(340, geo.size.width * 0.42))
                         .frame(maxHeight: .infinity)
                         .background(Color.black)
@@ -507,6 +512,9 @@ struct VideoView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
         .onAppear {
+            // 別動画ならコメント状態・下書きを初期化する
+            // （パネル復元より前に行う）
+            session.prepareCommentsRetained(videoID: video.id)
             // 概要欄・パネル開閉・スクロール位置を復元する
             // （最小化でページが破棄されても状態を保つ）
             if let ui = session.pageUIState,
@@ -525,10 +533,17 @@ struct VideoView: View {
                 pageScrollBox.offset = ui.scrollOffset
                 if ui.scrollOffset > 0 {
                     // 内容が並んだ後に当てる（生成直後は
-                    // 高さが足りず先頭へ丸められるため）
+                    // 高さが足りず先頭へ丸められるため）。
+                    // 下部コンテンツの透明期間（拡大後半まで）
+                    // を過ぎてからもう一度当て直す
                     let target = ui.scrollOffset
+                    restoringPageScroll = true
                     Task { @MainActor in
                         pageScrollPosition.scrollTo(y: target)
+                        try? await Task.sleep(
+                            nanoseconds: 700_000_000)
+                        pageScrollPosition.scrollTo(y: target)
+                        restoringPageScroll = false
                     }
                 }
             }
@@ -1656,29 +1671,33 @@ private struct PageTransitionFadeModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if flags.isFadeTransition {
-            // フェード遷移（遷移アニメーションOFF）：位置は
-            // 動かさず、ページ全体のフェードに任せる
-            // （ここでも薄くすると二重にフェードする）
-            content
-                .opacity(Double(flags.openProgress))
-                .allowsHitTesting(!hitTestingOnlyAtRest
-                                  || drag.value == 0)
-        // 完全透明の間は描画自体を止める（遷移の重さ対策）。
-        // ミニからの拡大中は進行度が開始時点で0になるため、
-        // 後半まで復帰を遅らせるフラグでも止める
-        } else if drag.value >= 0.25
-            || flags.openProgress == 0
-            || flags.lowerContentDeferred {
-            Color.clear
-        } else {
+        // 完全透明の間もColor.clearへ差し替えない。差し替えると
+        // 配下が破棄・再生成され、スクロール位置・コメントの
+        // チップ選択・返信展開・ライブチャットの表示状態が
+        // 初期化されてしまう。透明化＋タッチ無効で残す。
+        // 条件分岐でcontentの置き場所を変えると同一性が変わって
+        // 同じく再生成されるため、単一のチェーンで値だけ変える
+        let hidden = flags.isFadeTransition
+            ? flags.openProgress == 0
+            : drag.value >= 0.25
+                || flags.openProgress == 0
+                || flags.lowerContentDeferred
+        // フェード遷移（遷移アニメーションOFF）：位置は
+        // 動かさず、ページ全体のフェードに任せる
+        // （ここでも薄くすると二重にフェードする）
+        let opacity = hidden ? 0.0
+            : flags.isFadeTransition
+                ? Double(flags.openProgress)
+                : (1.0 - min(drag.value * 4.0, 1.0))
+                    * Double(flags.openProgress)
         content
-            .opacity((1.0 - min(drag.value * 4.0, 1.0))
-                     * Double(flags.openProgress))
-            .offset(y: drag.value * 60)
-            .allowsHitTesting(!hitTestingOnlyAtRest
-                              || drag.value == 0)
-        }
+            .opacity(opacity)
+            .offset(y: flags.isFadeTransition
+                    ? 0 : drag.value * 60)
+            .allowsHitTesting(!hidden
+                              && (!hitTestingOnlyAtRest
+                                  || drag.value == 0))
+            .accessibilityHidden(hidden)
     }
 }
 
@@ -3452,19 +3471,23 @@ struct CommentRowView: View {
             }
             Spacer(minLength: 0)
         }
-        // 返信展開中は主コメントのアイコン下から
-        // 下端の^まで縦線で結び、返信の範囲を示す
-        // （次の主コメントの手前で終わる）。
+        // 返信がある主コメントは最初からアイコン下に
+        // 縦線を出し、展開中は下端の^まで結んで
+        // 返信の範囲を示す（次の主コメントの手前で
+        // 終わる）。^は展開時だけ。
         // 色は白半透明（明るいテーマでは黒半透明に
         // なるようprimaryText基準）
         .overlay(alignment: .topLeading) {
-            if showReplies, !isReply, !preview {
+            if !isReply, !preview,
+               showReplies
+                || (comment.repliesToken != nil
+                    && replyCountLabel != nil) {
                 Rectangle()
                     .fill(YTColor.primaryText.opacity(0.35))
                     .frame(width: 1)
                     .padding(.leading, 15.5)
                     .padding(.top, 36)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, showReplies ? 14 : 0)
             }
         }
         // 翻訳言語を変えたら古い訳の表示をやめる
@@ -3710,7 +3733,7 @@ private final class CommentPanelLayoutState: ObservableObject {
 }
 
 /// 入力中テキストの保持箱。コメント／チャットパネルは
-/// 閉じるとビューごと破棄されるため、下書きを動画ページ側の
+/// 閉じるとビューごと破棄されるため、下書きをセッション側の
 /// 購読されない保持物に置き、開き直しても消えないようにする
 /// （@Stateで持つと1文字ごとに動画ページ全体が再評価される）
 @MainActor
@@ -3719,7 +3742,7 @@ private final class ScrollOffsetBox {
     var offset: CGFloat = 0
 }
 
-private final class InputDraftBox {
+final class InputDraftBox {
     var text = ""
     var binding: Binding<String> {
         Binding(get: { self.text }, set: { self.text = $0 })
@@ -3729,7 +3752,7 @@ private final class InputDraftBox {
 /// 返信先の保持箱。下書きだけ戻って返信モードが外れると
 /// 通常コメントとして投稿されてしまうため、返信先も一緒に保つ
 @MainActor
-private final class ReplyTargetBox {
+final class ReplyTargetBox {
     var target: CommentItem?
     var binding: Binding<CommentItem?> {
         Binding(get: { self.target },
