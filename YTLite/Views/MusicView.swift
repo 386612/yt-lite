@@ -2140,6 +2140,16 @@ private struct MusicViewContent: View {
                     ? L(Settings.offlineModeEnabled
                         ? "オフラインモードです" : "オフラインです")
                     : L("検索"))
+            } else if musicCache.isOffline {
+                // 詳細画面では虫眼鏡を出さないが、オフライン表示
+                // だけは同じ位置に残す（検索ボタンにはしない）
+                Image(systemName: "wifi.slash")
+                    .font(.title3)
+                    .foregroundColor(.white)
+                    .accessibilityLabel(
+                        L(Settings.offlineModeEnabled
+                            ? "オフラインモードです"
+                            : "オフラインです"))
             }
             // 旧「YTLiteへ」の場所に歯車（設定）
             Button {
@@ -3475,8 +3485,13 @@ private struct MusicViewContent: View {
            shown(Self.cachedPlaylistID) {
             base.append(Self.cachedPlaylistID)
         }
-        if let likedShelf, !likedShelf.items.isEmpty,
-           shown(Self.likedPlaylistID) {
+        // オフライン起動等で棚が無い時は、ホームと同じく
+        // キャッシュ済みのいいね曲があれば行を出す
+        if shown(Self.likedPlaylistID),
+           !(likedShelf?.items.isEmpty ?? true)
+            || !cachedTracks(
+                forPlaylistBrowseID: Self.likedPlaylistID)
+                .isEmpty {
             base.append(Self.likedPlaylistID)
         }
         base += (ordered ?? orderedMyPlaylists).map { $0.id }
@@ -3824,7 +3839,13 @@ private struct MusicViewContent: View {
     /// キャッシュ保存有効／無効の指定もそのまま効く
     private func likedPlaylistRow(index: Int,
                                   count: Int) -> some View {
-        let items = likedShelf?.items ?? []
+        // 棚が無い時はキャッシュ済みのいいね曲で
+        // 件数・サムネイルを出す（ホームの代替と同じ）
+        let shelfItems = likedShelf?.items ?? []
+        let items = shelfItems.isEmpty
+            ? cachedTracks(
+                forPlaylistBrowseID: Self.likedPlaylistID)
+            : shelfItems
         return HStack(spacing: 12) {
             Button {
                 guard !isEditingPlaylists else { return }
@@ -5417,7 +5438,9 @@ private struct MusicViewContent: View {
             ?? manualLyricsProviders[track.id]?.shortName
             ?? (loading ? L("取得中…")
                 : lyricsFailedIDs.contains(track.id)
-                    ? L("歌詞なし") : L("取得中…"))
+                    ? L("歌詞なし")
+                    : musicCache.isOffline
+                        ? L("オフライン") : L("取得中…"))
         return Button {
             showLyricsProviderPicker = true
         } label: {
@@ -5919,6 +5942,15 @@ private struct MusicViewContent: View {
             }
             // 取得失敗のままなら再試行する（下へ落ちる）
         }
+        // オフラインでは切り替えず、取得も失敗記録もしない
+        // （選択・表示は今のまま。オンラインに戻ってから
+        // 選び直せば取れる）。シートは開いたままにする
+        if musicCache.isOffline {
+            showToast(L(Settings.offlineModeEnabled
+                        ? "オフラインモードです"
+                        : "オフラインです"))
+            return
+        }
         if let provider {
             manualLyricsProviders[track.id] = provider
         } else {
@@ -6005,6 +6037,20 @@ private struct MusicViewContent: View {
             VStack {
                 Spacer()
                 Text(verbatim: L("歌詞がありません"))
+                    .font(.footnote).foregroundColor(.gray)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity)
+        } else if musicCache.isOffline {
+            // オフラインでは取得しないため、スケルトンの
+            // ままにせずオフライン表示にする（コメントと
+            // 同じ文言）
+            VStack {
+                Spacer()
+                Text(verbatim: L(Settings.offlineModeEnabled
+                                 ? "オフラインモードです"
+                                 : "オフラインです"))
                     .font(.footnote).foregroundColor(.gray)
                 Spacer()
             }
@@ -6474,6 +6520,15 @@ private struct MusicViewContent: View {
     /// 1曲を外した場合は棚自体を消す（取得結果が空の時は
     /// 既存の棚を残す loadLibrary の仕様で消えないため）
     private func reflectLikeChange(track: VideoItem, liked: Bool) {
+        // オフライン代替用の所属記録も即座に合わせる。
+        // 取り消し分を残すと全件取得までオフラインの
+        // 「いいねした曲」に出続ける
+        if liked {
+            musicCache.addLikedMembership(trackID: track.id)
+        } else {
+            musicCache.removeLikedMembership(
+                trackID: track.id)
+        }
         // クイックピック除外用の「いいねした曲」分も合わせる
         var likedTrackIDs =
             ownPlaylistTrackIDs[MusicCacheStore.likedBrowseID] ?? []
@@ -6573,6 +6628,10 @@ private struct MusicViewContent: View {
                 ownPlaylistTrackIDs = [:]
             }
             if !libraryShelves.isEmpty { libraryShelves = [] }
+            // 所属記録も前アカウント分を残さない
+            // （オフラインのいいね／プレイリスト代替に
+            // 混ざるため）。曲ファイル自体は消さない
+            musicCache.clearPlaylistMemberships()
             state.library.lastLibraryLoadedAt = nil
         }
         UserDefaults.standard.set(
@@ -6758,6 +6817,17 @@ private struct MusicViewContent: View {
             storeLyrics(cached, id: id)
             return
         }
+        // オフラインでは取得せず、失敗としても覚えない
+        // （ディスクキャッシュ分は上で表示済み。戻った時に
+        // 開き直せば取れる）
+        guard !musicCache.isOffline else {
+            if state.lyricsState
+                .lyricsPickerPendingTrackID == id {
+                state.lyricsState
+                    .lyricsPickerPendingTrackID = nil
+            }
+            return
+        }
         let generation = (state.lyricsState.lyricsGenerations[id] ?? 0) + 1
         state.lyricsState.lyricsGenerations[id] = generation
         lyricsLoadingID = id
@@ -6797,6 +6867,18 @@ private struct MusicViewContent: View {
             // 提供元を続けて切り替えた等で古くなった取得は捨てる
             guard state.lyricsState.lyricsGenerations[id] == generation
             else { return }
+            // 取得中にオフラインになって失敗した分は、
+            // 提供元の失敗として覚えない（手動選択も戻さず、
+            // シートも開いたままにして選び直せるようにする）
+            if result == nil, musicCache.isOffline {
+                if state.lyricsState
+                    .lyricsPickerPendingTrackID == id {
+                    state.lyricsState
+                        .lyricsPickerPendingTrackID = nil
+                }
+                if lyricsLoadingID == id { lyricsLoadingID = nil }
+                return
+            }
             // 取得できなかった提供元を覚え、手動選択シートで
             // 押せなくする。自動取得では有効な提供元分を
             // 今回の結果で置き換える（設定OFFで手動失敗した
@@ -6885,14 +6967,19 @@ private struct MusicViewContent: View {
                 // 行わない（新しい取得が後から上書きする）
                 guard state.nav.openedListGeneration == generation,
                       openedList?.id == item.id else { return }
-                registerPlaylistTracks(browseID: browseID,
-                                       title: item.title,
-                                       tracks: tracks)
+                registerPlaylistTracks(
+                    browseID: browseID,
+                    title: item.title,
+                    tracks: tracks,
+                    // いいね全件取得時だけ所属を置き換え、
+                    // 外した曲・過去の混入を掃除する
+                    replace: likedComplete)
                 // 自分のプレイリスト／いいねした曲を開いた
                 // 時は、クイックピック除外用の曲IDも更新する
                 if browseID == MusicCacheStore.likedBrowseID {
                     recordOwnPlaylistTracks(
-                        playlistID: browseID, tracks: tracks)
+                        playlistID: browseID, tracks: tracks,
+                        replace: likedComplete)
                     let ids = Set(tracks.compactMap { $0.videoID })
                     if likedComplete {
                         // 全件取得できた時だけサーバー一覧で
@@ -6937,12 +7024,12 @@ private struct MusicViewContent: View {
     /// （クイックピックの除外用）。一覧取得は続きを
     /// 取っていないため、続きの分にある曲は除外できない
     private func recordOwnPlaylistTracks(
-        playlistID: String, tracks: [MusicItem]) {
-        // 取得失敗（空）で既存記録を消さない。
-        // 本当に空のプレイリストでも旧記録が残るが、
-        // クイックピック除外が少し多く効くだけで済む
+        playlistID: String, tracks: [MusicItem],
+        replace: Bool = false) {
+        // 取得失敗（空）で既存記録を消さない。全件取得
+        // （replace）で空なら本当に空なので消す
         let ids = tracks.compactMap { $0.videoID }
-        guard !ids.isEmpty else { return }
+        guard replace || !ids.isEmpty else { return }
         ownPlaylistTrackIDs[playlistID] = ids
         persistOwnPlaylistTrackIDs()
     }
@@ -6965,13 +7052,19 @@ private struct MusicViewContent: View {
     /// プレイリストではないため対象にしない
     private func registerPlaylistTracks(browseID: String,
                                         title: String,
-                                        tracks: [MusicItem]) {
+                                        tracks: [MusicItem],
+                                        replace: Bool = false) {
         guard browseID.hasPrefix("VL") || browseID.hasPrefix("PL")
                 || browseID.hasPrefix("OLAK")
                 || browseID == MusicCacheStore.likedBrowseID else { return }
         musicCache.registerPlaylist(
-            id: browseID, title: title,
-            trackIDs: tracks.compactMap { $0.videoID })
+            id: browseID,
+            // いいねの所属表示名は表示言語で変わらないよう
+            // 固定し、置き換え時の旧表示掃除と一致させる
+            title: browseID == MusicCacheStore.likedBrowseID
+                ? "いいねした曲" : title,
+            trackIDs: tracks.compactMap { $0.videoID },
+            replace: replace)
     }
 
     /// 再生が始まった曲がプレイリスト内ならキャッシュ保存を
@@ -7082,15 +7175,17 @@ private struct MusicViewContent: View {
     private func shufflePlayLiked() {
         let generation = beginPlaybackRequest()
         Task {
-            let tracks = await api.tracks(
-                browseID: Self.likedPlaylistID)
+            let result = await api.likedTracks()
+            let tracks = result.items
             guard isCurrentPlaybackRequest(generation)
             else { return }
             registerPlaylistTracks(
                 browseID: Self.likedPlaylistID,
-                title: "いいねした曲", tracks: tracks)
+                title: "いいねした曲", tracks: tracks,
+                replace: result.complete)
             recordOwnPlaylistTracks(
-                playlistID: Self.likedPlaylistID, tracks: tracks)
+                playlistID: Self.likedPlaylistID, tracks: tracks,
+                replace: result.complete)
             var songs = tracks.filter { $0.videoID != nil }
             if songs.isEmpty {
                 songs = cachedTracks(
@@ -7150,7 +7245,16 @@ private struct MusicViewContent: View {
                 // 取得待ちの間に別の再生を始めたら捨てる
                 let generation = beginPlaybackRequest()
                 Task {
-                    var tracks = await api.tracks(browseID: browseID)
+                    var likedComplete = false
+                    var tracks: [MusicItem]
+                    if id == Self.likedPlaylistID {
+                        let result = await api.likedTracks()
+                        tracks = result.items
+                        likedComplete = result.complete
+                    } else {
+                        tracks = await api.tracks(
+                            browseID: browseID)
+                    }
                     guard isCurrentPlaybackRequest(generation)
                     else {
                         shortcutCenter.notePlaybackStartFailed(
@@ -7163,7 +7267,8 @@ private struct MusicViewContent: View {
                             ? "いいねした曲"
                             : myPlaylists.first { $0.id == id }?.title
                                 ?? L("プレイリスト"),
-                        tracks: tracks)
+                        tracks: tracks,
+                        replace: likedComplete)
                     if tracks.isEmpty {
                         // オフライン等で取得できない時は
                         // キャッシュ済み曲だけで再生する
@@ -7906,15 +8011,30 @@ private struct MusicViewContent: View {
             UserDefaults.standard.set(
                 Array(likedIDs), forKey: Self.likedKey)
         }
-        // いいねした曲の棚から再生した曲もキャッシュ対象にする
-        if let liked = libraryShelves.first(
-            where: { isLikedShelf($0) }) {
+        // いいね全件が取れていれば所属記録を置き換えて
+        // 外した曲・過去の混入を掃除する（棚が空＝本当に
+        // 0件の場合も含む）。全件でなければ棚分だけ
+        // マージし、いいねした曲の棚から再生した曲も
+        // キャッシュ対象にする
+        if let likedItems = shelvesResult?.likedItems {
             registerPlaylistTracks(
                 browseID: MusicCacheStore.likedBrowseID,
-                title: "いいねした曲", tracks: liked.items)
+                title: "いいねした曲", tracks: likedItems,
+                replace: true)
             recordOwnPlaylistTracks(
                 playlistID: MusicCacheStore.likedBrowseID,
-                tracks: liked.items)
+                tracks: likedItems, replace: true)
+        }
+        if let liked = libraryShelves.first(
+            where: { isLikedShelf($0) }) {
+            if shelvesResult?.likedItems == nil {
+                registerPlaylistTracks(
+                    browseID: MusicCacheStore.likedBrowseID,
+                    title: "いいねした曲", tracks: liked.items)
+                recordOwnPlaylistTracks(
+                    playlistID: MusicCacheStore.likedBrowseID,
+                    tracks: liked.items)
+            }
             // ハート表示はローカル記録だけで決まっていた
             // ため、公式側でいいねした曲は空ハートになり、
             // 押しても取り消しではなく再いいねが送られて

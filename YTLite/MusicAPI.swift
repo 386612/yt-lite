@@ -833,7 +833,12 @@ struct MusicAPI {
                         firstPage: (firstPage.items,
                                     firstPage.continuation),
                         extractPage: {
-                            let page = Self.tvLikedPage(in: $0)
+                            // 続きは特定済み本体のトークン
+                            // 経由なので、棚の見出しが無くても
+                            // 本体の続きとして受ける
+                            let page = Self.tvLikedPage(
+                                in: $0,
+                                requireLikedEvidence: false)
                             return (page.items,
                                     page.continuation)
                         }
@@ -902,13 +907,21 @@ struct MusicAPI {
     /// ①playlistVideoListRenderer／同Continuation
     /// ②continuation応答のappend先／continuationContents
     /// ③musicPlaylistShelfRenderer
-    /// ④TV棚（shelfRenderer）のうち、いいね棚らしいもの
-    /// ⑤Music形式の本体棚
+    /// ④TV棚（shelfRenderer）のうち、見出し・遷移先で
+    /// いいね棚と特定できるもの
+    /// ⑤Music形式の棚のうち、見出し・遷移先でいいね棚と
+    /// 特定できるもの
+    /// ④⑤は証拠が無い棚を採用しない（おすすめ等の別棚を
+    /// いいねとして所属記録へ混入させないため）。ただし
+    /// continuation応答は、特定済み本体のトークンを辿った
+    /// 続きなので証拠なしでも受ける
+    /// （requireLikedEvidence=false）
     /// TV形式の曲はtileRendererで返るため、Music形式
     /// だけに絞ると全部消える。本体コンテナ直下のtileは
     /// 動画として拾う
     private static func tvLikedPage(
-        in json: [String: Any]) -> TVLikedPage {
+        in json: [String: Any],
+        requireLikedEvidence: Bool = true) -> TVLikedPage {
         for key in ["playlistVideoListRenderer",
                     "playlistVideoListContinuation"] {
             if let container = findRenderer(key, in: json) {
@@ -978,10 +991,14 @@ struct MusicAPI {
                 contentsCount: contents.count,
                 found: true)
         }
-        if let shelfPage = tvShelfLikedPage(in: json) {
+        if let shelfPage = tvShelfLikedPage(
+            in: json,
+            requireLikedEvidence: requireLikedEvidence) {
             return shelfPage
         }
-        if let contents = mainShelfContents(in: json) {
+        if let contents = likedMainShelfContents(
+            in: json,
+            requireLikedEvidence: requireLikedEvidence) {
             return TVLikedPage(
                 items: tvScopedTrackItems(contents),
                 continuation: tvScopedContinuation(
@@ -1158,15 +1175,17 @@ struct MusicAPI {
     }
 
     /// TV棚（sectionList内のshelfRenderer）から、いいね
-    /// した曲の本体棚だけを選ぶ。見出し・遷移先が
-    /// いいね棚らしい棚を優先し、無ければ曲が取れる
-    /// 最初の棚を使う。おすすめ等の後続棚は拾わない
+    /// した曲の本体棚だけを選ぶ。見出し・遷移先でいいね
+    /// 棚と特定できる棚だけを採用し、証拠が無い棚は
+    /// 曲が取れても使わない（おすすめ等の別棚の混入防止）。
+    /// continuation応答（requireLikedEvidence=false）は
+    /// 特定済み本体の続きなので証拠なしでも受ける
     private static func tvShelfLikedPage(
-        in json: [String: Any]) -> TVLikedPage? {
+        in json: [String: Any],
+        requireLikedEvidence: Bool = true) -> TVLikedPage? {
         guard let sections = sectionListContents(in: json)
         else { return nil }
         var best: (score: Int, page: TVLikedPage)?
-        var candidateCount = 0
         for section in sections {
             guard let sectionDict =
                     section as? [String: Any],
@@ -1198,7 +1217,6 @@ struct MusicAPI {
                 list = shelf
             }
             guard let contents else { continue }
-            candidateCount += 1
             let items = tvScopedTrackItems(contents)
             var score = items.isEmpty ? 0 : 10
             let headerText = tvShelfHeaderText(shelf)
@@ -1231,11 +1249,11 @@ struct MusicAPI {
             }
         }
         guard let best else { return nil }
-        // 曲が取れず、いいね棚とも特定できない棚が
-        // 複数ある場合は本体と断定しない（別棚を
-        // 本体として空／混入させない）
-        if best.page.items.isEmpty, best.score < 100,
-           candidateCount > 1 {
+        // 見出し・遷移先の証拠（100点以上）が無い棚は
+        // 本体と断定しない。曲が取れるだけ（10点）の棚を
+        // 採用すると、別棚の曲がいいねとして登録され、
+        // 所属記録に残り続ける
+        if requireLikedEvidence, best.score < 100 {
             return nil
         }
         return best.page
@@ -1259,7 +1277,7 @@ struct MusicAPI {
     private static func tvShelfEndpointIsLiked(
         _ shelf: [String: Any]) -> Bool {
         for key in ["endpoint", "navigationEndpoint",
-                    "headerRenderer", "header"] {
+                    "headerRenderer", "header", "title"] {
             var found = false
             walk(shelf[key]) { dict in
                 guard let browse = dict["browseEndpoint"]
@@ -1421,6 +1439,45 @@ struct MusicAPI {
                     ?? ITParse.feedContinuation(in: json))
     }
 
+    /// いいねした曲のMusic形式棚の contents。
+    /// musicPlaylistShelfRendererは本体特定済みとして
+    /// ③で先に処理されるため、ここに来るのは主に
+    /// musicShelfRenderer。見出し・遷移先でいいね棚と
+    /// 特定できるものだけを採用し、最初の曲棚を無条件に
+    /// 使わない（別棚の混入防止）。continuation応答は
+    /// 特定済み本体の続きなので証拠なしでも受ける
+    private static func likedMainShelfContents(
+        in json: [String: Any],
+        requireLikedEvidence: Bool = true) -> [Any]? {
+        guard let sections = sectionListContents(in: json)
+        else { return nil }
+        for section in sections {
+            guard let dict = section as? [String: Any],
+                  let shelf = dict["musicShelfRenderer"]
+                      as? [String: Any],
+                  let contents = shelf["contents"] as? [Any]
+            else { continue }
+            if !requireLikedEvidence
+                || shelfIsLiked(shelf) {
+                return contents
+            }
+        }
+        return nil
+    }
+
+    /// 棚の見出し・遷移先が「いいねした曲」を示すか
+    private static func shelfIsLiked(
+        _ shelf: [String: Any]) -> Bool {
+        let headerText = tvShelfHeaderText(shelf)
+            .lowercased()
+        if ["いいね", "高評価", "liked"].contains(where: {
+            headerText.contains($0)
+        }) {
+            return true
+        }
+        return tvShelfEndpointIsLiked(shelf)
+    }
+
     /// 本体の棚（プレイリスト／アルバム／いいねした曲等）
     /// の contents。sectionList の中から探し、プレイリスト
     /// 棚を最優先、無ければ最初の曲棚を使う。おすすめ等の
@@ -1511,6 +1568,10 @@ struct MusicAPI {
         /// 全件取得できた場合だけサーバーのいいねID集合。
         /// ハート記録の置き換え同期に使う
         let likedIDs: Set<String>?
+        /// 全件取得できた場合だけ順序付きの全曲。
+        /// オフライン代替用の所属記録の置き換えに使う
+        /// （棚表示は先頭100件だけのため別に渡す）
+        let likedItems: [MusicItem]?
     }
 
     func libraryShelves() async -> LibraryShelvesResult? {
@@ -1518,15 +1579,18 @@ struct MusicAPI {
         let liked = result.items
         let syncedIDs = result.complete
             ? Set(liked.compactMap { $0.videoID }) : nil
+        let syncedItems = result.complete ? liked : nil
         guard !liked.isEmpty else {
             return LibraryShelvesResult(
-                shelves: [], likedIDs: syncedIDs)
+                shelves: [], likedIDs: syncedIDs,
+                likedItems: syncedItems)
         }
         return LibraryShelvesResult(
             shelves: [MusicShelf(
                 title: "いいねした曲",
                 items: Array(liked.prefix(100)))],
-            likedIDs: syncedIDs)
+            likedIDs: syncedIDs,
+            likedItems: syncedItems)
     }
 
     /// いいねした曲の棚にある曲ID（先頭30件まで）。

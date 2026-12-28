@@ -763,8 +763,8 @@ final class MusicCacheStore: ObservableObject {
     /// プレイリスト（いいねした曲を含む）に属する
     /// キャッシュ済み曲を、覚えた曲順で返す。
     /// オフラインで曲一覧を取得できない時の代替用。
-    /// 所属はマージのみで覚えているため、プレイリストから
-    /// 外した曲が混ざる場合がある
+    /// 部分取得ではマージのみのため外した曲が混ざり得るが、
+    /// 全件取得時は置き換えて掃除する（registerPlaylist）
     func cachedItems(forPlaylistID id: String) -> [Item] {
         // 全件辞書を毎回作らず、既存の曲ID索引で引く
         (memberships[id] ?? []).compactMap { videoID in
@@ -902,15 +902,21 @@ final class MusicCacheStore: ObservableObject {
         return components?.string ?? text
     }
 
-    /// プレイリストの曲一覧を覚える（キャッシュ対象の判定用）
+    /// プレイリストの曲一覧を覚える（キャッシュ対象の判定用）。
+    /// replace=trueは全件取得できた場合だけ渡す。部分取得を
+    /// 置き換えに使うと未取得分の所属が消えるため、通常は
+    /// マージのみ。全件が空の場合もreplaceなら旧所属を消す
     func registerPlaylist(id: String, title: String,
-                          trackIDs: [String]) {
-        guard !trackIDs.isEmpty else { return }
+                          trackIDs: [String],
+                          replace: Bool = false) {
+        guard replace || !trackIDs.isEmpty else { return }
         let newMembership: [String]
-        if trackIDs.count >= 1000 {
-            // 上限以上の全件が渡された場合は、その先頭1000件を
-            // 正とする。マージ＋末尾切り捨てだと、押し出された
-            // 曲が次回「新規」として戻り、開くたびに入れ替わる
+        if replace || trackIDs.count >= 1000 {
+            // 全件（または上限以上の全件）が渡された場合は、
+            // その先頭1000件を正とする。マージ＋末尾切り捨て
+            // だと、押し出された曲が次回「新規」として戻り、
+            // 開くたびに入れ替わる。外した曲・過去の混入も
+            // ここで所属から消える
             var seen = Set<String>()
             newMembership = Array(trackIDs.filter {
                 seen.insert($0).inserted
@@ -972,6 +978,32 @@ final class MusicCacheStore: ObservableObject {
             }
             if changed { items = updated }
         }
+        if replace, !title.isEmpty {
+            // 置き換えで外れた曲の所属表示（曲ごとの
+            // playlistTitles）も消す。同名の別プレイリストに
+            // まだ属している場合はその表示を残す
+            let memberIDs = Set(newMembership)
+            var updated = items
+            var removedTitle = false
+            for index in updated.indices
+            where !memberIDs.contains(updated[index].id)
+                && updated[index].playlistTitles.contains(title) {
+                let stillOwnedBySameTitle =
+                    (ownersByVideoID[updated[index].id] ?? [])
+                    .contains {
+                        $0 != id && playlistTitles[$0] == title
+                    }
+                guard !stillOwnedBySameTitle else { continue }
+                updated[index].playlistTitles.removeAll {
+                    $0 == title
+                }
+                removedTitle = true
+            }
+            if removedTitle {
+                items = updated
+                changed = true
+            }
+        }
         // 変化が無い再登録（プレイリストを開くたび等）では
         // 全件JSON保存を繰り返さない
         if membershipChanged || titleChanged || seenAtChanged {
@@ -979,6 +1011,108 @@ final class MusicCacheStore: ObservableObject {
             persistMemberships()
         }
         if changed { persistItems() }
+    }
+
+    /// いいね成功時に所属記録の先頭へ入れる（棚・詳細は
+    /// 新しい順のため、末尾追加だとオフライン表示の順序が
+    /// 次回全件取得までずれる）
+    func addLikedMembership(trackID: String) {
+        let id = Self.likedBrowseID
+        var members = memberships[id] ?? []
+        if members.first != trackID {
+            members.removeAll { $0 == trackID }
+            members.insert(trackID, at: 0)
+            memberships[id] = Array(members.prefix(1000))
+            rebuildMembershipIndex()
+            membershipSeenAt[id] = Date()
+            playlistTitles[id] = "いいねした曲"
+            persistMemberships()
+        }
+        // 所属表示も付ける
+        if let index = itemIndexByID[trackID],
+           items.indices.contains(index),
+           items[index].id == trackID,
+           !items[index].playlistTitles
+               .contains("いいねした曲") {
+            var updated = items
+            updated[index].playlistTitles
+                .append("いいねした曲")
+            items = updated
+            persistItems()
+        }
+    }
+
+    /// いいね取り消し成功時に、オフライン代替用の所属
+    /// 記録からも即座に除去する。全件取得を待たないと
+    /// オフラインで外した曲が出続けるため
+    func removeLikedMembership(trackID: String) {
+        removeMembership(id: Self.likedBrowseID,
+                         trackID: trackID)
+    }
+
+    private func removeMembership(id: String,
+                                  trackID: String) {
+        var membershipChanged = false
+        if var members = memberships[id],
+           members.contains(trackID) {
+            members.removeAll { $0 == trackID }
+            memberships[id] = members
+            rebuildMembershipIndex()
+            membershipChanged = true
+        }
+        // 所属記録に無くても、曲ごとの所属表示だけ
+        // 残っている汚染分は下で消す
+        // 所属表示も合わせる（同名の別プレイリストに
+        // まだ属していれば残す）
+        let storedTitle = playlistTitles[id]
+            ?? (id == Self.likedBrowseID
+                ? "いいねした曲" : nil)
+        if let title = storedTitle, !title.isEmpty,
+           let index = itemIndexByID[trackID],
+           items.indices.contains(index),
+           items[index].id == trackID,
+           items[index].playlistTitles.contains(title),
+           !(ownersByVideoID[trackID] ?? []).contains(where: {
+               $0 != id && playlistTitles[$0] == title
+           }) {
+            var updated = items
+            updated[index].playlistTitles.removeAll {
+                $0 == title
+            }
+            items = updated
+            persistItems()
+        }
+        if membershipChanged {
+            persistMemberships()
+        }
+    }
+
+    /// アカウント切替／ログアウト時に所属記録を全部消す。
+    /// いいね・自分のプレイリスト所属が前アカウント分
+    /// としてオフライン表示に残るのを防ぐ。キャッシュ
+    /// 済み曲ファイル自体は消さない
+    func clearPlaylistMemberships() {
+        guard !memberships.isEmpty
+                || !playlistTitles.isEmpty
+                || !membershipSeenAt.isEmpty
+                || items.contains(where: {
+                    !$0.playlistTitles.isEmpty
+                }) else { return }
+        memberships = [:]
+        playlistTitles = [:]
+        membershipSeenAt = [:]
+        rebuildMembershipIndex()
+        if items.contains(where: {
+            !$0.playlistTitles.isEmpty
+        }) {
+            var updated = items
+            for index in updated.indices {
+                updated[index].playlistTitles = []
+            }
+            items = updated
+            persistItems()
+        }
+        persistMemberships()
     }
 
     private func rebuildMembershipIndex() {

@@ -1086,6 +1086,8 @@ struct VideoPageContainer: View {
 struct RoutePage: View {
     let route: Route
     @Binding var path: [Route]
+    /// 詳細画面でもオフライン表示を出す（ホーム上部バーと同じ判定）
+    @ObservedObject private var offlineState = OfflineState.shared
 
     private var title: String {
         switch route {
@@ -1112,6 +1114,15 @@ struct RoutePage: View {
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(1)
                     Spacer()
+                    if offlineState.isOffline {
+                        Image(systemName: "wifi.slash")
+                            .font(.title3)
+                            .foregroundColor(YTColor.primaryText)
+                            .accessibilityLabel(
+                                L(Settings.offlineModeEnabled
+                                    ? "オフラインモードです"
+                                    : "オフラインです"))
+                    }
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 48)
