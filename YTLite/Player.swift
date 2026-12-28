@@ -194,7 +194,10 @@ final class PlayerController: ObservableObject {
     @Published var isUpcoming = false
     private var captionCues: [InnerTube.CaptionCue] = []
 
-    let player = AVPlayer()
+    /// 本線プレーヤー。クロスフェード完了時は待機側
+    /// プレーヤーがこちらへ昇格するため差し替え可能にする
+    /// （映像レイヤー側は更新のたびに読み直す）
+    private(set) var player = AVPlayer()
     /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
     /// isPlayingは実rate由来で、読み込み中・stall中はrate=0になり
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
@@ -514,6 +517,56 @@ final class PlayerController: ObservableObject {
     }
     private var prefetching = Set<String>()
     private var prefetchTask: Task<Void, Never>? = nil
+
+    // MARK: Musicクロスフェード＋次曲プリロード
+    /// 待機側に読み込み済みの次曲。フェード完了で
+    /// 待機側プレーヤーごと本線へ昇格する
+    private struct StandbyTrack {
+        var video: VideoItem
+        /// キュー内の位置。同じ曲が複数ある場合に
+        /// 昇格先を取り違えないよう曲IDと併せて持つ
+        var queueIndex: Int
+        var sourceBrowseID: String?
+        var fileURL: URL?
+        var expectedDuration: Double
+        var candidate: InnerTube.StreamCandidate?
+        var resolution: InnerTube.PlaybackResolution?
+        /// 候補URLの解決時刻。解決キャッシュと同じ
+        /// 600秒を過ぎたら古いURLとして使わない
+        /// （キャッシュファイル再生はnilで期限なし）
+        var resolvedAt: Date?
+        var item: AVPlayerItem
+        var loader: StreamProxyLoader?
+        var isStale: Bool {
+            guard fileURL == nil, let resolvedAt else {
+                return false
+            }
+            return Date().timeIntervalSince(resolvedAt) >= 600
+        }
+    }
+    private var standbyPlayer: AVPlayer?
+    private var standby: StandbyTrack?
+    private var standbyTask: Task<Void, Never>? = nil
+    private var standbyTaskVideoID: String?
+    private var standbyTaskQueueIndex: Int?
+    private var standbyGeneration = 0
+    private var standbyStatusObservation:
+        NSKeyValueObservation?
+    /// プリロード失敗の再試行抑制（解決の連打でbot判定に
+    /// 近づかないよう、同じ曲は60秒空ける）
+    private var standbyFailureAt: [String: Date] = [:]
+    /// クロスフェード実行中か（音量ランプ中）
+    private(set) var musicCrossfadeActive = false
+    private var crossfadeTask: Task<Void, Never>? = nil
+    private weak var fadingOutItem: AVPlayerItem?
+    /// 昇格完了時にキュー側（MusicView）へ知らせる。
+    /// 引数は昇格した曲IDとキュー位置（同じ曲が複数
+    /// ある場合の取り違え防止）。キュー位置・セッション
+    /// 表示の更新はキューを持つ側で行う
+    var crossfadePromotionHandler: ((String, Int) -> Void)?
+    /// シーク回数。MusicView側が終端へのシーク直後に
+    /// クロスフェードを始めないよう照合に使う
+    private(set) var seekCounter = 0
     /// 現在のloadの解決タスク。動画切替・停止・ローカル再生で
     /// キャンセルし、旧動画のplayerリクエストを次候補まで
     /// 進ませない（世代判定だけでは通信自体は止まらなかった）
@@ -747,6 +800,124 @@ final class PlayerController: ObservableObject {
         // バッファが十分になるまで待たず、最初のフレームで再生開始する
         // （trueだと開始が数秒遅れる。止まったらstall通知で再開する）
         player.automaticallyWaitsToMinimizeStalling = false
+        attachTimeObserver()
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let item = note.object as? AVPlayerItem,
+                      item === self.player.currentItem,
+                      self.wantsToPlay else { return }
+                // 最初の読み込み中（playbackStarted前）は出さない
+                if self.playbackStarted {
+                    self.isBuffering = true
+                }
+                self.stallCount += 1
+                // stall通知が連続する場合は記録を間引く
+                // （回数は次回記録に累計で出る）
+                if self.stallCount == 1
+                    || Date().timeIntervalSince(
+                        self.lastStallDiagAt) >= 10 {
+                    self.lastStallDiagAt = Date()
+                    if self.attempts.indices
+                        .contains(self.candidateIndex) {
+                        self.recordStallDiag(
+                            event: "stall",
+                            attempt: self.attempts[
+                                self.candidateIndex],
+                            item: item,
+                            extra: "audioOnly="
+                                + "\(self.currentAudioOnly)"
+                                + " started="
+                                + "\(self.playbackStarted)")
+                    } else {
+                        Diag.record(
+                            Diag.stall,
+                            "stall: stall回数="
+                                + "\(self.stallCount)"
+                                + " 候補無し（ローカル再生等） "
+                                + self.bufferDiagText(item: item)
+                                + " "
+                                + self.errorLogDiagText(item: item))
+                    }
+                }
+                self.player.playImmediately(atRate: self.effectiveRate)
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let item = note.object as? AVPlayerItem,
+                      item === self.player.currentItem else { return }
+                // クロスフェード中の旧曲終了は昇格側で処理する
+                // （endedにすると次曲へ二重に進んでしまう）
+                if self.musicCrossfadeActive,
+                   item === self.fadingOutItem { return }
+                if self.loopEnabled {
+                    // ループ後は視聴位置記録の区間も頭へ戻す
+                    self.lastWatchtimePosition = 0
+                    self.player.seek(to: .zero)
+                    self.play()
+                } else {
+                    self.reportWatchtime(isFinal: true)
+                    self.ended = true
+                    self.wantsToPlay = false
+                    self.isPlaying = false
+                    self.isBuffering = false
+                }
+            }
+        }
+        // バッファ待ち表示は再生状態の変化でも更新する。
+        // 位置監視（0.25秒ごと）は再生位置が止まっている間
+        // 呼ばれないことがあり、くるくるが残る／出ないままに
+        // なるため、状態変化を直接拾う
+        attachTimeControlObservation()
+        // 外部要因（他アプリ再生・着信等）で止められた時、
+        // 実状態（isPlaying）だけ落ちて再生意図（wantsToPlay）が
+        // 残ると、ボタンが再生中のままになり、1回タップしても
+        // 一時停止として処理されて再開しない。意図も落とす。
+        // 割り込み終了時の自動再開はしない（他アプリから
+        // 戻った時に勝手に鳴り出すのを避ける）
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let type = (note.userInfo?[
+                AVAudioSessionInterruptionTypeKey] as? NSNumber)
+                .flatMap {
+                    AVAudioSession.InterruptionType(
+                        rawValue: $0.uintValue)
+                }
+            guard type == .began else { return }
+            Task { @MainActor [weak self] in
+                self?.handleExternalStop()
+            }
+        }
+        // イヤホンを外した時もシステムが止めるが、通知は
+        // routeChange側で来る（oldDeviceUnavailable）
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            let reason = (note.userInfo?[
+                AVAudioSessionRouteChangeReasonKey] as? NSNumber)
+                .flatMap {
+                    AVAudioSession.RouteChangeReason(
+                        rawValue: $0.uintValue)
+                }
+            guard reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor [weak self] in
+                self?.handleExternalStop()
+            }
+        }
+    }
+
+    /// 位置監視（0.25秒ごと）を現在の本線プレーヤーへ付ける。
+    /// クロスフェード昇格でプレーヤーが替わるため付け直せる形にする
+    private func attachTimeObserver() {
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
             queue: .main
@@ -813,6 +984,8 @@ final class PlayerController: ObservableObject {
                     }
                 }
                 let playing = self.player.rate > 0
+                    || (self.musicCrossfadeActive
+                        && self.wantsToPlay)
                 // rateが立っただけでは初回フレームが表示されて
                 // いないことがある。その時点でサムネイル下敷きを
                 // 外すと、フレーム待ちの間だけ真っ暗になり、
@@ -863,6 +1036,7 @@ final class PlayerController: ObservableObject {
                 // 未バッファの時にfalseのまま止まり続けることがある
                 // （10秒スキップでいちいち止まる不具合）。
                 if self.wantsToPlay, !playing, !self.ended,
+                   !self.musicCrossfadeActive,
                    let item = self.player.currentItem,
                    item.status == .readyToPlay,
                    item.isPlaybackLikelyToKeepUp
@@ -877,75 +1051,11 @@ final class PlayerController: ObservableObject {
                 }
             }
         }
-        stallObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main
-        ) { [weak self] note in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      let item = note.object as? AVPlayerItem,
-                      item === self.player.currentItem,
-                      self.wantsToPlay else { return }
-                // 最初の読み込み中（playbackStarted前）は出さない
-                if self.playbackStarted {
-                    self.isBuffering = true
-                }
-                self.stallCount += 1
-                // stall通知が連続する場合は記録を間引く
-                // （回数は次回記録に累計で出る）
-                if self.stallCount == 1
-                    || Date().timeIntervalSince(
-                        self.lastStallDiagAt) >= 10 {
-                    self.lastStallDiagAt = Date()
-                    if self.attempts.indices
-                        .contains(self.candidateIndex) {
-                        self.recordStallDiag(
-                            event: "stall",
-                            attempt: self.attempts[
-                                self.candidateIndex],
-                            item: item,
-                            extra: "audioOnly="
-                                + "\(self.currentAudioOnly)"
-                                + " started="
-                                + "\(self.playbackStarted)")
-                    } else {
-                        Diag.record(
-                            Diag.stall,
-                            "stall: stall回数="
-                                + "\(self.stallCount)"
-                                + " 候補無し（ローカル再生等） "
-                                + self.bufferDiagText(item: item)
-                                + " "
-                                + self.errorLogDiagText(item: item))
-                    }
-                }
-                self.player.playImmediately(atRate: self.effectiveRate)
-            }
-        }
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
-        ) { [weak self] note in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      let item = note.object as? AVPlayerItem,
-                      item === self.player.currentItem else { return }
-                if self.loopEnabled {
-                    // ループ後は視聴位置記録の区間も頭へ戻す
-                    self.lastWatchtimePosition = 0
-                    self.player.seek(to: .zero)
-                    self.play()
-                } else {
-                    self.reportWatchtime(isFinal: true)
-                    self.ended = true
-                    self.wantsToPlay = false
-                    self.isPlaying = false
-                    self.isBuffering = false
-                }
-            }
-        }
-        // バッファ待ち表示は再生状態の変化でも更新する。
-        // 位置監視（0.25秒ごと）は再生位置が止まっている間
-        // 呼ばれないことがあり、くるくるが残る／出ないままに
-        // なるため、状態変化を直接拾う
+    }
+
+    /// 再生状態変化の監視を現在の本線プレーヤーへ付ける
+    /// （クロスフェード昇格時の付け直し用）
+    private func attachTimeControlObservation() {
         timeControlObservation = player.observe(
             \.timeControlStatus, options: [.new]
         ) { [weak self] _, _ in
@@ -955,49 +1065,13 @@ final class PlayerController: ObservableObject {
                 // 再生／一時停止表示を実状態へ合わせる
                 let playing = self.player.timeControlStatus
                     == .playing
+                    || (self.musicCrossfadeActive
+                        && self.wantsToPlay)
                 if playing != self.isPlaying,
                    self.player.currentItem != nil {
                     self.isPlaying = playing
                 }
                 self.refreshBuffering()
-            }
-        }
-        // 外部要因（他アプリ再生・着信等）で止められた時、
-        // 実状態（isPlaying）だけ落ちて再生意図（wantsToPlay）が
-        // 残ると、ボタンが再生中のままになり、1回タップしても
-        // 一時停止として処理されて再開しない。意図も落とす。
-        // 割り込み終了時の自動再開はしない（他アプリから
-        // 戻った時に勝手に鳴り出すのを避ける）
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: nil, queue: .main
-        ) { [weak self] note in
-            let type = (note.userInfo?[
-                AVAudioSessionInterruptionTypeKey] as? NSNumber)
-                .flatMap {
-                    AVAudioSession.InterruptionType(
-                        rawValue: $0.uintValue)
-                }
-            guard type == .began else { return }
-            Task { @MainActor [weak self] in
-                self?.handleExternalStop()
-            }
-        }
-        // イヤホンを外した時もシステムが止めるが、通知は
-        // routeChange側で来る（oldDeviceUnavailable）
-        routeChangeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: nil, queue: .main
-        ) { [weak self] note in
-            let reason = (note.userInfo?[
-                AVAudioSessionRouteChangeReasonKey] as? NSNumber)
-                .flatMap {
-                    AVAudioSession.RouteChangeReason(
-                        rawValue: $0.uintValue)
-                }
-            guard reason == .oldDeviceUnavailable else { return }
-            Task { @MainActor [weak self] in
-                self?.handleExternalStop()
             }
         }
     }
@@ -1006,6 +1080,9 @@ final class PlayerController: ObservableObject {
     /// ボタン表示と次のタップ（再開）を実状態に合わせる
     private func handleExternalStop() {
         guard wantsToPlay || isPlaying else { return }
+        if musicCrossfadeActive {
+            standbyPlayer?.pause()
+        }
         wantsToPlay = false
         isPlaying = false
         isBuffering = false
@@ -1200,6 +1277,7 @@ final class PlayerController: ObservableObject {
               force: Bool = false,
               musicCacheVideo: VideoItem? = nil,
               musicCacheSourceBrowseID: String? = nil) {
+        cancelMusicCrossfade(discardStandby: true)
         if autoplay { activateAudioSessionEarly() }
         guard force || currentVideoID != videoID
                 || currentAudioOnly != audioOnly else {
@@ -2764,6 +2842,7 @@ final class PlayerController: ObservableObject {
                   audioOnly: Bool = false,
                   expectedDuration: Double = 0,
                   autoplay: Bool = true) {
+        cancelMusicCrossfade(discardStandby: true)
         // 同じ曲のキャッシュファイル再生へ移る場合も
         // キャプチャを捨てる。ファイル再生では取得データが
         // もう流れてこないため、未確認・未完了のキャプチャは
@@ -2961,6 +3040,9 @@ final class PlayerController: ObservableObject {
             player.seek(to: .zero)
         }
         player.playImmediately(atRate: rate)
+        if musicCrossfadeActive {
+            standbyPlayer?.playImmediately(atRate: rate)
+        }
         effectiveRate = rate
         isPlaying = true
         refreshBuffering()
@@ -2974,6 +3056,9 @@ final class PlayerController: ObservableObject {
         seekResumeTask?.cancel()
         seekResumeTask = nil
         player.pause()
+        if musicCrossfadeActive {
+            standbyPlayer?.pause()
+        }
         isPlaying = false
         isBuffering = false
         // 一時停止時点で視聴位置を確定送信する（再開位置の記録用）
@@ -3015,6 +3100,9 @@ final class PlayerController: ObservableObject {
     }
 
     func setRate(_ newRate: Float) {
+        if musicCrossfadeActive, newRate != 1 {
+            cancelMusicCrossfade(discardStandby: false)
+        }
         rate = newRate
         // rateが0（読み込み・stall・シーク待ち）でも
         // effectiveRateを即更新する。古いままだとシーク
@@ -3059,6 +3147,12 @@ final class PlayerController: ObservableObject {
     /// ショート（短い）とMusic（音声のみ・歌詞位置）は
     /// ずれの影響が大きいため常に正確に飛ばす
     func seek(to seconds: Double, exact: Bool = false) {
+        seekCounter += 1
+        // シークしたらクロスフェードは中止し通常切替に戻す
+        // （待機側は次曲のまま保持する）
+        if musicCrossfadeActive {
+            cancelMusicCrossfade(discardStandby: false)
+        }
         // 通常シーク（シークバー・歌詞タップ等）が来たら
         // 保留中の連打目標は捨てる。連打の確定時は保留を
         // 先に消してからここへ来るので影響しない
@@ -3185,6 +3279,10 @@ final class PlayerController: ObservableObject {
     /// 単発でも0.3秒遅れるが、表示は即動くため体感の
     /// 反応は落ちない想定（実機確認待ち）
     func seekBy(_ delta: Double) {
+        seekCounter += 1
+        if musicCrossfadeActive {
+            cancelMusicCrossfade(discardStandby: false)
+        }
         let base = coalescedSeekTarget ?? currentTime
         let target = min(max(base + delta, 0),
                          duration > 0 ? duration
@@ -3662,7 +3760,498 @@ final class PlayerController: ObservableObject {
         }
     }
 
+
+    // MARK: - Musicクロスフェード＋次曲プリロード
+
+    /// 次曲を待機側プレーヤーへ事前に読み込む（再生はしない）。
+    /// キャッシュ済み曲はファイル、未キャッシュ曲は解決して
+    /// 音声のみ候補のアイテムを載せてバッファさせる。
+    /// 失敗・botクールダウン中・オフラインモードでは何もせず、
+    /// 従来の曲終了→次曲読み込みに落ちる
+    func preloadNextMusicTrack(video: VideoItem,
+                               queueIndex: Int,
+                               sourceBrowseID: String?,
+                               fileURL: URL?,
+                               expectedDuration: Double) {
+        // 次曲が現在曲と同じ曲（重複・1曲リピート全体）
+        // でもプリロードする。待機側は別アイテムなので
+        // 頭から重ねて再生できる
+        guard currentAudioOnly,
+              !musicCrossfadeActive else { return }
+        if let standby, standby.video.id == video.id,
+           standby.queueIndex == queueIndex,
+           !standby.isStale { return }
+        if standbyTaskVideoID == video.id,
+           standbyTaskQueueIndex == queueIndex { return }
+        if let failedAt = standbyFailureAt[video.id],
+           Date().timeIntervalSince(failedAt) < 60 { return }
+        discardStandby()
+        standbyGeneration += 1
+        let generation = standbyGeneration
+        if let fileURL {
+            let item = AVPlayerItem(url: fileURL)
+            item.preferredForwardBufferDuration = 10
+            if expectedDuration > 0 {
+                item.forwardPlaybackEndTime = CMTime(
+                    seconds: expectedDuration + 0.5,
+                    preferredTimescale: 600)
+            }
+            installStandby(StandbyTrack(
+                video: video, queueIndex: queueIndex,
+                sourceBrowseID: sourceBrowseID,
+                fileURL: fileURL,
+                expectedDuration: expectedDuration,
+                candidate: nil, resolution: nil,
+                resolvedAt: nil,
+                item: item, loader: nil),
+                generation: generation)
+            return
+        }
+        guard !Settings.offlineModeEnabled,
+              InnerTube.cooldownRemainingMinutes == 0
+        else { return }
+        standbyTaskVideoID = video.id
+        standbyTaskQueueIndex = queueIndex
+        standbyTask = Task { [weak self] in
+            guard let self else { return }
+            let cacheKey = Self.prefetchKey(
+                videoID: video.id, audioOnly: true)
+            var resolution: InnerTube.PlaybackResolution
+            // 解決時刻は鮮度判定の起点。キャッシュ再利用時は
+            // 元の解決時刻を引き継ぎ、期限を延ばさない
+            var resolvedAt: Date
+            if let cached = prefetched[cacheKey],
+               let at = prefetchedAt[cacheKey],
+               Date().timeIntervalSince(at) < 600 {
+                resolution = cached
+                resolvedAt = at
+            } else {
+                resolution = await InnerTube.resolvePlayback(
+                    videoID: video.id, isPrefetch: true,
+                    audioOnly: true)
+                resolvedAt = Date()
+            }
+            guard !Task.isCancelled,
+                  generation == standbyGeneration else { return }
+            standbyTask = nil
+            standbyTaskVideoID = nil
+            standbyTaskQueueIndex = nil
+            // 解決結果は通常経路でも再利用できるよう残す
+            // （クロスフェードに失敗しても次曲開始が速くなる）。
+            // 時刻は実際の解決時刻のまま残し、再利用のたびに
+            // 600秒期限が延びないようにする
+            if !resolution.candidates.isEmpty {
+                prefetched[cacheKey] = resolution
+                prefetchedAt[cacheKey] = resolvedAt
+                trimPrefetched()
+            }
+            guard let candidate = resolution.candidates.first(
+                where: { $0.audioOnlyFormat })
+                ?? resolution.candidates.first else {
+                standbyFailureAt[video.id] = Date()
+                return
+            }
+            // キャッシュ保存用キャプチャは本線再生中と競合する
+            // ため待機側では付けない（保存予約は昇格後に
+            // 候補URLから別途行われる）
+            let (item, loader) = makeItem(
+                attempt: (candidate: candidate, proxied: false))
+            item.preferredForwardBufferDuration = 10
+            installStandby(StandbyTrack(
+                video: video, queueIndex: queueIndex,
+                sourceBrowseID: sourceBrowseID,
+                fileURL: nil,
+                expectedDuration: expectedDuration,
+                candidate: candidate, resolution: resolution,
+                resolvedAt: resolvedAt,
+                item: item, loader: loader),
+                generation: generation)
+        }
+    }
+
+    /// 待機側アイテムを載せてバッファさせる（音量0・一時停止）。
+    /// アイテム失敗時は待機を捨てて通常切替に落とす
+    private func installStandby(_ track: StandbyTrack,
+                                generation: Int) {
+        guard generation == standbyGeneration,
+              !musicCrossfadeActive else { return }
+        let standbyPlayer = standbyPlayer ?? AVPlayer()
+        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
+        standbyPlayer.volume = 0
+        self.standbyPlayer = standbyPlayer
+        standby = track
+        standbyStatusObservation?.invalidate()
+        standbyStatusObservation = track.item.observe(
+            \.status, options: [.new]
+        ) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, item.status == .failed,
+                      self.standby?.item === item,
+                      !self.musicCrossfadeActive else { return }
+                self.standbyFailureAt[track.video.id] = Date()
+                self.discardStandby()
+            }
+        }
+        standbyPlayer.replaceCurrentItem(with: track.item)
+        standbyPlayer.pause()
+    }
+
+    /// 待機側を捨てる（読み込み中タスクも止める）
+    private func discardStandby() {
+        standbyGeneration += 1
+        standbyTask?.cancel()
+        standbyTask = nil
+        standbyTaskVideoID = nil
+        standbyTaskQueueIndex = nil
+        standbyStatusObservation?.invalidate()
+        standbyStatusObservation = nil
+        standbyPlayer?.pause()
+        standbyPlayer?.replaceCurrentItem(with: nil)
+        standby = nil
+    }
+
+    /// クロスフェード開始。待機側が準備できていない・
+    /// 再生意図がない・速度が等倍でない場合はfalseを返し、
+    /// 呼び出し側は従来の曲終了→次曲切替に任せる
+    func beginMusicCrossfade(videoID: String,
+                             queueIndex: Int,
+                             fadeSeconds: Double) -> Bool {
+        guard !musicCrossfadeActive,
+              currentAudioOnly, wantsToPlay, !ended,
+              errorMessage == nil, rate == 1,
+              effectiveRate == rate,
+              let standby, standby.video.id == videoID,
+              standby.queueIndex == queueIndex,
+              !standby.isStale,
+              let standbyPlayer,
+              standby.item.status == .readyToPlay,
+              standby.item.isPlaybackLikelyToKeepUp
+                || !standby.item.isPlaybackBufferEmpty
+                || standby.fileURL != nil
+        else { return false }
+        musicCrossfadeActive = true
+        fadingOutItem = player.currentItem
+        standbyPlayer.volume = 0
+        standbyPlayer.playImmediately(atRate: rate)
+        let fade = max(fadeSeconds, 0.5)
+        crossfadeTask = Task { [weak self] in
+            var elapsed = 0.0
+            while elapsed < fade {
+                try? await Task.sleep(
+                    nanoseconds: 50_000_000)
+                guard let self, !Task.isCancelled,
+                      self.musicCrossfadeActive else { return }
+                // 一時停止中はランプを止める（再開で続きから）
+                guard self.wantsToPlay else { continue }
+                elapsed += 0.05
+                let progress = min(elapsed / fade, 1)
+                // 等パワーカーブ（重なりで音量が落ち込まない）
+                let angle = progress * Double.pi / 2
+                self.player.volume = Float(cos(angle))
+                self.standbyPlayer?.volume = Float(sin(angle))
+            }
+            guard let self, !Task.isCancelled,
+                  self.musicCrossfadeActive else { return }
+            self.promoteStandby()
+        }
+        return true
+    }
+
+    /// フェードできなかった場合の終端フォールバック。
+    /// プリロード済み次曲が準備できていれば即昇格して
+    /// 曲間の無音をほぼ無くす。できなければfalseで、
+    /// 従来の次曲読み込みに落ちる
+    func promotePreloadedNext(videoID: String,
+                              queueIndex: Int) -> Bool {
+        guard !musicCrossfadeActive, currentAudioOnly,
+              let standby, standby.video.id == videoID,
+              standby.queueIndex == queueIndex,
+              !standby.isStale,
+              standby.item.status == .readyToPlay
+        else { return false }
+        wantsToPlay = true
+        ended = false
+        standbyPlayer?.volume = 1
+        standbyPlayer?.playImmediately(atRate: rate)
+        promoteStandby()
+        return true
+    }
+
+    /// クロスフェード中止。本線の音量を戻し、待機側は
+    /// 頭へ戻して保持する（discardStandby=trueなら捨てる）。
+    /// シーク・手動スキップ・設定オフ等から使う
+    func cancelMusicCrossfade(discardStandby: Bool) {
+        crossfadeTask?.cancel()
+        crossfadeTask = nil
+        if musicCrossfadeActive {
+            musicCrossfadeActive = false
+            fadingOutItem = nil
+            player.volume = 1
+            standbyPlayer?.pause()
+            standbyPlayer?.volume = 0
+            standbyPlayer?.seek(to: .zero)
+        }
+        if discardStandby {
+            self.discardStandby()
+        }
+    }
+
+    /// フェード完了で待機側プレーヤーを本線へ昇格させる。
+    /// 旧本線は止めて待機側として再利用する。曲情報・候補・
+    /// 監視類を新しい曲のものへ差し替える
+    private func promoteStandby() {
+        guard let standby, let standbyPlayer else {
+            musicCrossfadeActive = false
+            player.volume = 1
+            return
+        }
+        crossfadeTask = nil
+        musicCrossfadeActive = false
+        fadingOutItem = nil
+        standbyStatusObservation?.invalidate()
+        standbyStatusObservation = nil
+        // 旧曲の視聴記録・キャプチャを確定して捨てる
+        if let previousID = currentVideoID {
+            MusicCacheStore.shared
+                .cancelPlaybackCapture(videoID: previousID)
+        }
+        releaseCaptureLoader()
+        flushWatchHistory()
+        loadTask?.cancel()
+        loadTask = nil
+        candidateTimeoutTask?.cancel()
+        candidateTimeoutTask = nil
+        sponsorBlockTask?.cancel()
+        sponsorBlockTask = nil
+        captionTask?.cancel()
+        captionTask = nil
+        delayedPlayTask?.cancel()
+        delayedPlayTask = nil
+        mediaResetTask?.cancel()
+        mediaResetTask = nil
+        stallWatchdogTask?.cancel()
+        stallWatchdogTask = nil
+        seekResumeTask?.cancel()
+        seekResumeTask = nil
+        loadGeneration += 1
+        let generation = loadGeneration
+        seekGeneration += 1
+        pendingSeekTarget = nil
+        cancelCoalescedSeek()
+        pendingResumeTime = 0
+        // プレーヤー入替。監視は旧から外して新へ付け直す
+        let oldPlayer = player
+        if let timeObserver {
+            oldPlayer.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
+        statusObservation?.invalidate()
+        statusObservation = nil
+        oldPlayer.pause()
+        oldPlayer.replaceCurrentItem(with: nil)
+        oldPlayer.volume = 0
+        player = standbyPlayer
+        player.volume = 1
+        self.standbyPlayer = oldPlayer
+        self.standby = nil
+        attachTimeObserver()
+        attachTimeControlObservation()
+        // 新しい曲の状態へ差し替える
+        currentVideoID = standby.video.id
+        currentAudioOnly = true
+        currentFileURL = standby.fileURL
+        currentStreamCandidate = standby.candidate
+        streamLoader = standby.loader
+        musicCacheContext = standby.fileURL == nil
+            ? (video: standby.video,
+               sourceBrowseID: standby.sourceBrowseID) : nil
+        if let resolution = standby.resolution {
+            candidates = resolution.candidates
+            // 再生中の候補を先頭にし、残りを候補
+            // フォールバック先として後ろに並べる
+            // （通常経路のattachと同じ監視・落下を付けるため）
+            let allAttempts = resolution.candidates.map {
+                (candidate: $0, proxied: false)
+            }
+            if let chosen = standby.candidate,
+               let chosenIndex = allAttempts.firstIndex(
+                   where: { $0.candidate.url == chosen.url }) {
+                attempts = [allAttempts[chosenIndex]]
+                    + allAttempts.enumerated()
+                        .filter { $0.offset != chosenIndex }
+                        .map { $0.element }
+            } else {
+                attempts = allAttempts
+            }
+            candidateIndex = 0
+            // 解決時刻はプリロード時点のものを引き継ぐ
+            // （昇格時点で600秒期限を延ばさない）
+            candidatesResolvedAt = standby.resolvedAt
+            tracking = resolution.tracking
+            trackingCPN = InnerTube.makeCPN()
+            if let info = resolution.info {
+                qualities = info.qualities
+                captionTracks = info.captionTracks
+            }
+        } else {
+            candidates = []
+            attempts = []
+            candidateIndex = 0
+            candidatesResolvedAt = nil
+            tracking = nil
+            trackingCPN = ""
+            qualities = []
+            captionTracks = []
+        }
+        currentAttemptProxied = false
+        allAttemptsFailed = false
+        lastFailureDiagnostic = ""
+        lastLoaderStatus = ""
+        lastLoaderStatusCandidateURL = nil
+        selectedQualityHeight = nil
+        hdrAvailable = false
+        hdrActiveHeight = nil
+        vp9Failed = false
+        chapters = []
+        sponsorSegments = []
+        skipNotice = nil
+        selectedCaptionID = nil
+        captionCues = []
+        currentCaption = nil
+        resetAudioTracks()
+        premiereDate = nil
+        isUpcoming = false
+        expectedDuration = standby.candidate?.audioOnlyFormat
+            == true
+            ? (standby.candidate?.expectedDuration
+               ?? standby.expectedDuration)
+            : standby.expectedDuration
+        pendingExpectedDuration = 0
+        duration = expectedDuration > 0
+            ? expectedDuration
+            : correctedDuration(
+                standby.item.duration.seconds)
+        currentTime = max(
+            standbyPlayer.currentTime().seconds, 0)
+        bufferedFraction = 0
+        clock.liveBehind = nil
+        loadStartedAt = Date()
+        resolveFinishedAt = Date()
+        readyAt = Date()
+        resolveTiming = standby.fileURL != nil
+            ? L("Musicキャッシュ") : L("クロスフェード")
+        firstFrameRecorded = true
+        playbackStarted = true
+        stallCount = 0
+        candidateFallCount = 0
+        isLoading = false
+        isBuffering = false
+        errorMessage = nil
+        ended = false
+        boosting = false
+        boostWasPlaying = false
+        effectiveRate = rate
+        // 昇格後の監視は通常経路（attach）と同等にする。
+        // ストリーム曲はアイテム失敗・無進捗で次の候補へ
+        // 落とし、候補が尽きた時だけエラーとして
+        // MusicView側の自動次曲へ繋げる。キャッシュ
+        // ファイル曲は候補が無いため、loadFileと同じく
+        // 失敗をエラーとして出すだけにする
+        let item = standby.item
+        attemptGeneration += 1
+        if attempts.indices.contains(candidateIndex) {
+            let attempt = attempts[candidateIndex]
+            let attemptIndex = candidateIndex
+            let currentAttemptGeneration = attemptGeneration
+            statusObservation = item.observe(
+                \.status, options: [.new]
+            ) { [weak self] item, _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          generation == self.loadGeneration,
+                          currentAttemptGeneration
+                            == self.attemptGeneration,
+                          attemptIndex == self.candidateIndex,
+                          item === self.player.currentItem
+                    else { return }
+                    switch item.status {
+                    case .readyToPlay:
+                        self.handleItemReady(
+                            item: item, attempt: attempt,
+                            generation: generation)
+                    case .failed:
+                        self.handleItemFailed(
+                            item: item, attempt: attempt,
+                            autoplay: true,
+                            generation: generation)
+                    default:
+                        break
+                    }
+                }
+            }
+            startStallWatchdog(
+                item: item, attempt: attempt,
+                autoplay: true, generation: generation)
+        } else {
+            statusObservation = item.observe(
+                \.status, options: [.new]
+            ) { [weak self] item, _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          generation == self.loadGeneration,
+                          item === self.player.currentItem,
+                          item.status == .failed else { return }
+                    self.isLoading = false
+                    self.isBuffering = false
+                    self.isPlaying = false
+                    self.wantsToPlay = false
+                    self.allAttemptsFailed = true
+                    if self.errorMessage == nil {
+                        self.errorMessage = L("再生できませんでした")
+                    }
+                }
+            }
+        }
+        WaveformAnalyzer.shared.itemChanged(item)
+        if wantsToPlay {
+            player.playImmediately(atRate: rate)
+            isPlaying = true
+        } else {
+            player.pause()
+            isPlaying = false
+        }
+        refreshBuffering()
+        // フェード中に既に失敗・準備完了していた分は
+        // KVOの変化通知が来ないため、現在状態で拾う
+        if attempts.indices.contains(candidateIndex) {
+            let attempt = attempts[candidateIndex]
+            if item.status == .failed {
+                handleItemFailed(
+                    item: item, attempt: attempt,
+                    autoplay: true, generation: generation)
+            } else if item.status == .readyToPlay {
+                handleItemReady(
+                    item: item, attempt: attempt,
+                    generation: generation)
+            }
+        } else if item.status == .failed {
+            isLoading = false
+            isBuffering = false
+            isPlaying = false
+            wantsToPlay = false
+            allAttemptsFailed = true
+            if errorMessage == nil {
+                errorMessage = L("再生できませんでした")
+            }
+        }
+        crossfadePromotionHandler?(
+            standby.video.id, standby.queueIndex)
+    }
+
     func stop() {
+        cancelMusicCrossfade(discardStandby: true)
         if let previousID = currentVideoID {
             MusicCacheStore.shared
                 .cancelPlaybackCapture(videoID: previousID)

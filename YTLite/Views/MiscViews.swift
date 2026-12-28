@@ -2623,6 +2623,10 @@ struct SettingsSheetView: View {
     private var musicAmbientBackground = true
     @AppStorage(Settings.musicPlaylistIconFollowTrackKey)
     private var playlistIconFollowTrack = false
+    @AppStorage(Settings.musicCrossfadeKey)
+    private var musicCrossfade = false
+    @AppStorage(Settings.musicGaplessKey)
+    private var musicGapless = false
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -3917,6 +3921,26 @@ struct SettingsSheetView: View {
                         settingsInfo = SettingsInfo(
                             title: L("アイコンを再生中の曲にする"),
                             message: L("ONにすると、再生元プレイリストのアイコンが再生中の曲のアートワークにフェードで切り替わります。OFFでは元のプレイリストアイコンのままです。"))
+                    }
+                }
+            }
+            Toggle(isOn: $musicCrossfade) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("クロスフェード"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("クロスフェード"),
+                            message: L("ONにすると次曲を事前に読み込み、曲の終わり5秒で次曲の始まりと重ねてフェードします。手動スキップ・リピート1曲・終端へのシークでは通常通り切り替えます。"))
+                    }
+                }
+            }
+            Toggle(isOn: $musicGapless) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("ギャップレス再生"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("ギャップレス再生"),
+                            message: L("ONにすると次曲を事前に読み込み、曲の終端で重ねずにすぐ切り替えて曲間の無音を減らします。クロスフェードもONの場合はクロスフェードが優先されます。"))
                     }
                 }
             }

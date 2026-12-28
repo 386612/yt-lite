@@ -743,6 +743,17 @@ enum Settings {
     static let musicPlaylistIconFollowTrackKey =
         "ytlite.musicPlaylistIconFollowTrack"
 
+    /// Musicのクロスフェード（デフォルトOFF）。ONの間は
+    /// 次曲を事前に読み込み、曲の終わり数秒で次曲の
+    /// 始まりと重ねてフェードする。OFFでは従来通り
+    /// 終わってから次曲を読み込む
+    static let musicCrossfadeKey = "ytlite.musicCrossfade"
+
+    /// Musicのギャップレス再生（デフォルトOFF）。ONの間は
+    /// 次曲を事前に読み込み、曲の終端で重ねずに即切り替える。
+    /// クロスフェードもONの場合はクロスフェードを優先する
+    static let musicGaplessKey = "ytlite.musicGapless"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"

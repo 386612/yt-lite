@@ -204,6 +204,13 @@ final class MusicQueueState: ObservableObject {
     /// 保留タスク（表示には使わない）
     var lastResolveAt: Date? = nil
     var pendingResolveTask: Task<Void, Never>? = nil
+    /// クロスフェード監視タスクと対象曲（表示には使わない）
+    var crossfadeMonitorTask: Task<Void, Never>? = nil
+    /// フェード対象・武装済みのキュー位置。曲IDだけだと
+    /// 同じ曲が複数ある場合に位置を取り違えるため位置で持つ
+    var crossfadeTargetIndex: Int? = nil
+    var crossfadeArmedIndex: Int? = nil
+    var crossfadeLastSeekCounter = 0
 }
 
 /// 再生バー／再生画面の展開アニメーション。
@@ -1265,6 +1272,12 @@ private struct MusicViewContent: View {
     // プレイリストアイコンの再生中曲への追従（デフォルトOFF）
     @AppStorage(Settings.musicPlaylistIconFollowTrackKey)
     private var playlistIconFollowTrack = false
+    // クロスフェード＋次曲プリロード（デフォルトOFF）
+    @AppStorage(Settings.musicCrossfadeKey)
+    private var musicCrossfade = false
+    // ギャップレス再生（デフォルトOFF）
+    @AppStorage(Settings.musicGaplessKey)
+    private var musicGapless = false
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1912,6 +1925,13 @@ private struct MusicViewContent: View {
             else { return }
             if repeatMode == 2 {
                 player.play()
+            } else if musicCrossfade || musicGapless,
+                      let nextIndex = autoNextIndex(),
+                      player.promotePreloadedNext(
+                          videoID: queue[nextIndex].id,
+                          queueIndex: nextIndex) {
+                // プリロード済み次曲へ即昇格済み。
+                // キュー位置は昇格ハンドラ側で進む
             } else {
                 playNext(auto: true)
             }
@@ -1922,6 +1942,7 @@ private struct MusicViewContent: View {
         _ content: Content) -> some View {
         content
         .onAppear {
+            startCrossfadeMonitorIfNeeded()
             // Now Playing（ロック画面等）の次曲／前曲は
             // キューを持つこちらで実行する。状態はMusicState
             // 共有のため、捕捉したビュー経由でも最新キューを見る
@@ -1951,6 +1972,38 @@ private struct MusicViewContent: View {
         }
         .onChange(of: shortcutCenter.counter) { _, _ in
             handleShortcutCommand()
+        }
+        .onChange(of: musicCrossfade) { _, enabled in
+            if enabled {
+                startCrossfadeMonitorIfNeeded()
+            } else if musicGapless {
+                // ギャップレス用に待機側は残し、進行中の
+                // フェードだけ止める
+                player.cancelMusicCrossfade(
+                    discardStandby: false)
+                state.queueState.crossfadeTargetIndex = nil
+                state.queueState.crossfadeArmedIndex = nil
+                startCrossfadeMonitorIfNeeded()
+            } else {
+                state.queueState.crossfadeMonitorTask?.cancel()
+                state.queueState.crossfadeMonitorTask = nil
+                player.cancelMusicCrossfade(
+                    discardStandby: true)
+                state.queueState.crossfadeTargetIndex = nil
+                state.queueState.crossfadeArmedIndex = nil
+            }
+        }
+        .onChange(of: musicGapless) { _, enabled in
+            if enabled {
+                startCrossfadeMonitorIfNeeded()
+            } else if !musicCrossfade {
+                state.queueState.crossfadeMonitorTask?.cancel()
+                state.queueState.crossfadeMonitorTask = nil
+                player.cancelMusicCrossfade(
+                    discardStandby: true)
+                state.queueState.crossfadeTargetIndex = nil
+                state.queueState.crossfadeArmedIndex = nil
+            }
         }
         .onChange(of: player.playbackStarted) { _, started in
             if started {
@@ -7044,6 +7097,158 @@ private struct MusicViewContent: View {
                         currentQueueSourceBrowseID)
             }
         }
+    }
+
+    /// 自動送りで次に来る曲の添字（playNext(auto: true)と
+    /// 同じ判定。リピート1曲・キュー末尾ではnil）
+    private func autoNextIndex() -> Int? {
+        guard !queue.isEmpty, repeatMode != 2 else { return nil }
+        if musicCache.isOffline {
+            let cached = queue.indices.filter {
+                musicCache.fileURL(for: queue[$0].id) != nil
+            }
+            if let next = cached.first(
+                where: { $0 > queueIndex }) {
+                return next
+            }
+            return repeatMode == 1 ? cached.first : nil
+        }
+        if queueIndex + 1 < queue.count {
+            return queueIndex + 1
+        }
+        return repeatMode == 1 ? 0 : nil
+    }
+
+    /// クロスフェード／ギャップレス監視。どちらかONの間だけ
+    /// 0.5秒ごとに残り時間を見て、30秒前から次曲を
+    /// プリロードする。クロスフェードONなら5秒前から
+    /// フェードし、ギャップレスだけなら終端で即切り替える。
+    /// 両方OFF時は待機側も捨てて従来通りの切替に戻る
+    private func startCrossfadeMonitorIfNeeded() {
+        player.crossfadePromotionHandler = {
+            [self] videoID, queueIndex in
+            handleCrossfadePromotion(
+                videoID: videoID, queueIndex: queueIndex)
+        }
+        // OFFの間は監視タスク自体を回さない
+        guard UserDefaults.standard.bool(
+                forKey: Settings.musicCrossfadeKey)
+                || UserDefaults.standard.bool(
+                    forKey: Settings.musicGaplessKey),
+              state.queueState.crossfadeMonitorTask == nil
+        else { return }
+        state.queueState.crossfadeMonitorTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+                crossfadeMonitorTick()
+            }
+        }
+    }
+
+    private func crossfadeMonitorTick() {
+        let queueState = state.queueState
+        // シーク直後は武装を解く（終端へのシークでは
+        // フェードせず通常切替にする）
+        if player.seekCounter
+            != queueState.crossfadeLastSeekCounter {
+            queueState.crossfadeLastSeekCounter =
+                player.seekCounter
+            queueState.crossfadeArmedIndex = nil
+        }
+        // 監視タスクが掴んだビューの@AppStorageに頼らず
+        // 設定値を直接読む（オンオフが即効くように）
+        let crossfadeEnabled = UserDefaults.standard.bool(
+            forKey: Settings.musicCrossfadeKey)
+        guard crossfadeEnabled
+                || UserDefaults.standard.bool(
+                    forKey: Settings.musicGaplessKey)
+        else { return }
+        // フェード中の条件崩れ（リピート1曲への変更・
+        // キュー編集で次曲が変わった等）は中止する
+        if player.musicCrossfadeActive {
+            if repeatMode == 2
+                || autoNextIndex()
+                    != queueState.crossfadeTargetIndex {
+                player.cancelMusicCrossfade(
+                    discardStandby: false)
+                queueState.crossfadeTargetIndex = nil
+                queueState.crossfadeArmedIndex = nil
+            }
+            return
+        }
+        guard let track = currentTrack,
+              player.currentVideoID == track.id,
+              player.isPlaying, player.duration > 0,
+              let nextIndex = autoNextIndex()
+        else { return }
+        let remaining = player.duration - player.currentTime
+        guard remaining > 0 else { return }
+        let next = queue[nextIndex]
+        if remaining > 6.5 {
+            queueState.crossfadeArmedIndex = nextIndex
+        }
+        if remaining <= 30 {
+            player.preloadNextMusicTrack(
+                video: next, queueIndex: nextIndex,
+                sourceBrowseID: queueSourceBrowseIDs.indices
+                    .contains(nextIndex)
+                    ? queueSourceBrowseIDs[nextIndex] : nil,
+                fileURL: musicCache.fileURL(for: next.id),
+                expectedDuration: (next.durationSeconds
+                    ?? musicCache.durationSeconds(for: next.id))
+                    .map(Double.init) ?? 0)
+        }
+        if crossfadeEnabled, player.rate == 1,
+           player.duration > 12,
+           remaining <= 5.2, remaining > 0.8,
+           queueState.crossfadeArmedIndex == nextIndex,
+           player.beginMusicCrossfade(
+               videoID: next.id, queueIndex: nextIndex,
+               fadeSeconds: min(5, remaining)) {
+            queueState.crossfadeTargetIndex = nextIndex
+            queueState.crossfadeArmedIndex = nil
+        }
+    }
+
+    /// クロスフェード昇格時のキュー側更新。再生自体は
+    /// Player側で切り替わっているため、ここでは位置と
+    /// 表示・キャッシュ予約だけを次曲へ合わせる
+    private func handleCrossfadePromotion(
+        videoID: String, queueIndex promotedIndex: Int) {
+        state.queueState.crossfadeTargetIndex = nil
+        state.queueState.crossfadeArmedIndex = nil
+        // 同じ曲が複数ある場合は昇格した位置をそのまま使う。
+        // フェード直前のキュー編集で位置がずれた時だけ
+        // 曲IDで探し直す
+        let index: Int
+        if queue.indices.contains(promotedIndex),
+           queue[promotedIndex].id == videoID {
+            index = promotedIndex
+        } else if let found = queue.firstIndex(
+            where: { $0.id == videoID }) {
+            index = found
+        } else {
+            return
+        }
+        queueIndex = index
+        let video = queue[index]
+        session.presentedVideo = nil
+        session.currentVideo = video
+        session.isMusicTrack = true
+        player.sponsorBlockEnabled = false
+        player.loopEnabled = false
+        musicCache.protectedID = video.id
+        state.queueState.consecutiveFailureCount = 0
+        if musicCache.fileURL(for: video.id) != nil {
+            musicCache.touch(video.id)
+            if let seconds = video.durationSeconds {
+                musicCache.recordDuration(
+                    videoID: video.id, seconds: seconds)
+            }
+        }
+        scheduleMusicCache()
     }
 
     private func playNext(auto: Bool) {
