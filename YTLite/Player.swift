@@ -3892,6 +3892,13 @@ final class PlayerController: ObservableObject {
                 self.discardStandby()
             }
         }
+        // 波形タップは待機中（一時停止・音量0）のうちに
+        // 先付けする。昇格後に付けると再生中アイテムへの
+        // audioMix再設定で音声経路が再構成され、一瞬無音に
+        // なる（アートワーク切替のタイミングで止まって
+        // 聞こえる実機報告）。解析対象は本線のままなので
+        // フェード中に波形へ次曲が混ざることはない
+        WaveformAnalyzer.shared.prepareStandbyItem(track.item)
         standbyPlayer.replaceCurrentItem(with: track.item)
         standbyPlayer.pause()
     }
@@ -3931,6 +3938,10 @@ final class PlayerController: ObservableObject {
         else { return false }
         musicCrossfadeActive = true
         fadingOutItem = player.currentItem
+        // 先付けが間に合っていなければ再生開始前に付ける
+        // （付け済みなら何もしない）。解析対象は昇格まで
+        // 本線のまま
+        WaveformAnalyzer.shared.prepareStandbyItem(standby.item)
         standbyPlayer.volume = 0
         standbyPlayer.playImmediately(atRate: rate)
         let fade = max(fadeSeconds, 0.5)
@@ -3971,6 +3982,9 @@ final class PlayerController: ObservableObject {
         else { return false }
         wantsToPlay = true
         ended = false
+        // 解析対象を次曲へ切り替えてから鳴らす。タップは
+        // 待機中に先付け済みなのでaudioMixには触らない
+        WaveformAnalyzer.shared.itemChanged(standby.item)
         standbyPlayer?.volume = 1
         standbyPlayer?.playImmediately(atRate: rate)
         promoteStandby()

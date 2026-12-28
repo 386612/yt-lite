@@ -31,7 +31,8 @@
       "size": 2626822,
       "appPermissions": {
         "entitlements": [
-          "com.apple.developer.siri"
+          "com.apple.developer.siri",
+          "com.apple.security.application-groups"
         ],
         "privacy": {
           "NSMicrophoneUsageDescription": "音声検索にマイクを使用します。",

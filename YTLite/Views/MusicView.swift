@@ -343,6 +343,29 @@ final class MusicLyricsState: ObservableObject {
     var lyricsProviderSaveTask: Task<Void, Never>?
 }
 
+/// Musicコメントの取得・表示。曲ID＝videoIdのため
+/// 通常動画のコメント取得をそのまま使う。取得は
+/// コメントを開いた時だけで、表示は閲覧のみ。
+/// 保持は直近1曲分だけ（開き直しで取り直さないため）
+final class MusicCommentsState: ObservableObject {
+    @Published var showComments: Bool = false
+    @Published var comments: [CommentItem] = []
+    /// commentsがどの曲のものか。曲が変わったら
+    /// 前曲分を表示せず取り直す
+    @Published var loadedTrackID: String?
+    @Published var loadingTrackID: String?
+    /// 取得失敗・コメント無効の曲。開き直すたびに
+    /// 取り直さないようセッション内だけ覚える
+    @Published var failedTrackIDs: Set<String> = []
+    @Published var continuation: String?
+    @Published var initialContinuation: String?
+    @Published var sortTokens: CommentSortTokens?
+    @Published var countText: String?
+    /// 取得世代。曲送りで古い取得が後から
+    /// 新しい曲の表示を上書きしないようにする
+    var generation: Int = 0
+}
+
 /// 分割した状態グループの入れ物（購読対象ではない）。
 /// タブ中身（Root側TabViewの3タブ）と再生バー等の
 /// オーバーレイが別々のMusicViewになるため、状態は
@@ -359,6 +382,7 @@ final class MusicState {
     let chrome = MusicChromeState()
     let waveform = MusicWaveformState()
     let lyricsState = MusicLyricsState()
+    let commentsState = MusicCommentsState()
 
     /// navはRootが購読するため外から渡す
     init(nav: MusicNavigationState = MusicNavigationState()) {
@@ -427,7 +451,8 @@ struct MusicView: View {
                        state.nowPlaying.objectWillChange,
                        state.chrome.objectWillChange,
                        state.waveform.objectWillChange,
-                       state.lyricsState.objectWillChange]
+                       state.lyricsState.objectWillChange,
+                       state.commentsState.objectWillChange]
         case .all:
             // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
             // 一つの画面で全部表示するため全グループを購読する
@@ -440,7 +465,8 @@ struct MusicView: View {
                        state.nowPlaying.objectWillChange,
                        state.chrome.objectWillChange,
                        state.waveform.objectWillChange,
-                       state.lyricsState.objectWillChange]
+                       state.lyricsState.objectWillChange,
+                       state.commentsState.objectWillChange]
         }
         return objects.map { $0.eraseToAnyPublisher() }
     }
@@ -1169,6 +1195,7 @@ private struct MusicViewContent: View {
     /// 全画面アートワークは再生画面側に静止で出す
     private var hidesArtworkLayer: Bool {
         waveformHidesArtwork || showLyrics
+            || showMusicComments
             || !musicArtworkAnimation
     }
     /// アートワークを停止時の寸法へ縮めるか。再生意図が
@@ -1205,6 +1232,12 @@ private struct MusicViewContent: View {
     private var showLyrics: Bool {
         get { state.lyricsState.showLyrics }
         nonmutating set { state.lyricsState.showLyrics = newValue }
+    }
+    private var showMusicComments: Bool {
+        get { state.commentsState.showComments }
+        nonmutating set {
+            state.commentsState.showComments = newValue
+        }
     }
     private var lyricsCache: [String: MusicLyrics] {
         get { state.lyricsState.lyricsCache }
@@ -1278,6 +1311,9 @@ private struct MusicViewContent: View {
     // ギャップレス再生（デフォルトOFF）
     @AppStorage(Settings.musicGaplessKey)
     private var musicGapless = false
+    // コメントボタン（デフォルトON）
+    @AppStorage(Settings.musicCommentsKey)
+    private var musicCommentsEnabled = true
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1578,6 +1614,8 @@ private struct MusicViewContent: View {
                    value: nowPlayingProgress)
         .animation(.easeInOut(duration: 0.3), value: showLyrics)
         .animation(.easeInOut(duration: 0.3),
+                   value: showMusicComments)
+        .animation(.easeInOut(duration: 0.3),
                    value: waveformStyle)
         .animation(.easeInOut(duration: 0.3),
                    value: artworkPosition)
@@ -1672,6 +1710,7 @@ private struct MusicViewContent: View {
         // 完了で立つnowPlayingExpandedSettledで判定する。
         // 棒は軽いので従来通り遷移中も出す
         if waveformStyle != .off, !showLyrics,
+           !showMusicComments,
            fullArtworkFrame != .zero {
             CircularWaveformView(
                 style: waveformStyle,
@@ -1856,6 +1895,9 @@ private struct MusicViewContent: View {
                 if showLyrics {
                     loadLyrics(track)
                 }
+                if showMusicComments {
+                    loadMusicComments(track)
+                }
             }
         }
         .onChange(of: session.musicNowPlayingRequestCounter) { _, _ in
@@ -1883,6 +1925,18 @@ private struct MusicViewContent: View {
         content
         .onChange(of: showLyrics) { _, _ in
             updateWaveformAnalyzer()
+        }
+        .onChange(of: showMusicComments) { _, _ in
+            updateWaveformAnalyzer()
+        }
+        .onChange(of: musicCommentsEnabled) { _, enabled in
+            // 設定で切ったら表示中でも閉じて
+            // アートワークへ戻す（ボタンも消える）
+            if !enabled, showMusicComments {
+                withAnimation(.easeInOut(duration: 0.3)) {
+                    showMusicComments = false
+                }
+            }
         }
         .onChange(of: waveformAnalyzing) { _, _ in
             updateWaveformAnalyzer()
@@ -4501,7 +4555,8 @@ private struct MusicViewContent: View {
                         value.translation.height > 0
                         && abs(value.translation.height)
                             > abs(value.translation.width) * 1.2
-                        && (!showLyrics || value.startLocation.y < 120)
+                        && ((!showLyrics && !showMusicComments)
+                            || value.startLocation.y < 120)
                 }
                 guard nowPlayingPullLocked == true else { return }
                 if isFirst {
@@ -4609,7 +4664,7 @@ private struct MusicViewContent: View {
                     // いない時は同じ場所に波形の切替チップを出す
                     if showLyrics {
                         lyricsProviderChip(track)
-                    } else {
+                    } else if !showMusicComments {
                         waveformChip
                     }
                 }
@@ -4621,7 +4676,10 @@ private struct MusicViewContent: View {
 
             if showLyrics, nowPlayingProgress > 0.01 {
                 lyricsView(track)
-            } else if showLyrics {
+            } else if showMusicComments,
+                      nowPlayingProgress > 0.01 {
+                musicCommentsView(track)
+            } else if showLyrics || showMusicComments {
                 Spacer()
             } else {
             Spacer()
@@ -4820,6 +4878,11 @@ private struct MusicViewContent: View {
                     // フェードで切り替える
                     withAnimation(.easeInOut(duration: 0.3)) {
                         showLyrics.toggle()
+                        // 歌詞とコメントは同じ枠の差し替え
+                        // なので、片方を開いたら他方は閉じる
+                        if showLyrics {
+                            showMusicComments = false
+                        }
                     }
                     if showLyrics { loadLyrics(track) }
                 } label: {
@@ -4842,6 +4905,39 @@ private struct MusicViewContent: View {
                     .frame(maxWidth: .infinity, minHeight: 32)
                 }
                 .accessibilityLabel(L("歌詞"))
+                // コメント（設定でOFFならボタン自体を出さない。
+                // 取得は開いた時だけで、表示は閲覧のみ）
+                if musicCommentsEnabled {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.3)) {
+                            showMusicComments.toggle()
+                            if showMusicComments {
+                                showLyrics = false
+                            }
+                        }
+                        if showMusicComments {
+                            loadMusicComments(track)
+                        }
+                    } label: {
+                        ZStack {
+                            if showMusicComments {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.white)
+                                    .frame(width: 32, height: 32)
+                                    .overlay {
+                                        Image(systemName: "text.bubble")
+                                            .blendMode(.destinationOut)
+                                    }
+                                    .compositingGroup()
+                            } else {
+                                Image(systemName: "text.bubble")
+                                    .foregroundColor(.white)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .accessibilityLabel(L("コメント"))
+                }
                 // AirPlay／出力先（イヤホン接続時は
                 // デバイス名を下に出す）
                 AirPlayRouteView()
@@ -5105,7 +5201,8 @@ private struct MusicViewContent: View {
         .onTapGesture {
             // 歌詞表示中は判定を残さない（allowsHitTestingを
             // 最後に付け直した上で、ここでも二重に防ぐ）
-            if showLyrics, progress > 0.5 { return }
+            if (showLyrics || showMusicComments),
+               progress > 0.5 { return }
             if progress > 0.5 {
                 player.togglePlayPause()
             } else {
@@ -5477,7 +5574,8 @@ private struct MusicViewContent: View {
     /// 膜の描画だけシート中は止める）
     private var waveformAnalyzing: Bool {
         scenePhase == .active
-            && isPresented && !showLyrics && player.isPlaying
+            && isPresented && !showLyrics
+            && !showMusicComments && player.isPlaying
             && (nowPlayingProgress > 0.55
                 || (waveformStyle == .membrane
                     && nowPlayingProgress > 0.01))
@@ -5918,6 +6016,137 @@ private struct MusicViewContent: View {
                        ? (lyricsFailedIDs.contains(track.id)
                           ? "failed" : "loading")
                        : "loaded")
+        }
+    }
+
+    /// コメント表示。歌詞と同じ枠へアートワークと
+    /// 差し替えて出す。取得済み分は通常動画と同じ
+    /// コメント一覧を閲覧のみ・背景透明で流用し、
+    /// 再生画面の白文字に合わせてダーク配色へ固定する
+    @ViewBuilder
+    private func musicCommentsView(_ track: VideoItem)
+        -> some View {
+        ZStack {
+            if state.commentsState.loadedTrackID == track.id,
+               !state.commentsState.comments.isEmpty {
+                CommentsSheetView(
+                    comments: state.commentsState.comments,
+                    countText: state.commentsState.countText,
+                    videoID: track.id,
+                    continuation: state.commentsState.continuation,
+                    initialContinuation:
+                        state.commentsState.initialContinuation,
+                    initialSortTokens: state.commentsState.sortTokens,
+                    onSeek: { player.seek(to: $0) },
+                    readOnly: true,
+                    transparentBackground: true,
+                    edgeFade: true)
+                    // 曲ごとに作り直し、前曲のスクロール位置と
+                    // 追加取得分を持ち越さない
+                    .id(track.id)
+                    .environment(\.colorScheme, .dark)
+                    .transition(.opacity)
+            } else if state.commentsState.loadedTrackID == track.id
+                        || state.commentsState.failedTrackIDs
+                            .contains(track.id) {
+                VStack {
+                    Spacer()
+                    Text(verbatim: L("コメントがありません"))
+                        .font(.footnote).foregroundColor(.gray)
+                    Spacer()
+                }
+                .transition(.opacity)
+            } else if musicCache.isOffline {
+                VStack {
+                    Spacer()
+                    Text(verbatim: L(Settings.offlineModeEnabled
+                                     ? "オフラインモードです"
+                                     : "オフラインです"))
+                        .font(.footnote).foregroundColor(.gray)
+                    Spacer()
+                }
+                .transition(.opacity)
+            } else {
+                // 取得中はくるくるではなく、コメント一覧と
+                // 同じ形のスケルトン（取得完了時の跳ね防止）
+                MusicCommentsLoadingSkeleton()
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .animation(.easeOut(duration: 0.35),
+                   value: state.commentsState.loadedTrackID == track.id
+                       ? "loaded"
+                       : (state.commentsState.failedTrackIDs
+                              .contains(track.id)
+                          ? "failed" : "loading"))
+    }
+
+    /// コメント取得。開いた時（と開いたまま曲が
+    /// 変わった時）だけ走る。watch（WEB next）で
+    /// コメント用トークンを取り、続けて本文を取る
+    /// 2通信で、同じ曲の開き直しでは保持分を使う
+    private func loadMusicComments(_ track: VideoItem) {
+        let commentsState = state.commentsState
+        let id = track.id
+        // オフラインでは取得せず、失敗としても覚えない
+        // （戻った時に開き直せば取れる）
+        guard !musicCache.isOffline,
+              commentsState.loadedTrackID != id,
+              commentsState.loadingTrackID != id,
+              !commentsState.failedTrackIDs.contains(id)
+        else { return }
+        commentsState.generation += 1
+        let generation = commentsState.generation
+        commentsState.loadingTrackID = id
+        Task {
+            var loaded: [CommentItem] = []
+            var nextToken: String?
+            var initialToken: String?
+            var sortTokens: CommentSortTokens?
+            var countText: String?
+            var succeeded = false
+            if let page = try? await dataAPI.watch(videoID: id) {
+                initialToken = page.commentsContinuation
+                sortTokens = page.commentsSortTokens
+                if let token = page.commentsContinuation {
+                    if let fetched = try? await dataAPI
+                        .commentsPage(continuation: token) {
+                        loaded = fetched.comments
+                        nextToken = fetched.continuation
+                        sortTokens = fetched.sortTokens
+                            ?? sortTokens
+                        countText = fetched.commentCount.map {
+                            Format.compactCount($0)
+                        }
+                        succeeded = true
+                    }
+                } else {
+                    // コメント無効の曲。トークンが無いこと
+                    // 自体が答えなので失敗扱いにしない
+                    succeeded = true
+                }
+            }
+            // 曲送りで古くなった取得は捨てる
+            guard commentsState.generation == generation
+            else { return }
+            if commentsState.loadingTrackID == id {
+                commentsState.loadingTrackID = nil
+            }
+            if succeeded {
+                commentsState.comments = loaded
+                commentsState.loadedTrackID = id
+                commentsState.continuation = nextToken
+                commentsState.initialContinuation = initialToken
+                commentsState.sortTokens = sortTokens
+                commentsState.countText = countText
+            } else {
+                if commentsState.failedTrackIDs.count > 100 {
+                    commentsState.failedTrackIDs = []
+                }
+                commentsState.failedTrackIDs.insert(id)
+            }
         }
     }
 
@@ -9273,6 +9502,126 @@ private struct LyricsLoadingSkeleton: View {
                     shown = true
                 }
             }
+        }
+    }
+}
+
+/// Musicコメント取得中のスケルトン。取得後の
+/// コメント一覧（見出し＋並び替えチップ＋
+/// アイコン32ptの行、余白16・行間20）と同じ
+/// 寸法にして、取得完了時のレイアウト跳ねを
+/// 小さくする。背景はアートワークが透けるため
+/// 歌詞スケルトンと同じ白の半透明＋シマー
+private struct MusicCommentsLoadingSkeleton: View {
+    @State private var phase: CGFloat = -1
+
+    /// 行ごとの本文行の幅割合（行数もばらつかせる）
+    private let lineRatios: [[CGFloat]] = [
+        [0.96, 0.72],
+        [0.88, 0.94, 0.46],
+        [0.92, 0.58],
+        [0.98, 0.84, 0.64],
+        [0.76, 0.42],
+        [0.94, 0.68],
+    ]
+    /// 行ごとの名前バーの幅
+    private let nameWidths: [CGFloat] =
+        [92, 64, 118, 76, 104, 58]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 見出し＋並び替えチップの置き場
+            HStack(spacing: 8) {
+                bar(width: 72, height: 18)
+                ForEach(0..<3, id: \.self) { _ in
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(width: 52, height: 24)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 20) {
+                ForEach(lineRatios.indices, id: \.self) { row in
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle()
+                            .fill(Color.white.opacity(0.14))
+                            .frame(width: 32, height: 32)
+                        VStack(alignment: .leading, spacing: 6) {
+                            bar(width: nameWidths[row],
+                                height: 12)
+                            ForEach(lineRatios[row].indices,
+                                    id: \.self) { line in
+                                bar(width: nil, height: 14)
+                                    .scaleEffect(
+                                        x: lineRatios[row][line],
+                                        anchor: .leading)
+                            }
+                            bar(width: 44, height: 12)
+                        }
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 40)
+            // 取得後の一覧と同じ上下端フェード
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.10),
+                        .init(color: .black, location: 0.90),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear {
+            withAnimation(.linear(duration: 1.2)
+                .repeatForever(autoreverses: false)) {
+                phase = 1
+            }
+        }
+    }
+
+    /// 幅指定ありは固定幅、なしは列いっぱい
+    @ViewBuilder
+    private func bar(width: CGFloat?, height: CGFloat)
+        -> some View {
+        let shape = RoundedRectangle(cornerRadius: 4)
+        if let width {
+            shape.fill(Color.white.opacity(0.14))
+                .overlay { shimmer }
+                .clipShape(shape)
+                .frame(width: width, height: height)
+        } else {
+            shape.fill(Color.white.opacity(0.14))
+                .overlay { shimmer }
+                .clipShape(shape)
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+        }
+    }
+
+    private var shimmer: some View {
+        GeometryReader { geo in
+            LinearGradient(
+                colors: [.clear, .white.opacity(0.28), .clear],
+                startPoint: .leading, endPoint: .trailing)
+                .offset(x: phase * geo.size.width)
         }
     }
 }

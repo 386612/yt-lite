@@ -130,23 +130,45 @@ final class WaveformAnalyzer: ObservableObject {
     /// FFT解析を実行するか。波形が見えている時だけtrue。
     /// オーディオスレッドのprocessが読むためlockで守る
     private var isAnalyzing = false
-    private weak var attachedItem: AVPlayerItem?
-    /// attachの非同期処理が進行中のアイテム（同じアイテム
-    /// への二重attachでaudioMixを二度設定しないため）
-    private weak var attachingItem: AVPlayerItem?
-    /// attachの世代。古い非同期処理が後から
-    /// audioMixを設定しないようにする
-    private var attachGeneration = 0
-    private var tap: MTAudioProcessingTap?
+    /// タップを付け済み／付け処理中のアイテム。クロス
+    /// フェードの待機側は再生開始前にタップを付けておき、
+    /// 昇格時にaudioMixを再設定しない（再生中の付け替えは
+    /// 音声経路の再構成で一瞬無音になる）。本線と待機側の
+    /// 両方にタップが付くため、アイテム単位で覚える
+    private final class TappedItem {
+        weak var item: AVPlayerItem?
+        var tap: MTAudioProcessingTap?
+        init(item: AVPlayerItem) { self.item = item }
+    }
+    private var tappedItems: [ObjectIdentifier: TappedItem] = [:]
+    /// タップごとの文脈。本線と待機側でタップが2つ同時に
+    /// 生きるため、どのアイテムのサンプルかと、その形式を
+    /// タップ側に持たせる（形式を解析器で共有すると、
+    /// 待機側のprepareが本線の解析を壊す）
+    private final class TapContext {
+        weak var analyzer: WaveformAnalyzer?
+        let itemID: ObjectIdentifier
+        var sampleRate: Double = 44100
+        var channels: Int = 2
+        var isFloat = true
+        /// 整数PCMの場合のビット数（16/32のみ解析対象。
+        /// Float前提だけだと整数形式の経路で波形が平らになる）
+        var integerBits = 0
+        var isInterleaved = true
+        init(analyzer: WaveformAnalyzer,
+             itemID: ObjectIdentifier) {
+            self.analyzer = analyzer
+            self.itemID = itemID
+        }
+    }
+    /// 解析対象にするアイテム（本線）。待機側タップの
+    /// サンプルはフェード中もここが本線の間は捨てるので、
+    /// 波形に次曲が混ざらない。昇格で切り替える。
+    /// オーディオスレッドのprocessが読むためlockで守る
+    private var activeItemID: ObjectIdentifier?
 
     private let lock = NSLock()
     private var sampleRate: Double = 44100
-    private var channels: Int = 2
-    private var isFloat = true
-    /// 整数PCMの場合のビット数（16/32のみ解析対象。
-    /// Float前提だけだと整数形式の経路で波形が平らになる）
-    private var integerBits = 0
-    private var isInterleaved = true
     private var pending: [Float] = []
     /// 解析用スクラッチ（オーディオスレッドで確保しない）
     private var scratchWindowed = [Float](
@@ -251,40 +273,57 @@ final class WaveformAnalyzer: ObservableObject {
                 Array(repeating: 0,
                       count: Self.bandCount))
         }
-        if let currentItem { attach(to: currentItem) }
+        if let currentItem { itemChanged(currentItem) }
     }
 
     /// 再生アイテムが変わった時にPlayerControllerから呼ばれる
     /// （Musicの音声のみ再生の時だけ）。波形のオン／オフや
-    /// ミニ・歌詞表示に関わらず常時付ける（再生開始前なので
-    /// 無音は出ない想定）
+    /// ミニ・歌詞表示に関わらず常時付ける。解析対象も
+    /// このアイテムへ切り替える。クロスフェード昇格時は
+    /// 待機側へ先付け済みのためaudioMixには触らず、
+    /// 解析対象の切り替えだけになる（再生中の付け替えで
+    /// 出る一瞬の無音を避ける）
     func itemChanged(_ item: AVPlayerItem) {
+        lock.lock()
+        if activeItemID != ObjectIdentifier(item) {
+            activeItemID = ObjectIdentifier(item)
+            // 前曲のサンプルを持ち越さない
+            pending.removeAll(keepingCapacity: true)
+        }
+        lock.unlock()
+        attach(to: item)
+    }
+
+    /// クロスフェード／ギャップレスの待機側アイテムへ、
+    /// 再生開始前（一時停止・音量0の間）にタップだけ
+    /// 先付けする。解析対象は本線のままなので、フェード中に
+    /// 次曲のサンプルが波形へ混ざることはない
+    func prepareStandbyItem(_ item: AVPlayerItem) {
         attach(to: item)
     }
 
     private func attach(to item: AVPlayerItem) {
-        if attachedItem === item,
-           tap != nil || attachingItem === item { return }
-        attachedItem = item
-        attachingItem = item
-        // 前のアイテムのタップを持ち越さない（失敗時に
-        // 再試行できるようにする。旧アイテム側のaudioMixは
-        // そのまま残るが、再生対象ではない）
-        tap = nil
-        attachGeneration += 1
-        let generation = attachGeneration
+        // 消えたアイテムの記録を掃除する（本線＋待機側の
+        // 数件しか溜まらない）
+        tappedItems = tappedItems.filter { $0.value.item != nil }
+        let id = ObjectIdentifier(item)
+        // 付け済み・付け処理中ならaudioMixに触らない
+        if tappedItems[id] != nil { return }
+        let entry = TappedItem(item: item)
+        tappedItems[id] = entry
         Task { @MainActor [weak self] in
-            guard let self,
-                  self.attachGeneration == generation,
-                  self.attachedItem === item else { return }
+            guard let self else { return }
             let tracks = try? await item.asset.loadTracks(
                 withMediaType: .audio)
-            guard self.attachGeneration == generation,
-                  self.attachedItem === item else { return }
-            self.attachingItem = nil
             guard let track = tracks?.first,
-                  let tap = self.makeTap() else { return }
-            self.tap = tap
+                  let tap = self.makeTap(itemID: id) else {
+                // 失敗時は記録を消して次回再試行できるようにする
+                if self.tappedItems[id] === entry {
+                    self.tappedItems[id] = nil
+                }
+                return
+            }
+            entry.tap = tap
             let params = AVMutableAudioMixInputParameters(
                 track: track)
             params.audioTapProcessor = tap
@@ -326,19 +365,26 @@ final class WaveformAnalyzer: ObservableObject {
         }
     }
 
-    private func makeTap() -> MTAudioProcessingTap? {
+    private func makeTap(itemID: ObjectIdentifier)
+        -> MTAudioProcessingTap? {
+        let context = TapContext(analyzer: self, itemID: itemID)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
-            clientInfo: Unmanaged.passUnretained(self).toOpaque(),
+            // 文脈はタップの寿命まで保持し、finalizeで解放する
+            clientInfo: Unmanaged.passRetained(context).toOpaque(),
             init: { _, clientInfo, tapStorageOut in
                 tapStorageOut.pointee = clientInfo
             },
-            finalize: { _ in },
+            finalize: { tap in
+                let storage = MTAudioProcessingTapGetStorage(tap)
+                Unmanaged<TapContext>.fromOpaque(storage).release()
+            },
             prepare: { tap, _, format in
                 let storage = MTAudioProcessingTapGetStorage(tap)
-                let analyzer = Unmanaged<WaveformAnalyzer>
+                let context = Unmanaged<TapContext>
                     .fromOpaque(storage).takeUnretainedValue()
-                analyzer.prepare(format: format.pointee)
+                context.analyzer?.prepare(
+                    format: format.pointee, context: context)
             },
             unprepare: { _ in },
             process: { tap, numberFrames, _,
@@ -354,34 +400,44 @@ final class WaveformAnalyzer: ObservableObject {
                 flagsOut.pointee = outFlags
                 guard status == noErr, framesOut > 0 else { return }
                 let storage = MTAudioProcessingTapGetStorage(tap)
-                let analyzer = Unmanaged<WaveformAnalyzer>
+                let context = Unmanaged<TapContext>
                     .fromOpaque(storage).takeUnretainedValue()
-                analyzer.process(bufferList: bufferListInOut,
-                                 frames: Int(framesOut))
+                context.analyzer?.process(
+                    bufferList: bufferListInOut,
+                    frames: Int(framesOut), context: context)
             })
         var tap: MTAudioProcessingTap?
         let status = MTAudioProcessingTapCreate(
             kCFAllocatorDefault, &callbacks,
             kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
-        return status == noErr ? tap : nil
+        guard status == noErr, let tap else {
+            // 生成失敗時はfinalizeが呼ばれないためここで解放する
+            Unmanaged.passUnretained(context).release()
+            return nil
+        }
+        return tap
     }
 
-    private func prepare(format: AudioStreamBasicDescription) {
-        lock.lock()
-        sampleRate = format.mSampleRate > 0
+    private func prepare(format: AudioStreamBasicDescription,
+                         context: TapContext) {
+        context.sampleRate = format.mSampleRate > 0
             ? format.mSampleRate : 44100
-        channels = max(1, Int(format.mChannelsPerFrame))
-        isFloat = format.mFormatFlags
+        context.channels = max(1, Int(format.mChannelsPerFrame))
+        context.isFloat = format.mFormatFlags
             & kAudioFormatFlagIsFloat != 0
-        integerBits = !isFloat
+        context.integerBits = !context.isFloat
             && format.mFormatFlags
                 & kAudioFormatFlagIsSignedInteger != 0
             ? Int(format.mBitsPerChannel) : 0
-        isInterleaved = format.mFormatFlags
+        context.isInterleaved = format.mFormatFlags
             & kAudioFormatFlagIsNonInterleaved == 0
-        pending.removeAll(keepingCapacity: true)
-        if pending.capacity < Self.fftSize * 4 {
-            pending.reserveCapacity(Self.fftSize * 4)
+        lock.lock()
+        // 待機側のprepareで本線の溜め込みを消さない
+        if activeItemID == context.itemID {
+            pending.removeAll(keepingCapacity: true)
+            if pending.capacity < Self.fftSize * 4 {
+                pending.reserveCapacity(Self.fftSize * 4)
+            }
         }
         lock.unlock()
     }
@@ -390,11 +446,20 @@ final class WaveformAnalyzer: ObservableObject {
     /// 1024サンプル溜まるごとにFFTし、512サンプル進める
     private func process(
         bufferList: UnsafeMutablePointer<AudioBufferList>,
-        frames: Int) {
+        frames: Int, context: TapContext) {
         // オーディオスレッドを止めない。lockが取れなければ
         // この塊の解析だけ捨てる（音声自体は既に通っている）
         guard lock.try() else { return }
         defer { lock.unlock() }
+        // 解析対象（本線）以外のサンプルは捨てる。クロス
+        // フェード中は待機側タップにも次曲が流れるが、
+        // 波形へ混ざらない。昇格で対象が切り替わる
+        guard activeItemID == context.itemID else { return }
+        sampleRate = context.sampleRate
+        let isFloat = context.isFloat
+        let integerBits = context.integerBits
+        let isInterleaved = context.isInterleaved
+        let channels = context.channels
         // 波形が見えていない間は解析せず素通りする
         // （タップ自体は付けっぱなし）
         // Floatと符号付き整数PCM（16/32bit）だけ解析する。

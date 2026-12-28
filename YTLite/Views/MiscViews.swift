@@ -2627,6 +2627,8 @@ struct SettingsSheetView: View {
     private var musicCrossfade = false
     @AppStorage(Settings.musicGaplessKey)
     private var musicGapless = false
+    @AppStorage(Settings.musicCommentsKey)
+    private var musicComments = true
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -3941,6 +3943,16 @@ struct SettingsSheetView: View {
                         settingsInfo = SettingsInfo(
                             title: L("ギャップレス再生"),
                             message: L("ONにすると次曲を事前に読み込み、曲の終端で重ねずにすぐ切り替えて曲間の無音を減らします。クロスフェードもONの場合はクロスフェードが優先されます。"))
+                    }
+                }
+            }
+            Toggle(isOn: $musicComments) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("コメントボタン"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("コメントボタン"),
+                            message: L("ONにすると、Music再生画面の下部にコメントボタンを出します。押すとアートワークと差し替えて、その曲のYouTubeコメントを表示します（閲覧のみ）。コメントの取得は開いた時だけ行います。"))
                     }
                 }
             }

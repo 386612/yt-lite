@@ -345,6 +345,35 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 表示中はnowPlayingSuppressedで消す）。
     /// LCゲストでシステム表示に出るかは実機未確認
     private func setupNowPlaying() {
+        // Musicウィジェットのボタン（AudioPlaybackIntentとして
+        // 本体プロセスで実行される）の実行先。Musicの曲が
+        // 無い時は操作しない（通常動画再生中にウィジェットの
+        // 次曲でMusicキューを進めないため）
+        MusicWidgetActionHandler.handler = { [weak self] action in
+            guard let self, self.isMusicTrack,
+                  self.currentVideo != nil else { return }
+            switch action {
+            case .togglePlayPause:
+                self.player.togglePlayPause()
+                self.refreshNowPlaying(force: true)
+            case .nextTrack:
+                if let handler = self.musicNextHandler {
+                    handler()
+                } else {
+                    // MusicView未生成時はコマンドとして預け、
+                    // 生成時に消費させる
+                    MusicShortcutCenter.shared
+                        .enqueue(.nextTrack)
+                }
+            case .previousTrack:
+                if let handler = self.musicPreviousHandler {
+                    handler()
+                } else {
+                    MusicShortcutCenter.shared
+                        .enqueue(.previousTrack)
+                }
+            }
+        }
         let center = NowPlayingCenter.shared
         center.configureIfNeeded()
         center.onPlay = { [weak self] in

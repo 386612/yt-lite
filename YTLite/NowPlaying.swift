@@ -1,6 +1,7 @@
 import Foundation
 import MediaPlayer
 import UIKit
+import WidgetKit
 
 /// ダイナミックアイランド／コントロールセンター／ロック画面の
 /// Now Playing表示と、リモート操作（再生・一時停止・次・前・
@@ -43,6 +44,11 @@ final class NowPlayingCenter {
     private var artworkGeneration = 0
     private var cachedArtworkKey: String?
     private var cachedArtwork: MPMediaItemArtwork?
+    /// ウィジェットへ最後に書いた状態と、書き込み済み
+    /// アートワークのキー。同じ内容の再書き込みと
+    /// reloadAllTimelinesの連打を避けるため
+    private var lastWidgetState: MusicWidgetState?
+    private var widgetArtworkKey: String?
 
     private init() {}
 
@@ -175,6 +181,17 @@ final class NowPlayingCenter {
         lastElapsed = elapsed
         lastRate = isPlaying ? rate : 0
         lastUpdateAt = Date()
+        // ウィジェットへも同じタイミングで出す。署名ガードを
+        // 通った時だけなので、位置監視のたびには書かない。
+        // Music以外（通常動画）の時は曲表示を消す
+        if isMusic {
+            publishWidgetState(
+                videoID: videoID, title: title,
+                artist: artist, isPlaying: isPlaying,
+                duration: duration, elapsed: elapsed)
+        } else {
+            clearWidgetState()
+        }
 
         let commands = MPRemoteCommandCenter.shared()
         commands.playCommand.isEnabled = true
@@ -234,6 +251,10 @@ final class NowPlayingCenter {
                 boundsSize: image.size) { _ in image }
             self.cachedArtworkKey = artworkKey
             self.cachedArtwork = artwork
+            if isMusic {
+                self.publishWidgetArtwork(
+                    image, videoID: videoID, key: artworkKey)
+            }
             // 表示中の曲が同じ間だけ差し込む
             guard var current = center.nowPlayingInfo,
                   current[MPMediaItemPropertyTitle] as? String
@@ -245,6 +266,7 @@ final class NowPlayingCenter {
 
     /// 表示を消す（再生終了・ショート表示中など）
     func clear() {
+        clearWidgetState()
         guard lastSignature != nil else { return }
         lastSignature = nil
         lastElapsed = 0
@@ -262,6 +284,117 @@ final class NowPlayingCenter {
         commands.changePlaybackPositionCommand.isEnabled = false
         commands.seekForwardCommand.isEnabled = false
         commands.seekBackwardCommand.isEnabled = false
+    }
+
+    // MARK: - Musicウィジェットへの公開
+
+    /// アートワークの共有ファイル名。曲ごとに分け、
+    /// ウィジェット側の画像キャッシュと混ざらないようにする
+    private func widgetArtworkFileName(
+        videoID: String) -> String {
+        let safe = videoID.unicodeScalars.map { scalar in
+            CharacterSet.alphanumerics.contains(scalar)
+                || scalar == "-" || scalar == "_"
+                ? Character(scalar) : "_"
+        }
+        return "music-widget-artwork-\(String(safe)).jpg"
+    }
+
+    private func publishWidgetState(
+        videoID: String, title: String, artist: String,
+        isPlaying: Bool, duration: Double, elapsed: Double) {
+        var state = MusicWidgetState(
+            hasTrack: true, title: title, artist: artist,
+            isPlaying: isPlaying,
+            duration: duration > 0 && duration.isFinite
+                ? duration : 0,
+            elapsed: max(0, elapsed), updatedAt: Date(),
+            artworkFileName: nil)
+        // 取得済みアートワークが共有コンテナにあれば載せる
+        // （一時停止のたびに画像が消えて戻るのを防ぐ）
+        if let container = MusicWidgetStore.containerURL {
+            let name = widgetArtworkFileName(videoID: videoID)
+            if FileManager.default.fileExists(
+                atPath: container.appendingPathComponent(name)
+                    .path) {
+                state.artworkFileName = name
+            }
+        }
+        // 位置だけの差は進捗の推定で吸収できるため、
+        // 曲・再生状態・長さ・アートワークが同じなら
+        // 書き直さない（reload予算を節約する）。
+        // シーク直後（位置が大きく跳んだ時）は書き直す
+        if let last = lastWidgetState, last.hasTrack,
+           last.title == state.title,
+           last.artist == state.artist,
+           last.isPlaying == state.isPlaying,
+           abs(last.duration - state.duration) < 1,
+           last.artworkFileName == state.artworkFileName,
+           abs(state.elapsed
+               - last.estimatedElapsed(at: state.updatedAt))
+               <= 2 {
+            return
+        }
+        lastWidgetState = state
+        MusicWidgetStore.save(state)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    /// 取得したアートワークを共有コンテナへ書いて
+    /// ウィジェットへ知らせる。ウィジェットのメモリ上限に
+    /// 収まるよう最大512pxへ縮小してJPEGで保存する
+    private func publishWidgetArtwork(
+        _ image: UIImage, videoID: String, key: String) {
+        guard key != widgetArtworkKey,
+              let container = MusicWidgetStore.containerURL
+        else { return }
+        let maxSide: CGFloat = 512
+        let scale = min(1, maxSide
+            / max(image.size.width, image.size.height, 1))
+        let target = CGSize(
+            width: max(1, image.size.width * scale),
+            height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let resized = UIGraphicsImageRenderer(
+            size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        guard let data = resized.jpegData(
+            compressionQuality: 0.85) else { return }
+        let name = widgetArtworkFileName(videoID: videoID)
+        let url = container.appendingPathComponent(name)
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            return
+        }
+        widgetArtworkKey = key
+        // 前の曲のアートワークを残さない
+        if let previous = lastWidgetState?.artworkFileName,
+           previous != name {
+            try? FileManager.default.removeItem(
+                at: container.appendingPathComponent(previous))
+        }
+        guard var state = lastWidgetState, state.hasTrack
+        else { return }
+        state.artworkFileName = name
+        // 進捗推定の起点が古くならないよう位置も進める
+        state.elapsed = state.estimatedElapsed(at: Date())
+        state.updatedAt = Date()
+        lastWidgetState = state
+        MusicWidgetStore.save(state)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    private func clearWidgetState() {
+        guard let last = lastWidgetState, last.hasTrack
+        else { return }
+        let state = MusicWidgetState(updatedAt: Date())
+        lastWidgetState = state
+        MusicWidgetStore.save(state)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     /// Musicの小さい寸法指定URLを指定画質へ寄せる

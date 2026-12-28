@@ -754,6 +754,13 @@ enum Settings {
     /// クロスフェードもONの場合はクロスフェードを優先する
     static let musicGaplessKey = "ytlite.musicGapless"
 
+    /// Music再生画面のコメントボタン（デフォルトON）。
+    /// ONの間は歌詞ボタンの隣にコメントボタンを出し、
+    /// 押すとアートワークと差し替えてその曲の
+    /// YouTubeコメントを閲覧のみで表示する。
+    /// 取得は開いた時だけで、OFFではボタン自体を出さない
+    static let musicCommentsKey = "ytlite.musicComments"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"

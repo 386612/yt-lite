@@ -941,6 +941,20 @@ struct RootView: View {
         .onChange(of: shortcutCenter.counter) { _, _ in
             openMusicForShortcutIfNeeded()
         }
+        .onOpenURL { url in
+            // Musicウィジェットのタップ（ytlite://music）。
+            // Musicへ切り替え、曲があれば再生画面を開く
+            guard url.scheme == "ytlite",
+                  url.host == "music" else { return }
+            musicOpened = true
+            withAnimation(.easeInOut(duration: 0.25)) {
+                musicMode = true
+            }
+            if session.isMusicTrack,
+               session.currentVideo != nil {
+                session.requestMusicNowPlaying()
+            }
+        }
         .onChange(of: musicMode) { _, toMusic in
             if !toMusic { ytliteOpened = true }
             ModeSwitchTracker.lastSwitchAt = Date()

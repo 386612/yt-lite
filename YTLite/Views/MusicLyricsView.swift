@@ -22,6 +22,10 @@ struct SyncedLyricsView: View {
     /// 手動スクロールで自動追従を止めた分。止めている間に
     /// 行が進んだ／5秒経った時点で現在位置へ戻すため
     @State private var needsRescroll = false
+    /// 表示開始時の現在行への配置が済んだか。済むまで
+    /// 隠し、先頭が見えてから現在行へ送られる動きを
+    /// 見せない（キューシートと同じ方式）
+    @State private var didInitialScroll = false
     /// 間奏表示（"off" / "dots" / "bar"）
     @AppStorage(Settings.interludeStyleKey)
     private var interludeStyle = "dots"
@@ -201,6 +205,29 @@ struct SyncedLyricsView: View {
         return Date().timeIntervalSince(manualScrollAt) >= 5
     }
 
+    /// 再生位置から現在行・間奏中を合わせ直す
+    private func refreshCurrentPosition() {
+        currentIndex = index(at: player.currentTime)
+        activeGapAfter = activeGap(
+            at: player.currentTime, index: currentIndex)
+    }
+
+    /// 表示開始時の配置。アニメーションなしで現在行
+    /// （間奏中はドット行）を中央へ置く。前奏で
+    /// 現在行が無い時は先頭のまま
+    private func scrollToCurrentWithoutAnimation(
+        _ proxy: ScrollViewProxy) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if let gap = activeGapAfter {
+                proxy.scrollTo("gap-\(gap)", anchor: .center)
+            } else if currentIndex >= 0 {
+                proxy.scrollTo(currentIndex, anchor: .center)
+            }
+        }
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -304,6 +331,12 @@ struct SyncedLyricsView: View {
                     ],
                     startPoint: .top, endPoint: .bottom)
             }
+            // 現在行への配置が済むまで隠す。遅らせて
+            // 見せると先頭が見えてから現在行へ飛んでしまう
+            .opacity(didInitialScroll ? 1 : 0)
+            .animation(.easeOut(duration: 0.15),
+                       value: didInitialScroll)
+            .allowsHitTesting(didInitialScroll)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 8)
                     .onChanged { _ in
@@ -323,6 +356,9 @@ struct SyncedLyricsView: View {
                         needsRescroll = true
                     })
             .onChange(of: currentIndex) { _, index in
+                // 表示開始時の配置前は送らない（配置側が
+                // アニメーションなしで現在行へ置く）
+                guard didInitialScroll else { return }
                 if index < 0 {
                     // 冒頭へ戻した時は先頭行へ戻す
                     // （前奏間奏がある時は間奏側が送る）
@@ -346,7 +382,7 @@ struct SyncedLyricsView: View {
                 }
             }
             .onChange(of: activeGapAfter) { _, gap in
-                guard let gap else { return }
+                guard didInitialScroll, let gap else { return }
                 guard shouldAutoScroll else {
                     needsRescroll = true
                     return
@@ -367,7 +403,8 @@ struct SyncedLyricsView: View {
                 // 手動スクロールで止めた追従は、行が
                 // 変わらなくても5秒経ったら現在位置へ戻す
                 // （長い行・間奏で戻らない穴を塞ぐ）
-                if needsRescroll, shouldAutoScroll {
+                if didInitialScroll, needsRescroll,
+                   shouldAutoScroll {
                     needsRescroll = false
                     withAnimation(.easeInOut(duration: 0.35)) {
                         if let gap {
@@ -383,13 +420,21 @@ struct SyncedLyricsView: View {
                 }
             }
             .onAppear {
-                currentIndex = index(at: player.currentTime)
-                activeGapAfter = activeGap(
-                    at: player.currentTime, index: currentIndex)
-                if let gap = activeGapAfter {
-                    proxy.scrollTo("gap-\(gap)", anchor: .center)
-                } else if currentIndex >= 0 {
-                    proxy.scrollTo(currentIndex, anchor: .center)
+                guard !didInitialScroll else { return }
+                refreshCurrentPosition()
+                // レイアウト後に現在行へ置き、もう1回
+                // 置いてから出す（遠い行では1回目で
+                // 位置が定まらない場合の保険。キュー
+                // シートと同じ方式）。配置の間に再生位置が
+                // 動いてもずれないよう毎回合わせ直す
+                DispatchQueue.main.async {
+                    refreshCurrentPosition()
+                    scrollToCurrentWithoutAnimation(proxy)
+                    DispatchQueue.main.async {
+                        refreshCurrentPosition()
+                        scrollToCurrentWithoutAnimation(proxy)
+                        didInitialScroll = true
+                    }
                 }
             }
         }

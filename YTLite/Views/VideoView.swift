@@ -3187,6 +3187,9 @@ struct CommentRowView: View {
     /// 吹き出し押下時。インライン返信欄は出さず、
     /// 下部入力欄を返信モードにする（シート側が受ける）
     var onReply: ((CommentItem) -> Void)? = nil
+    /// 閲覧のみ（Musicコメント用）。いいねは件数表示だけにし、
+    /// 返信ボタンは出さない。返信一覧の閲覧・翻訳はそのまま
+    var readOnly: Bool = false
     @State private var liked = false
     @State private var showReplies = false
     @State private var replies: [CommentItem] = []
@@ -3280,6 +3283,12 @@ struct CommentRowView: View {
                 }
                 if !preview {
                     HStack(spacing: 18) {
+                        if readOnly {
+                            Label(Format.normalizeCountText(comment.likeCountText)
+                                      ?? comment.likeCount.map { Format.compactCount($0) }
+                                      ?? "0",
+                                  systemImage: "hand.thumbsup")
+                        } else {
                         Button {
                             Task {
                                 if await api.likeComment(commentID: comment.id) {
@@ -3298,7 +3307,8 @@ struct CommentRowView: View {
                         .accessibilityAddTraits(
                             liked ? .isSelected : [])
                         Image(systemName: "hand.thumbsdown")
-                        if !isReply {
+                        }
+                        if !isReply, !readOnly {
                             Button {
                                 onReply?(comment)
                             } label: {
@@ -3371,7 +3381,8 @@ struct CommentRowView: View {
                     ForEach(replies) { reply in
                         CommentRowView(comment: reply, isReply: true,
                                        topPadding: 10,
-                                       onSeek: onSeek)
+                                       onSeek: onSeek,
+                                       readOnly: readOnly)
                     }
                     if repliesNextToken != nil {
                         Button {
@@ -3694,6 +3705,9 @@ private struct CommentPanelFrameModifier: ViewModifier {
     let defaultHeight: CGFloat?
     let maxHeight: CGFloat?
     let keyboardHeight: CGFloat
+    /// 背景を塗らない（Music再生画面へ歌詞のように
+    /// 差し替えて出す時、アートワーク背景を透かす）
+    var transparentBackground: Bool = false
     /// パネル下端から画面下端までの距離。ショートではタブバー分
     /// パネル下端が画面下端より上にあるため、画面下端基準の
     /// キーボード高さをそのまま持ち上げ量にすると、その分だけ
@@ -3725,6 +3739,8 @@ private struct CommentPanelFrameModifier: ViewModifier {
                         .frame(height: (maxHeight ?? defaultHeight) + 80)
                         .shadow(color: .black.opacity(0.35),
                                 radius: 12, y: -2)
+                } else if transparentBackground {
+                    Color.clear
                 } else {
                     YTColor.background
                 }
@@ -3758,6 +3774,14 @@ struct CommentsSheetView: View {
     var externalDraft: Binding<String>? = nil
     /// 返信先の外部保持先（下書きと一緒に保つ）
     var externalReplyTarget: Binding<CommentItem?>? = nil
+    /// 閲覧のみ（Musicコメント用）。入力欄・返信・いいねを
+    /// 出さず、一覧・並び替え・続き取得だけ効かせる
+    var readOnly: Bool = false
+    /// 背景を塗らない（Music再生画面への差し替え表示用）
+    var transparentBackground: Bool = false
+    /// 一覧の上下端を歌詞と同じグラデーションで
+    /// フェードさせる（Musicコメント用。ヘッダーは対象外）
+    var edgeFade: Bool = false
     /// 高さ・下ずれは専用状態に置き、枠モディファイアだけが
     /// 購読する（ドラッグでコメント一覧を再評価しない）
     // 購読するとドラッグで一覧全体が再評価されるため保持のみ
@@ -3950,7 +3974,8 @@ struct CommentsSheetView: View {
                                            replySent = false
                                            postError = nil
                                            inputFocused = true
-                                       })
+                                       },
+                                       readOnly: readOnly)
                             .onAppear {
                                 // 末尾付近で次ページを先読みする
                                 // （以前は初回ページだけでコメントが
@@ -3986,7 +4011,10 @@ struct CommentsSheetView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                // フェード時は先頭・末尾の行が上下端の
+                // フェードに掛からないよう余白を広げる
+                .padding(.vertical, edgeFade ? 40 : 16)
             }
             // 一覧スクロールでキーボードを閉じる。入力途中の
             // draftと返信モードは状態として保持される
@@ -3997,9 +4025,26 @@ struct CommentsSheetView: View {
             .onChange(of: timestampOnly) { _, _ in
                 scrollProxy.scrollTo("commentsTop", anchor: .top)
             }
+            // 上下端フェード（歌詞と同じ stops）
+            .mask {
+                if edgeFade {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: 0.10),
+                            .init(color: .black, location: 0.90),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                } else {
+                    Color.black
+                }
+            }
             }
 
-            Divider().background(YTColor.divider)
+            if !readOnly {
+                Divider().background(YTColor.divider)
+            }
             if sortFailed {
                 Text(verbatim: L("並び替えできませんでした。"))
                     .font(.caption)
@@ -4007,14 +4052,14 @@ struct CommentsSheetView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
             }
-            if let postError {
+            if !readOnly, let postError {
                 Text(postError)
                     .font(.caption)
                     .foregroundColor(.orange)
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
             }
-            if let replyTarget {
+            if !readOnly, let replyTarget {
                 HStack(spacing: 8) {
                     Image(systemName: "arrowshape.turn.up.left")
                         .font(.caption)
@@ -4038,7 +4083,7 @@ struct CommentsSheetView: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
             }
-            if replySent {
+            if !readOnly, replySent {
                 Text(verbatim: L("返信しました"))
                     .font(.caption)
                     .foregroundColor(.green)
@@ -4046,6 +4091,7 @@ struct CommentsSheetView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 6)
             }
+            if !readOnly {
             HStack(spacing: 10) {
                 TextField(Settings.isLoggedIn
                           ? (replyTarget != nil ? L("返信を追加…")
@@ -4071,12 +4117,14 @@ struct CommentsSheetView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
+            }
         }
         .modifier(CommentPanelFrameModifier(
             layout: panelLayout,
             defaultHeight: defaultHeight,
             maxHeight: maxHeight,
             keyboardHeight: keyboardHeight,
+            transparentBackground: transparentBackground,
             panelBottomOffset: panelBottomOffset))
         // パネル下端の画面内位置を実測する。表示遷移中は下端が
         // 画面外から上がってくるため、変化のたびに測り直す。

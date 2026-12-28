@@ -125,9 +125,11 @@ struct MusicAPI {
     /// （設定→歌詞）に従う（既定は動画ID一致→単語同期→
     /// 行同期→YouTube字幕→公式→Genius）。上から4件ずつ
     /// 並行に問い合わせ、同期歌詞があればその中で最上位の
-    /// ものを採用する。プレーンしか無ければ候補として
-    /// 保持し、後の提供元で同期が見つかればそちらを優先
-    /// する（プレーン同士は最上位を採用）。
+    /// ものを採用する。プレーンしか無い提供元（公式・
+    /// Genius）は同期が全滅した時だけ問い合わせる（公式は
+    /// next→browseの2通信が要るため、同期が取れる曲で
+    /// 無駄に呼ばない。プレーン同士は設定順で最上位を
+    /// 採用）。
     /// unavailableは試して取得できなかった提供元（手動選択
     /// シートで押せなくする）。成功して下位を試していない
     /// 提供元は含めない
@@ -135,8 +137,15 @@ struct MusicAPI {
                 captionTracks: [InnerTube.CaptionTrackInfo] = [])
         async -> (lyrics: MusicLyrics?,
                   unavailable: Set<LyricsProvider>) {
-        let providers = Settings.enabledLyricsProviders
-        guard !providers.isEmpty else { return (nil, []) }
+        let enabled = Settings.enabledLyricsProviders
+        guard !enabled.isEmpty else { return (nil, []) }
+        // プレーン提供元は末尾へ回す（同期優先は従来通りで、
+        // 結果は変わらず無駄な通信だけ減る）
+        let providers = enabled.filter {
+            $0 != .official && $0 != .genius
+        } + enabled.filter {
+            $0 == .official || $0 == .genius
+        }
         let candidates = Self.titleArtistCandidates(track: track)
         guard let primary = candidates.first else {
             // 曲名・アーティストが引けない時は、検索不要な

@@ -4,6 +4,17 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ja</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.386612.ytlite</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>ytlite</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>YTLite</string>
 	<key>CFBundleExecutable</key>
