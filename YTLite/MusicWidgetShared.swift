@@ -52,29 +52,35 @@ enum MusicWidgetStore {
     static let declaredGroupID = "group.com.386612.ytlite"
     private static let stateKey = "ytlite.musicWidgetState"
 
-    /// 実際に付与されているApp Group ID。
-    /// AltStore／SideStore再署名時はALTAppGroups
-    /// （文字列または文字列配列）に入っている分を優先する
-    static var groupID: String {
-        if let value = Bundle.main.object(
-            forInfoDictionaryKey: "ALTAppGroups") {
-            if let single = value as? String, !single.isEmpty {
-                return single
-            }
-            if let list = value as? [String],
-               let first = list.first(where: { !$0.isEmpty }) {
-                return first
-            }
-            if let list = value as? [Any] {
-                for item in list {
-                    if let text = item as? String,
-                       !text.isEmpty {
-                        return text
-                    }
+    /// ALTAppGroups（文字列または文字列配列）に入っている
+    /// App Group ID。AltStore／SideStore再署名時のみ入る
+    private static var altGroupID: String? {
+        guard let value = Bundle.main.object(
+            forInfoDictionaryKey: "ALTAppGroups") else {
+            return nil
+        }
+        if let single = value as? String, !single.isEmpty {
+            return single
+        }
+        if let list = value as? [String],
+           let first = list.first(where: { !$0.isEmpty }) {
+            return first
+        }
+        if let list = value as? [Any] {
+            for item in list {
+                if let text = item as? String,
+                   !text.isEmpty {
+                    return text
                 }
             }
         }
-        return declaredGroupID
+        return nil
+    }
+
+    /// 実際に付与されているApp Group ID。
+    /// AltStore／SideStore再署名時はALTAppGroups分を優先する
+    static var groupID: String {
+        altGroupID ?? declaredGroupID
     }
 
     private static var defaults: UserDefaults? {
@@ -95,11 +101,47 @@ enum MusicWidgetStore {
             MusicWidgetState.self, from: data)
     }
 
-    static func save(_ state: MusicWidgetState) {
+    /// 保存して読み戻しまで確認する。App Groupが剥がれた
+    /// 環境では無言で失敗していたため、成否を返して
+    /// 本体側の診断（設定→診断→Musicウィジェット）へ出す。
+    /// 読み戻し一致は本体側に書けたことの確認で、
+    /// ウィジェットと共有できているかはcontainerの有無で見る
+    @discardableResult
+    static func save(_ state: MusicWidgetState) -> Bool {
         guard let defaults,
               let data = try? JSONEncoder().encode(state)
-        else { return }
+        else { return false }
         defaults.set(data, forKey: stateKey)
+        guard let loaded = load(),
+              loaded.hasTrack == state.hasTrack,
+              loaded.isPlaying == state.isPlaying,
+              abs(loaded.updatedAt
+                  .timeIntervalSince(state.updatedAt)) < 1
+        else { return false }
+        return true
+    }
+
+    /// 診断用の要約（曲名・IDは含めない）。
+    /// groupIDと共有コンテナの有無で、署名時に
+    /// App Groupが剥がれているかを切り分ける
+    static func diagnosticSummary() -> String {
+        var parts = [
+            "group=\(groupID)",
+            "ALTAppGroups=\(altGroupID == nil ? "無" : "有")",
+            "defaults=\(defaults == nil ? "無" : "有")",
+            "container=\(containerURL == nil ? "無" : "有")",
+        ]
+        if let state = load() {
+            let age = Int(Date()
+                .timeIntervalSince(state.updatedAt))
+            parts.append(
+                "保存状態=有 hasTrack=\(state.hasTrack)"
+                + " isPlaying=\(state.isPlaying)"
+                + " \(max(0, age))秒前")
+        } else {
+            parts.append("保存状態=無")
+        }
+        return parts.joined(separator: " ")
     }
 }
 

@@ -416,7 +416,8 @@ struct YTLogoSearchBar: View {
                 onSearchTap()
             } label: {
                 // オフライン時は検索が通信できないため、
-                // 虫眼鏡の位置にwifi.slashを出して無効にする
+                // 虫眼鏡の位置にwifi.slashを出して無効化する
+                // （無効化で薄くなる濃さに詳細画面側を寄せる）
                 Image(systemName: offlineState.isOffline
                       ? "wifi.slash" : "magnifyingglass")
                     .foregroundColor(YTColor.primaryText)

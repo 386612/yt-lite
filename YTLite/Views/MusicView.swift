@@ -2127,8 +2127,9 @@ private struct MusicViewContent: View {
                     }
                 } label: {
                     // オフライン時は検索が通信できないため、
-                    // 虫眼鏡の位置にwifi.slashを出して無効にする
-                    // （YTLiteヘッダーと同じ）
+                    // 虫眼鏡の位置にwifi.slashを出して無効化する
+                    // （無効化で薄くなる濃さに詳細画面側を寄せる。
+                    // YTLiteヘッダーと同じ）
                     Image(systemName: musicCache.isOffline
                           ? "wifi.slash" : "magnifyingglass")
                         .font(.title3)
@@ -2142,10 +2143,12 @@ private struct MusicViewContent: View {
                     : L("検索"))
             } else if musicCache.isOffline {
                 // 詳細画面では虫眼鏡を出さないが、オフライン表示
-                // だけは同じ位置に残す（検索ボタンにはしない）
+                // だけは同じ位置に残す（検索ボタンにはしない）。
+                // 濃さはタブ側の無効化ボタンに寄せて薄くする
                 Image(systemName: "wifi.slash")
                     .font(.title3)
                     .foregroundColor(.white)
+                    .opacity(0.5)
                     .accessibilityLabel(
                         L(Settings.offlineModeEnabled
                             ? "オフラインモードです"
@@ -2331,7 +2334,10 @@ private struct MusicViewContent: View {
                         quickPickItemsByShelf.values.contains {
                             !$0.isEmpty
                         }
-                    if !derived.picks.isEmpty,
+                    // オフライン時は未キャッシュ曲が再生
+                    // できないため、クイックピックは隠す
+                    if !musicCache.isOffline,
+                       !derived.picks.isEmpty,
                        !officialPicksVisible {
                         quickPicksSection(derived.picks)
                     }
@@ -2347,9 +2353,12 @@ private struct MusicViewContent: View {
                         // 増えない（カード表示だけ止める）。
                         // 公式クイックピック棚は自分のプレイ
                         // リスト内の曲を除き、残らなければ出さない
-                        if quickPickItemsByShelf[index] == nil
+                        if (quickPickItemsByShelf[index] == nil
                             || !(quickPickItemsByShelf[index]?
-                                .isEmpty ?? true) {
+                                .isEmpty ?? true)),
+                           !(musicCache.isOffline
+                             && quickPickItemsByShelf[index]
+                                != nil) {
                             shelfSection(
                                 shelf, large: index == 0,
                                 collapsible:

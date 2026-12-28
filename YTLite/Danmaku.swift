@@ -58,6 +58,9 @@ struct DanmakuComment: Identifiable {
 /// 時刻付きコメントの適応型取得（弾幕・時間指定チップ共通。
 /// Musicコメントも同じCommentsSheetView経由でこれを使う）。
 ///
+/// まず時刻順の自作トークン（並び順2・Android名義）を試し、
+/// 成功すれば1ページで全件取れる。失敗したら適応型へ
+/// フォールバックし、そのセッションでは再試行しない。
 /// サーバーの「時刻に合わせて」順トークンは一部動画にしか
 /// 無いため、無い場合は人気順から時刻付きだけ拾う。
 /// 人気順4ページで時刻付きが少なければ（15件未満）最大
@@ -67,6 +70,11 @@ struct DanmakuComment: Identifiable {
 /// 複数タイムスタンプのコメントは分割後の件数で数える。
 @MainActor
 enum TimedCommentFetcher {
+    /// 自作トークンが失敗したらセッション内は再試行しない
+    /// （形状変更・拒否時に毎回Android名義を送らない）。
+    /// オフライン・キャンセルでは立てない
+    private static var craftedDisabled = false
+
     struct Result {
         var comments: [CommentItem] = []
         /// 分割後の時刻付き件数（閾値判定用）
@@ -110,10 +118,15 @@ enum TimedCommentFetcher {
             // 再利用し、重複除去の母集団にもする
             for comment in seed where seen.insert(comment.id).inserted {
                 scanned += 1
-                if DanmakuController.hasTimestamp(comment.text) {
+                if comment.timedSeconds != nil
+                    || DanmakuController
+                        .hasTimestamp(comment.text) {
                     collected.append(comment)
                     entries += DanmakuController
-                        .timedEntryCount(comment.text)
+                        .hasTimestamp(comment.text)
+                        ? DanmakuController
+                            .timedEntryCount(comment.text)
+                        : 1
                 }
             }
         }
@@ -122,10 +135,14 @@ enum TimedCommentFetcher {
 
         func sortedCollected() -> [CommentItem] {
             collected.enumerated().sorted { a, b in
-                let at = DanmakuController
-                    .firstTimestamp(a.element.text) ?? .infinity
-                let bt = DanmakuController
-                    .firstTimestamp(b.element.text) ?? .infinity
+                let at = a.element.timedSeconds
+                    ?? DanmakuController
+                        .firstTimestamp(a.element.text)
+                    ?? .infinity
+                let bt = b.element.timedSeconds
+                    ?? DanmakuController
+                        .firstTimestamp(b.element.text)
+                    ?? .infinity
                 if at != bt { return at < bt }
                 return a.offset < b.offset
             }.map { $0.element }
@@ -177,10 +194,15 @@ enum TimedCommentFetcher {
                 }
                 for comment in page.comments
                 where seen.insert(comment.id).inserted {
-                    if DanmakuController.hasTimestamp(comment.text) {
+                    if comment.timedSeconds != nil
+                        || DanmakuController
+                            .hasTimestamp(comment.text) {
                         collected.append(comment)
                         entries += DanmakuController
-                            .timedEntryCount(comment.text)
+                            .hasTimestamp(comment.text)
+                            ? DanmakuController
+                                .timedEntryCount(comment.text)
+                            : 1
                     }
                 }
                 next = page.continuation == token
@@ -190,6 +212,30 @@ enum TimedCommentFetcher {
             }
             return next
         }
+
+        /// 自作トークン取得分を取り込む（1ページ全件）。
+        /// 取得済み分と重複する場合は時刻付きの方を優先する
+        func addCrafted(_ comments: [CommentItem]) {
+            pagesTimed += 1
+            scanned += comments.count
+            for comment in comments {
+                EmojiImageStore.shared
+                    .learnShortcuts(comment.segments)
+                if seen.insert(comment.id).inserted {
+                    collected.append(comment)
+                    entries += DanmakuController
+                        .hasTimestamp(comment.text)
+                        ? DanmakuController
+                            .timedEntryCount(comment.text)
+                        : 1
+                } else if let index = collected.firstIndex(
+                    where: { $0.id == comment.id }),
+                    collected[index].timedSeconds == nil {
+                    collected[index] = comment
+                }
+            }
+            onPage(sortedCollected())
+        }
     }
 
     /// 適応型取得。moreOnly時は続き取得として、時刻付きが
@@ -198,6 +244,7 @@ enum TimedCommentFetcher {
     /// 時刻付きが少なかった時だけ呼ばれる（無駄な通信回避）
     static func fetch(
         api: InnerTubeData, label: String,
+        videoID: String? = nil,
         timedToken: String?, topToken: String?,
         newestToken: String?, seed: [CommentItem],
         moreOnly: Bool = false,
@@ -212,6 +259,37 @@ enum TimedCommentFetcher {
         var nextTimed = timedToken
         var nextTop = topToken
         var nextNewest = newestToken
+        var craftedDone = false
+        if !moreOnly, let videoID, !craftedDisabled,
+           shouldContinue() {
+            do {
+                let crafted = try await api.timedComments(
+                    videoID: videoID)
+                if crafted.markersPresent {
+                    // 時刻付き0件も成功として扱い、
+                    // 適応型の深掘りをしない
+                    session.addCrafted(crafted.comments)
+                    craftedDone = true
+                    nextTimed = nil
+                } else {
+                    // 形状不一致。以後セッション内は
+                    // 再試行せず適応型へ落とす
+                    craftedDisabled = true
+                }
+            } catch {
+                if error is CancellationError
+                    || (error as? URLError)?.code == .cancelled
+                    || (error as? URLError)?.code
+                        == .notConnectedToInternet
+                    || (error as? URLError)?.code
+                        == .networkConnectionLost {
+                    // オフライン・キャンセルは自作トークンの
+                    // 失敗ではないため無効化しない
+                } else {
+                    craftedDisabled = true
+                }
+            }
+        }
         if moreOnly {
             let initialEntries = session.entries
             if session.entries == initialEntries {
@@ -234,7 +312,7 @@ enum TimedCommentFetcher {
                     maxPages: 4 - session.totalPages,
                     stopEntries: initialEntries + 1)
             }
-        } else if session.entries < 30 {
+        } else if !craftedDone, session.entries < 30 {
             if timedToken != nil {
                 nextTimed = await session.chain(
                     .timed, start: nextTimed,
@@ -846,11 +924,11 @@ final class DanmakuController: ObservableObject {
         let source: Source
         if liveChatContinuation != nil {
             source = isReplay ? .chatReplay : .liveChat
-        } else if timedToken ?? fallbackToken
-                    ?? sortTokens?.top ?? sortTokens?.timed != nil {
-            source = .timedComments
         } else {
-            source = .none
+            // 自作トークンはvideoIDだけで試せるため、
+            // 通常トークンが無くても時刻付き取得へ進む
+            // （失敗時は適応型、トークンも無ければ0件）
+            source = .timedComments
         }
         if loadedVideoID == videoID, loadedSource == source, source != .none {
             // 同じ取得元で取得済み／取得中。ただし停止後の
@@ -894,7 +972,7 @@ final class DanmakuController: ObservableObject {
             // 新着順トークンが手元に無い場合は、少なかった
             // 時だけ並び替えメニューを取り直す
             let result = await TimedCommentFetcher.fetch(
-                api: api, label: "弾幕",
+                api: api, label: "弾幕", videoID: videoID,
                 timedToken: timedToken ?? sortTokens?.timed,
                 topToken: sortTokens?.top ?? fallbackToken,
                 newestToken: sortTokens?.newest,
@@ -1669,7 +1747,16 @@ final class DanmakuController: ObservableObject {
         from comments: [CommentItem]) -> [DanmakuComment] {
         var collected: [DanmakuComment] = []
         for comment in comments {
-            let entries = parseTimedAll(comment.text)
+            var entries = parseTimedAll(comment.text)
+            if entries.isEmpty, let seconds = comment.timedSeconds {
+                // 時刻順取得分は本文に時刻表記が無くても
+                // マーカー時刻で流せる
+                let body = cleanedTimedBody(comment.text)
+                if !body.isEmpty, body.count <= 80 {
+                    entries = [DanmakuComment(
+                        time: seconds, text: body)]
+                }
+            }
             guard !entries.isEmpty else { continue }
             if let filteredRaw = filteredRawText(
                 segments: comment.segments) {
@@ -1679,6 +1766,13 @@ final class DanmakuController: ObservableObject {
                 for entry in parseTimedAll(filteredRaw)
                 where filteredByTime[entry.time] == nil {
                     filteredByTime[entry.time] = entry.text
+                }
+                if filteredByTime.isEmpty,
+                   let seconds = comment.timedSeconds {
+                    let body = cleanedTimedBody(filteredRaw)
+                    if !body.isEmpty, body.count <= 80 {
+                        filteredByTime[seconds] = body
+                    }
                 }
                 for entry in entries {
                     collected.append(DanmakuComment(

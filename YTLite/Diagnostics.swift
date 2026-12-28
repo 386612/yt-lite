@@ -20,6 +20,7 @@ enum Diag {
     static let musicTracks = "musicTracks"
     static let musicStream = "musicStream"
     static let musicFormats = "musicFormats"
+    static let musicWidget = "musicWidget"
     static let musicCache = "musicCache"
     // 追加項目（無言失敗の切り分け用）
     static let resolve = "resolve"
@@ -59,6 +60,7 @@ enum Diag {
         (resolve, "解決"),
         (musicStream, "Music候補"),
         (musicFormats, "Music形式"),
+        (musicWidget, "Musicウィジェット"),
         (stall, "stall"),
         (cacheReserve, "キャッシュ予約"),
         (musicCache, "Musicキャッシュ"),
@@ -320,6 +322,11 @@ enum Diag {
                 + "\(Settings.rateLimitEnabled ? "有" : "無")"
                 + " ショート先読み抑制="
                 + "\(Settings.prefetchSuppressionEnabled ? "有" : "無")")
+        // ウィジェットは保存記録が無くても、groupIDと
+        // 共有コンテナの有無だけは現在値で切り分けられる
+        lines.append(
+            "Musicウィジェット: "
+                + MusicWidgetStore.diagnosticSummary())
         return lines.joined(separator: "\n")
     }
 

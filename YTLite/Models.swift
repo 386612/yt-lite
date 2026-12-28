@@ -914,6 +914,21 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.sponsorBlock") }
     }
 
+    // MARK: Return YouTube Dislike（低評価数表示、デフォルトON）
+
+    static var returnDislikeEnabled: Bool {
+        get {
+            UserDefaults.standard.object(
+                forKey: "ytlite.returnDislike") == nil
+                || UserDefaults.standard.bool(
+                    forKey: "ytlite.returnDislike")
+        }
+        set {
+            UserDefaults.standard.set(
+                newValue, forKey: "ytlite.returnDislike")
+        }
+    }
+
     /// スキップ対象カテゴリ（SponsorBlockのカテゴリ名）
     static var sponsorBlockCategories: [String] {
         var categories: [String] = []
@@ -1161,6 +1176,10 @@ struct CommentItem: Identifiable, Hashable {
     var isCreatorHearted: Bool = false
     /// ハート表示に添える投稿者アイコンURL
     var creatorHeartAvatarURL: URL? = nil
+    /// 時刻順（自作トークン・Android名義）取得時の
+    /// 動画内秒。マーカー由来で、本文にタイムスタンプ
+    /// 表記が無くても弾幕・並び順に使える。通常取得ではnil
+    var timedSeconds: Double? = nil
 }
 
 extension Array where Element == CommentItem {

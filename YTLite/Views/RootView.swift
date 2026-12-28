@@ -1115,9 +1115,11 @@ struct RoutePage: View {
                         .lineLimit(1)
                     Spacer()
                     if offlineState.isOffline {
+                        // 濃さはホーム側の無効化ボタンに寄せて薄くする
                         Image(systemName: "wifi.slash")
                             .font(.title3)
                             .foregroundColor(YTColor.primaryText)
+                            .opacity(0.5)
                             .accessibilityLabel(
                                 L(Settings.offlineModeEnabled
                                     ? "オフラインモードです"

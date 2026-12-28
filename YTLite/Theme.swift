@@ -286,6 +286,7 @@ struct YTFrostedBackground: View {
             Rectangle().fill(.ultraThinMaterial)
             overlay.opacity(overlayOpacity)
         }
+        .animation(.easeInOut(duration: 0.6), value: overlayOpacity)
     }
 }
 

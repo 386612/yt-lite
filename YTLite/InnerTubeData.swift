@@ -481,8 +481,7 @@ struct InnerTubeData {
             let parsed = ITParse.comments(in: json)
             if parsed.isEmpty,
                Self.emptyFallbackSuppressed("comments") {
-                let meta = ITParse.commentsPageMeta(
-                    in: json, diagSource: "page:mweb")
+                let meta = ITParse.commentsPageMeta(in: json)
                 return ([], meta.continuation,
                         meta.commentCount, meta.sortTokens)
             }
@@ -493,8 +492,7 @@ struct InnerTubeData {
                         + "\(parsed.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
                         + "／全\(parsed.count)件 token"
                         + "\(parsed.filter { $0.repliesToken != nil }.count)件")
-                let meta = ITParse.commentsPageMeta(
-                    in: json, diagSource: "page:mweb")
+                let meta = ITParse.commentsPageMeta(in: json)
                 return (parsed, meta.continuation,
                         meta.commentCount, meta.sortTokens)
             }
@@ -522,8 +520,7 @@ struct InnerTubeData {
                     + "／全\(comments.count)件 token"
                     + "\(comments.filter { $0.repliesToken != nil }.count)件")
         }
-        let meta = ITParse.commentsPageMeta(
-            in: json, diagSource: "page:web")
+        let meta = ITParse.commentsPageMeta(in: json)
         if !forceWeb {
             Self.recordEmptyFallback(
                 "comments", bothEmpty: comments.isEmpty)
@@ -536,6 +533,86 @@ struct InnerTubeData {
         }
         return (comments, meta.continuation,
                 meta.commentCount, meta.sortTokens)
+    }
+
+    /// 時刻順コメントを自作トークンで取る。
+    /// サーバーの並び替えメニューに「時刻に合わせて」は
+    /// 返らない（実機診断で人気順／新しい順のみ・
+    /// chipCloudも無しを確認）が、モバイルアプリ向けの
+    /// 並び順2自体は生きているため、continuationを
+    /// protobufで構築しAndroid名義で送る
+    /// （OpenTubeX getCommentsContinuation準拠）。
+    /// 応答は通常のコメント一覧ではなく
+    /// frameworkUpdatesのentity群＋時刻マーカーで、
+    /// 1ページで全件返る（継続トークン無し）。
+    /// markersPresent=falseは形状不一致として呼び出し側が
+    /// 適応型取得へフォールバックする
+    func timedComments(videoID: String) async throws
+        -> (comments: [CommentItem], markersPresent: Bool) {
+        guard let url = URL(
+            string: "https://www.youtube.com/youtubei/v1/next")
+        else { throw APIError.badResponse }
+        let visitorData = Settings.guestVisitorData
+        let request = InnerTubeTransport.makePost(
+            url: url, profile: .android,
+            body: ["continuation":
+                Self.constructedTimedContinuation(
+                    videoID: videoID)],
+            visitorData: visitorData.isEmpty
+                ? nil : visitorData)
+        let (data, response, json) = try await
+            InnerTubeTransport.sendJSON(request)
+        let httpStatus =
+            (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard httpStatus == 200, let json,
+              json["error"] == nil else {
+            let errorStatus = ((json?["error"]
+                as? [String: Any])?["status"] as? String)
+                .map {
+                    String($0.filter {
+                        $0.isLetter || $0.isNumber || $0 == "_"
+                    }.prefix(40))
+                } ?? ""
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:timedAndroid",
+                line: "comments:timedAndroid: 失敗"
+                    + " http=\(httpStatus) \(data.count / 1024)KB"
+                    + " ctx=ANDROID"
+                    + (errorStatus.isEmpty
+                       ? "" : " errorStatus=\(errorStatus)"))
+            throw APIError.http(httpStatus, nil)
+        }
+        let parsed = ITParse.timedComments(in: json)
+        Self.recordDiagLine(
+            key: Diag.data, label: "comments:timedAndroid",
+            line: "comments:timedAndroid: ok"
+                + " http=\(httpStatus) \(data.count / 1024)KB"
+                + " ctx=ANDROID"
+                + " markers=\(parsed.markersPresent)"
+                + " comments=\(parsed.comments.count)件")
+        return parsed
+    }
+
+    /// 時刻順continuationの構築。形式は
+    /// GetCommentsSectionParams:
+    /// {2:{2:videoId}, 3:6,
+    ///  6:{4:{4:videoId, 6:2(時刻順), 15:2},
+    ///     8:"comments-section"}}
+    /// base64をpercent-encodeした文字列
+    static func constructedTimedContinuation(
+        videoID: String) -> String {
+        let options = protoString(field: 4, value: videoID)
+            + protoVarint(field: 6, value: 2)
+            + protoVarint(field: 15, value: 2)
+        let section = protoNested(field: 4, value: options)
+            + protoString(field: 8, value: "comments-section")
+        var data = Data()
+        data.append(protoNested(
+            field: 2,
+            value: protoString(field: 2, value: videoID)))
+        data.append(protoVarint(field: 3, value: 6))
+        data.append(protoNested(field: 6, value: section))
+        return percentEncodedBase64(data)
     }
 
     // MARK: - チャンネル
@@ -2856,18 +2933,12 @@ enum ITParse {
         ]
         var found: [String: Any] = [:]
         var sortItems: [JDict] = []
-        var chipClouds: [JDict] = []
         var timedToken: String?
         var commentsContinuation: String?
         walk(json) { d in
             // customEmojis一覧がwatch応答側にある形に備え、
             // コメント取得より先に対応表へ登録しておく
             registerEmojiImageIfPresent(in: d)
-            // 一時診断: chipCloudRendererの有無確認用
-            // （コメントヘッダー内かは後で切り分ける）
-            if let cloud = dict(d["chipCloudRenderer"]) {
-                chipClouds.append(cloud)
-            }
             for key in keys where found[key] == nil {
                 if let value = d[key] { found[key] = value }
             }
@@ -2913,18 +2984,6 @@ enum ITParse {
                         feedContinuation(in: panel)
                 }
             }
-        }
-        // 一時診断: コメントヘッダー内にタイムスタンプ
-        // 絞り込みチップ（chipCloudRenderer）が返るか確認する。
-        // 結論が出たらこの記録と収集を消す
-        if let line = chipCloudDiagLine(
-            source: "watch",
-            header: found["commentsHeaderRenderer"],
-            clouds: chipClouds) {
-            InnerTubeData.recordDiagLine(
-                key: Diag.data,
-                label: "comments:chipCloud:watch",
-                line: line)
         }
         let primary = dict(found["videoPrimaryInfoRenderer"])
         let secondary = dict(found["videoSecondaryInfoRenderer"])
@@ -3181,17 +3240,14 @@ enum ITParse {
         return parseCountText(headerText)
     }
 
-    /// コメントページ付随情報を1回走査で取る。
-    /// diagSourceはchipCloud一時診断の出所表示用
-    static func commentsPageMeta(in json: JDict,
-                                 diagSource: String)
+    /// コメントページ付随情報を1回走査で取る
+    static func commentsPageMeta(in json: JDict)
         -> (continuation: String?, commentCount: Int64?,
             sortTokens: CommentSortTokens?) {
         var continuation: String?
         var fallback: String?
         var header: Any?
         var sortItems: [JDict] = []
-        var chipClouds: [JDict] = []
         walk(json) { d in
             captureContinuation(
                 d, continuation: &continuation,
@@ -3199,10 +3255,6 @@ enum ITParse {
             if header == nil,
                let value = d["commentsHeaderRenderer"] {
                 header = value
-            }
-            // 一時診断: chipCloudRendererの有無確認用
-            if let cloud = dict(d["chipCloudRenderer"]) {
-                chipClouds.append(cloud)
             }
             if let menu = dict(d["sortFilterSubMenuRenderer"]) {
                 for entry in array(menu["subMenuItems"]) {
@@ -3217,91 +3269,9 @@ enum ITParse {
                 sortItems.append(item)
             }
         }
-        // 一時診断: ヘッダーもchipCloudも無い続きページでは
-        // 記録せず、初回ページの記録を残す
-        if let line = chipCloudDiagLine(
-            source: diagSource, header: header,
-            clouds: chipClouds) {
-            InnerTubeData.recordDiagLine(
-                key: Diag.data,
-                label: "comments:chipCloud:page",
-                line: line)
-        }
         return (continuation ?? fallback,
                 commentCount(header: header),
                 commentSortTokens(items: sortItems))
-    }
-
-    /// 一時診断用: コメントヘッダー内と応答全体の
-    /// chipCloudRenderer有無・チップタイトル一覧を1行にする。
-    /// ヘッダーもchipCloudも無ければnil（記録しない）。
-    /// トークン値は出さず有無だけ付ける。
-    /// 結論が出たらこの関数と呼び出しを消す
-    private static func chipCloudDiagLine(
-        source: String, header: Any?,
-        clouds: [JDict]) -> String? {
-        var headerClouds: [JDict] = []
-        if let header {
-            walk(header) { d in
-                if let cloud = dict(d["chipCloudRenderer"]) {
-                    headerClouds.append(cloud)
-                }
-            }
-        }
-        guard header != nil || !clouds.isEmpty else {
-            return nil
-        }
-        let headerState = header == nil
-            ? "header無し"
-            : (headerClouds.isEmpty
-                ? "header有・chipCloud無し"
-                : "header有・chipCloud有")
-        return "comments:chipCloud(\(source)): "
-            + headerState
-            + " header内=["
-            + chipTitles(in: headerClouds)
-                .joined(separator: " / ")
-            + "] 全体chipCloud=\(clouds.count)件 全体=["
-            + chipTitles(in: clouds)
-                .joined(separator: " / ")
-            + "]"
-    }
-
-    /// chipCloudRenderer群からチップタイトル一覧を拾う
-    /// （一時診断用。最大20件、continuationトークン有無付き）
-    private static func chipTitles(
-        in clouds: [JDict]) -> [String] {
-        var titles: [String] = []
-        for cloud in clouds {
-            for entry in array(cloud["chips"]) {
-                guard let raw = dict(entry) else { continue }
-                let chip = dict(raw["chipCloudChipRenderer"])
-                    ?? dict(raw["chipViewModel"]) ?? raw
-                let title = text(chip["text"])
-                    ?? text(chip["title"])
-                    ?? string(chip["label"]) ?? "（無題）"
-                var hasToken = false
-                walk(chip) { d in
-                    if let command = dict(
-                        d["continuationCommand"]),
-                       string(command["token"]) != nil {
-                        hasToken = true
-                    }
-                }
-                let cleaned = title
-                    .replacingOccurrences(
-                        of: "\n", with: " ")
-                titles.append(
-                    String(cleaned.prefix(40))
-                        + (hasToken
-                            ? "[token有]" : "[token無]"))
-                if titles.count >= 20 {
-                    titles.append("…")
-                    return titles
-                }
-            }
-        }
-        return titles
     }
 
     /// ショートのコメント数・いいね数・音源情報を1回走査で取る
@@ -3672,6 +3642,79 @@ enum ITParse {
             ?? string(heart["creatorThumbnailUrl"])
                 .flatMap { URL(string: $0) }
         return (hearted, avatarURL)
+    }
+
+    /// 時刻順（Android名義）応答の解析。コメント本体は
+    /// frameworkUpdates.entityBatchUpdate.mutationsの
+    /// commentEntityPayload、動画内時刻は
+    /// timedMarkersListSyncEntityのマーカー
+    /// （syncItemId=commentId、videoTimeMs）で対応付ける
+    /// （OpenTubeX getTimedCommentPayloads準拠）。
+    /// マーカー一覧にはコメントの無い歓迎／終了メッセージも
+    /// 混ざるため、対応するpayloadがある分だけ返す。
+    /// markersPresentはマーカーentity自体の有無で、
+    /// 時刻付き0件の動画と形状不一致を区別する
+    static func timedComments(in json: JDict)
+        -> (comments: [CommentItem], markersPresent: Bool) {
+        var payloads: [String: JDict] = [:]
+        var heartStates: [String: Bool] = [:]
+        var markers: [(seconds: Double, id: String)] = []
+        var markersPresent = false
+        walk(json) { d in
+            registerEmojiImageIfPresent(in: d)
+            if let payload = dict(d["commentEntityPayload"]),
+               let id = string(
+                   dict(payload["properties"])?["commentId"]),
+               payloads[id] == nil {
+                payloads[id] = payload
+            }
+            if let state = dict(
+                d["engagementToolbarStateEntityPayload"]),
+               let heartState = string(state["heartState"]) {
+                let hearted =
+                    heartState == "TOOLBAR_HEART_STATE_HEARTED"
+                if let key = string(state["key"]) {
+                    heartStates[key] = hearted
+                }
+                if let key = string(d["entityKey"]) {
+                    heartStates[key] = hearted
+                }
+            }
+            if let entity = dict(
+                d["timedMarkersListSyncEntity"]) {
+                markersPresent = true
+                let sections = array(
+                    dict(entity["timedListData"])?["sections"])
+                for section in sections {
+                    let items = array(
+                        dict(section)?["timedSyncDataList"])
+                    for raw in items {
+                        guard let item = dict(raw),
+                              let id = string(item["syncItemId"])
+                        else { continue }
+                        let ms = (item["videoTimeMs"]
+                            as? NSNumber)?.doubleValue
+                            ?? Double(string(
+                                item["videoTimeMs"]) ?? "")
+                        guard let ms else { continue }
+                        markers.append((ms / 1000, id))
+                    }
+                }
+            }
+        }
+        var result: [CommentItem] = []
+        var seen = Set<String>()
+        for marker in markers.sorted(
+            by: { $0.seconds < $1.seconds }) {
+            guard seen.insert(marker.id).inserted,
+                  let payload = payloads[marker.id],
+                  var comment = parseCommentEntity(
+                      payload, heartStates: heartStates)
+            else { continue }
+            comment.timedSeconds = marker.seconds
+            result.append(comment)
+        }
+        return (result, markersPresent)
     }
 
     private static func parseCommentRenderer(_ r: JDict) -> CommentItem? {

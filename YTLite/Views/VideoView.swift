@@ -199,6 +199,8 @@ struct VideoView: View {
     /// 操作後の表示を古い応答で上書きしないための照合用
     /// （登録側のsubscribeTouchedと同じ役割）
     @State private var likeTouched = false
+    /// Return YouTube Dislikeの推定低評価数（取得前・失敗・OFFはnil）
+    @State private var dislikeCount: Int64?
     @State private var actionBusy = false
     @State private var alertMessage: String?
 
@@ -609,10 +611,17 @@ struct VideoView: View {
         .task(id: video.id) {
             // 自動画のDeArrowタイトルだけ個別に待つ（ストア全体の
             // 購読をやめた代わり。詳細取得の遅延とは独立に進める）
+            // 低評価数も同じタスクで並行取得する（OFF・失敗はnilのまま）
+            async let fetchedDislikes =
+                ReturnDislike.count(videoID: video.id)
             dearrowTitle = DeArrowStore.shared.title(for: video.id)
             if await DeArrowStore.shared.entry(for: video.id) != nil,
                !Task.isCancelled {
                 dearrowTitle = DeArrowStore.shared.title(for: video.id)
+            }
+            if let count = await fetchedDislikes,
+               !Task.isCancelled {
+                dislikeCount = count
             }
         }
         .onReceive(session.player.$ended) { ended in
@@ -813,11 +822,19 @@ struct VideoView: View {
                     Button {
                         Task { await toggleLike(2) }
                     } label: {
-                        Image(systemName: likeState == 2
-                              ? "hand.thumbsdown.fill" : "hand.thumbsdown")
-                            .foregroundColor(YTColor.primaryText)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                        HStack(spacing: 6) {
+                            Image(systemName: likeState == 2
+                                  ? "hand.thumbsdown.fill"
+                                  : "hand.thumbsdown")
+                            if let dislikeCount {
+                                Text(Format.compactCount(dislikeCount))
+                                    .font(.footnote.bold())
+                            }
+                        }
+                        .foregroundColor(YTColor.primaryText)
+                        .padding(.leading, 10)
+                        .padding(.trailing, 14)
+                        .padding(.vertical, 8)
                     }
                     .accessibilityLabel(L("低評価"))
                     .accessibilityAddTraits(
@@ -1375,6 +1392,14 @@ struct VideoView: View {
         let action: InnerTubeData.RateAction =
             newState == 0 ? .remove : (newState == 1 ? .like : .dislike)
         if await api.rate(videoID: current.id, action: action) {
+            // 推定低評価数も自分の操作分だけ即時反映する
+            if let count = dislikeCount {
+                if newState == 2, likeState != 2 {
+                    dislikeCount = count + 1
+                } else if newState != 2, likeState == 2 {
+                    dislikeCount = max(0, count - 1)
+                }
+            }
             likeState = newState
             // 詳細保持分にも反映し、開き直した時に
             // 操作前の状態へ戻らないようにする
@@ -3189,6 +3214,9 @@ struct CommentRowView: View {
     /// 吹き出し押下時。インライン返信欄は出さず、
     /// 下部入力欄を返信モードにする（シート側が受ける）
     var onReply: ((CommentItem) -> Void)? = nil
+    /// 下端の^で返信を閉じた時。一覧側が返信元の
+    /// 主コメントへスクロールを追従させる
+    var onCollapseReplies: (() -> Void)? = nil
     /// 閲覧のみ（Musicコメント用）。いいねは件数表示だけにし、
     /// 返信ボタンは出さない。返信一覧の閲覧・翻訳はそのまま
     var readOnly: Bool = false
@@ -3398,9 +3426,46 @@ struct CommentRowView: View {
                         .disabled(loadingReplies)
                         .padding(.top, 10)
                     }
+                    // 縦線の下端。押すと返信を閉じて
+                    // 返信元の主コメントへ戻る
+                    Button {
+                        showReplies = false
+                        DispatchQueue.main.async {
+                            onCollapseReplies?()
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(
+                                YTColor.primaryText.opacity(0.6))
+                            .frame(width: 32, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("閉じる"))
+                    // 主コメントのアイコン中心（左端から16pt）に
+                    // 合わせる。本文列はアイコン32＋間隔10で
+                    // 始まるため、その分だけ左へ寄せる
+                    .offset(x: -42)
+                    .padding(.top, 6)
                 }
             }
             Spacer(minLength: 0)
+        }
+        // 返信展開中は主コメントのアイコン下から
+        // 下端の^まで縦線で結び、返信の範囲を示す
+        // （次の主コメントの手前で終わる）。
+        // 色は白半透明（明るいテーマでは黒半透明に
+        // なるようprimaryText基準）
+        .overlay(alignment: .topLeading) {
+            if showReplies, !isReply, !preview {
+                Rectangle()
+                    .fill(YTColor.primaryText.opacity(0.35))
+                    .frame(width: 1)
+                    .padding(.leading, 15.5)
+                    .padding(.top, 36)
+                    .padding(.bottom, 14)
+            }
         }
         // 翻訳言語を変えたら古い訳の表示をやめる
         // （次に「翻訳」を押すと新しい言語で取り直す）
@@ -4219,7 +4284,16 @@ struct CommentsSheetView: View {
                                        postError = nil
                                        inputFocused = true
                                    },
+                                   onCollapseReplies: {
+                                       withAnimation(
+                                           .easeInOut(duration: 0.25)) {
+                                           scrollProxy.scrollTo(
+                                               comment.id,
+                                               anchor: .top)
+                                       }
+                                   },
                                    readOnly: readOnly)
+                        .id(comment.id)
                         .onAppear {
                             // 末尾付近で次ページを先読みする
                             // （以前は初回ページだけでコメントが
@@ -4516,13 +4590,12 @@ struct CommentsSheetView: View {
         // 切り替えと同じくWEB watch応答からメニューを
         // 取り直す（人気順／新着順だけでも適応型に使える）
         var tokens = sortTokens ?? initialSortTokens
+        // videoIDがあれば自作トークンを先に試すため、
+        // メニューの先行取得はしない（失敗して適応型に
+        // 落ちた時だけsortTokenProviderで取り直す）
         if tokens?.top == nil, tokens?.newest == nil,
-           tokens?.timed == nil, let videoID {
-            tokens = await api.commentSortTokens(videoID: videoID)
-            if let tokens { sortTokens = tokens }
-        }
-        if tokens?.top == nil, tokens?.newest == nil,
-           tokens?.timed == nil, let initialContinuation,
+           tokens?.timed == nil, videoID == nil,
+           let initialContinuation,
            let menu = try? await api.commentsPage(
                continuation: initialContinuation, forceWeb: true) {
             if let menuTokens = menu.sortTokens {
@@ -4534,12 +4607,17 @@ struct CommentsSheetView: View {
         // フラグを持つので、ここでは触らない
         guard generation == timedGeneration else { return }
         let result = await TimedCommentFetcher.fetch(
-            api: api, label: "時間指定",
+            api: api, label: "時間指定", videoID: videoID,
             timedToken: timedNextTimedToken ?? tokens?.timed,
             topToken: timedNextTopToken ?? tokens?.top
                 ?? initialContinuation ?? continuation,
             newestToken: timedNextNewestToken ?? tokens?.newest,
             seed: timedComments ?? allComments,
+            sortTokenProvider: { [api] in
+                guard let videoID else { return nil }
+                return await api.commentSortTokens(
+                    videoID: videoID)
+            },
             shouldContinue: { generation == timedGeneration },
             onPage: { collected in
                 guard generation == timedGeneration else { return }

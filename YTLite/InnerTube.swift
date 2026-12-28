@@ -18,6 +18,9 @@ enum InnerTubeTransport {
         /// データ取得用WEB（データ側の従来値。webと版・UAが違う）
         case webData
         case mweb
+        /// 時刻順コメント専用（自作トークンはモバイル
+        /// アプリ向けのためAndroid名義で送る）
+        case android
         case webRemix
 
         private static let macSafari26 =
@@ -52,6 +55,12 @@ enum InnerTubeTransport {
                 return ("MWEB", "2.20251101.00.00", "2",
                         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
                         nil, "https://m.youtube.com/")
+            case .android:
+                // youtubei.jsのANDROID定義（版・UA・
+                // クライアント名ID=3）
+                return ("ANDROID", "21.03.36", "3",
+                        "com.google.android.youtube/21.03.36(Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip",
+                        nil, nil)
             case .webRemix:
                 return ("WEB_REMIX", "1.20241202.01.00", "67",
                         Self.macSafari174,
@@ -87,6 +96,14 @@ enum InnerTubeTransport {
                 client["userAgent"] = userAgent
             case .tv:
                 client["userAgent"] = userAgent
+            case .android:
+                client["androidSdkVersion"] = 36
+                client["osName"] = "Android"
+                client["osVersion"] = "13"
+                client["platform"] = "MOBILE"
+                client["clientFormFactor"] =
+                    "SMALL_FORM_FACTOR"
+                client["userAgent"] = userAgent
             case .web, .webData, .mweb, .webRemix:
                 break
             }
@@ -118,6 +135,11 @@ enum InnerTubeTransport {
         request.setValue("gzip, deflate, br",
                          forHTTPHeaderField: "Accept-Encoding")
         applyClientHeaders(to: &request, profile: profile)
+        if profile == .android {
+            // youtubei.jsがAndroid名義で付けるヘッダー
+            request.setValue("2", forHTTPHeaderField:
+                "X-GOOG-API-FORMAT-VERSION")
+        }
         if let origin = profile.origin {
             request.setValue(origin, forHTTPHeaderField: "Origin")
         }

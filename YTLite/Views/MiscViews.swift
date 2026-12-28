@@ -2653,6 +2653,7 @@ struct SettingsSheetView: View {
     @State private var sbSelfPromo = Settings.sponsorCategoryEnabled("selfpromo")
     @State private var sbInteraction = Settings.sponsorCategoryEnabled("interaction")
     @State private var sbIntroOutro = Settings.sponsorCategoryEnabled("introOutro")
+    @State private var returnDislike = Settings.returnDislikeEnabled
     // bot対策
     @State private var rateLimit = Settings.rateLimitEnabled
     @State private var cooldown = Settings.cooldownEnabled
@@ -4282,8 +4283,12 @@ struct SettingsSheetView: View {
               }
               .padding(.leading, 16)
             }
+            Toggle(LK("低評価数を表示"), isOn: $returnDislike)
+                .onChange(of: returnDislike) { _, value in
+                    Settings.returnDislikeEnabled = value
+                }
         } header: {
-            infoHeader("DeArrow・SponsorBlock", L("釣りサムネ／タイトルの置き換えと、スポンサー区間の自動スキップ。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app）、CC BY-NC-SA 4.0（商用利用不可）。"))
+            infoHeader(L("DeArrow・SponsorBlock・低評価数"), L("釣りサムネ／タイトルの置き換え、スポンサー区間の自動スキップ、動画ページの低評価ボタンへの低評価数表示。低評価数はReturn YouTube Dislikeの推定値で、動画を開いた時に動画IDを送って取得し、取得できない時は数なしで表示します。データ提供: DeArrow / SponsorBlock（dearrow.ajay.app / sponsor.ajay.app、CC BY-NC-SA 4.0、商用利用不可）／Return YouTube Dislike（returnyoutubedislikeapi.com）。"))
         }
     }
 
