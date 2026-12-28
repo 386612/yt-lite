@@ -446,7 +446,7 @@ struct InnerTubeData {
         do {
             let json = try await post(
                 "next", body: ["videoId": videoID],
-                diagName: "comments:sortMenu")
+                diagName: "comments:sort")
             let tokens = ITParse.commentSortTokens(in: json)
             Self.recordDiagLine(
                 key: Diag.data, label: "comments:sort",
@@ -481,7 +481,8 @@ struct InnerTubeData {
             let parsed = ITParse.comments(in: json)
             if parsed.isEmpty,
                Self.emptyFallbackSuppressed("comments") {
-                let meta = ITParse.commentsPageMeta(in: json)
+                let meta = ITParse.commentsPageMeta(
+                    in: json, diagSource: "page:mweb")
                 return ([], meta.continuation,
                         meta.commentCount, meta.sortTokens)
             }
@@ -492,7 +493,8 @@ struct InnerTubeData {
                         + "\(parsed.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
                         + "／全\(parsed.count)件 token"
                         + "\(parsed.filter { $0.repliesToken != nil }.count)件")
-                let meta = ITParse.commentsPageMeta(in: json)
+                let meta = ITParse.commentsPageMeta(
+                    in: json, diagSource: "page:mweb")
                 return (parsed, meta.continuation,
                         meta.commentCount, meta.sortTokens)
             }
@@ -520,7 +522,8 @@ struct InnerTubeData {
                     + "／全\(comments.count)件 token"
                     + "\(comments.filter { $0.repliesToken != nil }.count)件")
         }
-        let meta = ITParse.commentsPageMeta(in: json)
+        let meta = ITParse.commentsPageMeta(
+            in: json, diagSource: "page:web")
         if !forceWeb {
             Self.recordEmptyFallback(
                 "comments", bothEmpty: comments.isEmpty)
@@ -743,87 +746,6 @@ struct InnerTubeData {
         diagLines[key] = lines
         Diag.record(key, lines.map { $0.line }
             .joined(separator: "\n"))
-    }
-
-    /// 登録チャンネルのライブ中バッジが既存応答
-    /// （FEchannels／guide）に含まれるかの実機確認用。
-    /// 追加通信はせず、取得済みJSON内のバッジ相当
-    /// フィールドの出現数だけを診断に1行出す。
-    /// 数えるのはキー liveBadge／liveBadgeRenderer と、
-    /// 値 BADGE_STYLE_TYPE_LIVE_NOW（metadataBadgeRenderer
-    /// の style 等）の3種。あわせて新着バッジ（青い点）
-    /// 相当フィールドの候補も数える：キー名にnew/unseenと
-    /// badgeを含むもの、値 BADGE_STYLE_TYPE_*NEW*／*UNSEEN*、
-    /// および参考としてbadge系キー全体・
-    /// metadataBadgeRenderer・badges配列の出現数。
-    /// タイトル・IDは含めない
-    static func recordLiveBadgeDiag(source: String,
-                                    json: [String: Any]) {
-        // 診断専用の全走査は同じ取得元で1時間に1回まで
-        diagLock.lock()
-        let throttleKey = Diag.data + "|liveBadge:" + source
-        if let last = diagLastAt[throttleKey],
-           Date().timeIntervalSince(last) < 3600 {
-            diagLock.unlock()
-            return
-        }
-        diagLock.unlock()
-        var liveBadge = 0
-        var liveBadgeRenderer = 0
-        var liveNowStyle = 0
-        var newBadgeKeys = 0
-        var newBadgeStyles = 0
-        var badgeKeys = 0
-        var metadataBadge = 0
-        var badgesArrays = 0
-        func walk(_ node: Any) {
-            if let dict = node as? [String: Any] {
-                for (key, value) in dict {
-                    let lower = key.lowercased()
-                    if key == "liveBadge" { liveBadge += 1 }
-                    if key == "liveBadgeRenderer" {
-                        liveBadgeRenderer += 1
-                    }
-                    if lower.contains("badge") { badgeKeys += 1 }
-                    if key == "metadataBadgeRenderer" {
-                        metadataBadge += 1
-                    }
-                    if key == "badges" { badgesArrays += 1 }
-                    if (lower.contains("new") || lower.contains("unseen"))
-                        && lower.contains("badge") {
-                        newBadgeKeys += 1
-                    }
-                    if lower == "hasnewcontent"
-                        || lower == "hasunseencontent" {
-                        newBadgeKeys += 1
-                    }
-                    walk(value)
-                }
-            } else if let array = node as? [Any] {
-                for value in array { walk(value) }
-            } else if let text = node as? String {
-                if text == "BADGE_STYLE_TYPE_LIVE_NOW" {
-                    liveNowStyle += 1
-                }
-                if text.hasPrefix("BADGE_STYLE_TYPE_")
-                    && (text.contains("NEW")
-                        || text.contains("UNSEEN")) {
-                    newBadgeStyles += 1
-                }
-            }
-        }
-        walk(json)
-        recordDiagLine(
-            key: Diag.data, label: "liveBadge:\(source)",
-            line: "liveBadge:\(source):"
-                + " liveBadge=\(liveBadge)"
-                + " liveBadgeRenderer=\(liveBadgeRenderer)"
-                + " LIVE_NOW=\(liveNowStyle)"
-                + " 新着候補key=\(newBadgeKeys)"
-                + " 新着候補style=\(newBadgeStyles)"
-                + " badgeKeys=\(badgeKeys)"
-                + " metadataBadge=\(metadataBadge)"
-                + " badges=\(badgesArrays)")
     }
 
     /// 診断クリア時、メモリ内の蓄積行も消す
@@ -2837,9 +2759,6 @@ enum ITParse {
                 $0.hasSuffix("前") && $0.count <= 12
             }
         }
-        if viewText == nil {
-            Diag.record("data", "視聴回数なし parts=" + splitParts.joined(separator: "|"))
-        }
         // チャンネル行が無い形式（チャンネルページ等）では再生数を
         // チャンネル名にしない
         let channelTitle = splitParts.first {
@@ -2937,12 +2856,18 @@ enum ITParse {
         ]
         var found: [String: Any] = [:]
         var sortItems: [JDict] = []
+        var chipClouds: [JDict] = []
         var timedToken: String?
         var commentsContinuation: String?
         walk(json) { d in
             // customEmojis一覧がwatch応答側にある形に備え、
             // コメント取得より先に対応表へ登録しておく
             registerEmojiImageIfPresent(in: d)
+            // 一時診断: chipCloudRendererの有無確認用
+            // （コメントヘッダー内かは後で切り分ける）
+            if let cloud = dict(d["chipCloudRenderer"]) {
+                chipClouds.append(cloud)
+            }
             for key in keys where found[key] == nil {
                 if let value = d[key] { found[key] = value }
             }
@@ -2988,6 +2913,18 @@ enum ITParse {
                         feedContinuation(in: panel)
                 }
             }
+        }
+        // 一時診断: コメントヘッダー内にタイムスタンプ
+        // 絞り込みチップ（chipCloudRenderer）が返るか確認する。
+        // 結論が出たらこの記録と収集を消す
+        if let line = chipCloudDiagLine(
+            source: "watch",
+            header: found["commentsHeaderRenderer"],
+            clouds: chipClouds) {
+            InnerTubeData.recordDiagLine(
+                key: Diag.data,
+                label: "comments:chipCloud:watch",
+                line: line)
         }
         let primary = dict(found["videoPrimaryInfoRenderer"])
         let secondary = dict(found["videoSecondaryInfoRenderer"])
@@ -3244,14 +3181,17 @@ enum ITParse {
         return parseCountText(headerText)
     }
 
-    /// コメントページ付随情報を1回走査で取る
-    static func commentsPageMeta(in json: JDict)
+    /// コメントページ付随情報を1回走査で取る。
+    /// diagSourceはchipCloud一時診断の出所表示用
+    static func commentsPageMeta(in json: JDict,
+                                 diagSource: String)
         -> (continuation: String?, commentCount: Int64?,
             sortTokens: CommentSortTokens?) {
         var continuation: String?
         var fallback: String?
         var header: Any?
         var sortItems: [JDict] = []
+        var chipClouds: [JDict] = []
         walk(json) { d in
             captureContinuation(
                 d, continuation: &continuation,
@@ -3259,6 +3199,10 @@ enum ITParse {
             if header == nil,
                let value = d["commentsHeaderRenderer"] {
                 header = value
+            }
+            // 一時診断: chipCloudRendererの有無確認用
+            if let cloud = dict(d["chipCloudRenderer"]) {
+                chipClouds.append(cloud)
             }
             if let menu = dict(d["sortFilterSubMenuRenderer"]) {
                 for entry in array(menu["subMenuItems"]) {
@@ -3273,9 +3217,91 @@ enum ITParse {
                 sortItems.append(item)
             }
         }
+        // 一時診断: ヘッダーもchipCloudも無い続きページでは
+        // 記録せず、初回ページの記録を残す
+        if let line = chipCloudDiagLine(
+            source: diagSource, header: header,
+            clouds: chipClouds) {
+            InnerTubeData.recordDiagLine(
+                key: Diag.data,
+                label: "comments:chipCloud:page",
+                line: line)
+        }
         return (continuation ?? fallback,
                 commentCount(header: header),
                 commentSortTokens(items: sortItems))
+    }
+
+    /// 一時診断用: コメントヘッダー内と応答全体の
+    /// chipCloudRenderer有無・チップタイトル一覧を1行にする。
+    /// ヘッダーもchipCloudも無ければnil（記録しない）。
+    /// トークン値は出さず有無だけ付ける。
+    /// 結論が出たらこの関数と呼び出しを消す
+    private static func chipCloudDiagLine(
+        source: String, header: Any?,
+        clouds: [JDict]) -> String? {
+        var headerClouds: [JDict] = []
+        if let header {
+            walk(header) { d in
+                if let cloud = dict(d["chipCloudRenderer"]) {
+                    headerClouds.append(cloud)
+                }
+            }
+        }
+        guard header != nil || !clouds.isEmpty else {
+            return nil
+        }
+        let headerState = header == nil
+            ? "header無し"
+            : (headerClouds.isEmpty
+                ? "header有・chipCloud無し"
+                : "header有・chipCloud有")
+        return "comments:chipCloud(\(source)): "
+            + headerState
+            + " header内=["
+            + chipTitles(in: headerClouds)
+                .joined(separator: " / ")
+            + "] 全体chipCloud=\(clouds.count)件 全体=["
+            + chipTitles(in: clouds)
+                .joined(separator: " / ")
+            + "]"
+    }
+
+    /// chipCloudRenderer群からチップタイトル一覧を拾う
+    /// （一時診断用。最大20件、continuationトークン有無付き）
+    private static func chipTitles(
+        in clouds: [JDict]) -> [String] {
+        var titles: [String] = []
+        for cloud in clouds {
+            for entry in array(cloud["chips"]) {
+                guard let raw = dict(entry) else { continue }
+                let chip = dict(raw["chipCloudChipRenderer"])
+                    ?? dict(raw["chipViewModel"]) ?? raw
+                let title = text(chip["text"])
+                    ?? text(chip["title"])
+                    ?? string(chip["label"]) ?? "（無題）"
+                var hasToken = false
+                walk(chip) { d in
+                    if let command = dict(
+                        d["continuationCommand"]),
+                       string(command["token"]) != nil {
+                        hasToken = true
+                    }
+                }
+                let cleaned = title
+                    .replacingOccurrences(
+                        of: "\n", with: " ")
+                titles.append(
+                    String(cleaned.prefix(40))
+                        + (hasToken
+                            ? "[token有]" : "[token無]"))
+                if titles.count >= 20 {
+                    titles.append("…")
+                    return titles
+                }
+            }
+        }
+        return titles
     }
 
     /// ショートのコメント数・いいね数・音源情報を1回走査で取る
@@ -3440,15 +3466,8 @@ enum ITParse {
         return commentSortTokens(items: items)
     }
 
-    /// 直近に診断へ出した並び替えメニュー項目一覧。
-    /// 同じ一覧の再記録（動画を開くたび・コメント取得の
-    /// たびに走る）を避けるためだけに保持する
-    private static let sortMenuDiagLock = NSLock()
-    private static var lastSortMenuDiag = ""
-
     private static func commentSortTokens(items: [JDict])
         -> CommentSortTokens? {
-        recordSortMenuDiag(items: items)
         var top: String?
         var newest: String?
         var timed: String?
@@ -3481,42 +3500,6 @@ enum ITParse {
                                  timed: timed)
     }
 
-    /// 並び替えメニューの項目タイトル一覧を診断
-    /// （設定→診断→データ）へ出す。サーバーが人気順／
-    /// 新しい順／時刻に合わせて以外（いいね順等）を
-    /// 送っているか実機で確かめるため。未知タイトルも
-    /// 捨てずに全部出す（ライブチャットの表示モード
-    /// 項目も混ざる。タイトルで判別できる）。
-    /// トークン値は出さず有無だけ添える。
-    /// 項目が無い応答では前回分を消さない
-    private static func recordSortMenuDiag(items: [JDict]) {
-        guard !items.isEmpty else { return }
-        var seen: Set<String> = []
-        var parts: [String] = []
-        for item in items {
-            let title = text(item["title"]) ?? ""
-            let hasToken = feedContinuation(in: item) != nil
-                || string(dict(dict(item["serviceEndpoint"])?[
-                    "continuationCommand"])?["token"]) != nil
-                || findText(in: item, key: "continuation") != nil
-            let part = (title.isEmpty ? "（無題）" : title)
-                + (hasToken ? "[token有]" : "[token無]")
-            if seen.insert(part).inserted {
-                parts.append(part)
-            }
-        }
-        let line = "comments:sortMenu: "
-            + parts.joined(separator: " / ")
-        sortMenuDiagLock.lock()
-        let changed = line != lastSortMenuDiag
-        if changed { lastSortMenuDiag = line }
-        sortMenuDiagLock.unlock()
-        guard changed else { return }
-        InnerTubeData.recordDiagLine(
-            key: Diag.data, label: "comments:sortMenu",
-            line: line)
-    }
-
     private static func likeCountText(in primary: JDict) -> String? {
         // 新形式: likeButtonViewModel 配下の buttonViewModel.title
         if let likeButton = findValue(in: primary, key: "likeButtonViewModel"),
@@ -3537,15 +3520,12 @@ enum ITParse {
     static func comments(in json: JDict) -> [CommentItem] {
         // 走査は1回だけ。絵文字登録と3形式の素材を集め、
         // 解析は登録後に行う（以前は最大5回全体走査）
-        var emojiFound = 0
         var threads: [JDict] = []
         var singles: [JDict] = []
         var payloads: [JDict] = []
         var heartStates: [String: Bool] = [:]
         walk(json) { d in
-            if registerEmojiImageIfPresent(in: d) {
-                emojiFound += 1
-            }
+            registerEmojiImageIfPresent(in: d)
             if let thread = dict(d["commentThreadRenderer"]) {
                 threads.append(thread)
             }
@@ -3568,11 +3548,6 @@ enum ITParse {
                 }
             }
         }
-        InnerTubeData.recordDiagLine(
-            key: Diag.liveChat, label: "emoji:registry:comments",
-            line: "emojiRegistry(コメント応答): "
-                + "画像付きemojiId \(emojiFound)件",
-            minInterval: 3600)
         var result: [CommentItem] = []
         var seen = Set<String>()
         for thread in threads {
@@ -4921,7 +4896,6 @@ extension InnerTubeData {
                 source: sourceName, label: label, itemCount: 0,
                 json: nil))
         }
-        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let items = ITParse.playlists(
             in: json, includeGuideEntries: true)
         return (items,
@@ -5143,10 +5117,6 @@ extension InnerTubeData {
                 forceRefresh: forceRefresh,
                 cacheScope: "subscriptions")
             pages += 1
-            if pages == 1 {
-                Self.recordLiveBadgeDiag(
-                    source: "FEchannels", json: json)
-            }
             var added = 0
             for channel in ITParse.channels(
                 in: json, requireTitle: !includeTitleless)
@@ -5619,7 +5589,6 @@ extension InnerTubeData {
             debug.append(L("guide: 取得失敗"))
             return nil
         }
-        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let info = ITParse.account(in: json)
         let guideKeys = (info?.name.isEmpty != false
                          || info?.avatarURL == nil)

@@ -657,6 +657,7 @@ struct VideoView: View {
                         videoID: video.id,
                         timedToken: timedToken,
                         fallbackToken: commentsToken,
+                        sortTokens: commentsSortTokens,
                         liveChatContinuation: liveChatContinuation,
                         isReplay: liveChatIsReplay,
                         player: session.player)
@@ -1570,6 +1571,7 @@ struct VideoView: View {
                     videoID: video.id,
                     timedToken: timedToken,
                     fallbackToken: commentsToken,
+                    sortTokens: commentsSortTokens,
                     liveChatContinuation: liveChatContinuation,
                     isReplay: liveChatIsReplay,
                     player: session.player)
@@ -3749,6 +3751,82 @@ private struct CommentPanelFrameModifier: ViewModifier {
     }
 }
 
+/// コメント一覧の表示状態の保持箱。Musicコメントは
+/// 閉じるとビューごと破棄されるため、スクロール位置・
+/// 追加取得分・チップ選択をここに置き、同じ曲で
+/// 開き直したら最初からその位置・その並びで出す
+/// （曲が変わったら呼び出し側がresetする）。
+/// 購読されない保持物なので、スクロールのたびに
+/// 一覧全体が再評価されることはない
+@MainActor
+final class CommentsRetainedState {
+    var scrollPosition = ScrollPosition()
+    /// 継続取得で追加したコメント（初回分は引数のcomments）
+    var extraComments: [CommentItem] = []
+    var nextToken: String?
+    /// 続きが尽きた（nextTokenがnilでも初回トークンへ
+    /// 戻さないための区別）
+    var nextTokenExhausted = false
+    var loadingMore = false
+    var loadMoreFailed = false
+    /// 並び替え（初期は人気順＝現行の取得順）。
+    /// 切り替え後はsortedBaseが初回分に代わる
+    var sortNewest = false
+    /// いいね順（取得済みをいいね数順に並べ替えるだけ。
+    /// サーバー取得は人気順のまま）
+    var sortLikes = false
+    var sortTokens: CommentSortTokens?
+    var sortedBase: [CommentItem]?
+    var sorting = false
+    /// 並び替え世代。切り替え中に始まった追加取得の
+    /// 結果を、新しい並びへ混ぜないための判定用
+    var sortGeneration = 0
+    /// タイムスタンプ付きコメントだけに絞る（時間指定チップ）。
+    /// 取得は弾幕と共通の適応型（TimedCommentFetcher）
+    var timestampOnly = false
+    /// 適応型取得分。nilは未取得で、その間は取得済み分の
+    /// 絞り込みを暫定表示する。並びは最初のタイムスタンプ順
+    /// （固定・投稿主の優先寄せはしない）
+    var timedComments: [CommentItem]?
+    /// 適応型取得の各チェーンの続きトークン
+    var timedNextTimedToken: String?
+    var timedNextTopToken: String?
+    var timedNextNewestToken: String?
+    var timedLoadCompleted = false
+    var timedLoading = false
+    /// 時刻順取得の世代（取得の重なり防止用）
+    var timedGeneration = 0
+    /// 取得が全滅し、取得済み分の絞り込みで
+    /// 代用している状態（続きは通常の追加取得で補う）
+    var timedFallback = false
+
+    /// 曲切替時の初期化。世代を進めて、前の曲で
+    /// 走っていた取得の結果が後から混ざらないようにする
+    func reset() {
+        scrollPosition = ScrollPosition()
+        extraComments = []
+        nextToken = nil
+        nextTokenExhausted = false
+        loadingMore = false
+        loadMoreFailed = false
+        sortNewest = false
+        sortLikes = false
+        sortTokens = nil
+        sortedBase = nil
+        sorting = false
+        sortGeneration += 1
+        timestampOnly = false
+        timedComments = nil
+        timedNextTimedToken = nil
+        timedNextTopToken = nil
+        timedNextNewestToken = nil
+        timedLoadCompleted = false
+        timedLoading = false
+        timedGeneration += 1
+        timedFallback = false
+    }
+}
+
 /// コメントシート（公式の下から出るコメント欄）
 struct CommentsSheetView: View {
     let comments: [CommentItem]
@@ -3782,6 +3860,10 @@ struct CommentsSheetView: View {
     /// 一覧の上下端を歌詞と同じグラデーションで
     /// フェードさせる（Musicコメント用。ヘッダーは対象外）
     var edgeFade: Bool = false
+    /// 表示状態の外部保持先（Musicコメント用。閉じて
+    /// 開き直してもスクロール位置・追加取得分・
+    /// チップ選択を保つ）。nilなら従来通りビュー内だけ
+    var externalRetained: CommentsRetainedState? = nil
     /// 高さ・下ずれは専用状態に置き、枠モディファイアだけが
     /// 購読する（ドラッグでコメント一覧を再評価しない）
     // 購読するとドラッグで一覧全体が再評価されるため保持のみ
@@ -3802,39 +3884,99 @@ struct CommentsSheetView: View {
     @State private var posting = false
     @State private var postError: String?
     @State private var postedTexts: [String] = []
-    /// 継続取得で追加したコメント（初回分は引数のcomments）
-    @State private var extraComments: [CommentItem] = []
-    @State private var nextToken: String?
-    @State private var loadingMore = false
-    @State private var loadMoreFailed = false
-    /// 並び替え（初期は人気順＝現行の取得順）。
-    /// 切り替え後はsortedBaseが初回分に代わる
-    @State private var sortNewest = false
-    /// いいね順（取得済みをいいね数順に並べ替えるだけ。
-    /// サーバー取得は人気順のまま）
-    @State private var sortLikes = false
-    @State private var sortTokens: CommentSortTokens?
-    @State private var sortedBase: [CommentItem]?
-    @State private var sorting = false
-    /// 並び替え世代。切り替え中に始まった追加取得の
-    /// 結果を、新しい並びへ混ぜないための判定用
-    @State private var sortGeneration = 0
     @State private var sortFailed = false
-    /// タイムスタンプ付きコメントだけに絞る（時間指定チップ）。
-    /// 取得は弾幕方式：サーバーの「時刻に合わせて」順トークンで
-    /// 取り直し、タイムスタンプ付きだけ残す
-    @State private var timestampOnly = false
-    /// 時刻順取得分。nilは未取得で、その間は取得済み分の
-    /// 絞り込みを暫定表示する。並びはサーバーの時刻順のまま
-    /// （固定・投稿主の優先寄せはしない）
-    @State private var timedComments: [CommentItem]?
-    @State private var timedNextToken: String?
-    @State private var timedLoading = false
-    /// 時刻順取得の世代（取得の重なり防止用）
-    @State private var timedGeneration = 0
-    /// 時刻順トークンが取れず、取得済み分の絞り込みで
-    /// 代用している状態（続きは通常の追加取得で補う）
-    @State private var timedFallback = false
+    /// 表示状態の保持先。外部保持が無ければビュー内の
+    /// 箱を使う（従来通り閉じれば消える）
+    @State private var fallbackRetained = CommentsRetainedState()
+    private var retained: CommentsRetainedState {
+        externalRetained ?? fallbackRetained
+    }
+    /// 保持箱は購読されないため、くるくる等の表示切替だけ
+    /// この版数で再評価を促す（スクロールでは進めない）
+    @State private var retainedRevision = 0
+    private func touchRetained() { retainedRevision &+= 1 }
+    private var extraComments: [CommentItem] {
+        get { retained.extraComments }
+        set { retained.extraComments = newValue }
+    }
+    private var nextToken: String? {
+        get { retained.nextToken }
+        set { retained.nextToken = newValue }
+    }
+    private var loadingMore: Bool {
+        get { retained.loadingMore }
+        set { retained.loadingMore = newValue }
+    }
+    private var loadMoreFailed: Bool {
+        get { retained.loadMoreFailed }
+        set { retained.loadMoreFailed = newValue }
+    }
+    private var sortNewest: Bool {
+        get { retained.sortNewest }
+        set { retained.sortNewest = newValue }
+    }
+    private var sortLikes: Bool {
+        get { retained.sortLikes }
+        set { retained.sortLikes = newValue }
+    }
+    private var sortTokens: CommentSortTokens? {
+        get { retained.sortTokens }
+        set { retained.sortTokens = newValue }
+    }
+    private var sortedBase: [CommentItem]? {
+        get { retained.sortedBase }
+        set { retained.sortedBase = newValue }
+    }
+    private var sorting: Bool {
+        get { retained.sorting }
+        set { retained.sorting = newValue }
+    }
+    private var sortGeneration: Int {
+        get { retained.sortGeneration }
+        set { retained.sortGeneration = newValue }
+    }
+    private var timestampOnly: Bool {
+        get { retained.timestampOnly }
+        set { retained.timestampOnly = newValue }
+    }
+    private var timedComments: [CommentItem]? {
+        get { retained.timedComments }
+        set { retained.timedComments = newValue }
+    }
+    private var timedNextTimedToken: String? {
+        get { retained.timedNextTimedToken }
+        set { retained.timedNextTimedToken = newValue }
+    }
+    private var timedNextTopToken: String? {
+        get { retained.timedNextTopToken }
+        set { retained.timedNextTopToken = newValue }
+    }
+    private var timedNextNewestToken: String? {
+        get { retained.timedNextNewestToken }
+        set { retained.timedNextNewestToken = newValue }
+    }
+    private var timedLoadCompleted: Bool {
+        get { retained.timedLoadCompleted }
+        set { retained.timedLoadCompleted = newValue }
+    }
+    private var timedLoading: Bool {
+        get { retained.timedLoading }
+        set { retained.timedLoading = newValue }
+    }
+    private var timedGeneration: Int {
+        get { retained.timedGeneration }
+        set { retained.timedGeneration = newValue }
+    }
+    private var timedFallback: Bool {
+        get { retained.timedFallback }
+        set { retained.timedFallback = newValue }
+    }
+    /// スクロール位置は保持箱へ直接書く（再評価なし）。
+    /// 開き直した時は初回描画からこの位置で始まる
+    private var scrollPositionBinding: Binding<ScrollPosition> {
+        Binding(get: { retained.scrollPosition },
+                set: { retained.scrollPosition = $0 })
+    }
 
     private var allComments: [CommentItem] {
         var seen = Set<String>()
@@ -3912,6 +4054,9 @@ struct CommentsSheetView: View {
     private let api = InnerTubeData()
 
     var body: some View {
+        // 保持箱の表示切替（くるくる等）で再評価されるよう
+        // 版数を読んでおく
+        let _ = retainedRevision
         VStack(spacing: 0) {
             // 上のバー（ハンドル）＋ヘッダー。サイズ変更はここの
             // ドラッグだけ。コメントのスクロールでは高さは変わらない
@@ -3941,9 +4086,6 @@ struct CommentsSheetView: View {
                             likesChip
                             timestampChip
                         }
-                    }
-                    if sorting || timedLoading {
-                        ProgressView().controlSize(.small)
                     }
                     Spacer()
                     if let onClose {
@@ -4034,12 +4176,16 @@ struct CommentsSheetView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                // フェード時は先頭・末尾の行が上下端の
-                // フェードに掛からないよう余白を広げる
-                .padding(.vertical, edgeFade ? 40 : 16)
+                // フェード時（Music）は上余白を消して
+                // 開いた直後とチップ押下後の先頭位置を
+                // 揃える。下は末尾の行がフェードに
+                // 掛からないよう余白を広げたままにする
+                .padding(.top, edgeFade ? 0 : 16)
+                .padding(.bottom, edgeFade ? 40 : 16)
             }
             // 一覧スクロールでキーボードを閉じる。入力途中の
             // draftと返信モードは状態として保持される
+            .scrollPosition(scrollPositionBinding)
             .scrollDismissesKeyboard(.immediately)
             .onChange(of: sortNewest) { _, _ in
                 scrollProxy.scrollTo("commentsTop", anchor: .top)
@@ -4047,13 +4193,14 @@ struct CommentsSheetView: View {
             .onChange(of: timestampOnly) { _, _ in
                 scrollProxy.scrollTo("commentsTop", anchor: .top)
             }
-            // 上下端フェード（歌詞と同じ stops）
+            // 上下端フェード（上4%・下10%。上余白を
+            // 消した分、先頭行が薄くならないよう上だけ弱める）
             .mask {
                 if edgeFade {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.10),
+                            .init(color: .black, location: 0.04),
                             .init(color: .black, location: 0.90),
                             .init(color: .clear, location: 1),
                         ],
@@ -4175,7 +4322,9 @@ struct CommentsSheetView: View {
             }
         }
         .onAppear {
-            if nextToken == nil { nextToken = continuation }
+            if nextToken == nil, !retained.nextTokenExhausted {
+                nextToken = continuation
+            }
             // 前回閉じた時の下書きを戻す
             if draft.isEmpty,
                let saved = externalDraft?.wrappedValue,
@@ -4195,7 +4344,9 @@ struct CommentsSheetView: View {
         }
         // ショート等、表示後にトークンが届く場合に追従する
         .onChange(of: continuation) { _, token in
-            if nextToken == nil { nextToken = token }
+            if nextToken == nil, !retained.nextTokenExhausted {
+                nextToken = token
+            }
         }
         // 親から初回分が差し替わった場合の追従
         // （通常の追加・並び替え・絞り込みは各処理側で
@@ -4298,8 +4449,8 @@ struct CommentsSheetView: View {
     }
 
     /// タイムスタンプ付きだけに絞るトグル。並び替えチップと
-    /// 同じ見た目で、選択中は白地に黒文字。オンで弾幕方式
-    /// （サーバー時刻順で取得してタイムスタンプ付きだけ残す）
+    /// 同じ見た目で、選択中は白地に黒文字。オンで適応型取得
+    /// （弾幕と共通。タイムスタンプ付きだけ残す）
     private var timestampChip: some View {
         Button {
             timestampOnly.toggle()
@@ -4329,94 +4480,76 @@ struct CommentsSheetView: View {
             timestampOnly ? .isSelected : [])
     }
 
-    /// 弾幕方式の時刻順取得。サーバーの「時刻に合わせて」
-    /// トークンで最大4ページ（0件の間は最大8ページ）取り、
-    /// タイムスタンプ付きだけ残す。表示に足る分が溜まれば
-    /// 打ち切り、続きはスクロール末尾の追加取得で取る。
-    /// トークンが取れない・全滅した場合は取得済み分の
-    /// 絞り込みで代用する（従来方式）
+    /// 時刻付きコメントの適応型取得（弾幕と共通）。
+    /// 「時刻に合わせて」順があればそれを、無ければ
+    /// 人気順4ページ→少なければ最大10ページ＋新着順
+    /// 併用で取り、タイムスタンプ付きだけ残して時刻順に
+    /// 表示する。取得済み分は母集団として再利用し、
+    /// ページごとに逐次表示へ反映する。全滅した場合は
+    /// 取得済み分の絞り込みで代用する（従来方式）
     private func loadTimedComments() async {
-        guard timestampOnly, timedComments == nil,
+        guard timestampOnly, !timedLoadCompleted,
               !timedLoading else { return }
         timedLoading = true
+        touchRetained()
         timedGeneration += 1
         let generation = timedGeneration
-        // トークンが無ければ並び替え切り替えと同じく
-        // WEB watch応答からメニューを取り直す
+        // 並び替えトークンがどれも無ければ、並び替え
+        // 切り替えと同じくWEB watch応答からメニューを
+        // 取り直す（人気順／新着順だけでも適応型に使える）
         var tokens = sortTokens ?? initialSortTokens
-        var target = sortTokens?.timed ?? initialSortTokens?.timed
-        if target == nil, let videoID {
+        if tokens?.top == nil, tokens?.newest == nil,
+           tokens?.timed == nil, let videoID {
             tokens = await api.commentSortTokens(videoID: videoID)
             if let tokens { sortTokens = tokens }
-            target = tokens?.timed
         }
-        if target == nil, let initialContinuation,
+        if tokens?.top == nil, tokens?.newest == nil,
+           tokens?.timed == nil, let initialContinuation,
            let menu = try? await api.commentsPage(
                continuation: initialContinuation, forceWeb: true) {
             if let menuTokens = menu.sortTokens {
+                tokens = menuTokens
                 sortTokens = menuTokens
-                target = menuTokens.timed
             }
         }
-        guard generation == timedGeneration, timestampOnly else {
-            timedLoading = false
-            return
+        // 世代が変わっていたら新しい取得／リセット側が
+        // フラグを持つので、ここでは触らない
+        guard generation == timedGeneration else { return }
+        let result = await TimedCommentFetcher.fetch(
+            api: api, label: "時間指定",
+            timedToken: timedNextTimedToken ?? tokens?.timed,
+            topToken: timedNextTopToken ?? tokens?.top
+                ?? initialContinuation ?? continuation,
+            newestToken: timedNextNewestToken ?? tokens?.newest,
+            seed: timedComments ?? allComments,
+            shouldContinue: { generation == timedGeneration },
+            onPage: { collected in
+                guard generation == timedGeneration else { return }
+                timedComments = collected
+                if timestampOnly { refreshDisplayedCache() }
+            })
+        guard generation == timedGeneration else { return }
+        timedLoading = false
+        touchRetained()
+        if let fetchedTokens = result.sortTokens {
+            sortTokens = fetchedTokens
         }
-        guard let target else {
+        if result.comments.isEmpty, result.failed {
+            // 何も取れなければ取得済み分の絞り込みで代用し、
+            // 次回オンで取り直せるよう未完了のままにする
             timedFallback = true
-            timedLoading = false
+            timedComments = nil
             refreshDisplayedCache()
             await fillTimestampComments()
             return
         }
         timedFallback = false
-        var collected: [CommentItem] = []
-        var seen = Set<String>()
-        var nextToken: String? = target
-        var pages = 0
-        var failed = false
-        while let token = nextToken,
-              pages < (collected.isEmpty ? 8 : 4),
-              collected.count < 20 {
-            do {
-                let fetched = try await api.commentsPage(
-                    continuation: token)
-                pages += 1
-                if let fetchedTokens = fetched.sortTokens {
-                    sortTokens = fetchedTokens
-                }
-                for comment in fetched.comments
-                where !seen.contains(comment.id) {
-                    seen.insert(comment.id)
-                    if LinkedTextView.hasTimestamp(comment.text) {
-                        collected.append(comment)
-                    }
-                }
-                nextToken = fetched.continuation == token
-                    ? nil : fetched.continuation
-            } catch {
-                failed = true
-                nextToken = token
-                break
-            }
-            guard generation == timedGeneration, timestampOnly
-            else {
-                timedLoading = false
-                return
-            }
-        }
-        timedLoading = false
-        if collected.isEmpty, failed {
-            // 何も取れなければ取得済み分の絞り込みで代用し、
-            // 次回オンで取り直せるよう未取得のままにする
-            timedFallback = true
-            refreshDisplayedCache()
-            await fillTimestampComments()
-            return
-        }
-        timedComments = collected
-        timedNextToken = nextToken
-        loadMoreFailed = failed
+        timedLoadCompleted = true
+        timedComments = result.comments
+        timedNextTimedToken = result.nextTimedToken
+        timedNextTopToken = result.nextTopToken
+        timedNextNewestToken = result.nextNewestToken
+        loadMoreFailed = result.failed
         refreshDisplayedCache()
     }
 
@@ -4441,7 +4574,9 @@ struct CommentsSheetView: View {
     private func switchSort(newest: Bool) async {
         guard sortNewest != newest, !sorting else { return }
         sorting = true
+        touchRetained()
         sortGeneration += 1
+        let generation = sortGeneration
         sortFailed = false
         var tokens = sortTokens ?? initialSortTokens
         var target = newest ? tokens?.newest : tokens?.top
@@ -4459,14 +4594,21 @@ struct CommentsSheetView: View {
             sortTokens = tokens
             target = newest ? tokens?.newest : tokens?.top
         }
+        // 曲切替でリセットされていたら捨てる（フラグは
+        // リセット側／新しい処理が持つ）
+        guard generation == sortGeneration else { return }
         guard let target,
               let fetched = try? await api.commentsPage(
                   continuation: target),
               !fetched.comments.isEmpty else {
+            guard generation == sortGeneration else { return }
             sortFailed = true
             sorting = false
+            loadingMore = false
+            touchRetained()
             return
         }
+        guard generation == sortGeneration else { return }
         if let fetchedTokens = fetched.sortTokens {
             sortTokens = fetchedTokens
         }
@@ -4474,9 +4616,12 @@ struct CommentsSheetView: View {
         extraComments = []
         refreshDisplayedCache()
         nextToken = fetched.continuation
+        retained.nextTokenExhausted = fetched.continuation == nil
         loadMoreFailed = false
+        loadingMore = false
         sortNewest = newest
         sorting = false
+        touchRetained()
     }
 
     private func loadMore() async {
@@ -4490,9 +4635,13 @@ struct CommentsSheetView: View {
               let token = nextToken else { return }
         loadingMore = true
         loadMoreFailed = false
+        touchRetained()
         let generation = sortGeneration
-        if let fetched = try? await api.commentsPage(continuation: token),
-           generation == sortGeneration {
+        let fetched = try? await api.commentsPage(continuation: token)
+        // 並び替え／曲切替を挟んだら捨てる。loadingMoreは
+        // 並び替え完了時／リセット時に落とされる
+        guard generation == sortGeneration else { return }
+        if let fetched {
             let known = Set(allComments.map(\.id))
             let added = fetched.comments.filter { !known.contains($0.id) }
             extraComments += added
@@ -4501,60 +4650,55 @@ struct CommentsSheetView: View {
             nextToken = (fetched.continuation == token || added.isEmpty
                          || known.count + added.count >= 1000)
                 ? nil : fetched.continuation
+            retained.nextTokenExhausted = nextToken == nil
         } else {
             loadMoreFailed = true
         }
         loadingMore = false
+        touchRetained()
     }
 
-    /// 時間指定（時刻順取得分）の続き。タイムスタンプ付きが
-    /// 1件でも増えるまで最大4ページ進める
+    /// 時間指定（適応型取得分）の続き。各チェーンの
+    /// 継続トークンから、タイムスタンプ付きが1件でも
+    /// 増えるまで最大4ページ進める（通常一覧の
+    /// nextTokenは触らない）
     private func loadMoreTimed() async {
         guard !loadingMore, !timedLoading, !sorting,
-              let token = timedNextToken else { return }
+              timedNextTimedToken != nil
+                || timedNextTopToken != nil
+                || timedNextNewestToken != nil else { return }
         loadingMore = true
         loadMoreFailed = false
+        touchRetained()
         let generation = timedGeneration
-        var collected = timedComments ?? []
-        var seen = Set(collected.map(\.id))
-        var nextToken: String? = token
-        var pages = 0
-        var added = 0
-        var failed = false
-        while let current = nextToken, pages < 4, added == 0 {
-            do {
-                let fetched = try await api.commentsPage(
-                    continuation: current)
-                pages += 1
-                if let fetchedTokens = fetched.sortTokens {
-                    sortTokens = fetchedTokens
-                }
-                for comment in fetched.comments
-                where !seen.contains(comment.id) {
-                    seen.insert(comment.id)
-                    if LinkedTextView.hasTimestamp(comment.text) {
-                        collected.append(comment)
-                        added += 1
-                    }
-                }
-                nextToken = fetched.continuation == current
-                    ? nil : fetched.continuation
-            } catch {
-                failed = true
-                nextToken = current
-                break
-            }
-        }
-        // オフ・再取得で世代が変わっていたら捨てる
-        // （timedNextTokenは元のままなので再試行できる）
+        let result = await TimedCommentFetcher.fetch(
+            api: api, label: "時間指定",
+            timedToken: timedNextTimedToken,
+            topToken: timedNextTopToken,
+            newestToken: timedNextNewestToken,
+            seed: timedComments ?? [],
+            moreOnly: true,
+            shouldContinue: { generation == timedGeneration },
+            onPage: { collected in
+                guard generation == timedGeneration else { return }
+                timedComments = collected
+                if timestampOnly { refreshDisplayedCache() }
+            })
+        // 世代が変わっていたら捨てる（継続トークンは
+        // 元のままなので再試行できる）
         if generation == timedGeneration {
-            timedComments = collected
-            timedNextToken = collected.count >= 1000
-                ? nil : nextToken
-            loadMoreFailed = failed
+            timedComments = result.comments
+            timedNextTimedToken = result.comments.count >= 1000
+                ? nil : result.nextTimedToken
+            timedNextTopToken = result.comments.count >= 1000
+                ? nil : result.nextTopToken
+            timedNextNewestToken = result.comments.count >= 1000
+                ? nil : result.nextNewestToken
+            loadMoreFailed = result.failed
             refreshDisplayedCache()
+            loadingMore = false
+            touchRetained()
         }
-        loadingMore = false
     }
 
     /// 上のバーのドラッグでだけ高さを変える。

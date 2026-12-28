@@ -364,6 +364,13 @@ final class MusicCommentsState: ObservableObject {
     /// 取得世代。曲送りで古い取得が後から
     /// 新しい曲の表示を上書きしないようにする
     var generation: Int = 0
+    /// 一覧の表示状態（スクロール位置・追加取得分・
+    /// チップ選択）。閉じて開き直しても同じ曲なら
+    /// その位置・その並びから始める。曲が変わったら
+    /// resetして先頭・人気順に戻す
+    let retained = CommentsRetainedState()
+    /// retainedがどの曲のものか
+    var retainedTrackID: String?
 }
 
 /// 分割した状態グループの入れ物（購読対象ではない）。
@@ -1889,6 +1896,13 @@ private struct MusicViewContent: View {
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
             if let track = currentTrack {
+                // コメントを閉じたまま曲が変わっても、前の曲の
+                // スクロール位置等を持ち越さない
+                if let retainedID = state.commentsState.retainedTrackID,
+                   retainedID != track.id {
+                    state.commentsState.retained.reset()
+                    state.commentsState.retainedTrackID = nil
+                }
                 // 再生画面を開いた時に背景色が遅れて切り替わらないよう、
                 // 曲が変わった時点で先に抽出しておく（小さい画像で済む）
                 Task { await loadArtworkPalette(track) }
@@ -6040,9 +6054,13 @@ private struct MusicViewContent: View {
                     onSeek: { player.seek(to: $0) },
                     readOnly: true,
                     transparentBackground: true,
-                    edgeFade: true)
-                    // 曲ごとに作り直し、前曲のスクロール位置と
-                    // 追加取得分を持ち越さない
+                    edgeFade: true,
+                    externalRetained:
+                        state.commentsState.retained)
+                    // 曲ごとに作り直す。スクロール位置・
+                    // 追加取得分・チップ選択は保持箱側にあり、
+                    // 同じ曲の開き直しではそのまま戻る
+                    // （曲切替時は保持箱をリセット済み）
                     .id(track.id)
                     .environment(\.colorScheme, .dark)
                     .transition(.opacity)
@@ -6099,6 +6117,13 @@ private struct MusicViewContent: View {
     private func loadMusicComments(_ track: VideoItem) {
         let commentsState = state.commentsState
         let id = track.id
+        // 曲が変わっていたら表示状態を初期化する
+        // （先頭・人気順から）。同じ曲の開き直しでは
+        // スクロール位置・追加取得分・チップ選択を保つ
+        if commentsState.retainedTrackID != id {
+            commentsState.retained.reset()
+            commentsState.retainedTrackID = id
+        }
         // オフラインでは取得せず、失敗としても覚えない
         // （戻った時に開き直せば取れる）
         guard !musicCache.isOffline,
@@ -8660,6 +8685,10 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
     final class Coordinator {
         var shownID: String?
         var shownURL: URL?
+        // 表示中画像のデコード寸法。保存済みアートワークは
+        // 寸法によらず同じローカルファイルURLになるため、
+        // URLだけでは256px→高解像度の差し替えを検知できない
+        var shownMaxPixelSize = 0
         var generation = 0
     }
 
@@ -8677,6 +8706,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
         if coordinator.shownID == nil {
             coordinator.shownID = trackID
             coordinator.shownURL = url
+            coordinator.shownMaxPixelSize = maxPixelSize
             load(into: view.frontImageView,
                  coordinator: coordinator)
             return
@@ -8684,6 +8714,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
         if coordinator.shownID != trackID {
             coordinator.shownID = trackID
             coordinator.shownURL = url
+            coordinator.shownMaxPixelSize = maxPixelSize
             coordinator.generation += 1
             let generation = coordinator.generation
             // 前曲を後ろに残し、新曲を前でアニメーションさせる
@@ -8707,9 +8738,15 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
                  generation: generation, view: view)
             return
         }
-        if coordinator.shownURL != url {
-            // 同じ曲で画質だけ変わった時はアニメーションなし
+        if coordinator.shownURL != url
+            || maxPixelSize > coordinator.shownMaxPixelSize {
+            // 同じ曲で画質だけ変わった時はアニメーションなし。
+            // 保存済みアートワークはURLが変わらないため、
+            // 寸法が増えた場合もここで再読み込みする
+            // （寸法が減る時は高解像度のまま残してよい）
             coordinator.shownURL = url
+            coordinator.shownMaxPixelSize =
+                max(coordinator.shownMaxPixelSize, maxPixelSize)
             coordinator.generation += 1
             load(into: view.frontImageView,
                  coordinator: coordinator,
@@ -9544,13 +9581,20 @@ private struct MusicCommentsLoadingSkeleton: View {
         // スケルトンと同じ方式）
         GeometryReader { geo in
         VStack(spacing: 0) {
-            // 見出し＋並び替えチップの置き場
+            // 見出し＋並び替えチップは中身が決まって
+            // いるので本物を出す（件数は取得後）。
+            // 取得直後は人気順が選択中
             HStack(spacing: 8) {
-                bar(width: 72, height: 18)
-                ForEach(0..<3, id: \.self) { _ in
-                    Capsule()
-                        .fill(Color.white.opacity(0.14))
-                        .frame(width: 52, height: 24)
+                Text(verbatim: L("コメント"))
+                    .font(.headline)
+                    .foregroundColor(.white)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        chip(L("人気順"), selected: true)
+                        chip(L("新しい順"), selected: false)
+                        chip(L("いいね順"), selected: false)
+                        chip(L("時間指定"), selected: false)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -9582,7 +9626,11 @@ private struct MusicCommentsLoadingSkeleton: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 40)
+            // 上は取得後の一覧（先頭アンカー1pt＋
+            // 行間20pt）と先頭行の位置を揃える。
+            // 下は一覧と同じく40pt残す
+            .padding(.top, 21)
+            .padding(.bottom, 40)
             // 見出し（高さ24＋上下余白12×2＝48pt）を
             // 除いた残りの高さに固定し、はみ出す行は
             // 切り取る。フェードは固定後の高さに掛ける
@@ -9590,12 +9638,12 @@ private struct MusicCommentsLoadingSkeleton: View {
             .frame(height: max(0, geo.size.height - 48),
                    alignment: .top)
             .clipped()
-            // 取得後の一覧と同じ上下端フェード
+            // 取得後の一覧と同じ上下端フェード（上4%・下10%）
             .mask {
                 LinearGradient(
                     stops: [
                         .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.10),
+                        .init(color: .black, location: 0.04),
                         .init(color: .black, location: 0.90),
                         .init(color: .clear, location: 1),
                     ],
@@ -9614,6 +9662,21 @@ private struct MusicCommentsLoadingSkeleton: View {
                 phase = 1
             }
         }
+    }
+
+    /// 取得後の一覧（Musicはダーク固定・未選択は
+    /// 白半透明）と同じ見た目のチップ
+    private func chip(_ title: String,
+                      selected: Bool) -> some View {
+        Text(title)
+            .font(.caption.bold())
+            .foregroundColor(selected ? .black : .white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(selected
+                        ? Color.white
+                        : Color.white.opacity(0.18))
+            .cornerRadius(12)
     }
 
     /// 幅指定ありは固定幅、なしは列いっぱい

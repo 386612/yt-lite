@@ -19,6 +19,7 @@ enum Diag {
     static let musicLiked = "musicLiked"
     static let musicTracks = "musicTracks"
     static let musicStream = "musicStream"
+    static let musicFormats = "musicFormats"
     static let musicCache = "musicCache"
     // 追加項目（無言失敗の切り分け用）
     static let resolve = "resolve"
@@ -57,6 +58,7 @@ enum Diag {
         (pip, "PiP"),
         (resolve, "解決"),
         (musicStream, "Music候補"),
+        (musicFormats, "Music形式"),
         (stall, "stall"),
         (cacheReserve, "キャッシュ予約"),
         (musicCache, "Musicキャッシュ"),

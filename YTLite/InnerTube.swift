@@ -2101,6 +2101,68 @@ enum InnerTube {
         return nil
     }
 
+    /// Music再生解決で返ってきた音声形式の一覧を診断へ
+    /// 記録する（itag・bitrate・mime・平文URL有無と、
+    /// 実際に選んだ形式）。256kbps形式が応答に含まれるか
+    /// 実機で切り分けるため、再生に使えないaudio/webm
+    /// （Opus）や平文URLの無い形式も含めて全部出す。
+    /// タイトル・動画ID・URL値は含めない
+    private static func recordMusicAudioFormats(
+        adaptive: [[String: Any]],
+        selectedURL: String?) {
+        func intValue(_ format: [String: Any],
+                      _ key: String) -> Int? {
+            if let value = format[key] as? Int {
+                return value
+            }
+            if let text = format[key] as? String {
+                return Int(text)
+            }
+            return nil
+        }
+        func bitrate(_ format: [String: Any]) -> Int {
+            intValue(format, "bitrate")
+                ?? intValue(format, "averageBitrate") ?? 0
+        }
+        let audioFormats = adaptive.filter {
+            (($0["mimeType"] as? String) ?? "")
+                .hasPrefix("audio/")
+        }.sorted {
+            if bitrate($0) != bitrate($1) {
+                return bitrate($0) < bitrate($1)
+            }
+            return (intValue($0, "itag") ?? 0)
+                < (intValue($1, "itag") ?? 0)
+        }
+        guard !audioFormats.isEmpty else {
+            Diag.record(Diag.musicFormats, "音声形式なし")
+            return
+        }
+        let lines = audioFormats.map { format -> String in
+            let itag = intValue(format, "itag")
+                .map(String.init) ?? "不明"
+            let rate = bitrate(format)
+            let rateText = rate > 0
+                ? "\(Int((Double(rate) / 1000).rounded()))kbps"
+                : "不明"
+            let mime = (format["mimeType"] as? String)
+                ?? "不明"
+            let urlText = format["url"] as? String
+            var line = "[itag=\(itag) bitrate=\(rateText)"
+                + " mime=\(mime)"
+                + " url=\(urlText == nil ? "無" : "有")"
+            if let urlText, urlText == selectedURL {
+                line += " 選択"
+            }
+            line += "]"
+            return line
+        }
+        Diag.record(
+            Diag.musicFormats,
+            "\(audioFormats.count)件 "
+                + lines.joined(separator: " "))
+    }
+
     /// audioOnlyFormatはadaptiveFormatsの音声のみ形式を
     /// 選んだ場合だけtrue（Musicキャッシュ保存の判定用）。
     /// expectedDurationはその形式の実長（長さ2倍誤認の補正用）
@@ -2111,6 +2173,16 @@ enum InnerTube {
             expectedDuration: Double?,
             kind: StreamCandidate.StreamKind,
             contentLength: Int64?) {
+        // Music解決では、再生可否で落ちる応答も含めて
+        // 音声形式一覧を先に診断へ残す（選択が決まったら
+        // 下で選択印付きに上書きする）
+        if audioOnly {
+            let adaptive = ((json["streamingData"]
+                as? [String: Any])?["adaptiveFormats"]
+                as? [[String: Any]]) ?? []
+            recordMusicAudioFormats(
+                adaptive: adaptive, selectedURL: nil)
+        }
         if let status = json["playabilityStatus"] as? [String: Any],
            let state = status["status"] as? String, state != "OK" {
             let reason = (status["reason"] as? String)
@@ -2158,6 +2230,8 @@ enum InnerTube {
             if let audio,
                let urlText = audio["url"] as? String,
                let audioURL = URL(string: urlText) {
+                recordMusicAudioFormats(
+                    adaptive: adaptive, selectedURL: urlText)
                 return (audioURL, true,
                         expectedDuration(from: json, format: audio,
                                          url: audioURL),

@@ -55,6 +55,253 @@ struct DanmakuComment: Identifiable {
     }
 }
 
+/// 時刻付きコメントの適応型取得（弾幕・時間指定チップ共通。
+/// Musicコメントも同じCommentsSheetView経由でこれを使う）。
+///
+/// サーバーの「時刻に合わせて」順トークンは一部動画にしか
+/// 無いため、無い場合は人気順から時刻付きだけ拾う。
+/// 人気順4ページで時刻付きが少なければ（15件未満）最大
+/// 10ページまで深掘りし、新着順4ページも並行して併用する。
+/// 30件溜まれば打ち切る。ページごとに逐次公開するので
+/// 深掘り中も取得済み分から表示・弾幕が始まる。
+/// 複数タイムスタンプのコメントは分割後の件数で数える。
+@MainActor
+enum TimedCommentFetcher {
+    struct Result {
+        var comments: [CommentItem] = []
+        /// 分割後の時刻付き件数（閾値判定用）
+        var entries = 0
+        var scanned = 0
+        var pagesTimed = 0
+        var pagesTop = 0
+        var pagesNewest = 0
+        var nextTimedToken: String?
+        var nextTopToken: String?
+        var nextNewestToken: String?
+        var sortTokens: CommentSortTokens?
+        var failed = false
+        var totalPages: Int { pagesTimed + pagesTop + pagesNewest }
+    }
+
+    private enum Kind { case timed, top, newest }
+
+    @MainActor
+    private final class Session {
+        let api: InnerTubeData
+        var collected: [CommentItem] = []
+        var seen = Set<String>()
+        var entries = 0
+        var scanned = 0
+        var pagesTimed = 0
+        var pagesTop = 0
+        var pagesNewest = 0
+        var failed = false
+        var sortTokens: CommentSortTokens?
+        let shouldContinue: @MainActor () -> Bool
+        let onPage: @MainActor ([CommentItem]) -> Void
+
+        init(api: InnerTubeData, seed: [CommentItem],
+             shouldContinue: @escaping @MainActor () -> Bool,
+             onPage: @escaping @MainActor ([CommentItem]) -> Void) {
+            self.api = api
+            self.shouldContinue = shouldContinue
+            self.onPage = onPage
+            // 取得済み分（コメント欄の表示分等）は通信ゼロで
+            // 再利用し、重複除去の母集団にもする
+            for comment in seed where seen.insert(comment.id).inserted {
+                scanned += 1
+                if DanmakuController.hasTimestamp(comment.text) {
+                    collected.append(comment)
+                    entries += DanmakuController
+                        .timedEntryCount(comment.text)
+                }
+            }
+        }
+
+        var totalPages: Int { pagesTimed + pagesTop + pagesNewest }
+
+        func sortedCollected() -> [CommentItem] {
+            collected.enumerated().sorted { a, b in
+                let at = DanmakuController
+                    .firstTimestamp(a.element.text) ?? .infinity
+                let bt = DanmakuController
+                    .firstTimestamp(b.element.text) ?? .infinity
+                if at != bt { return at < bt }
+                return a.offset < b.offset
+            }.map { $0.element }
+        }
+
+        /// 1つの並び順の継続チェーンを進める。entriesが
+        /// stopEntriesに達したら次ページを取らず、継続
+        /// トークンをそのまま返す（続き取得用）。
+        /// 失敗時は失敗したトークンを返して再試行できるようにする
+        func chain(_ kind: Kind, start: String?,
+                   maxPages: Int, stopEntries: Int) async -> String? {
+            var next = start
+            var fetched = 0
+            while let token = next, fetched < maxPages,
+                  entries < stopEntries, shouldContinue() {
+                let page: (comments: [CommentItem],
+                           continuation: String?,
+                           commentCount: Int64?,
+                           sortTokens: CommentSortTokens?)
+                do {
+                    page = try await api.commentsPage(
+                        continuation: token)
+                } catch {
+                    failed = true
+                    return token
+                }
+                fetched += 1
+                // 別チェーンで回復したら失敗表示を残さない
+                failed = false
+                switch kind {
+                case .timed: pagesTimed += 1
+                case .top: pagesTop += 1
+                case .newest: pagesNewest += 1
+                }
+                scanned += page.comments.count
+                if let tokens = page.sortTokens {
+                    // 欠けた種別は前回分を残す
+                    sortTokens = CommentSortTokens(
+                        top: tokens.top ?? sortTokens?.top,
+                        newest: tokens.newest ?? sortTokens?.newest,
+                        timed: tokens.timed ?? sortTokens?.timed)
+                }
+                // ページ内で対応を覚えてから判定する
+                // （画像付き断片が後のコメントにあっても
+                // ショートカットだけの分を落とさない）
+                for comment in page.comments {
+                    EmojiImageStore.shared
+                        .learnShortcuts(comment.segments)
+                }
+                for comment in page.comments
+                where seen.insert(comment.id).inserted {
+                    if DanmakuController.hasTimestamp(comment.text) {
+                        collected.append(comment)
+                        entries += DanmakuController
+                            .timedEntryCount(comment.text)
+                    }
+                }
+                next = page.continuation == token
+                    ? nil : page.continuation
+                // ページごと逐次公開（深掘り中も表示が始まる）
+                onPage(sortedCollected())
+            }
+            return next
+        }
+    }
+
+    /// 適応型取得。moreOnly時は続き取得として、時刻付きが
+    /// 1件でも増えるまで最大4ページだけ進める。
+    /// sortTokenProviderは新着順トークンが無く、かつ
+    /// 時刻付きが少なかった時だけ呼ばれる（無駄な通信回避）
+    static func fetch(
+        api: InnerTubeData, label: String,
+        timedToken: String?, topToken: String?,
+        newestToken: String?, seed: [CommentItem],
+        moreOnly: Bool = false,
+        sortTokenProvider: (@MainActor () async
+            -> CommentSortTokens?)? = nil,
+        shouldContinue: @escaping @MainActor () -> Bool,
+        onPage: @escaping @MainActor ([CommentItem]) -> Void
+    ) async -> Result {
+        let session = Session(api: api, seed: seed,
+                              shouldContinue: shouldContinue,
+                              onPage: onPage)
+        var nextTimed = timedToken
+        var nextTop = topToken
+        var nextNewest = newestToken
+        if moreOnly {
+            let initialEntries = session.entries
+            if session.entries == initialEntries {
+                nextTimed = await session.chain(
+                    .timed, start: nextTimed,
+                    maxPages: 4 - session.totalPages,
+                    stopEntries: initialEntries + 1)
+            }
+            if session.entries == initialEntries,
+               session.totalPages < 4 {
+                nextTop = await session.chain(
+                    .top, start: nextTop,
+                    maxPages: 4 - session.totalPages,
+                    stopEntries: initialEntries + 1)
+            }
+            if session.entries == initialEntries,
+               session.totalPages < 4 {
+                nextNewest = await session.chain(
+                    .newest, start: nextNewest,
+                    maxPages: 4 - session.totalPages,
+                    stopEntries: initialEntries + 1)
+            }
+        } else if session.entries < 30 {
+            if timedToken != nil {
+                nextTimed = await session.chain(
+                    .timed, start: nextTimed,
+                    maxPages: 4, stopEntries: 30)
+            }
+            // 時刻順で15件以上取れていれば十分。無い／
+            // 少ない場合だけ人気順で補う
+            if timedToken == nil || session.entries < 15 {
+                if topToken != nil {
+                    nextTop = await session.chain(
+                        .top, start: nextTop,
+                        maxPages: 4, stopEntries: 30)
+                }
+                if session.entries < 15, shouldContinue() {
+                    var newest = newestToken
+                    if newest == nil, let sortTokenProvider,
+                       let tokens = await sortTokenProvider() {
+                        newest = tokens.newest
+                        if nextTop == nil, topToken == nil,
+                           tokens.top != nil {
+                            nextTop = await session.chain(
+                                .top, start: tokens.top,
+                                maxPages: 4, stopEntries: 30)
+                        }
+                    }
+                    // 人気順の深掘り（最大10ページ）と
+                    // 新着順（最大4ページ）を並行する。
+                    // どちらも母集団が違うため重複は除去済み
+                    async let extendedTop = session.chain(
+                        .top, start: nextTop,
+                        maxPages: max(0, 10 - session.pagesTop),
+                        stopEntries: 30)
+                    async let newestChain = session.chain(
+                        .newest, start: newest,
+                        maxPages: 4, stopEntries: 15)
+                    nextTop = await extendedTop
+                    nextNewest = await newestChain
+                }
+            }
+        }
+        var result = Result()
+        result.comments = session.sortedCollected()
+        result.entries = session.entries
+        result.scanned = session.scanned
+        result.pagesTimed = session.pagesTimed
+        result.pagesTop = session.pagesTop
+        result.pagesNewest = session.pagesNewest
+        result.nextTimedToken = nextTimed
+        result.nextTopToken = nextTop
+        result.nextNewestToken = nextNewest
+        result.sortTokens = session.sortTokens
+        result.failed = session.failed
+        Diag.record(
+            Diag.data,
+            "comments:timed:\(label)"
+                + (moreOnly ? "続き" : "")
+                + " pages=時刻\(result.pagesTimed)"
+                + "/人気\(result.pagesTop)"
+                + "/新着\(result.pagesNewest)"
+                + " 走査\(result.scanned)件"
+                + " 時刻付き\(result.comments.count)件"
+                + "（分割後\(result.entries)件）"
+                + (result.failed ? " 失敗あり" : ""))
+        return result
+    }
+}
+
 /// ライブチャットの共有ポーリング。
 /// 以前は弾幕とチャット欄（LiveChatView）が同じ継続
 /// トークンから別々にポーリングし、両方表示中は取得が
@@ -593,12 +840,14 @@ final class DanmakuController: ObservableObject {
     /// 時刻付きコメントを取る。
     /// timedToken が無い場合は通常トークンで代用（時刻付きが混ざっていれば拾う）。
     func load(videoID: String, timedToken: String?, fallbackToken: String?,
+              sortTokens: CommentSortTokens? = nil,
               liveChatContinuation: String? = nil, isReplay: Bool = false,
               player: PlayerController? = nil) async {
         let source: Source
         if liveChatContinuation != nil {
             source = isReplay ? .chatReplay : .liveChat
-        } else if timedToken ?? fallbackToken != nil {
+        } else if timedToken ?? fallbackToken
+                    ?? sortTokens?.top ?? sortTokens?.timed != nil {
             source = .timedComments
         } else {
             source = .none
@@ -640,77 +889,37 @@ final class DanmakuController: ObservableObject {
                             videoID: videoID, generation: gen)
             }
         case .timedComments:
-            guard let token = timedToken ?? fallbackToken else {
-                return
-            }
-            var collected: [DanmakuComment] = []
-            var seen = Set<String>()
-            var fetchFailed = false
-            // 最大4ページまで（負荷抑制）
-            var nextToken: String? = token
-            var pagesFetched = 0
-            for _ in 0..<4 {
-                guard let current = nextToken else { break }
-                let page: (comments: [CommentItem],
-                           continuation: String?,
-                           commentCount: Int64?,
-                           sortTokens: CommentSortTokens?)
-                do {
-                    page = try await api.commentsPage(
-                        continuation: current)
-                } catch {
-                    fetchFailed = true
-                    let nsError = error as NSError
-                    Diag.record(
-                        Diag.liveChat,
-                        "時刻付きコメント取得失敗: "
-                            + "\(nsError.domain) \(nsError.code)"
-                            + "（\(pagesFetched + 1)ページ目、"
-                            + "取得済み\(collected.count)件で打ち切り）")
-                    break
-                }
-                pagesFetched += 1
-                // ページ内で対応を覚えてから判定する
-                // （画像付き断片が後のコメントにあっても
-                // ショートカットだけの分を落とさない）
-                for comment in page.comments {
-                    EmojiImageStore.shared
-                        .learnShortcuts(comment.segments)
-                }
-                for comment in page.comments where !seen.contains(comment.id) {
-                    seen.insert(comment.id)
-                    if let parsed = Self.parseTimed(comment.text) {
-                        if let filteredRaw = Self.filteredRawText(
-                            segments: comment.segments) {
-                            // 時刻判定は通常本文側で済んでいる。
-                            // 落とした側も同じ時刻で本文だけ
-                            // 差し替える（時刻表記は通常テキスト
-                            // 断片なので落ちない）
-                            collected.append(DanmakuComment(
-                                time: parsed.time,
-                                text: parsed.text,
-                                filteredText: Self
-                                    .parseTimed(filteredRaw)?
-                                    .text ?? ""))
-                        } else {
-                            collected.append(parsed)
-                        }
-                    }
-                }
-                nextToken = page.continuation
-                if nextToken == nil { break }
-            }
-            if collected.isEmpty, pagesFetched > 0 {
+            // 適応型取得（人気順4ページ→少なければ最大
+            // 10ページ＋新着順併用、ページごと逐次公開）。
+            // 新着順トークンが手元に無い場合は、少なかった
+            // 時だけ並び替えメニューを取り直す
+            let result = await TimedCommentFetcher.fetch(
+                api: api, label: "弾幕",
+                timedToken: timedToken ?? sortTokens?.timed,
+                topToken: sortTokens?.top ?? fallbackToken,
+                newestToken: sortTokens?.newest,
+                seed: [],
+                sortTokenProvider: { [api] in
+                    await api.commentSortTokens(videoID: videoID)
+                },
+                shouldContinue: { [weak self] in
+                    self?.generation == gen
+                },
+                onPage: { [weak self] collected in
+                    guard let self, generation == gen else { return }
+                    comments = Self.danmakuComments(from: collected)
+                })
+            guard generation == gen else { return }
+            if result.comments.isEmpty, result.totalPages > 0 {
                 Diag.record(
                     Diag.liveChat,
                     "時刻付きコメント0件"
-                        + "（\(pagesFetched)ページ取得、"
+                        + "（\(result.totalPages)ページ取得、"
                         + "時刻付きが無い動画の可能性）")
             }
-            guard generation == gen else { return }
             timedLoadCompleted = true
-            comments = collected.sorted { $0.time < $1.time }
-            if fetchFailed, collected.isEmpty {
+            comments = Self.danmakuComments(from: result.comments)
+            if result.failed, result.comments.isEmpty {
                 // 何も取れていないのに「取得済み」として
                 // 固定しない。次回load（弾幕ONし直し等）で
                 // 再取得できるようloadedを戻す。一部でも
@@ -1325,6 +1534,59 @@ final class DanmakuController: ObservableObject {
     private static let timedRegex = try? NSRegularExpression(
         pattern: "(?<![0-9:])(?:(\\d{1,3}):([0-5]\\d)"
             + "|(\\d{1,2})):([0-5]\\d)(?![0-9:])")
+    private static let timedURLRegex = try? NSRegularExpression(
+        pattern: "https?://[^\\s]+|www\\.[^\\s]+")
+
+    private static func timedSeconds(
+        _ match: NSTextCheckingResult, in text: String) -> Int {
+        func group(_ index: Int) -> Int {
+            guard index < match.numberOfRanges,
+                  let r = Range(match.range(at: index), in: text)
+            else { return 0 }
+            return Int(text[r]) ?? 0
+        }
+        // (時, 分, 秒) か (分, 秒) のどちらかで入る
+        return group(1) * 3600 + (group(2) + group(3)) * 60
+            + group(4)
+    }
+
+    /// 本文にタイムスタンプを含むか（URL内の時刻っぽい
+    /// 並びは対象外）。長文でもtrue（表示側の絞り込み用。
+    /// 弾幕本文の80文字制限はparseTimed側）
+    static func hasTimestamp(_ text: String) -> Bool {
+        firstTimestamp(text) != nil
+    }
+
+    /// 最初のタイムスタンプの秒。無ければnil
+    static func firstTimestamp(_ text: String) -> Double? {
+        guard let regex = timedRegex else { return nil }
+        var stripped = text
+        if let timedURLRegex {
+            stripped = timedURLRegex.stringByReplacingMatches(
+                in: stripped,
+                range: NSRange(stripped.startIndex...,
+                               in: stripped),
+                withTemplate: " ")
+        }
+        guard let match = regex.firstMatch(
+            in: stripped,
+            range: NSRange(stripped.startIndex..., in: stripped))
+        else { return nil }
+        return Double(timedSeconds(match, in: stripped))
+    }
+
+    /// 分割後の時刻付き件数（適応型取得の閾値判定用）。
+    /// 長文で弾幕本文にできない分も1件と数える
+    static func timedEntryCount(_ text: String) -> Int {
+        max(1, parseTimedAll(text).count)
+    }
+
+    private static func cleanedTimedBody(_ raw: String) -> String {
+        replacingStandardEmojiShortcuts(raw)
+            .trimmingCharacters(
+                in: CharacterSet(
+                    charactersIn: " \u{3000}-\u{2013}\u{2014}:\u{FF1A}|\n\r\t"))
+    }
 
     /// "12:34 ここ好き" / "1:02:03 ..." 形式から時刻と本文を抜く
     static func parseTimed(_ text: String) -> DanmakuComment? {
@@ -1332,21 +1594,103 @@ final class DanmakuController: ObservableObject {
               let match = regex.firstMatch(
                 in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range, in: text) else { return nil }
-
-        func group(_ index: Int) -> Int {
-            guard index < match.numberOfRanges,
-                  let r = Range(match.range(at: index), in: text) else { return 0 }
-            return Int(text[r]) ?? 0
-        }
-        // (時, 分, 秒) か (分, 秒) のどちらかで入る
-        let seconds = group(1) * 3600
-            + (group(2) + group(3)) * 60 + group(4)
         var body = text
         body.removeSubrange(range)
-        body = replacingStandardEmojiShortcuts(body)
-            .trimmingCharacters(in: CharacterSet(charactersIn: " 　-–—:："))
+        body = cleanedTimedBody(body)
         guard !body.isEmpty, body.count <= 80 else { return nil }
-        return DanmakuComment(time: Double(seconds), text: body)
+        return DanmakuComment(
+            time: Double(timedSeconds(match, in: text)), text: body)
+    }
+
+    /// 複数タイムスタンプ（トラックリスト等）を時刻ごとに
+    /// 分割する。各時刻の本文は、同じ行の後ろ→同じ行の
+    /// 前→次の行、の順で拾う。1つだけの場合は従来通り
+    static func parseTimedAll(_ text: String) -> [DanmakuComment] {
+        guard let regex = timedRegex else { return [] }
+        let matches = regex.matches(
+            in: text, range: NSRange(text.startIndex..., in: text))
+        guard matches.count > 1 else {
+            return parseTimed(text).map { [$0] } ?? []
+        }
+        var result: [DanmakuComment] = []
+        var seenKeys = Set<String>()
+        for (index, match) in matches.enumerated() {
+            guard let range = Range(match.range, in: text)
+            else { continue }
+            let nextStart: String.Index
+            if index + 1 < matches.count,
+               let nextRange = Range(matches[index + 1].range,
+                                     in: text) {
+                nextStart = nextRange.lowerBound
+            } else {
+                nextStart = text.endIndex
+            }
+            let prevEnd: String.Index
+            if index > 0,
+               let prevRange = Range(matches[index - 1].range,
+                                     in: text) {
+                prevEnd = prevRange.upperBound
+            } else {
+                prevEnd = text.startIndex
+            }
+            let after = String(text[range.upperBound..<nextStart])
+            let afterLines = after.split(
+                separator: "\n", omittingEmptySubsequences: false)
+            var body = cleanedTimedBody(
+                afterLines.first.map(String.init) ?? "")
+            if body.isEmpty {
+                let before = String(text[prevEnd..<range.lowerBound])
+                let beforeLines = before.split(
+                    separator: "\n",
+                    omittingEmptySubsequences: false)
+                body = cleanedTimedBody(
+                    beforeLines.last.map(String.init) ?? "")
+            }
+            if body.isEmpty {
+                // 時刻だけの行で題名が次の行にある形式
+                for line in afterLines.dropFirst() {
+                    body = cleanedTimedBody(String(line))
+                    if !body.isEmpty { break }
+                }
+            }
+            guard !body.isEmpty, body.count <= 80 else { continue }
+            let seconds = timedSeconds(match, in: text)
+            let key = "\(seconds)\u{1}\(body)"
+            guard seenKeys.insert(key).inserted else { continue }
+            result.append(DanmakuComment(
+                time: Double(seconds), text: body))
+        }
+        return result
+    }
+
+    /// コメント一覧→弾幕（複数タイムスタンプ分割＋
+    /// 画像なし絵文字OFF用本文の時刻対応付け）
+    static func danmakuComments(
+        from comments: [CommentItem]) -> [DanmakuComment] {
+        var collected: [DanmakuComment] = []
+        for comment in comments {
+            let entries = parseTimedAll(comment.text)
+            guard !entries.isEmpty else { continue }
+            if let filteredRaw = filteredRawText(
+                segments: comment.segments) {
+                // 落とした側も同じ時刻で本文だけ差し替える
+                // （時刻表記は通常テキスト断片なので落ちない）
+                var filteredByTime: [Double: String] = [:]
+                for entry in parseTimedAll(filteredRaw)
+                where filteredByTime[entry.time] == nil {
+                    filteredByTime[entry.time] = entry.text
+                }
+                for entry in entries {
+                    collected.append(DanmakuComment(
+                        time: entry.time, text: entry.text,
+                        filteredText: filteredByTime[entry.time]
+                            ?? ""))
+                }
+            } else {
+                collected += entries
+            }
+        }
+        return collected.sorted { $0.time < $1.time }
     }
 }
 
