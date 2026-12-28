@@ -1004,8 +1004,9 @@ private struct CommentAttachmentVideoView:
                 }
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspectFill
-        layer.autoresizingMask = [
-            .layerWidthSizable, .layerHeightSizable]
+        // CALayer.autoresizingMaskはiOS不可。
+        // サイズ追従はupdateUIViewのframe設定で行う
+        layer.frame = view.bounds
         view.layer.addSublayer(layer)
         if playing { player.play() }
         return view
