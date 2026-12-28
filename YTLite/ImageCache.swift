@@ -892,7 +892,7 @@ struct CommentAttachmentImageView: View {
         return cache
     }()
 
-    /// GIF／アニメーションWebPをフレーム展開する。
+    /// GIF／アニメーションWebP／APNGをフレーム展開する。
     /// 120枚を超えるものは間引いて総再生時間を保つ
     private static func decodeAnimated(
         _ data: Data, maxPixelSize: Int) -> UIImage? {
@@ -919,21 +919,37 @@ struct CommentAttachmentImageView: View {
                     source, index, options as CFDictionary)
             else { continue }
             frames.append(UIImage(cgImage: cgImage))
+            // 間隔は形式ごとの辞書に入る。GIFだけ見ると
+            // アニメーションWebP（コメント添付の実体）が
+            // 常に既定0.1秒＝10fps固定になる
             var delay = 0.1
             if let properties =
                 CGImageSourceCopyPropertiesAtIndex(
-                    source, index, nil) as NSDictionary?,
-               let gif = properties.object(
-                   forKey: kCGImagePropertyGIFDictionary)
-                   as? NSDictionary {
-                delay = (gif.object(
-                    forKey:
-                        kCGImagePropertyGIFUnclampedDelayTime)
-                    as? NSNumber)?.doubleValue
-                    ?? (gif.object(
-                        forKey: kCGImagePropertyGIFDelayTime)
-                        as? NSNumber)?.doubleValue
-                    ?? 0.1
+                    source, index, nil) as NSDictionary? {
+                let specs: [(CFString, CFString, CFString)] = [
+                    (kCGImagePropertyGIFDictionary,
+                     kCGImagePropertyGIFUnclampedDelayTime,
+                     kCGImagePropertyGIFDelayTime),
+                    (kCGImagePropertyWebPDictionary,
+                     kCGImagePropertyWebPUnclampedDelayTime,
+                     kCGImagePropertyWebPDelayTime),
+                    (kCGImagePropertyPNGDictionary,
+                     kCGImagePropertyAPNGUnclampedDelayTime,
+                     kCGImagePropertyAPNGDelayTime),
+                ]
+                for (dictKey, unclampedKey, delayKey) in specs {
+                    guard let dict = properties.object(
+                        forKey: dictKey) as? NSDictionary
+                    else { continue }
+                    if let value = (dict.object(
+                        forKey: unclampedKey) as? NSNumber)?
+                        .doubleValue
+                        ?? (dict.object(forKey: delayKey)
+                            as? NSNumber)?.doubleValue {
+                        delay = value
+                        break
+                    }
+                }
             }
             duration += min(max(delay, 0.02), 2.0)
                 * Double(stride)

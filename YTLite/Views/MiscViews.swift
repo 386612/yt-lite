@@ -3354,17 +3354,17 @@ struct SettingsSheetView: View {
                         }
                 }
                 Section {
-                    NavigationLink(L("アカウント")) { accountPage }
-                    NavigationLink(L("再生")) { playbackPage }
-                    NavigationLink(L("表示")) { displayPage }
-                    NavigationLink(L("ショート")) { shortsPage }
-                    NavigationLink(L("音楽")) { musicPage }
-                    NavigationLink(L("ウィジェット")) { widgetPage }
-                    NavigationLink(L("その他")) { otherPage }
+                    NavigationLink(L("アカウント")) { SettingsAccountPage(sheet: self) }
+                    NavigationLink(L("再生")) { SettingsPlaybackPage(sheet: self) }
+                    NavigationLink(L("表示")) { SettingsDisplayPage(sheet: self) }
+                    NavigationLink(L("ショート")) { SettingsShortsPage(sheet: self) }
+                    NavigationLink(L("音楽")) { SettingsMusicPage(sheet: self) }
+                    NavigationLink(L("ウィジェット")) { SettingsWidgetPage(sheet: self) }
+                    NavigationLink(L("その他")) { SettingsOtherPage(sheet: self) }
                 }
                 Section {
                     storageLink
-                    NavigationLink(L("診断")) { diagnosticsPage }
+                    NavigationLink(L("診断")) { SettingsDiagnosticsPage(sheet: self) }
                 }
             }
             .scrollContentBackground(.hidden)
@@ -3421,7 +3421,7 @@ struct SettingsSheetView: View {
 
     // MARK: カテゴリ別ページ
 
-    private var playbackPage: some View {
+    fileprivate var playbackPage: some View {
         Form {
             playbackSection
             danmakuSection
@@ -3438,7 +3438,7 @@ struct SettingsSheetView: View {
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
-    private var displayPage: some View {
+    fileprivate var displayPage: some View {
         Form {
             displaySection
             dearrowSponsorSection
@@ -3454,7 +3454,7 @@ struct SettingsSheetView: View {
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
-    private var shortsPage: some View {
+    fileprivate var shortsPage: some View {
         Form {
             shortsSection
         }
@@ -3467,12 +3467,12 @@ struct SettingsSheetView: View {
         .toolbarBackground(YTColor.background, for: .navigationBar)
     }
 
-    private var musicPage: some View {
+    fileprivate var musicPage: some View {
         Form {
             musicSection
             Section {
                 NavigationLink(L("リンクから追加したプレイリスト")) {
-                    linkedPlaylistsPage
+                    SettingsLinkedPlaylistsPage(sheet: self)
                 }
             }
             lyricsSection
@@ -3488,7 +3488,7 @@ struct SettingsSheetView: View {
     }
 
 
-    private var widgetPage: some View {
+    fileprivate var widgetPage: some View {
         Form {
             widgetSection(slot: 1, config: $widgetConfig1)
             widgetSection(slot: 2, config: $widgetConfig2)
@@ -3567,10 +3567,10 @@ struct SettingsSheetView: View {
             isOn.wrappedValue ? .isSelected : [])
     }
 
-    private var otherPage: some View {
+    fileprivate var otherPage: some View {
         Form {
             Section {
-                NavigationLink(L("実験")) { experimentPage }
+                NavigationLink(L("実験")) { SettingsExperimentPage(sheet: self) }
             }
             downloadSection
             historySection
@@ -3601,10 +3601,10 @@ struct SettingsSheetView: View {
     /// 診断。設定トップのストレージ管理の下に置く
     /// （その他の中だと階層が深く、実機確認のたびに
     /// 掘ることになるため）
-    private var diagnosticsPage: some View {
+    fileprivate var diagnosticsPage: some View {
         Form {
             Section {
-                NavigationLink(L("通信")) { networkPage }
+                NavigationLink(L("通信")) { SettingsNetworkPage(sheet: self) }
             }
             diagnosticsSection
         }
@@ -3618,7 +3618,7 @@ struct SettingsSheetView: View {
     }
 
     /// 通信。HUD・リクエスト履歴とそのプレビュー
-    private var networkPage: some View {
+    fileprivate var networkPage: some View {
         let _ = diagRevision
         // 未書き出し分も含むメモリ側の現在値を見る
         let snapshot = RequestHistory.snapshot()
@@ -3713,7 +3713,7 @@ struct SettingsSheetView: View {
     /// list= のIDだけを覚えて一覧へ統合する。追加時は
     /// タイトル等を取得できてから保存し、取得できない
     /// リンクは追加しない（誤ったIDを残さないため）
-    private var linkedPlaylistsPage: some View {
+    fileprivate var linkedPlaylistsPage: some View {
         Form {
             Section {
                 TextField(LK("共有リンクまたはプレイリストID"),
@@ -3845,7 +3845,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var experimentPage: some View {
+    fileprivate var experimentPage: some View {
         Form {
             Section {
                 Button {
@@ -4402,7 +4402,7 @@ struct SettingsSheetView: View {
         myPageGradientSaturation = YTExperimentDefaults.myPageGradientSaturation
     }
 
-    private var accountPage: some View {
+    fileprivate var accountPage: some View {
         Form {
             oauthSection
         }
@@ -5106,7 +5106,7 @@ struct SettingsSheetView: View {
                         .foregroundColor(.gray)
                 }
             }
-            NavigationLink(L("ライセンス")) { licensePage }
+            NavigationLink(L("ライセンス")) { SettingsLicensePage(sheet: self) }
             Text(verbatim: L("データ取得・再生ともInnerTube（非公式）を使う軽量クライアントです。YouTube / Google とは無関係の非公式アプリです。本体コードはMIT License、第三者データの出典はリポジトリのTHIRD_PARTY_NOTICES.mdを参照。"))
                 .font(.caption)
                 .foregroundColor(.gray)
@@ -5184,7 +5184,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var licensePage: some View {
+    fileprivate var licensePage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(verbatim: L("本体コード（MIT License）"))
@@ -5383,6 +5383,75 @@ struct SettingsSheetView: View {
     }
 }
 
+
+/// 設定の各ページ。遷移先に計算プロパティの
+/// `some View`を直接渡すと、設定トップ表示時に
+/// 全ページ分の型メタデータを一度に解決して
+/// スタックが溢れる（0.4.987で実機クラッシュ）。
+/// 具体的なstructで受けて型を構造体名1つに潰す。
+/// 中身は従来ページそのままで、見た目・保存先は
+/// 不変。sheetは値コピーだが、@State／@AppStorage
+/// の保存場所は元のものを指すため、ページ内の
+/// 切替・保存は従来通り親へ反映される。
+private struct SettingsAccountPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.accountPage }
+}
+
+private struct SettingsPlaybackPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.playbackPage }
+}
+
+private struct SettingsDisplayPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.displayPage }
+}
+
+private struct SettingsShortsPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.shortsPage }
+}
+
+private struct SettingsMusicPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.musicPage }
+}
+
+private struct SettingsWidgetPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.widgetPage }
+}
+
+private struct SettingsOtherPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.otherPage }
+}
+
+private struct SettingsDiagnosticsPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.diagnosticsPage }
+}
+
+private struct SettingsLinkedPlaylistsPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.linkedPlaylistsPage }
+}
+
+private struct SettingsExperimentPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.experimentPage }
+}
+
+private struct SettingsNetworkPage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.networkPage }
+}
+
+private struct SettingsLicensePage: View {
+    let sheet: SettingsSheetView
+    var body: some View { sheet.licensePage }
+}
 
 /// 歌詞提供元の取得順・有効/無効。編集ボタンでドラッグ
 /// 並び替え、トグルで有効/無効。変更は即保存され、
