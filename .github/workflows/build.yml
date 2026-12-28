@@ -125,6 +125,25 @@ jobs:
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           xcrun strip -x -S Payload/YTLite.app/YTLite
+          # 未署名のままだとMach-Oにentitlements blobが無く、
+          # SideStore/AltStore（AltSign）がApp Group等の要求を
+          # 読み取れないため、ウィジェットと本体で共有コンテナが
+          # 付与されない。entitlements付きad-hoc署名を入れ物として
+          # 埋め込み、インストール時に利用者の証明書で再署名させる。
+          # stripの後・zipの前に、内側（appex）→外側（本体）の順で行う
+          codesign --force --sign - \
+            --entitlements YTLiteWidget/YTLiteWidget.entitlements \
+            Payload/YTLite.app/PlugIns/YTLiteWidget.appex
+          codesign --force --sign - \
+            --entitlements YTLite/YTLite.entitlements \
+            Payload/YTLite.app
+          # 両方にApp Groupが入っていることを確認し、無ければ失敗させる
+          for TARGET in Payload/YTLite.app/PlugIns/YTLiteWidget.appex Payload/YTLite.app; do
+            echo "entitlements: $TARGET"
+            codesign -d --entitlements :- "$TARGET" 2>/dev/null
+            codesign -d --entitlements :- "$TARGET" 2>/dev/null \
+              | grep -q 'group\.com\.386612\.ytlite'
+          done
           zip -qry YTLite.ipa Payload
           ls -lh YTLite.ipa
 
