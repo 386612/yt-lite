@@ -3757,8 +3757,9 @@ private struct CommentPanelFrameModifier: ViewModifier {
 /// 開き直したら最初からその位置・その並びで出す
 /// （曲が変わったら呼び出し側がresetする）。
 /// 購読されない保持物なので、スクロールのたびに
-/// 一覧全体が再評価されることはない
-@MainActor
+/// 一覧全体が再評価されることはない。Music側の
+/// 状態クラス（非isolated）から生成するため
+/// @MainActorは付けない（アクセスはUI側のみ）
 final class CommentsRetainedState {
     var scrollPosition = ScrollPosition()
     /// 継続取得で追加したコメント（初回分は引数のcomments）
@@ -3897,79 +3898,79 @@ struct CommentsSheetView: View {
     private func touchRetained() { retainedRevision &+= 1 }
     private var extraComments: [CommentItem] {
         get { retained.extraComments }
-        set { retained.extraComments = newValue }
+        nonmutating set { retained.extraComments = newValue }
     }
     private var nextToken: String? {
         get { retained.nextToken }
-        set { retained.nextToken = newValue }
+        nonmutating set { retained.nextToken = newValue }
     }
     private var loadingMore: Bool {
         get { retained.loadingMore }
-        set { retained.loadingMore = newValue }
+        nonmutating set { retained.loadingMore = newValue }
     }
     private var loadMoreFailed: Bool {
         get { retained.loadMoreFailed }
-        set { retained.loadMoreFailed = newValue }
+        nonmutating set { retained.loadMoreFailed = newValue }
     }
     private var sortNewest: Bool {
         get { retained.sortNewest }
-        set { retained.sortNewest = newValue }
+        nonmutating set { retained.sortNewest = newValue }
     }
     private var sortLikes: Bool {
         get { retained.sortLikes }
-        set { retained.sortLikes = newValue }
+        nonmutating set { retained.sortLikes = newValue }
     }
     private var sortTokens: CommentSortTokens? {
         get { retained.sortTokens }
-        set { retained.sortTokens = newValue }
+        nonmutating set { retained.sortTokens = newValue }
     }
     private var sortedBase: [CommentItem]? {
         get { retained.sortedBase }
-        set { retained.sortedBase = newValue }
+        nonmutating set { retained.sortedBase = newValue }
     }
     private var sorting: Bool {
         get { retained.sorting }
-        set { retained.sorting = newValue }
+        nonmutating set { retained.sorting = newValue }
     }
     private var sortGeneration: Int {
         get { retained.sortGeneration }
-        set { retained.sortGeneration = newValue }
+        nonmutating set { retained.sortGeneration = newValue }
     }
     private var timestampOnly: Bool {
         get { retained.timestampOnly }
-        set { retained.timestampOnly = newValue }
+        nonmutating set { retained.timestampOnly = newValue }
     }
     private var timedComments: [CommentItem]? {
         get { retained.timedComments }
-        set { retained.timedComments = newValue }
+        nonmutating set { retained.timedComments = newValue }
     }
     private var timedNextTimedToken: String? {
         get { retained.timedNextTimedToken }
-        set { retained.timedNextTimedToken = newValue }
+        nonmutating set { retained.timedNextTimedToken = newValue }
     }
     private var timedNextTopToken: String? {
         get { retained.timedNextTopToken }
-        set { retained.timedNextTopToken = newValue }
+        nonmutating set { retained.timedNextTopToken = newValue }
     }
     private var timedNextNewestToken: String? {
         get { retained.timedNextNewestToken }
-        set { retained.timedNextNewestToken = newValue }
+        nonmutating set { retained.timedNextNewestToken = newValue }
     }
     private var timedLoadCompleted: Bool {
         get { retained.timedLoadCompleted }
-        set { retained.timedLoadCompleted = newValue }
+        nonmutating set { retained.timedLoadCompleted = newValue }
     }
     private var timedLoading: Bool {
         get { retained.timedLoading }
-        set { retained.timedLoading = newValue }
+        nonmutating set { retained.timedLoading = newValue }
     }
     private var timedGeneration: Int {
         get { retained.timedGeneration }
-        set { retained.timedGeneration = newValue }
+        nonmutating set { retained.timedGeneration = newValue }
     }
     private var timedFallback: Bool {
         get { retained.timedFallback }
-        set { retained.timedFallback = newValue }
+        nonmutating set { retained.timedFallback = newValue }
     }
     /// スクロール位置は保持箱へ直接書く（再評価なし）。
     /// 開き直した時は初回描画からこの位置で始まる
@@ -4058,235 +4059,15 @@ struct CommentsSheetView: View {
         // 版数を読んでおく
         let _ = retainedRevision
         VStack(spacing: 0) {
-            // 上のバー（ハンドル）＋ヘッダー。サイズ変更はここの
-            // ドラッグだけ。コメントのスクロールでは高さは変わらない
-            VStack(spacing: 0) {
-                if defaultHeight != nil {
-                    Capsule()
-                        .fill(YTColor.secondaryText.opacity(0.5))
-                        .frame(width: 36, height: 4)
-                        .padding(.top, 8)
-                }
-                HStack(spacing: 8) {
-                    Text(verbatim: L("コメント"))
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    if let countText {
-                        Text(countText)
-                            .font(.subheadline)
-                            .foregroundColor(YTColor.secondaryText)
-                    }
-                    // 並び替え（人気順／新しい順）。取得順自体を
-                    // サーバー側で切り替える。タイムスタンプ絞り込みも
-                    // 同じ列に置き、狭い幅では横スクロールする
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            sortChip(title: L("人気順"), newest: false)
-                            sortChip(title: L("新しい順"), newest: true)
-                            likesChip
-                            timestampChip
-                        }
-                    }
-                    Spacer()
-                    if let onClose {
-                        Button(action: onClose) {
-                            Image(systemName: "xmark")
-                                .font(.subheadline.bold())
-                                .foregroundColor(YTColor.primaryText)
-                                .frame(width: 32, height: 32)
-                                .contentShape(Rectangle())
-                                .accessibilityLabel(L("閉じる"))
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            }
-            .contentShape(Rectangle())
-            .gesture(panelDragGesture)
+            commentsHeader
 
             // Music（透明背景）では線だけ浮くので出さない
             if !transparentBackground {
                 Divider().background(YTColor.divider)
             }
 
-            ScrollViewReader { scrollProxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 20) {
-                    Color.clear.frame(height: 1)
-                        .id("commentsTop")
-                    ForEach(Array(displayedPostedTexts.enumerated()), id: \.offset) { _, text in
-                        HStack(alignment: .top, spacing: 10) {
-                            AvatarView(url: nil, size: 32, initial: "あ")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: L("あなた"))
-                                    .font(.caption.bold())
-                                    .foregroundColor(YTColor.secondaryText)
-                                Text(text)
-                                    .font(.footnote)
-                                    .foregroundColor(YTColor.primaryText)
-                            }
-                            Spacer()
-                        }
-                    }
-                    ForEach(displayedComments) { comment in
-                        CommentRowView(comment: comment, videoID: videoID,
-                                       onSeek: onSeek,
-                                       onReply: { target in
-                                           replyTarget = target
-                                           replySent = false
-                                           postError = nil
-                                           inputFocused = true
-                                       },
-                                       readOnly: readOnly)
-                            .onAppear {
-                                // 末尾付近で次ページを先読みする
-                                // （以前は初回ページだけでコメントが
-                                // 少なく見えていた）
-                                if comment.id == displayedComments.last?.id {
-                                    Task { await loadMore() }
-                                }
-                            }
-                    }
-                    if timestampOnly, displayedComments.isEmpty,
-                       displayedPostedTexts.isEmpty, !loadingMore,
-                       !timedLoading {
-                        Text(verbatim: L("タイムスタンプ付きコメントはありません"))
-                            .font(.caption)
-                            .foregroundColor(YTColor.secondaryText)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                    }
-                    if loadingMore || timedLoading {
-                        HStack {
-                            Spacer()
-                            ProgressView().controlSize(.small)
-                            Spacer()
-                        }
-                    } else if loadMoreFailed {
-                        Button {
-                            Task { await loadMore() }
-                        } label: {
-                            Text(verbatim: L("さらに読み込む"))
-                                .font(.caption.bold())
-                                .foregroundColor(YTColor.blue)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 16)
-                // フェード時（Music）は上余白を消して
-                // 開いた直後とチップ押下後の先頭位置を
-                // 揃える。下は末尾の行がフェードに
-                // 掛からないよう余白を広げたままにする
-                .padding(.top, edgeFade ? 0 : 16)
-                .padding(.bottom, edgeFade ? 40 : 16)
-            }
-            // 一覧スクロールでキーボードを閉じる。入力途中の
-            // draftと返信モードは状態として保持される
-            .scrollPosition(scrollPositionBinding)
-            .scrollDismissesKeyboard(.immediately)
-            .onChange(of: sortNewest) { _, _ in
-                scrollProxy.scrollTo("commentsTop", anchor: .top)
-            }
-            .onChange(of: timestampOnly) { _, _ in
-                scrollProxy.scrollTo("commentsTop", anchor: .top)
-            }
-            // 上下端フェード（上4%・下10%。上余白を
-            // 消した分、先頭行が薄くならないよう上だけ弱める）
-            .mask {
-                if edgeFade {
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0),
-                            .init(color: .black, location: 0.04),
-                            .init(color: .black, location: 0.90),
-                            .init(color: .clear, location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom)
-                } else {
-                    Color.black
-                }
-            }
-            }
-
-            if !readOnly {
-                Divider().background(YTColor.divider)
-            }
-            if sortFailed {
-                Text(verbatim: L("並び替えできませんでした。"))
-                    .font(.caption)
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            }
-            if !readOnly, let postError {
-                Text(postError)
-                    .font(.caption)
-                    .foregroundColor(.orange)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            }
-            if !readOnly, let replyTarget {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrowshape.turn.up.left")
-                        .font(.caption)
-                    Text(verbatim: Lf("%@への返信",
-                                      replyTarget.authorName))
-                        .font(.caption)
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        self.replyTarget = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.bold())
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("キャンセル"))
-                }
-                .foregroundColor(YTColor.secondaryText)
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-            }
-            if !readOnly, replySent {
-                Text(verbatim: L("返信しました"))
-                    .font(.caption)
-                    .foregroundColor(.green)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-            }
-            if !readOnly {
-            HStack(spacing: 10) {
-                TextField(Settings.isLoggedIn
-                          ? (replyTarget != nil ? L("返信を追加…")
-                             : L("コメントを追加…"))
-                          : L("ログインするとコメントできます"),
-                          text: $draft)
-                    .focused($inputFocused)
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(YTColor.surface)
-                    .cornerRadius(18)
-                    .disabled(!Settings.isLoggedIn || posting)
-                Button {
-                    Task { await post() }
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .foregroundColor(draft.isEmpty
-                                         ? YTColor.secondaryText : YTColor.primaryText)
-                }
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || posting)
-                .accessibilityLabel(L("送信"))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            }
+            commentsList
+            commentsFooter
         }
         .modifier(CommentPanelFrameModifier(
             layout: panelLayout,
@@ -4353,6 +4134,243 @@ struct CommentsSheetView: View {
         // 即座に作り直す）
         .onChange(of: comments) { _, _ in
             refreshDisplayedCache()
+        }
+    }
+
+    /// ヘッダー（ハンドル＋タイトル＋チップ）。bodyの
+    /// 型推論が重くなりすぎないよう分割している
+    private var commentsHeader: some View {
+        // 上のバー（ハンドル）＋ヘッダー。サイズ変更はここの
+        // ドラッグだけ。コメントのスクロールでは高さは変わらない
+        VStack(spacing: 0) {
+            if defaultHeight != nil {
+                Capsule()
+                    .fill(YTColor.secondaryText.opacity(0.5))
+                    .frame(width: 36, height: 4)
+                    .padding(.top, 8)
+            }
+            HStack(spacing: 8) {
+                Text(verbatim: L("コメント"))
+                    .font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+                if let countText {
+                    Text(countText)
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+                // 並び替え（人気順／新しい順）。取得順自体を
+                // サーバー側で切り替える。タイムスタンプ絞り込みも
+                // 同じ列に置き、狭い幅では横スクロールする
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        sortChip(title: L("人気順"), newest: false)
+                        sortChip(title: L("新しい順"), newest: true)
+                        likesChip
+                        timestampChip
+                    }
+                }
+                Spacer()
+                if let onClose {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.bold())
+                            .foregroundColor(YTColor.primaryText)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel(L("閉じる"))
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .contentShape(Rectangle())
+        .gesture(panelDragGesture)
+    }
+
+    /// コメント一覧（スクロール＋上下端フェード）
+    private var commentsList: some View {
+        let lastCommentID = displayedComments.last?.id
+        return ScrollViewReader { scrollProxy in
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                Color.clear.frame(height: 1)
+                    .id("commentsTop")
+                ForEach(Array(displayedPostedTexts.enumerated()), id: \.offset) { _, text in
+                    HStack(alignment: .top, spacing: 10) {
+                        AvatarView(url: nil, size: 32, initial: "あ")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: L("あなた"))
+                                .font(.caption.bold())
+                                .foregroundColor(YTColor.secondaryText)
+                            Text(text)
+                                .font(.footnote)
+                                .foregroundColor(YTColor.primaryText)
+                        }
+                        Spacer()
+                    }
+                }
+                ForEach(displayedComments) { comment in
+                    CommentRowView(comment: comment, videoID: videoID,
+                                   onSeek: onSeek,
+                                   onReply: { target in
+                                       replyTarget = target
+                                       replySent = false
+                                       postError = nil
+                                       inputFocused = true
+                                   },
+                                   readOnly: readOnly)
+                        .onAppear {
+                            // 末尾付近で次ページを先読みする
+                            // （以前は初回ページだけでコメントが
+                            // 少なく見えていた）
+                            if comment.id == lastCommentID {
+                                Task { await loadMore() }
+                            }
+                        }
+                }
+                if timestampOnly, displayedComments.isEmpty,
+                   displayedPostedTexts.isEmpty, !loadingMore,
+                   !timedLoading {
+                    Text(verbatim: L("タイムスタンプ付きコメントはありません"))
+                        .font(.caption)
+                        .foregroundColor(YTColor.secondaryText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                }
+                if loadingMore || timedLoading {
+                    HStack {
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                        Spacer()
+                    }
+                } else if loadMoreFailed {
+                    Button {
+                        Task { await loadMore() }
+                    } label: {
+                        Text(verbatim: L("さらに読み込む"))
+                            .font(.caption.bold())
+                            .foregroundColor(YTColor.blue)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            // フェード時（Music）は上余白を消して
+            // 開いた直後とチップ押下後の先頭位置を
+            // 揃える。下は末尾の行がフェードに
+            // 掛からないよう余白を広げたままにする
+            .padding(.top, edgeFade ? 0 : 16)
+            .padding(.bottom, edgeFade ? 40 : 16)
+        }
+        // 一覧スクロールでキーボードを閉じる。入力途中の
+        // draftと返信モードは状態として保持される
+        .scrollPosition(scrollPositionBinding)
+        .scrollDismissesKeyboard(.immediately)
+        .onChange(of: sortNewest) { _, _ in
+            scrollProxy.scrollTo("commentsTop", anchor: .top)
+        }
+        .onChange(of: timestampOnly) { _, _ in
+            scrollProxy.scrollTo("commentsTop", anchor: .top)
+        }
+        // 上下端フェード（上4%・下10%。上余白を
+        // 消した分、先頭行が薄くならないよう上だけ弱める）
+        .mask {
+            if edgeFade {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.04),
+                        .init(color: .black, location: 0.90),
+                        .init(color: .clear, location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            } else {
+                Color.black
+            }
+        }
+        }
+    }
+
+    /// 下部（エラー表示・返信バー・入力欄）
+    @ViewBuilder
+    private var commentsFooter: some View {
+        if !readOnly {
+            Divider().background(YTColor.divider)
+        }
+        if sortFailed {
+            Text(verbatim: L("並び替えできませんでした。"))
+                .font(.caption)
+                .foregroundColor(.orange)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+        }
+        if !readOnly, let postError {
+            Text(postError)
+                .font(.caption)
+                .foregroundColor(.orange)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+        }
+        if !readOnly, let replyTarget {
+            HStack(spacing: 8) {
+                Image(systemName: "arrowshape.turn.up.left")
+                    .font(.caption)
+                Text(verbatim: Lf("%@への返信",
+                                  replyTarget.authorName))
+                    .font(.caption)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    self.replyTarget = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.bold())
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("キャンセル"))
+            }
+            .foregroundColor(YTColor.secondaryText)
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+        }
+        if !readOnly, replySent {
+            Text(verbatim: L("返信しました"))
+                .font(.caption)
+                .foregroundColor(.green)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+        }
+        if !readOnly {
+        HStack(spacing: 10) {
+            TextField(Settings.isLoggedIn
+                      ? (replyTarget != nil ? L("返信を追加…")
+                         : L("コメントを追加…"))
+                      : L("ログインするとコメントできます"),
+                      text: $draft)
+                .focused($inputFocused)
+                .font(.subheadline)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(YTColor.surface)
+                .cornerRadius(18)
+                .disabled(!Settings.isLoggedIn || posting)
+            Button {
+                Task { await post() }
+            } label: {
+                Image(systemName: "paperplane.fill")
+                    .foregroundColor(draft.isEmpty
+                                     ? YTColor.secondaryText : YTColor.primaryText)
+            }
+            .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || posting)
+            .accessibilityLabel(L("送信"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         }
     }
 
