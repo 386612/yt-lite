@@ -123,7 +123,8 @@ struct MusicWidgetView: View {
                         .scaledToFill()
                         .frame(width: geo.size.width,
                                height: geo.size.height)
-                        .overlay(Color.black.opacity(0.45))
+                        .overlay(Color.black.opacity(
+                            config.backgroundDimOpacity))
                 } else {
                     LinearGradient(
                         colors: [Color(red: 0.98, green: 0.18,
@@ -145,42 +146,31 @@ struct MusicWidgetView: View {
     private var smallView: some View {
         gridView(sizeKey: "small", artworkSize: 44,
                  artworkCorner: 8, titleSize: 14,
-                 artistSize: 12, controlSize: 30,
-                 transport: false, showProgress: false)
+                 artistSize: 12, controlSize: 30)
     }
 
     private var mediumView: some View {
         gridView(sizeKey: "medium", artworkSize: 104,
                  artworkCorner: 12, titleSize: 16,
-                 artistSize: 13, controlSize: 28,
-                 transport: true, showProgress: false)
+                 artistSize: 13, controlSize: 28)
     }
 
     private var largeView: some View {
         gridView(sizeKey: "large", artworkSize: 168,
                  artworkCorner: 16, titleSize: 19,
-                 artistSize: 15, controlSize: 34,
-                 transport: true, showProgress: true)
+                 artistSize: 15, controlSize: 34)
     }
 
-    /// 部品を設定の区切り枠（3列×5行）へ置く。
+    /// 部品を設定の区切り枠（5列×9行）へ置く。
     /// 枠の中心を基準に、部品がはみ出さない範囲へ寄せる
     private func gridView(sizeKey: String,
                           artworkSize: CGFloat,
                           artworkCorner: CGFloat,
                           titleSize: CGFloat,
                           artistSize: CGFloat,
-                          controlSize: CGFloat,
-                          transport: Bool,
-                          showProgress: Bool) -> some View {
+                          controlSize: CGFloat) -> some View {
         GeometryReader { geo in
             ZStack {
-                if showProgress {
-                    progressView
-                        .frame(width: max(0, geo.size.width - 8))
-                        .position(x: geo.size.width / 2,
-                                  y: geo.size.height * 0.78)
-                }
                 ForEach(MusicWidgetPart.allCases,
                         id: \.rawValue) { part in
                     if isVisible(part) {
@@ -190,7 +180,6 @@ struct MusicWidgetView: View {
                                  titleSize: titleSize,
                                  artistSize: artistSize,
                                  controlSize: controlSize,
-                                 transport: transport,
                                  width: geo.size.width)
                             .position(
                                 anchor(part: part,
@@ -199,8 +188,7 @@ struct MusicWidgetView: View {
                                        artworkSize: artworkSize,
                                        titleSize: titleSize,
                                        artistSize: artistSize,
-                                       controlSize: controlSize,
-                                       transport: transport))
+                                       controlSize: controlSize))
                     }
                 }
             }
@@ -215,7 +203,10 @@ struct MusicWidgetView: View {
         case .artwork: return config.showArtwork
         case .title: return config.showTitle
         case .artist: return config.showArtist
-        case .controls: return config.showControls
+        case .previous: return config.showPrevious
+        case .playPause: return config.showPlayPause
+        case .next: return config.showNext
+        case .progress: return config.showProgress
         }
     }
 
@@ -227,7 +218,6 @@ struct MusicWidgetView: View {
                           titleSize: CGFloat,
                           artistSize: CGFloat,
                           controlSize: CGFloat,
-                          transport: Bool,
                           width: CGFloat) -> some View {
         switch part {
         case .artwork:
@@ -243,12 +233,16 @@ struct MusicWidgetView: View {
                 .frame(width: textWidth(sizeKey: sizeKey,
                                         width: width),
                        alignment: .leading)
-        case .controls:
-            if transport {
-                transportButtons(size: controlSize)
-            } else {
-                toggleButton(size: controlSize)
-            }
+        case .previous:
+            previousButton(size: controlSize * 0.8)
+        case .playPause:
+            toggleButton(size: controlSize)
+        case .next:
+            nextButton(size: controlSize * 0.8)
+        case .progress:
+            progressView
+                .frame(width: max(0, width - 16),
+                       height: 24)
         }
     }
 
@@ -269,8 +263,7 @@ struct MusicWidgetView: View {
                           artworkSize: CGFloat,
                           titleSize: CGFloat,
                           artistSize: CGFloat,
-                          controlSize: CGFloat,
-                          transport: Bool) -> CGSize {
+                          controlSize: CGFloat) -> CGSize {
         switch part {
         case .artwork:
             return CGSize(width: artworkSize,
@@ -285,11 +278,13 @@ struct MusicWidgetView: View {
                 width: textWidth(sizeKey: sizeKey,
                                  width: geoSize.width),
                 height: artistSize * 1.5)
-        case .controls:
+        case .previous, .playPause, .next:
+            return CGSize(width: controlSize,
+                          height: controlSize)
+        case .progress:
             return CGSize(
-                width: transport ? controlSize * 3.8
-                    : controlSize,
-                height: controlSize)
+                width: max(0, geoSize.width - 16),
+                height: 24)
         }
     }
 
@@ -299,8 +294,7 @@ struct MusicWidgetView: View {
                         artworkSize: CGFloat,
                         titleSize: CGFloat,
                         artistSize: CGFloat,
-                        controlSize: CGFloat,
-                        transport: Bool) -> CGPoint {
+                        controlSize: CGFloat) -> CGPoint {
         let cell = config.placement(part: part,
                                     sizeKey: sizeKey)
         let column = cell % MusicWidgetConfig.gridColumns
@@ -310,8 +304,7 @@ struct MusicWidgetView: View {
                             artworkSize: artworkSize,
                             titleSize: titleSize,
                             artistSize: artistSize,
-                            controlSize: controlSize,
-                            transport: transport)
+                            controlSize: controlSize)
         var x = geoSize.width
             * (CGFloat(column) + 0.5)
             / CGFloat(MusicWidgetConfig.gridColumns)
@@ -340,8 +333,13 @@ struct MusicWidgetView: View {
                 if config.showArtist { artistText(size: 12) }
             }
             Spacer(minLength: 0)
-            if config.showControls {
+            if config.showPrevious {
+                previousButton(size: 20)
+            }
+            if config.showPlayPause {
                 toggleButton(size: 24)
+            }
+            if config.showNext {
                 nextButton(size: 20)
             }
         }
@@ -350,7 +348,9 @@ struct MusicWidgetView: View {
     private var circularView: some View {
         ZStack {
             AccessoryWidgetBackground()
-            toggleButton(size: 26)
+            if config.showPlayPause {
+                toggleButton(size: 26)
+            }
         }
     }
 
@@ -404,6 +404,7 @@ struct MusicWidgetView: View {
     private var progressView: some View {
         if state.hasTrack, state.duration > 0 {
             let elapsed = state.estimatedElapsed(at: entry.date)
+            VStack(spacing: 2) {
             if state.isPlaying, elapsed < state.duration {
                 // 再生中はシステムが進めてくれる表示にする
                 ProgressView(
@@ -429,6 +430,7 @@ struct MusicWidgetView: View {
             }
             .font(.system(size: 11))
             .opacity(0.75)
+            }
         }
     }
 
@@ -438,16 +440,12 @@ struct MusicWidgetView: View {
             + String(format: "%02d", total % 60)
     }
 
-    private func transportButtons(size: CGFloat) -> some View {
-        HStack(spacing: 26) {
-            Button(intent: MusicWidgetPreviousIntent()) {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: size * 0.8))
-            }
-            .buttonStyle(.plain)
-            toggleButton(size: size)
-            nextButton(size: size * 0.8)
+    private func previousButton(size: CGFloat) -> some View {
+        Button(intent: MusicWidgetPreviousIntent()) {
+            Image(systemName: "backward.fill")
+                .font(.system(size: size))
         }
+        .buttonStyle(.plain)
     }
 
     private func toggleButton(size: CGFloat) -> some View {

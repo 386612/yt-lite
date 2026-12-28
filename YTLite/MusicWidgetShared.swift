@@ -54,20 +54,35 @@ enum MusicWidgetPart: String, CaseIterable {
     case artwork
     case title
     case artist
-    case controls
+    case previous
+    case playPause
+    case next
+    case progress
 }
 
 struct MusicWidgetConfig: Codable, Equatable {
     var showArtwork = true
     var showTitle = true
     var showArtist = true
+    var showPrevious = true
+    var showPlayPause = true
+    var showNext = true
+    var showProgress = true
+    /// 旧形式の操作ボタン一括表示。個別キーが無い
+    /// 保存済み設定を読む時だけ、3ボタン共通の
+    /// 初期値として使う
     var showControls = true
     var blurredBackground = true
+    /// 背景アートワークへ重ねる黒幕の不透明度（0〜0.8）
+    var backgroundDimOpacity = 0.45
     /// 部品の配置。キーは「サイズ.部品」
-    /// （small／medium／large）、値は3列×5行の
-    /// 区切り枠の番号（行×3＋列、0〜14）。
+    /// （small／medium／large）、値は5列×9行の
+    /// 区切り枠の番号（行×5＋列、0〜44）。
     /// 無い分はサイズごとの既定配置を使う
     var placements: [String: Int] = [:]
+    /// 配置枠の世代。1は旧3列×5行、2は現行5列×9行。
+    /// 旧保存分は読み取り時に位置を保って換算する
+    var placementGridVersion = 2
 
     init() {}
 
@@ -84,48 +99,141 @@ struct MusicWidgetConfig: Codable, Equatable {
             Bool.self, forKey: .showArtist) ?? true
         showControls = try container.decodeIfPresent(
             Bool.self, forKey: .showControls) ?? true
+        showPrevious = try container.decodeIfPresent(
+            Bool.self, forKey: .showPrevious) ?? showControls
+        showPlayPause = try container.decodeIfPresent(
+            Bool.self, forKey: .showPlayPause) ?? showControls
+        showNext = try container.decodeIfPresent(
+            Bool.self, forKey: .showNext) ?? showControls
+        showProgress = try container.decodeIfPresent(
+            Bool.self, forKey: .showProgress) ?? true
         blurredBackground = try container.decodeIfPresent(
             Bool.self, forKey: .blurredBackground) ?? true
+        backgroundDimOpacity = min(max(
+            try container.decodeIfPresent(
+                Double.self,
+                forKey: .backgroundDimOpacity) ?? 0.45,
+            0), 0.8)
         placements = try container.decodeIfPresent(
             [String: Int].self, forKey: .placements) ?? [:]
+        placementGridVersion = try container.decodeIfPresent(
+            Int.self, forKey: .placementGridVersion) ?? 1
     }
 
-    static let gridColumns = 3
-    static let gridRows = 5
+    static let gridColumns = 5
+    static let gridRows = 9
+    private static let legacyGridColumns = 3
+    private static let legacyGridRows = 5
+
+    /// 旧3列×5行の枠を、中心位置が最も近くなる
+    /// 現行5列×9行の枠へ換算する（列・行とも2倍）
+    private static func migratedCell(_ legacy: Int) -> Int {
+        let clamped = min(
+            max(legacy, 0),
+            legacyGridColumns * legacyGridRows - 1)
+        let column = clamped % legacyGridColumns
+        let row = clamped / legacyGridColumns
+        return (row * 2) * gridColumns + column * 2
+    }
 
     /// サイズごとの既定配置（従来の見た目に寄せた枠）
     static func defaultPlacement(
         part: MusicWidgetPart, sizeKey: String) -> Int {
         switch (sizeKey, part) {
         case ("small", .artwork): return 0
-        case ("small", .title): return 6
-        case ("small", .artist): return 9
-        case ("small", .controls): return 14
-        case ("large", .artwork): return 4
-        case ("large", .title): return 9
-        case ("large", .artist): return 12
-        case ("large", .controls): return 13
+        case ("small", .title): return 20
+        case ("small", .artist): return 30
+        case ("small", .previous): return 40
+        case ("small", .playPause): return 42
+        case ("small", .next): return 44
+        case ("small", .progress): return 37
+        case ("large", .artwork): return 2
+        case ("large", .title): return 20
+        case ("large", .artist): return 30
+        case ("large", .previous): return 40
+        case ("large", .playPause): return 42
+        case ("large", .next): return 44
+        case ("large", .progress): return 37
         // medium（既定）
-        case (_, .artwork): return 6
-        case (_, .title): return 5
-        case (_, .artist): return 8
-        case (_, .controls): return 14
+        case (_, .artwork): return 20
+        case (_, .title): return 14
+        case (_, .artist): return 24
+        case (_, .previous): return 40
+        case (_, .playPause): return 42
+        case (_, .next): return 44
+        case (_, .progress): return 37
         }
     }
 
     func placement(part: MusicWidgetPart,
                    sizeKey: String) -> Int {
-        let value = placements["\(sizeKey).\(part.rawValue)"]
-            ?? Self.defaultPlacement(part: part,
+        if let value = placements[
+            "\(sizeKey).\(part.rawValue)"] {
+            if placementGridVersion < 2 {
+                return Self.migratedCell(value)
+            }
+            return min(max(value, 0),
+                       Self.gridColumns * Self.gridRows - 1)
+        }
+        // 旧形式で操作ボタンを一括配置していた場合は、
+        // その行へ前へ・再生・次へを並べて引き継ぐ
+        if let legacy = placements["\(sizeKey).controls"] {
+            // 一括配置は旧形式のみ。現行枠の行へ換算し、
+            // 前へ・再生・次へを左・中・右へ並べる
+            let row = Self.migratedCell(legacy)
+                / Self.gridColumns
+            switch part {
+            case .previous:
+                return row * Self.gridColumns
+            case .playPause:
+                return row * Self.gridColumns + 2
+            case .next:
+                return row * Self.gridColumns + 4
+            case .artwork, .title, .artist, .progress:
+                break
+            }
+        }
+        return Self.defaultPlacement(part: part,
                                      sizeKey: sizeKey)
-        return min(max(value, 0),
-                   Self.gridColumns * Self.gridRows - 1)
     }
 
     /// 部品を指定の枠へ移す。移動先に別の部品が居たら
     /// その部品と枠を入れ替える（重なりを作らない）
     mutating func move(part: MusicWidgetPart,
                        sizeKey: String, to cell: Int) {
+        // 旧枠の保存分を現行枠へ書き換えてから移す。
+        // しないと移動先だけ現行・他は旧枠として
+        // 読まれ、位置がずれる
+        if placementGridVersion < 2 {
+            var migrated: [String: Int] = [:]
+            for (key, value) in placements {
+                if key.hasSuffix(".controls") {
+                    // 一括配置は個別ボタンへ展開する
+                    // （残すと読み取り時に二重換算になる）
+                    let prefix = String(
+                        key.dropLast(".controls".count))
+                    let row = Self.migratedCell(value)
+                        / Self.gridColumns
+                    let buttons: [(MusicWidgetPart, Int)] = [
+                        (.previous, 0),
+                        (.playPause, 2),
+                        (.next, 4),
+                    ]
+                    for (button, column) in buttons {
+                        let buttonKey =
+                            "\(prefix).\(button.rawValue)"
+                        if placements[buttonKey] == nil {
+                            migrated[buttonKey] =
+                                row * Self.gridColumns + column
+                        }
+                    }
+                } else {
+                    migrated[key] = Self.migratedCell(value)
+                }
+            }
+            placements = migrated
+            placementGridVersion = 2
+        }
         let target = min(max(cell, 0),
                          Self.gridColumns * Self.gridRows - 1)
         let source = placement(part: part, sizeKey: sizeKey)

@@ -2553,15 +2553,55 @@ private struct OfficialTabBarValueRow: View {
 }
 
 
-/// ウィジェット部品の配置編集。3列×5行の区切り枠へ
-/// チップをドラッグして移す（完全自由配置ではなく
+/// 背景アートワークへ重ねる黒幕の濃さ（0〜0.8）。
+/// スライド中は下書きだけ動かし、離した時に保存・反映する
+/// （連続した保存とウィジェット再読込を避ける）
+private struct WidgetBackgroundDimRow: View {
+    @Binding var config: MusicWidgetConfig
+    @State private var draft: Double?
+
+    private var value: Binding<Double> {
+        Binding(
+            get: { draft ?? config.backgroundDimOpacity },
+            set: { draft = $0 })
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(verbatim: L("黒幕"))
+            Slider(value: value, in: 0...0.8, step: 0.01) {
+                editing in
+                if !editing, let draft {
+                    config.backgroundDimOpacity = draft
+                    self.draft = nil
+                }
+            }
+            Text(verbatim:
+                "\(Int((value.wrappedValue * 100).rounded()))%")
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 44, alignment: .trailing)
+        }
+        .disabled(!config.blurredBackground)
+        .opacity(config.blurredBackground ? 1 : 0.4)
+    }
+}
+
+
+/// ウィジェット部品の配置編集。5列×9行の区切り枠へ
+/// 部品をドラッグして移す（完全自由配置ではなく
 /// 枠へ吸着する離散配置）。サイズごとに別配置で、
-/// 移動先に部品が居たら入れ替わる
+/// 移動先に部品が居たら入れ替わる。
+/// プレビューはチップではなく実物と同じ部品・寸法・
+/// 背景で描き、再生中の曲があればその曲名と
+/// アートワークを使う
 private struct WidgetLayoutEditor: View {
     @Binding var config: MusicWidgetConfig
     @State private var sizeKey = "medium"
     @State private var dragging: MusicWidgetPart?
     @State private var dragTranslation = CGSize.zero
+    @State private var previewState = MusicWidgetStore.load()
+    @State private var previewArtwork: UIImage?
 
     private var aspect: CGFloat {
         switch sizeKey {
@@ -2571,12 +2611,52 @@ private struct WidgetLayoutEditor: View {
         }
     }
 
-    private func label(_ part: MusicWidgetPart) -> String {
-        switch part {
-        case .artwork: return L("アートワーク")
-        case .title: return L("曲名")
-        case .artist: return L("アーティスト")
-        case .controls: return L("操作ボタン")
+    // 小は実物比（中・大の約47%幅）で中央に置く。
+    // 全幅に広げると大とほぼ同じ大きさに見えるため
+    private var widthFraction: CGFloat {
+        sizeKey == "small" ? 0.47 : 1
+    }
+
+    // 部品寸法はウィジェット本体（YTLiteWidget）と
+    // 同じ値。プレビュー幅も実物に近いため、
+    // そのままのpt数で実物通りに見える
+    private var artworkSize: CGFloat {
+        switch sizeKey {
+        case "small": return 44
+        case "large": return 168
+        default: return 104
+        }
+    }
+
+    private var artworkCorner: CGFloat {
+        switch sizeKey {
+        case "small": return 8
+        case "large": return 16
+        default: return 12
+        }
+    }
+
+    private var titleSize: CGFloat {
+        switch sizeKey {
+        case "small": return 14
+        case "large": return 19
+        default: return 16
+        }
+    }
+
+    private var artistSize: CGFloat {
+        switch sizeKey {
+        case "small": return 12
+        case "large": return 15
+        default: return 13
+        }
+    }
+
+    private var controlSize: CGFloat {
+        switch sizeKey {
+        case "small": return 30
+        case "large": return 34
+        default: return 28
         }
     }
 
@@ -2585,7 +2665,10 @@ private struct WidgetLayoutEditor: View {
         case .artwork: return config.showArtwork
         case .title: return config.showTitle
         case .artist: return config.showArtist
-        case .controls: return config.showControls
+        case .previous: return config.showPrevious
+        case .playPause: return config.showPlayPause
+        case .next: return config.showNext
+        case .progress: return config.showProgress
         }
     }
 
@@ -2602,6 +2685,9 @@ private struct WidgetLayoutEditor: View {
 
     private func targetCell(part: MusicWidgetPart,
                             size: CGSize) -> Int {
+        // 吸着先は枠中心基準で判定する。表示位置は
+        // はみ出し防止で寄せられるため、表示位置基準
+        // だと動かしていない部品まで枠がずれる
         let center = cellCenter(
             config.placement(part: part, sizeKey: sizeKey),
             size: size)
@@ -2620,6 +2706,63 @@ private struct WidgetLayoutEditor: View {
         return row * MusicWidgetConfig.gridColumns + column
     }
 
+    private func textWidth(width: CGFloat) -> CGFloat {
+        switch sizeKey {
+        case "small": return width * 0.78
+        case "large": return min(width * 0.78, 240)
+        default: return width * 0.58
+        }
+    }
+
+    /// 部品の概算サイズ。ウィジェット本体と同じ計算で、
+    /// 枠中心への配置ではみ出しを抑えるために使う
+    private func partSize(_ part: MusicWidgetPart,
+                          size: CGSize) -> CGSize {
+        switch part {
+        case .artwork:
+            return CGSize(width: artworkSize,
+                          height: artworkSize)
+        case .title:
+            return CGSize(
+                width: textWidth(width: size.width),
+                height: titleSize * 2.6)
+        case .artist:
+            return CGSize(
+                width: textWidth(width: size.width),
+                height: artistSize * 1.5)
+        case .previous, .playPause, .next:
+            return CGSize(width: controlSize,
+                          height: controlSize)
+        case .progress:
+            return CGSize(width: max(0, size.width - 16),
+                          height: 24)
+        }
+    }
+
+    /// 実物と同じ、はみ出さない範囲へ寄せた表示位置
+    private func anchor(part: MusicWidgetPart,
+                        size: CGSize) -> CGPoint {
+        let center = cellCenter(
+            config.placement(part: part, sizeKey: sizeKey),
+            size: size)
+        let partSize = partSize(part, size: size)
+        var x = center.x
+        var y = center.y
+        if partSize.width < size.width {
+            x = min(max(x, partSize.width / 2),
+                    size.width - partSize.width / 2)
+        } else {
+            x = size.width / 2
+        }
+        if partSize.height < size.height {
+            y = min(max(y, partSize.height / 2),
+                    size.height - partSize.height / 2)
+        } else {
+            y = size.height / 2
+        }
+        return CGPoint(x: x, y: y)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker(L("サイズ"), selection: $sizeKey) {
@@ -2628,39 +2771,45 @@ private struct WidgetLayoutEditor: View {
                 Text(verbatim: L("大")).tag("large")
             }
             .pickerStyle(.segmented)
-            GeometryReader { geo in
+            GeometryReader { outer in
+              GeometryReader { geo in
                 ZStack {
-                    RoundedRectangle(cornerRadius: 16,
-                                     style: .continuous)
-                        .fill(YTColor.placeholder)
+                    previewBackground(size: geo.size)
                     gridLines(size: geo.size)
                     if let dragging {
                         let cell = targetCell(
                             part: dragging, size: geo.size)
-                        RoundedRectangle(cornerRadius: 8,
+                        RoundedRectangle(cornerRadius: 6,
                                          style: .continuous)
-                            .fill(YTColor.blue.opacity(0.25))
+                            .fill(Color.blue.opacity(0.35))
                             .frame(
                                 width: geo.size.width
                                     / CGFloat(
                                         MusicWidgetConfig
-                                            .gridColumns) - 4,
+                                            .gridColumns) - 2,
                                 height: geo.size.height
                                     / CGFloat(
                                         MusicWidgetConfig
-                                            .gridRows) - 4)
+                                            .gridRows) - 2)
                             .position(cellCenter(
                                 cell, size: geo.size))
                     }
                     ForEach(MusicWidgetPart.allCases,
                             id: \.rawValue) { part in
-                        chip(part, size: geo.size)
+                        previewPart(part, size: geo.size)
                     }
                 }
+                .foregroundStyle(.white)
                 .clipShape(RoundedRectangle(
                     cornerRadius: 16, style: .continuous))
+              }
+              .frame(width: outer.size.width * widthFraction,
+                     height: outer.size.height)
+              .frame(maxWidth: .infinity,
+                     maxHeight: .infinity)
             }
-            .aspectRatio(aspect, contentMode: .fit)
+            .aspectRatio(aspect / widthFraction,
+                         contentMode: .fit)
             HStack {
                 Text(verbatim: L(
                     "部品をドラッグして枠へ移動"))
@@ -2673,12 +2822,79 @@ private struct WidgetLayoutEditor: View {
                         updated.placements.removeValue(
                             forKey: "\(sizeKey).\(part.rawValue)")
                     }
+                    // 旧形式の一括配置も消さないと
+                    // 既定配置へ戻らない
+                    updated.placements.removeValue(
+                        forKey: "\(sizeKey).controls")
                     config = updated
                 }
                 .font(.caption)
             }
         }
         .padding(.vertical, 4)
+        .task {
+            // 再生中のアートワークがあれば実物で出す
+            previewState = MusicWidgetStore.load()
+            guard let name = previewState?.artworkFileName,
+                  let container =
+                    MusicWidgetStore.containerURL,
+                  let data = try? Data(
+                    contentsOf: container
+                        .appendingPathComponent(name))
+            else { return }
+            previewArtwork = UIImage(data: data)
+        }
+    }
+
+    @ViewBuilder
+    private func previewBackground(
+        size: CGSize) -> some View {
+        if config.blurredBackground,
+           let previewArtwork {
+            Image(uiImage: previewArtwork)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width,
+                       height: size.height)
+                .overlay(Color.black.opacity(
+                    config.backgroundDimOpacity))
+                .clipped()
+        } else {
+            LinearGradient(
+                colors: [Color(red: 0.98, green: 0.18,
+                               blue: 0.34),
+                         Color(red: 0.49, green: 0.23,
+                               blue: 1.0)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing)
+        }
+    }
+
+    private var previewProgress: some View {
+        let duration = previewState?.duration ?? 0
+        let total = duration > 0 ? duration : 240
+        let elapsed = previewState?.hasTrack == true
+            ? min(previewState?.estimatedElapsed(
+                at: Date()) ?? 60, total)
+            : 60
+        return VStack(spacing: 2) {
+            ProgressView(value: elapsed, total: total)
+                .progressViewStyle(.linear)
+                .tint(.white)
+            HStack {
+                Text(verbatim: timeText(elapsed))
+                Spacer()
+                Text(verbatim: timeText(total))
+            }
+            .font(.system(size: 11))
+            .opacity(0.75)
+        }
+    }
+
+    private func timeText(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return "\(total / 60):"
+            + String(format: "%02d", total % 60)
     }
 
     private func gridLines(size: CGSize) -> some View {
@@ -2686,7 +2902,10 @@ private struct WidgetLayoutEditor: View {
             ForEach(1..<MusicWidgetConfig.gridColumns,
                     id: \.self) { column in
                 Rectangle()
-                    .fill(YTColor.primaryText.opacity(0.15))
+                    .fill(Color.white.opacity(
+                        abs(column * 2
+                            - MusicWidgetConfig.gridColumns)
+                            == 1 ? 0.3 : 0.14))
                     .frame(width: 1, height: size.height)
                     .position(
                         x: size.width * CGFloat(column)
@@ -2697,7 +2916,10 @@ private struct WidgetLayoutEditor: View {
             ForEach(1..<MusicWidgetConfig.gridRows,
                     id: \.self) { row in
                 Rectangle()
-                    .fill(YTColor.primaryText.opacity(0.15))
+                    .fill(Color.white.opacity(
+                        abs(row * 2
+                            - MusicWidgetConfig.gridRows)
+                            == 1 ? 0.3 : 0.14))
                     .frame(width: size.width, height: 1)
                     .position(
                         x: size.width / 2,
@@ -2708,23 +2930,35 @@ private struct WidgetLayoutEditor: View {
         }
     }
 
-    private func chip(_ part: MusicWidgetPart,
-                      size: CGSize) -> some View {
-        let center = cellCenter(
-            config.placement(part: part, sizeKey: sizeKey),
-            size: size)
+    /// 実物と同じ部品を、ドラッグできる形で出す。
+    /// 非表示の部品は薄く＋破線枠で、配置だけ
+    /// 先に変えられるようにする
+    private func previewPart(_ part: MusicWidgetPart,
+                             size: CGSize) -> some View {
+        let center = anchor(part: part, size: size)
         let isDragging = dragging == part
-        return Text(verbatim: label(part))
-            .font(.caption2.weight(.semibold))
-            .foregroundColor(.white)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                Capsule().fill(
-                    isDragging
-                        ? YTColor.blue
-                        : YTColor.primaryText.opacity(0.55)))
-            .opacity(isVisible(part) ? 1 : 0.35)
+        let visible = isVisible(part)
+        return partContent(part, width: size.width)
+            .opacity(visible ? 1 : 0.35)
+            .overlay {
+                if !visible || isDragging {
+                    RoundedRectangle(
+                        cornerRadius: 8, style: .continuous)
+                        .stroke(
+                            isDragging
+                                ? Color.blue
+                                : Color.white.opacity(0.7),
+                            style: StrokeStyle(
+                                lineWidth: 1.5,
+                                dash: isDragging
+                                    ? [] : [4, 3]))
+                }
+            }
+            .scaleEffect(isDragging ? 1.05 : 1)
+            .shadow(color: .black.opacity(
+                        isDragging ? 0.4 : 0),
+                    radius: 6)
+            .contentShape(Rectangle())
             .position(
                 x: center.x + (isDragging
                     ? dragTranslation.width : 0),
@@ -2752,6 +2986,78 @@ private struct WidgetLayoutEditor: View {
                             dragTranslation = .zero
                         }
                     })
+    }
+
+    @ViewBuilder
+    private func partContent(_ part: MusicWidgetPart,
+                             width: CGFloat) -> some View {
+        switch part {
+        case .artwork:
+            if let previewArtwork {
+                Image(uiImage: previewArtwork)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: artworkSize,
+                           height: artworkSize)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: artworkCorner,
+                        style: .continuous))
+            } else {
+                RoundedRectangle(
+                    cornerRadius: artworkCorner,
+                    style: .continuous)
+                    .fill(Color.white.opacity(0.22))
+                    .frame(width: artworkSize,
+                           height: artworkSize)
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(
+                                size: artworkSize * 0.4))
+                    }
+            }
+        case .title:
+            Text(verbatim: previewState?.hasTrack == true
+                 ? previewState?.title ?? ""
+                 : L("曲名"))
+                .font(.system(size: titleSize,
+                              weight: .bold))
+                .lineLimit(2)
+                .frame(width: textWidth(width: width),
+                       alignment: .leading)
+        case .artist:
+            Text(verbatim: previewState?.hasTrack == true
+                 ? previewState?.artist ?? ""
+                 : L("アーティスト"))
+                .font(.system(size: artistSize))
+                .opacity(0.75)
+                .lineLimit(1)
+                .frame(width: textWidth(width: width),
+                       alignment: .leading)
+        case .previous:
+            controlIcon("backward.fill",
+                        size: controlSize * 0.8)
+        case .playPause:
+            controlIcon(
+                previewState?.isPlaying == true
+                    ? "pause.fill" : "play.fill",
+                size: controlSize)
+        case .next:
+            controlIcon("forward.fill",
+                        size: controlSize * 0.8)
+        case .progress:
+            previewProgress
+                .frame(width: max(0, width - 16),
+                       height: 24)
+        }
+    }
+
+    private func controlIcon(_ name: String,
+                             size: CGFloat) -> some View {
+        Image(systemName: name)
+            .font(.system(size: size))
+            // 見た目は実物通り、掴める範囲だけ広げる
+            .frame(width: max(size, 36),
+                   height: max(size, 36))
     }
 }
 
@@ -3209,14 +3515,56 @@ struct SettingsSheetView: View {
         config: Binding<MusicWidgetConfig>
     ) -> some View {
         Section(L("ウィジェット") + " \(slot)") {
-            Toggle(L("アートワーク"), isOn: config.showArtwork)
-            Toggle(L("曲名"), isOn: config.showTitle)
-            Toggle(L("アーティスト"), isOn: config.showArtist)
-            Toggle(L("操作ボタン"), isOn: config.showControls)
-            Toggle(L("ぼかし背景"),
-                   isOn: config.blurredBackground)
+            // 二列チェックマーク式で縦幅を抑える。
+            LazyVGrid(
+                columns: [GridItem(.flexible(), spacing: 18),
+                          GridItem(.flexible(), spacing: 18)],
+                alignment: .leading, spacing: 4
+            ) {
+                widgetCheck(L("アートワーク"),
+                            isOn: config.showArtwork)
+                widgetCheck(L("曲名"), isOn: config.showTitle)
+                widgetCheck(L("アーティスト"),
+                            isOn: config.showArtist)
+                widgetCheck(L("前の曲"),
+                            isOn: config.showPrevious)
+                widgetCheck(L("再生"),
+                            isOn: config.showPlayPause)
+                widgetCheck(L("次の曲"), isOn: config.showNext)
+                widgetCheck(L("進捗バー"),
+                            isOn: config.showProgress)
+                widgetCheck(L("ぼかし背景"),
+                            isOn: config.blurredBackground)
+            }
+            .padding(.vertical, 2)
+            WidgetBackgroundDimRow(config: config)
             WidgetLayoutEditor(config: config)
         }
+    }
+
+    private func widgetCheck(
+        _ title: String,
+        isOn: Binding<Bool>
+    ) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .foregroundStyle(YTColor.primaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(YTColor.blue)
+                    .opacity(isOn.wrappedValue ? 1 : 0.15)
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(
+            isOn.wrappedValue ? .isSelected : [])
     }
 
     private var otherPage: some View {

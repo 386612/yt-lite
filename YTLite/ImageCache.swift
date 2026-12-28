@@ -749,7 +749,7 @@ struct CachedImage: View {
 /// 静止画デコードのためアニメーションが止まるので、
 /// フレームを展開してUIImageViewで再生する。
 /// 負荷配慮：表示幅約220ptに合わせ長辺440pxで
-/// デコード、フレームは最大60枚へ間引き、画面外では
+/// デコード、フレームは最大120枚へ間引き、画面外では
 /// アニメーションを止め、取得は行が表示された時だけ
 /// （通信量節約時はタップするまで取得しない）。
 /// 形式が動画（mp4等）の場合は無音ループ再生に落とす
@@ -893,7 +893,7 @@ struct CommentAttachmentImageView: View {
     }()
 
     /// GIF／アニメーションWebPをフレーム展開する。
-    /// 60枚を超えるものは間引いて総再生時間を保つ
+    /// 120枚を超えるものは間引いて総再生時間を保つ
     private static func decodeAnimated(
         _ data: Data, maxPixelSize: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(
@@ -903,7 +903,7 @@ struct CommentAttachmentImageView: View {
             return ImageCache.decode(
                 data, maxPixelSize: maxPixelSize)
         }
-        let stride = max(1, (count + 59) / 60)
+        let stride = max(1, (count + 119) / 120)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
