@@ -270,7 +270,12 @@ enum TimedCommentFetcher {
                     // 適応型の深掘りをしない
                     session.addCrafted(crafted.comments)
                     craftedDone = true
+                    // 自作トークンは1ページで全件のため、
+                    // 人気順・新着順の継続トークンも消して
+                    // 続き取得（適応型の深掘り）を止める
                     nextTimed = nil
+                    nextTop = nil
+                    nextNewest = nil
                 } else {
                     // 形状不一致。以後セッション内は
                     // 再試行せず適応型へ落とす

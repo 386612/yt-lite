@@ -20,6 +20,24 @@ struct WatchedProgressBar: View {
     }
 }
 
+/// メンバー限定バッジ（サムネイル左上、公式同様の緑）。
+/// 大カード以外（横型カード・棚・履歴等）でも同じ見た目で重ねる
+struct MembersOnlyBadge: View {
+    var padding: CGFloat = 6
+
+    var body: some View {
+        Text(verbatim: L("メンバー限定"))
+            .font(.caption2.bold())
+            .foregroundColor(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.green)
+            .cornerRadius(4)
+            .padding(padding)
+            .allowsHitTesting(false)
+    }
+}
+
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
@@ -138,14 +156,7 @@ struct VideoCardView: View {
         }
         .overlay(alignment: .topLeading) {
             if video.isMembersOnly {
-                Text(verbatim: L("メンバー限定"))
-                    .font(.caption2.bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green)
-                    .cornerRadius(4)
-                    .padding(6)
+                MembersOnlyBadge()
             }
         }
         .overlay(alignment: .bottom) {
@@ -177,8 +188,11 @@ struct VideoCardView: View {
                     onChannelTap?(resolvedChannelID)
                 }
             } label: {
-                AvatarView(
-                    url: avatarURL,
+                // コラボ動画は公式同様に重なったアイコン
+                AvatarStackView(
+                    urls: (video.collaborators ?? [])
+                        .compactMap(\.avatarURL),
+                    fallbackURL: avatarURL,
                     size: compact ? 28 : 36,
                     initial: video.channelTitle,
                     isLive: video.isLive,
@@ -319,6 +333,11 @@ struct VideoRowView: View {
                         .background(Color.black.opacity(0.8))
                         .cornerRadius(4)
                         .padding(4)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if video.isMembersOnly {
+                    MembersOnlyBadge(padding: 4)
                 }
             }
             .overlay(alignment: .bottom) {

@@ -397,6 +397,11 @@ struct ChannelView: View {
                                 }
                                 .clipped()
                                 .cornerRadius(8)
+                                .overlay(alignment: .topLeading) {
+                                    if short.isMembersOnly {
+                                        MembersOnlyBadge(padding: 4)
+                                    }
+                                }
                             if let views = Format.normalizeViewCountText(short.viewCountText) {
                                 Text(views)
                                     .font(.caption2.bold())
@@ -517,6 +522,11 @@ struct ChannelView: View {
                 }
             }
             .frame(width: 240, height: 135)
+            .overlay(alignment: .topLeading) {
+                if video.isMembersOnly {
+                    MembersOnlyBadge(padding: 5)
+                }
+            }
             .clipped()
             .cornerRadius(10)
             Text(video.title)
@@ -558,6 +568,11 @@ struct ChannelView: View {
             }
         }
         .frame(width: 110, height: 196)
+        .overlay(alignment: .topLeading) {
+            if short.isMembersOnly {
+                MembersOnlyBadge(padding: 4)
+            }
+        }
         .clipped()
         .cornerRadius(10)
         .contentShape(Rectangle())

@@ -1005,6 +1005,27 @@ struct InnerTubeData {
             .map { "\(String($0.key.prefix(80)))×\($0.value)" }
             .joined(separator: ",")
         }
+        // 添付配下のキー構成（深さ5まで）。所在は
+        // imageAttachmentViewModelと確定したが配下の
+        // URL・寸法キーは未確定のため、表示実装後も
+        // 実機で確認できるまで残す（キー名のみ）
+        var attachTree = ""
+        var surfaceCount = 0
+        ITParse.walk(json) { d in
+            if d["commentSurfaceEntityPayload"] != nil {
+                surfaceCount += 1
+            }
+            if attachTree.isEmpty,
+               let node = ITParse.dict(
+                   d["imageAttachmentViewModel"]) {
+                var paths: [String] = []
+                collectKeyPaths(
+                    node, path: "imageAttachmentViewModel",
+                    depth: 0, maxDepth: 5, into: &paths)
+                attachTree = paths.prefix(40)
+                    .joined(separator: ",")
+            }
+        }
         recordDiagLine(
             key: Diag.data, label: "comments:gif(\(source))",
             line: "comments:gif(\(source)): nodes=\(nodes.count)"
@@ -1012,6 +1033,9 @@ struct InnerTubeData {
                 + " attach=[\(summary(attach, cap: 12))]"
                 + " gifURL=[\(summary(gifURLs, cap: 8))]"
                 + " unknown=[\(summary(unknown, cap: 16))]"
+                + " surfaces=\(surfaceCount)"
+                + (attachTree.isEmpty
+                   ? "" : " attachKeys=[\(attachTree)]")
                 + (emptyTree.isEmpty
                    ? "" : " emptyKeys=[\(emptyTree)]"))
     }
@@ -1075,18 +1099,21 @@ struct InnerTubeData {
     /// 空本文コメントのキー構成（パス一覧、深さ3まで）
     private static func collectKeyPaths(
         _ node: [String: Any], path: String, depth: Int,
+        maxDepth: Int = 3,
         into paths: inout [String]) {
-        guard depth <= 3, paths.count < 60 else { return }
+        guard depth <= maxDepth, paths.count < 60 else { return }
         for key in node.keys.sorted() {
             let childPath = path + "." + key
             paths.append(childPath)
             if let d = node[key] as? [String: Any] {
                 collectKeyPaths(d, path: childPath,
-                                depth: depth + 1, into: &paths)
+                                depth: depth + 1,
+                                maxDepth: maxDepth, into: &paths)
             } else if let a = node[key] as? [Any],
                       let d = a.first as? [String: Any] {
                 collectKeyPaths(d, path: childPath + "[]",
-                                depth: depth + 1, into: &paths)
+                                depth: depth + 1,
+                                maxDepth: maxDepth, into: &paths)
             }
         }
     }
@@ -2763,6 +2790,19 @@ enum ITParse {
                 if string(d["style"]) == "UPCOMING" {
                     upcoming = true
                 }
+                // バッジ種別での判定。文言がアクセシビリティ
+                // ラベルにしか無い形や言語が違う応答でも拾える。
+                // 旧形式metadataBadgeRenderer.styleは
+                // BADGE_STYLE_TYPE_MEMBERS_ONLY、新形式
+                // badgeViewModel.badgeStyleはBADGE_MEMBERS_ONLY。
+                // メンバー先行（MEMBERS_FIRST）は限定ではない
+                // ため含めない
+                if !membersOnly,
+                   let badgeStyle = string(d["style"])
+                       ?? string(d["badgeStyle"]),
+                   badgeStyle.contains("MEMBERS_ONLY") {
+                    membersOnly = true
+                }
                 for key in d.keys.sorted()
                 where !metaScanSkipKeys.contains(key) {
                     let value = d[key]
@@ -2792,6 +2832,124 @@ enum ITParse {
         }
         scan(node)
         return (membersOnly, upcoming, scheduled)
+    }
+
+
+    /// コラボ動画かどうか（avatarStack形状の有無）。
+    /// 通常カードでは余分な走査をしないための入口判定
+    static func hasAvatarStack(in node: Any?) -> Bool {
+        findValue(in: node, key: "avatarStack") != nil
+            || findValue(in: node,
+                         key: "avatarStackViewModel") != nil
+    }
+
+    /// コラボレーター一覧。動画ページのvideoOwnerRendererも
+    /// カードのlockupMetadataViewModel.imageも、通常の
+    /// title/thumbnailの代わりにattributedTitle＋avatarStack＋
+    /// コラボレーター一覧ダイアログ（showDialogCommand）を
+    /// 持つ。一覧（名前・チャンネルID・登録者数・アイコン）は
+    /// ダイアログ内listItemsに同梱され追加通信は要らない。
+    /// ダイアログが読めない形ではavatarStackの画像だけ拾う
+    /// （ID・名前は空、先頭アイコン表示用）
+    static func collaborators(in host: Any?) -> [ChannelItem] {
+        var result: [ChannelItem] = []
+        walkUntil(host) { d in
+            guard let items = d["listItems"] as? [Any],
+                  !items.isEmpty else { return false }
+            var parsed: [ChannelItem] = []
+            for raw in items {
+                guard let item = dict(raw) else { continue }
+                let vm = dict(item["listItemViewModel"]) ?? item
+                let id = channelID(in: vm) ?? ""
+                let avatar = imageURL(
+                    findValue(in: vm["leadingAccessory"],
+                              key: "image"),
+                    maxWidth: 176)
+                    ?? imageURL(vm["leadingAccessory"],
+                                maxWidth: 176)
+                guard !id.isEmpty || avatar != nil else {
+                    continue
+                }
+                // subtitleは「@handle • 登録者数」形式。
+                // bidi分離文字が混ざることがあるので落とす
+                let subtitle = (text(vm["subtitle"]) ?? "")
+                    .filter {
+                        !$0.unicodeScalars.contains {
+                            (0x2066...0x2069)
+                                .contains($0.value)
+                        }
+                    }
+                let parts = subtitle
+                    .components(separatedBy: "•")
+                    .map {
+                        $0.trimmingCharacters(in: .whitespaces)
+                    }
+                    .filter { !$0.isEmpty }
+                parsed.append(ChannelItem(
+                    id: id,
+                    title: text(vm["title"])
+                        ?? text(vm["headline"]) ?? "",
+                    descriptionText: "",
+                    avatarURL: avatar,
+                    subscriberText: parts.first {
+                        $0.contains("登録者")
+                            || $0.lowercased()
+                                .contains("subscriber")
+                    },
+                    customURL: parts.first {
+                        $0.hasPrefix("@")
+                    }))
+            }
+            if parsed.count >= 2 {
+                result = parsed
+                return true
+            }
+            return false
+        }
+        if !result.isEmpty { return Array(result.prefix(5)) }
+        // ダイアログが無い形: avatarStack配下の画像を
+        // 配列順に拾う（辞書の走査順では並びが崩れるため
+        // 順序付き再帰で辿り、ダイアログ側は辿らない）
+        var urls: [URL] = []
+        func collect(_ node: Any?) {
+            guard urls.count < 5 else { return }
+            if let d = dict(node) {
+                if d["sources"] != nil
+                    || d["thumbnails"] != nil {
+                    if let url = imageURL(d, maxWidth: 176),
+                       !urls.contains(url) {
+                        urls.append(url)
+                    }
+                    return
+                }
+                let priority = ["avatars", "avatarStack",
+                                "avatarStackViewModel",
+                                "image", "avatarViewModel"]
+                let skip: Set<String> = [
+                    "rendererContext", "navigationEndpoint",
+                    "showDialogCommand", "commandContext",
+                    "onTap",
+                ]
+                for key in priority {
+                    if let value = d[key] { collect(value) }
+                }
+                for (key, value) in d
+                where !priority.contains(key)
+                    && !skip.contains(key) {
+                    collect(value)
+                }
+            } else if let a = node as? [Any] {
+                for value in a { collect(value) }
+            }
+        }
+        collect(findValue(in: host, key: "avatarStack")
+                ?? findValue(in: host,
+                             key: "avatarStackViewModel"))
+        guard urls.count >= 2 else { return [] }
+        return urls.map {
+            ChannelItem(id: "", title: "",
+                        descriptionText: "", avatarURL: $0)
+        }
     }
 
     private static func parseVideoRenderer(_ r: JDict) -> VideoItem? {
@@ -2839,13 +2997,24 @@ enum ITParse {
         if let viewText, viewText.contains("視聴中") { isLive = true }
 
         let flags = videoFlags(in: r)
+        // コラボ動画はchannelThumbnailがavatarStack形状で
+        // 通常のアバター・IDが取れない。一覧から先頭を
+        // 主チャンネルにし、全員分を重なり表示用に持つ
+        let collabs = hasAvatarStack(in: r)
+            ? collaborators(in: r) : []
         return VideoItem(
             id: videoID,
             title: title,
-            channelID: channelID,
-            channelTitle: channelTitle,
+            channelID: collabs.first.flatMap { $0.id.isEmpty ? nil : $0.id }
+                ?? channelID,
+            channelTitle: channelTitle.isEmpty
+                ? (collabs.first?.title ?? "")
+                : channelTitle,
             thumbnailURL: imageURL(r["thumbnail"]),
-            channelAvatarURL: imageURL(avatarNode, maxWidth: 176),
+            channelAvatarURL: imageURL(avatarNode, maxWidth: 176)
+                ?? collabs.first?.avatarURL,
+            collaborators: collabs.count >= 2
+                ? collabs : nil,
             publishedText: text(r["publishedTimeText"])
                 ?? text(r["publishedTime"]) ?? text(r["relativeDateText"]),
             viewCountText: viewText,
@@ -3062,18 +3231,28 @@ enum ITParse {
         }
         if let viewText, viewText.contains("視聴中") { isLive = true }
 
-        // チャンネルアバターとID
+        // チャンネルアバターとID。コラボ動画は
+        // image.avatarStackViewModel形状で、全体走査の
+        // channelIDは誰を拾うか不定なため一覧の先頭を使う
         let avatarNode = findValue(in: metadata?["image"], key: "image")
-        let channelID = channelID(in: metadata) ?? ""
+        let collabs = hasAvatarStack(in: metadata?["image"])
+            ? collaborators(in: metadata?["image"]) : []
+        let channelID = collabs.first.flatMap { $0.id.isEmpty ? nil : $0.id }
+            ?? channelID(in: metadata) ?? ""
 
         let flags = videoFlags(in: r)
         return VideoItem(
             id: videoID,
             title: title,
             channelID: channelID,
-            channelTitle: channelTitle,
+            channelTitle: channelTitle.isEmpty
+                ? (collabs.first?.title ?? "")
+                : channelTitle,
             thumbnailURL: imageURL(thumbnailNode),
-            channelAvatarURL: imageURL(avatarNode, maxWidth: 176),
+            channelAvatarURL: collabs.first?.avatarURL
+                ?? imageURL(avatarNode, maxWidth: 176),
+            collaborators: collabs.count >= 2
+                ? collabs : nil,
             publishedText: publishedText,
             viewCountText: viewText,
             durationSeconds: parseDurationText(durationText),
@@ -3182,6 +3361,17 @@ enum ITParse {
         let primary = dict(found["videoPrimaryInfoRenderer"])
         let secondary = dict(found["videoSecondaryInfoRenderer"])
         let owner = dict(findValue(in: secondary, key: "videoOwnerRenderer"))
+        // コラボ動画のownerはtitle/thumbnailを持たず
+        // attributedTitle（「○○ と他N件」）＋avatarStack＋
+        // 一覧ダイアログだけ。先頭を主チャンネルにする
+        let ownerCollabs = hasAvatarStack(in: owner)
+            ? collaborators(in: owner) : []
+        let ownerTitle = text(owner?["title"])
+            ?? text(owner?["attributedTitle"])
+            ?? ownerCollabs.first?.title ?? ""
+        let ownerID = ownerCollabs.first
+            .flatMap { $0.id.isEmpty ? nil : $0.id }
+            ?? channelID(in: owner) ?? ""
 
         var video: VideoItem?
         if let primary {
@@ -3206,27 +3396,34 @@ enum ITParse {
             video = VideoItem(
                 id: videoID,
                 title: text(primary["title"]) ?? "",
-                channelID: channelID(in: owner) ?? "",
-                channelTitle: text(owner?["title"]) ?? "",
-                channelAvatarURL: imageURL(owner?["thumbnail"], maxWidth: 176),
+                channelID: ownerID,
+                channelTitle: ownerTitle,
+                channelAvatarURL: imageURL(owner?["thumbnail"], maxWidth: 176)
+                    ?? ownerCollabs.first?.avatarURL,
+                collaborators: ownerCollabs.count >= 2
+                    ? ownerCollabs : nil,
                 publishedText: text(primary["dateText"]) ?? text(primary["relativeDateText"]),
                 viewCountText: viewText,
                 likeCountText: likeCountText(in: primary),
                 descriptionText: description,
                 descriptionMentions: mentions.isEmpty
-                    ? nil : mentions
+                    ? nil : mentions,
+                isMembersOnly: videoFlags(in: primary)
+                    .isMembersOnly
             )
         }
 
         var channel: ChannelItem?
         if let owner {
             channel = ChannelItem(
-                id: channelID(in: owner) ?? "",
-                title: text(owner["title"]) ?? "",
+                id: ownerID,
+                title: ownerTitle,
                 descriptionText: "",
-                avatarURL: imageURL(owner["thumbnail"], maxWidth: 352),
+                avatarURL: imageURL(owner["thumbnail"], maxWidth: 352)
+                    ?? ownerCollabs.first?.avatarURL,
                 bannerURL: nil,
                 subscriberText: text(owner["subscriberCountText"])
+                    ?? ownerCollabs.first?.subscriberText
             )
         }
 
@@ -3241,14 +3438,25 @@ enum ITParse {
                                           key: "videoSubtitleViewModel"))
             let header = dict(found["channelBarHeaderViewModel"])
             let avatarNode = findValue(in: header?["avatar"], key: "image")
+            let headerCollabs = hasAvatarStack(in: header)
+                ? collaborators(in: header) : []
+            let headerID = headerCollabs.first
+                .flatMap { $0.id.isEmpty ? nil : $0.id }
+                ?? channelID(in: header) ?? ""
+            let headerTitle = text(header?["title"])
+                ?? text(header?["attributedTitle"])
+                ?? headerCollabs.first?.title ?? ""
             let factoid = dict(found["factoidIfIndifferent"])
             let likeText = text(dict(dict(factoid?["factoidRenderer"])?["value"]))
             video = VideoItem(
                 id: videoID,
                 title: text(metadata["title"]) ?? "",
-                channelID: channelID(in: header) ?? "",
-                channelTitle: text(header?["title"]) ?? "",
-                channelAvatarURL: smallAvatarURL(imageURL(avatarNode)),
+                channelID: headerID,
+                channelTitle: headerTitle,
+                channelAvatarURL: smallAvatarURL(imageURL(avatarNode))
+                    ?? headerCollabs.first?.avatarURL,
+                collaborators: headerCollabs.count >= 2
+                    ? headerCollabs : nil,
                 publishedText: text(subtitle?["date"]),
                 viewCountText: text(subtitle?["viewCount"]),
                 likeCountText: likeText,
@@ -3258,14 +3466,17 @@ enum ITParse {
                     let mentions = descriptionMentions(
                         in: found["attributedDescriptionBodyText"])
                     return mentions.isEmpty ? nil : mentions
-                }()
+                }(),
+                isMembersOnly: videoFlags(in: metadata)
+                    .isMembersOnly
             )
             if channel == nil, let header {
                 channel = ChannelItem(
-                    id: channelID(in: header) ?? "",
-                    title: text(header["title"]) ?? "",
+                    id: headerID,
+                    title: headerTitle,
                     descriptionText: "",
-                    avatarURL: smallAvatarURL(imageURL(avatarNode)),
+                    avatarURL: smallAvatarURL(imageURL(avatarNode))
+                        ?? headerCollabs.first?.avatarURL,
                     bannerURL: nil,
                     subscriberText: text(header["subtitle"]).map {
                         Lf("チャンネル登録者数 %@人", "\($0)")
@@ -3686,7 +3897,8 @@ enum ITParse {
         // 解析は登録後に行う（以前は最大5回全体走査）
         var threads: [JDict] = []
         var singles: [JDict] = []
-        var payloads: [JDict] = []
+        var payloads: [(payload: JDict, entityKey: String?)] = []
+        var surfaces: [JDict] = []
         var heartStates: [String: Bool] = [:]
         walk(json) { d in
             registerEmojiImageIfPresent(in: d)
@@ -3697,7 +3909,12 @@ enum ITParse {
                 singles.append(renderer)
             }
             if let payload = dict(d["commentEntityPayload"]) {
-                payloads.append(payload)
+                payloads.append(
+                    (payload, string(d["entityKey"])))
+            }
+            if let surface = dict(
+                d["commentSurfaceEntityPayload"]) {
+                surfaces.append(surface)
             }
             if let state = dict(
                 d["engagementToolbarStateEntityPayload"]),
@@ -3754,11 +3971,16 @@ enum ITParse {
                                 repliesToken(in: thread),
                                 isPinned))
         }
-        for payload in payloads {
+        for entry in payloads {
             guard let comment = parseCommentEntity(
-                      payload, heartStates: heartStates),
+                      entry.payload,
+                      heartStates: heartStates),
                   !seen.contains(comment.id) else { continue }
             var item = comment
+            applySurfaceAttachment(
+                to: &item, payload: entry.payload,
+                entityKey: entry.entityKey,
+                surfaces: surfaces)
             let index = result.count
             if index < threadInfos.count {
                 if let replyText = threadInfos[index].text {
@@ -3851,6 +4073,8 @@ enum ITParse {
     static func timedComments(in json: JDict)
         -> (comments: [CommentItem], markersPresent: Bool) {
         var payloads: [String: JDict] = [:]
+        var payloadEntityKeys: [String: String] = [:]
+        var surfaces: [JDict] = []
         var heartStates: [String: Bool] = [:]
         var markers: [(seconds: Double, id: String)] = []
         var markersPresent = false
@@ -3861,6 +4085,13 @@ enum ITParse {
                    dict(payload["properties"])?["commentId"]),
                payloads[id] == nil {
                 payloads[id] = payload
+                if let entityKey = string(d["entityKey"]) {
+                    payloadEntityKeys[id] = entityKey
+                }
+            }
+            if let surface = dict(
+                d["commentSurfaceEntityPayload"]) {
+                surfaces.append(surface)
             }
             if let state = dict(
                 d["engagementToolbarStateEntityPayload"]),
@@ -3905,10 +4136,131 @@ enum ITParse {
                   var comment = parseCommentEntity(
                       payload, heartStates: heartStates)
             else { continue }
+            applySurfaceAttachment(
+                to: &comment, payload: payload,
+                entityKey: payloadEntityKeys[marker.id],
+                surfaces: surfaces)
             comment.timedSeconds = marker.seconds
             result.append(comment)
         }
         return (result, markersPresent)
+    }
+
+    /// GIF／画像添付のURLと縦横比。所在は
+    /// imageAttachmentViewModel.commentImageAttachmentViewModel
+    /// （実機診断2026-12-28、MWEBで3件確認。gifURLは
+    /// 空だったためURLに.gifやtenor/giphyは含まれない）。
+    /// 配下のキー形式は未確定なので、添付サブツリー内の
+    /// http(s) URL候補（url系キー＋width/height）を
+    /// 防御的に集め、表示寸法（幅約200pt）に見合う
+    /// 候補を選ぶ。アバター等、添付外のURLは拾わない
+    private static func commentAttachment(
+        in node: Any?) -> (url: URL, aspectRatio: Double?)? {
+        guard let subtree = dict(findValue(
+            in: node, key: "imageAttachmentViewModel"))
+            ?? dict(findValue(
+                in: node,
+                key: "commentImageAttachmentViewModel"))
+        else { return nil }
+        func number(_ value: Any?) -> Double? {
+            (value as? NSNumber)?.doubleValue
+                ?? Double(string(value) ?? "")
+        }
+        var candidates: [(url: URL, width: Double,
+                          height: Double)] = []
+        var seen = Set<String>()
+        var aspectRatio: Double?
+        walk(subtree) { d in
+            if aspectRatio == nil,
+               let ratio = number(d["aspectRatio"]),
+               ratio > 0.2, ratio < 5 {
+                aspectRatio = ratio
+            }
+            for key in ["url", "imageUrl", "imageURL",
+                        "uri", "src"] {
+                guard let text = string(d[key]),
+                      text.hasPrefix("http"),
+                      seen.insert(text).inserted,
+                      let url = URL(string: text)
+                else { continue }
+                candidates.append((
+                    url,
+                    number(d["width"]) ?? 0,
+                    number(d["height"]) ?? 0))
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+        // 幅200pt表示×Retinaで足りる最小候補を優先し、
+        // 無ければ最大候補。寸法不明（0）は最後の手段
+        let sized = candidates.filter { $0.width > 0 }
+        let chosen = sized
+            .filter { $0.width >= 400 }
+            .min { $0.width < $1.width }
+            ?? sized.max { $0.width < $1.width }
+            ?? candidates[0]
+        if aspectRatio == nil, chosen.width > 0,
+           chosen.height > 0 {
+            aspectRatio = chosen.width / chosen.height
+        }
+        return (chosen.url, aspectRatio)
+    }
+
+    /// WEB／Android新形式では添付がコメント本体ではなく
+    /// commentSurfaceEntityPayload側に入る形があり得る
+    /// ため、キー・コメントIDの一致で対応付ける。
+    /// 一致が取れない場合は付けない（別コメントのGIFを
+    /// 誤って出すより出さない方がよい）
+    private static func applySurfaceAttachment(
+        to item: inout CommentItem, payload: JDict?,
+        entityKey: String?, surfaces: [JDict]) {
+        guard item.attachmentURL == nil,
+              !surfaces.isEmpty else { return }
+        var keys: Set<String> = [item.id]
+        if let entityKey { keys.insert(entityKey) }
+        if let payload {
+            if let key = string(payload["key"]) {
+                keys.insert(key)
+            }
+            // properties内のキー系文字列（toolbarStateKey等）。
+            // 本文等の文章を誤ってキーにしないよう
+            // 空白なし・8文字以上だけを候補にする
+            if let properties = dict(payload["properties"]) {
+                for value in properties.values {
+                    if let text = value as? String,
+                       text.count >= 8,
+                       !text.contains(" ") {
+                        keys.insert(text)
+                    }
+                }
+            }
+        }
+        for surface in surfaces {
+            guard let attachment =
+                commentAttachment(in: surface)
+            else { continue }
+            var surfaceKeys = Set<String>()
+            func collect(_ node: Any?) {
+                if let d = dict(node) {
+                    for (key, value) in d
+                    where key != "imageAttachmentViewModel" {
+                        collect(value)
+                    }
+                } else if let a = node as? [Any] {
+                    for value in a { collect(value) }
+                } else if let text = node as? String,
+                          text.count >= 8,
+                          !text.contains(" ") {
+                    surfaceKeys.insert(text)
+                }
+            }
+            collect(surface)
+            if !keys.isDisjoint(with: surfaceKeys) {
+                item.attachmentURL = attachment.url
+                item.attachmentAspectRatio =
+                    attachment.aspectRatio
+                return
+            }
+        }
     }
 
     private static func parseCommentRenderer(_ r: JDict) -> CommentItem? {
@@ -3918,6 +4270,7 @@ enum ITParse {
         let published = commentPublished(
             text(r["publishedTimeText"]))
         let heart = creatorHeart(in: r)
+        let attachment = commentAttachment(in: r)
         return CommentItem(
             id: id,
             authorName: text(r["authorText"]) ?? "",
@@ -3944,7 +4297,9 @@ enum ITParse {
                                 key: "pinnedCommentBadge") != nil,
             isEdited: published.isEdited,
             isCreatorHearted: heart.hearted,
-            creatorHeartAvatarURL: heart.avatarURL
+            creatorHeartAvatarURL: heart.avatarURL,
+            attachmentURL: attachment?.url,
+            attachmentAspectRatio: attachment?.aspectRatio
         )
     }
 
@@ -3982,6 +4337,7 @@ enum ITParse {
             toolbar?["creatorThumbnailUrl"])
             .flatMap { URL(string: $0) }
             ?? imageURL(toolbar?["creatorThumbnail"])
+        let attachment = commentAttachment(in: payload)
         return CommentItem(
             id: id,
             authorName: string(author?["displayName"]) ?? "",
@@ -3997,7 +4353,9 @@ enum ITParse {
             isCreator: author?["isCreator"] as? Bool ?? false,
             isEdited: published.isEdited,
             isCreatorHearted: hearted,
-            creatorHeartAvatarURL: heartAvatarURL
+            creatorHeartAvatarURL: heartAvatarURL,
+            attachmentURL: attachment?.url,
+            attachmentAspectRatio: attachment?.aspectRatio
         )
     }
 
@@ -5915,6 +6273,40 @@ extension ITParse {
         }
     }
 
+    /// ショート形式用。タイトル文言（overlayMetadata等）を
+    /// 走査すると「メンバー限定」を含む題名で誤判定するため、
+    /// バッジ種別とバッジ配下の文言だけを見る
+    private static func shortsMembersOnly(in r: JDict) -> Bool {
+        var found = false
+        walk(r) { d in
+            guard !found else { return }
+            if let badgeStyle = string(d["style"])
+                ?? string(d["badgeStyle"]),
+               badgeStyle.contains("MEMBERS_ONLY") {
+                found = true
+                return
+            }
+            for key in ["badges", "badge", "thumbnailBadges"] {
+                guard d[key] != nil else { continue }
+                walk(d[key]) { badge in
+                    guard !found else { return }
+                    for value in badge.values {
+                        guard let t = string(value) else {
+                            continue
+                        }
+                        let lower = t.lowercased()
+                        if t.contains("メンバー限定")
+                            || lower.contains("members only")
+                            || lower.contains("members-only") {
+                            found = true
+                        }
+                    }
+                }
+            }
+        }
+        return found
+    }
+
     private static func parseReelItem(_ r: JDict) -> VideoItem? {
         guard let videoID = string(r["videoId"]), !videoID.isEmpty else { return nil }
         return VideoItem(
@@ -5924,7 +6316,8 @@ extension ITParse {
             channelTitle: "",
             thumbnailURL: shortsThumbnailURL(videoID: videoID),
             viewCountText: text(r["viewCountText"]),
-            isShort: true
+            isShort: true,
+            isMembersOnly: shortsMembersOnly(in: r)
         )
     }
 
@@ -5951,7 +6344,8 @@ extension ITParse {
             channelTitle: "",
             thumbnailURL: shortsThumbnailURL(videoID: videoID),
             viewCountText: viewText,
-            isShort: true
+            isShort: true,
+            isMembersOnly: shortsMembersOnly(in: r)
         )
     }
 

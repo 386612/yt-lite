@@ -11,6 +11,8 @@ final class DownloadManager: ObservableObject {
         var title: String
         var channelTitle: String
         var thumbnailURL: URL?
+        // 旧記録に無いためOptional（無い分はバッジなし）
+        var isMembersOnly: Bool?
         var fileName: String
         var savedAt: Date
     }
@@ -401,6 +403,7 @@ final class DownloadManager: ObservableObject {
         items.insert(Item(id: video.id, title: video.title,
                           channelTitle: video.channelTitle,
                           thumbnailURL: video.thumbnailURL,
+                          isMembersOnly: video.isMembersOnly,
                           fileName: fileName, savedAt: Date()), at: 0)
         persist()
     }

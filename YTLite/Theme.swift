@@ -824,6 +824,43 @@ struct AvatarView: View {
     }
 }
 
+/// コラボ動画の重なったアイコン（公式同様、左から
+/// 少しずつずらして重ねる）。1件以下なら通常表示
+struct AvatarStackView: View {
+    let urls: [URL]
+    /// 1件以下の時に使う通常アバター（解決済みURL等）
+    var fallbackURL: URL? = nil
+    var size: CGFloat = 36
+    var initial: String? = nil
+    var isLive: Bool = false
+    var channelID: String = ""
+
+    var body: some View {
+        if urls.count <= 1 {
+            AvatarView(url: urls.first ?? fallbackURL,
+                       size: size,
+                       initial: initial, isLive: isLive,
+                       channelID: channelID)
+        } else {
+            HStack(spacing: -size * 0.38) {
+                ForEach(Array(urls.prefix(5).enumerated()),
+                        id: \.offset) { index, url in
+                    AvatarView(url: url, size: size,
+                               isLive: isLive && index == 0,
+                               channelID: index == 0
+                                   ? channelID : "")
+                        .overlay {
+                            Circle().stroke(
+                                YTColor.background,
+                                lineWidth: 2)
+                        }
+                        .zIndex(Double(urls.count - index))
+                }
+            }
+        }
+    }
+}
+
 /// 赤縁＋「ライブ」バッジ。購読は1アバター1つまで。
 /// isLiveが確定している分・channelIDが無い分は購読しない
 /// （ライブ状態が変わるたびに全アバターの重ね表示が

@@ -778,10 +778,14 @@ struct VideoView: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    AvatarView(url: channel?.avatarURL ?? current.channelAvatarURL,
-                               size: 36,
-                               isLive: current.isLive,
-                               channelID: current.channelID)
+                    AvatarStackView(
+                        urls: (current.collaborators ?? [])
+                            .compactMap(\.avatarURL),
+                        fallbackURL: channel?.avatarURL
+                            ?? current.channelAvatarURL,
+                        size: 36,
+                        isLive: current.isLive,
+                        channelID: current.channelID)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(current.channelTitle)
                             .font(.subheadline.bold())
@@ -1500,9 +1504,14 @@ struct VideoView: View {
             var merged = fetched
             if merged.thumbnailURL == nil { merged.thumbnailURL = video.thumbnailURL }
             if merged.channelAvatarURL == nil { merged.channelAvatarURL = video.channelAvatarURL }
+            if merged.collaborators == nil { merged.collaborators = video.collaborators }
             if merged.channelID.isEmpty { merged.channelID = video.channelID }
             if merged.channelTitle.isEmpty { merged.channelTitle = video.channelTitle }
             if merged.title.isEmpty { merged.title = video.title }
+            // watch応答で拾えない形でも入口カード側の判定を落とさない
+            merged.isMembersOnly = merged.isMembersOnly
+                || video.isMembersOnly
+                || detail?.isMembersOnly == true
             // watch応答のVideoItemはisLive未設定（常にfalse）のため、
             // フィード側の判定と、リプレイでないチャットトークンの
             // 有無で引き継ぐ。これが無いとdetail差し替え後に
@@ -3311,7 +3320,11 @@ struct CommentRowView: View {
                         }
                     }
                 }
-                if preview {
+                // GIFのみ（本文が空）のコメントでは
+                // 空の本文行を出さず添付だけ表示する
+                if preview,
+                   !comment.text.isEmpty
+                    || comment.attachmentURL == nil {
                     // プレビューはタップでシートを開くため
                     // 選択無効にしてタップを透過させる
                     SelectableEmojiTextView(
@@ -3324,11 +3337,23 @@ struct CommentRowView: View {
                         segments: [],
                         text: displayText,
                         linkify: true, onSeek: onSeek)
-                } else {
+                } else if !comment.text.isEmpty
+                            || comment.attachmentURL == nil {
                     SelectableEmojiTextView(
                         segments: comment.segments,
                         text: comment.text,
                         linkify: true, onSeek: onSeek)
+                }
+                if let attachmentURL = comment.attachmentURL {
+                    CommentAttachmentImageView(
+                        url: attachmentURL,
+                        aspectRatio:
+                            comment.attachmentAspectRatio,
+                        maxWidth: preview ? 140 : 220)
+                        // プレビューはタップでシートを
+                        // 開くため添付側で吸わない
+                        .allowsHitTesting(!preview)
+                        .padding(.top, 4)
                 }
                 if !preview {
                     HStack(spacing: 18) {

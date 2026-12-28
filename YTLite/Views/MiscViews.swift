@@ -1665,6 +1665,11 @@ struct DownloadsView: View {
                         HStack(spacing: 12) {
                             CachedImage(url: item.thumbnailURL, maxPixelSize: 360)
                                 .frame(width: 120, height: 68)
+                                .overlay(alignment: .topLeading) {
+                                    if item.isMembersOnly == true {
+                                        MembersOnlyBadge(padding: 4)
+                                    }
+                                }
                                 .clipped()
                                 .cornerRadius(8)
                             VStack(alignment: .leading, spacing: 3) {
@@ -1684,7 +1689,9 @@ struct DownloadsView: View {
                             let video = VideoItem(
                                 id: item.id, title: item.title,
                                 channelID: "", channelTitle: item.channelTitle,
-                                thumbnailURL: item.thumbnailURL)
+                                thumbnailURL: item.thumbnailURL,
+                                isMembersOnly:
+                                    item.isMembersOnly == true)
                             session.openLocal(video: video,
                                               fileURL: downloads.fileURL(for: item))
                         }
@@ -2198,6 +2205,11 @@ struct MyPageView: View {
                                         CachedImage(url: video.thumbnailURL, maxPixelSize: 480)
                                     }
                                     .frame(width: 160, height: 90)
+                                    .overlay(alignment: .topLeading) {
+                                        if video.isMembersOnly {
+                                            MembersOnlyBadge(padding: 4)
+                                        }
+                                    }
                                     .clipped()
                                     .cornerRadius(8)
                                     .overlay(alignment: .bottom) {

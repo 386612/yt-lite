@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import ImageIO
+import AVFoundation
 
 /// MusicアートワークURLの寸法指定書き換え。
 /// 表示（MusicView）・Now Playing・オフライン保存
@@ -744,6 +745,296 @@ struct CachedImage: View {
     }
 }
 
+/// コメント添付（GIF／画像）の表示。CachedImageは
+/// 静止画デコードのためアニメーションが止まるので、
+/// フレームを展開してUIImageViewで再生する。
+/// 負荷配慮：表示幅約220ptに合わせ長辺440pxで
+/// デコード、フレームは最大60枚へ間引き、画面外では
+/// アニメーションを止め、取得は行が表示された時だけ
+/// （通信量節約時はタップするまで取得しない）。
+/// 形式が動画（mp4等）の場合は無音ループ再生に落とす
+struct CommentAttachmentImageView: View {
+    let url: URL
+    var aspectRatio: Double? = nil
+    var maxWidth: CGFloat = 220
+    @State private var image: UIImage?
+    @State private var isVideo = false
+    @State private var failed = false
+    @State private var visible = false
+    @State private var userRequested = false
+    @State private var retryToken = 0
+
+    /// 220×260ptの枠に収まる表示寸法。縦横比が
+    /// 分からない時は4:3で枠を確保し、跳びを防ぐ
+    private var displaySize: CGSize {
+        let ratio = min(max(aspectRatio ?? 4.0 / 3.0, 0.4), 3.0)
+        var width = maxWidth
+        var height = width / ratio
+        if height > 260 {
+            height = 260
+            width = height * ratio
+        }
+        return CGSize(width: width, height: max(height, 60))
+    }
+
+    private var needsTapToLoad: Bool {
+        Settings.dataSaverEnabled && !userRequested
+            && image == nil && !isVideo
+    }
+
+    var body: some View {
+        Group {
+            if isVideo {
+                CommentAttachmentVideoView(
+                    url: url, playing: visible)
+            } else if let image {
+                AnimatedUIImageView(
+                    image: image, animating: visible)
+            } else {
+                ZStack {
+                    YTColor.surface
+                    Image(systemName: failed
+                          ? "photo.badge.exclamationmark"
+                          : needsTapToLoad
+                          ? "play.circle" : "photo")
+                        .font(.title3)
+                        .foregroundColor(YTColor.secondaryText)
+                }
+            }
+        }
+        .frame(width: displaySize.width,
+               height: displaySize.height)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if needsTapToLoad {
+                userRequested = true
+            } else if failed {
+                failed = false
+                retryToken += 1
+            }
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+        .task(id: "\(url.absoluteString)|\(retryToken)"
+              + "|\(userRequested)") {
+            await load()
+        }
+        .accessibilityLabel("GIF")
+    }
+
+    private func load() async {
+        if image != nil || isVideo || needsTapToLoad {
+            return
+        }
+        // 拡張子で動画と分かるものは取得せず直接再生
+        if ["mp4", "mov", "m4v"].contains(
+            url.pathExtension.lowercased()) {
+            isVideo = true
+            return
+        }
+        if let hit = Self.cache.object(
+            forKey: url.absoluteString as NSString) {
+            image = hit
+            return
+        }
+        var request = AppNetwork.request(url: url)
+        request.cachePolicy = Settings.offlineModeEnabled
+            ? .returnCacheDataDontLoad
+            : .returnCacheDataElseLoad
+        guard let (data, response) = try? await AppNetwork
+            .session.data(for: request),
+              (response as? HTTPURLResponse)?
+                .statusCode == 200,
+              !Task.isCancelled
+        else {
+            if !Task.isCancelled { failed = true }
+            return
+        }
+        // 巨大な添付でメモリを圧迫しない上限
+        guard data.count <= 16 * 1024 * 1024 else {
+            failed = true
+            return
+        }
+        // 拡張子なしで動画が来た場合（ftypボックス）
+        if data.count > 12,
+           String(bytes: data[4..<8],
+                  encoding: .ascii) == "ftyp" {
+            isVideo = true
+            return
+        }
+        let decoded = await Task.detached(
+            priority: .utility) {
+            Self.decodeAnimated(data, maxPixelSize: 440)
+        }.value
+        guard !Task.isCancelled else { return }
+        guard let decoded else {
+            failed = true
+            return
+        }
+        let cost = (decoded.images ?? [decoded])
+            .reduce(0) {
+                $0 + ($1.cgImage?.bytesPerRow ?? 0)
+                    * ($1.cgImage?.height ?? 0)
+            }
+        Self.cache.setObject(
+            decoded, forKey: url.absoluteString as NSString,
+            cost: max(cost, 1))
+        image = decoded
+    }
+
+    /// デコード済みアニメーションのキャッシュ。
+    /// フレーム展開後の実メモリで数え、24MB上限
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 16
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    /// GIF／アニメーションWebPをフレーム展開する。
+    /// 60枚を超えるものは間引いて総再生時間を保つ
+    private static func decodeAnimated(
+        _ data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData, nil) else { return nil }
+        let count = CGImageSourceGetCount(source)
+        guard count > 1 else {
+            return ImageCache.decode(
+                data, maxPixelSize: maxPixelSize)
+        }
+        let stride = max(1, (count + 59) / 60)
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        var frames: [UIImage] = []
+        var duration = 0.0
+        for index in Swift.stride(
+            from: 0, to: count, by: stride) {
+            guard let cgImage =
+                CGImageSourceCreateThumbnailAtIndex(
+                    source, index, options as CFDictionary)
+            else { continue }
+            frames.append(UIImage(cgImage: cgImage))
+            var delay = 0.1
+            if let properties =
+                CGImageSourceCopyPropertiesAtIndex(
+                    source, index, nil) as NSDictionary?,
+               let gif = properties.object(
+                   forKey: kCGImagePropertyGIFDictionary)
+                   as? NSDictionary {
+                delay = (gif.object(
+                    forKey:
+                        kCGImagePropertyGIFUnclampedDelayTime)
+                    as? NSNumber)?.doubleValue
+                    ?? (gif.object(
+                        forKey: kCGImagePropertyGIFDelayTime)
+                        as? NSNumber)?.doubleValue
+                    ?? 0.1
+            }
+            duration += min(max(delay, 0.02), 2.0)
+                * Double(stride)
+        }
+        guard frames.count > 1 else {
+            return frames.first ?? ImageCache.decode(
+                data, maxPixelSize: maxPixelSize)
+        }
+        return UIImage.animatedImage(
+            with: frames, duration: max(duration, 0.1))
+    }
+}
+
+/// アニメーションUIImageの表示。画面外では止める
+private struct AnimatedUIImageView: UIViewRepresentable {
+    let image: UIImage
+    let animating: Bool
+
+    func makeUIView(context: Context) -> UIImageView {
+        let view = UIImageView()
+        view.contentMode = .scaleAspectFill
+        view.clipsToBounds = true
+        view.image = image
+        if animating { view.startAnimating() }
+        return view
+    }
+
+    func updateUIView(_ view: UIImageView,
+                      context: Context) {
+        if view.image !== image { view.image = image }
+        if animating {
+            if !view.isAnimating { view.startAnimating() }
+        } else if view.isAnimating {
+            view.stopAnimating()
+        }
+    }
+
+}
+
+/// 動画形式の添付を無音ループ再生する。画面外では止める
+private struct CommentAttachmentVideoView:
+    UIViewRepresentable {
+    let url: URL
+    let playing: Bool
+
+    final class Coordinator {
+        var player: AVPlayer?
+        var observer: NSObjectProtocol?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.clipsToBounds = true
+        let player = AVPlayer(url: url)
+        player.isMuted = true
+        player.actionAtItemEnd = .none
+        context.coordinator.player = player
+        context.coordinator.observer =
+            NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: player.currentItem, queue: .main) {
+                    [weak player] _ in
+                    player?.seek(to: .zero)
+                    player?.play()
+                }
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspectFill
+        layer.autoresizingMask = [
+            .layerWidthSizable, .layerHeightSizable]
+        view.layer.addSublayer(layer)
+        if playing { player.play() }
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        view.layer.sublayers?.first?.frame = view.bounds
+        guard let player = context.coordinator.player
+        else { return }
+        if playing {
+            if player.timeControlStatus != .playing {
+                player.play()
+            }
+        } else {
+            player.pause()
+        }
+    }
+
+    static func dismantleUIView(
+        _ view: UIView, coordinator: Coordinator) {
+        coordinator.player?.pause()
+        if let observer = coordinator.observer {
+            NotificationCenter.default
+                .removeObserver(observer)
+        }
+        coordinator.player = nil
+    }
+}
+
 /// チャンネルID→アバターURLの解決とキャッシュ（tile形式はアバターを持たないため）
 /// URLはUserDefaultsに永続化し、再起動後も即表示。取得は同時4件まで並列。
 /// 失敗は再起動まで固定せず、一定時間後に再試行できる。
@@ -975,6 +1266,15 @@ final class AvatarStore: ObservableObject {
         seed(videos.compactMap { video in
             video.channelAvatarURL.map {
                 (channelID: video.channelID, avatarURL: $0)
+            }
+        })
+        // コラボレーター全員分も種付け（後で単独カードに
+        // 出た時に取り直さない）
+        seed(videos.flatMap { video -> [(channelID: String, avatarURL: URL)] in
+            (video.collaborators ?? []).compactMap { collab in
+                collab.avatarURL.map {
+                    (channelID: collab.id, avatarURL: $0)
+                }
             }
         })
         seedVideoChannels(videos.compactMap { video in

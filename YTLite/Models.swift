@@ -1042,6 +1042,9 @@ struct VideoItem: Identifiable, Hashable, Codable {
     var channelTitle: String
     var thumbnailURL: URL?
     var channelAvatarURL: URL?
+    /// コラボ動画のコラボレーター一覧（先頭が主チャンネル）。
+    /// 通常動画・旧キャッシュではnil。重なったアイコン表示用
+    var collaborators: [ChannelItem]? = nil
     var publishedAt: Date?
     var publishedText: String?
     var viewCount: Int64?
@@ -1075,6 +1078,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
 
     init(id: String, title: String, channelID: String, channelTitle: String,
          thumbnailURL: URL? = nil, channelAvatarURL: URL? = nil,
+         collaborators: [ChannelItem]? = nil,
          publishedAt: Date? = nil, publishedText: String? = nil,
          viewCount: Int64? = nil, viewCountText: String? = nil,
          likeCount: Int64? = nil, likeCountText: String? = nil,
@@ -1094,6 +1098,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
         self.channelTitle = channelTitle
         self.thumbnailURL = thumbnailURL
         self.channelAvatarURL = channelAvatarURL
+        self.collaborators = collaborators
         self.publishedAt = publishedAt
         self.publishedText = publishedText
         self.viewCount = viewCount
@@ -1115,7 +1120,7 @@ struct VideoItem: Identifiable, Hashable, Codable {
     }
 }
 
-struct ChannelItem: Identifiable, Hashable {
+struct ChannelItem: Identifiable, Hashable, Codable {
     var id: String
     var title: String
     var descriptionText: String
@@ -1180,6 +1185,14 @@ struct CommentItem: Identifiable, Hashable {
     /// 動画内秒。マーカー由来で、本文にタイムスタンプ
     /// 表記が無くても弾幕・並び順に使える。通常取得ではnil
     var timedSeconds: Double? = nil
+    /// GIF／画像添付のURL（公式GIFコメント）。
+    /// MWEB commentRendererのimageAttachmentViewModel
+    /// 配下から取る（実機診断2026-12-28で所在確定）。
+    /// 添付なしはnil。本文が空のGIFのみコメントもある
+    var attachmentURL: URL? = nil
+    /// 添付の縦横比（幅÷高さ）。応答に寸法があれば
+    /// 表示枠を先に確保してレイアウト跳びを防ぐ
+    var attachmentAspectRatio: Double? = nil
 }
 
 extension Array where Element == CommentItem {

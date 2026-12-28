@@ -4132,6 +4132,11 @@ struct PlayerView: View {
                             .padding(8)
                     }
                 }
+                .overlay(alignment: .topLeading) {
+                    if next.isMembersOnly {
+                        MembersOnlyBadge(padding: 8)
+                    }
+                }
                 // fillではみ出した画像の当たり判定を表示枠に一致させる
                 // （大カードのサムネイルと同じ扱い）
                 .clipped()
@@ -4144,8 +4149,12 @@ struct PlayerView: View {
                     openUpNext(next)
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        AvatarView(url: next.channelAvatarURL, size: 36,
-                                   initial: next.channelTitle)
+                        AvatarStackView(
+                            urls: (next.collaborators ?? [])
+                                .compactMap(\.avatarURL),
+                            fallbackURL: next.channelAvatarURL,
+                            size: 36,
+                            initial: next.channelTitle)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(next.title)
                                 .font(.subheadline)
