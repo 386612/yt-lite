@@ -6068,8 +6068,17 @@ private struct MusicViewContent: View {
                 .transition(.opacity)
             } else {
                 // 取得中はくるくるではなく、コメント一覧と
-                // 同じ形のスケルトン（取得完了時の跳ね防止）
-                MusicCommentsLoadingSkeleton()
+                // 同じ形のスケルトン（取得完了時の跳ね防止）。
+                // スケルトンは6行ぶんの最小高さを持つため、
+                // そのまま置くとコメント領域を超えて下の
+                // 操作系を押してしまう。歌詞スケルトンと
+                // 同じくoverlayにしてレイアウト寸法へ影響
+                // させず、はみ出しは切り取る
+                Color.clear
+                    .overlay(alignment: .topLeading) {
+                        MusicCommentsLoadingSkeleton()
+                    }
+                    .clipped()
                     .transition(.opacity)
             }
         }
@@ -9529,6 +9538,11 @@ private struct MusicCommentsLoadingSkeleton: View {
         [92, 64, 118, 76, 104, 58]
 
     var body: some View {
+        // 表示領域の実寸で枠を固定する。中身が領域より
+        // 高いと下の操作系を押し下げてしまい、マスクの
+        // フェード範囲も領域外へ出てしまう（歌詞
+        // スケルトンと同じ方式）
+        GeometryReader { geo in
         VStack(spacing: 0) {
             // 見出し＋並び替えチップの置き場
             HStack(spacing: 8) {
@@ -9542,10 +9556,6 @@ private struct MusicCommentsLoadingSkeleton: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
 
             VStack(alignment: .leading, spacing: 20) {
                 ForEach(lineRatios.indices, id: \.self) { row in
@@ -9573,6 +9583,13 @@ private struct MusicCommentsLoadingSkeleton: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 40)
+            // 見出し（高さ24＋上下余白12×2＝48pt）を
+            // 除いた残りの高さに固定し、はみ出す行は
+            // 切り取る。フェードは固定後の高さに掛ける
+            // ので、下端フェードが表示領域内に入る
+            .frame(height: max(0, geo.size.height - 48),
+                   alignment: .top)
+            .clipped()
             // 取得後の一覧と同じ上下端フェード
             .mask {
                 LinearGradient(
@@ -9585,8 +9602,10 @@ private struct MusicCommentsLoadingSkeleton: View {
                     startPoint: .top, endPoint: .bottom)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity,
+        .frame(width: geo.size.width, height: geo.size.height,
                alignment: .topLeading)
+        .clipped()
+        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {

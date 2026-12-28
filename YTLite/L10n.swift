@@ -43,6 +43,7 @@ enum L10n {
         "波形": "Waveform",
         "端縮小時間": "Edge shrink duration",
         "端縮小開始": "Edge shrink start",
+        "間隔": "Spacing",
         "速度（秒）": "Speed (seconds)",
         "編集済み": "Edited",
         " / 取得: %@": " / Fetch: %@",

@@ -21,12 +21,15 @@ struct FeedPage {
     var continuationSource: String? = nil
 }
 
-/// コメント並び替え（人気順／新しい順）の継続トークン。
-/// WEB応答の並び替えメニュー（sortFilterSubMenuRenderer）から拾う。
+/// コメント並び替え（人気順／新しい順／時刻に合わせて）の
+/// 継続トークン。WEB応答の並び替えメニュー
+/// （sortFilterSubMenuRenderer）から拾う。
 /// MWEB応答にはメニューが無いため、切り替え時にWEBで取り直す
 struct CommentSortTokens {
     var top: String?
     var newest: String?
+    /// 「時刻に合わせて」順（弾幕・時間指定チップ用）
+    var timed: String? = nil
 }
 
 struct WatchPage {
@@ -449,7 +452,8 @@ struct InnerTubeData {
                 key: Diag.data, label: "comments:sort",
                 line: "comments:sort: WEB watchメニュー"
                     + " top=\(tokens?.top != nil)"
-                    + " newest=\(tokens?.newest != nil)")
+                    + " newest=\(tokens?.newest != nil)"
+                    + " timed=\(tokens?.timed != nil)")
             return tokens
         } catch {
             Self.recordDiagLine(
@@ -3436,16 +3440,31 @@ enum ITParse {
         return commentSortTokens(items: items)
     }
 
+    /// 直近に診断へ出した並び替えメニュー項目一覧。
+    /// 同じ一覧の再記録（動画を開くたび・コメント取得の
+    /// たびに走る）を避けるためだけに保持する
+    private static let sortMenuDiagLock = NSLock()
+    private static var lastSortMenuDiag = ""
+
     private static func commentSortTokens(items: [JDict])
         -> CommentSortTokens? {
+        recordSortMenuDiag(items: items)
         var top: String?
         var newest: String?
+        var timed: String?
         for item in items {
             let title = text(item["title"]) ?? ""
             if title.contains("チャット")
                 || title.lowercased().contains("chat") { continue }
-            let token = string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
-                ?? findText(in: item, key: "continuation")
+            let isTimed = title.contains("時刻")
+                || title.lowercased().contains("timestamp")
+            // 時刻順は弾幕側（watchPageのtimedToken）と同じ
+            // 拾い方に揃える
+            let token = isTimed
+                ? (feedContinuation(in: item)
+                   ?? string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"]))
+                : (string(dict(dict(item["serviceEndpoint"])?["continuationCommand"])?["token"])
+                   ?? findText(in: item, key: "continuation"))
             guard let token else { continue }
             if title.contains("人気") || title == "Top"
                 || title.lowercased().contains("top comments") {
@@ -3453,10 +3472,49 @@ enum ITParse {
             } else if title.contains("新しい")
                 || title.lowercased().contains("newest") {
                 if newest == nil { newest = token }
+            } else if isTimed {
+                if timed == nil { timed = token }
             }
         }
-        if top == nil, newest == nil { return nil }
-        return CommentSortTokens(top: top, newest: newest)
+        if top == nil, newest == nil, timed == nil { return nil }
+        return CommentSortTokens(top: top, newest: newest,
+                                 timed: timed)
+    }
+
+    /// 並び替えメニューの項目タイトル一覧を診断
+    /// （設定→診断→データ）へ出す。サーバーが人気順／
+    /// 新しい順／時刻に合わせて以外（いいね順等）を
+    /// 送っているか実機で確かめるため。未知タイトルも
+    /// 捨てずに全部出す（ライブチャットの表示モード
+    /// 項目も混ざる。タイトルで判別できる）。
+    /// トークン値は出さず有無だけ添える。
+    /// 項目が無い応答では前回分を消さない
+    private static func recordSortMenuDiag(items: [JDict]) {
+        guard !items.isEmpty else { return }
+        var seen: Set<String> = []
+        var parts: [String] = []
+        for item in items {
+            let title = text(item["title"]) ?? ""
+            let hasToken = feedContinuation(in: item) != nil
+                || string(dict(dict(item["serviceEndpoint"])?[
+                    "continuationCommand"])?["token"]) != nil
+                || findText(in: item, key: "continuation") != nil
+            let part = (title.isEmpty ? "（無題）" : title)
+                + (hasToken ? "[token有]" : "[token無]")
+            if seen.insert(part).inserted {
+                parts.append(part)
+            }
+        }
+        let line = "comments:sortMenu: "
+            + parts.joined(separator: " / ")
+        sortMenuDiagLock.lock()
+        let changed = line != lastSortMenuDiag
+        if changed { lastSortMenuDiag = line }
+        sortMenuDiagLock.unlock()
+        guard changed else { return }
+        InnerTubeData.recordDiagLine(
+            key: Diag.data, label: "comments:sortMenu",
+            line: line)
     }
 
     private static func likeCountText(in primary: JDict) -> String? {

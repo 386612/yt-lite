@@ -3820,8 +3820,21 @@ struct CommentsSheetView: View {
     /// 結果を、新しい並びへ混ぜないための判定用
     @State private var sortGeneration = 0
     @State private var sortFailed = false
-    /// タイムスタンプ付きコメントだけに絞る
+    /// タイムスタンプ付きコメントだけに絞る（時間指定チップ）。
+    /// 取得は弾幕方式：サーバーの「時刻に合わせて」順トークンで
+    /// 取り直し、タイムスタンプ付きだけ残す
     @State private var timestampOnly = false
+    /// 時刻順取得分。nilは未取得で、その間は取得済み分の
+    /// 絞り込みを暫定表示する。並びはサーバーの時刻順のまま
+    /// （固定・投稿主の優先寄せはしない）
+    @State private var timedComments: [CommentItem]?
+    @State private var timedNextToken: String?
+    @State private var timedLoading = false
+    /// 時刻順取得の世代（取得の重なり防止用）
+    @State private var timedGeneration = 0
+    /// 時刻順トークンが取れず、取得済み分の絞り込みで
+    /// 代用している状態（続きは通常の追加取得で補う）
+    @State private var timedFallback = false
 
     private var allComments: [CommentItem] {
         var seen = Set<String>()
@@ -3867,10 +3880,14 @@ struct CommentsSheetView: View {
     @State private var displayedCacheReady = false
 
     private func refreshDisplayedCache() {
-        let all = allComments
-        displayedCache = timestampOnly
-            ? all.filter { LinkedTextView.hasTimestamp($0.text) }
-            : all
+        if timestampOnly, let timedComments {
+            displayedCache = timedComments
+        } else {
+            let all = allComments
+            displayedCache = timestampOnly
+                ? all.filter { LinkedTextView.hasTimestamp($0.text) }
+                : all
+        }
         displayedPostedCache = timestampOnly
             ? postedTexts.filter { LinkedTextView.hasTimestamp($0) }
             : postedTexts
@@ -3881,6 +3898,7 @@ struct CommentsSheetView: View {
     /// キャッシュ準備前（初回描画）だけその場で計算する
     private var displayedComments: [CommentItem] {
         if displayedCacheReady { return displayedCache }
+        if timestampOnly, let timedComments { return timedComments }
         return timestampOnly
             ? allComments.filter { LinkedTextView.hasTimestamp($0.text) }
             : allComments
@@ -3924,7 +3942,7 @@ struct CommentsSheetView: View {
                             timestampChip
                         }
                     }
-                    if sorting {
+                    if sorting || timedLoading {
                         ProgressView().controlSize(.small)
                     }
                     Spacer()
@@ -3945,7 +3963,10 @@ struct CommentsSheetView: View {
             .contentShape(Rectangle())
             .gesture(panelDragGesture)
 
-            Divider().background(YTColor.divider)
+            // Music（透明背景）では線だけ浮くので出さない
+            if !transparentBackground {
+                Divider().background(YTColor.divider)
+            }
 
             ScrollViewReader { scrollProxy in
             ScrollView {
@@ -3986,14 +4007,15 @@ struct CommentsSheetView: View {
                             }
                     }
                     if timestampOnly, displayedComments.isEmpty,
-                       displayedPostedTexts.isEmpty, !loadingMore {
+                       displayedPostedTexts.isEmpty, !loadingMore,
+                       !timedLoading {
                         Text(verbatim: L("タイムスタンプ付きコメントはありません"))
                             .font(.caption)
                             .foregroundColor(YTColor.secondaryText)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 16)
                     }
-                    if loadingMore {
+                    if loadingMore || timedLoading {
                         HStack {
                             Spacer()
                             ProgressView().controlSize(.small)
@@ -4193,9 +4215,23 @@ struct CommentsSheetView: View {
         }
     }
 
+    /// 未選択チップの背景。Musicコメント（透明背景）では
+    /// アートワークぼかしの上に濃い灰色が浮くため白半透明。
+    /// 通常動画・Shortsは従来通り
+    private var chipUnselectedBackground: Color {
+        transparentBackground
+            ? Color.white.opacity(0.18) : YTColor.surface
+    }
+
     private func sortChip(title: String, newest: Bool) -> some View {
-        let selected = !sortLikes && sortNewest == newest
+        let selected = !timestampOnly && !sortLikes
+            && sortNewest == newest
         return Button {
+            // 時間指定は並び替えの一種として排他にする
+            if timestampOnly {
+                timestampOnly = false
+                refreshDisplayedCache()
+            }
             if sortLikes, sortNewest == newest {
                 // いいね順を外すだけ。取得順に戻る
                 sortLikes = false
@@ -4213,7 +4249,8 @@ struct CommentsSheetView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(selected
-                            ? YTColor.primaryText : YTColor.surface)
+                            ? YTColor.primaryText
+                            : chipUnselectedBackground)
                 .cornerRadius(12)
         }
         .buttonStyle(.plain)
@@ -4228,6 +4265,11 @@ struct CommentsSheetView: View {
     private var likesChip: some View {
         Button {
             guard !sortLikes, !sorting else { return }
+            // 時間指定とは排他
+            if timestampOnly {
+                timestampOnly = false
+                refreshDisplayedCache()
+            }
             Task {
                 if sortNewest {
                     await switchSort(newest: false)
@@ -4235,36 +4277,38 @@ struct CommentsSheetView: View {
                 }
                 sortLikes = true
                 refreshDisplayedCache()
-                if timestampOnly {
-                    await fillTimestampComments()
-                }
             }
         } label: {
             Text(verbatim: L("いいね順"))
                 .font(.caption.bold())
-                .foregroundColor(sortLikes
+                .foregroundColor(sortLikes && !timestampOnly
                                  ? YTColor.background
                                  : YTColor.primaryText)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(sortLikes
-                            ? YTColor.primaryText : YTColor.surface)
+                .background(sortLikes && !timestampOnly
+                            ? YTColor.primaryText
+                            : chipUnselectedBackground)
                 .cornerRadius(12)
         }
         .buttonStyle(.plain)
         .disabled(sorting)
         .accessibilityAddTraits(
-            sortLikes ? .isSelected : [])
+            sortLikes && !timestampOnly ? .isSelected : [])
     }
 
     /// タイムスタンプ付きだけに絞るトグル。並び替えチップと
-    /// 同じ見た目で、選択中は白地に黒文字
+    /// 同じ見た目で、選択中は白地に黒文字。オンで弾幕方式
+    /// （サーバー時刻順で取得してタイムスタンプ付きだけ残す）
     private var timestampChip: some View {
         Button {
             timestampOnly.toggle()
-            refreshDisplayedCache()
             if timestampOnly {
-                Task { await fillTimestampComments() }
+                sortLikes = false
+                refreshDisplayedCache()
+                Task { await loadTimedComments() }
+            } else {
+                refreshDisplayedCache()
             }
         } label: {
             Text(verbatim: L("時間指定"))
@@ -4275,20 +4319,115 @@ struct CommentsSheetView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(timestampOnly
-                            ? YTColor.primaryText : YTColor.surface)
+                            ? YTColor.primaryText
+                            : chipUnselectedBackground)
                 .cornerRadius(12)
         }
         .buttonStyle(.plain)
+        .disabled(sorting)
         .accessibilityAddTraits(
             timestampOnly ? .isSelected : [])
     }
 
-    /// 絞り込み中の表示が少ない時は続きを自動で追加取得する
-    /// （最大5ページ、表示10件で打ち切り）。末尾到達後の
-    /// 追加取得は従来通りスクロール末尾のonAppearが担う
+    /// 弾幕方式の時刻順取得。サーバーの「時刻に合わせて」
+    /// トークンで最大4ページ（0件の間は最大8ページ）取り、
+    /// タイムスタンプ付きだけ残す。表示に足る分が溜まれば
+    /// 打ち切り、続きはスクロール末尾の追加取得で取る。
+    /// トークンが取れない・全滅した場合は取得済み分の
+    /// 絞り込みで代用する（従来方式）
+    private func loadTimedComments() async {
+        guard timestampOnly, timedComments == nil,
+              !timedLoading else { return }
+        timedLoading = true
+        timedGeneration += 1
+        let generation = timedGeneration
+        // トークンが無ければ並び替え切り替えと同じく
+        // WEB watch応答からメニューを取り直す
+        var tokens = sortTokens ?? initialSortTokens
+        var target = sortTokens?.timed ?? initialSortTokens?.timed
+        if target == nil, let videoID {
+            tokens = await api.commentSortTokens(videoID: videoID)
+            if let tokens { sortTokens = tokens }
+            target = tokens?.timed
+        }
+        if target == nil, let initialContinuation,
+           let menu = try? await api.commentsPage(
+               continuation: initialContinuation, forceWeb: true) {
+            if let menuTokens = menu.sortTokens {
+                sortTokens = menuTokens
+                target = menuTokens.timed
+            }
+        }
+        guard generation == timedGeneration, timestampOnly else {
+            timedLoading = false
+            return
+        }
+        guard let target else {
+            timedFallback = true
+            timedLoading = false
+            refreshDisplayedCache()
+            await fillTimestampComments()
+            return
+        }
+        timedFallback = false
+        var collected: [CommentItem] = []
+        var seen = Set<String>()
+        var nextToken: String? = target
+        var pages = 0
+        var failed = false
+        while let token = nextToken,
+              pages < (collected.isEmpty ? 8 : 4),
+              collected.count < 20 {
+            do {
+                let fetched = try await api.commentsPage(
+                    continuation: token)
+                pages += 1
+                if let fetchedTokens = fetched.sortTokens {
+                    sortTokens = fetchedTokens
+                }
+                for comment in fetched.comments
+                where !seen.contains(comment.id) {
+                    seen.insert(comment.id)
+                    if LinkedTextView.hasTimestamp(comment.text) {
+                        collected.append(comment)
+                    }
+                }
+                nextToken = fetched.continuation == token
+                    ? nil : fetched.continuation
+            } catch {
+                failed = true
+                nextToken = token
+                break
+            }
+            guard generation == timedGeneration, timestampOnly
+            else {
+                timedLoading = false
+                return
+            }
+        }
+        timedLoading = false
+        if collected.isEmpty, failed {
+            // 何も取れなければ取得済み分の絞り込みで代用し、
+            // 次回オンで取り直せるよう未取得のままにする
+            timedFallback = true
+            refreshDisplayedCache()
+            await fillTimestampComments()
+            return
+        }
+        timedComments = collected
+        timedNextToken = nextToken
+        loadMoreFailed = failed
+        refreshDisplayedCache()
+    }
+
+    /// 代用（取得済み分の絞り込み）中、表示が少ない時は
+    /// 続きを自動で追加取得する（最大5ページ、表示10件で
+    /// 打ち切り）。末尾到達後の追加取得は従来通り
+    /// スクロール末尾のonAppearが担う
     private func fillTimestampComments() async {
         var pages = 0
-        while timestampOnly, displayedComments.count < 10,
+        while timestampOnly, timedFallback,
+              displayedComments.count < 10,
               nextToken != nil, !loadMoreFailed, pages < 5 {
             await loadMore()
             pages += 1
@@ -4338,12 +4477,15 @@ struct CommentsSheetView: View {
         loadMoreFailed = false
         sortNewest = newest
         sorting = false
-        if timestampOnly {
-            await fillTimestampComments()
-        }
     }
 
     private func loadMore() async {
+        // 時間指定の時刻順取得分は、その継続トークンで
+        // 続きを取る（通常一覧のnextTokenは触らない）
+        if timestampOnly, timedComments != nil {
+            await loadMoreTimed()
+            return
+        }
         guard !loadingMore, !sorting,
               let token = nextToken else { return }
         loadingMore = true
@@ -4361,6 +4503,56 @@ struct CommentsSheetView: View {
                 ? nil : fetched.continuation
         } else {
             loadMoreFailed = true
+        }
+        loadingMore = false
+    }
+
+    /// 時間指定（時刻順取得分）の続き。タイムスタンプ付きが
+    /// 1件でも増えるまで最大4ページ進める
+    private func loadMoreTimed() async {
+        guard !loadingMore, !timedLoading, !sorting,
+              let token = timedNextToken else { return }
+        loadingMore = true
+        loadMoreFailed = false
+        let generation = timedGeneration
+        var collected = timedComments ?? []
+        var seen = Set(collected.map(\.id))
+        var nextToken: String? = token
+        var pages = 0
+        var added = 0
+        var failed = false
+        while let current = nextToken, pages < 4, added == 0 {
+            do {
+                let fetched = try await api.commentsPage(
+                    continuation: current)
+                pages += 1
+                if let fetchedTokens = fetched.sortTokens {
+                    sortTokens = fetchedTokens
+                }
+                for comment in fetched.comments
+                where !seen.contains(comment.id) {
+                    seen.insert(comment.id)
+                    if LinkedTextView.hasTimestamp(comment.text) {
+                        collected.append(comment)
+                        added += 1
+                    }
+                }
+                nextToken = fetched.continuation == current
+                    ? nil : fetched.continuation
+            } catch {
+                failed = true
+                nextToken = current
+                break
+            }
+        }
+        // オフ・再取得で世代が変わっていたら捨てる
+        // （timedNextTokenは元のままなので再試行できる）
+        if generation == timedGeneration {
+            timedComments = collected
+            timedNextToken = collected.count >= 1000
+                ? nil : nextToken
+            loadMoreFailed = failed
+            refreshDisplayedCache()
         }
         loadingMore = false
     }

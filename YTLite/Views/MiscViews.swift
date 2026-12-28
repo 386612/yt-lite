@@ -3273,6 +3273,7 @@ struct SettingsSheetView: View {
                     Spacer()
                     Button(L("プレビュー")) { skipPreviewTrigger += 1 }
                 }
+                OfficialTabBarValueRow(title: L("間隔"), value: $skipSpacing, defaultValue: 9, range: 0...20, step: 0.1)
                 OfficialTabBarValueRow(title: L("速度（秒）"), value: $skipDuration, defaultValue: 0.45, range: 0.1...1, step: 0.01)
                 OfficialTabBarValueRow(title: L("端縮小開始"), value: $skipEdgeFadeStart, defaultValue: 0, range: 0...0.9, step: 0.01)
                 OfficialTabBarValueRow(title: L("端縮小時間"), value: $skipEdgeFadeDuration, defaultValue: 0.08, range: 0.01...1, step: 0.01)
@@ -3565,6 +3566,7 @@ struct SettingsSheetView: View {
                    defaultValue: Double)])] {
         [
             (L("スキップアニメーション"), [
+                (L("間隔"), skipSpacing, 9),
                 (L("速度（秒）"), skipDuration, 0.45),
                 (L("端縮小開始"), skipEdgeFadeStart, 0),
                 (L("端縮小時間"), skipEdgeFadeDuration, 0.08),
