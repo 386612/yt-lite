@@ -5239,8 +5239,7 @@ final class EmojiImageStore: ObservableObject {
     }
 
     /// ショートカット→URLの対応だけ覚える（画像取得は
-    /// しない）。弾幕は平文表示で画像が要らないため、
-    /// 判定用の学習だけこちらを使う
+    /// しない）。取得開始前の判定・学習用に使う
     func learnShortcuts(_ segments: [EmojiTextSegment]) {
         var learned: [String] = []
         for segment in segments {

@@ -1193,6 +1193,12 @@ struct CommentItem: Identifiable, Hashable {
     /// 添付の縦横比（幅÷高さ）。応答に寸法があれば
     /// 表示枠を先に確保してレイアウト跳びを防ぐ
     var attachmentAspectRatio: Double? = nil
+    /// 添付はあるがURLが無い（MWEB応答の
+    /// externalImageId＋unsupportedTextのみの
+    /// プレースホルダ。実機診断2026-12-28）。
+    /// commentsPageがこの印のあるページだけWEBで
+    /// 取り直してURLをマージする。表示には使わない
+    var hasAttachmentWithoutURL: Bool = false
 }
 
 extension Array where Element == CommentItem {

@@ -14,8 +14,10 @@ import Foundation
 /// App Groupが無くても効く可能性がある。
 ///
 /// AltStore／SideStoreは再署名時にApp GroupへチームIDを
-/// 付けたIDを実際に付与し、Info.plistのALTAppGroupsへ
-/// 書き込む。そのため実行時はALTAppGroupsを優先して読む
+/// 付けたIDを実際に付与する。一般アプリではInfo.plistの
+/// ALTAppGroupsへ書き込まれないため、実行時に自バンドルの
+/// entitlements（実行ファイルのコード署名、無ければ
+/// embedded.mobileprovision）から実際のIDを読む
 /// （宣言したIDそのままだと共有コンテナが一致しない）。
 
 /// ウィジェットへ出す再生状態のスナップショット
@@ -53,34 +55,327 @@ enum MusicWidgetStore {
     private static let stateKey = "ytlite.musicWidgetState"
 
     /// ALTAppGroups（文字列または文字列配列）に入っている
-    /// App Group ID。AltStore／SideStore再署名時のみ入る
-    private static var altGroupID: String? {
+    /// App Group ID候補。書く署名ツールでのみ入る
+    private static var altGroupIDs: [String] {
         guard let value = Bundle.main.object(
             forInfoDictionaryKey: "ALTAppGroups") else {
-            return nil
+            return []
         }
         if let single = value as? String, !single.isEmpty {
-            return single
+            return [single]
         }
-        if let list = value as? [String],
-           let first = list.first(where: { !$0.isEmpty }) {
-            return first
+        if let list = value as? [String] {
+            return list.filter { !$0.isEmpty }
         }
         if let list = value as? [Any] {
-            for item in list {
-                if let text = item as? String,
-                   !text.isEmpty {
-                    return text
-                }
-            }
+            return list.compactMap { $0 as? String }
+                .filter { !$0.isEmpty }
         }
-        return nil
+        return []
     }
 
-    /// 実際に付与されているApp Group ID。
-    /// AltStore／SideStore再署名時はALTAppGroups分を優先する
+    private static var altGroupID: String? {
+        pickGroupID(from: altGroupIDs)
+    }
+
+    /// 候補から宣言IDに対応するものを選ぶ。再署名時は
+    /// 宣言ID＋チームIDの形になるため前方一致も見る。
+    /// 対応が付かず候補が1件だけならそれを使う
+    /// （本体・拡張とも同じ候補を持つため一致する）
+    private static func pickGroupID(
+        from candidates: [String]) -> String? {
+        if candidates.contains(declaredGroupID) {
+            return declaredGroupID
+        }
+        if let suffixed = candidates.first(where: {
+            $0.hasPrefix(declaredGroupID + ".")
+        }) {
+            return suffixed
+        }
+        return candidates.count == 1 ? candidates[0] : nil
+    }
+
+    /// entitlements辞書からApp Group ID候補を取り出す
+    private static func groupIDs(
+        fromEntitlements entitlements: [String: Any]
+    ) -> [String] {
+        let key = "com.apple.security.application-groups"
+        if let list = entitlements[key] as? [String] {
+            return list.filter { !$0.isEmpty }
+        }
+        if let list = entitlements[key] as? [Any] {
+            return list.compactMap { $0 as? String }
+                .filter { !$0.isEmpty }
+        }
+        if let single = entitlements[key] as? String,
+           !single.isEmpty {
+            return [single]
+        }
+        return []
+    }
+
+    private static func groupIDs(
+        fromPlistData data: Data,
+        nestedKey: String? = nil
+    ) -> [String] {
+        guard let plist = try? PropertyListSerialization
+            .propertyList(from: data, format: nil),
+              var dict = plist as? [String: Any]
+        else { return [] }
+        if let nestedKey {
+            guard let nested = dict[nestedKey]
+                as? [String: Any] else { return [] }
+            dict = nested
+        }
+        return groupIDs(fromEntitlements: dict)
+    }
+
+    /// embedded.mobileprovisionのEntitlementsから読む候補。
+    /// プロファイルはCMS署名付きplistなので、XML部分だけ
+    /// 切り出して読む（署名検証はOSの仕事で、ここでは
+    /// 付与IDの読み取りだけが目的）
+    private static var profileGroupIDs: [String] {
+        guard let url = Bundle.main.url(
+            forResource: "embedded",
+            withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let start = data.range(
+                  of: Data("<?xml".utf8)),
+              let end = data.range(
+                  of: Data("</plist>".utf8),
+                  in: start.lowerBound..<data.endIndex)
+        else { return [] }
+        let xml = data[start.lowerBound..<end.upperBound]
+        return groupIDs(
+            fromPlistData: Data(xml), nestedKey: "Entitlements")
+    }
+
+    // MARK: 実行ファイルのentitlements読み取り
+
+    private static func readUInt32(
+        _ data: Data, at offset: Int, bigEndian: Bool
+    ) -> UInt32? {
+        guard offset >= 0, offset + 4 <= data.count
+        else { return nil }
+        var value: UInt32 = 0
+        for index in 0..<4 {
+            let byte = UInt32(data[offset + index])
+            if bigEndian {
+                value = (value << 8) | byte
+            } else {
+                value |= byte << UInt32(index * 8)
+            }
+        }
+        return value
+    }
+
+    private static func readUInt64(
+        _ data: Data, at offset: Int, bigEndian: Bool
+    ) -> UInt64? {
+        guard offset >= 0, offset + 8 <= data.count
+        else { return nil }
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            let byte = UInt64(data[offset + index])
+            if bigEndian {
+                value = (value << 8) | byte
+            } else {
+                value |= byte << UInt64(index * 8)
+            }
+        }
+        return value
+    }
+
+    /// コード署名SuperBlob内のentitlements（XML）から
+    /// App Group ID候補を取り出す。DER形式しか無い場合は
+    /// 空を返し、プロファイル側へフォールバックする
+    private static func groupIDs(
+        fromCodeSignature data: Data,
+        offset: Int, size: Int
+    ) -> [String] {
+        // SuperBlob: magic / length / count（すべてBE）
+        guard size >= 12,
+              readUInt32(data, at: offset, bigEndian: true)
+                == 0xfade_0cc0,
+              let length = readUInt32(
+                  data, at: offset + 4, bigEndian: true),
+              let count = readUInt32(
+                  data, at: offset + 8, bigEndian: true),
+              count <= 64,
+              Int(length) <= size,
+              12 + Int(count) * 8 <= Int(length)
+        else { return [] }
+        for index in 0..<Int(count) {
+            let entry = offset + 12 + index * 8
+            // entitlementsスロットはtype 5
+            guard readUInt32(data, at: entry, bigEndian: true)
+                    == 5,
+                  let blobOffset = readUInt32(
+                      data, at: entry + 4, bigEndian: true)
+            else { continue }
+            let blob = offset + Int(blobOffset)
+            guard Int(blobOffset) + 8 <= Int(length),
+                  readUInt32(data, at: blob, bigEndian: true)
+                    == 0xfade_7171,
+                  let blobLength = readUInt32(
+                      data, at: blob + 4, bigEndian: true),
+                  blobLength >= 8,
+                  Int(blobOffset) + Int(blobLength)
+                    <= Int(length)
+            else { return [] }
+            let xml = data[(blob + 8)
+                ..< (blob + Int(blobLength))]
+            return groupIDs(fromPlistData: Data(xml))
+        }
+        return []
+    }
+
+    /// Mach-O 1スライス分のentitlements候補
+    private static func groupIDs(
+        fromMachOSlice data: Data,
+        offset: Int, size: Int
+    ) -> [String] {
+        guard size >= 28,
+              let magic = readUInt32(
+                  data, at: offset, bigEndian: false)
+        else { return [] }
+        let bigEndian: Bool
+        let headerSize: Int
+        switch magic {
+        case 0xfeed_facf: // MH_MAGIC_64
+            bigEndian = false
+            headerSize = 32
+        case 0xcffa_edfe: // MH_CIGAM_64
+            bigEndian = true
+            headerSize = 32
+        case 0xfeed_face: // MH_MAGIC
+            bigEndian = false
+            headerSize = 28
+        case 0xcefa_edfe: // MH_CIGAM
+            bigEndian = true
+            headerSize = 28
+        default:
+            return []
+        }
+        guard size >= headerSize,
+              let commandCount = readUInt32(
+                  data, at: offset + 16,
+                  bigEndian: bigEndian),
+              let commandsSize = readUInt32(
+                  data, at: offset + 20,
+                  bigEndian: bigEndian),
+              commandCount <= 512,
+              headerSize + Int(commandsSize) <= size
+        else { return [] }
+        var command = offset + headerSize
+        let commandsEnd = command + Int(commandsSize)
+        for _ in 0..<Int(commandCount) {
+            guard command + 8 <= commandsEnd,
+                  let type = readUInt32(
+                      data, at: command,
+                      bigEndian: bigEndian),
+                  let commandSize = readUInt32(
+                      data, at: command + 4,
+                      bigEndian: bigEndian),
+                  commandSize >= 8,
+                  command + Int(commandSize) <= commandsEnd
+            else { return [] }
+            // LC_CODE_SIGNATURE
+            if type == 0x1d, commandSize >= 16,
+               let dataOffset = readUInt32(
+                   data, at: command + 8,
+                   bigEndian: bigEndian),
+               let dataSize = readUInt32(
+                   data, at: command + 12,
+                   bigEndian: bigEndian),
+               Int(dataOffset) + Int(dataSize) <= size {
+                return groupIDs(
+                    fromCodeSignature: data,
+                    offset: offset + Int(dataOffset),
+                    size: Int(dataSize))
+            }
+            command += Int(commandSize)
+        }
+        return []
+    }
+
+    /// 自バンドルの実行ファイルに埋め込まれた
+    /// entitlementsから読むApp Group ID候補
+    private static var executableGroupIDs: [String] {
+        guard let url = Bundle.main.executableURL,
+              let data = try? Data(contentsOf: url),
+              let magic = readUInt32(
+                  data, at: 0, bigEndian: true)
+        else { return [] }
+        // FAT_MAGIC / FAT_MAGIC_64
+        if magic == 0xcafe_babe || magic == 0xcafe_babf {
+            let is64 = magic == 0xcafe_babf
+            guard let count = readUInt32(
+                data, at: 4, bigEndian: true),
+                count <= 16
+            else { return [] }
+            var candidates: [String] = []
+            let entrySize = is64 ? 32 : 20
+            for index in 0..<Int(count) {
+                let entry = 8 + index * entrySize
+                let sliceOffset: Int
+                let sliceSize: Int
+                if is64 {
+                    guard let rawOffset = readUInt64(
+                        data, at: entry + 8, bigEndian: true),
+                          let rawSize = readUInt64(
+                              data, at: entry + 16,
+                              bigEndian: true),
+                          rawOffset <= UInt64(data.count),
+                          rawSize <= UInt64(data.count)
+                    else { continue }
+                    sliceOffset = Int(rawOffset)
+                    sliceSize = Int(rawSize)
+                } else {
+                    guard let rawOffset = readUInt32(
+                        data, at: entry + 8, bigEndian: true),
+                          let rawSize = readUInt32(
+                              data, at: entry + 12,
+                              bigEndian: true)
+                    else { continue }
+                    sliceOffset = Int(rawOffset)
+                    sliceSize = Int(rawSize)
+                }
+                guard sliceOffset + sliceSize <= data.count
+                else { continue }
+                let found = groupIDs(
+                    fromMachOSlice: data,
+                    offset: sliceOffset, size: sliceSize)
+                if pickGroupID(from: found) != nil {
+                    return found
+                }
+                candidates.append(contentsOf: found)
+            }
+            return candidates
+        }
+        return groupIDs(
+            fromMachOSlice: data, offset: 0, size: data.count)
+    }
+
+    /// 実際に付与されているApp Group IDと、その解決元。
+    /// 実行ファイルのentitlements→プロファイル→
+    /// ALTAppGroups→宣言IDの順に読む。一度だけ解決する
+    private static let resolvedGroup:
+        (id: String, source: String) = {
+        if let id = pickGroupID(from: executableGroupIDs) {
+            return (id, "entitlements")
+        }
+        if let id = pickGroupID(from: profileGroupIDs) {
+            return (id, "profile")
+        }
+        if let id = altGroupID {
+            return (id, "ALT")
+        }
+        return (declaredGroupID, "declared")
+    }()
+
     static var groupID: String {
-        altGroupID ?? declaredGroupID
+        resolvedGroup.id
     }
 
     private static var defaults: UserDefaults? {
@@ -127,6 +422,7 @@ enum MusicWidgetStore {
     static func diagnosticSummary() -> String {
         var parts = [
             "group=\(groupID)",
+            "解決元=\(resolvedGroup.source)",
             "ALTAppGroups=\(altGroupID == nil ? "無" : "有")",
             "defaults=\(defaults == nil ? "無" : "有")",
             "container=\(containerURL == nil ? "無" : "有")",

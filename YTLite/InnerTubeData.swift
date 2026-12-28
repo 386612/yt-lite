@@ -494,6 +494,24 @@ struct InnerTubeData {
                         + "／全\(parsed.count)件 token"
                         + "\(parsed.filter { $0.repliesToken != nil }.count)件")
                 let meta = ITParse.commentsPageMeta(in: json)
+                // GIF添付はMWEB応答にURLが無く
+                // プレースホルダだけ返る（実機診断
+                // 2026-12-28）。添付あり・URL無しの
+                // ページだけ同じトークンをWEBで
+                // 取り直し、コメントIDでURLをマージ
+                // する。通常ページは通信が増えない。
+                // 通信量節約時は取り直さない
+                if parsed.contains(
+                    where: \.hasAttachmentWithoutURL),
+                   !Settings.dataSaverEnabled {
+                    let merged = try await
+                        mergingWebAttachmentURLs(
+                            into: parsed,
+                            continuation: continuation)
+                    return (merged, meta.continuation,
+                            meta.commentCount,
+                            meta.sortTokens)
+                }
                 return (parsed, meta.continuation,
                         meta.commentCount, meta.sortTokens)
             }
@@ -535,6 +553,61 @@ struct InnerTubeData {
         }
         return (comments, meta.continuation,
                 meta.commentCount, meta.sortTokens)
+    }
+
+    /// GIF添付URL無しページをWEBで取り直し、
+    /// コメントIDが一致する分だけ添付URL・縦横比を
+    /// マージする。本文・順序・継続トークンはMWEB側を
+    /// そのまま使う。WEB取得に失敗してもMWEB分を
+    /// 返し、コメント表示自体は落とさない
+    /// （キャンセルだけは投げる）。WEB応答は通常の
+    /// 応答キャッシュ（180秒）に乗るため、同じページの
+    /// 再表示では実通信にならない
+    private func mergingWebAttachmentURLs(
+        into comments: [CommentItem],
+        continuation: String) async throws
+        -> [CommentItem] {
+        let missing = comments.filter(
+            \.hasAttachmentWithoutURL).count
+        do {
+            let json = try await post(
+                "next", body: ["continuation": continuation],
+                diagName: "comments:web")
+            Self.recordCommentGifDiag(
+                source: "web", json: json)
+            var byID: [String: CommentItem] = [:]
+            for comment in ITParse.comments(in: json)
+            where comment.attachmentURL != nil {
+                byID[comment.id] = comment
+            }
+            var merged = comments
+            var filled = 0
+            for index in merged.indices
+            where merged[index].hasAttachmentWithoutURL {
+                guard let web = byID[merged[index].id]
+                else { continue }
+                merged[index].attachmentURL =
+                    web.attachmentURL
+                merged[index].attachmentAspectRatio =
+                    web.attachmentAspectRatio
+                merged[index].hasAttachmentWithoutURL =
+                    false
+                filled += 1
+            }
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:gifMerge",
+                line: "comments:gifMerge: URL無し\(missing)件"
+                    + "→WEBマージ\(filled)件")
+            return merged
+        } catch {
+            if error is CancellationError { throw error }
+            Self.recordDiagLine(
+                key: Diag.data, label: "comments:gifMerge",
+                line: "comments:gifMerge: WEB取り直し失敗"
+                    + " \(Self.diagErrorText(error))"
+                    + " URL無し\(missing)件のまま")
+            return comments
+        }
     }
 
     /// 時刻順コメントを自作トークンで取る。
@@ -3948,14 +4021,24 @@ enum ITParse {
             seen.insert(item.id)
             result.append(item)
         }
-        if !result.isEmpty { return result }
+        if !result.isEmpty {
+            fillAttachmentFromPayloads(
+                &result, payloads: payloads,
+                surfaces: surfaces)
+            return result
+        }
         for renderer in singles {
             guard let comment = parseCommentRenderer(renderer),
                   !seen.contains(comment.id) else { continue }
             seen.insert(comment.id)
             result.append(comment)
         }
-        if !result.isEmpty { return result }
+        if !result.isEmpty {
+            fillAttachmentFromPayloads(
+                &result, payloads: payloads,
+                surfaces: surfaces)
+            return result
+        }
         var threadInfos: [(text: String?, token: String?,
                            isPinned: Bool)] = []
         for thread in threads {
@@ -4154,6 +4237,20 @@ enum ITParse {
     /// http(s) URL候補（url系キー＋width/height）を
     /// 防御的に集め、表示寸法（幅約200pt）に見合う
     /// 候補を選ぶ。アバター等、添付外のURLは拾わない
+    /// 添付ノード自体があるか（URLの有無は問わない）。
+    /// MWEBはexternalImageId＋unsupportedTextだけの
+    /// プレースホルダを返しURL・寸法が無いため、
+    /// 「添付あり・URL無し」の検出に使う
+    private static func hasCommentAttachment(
+        in node: Any?) -> Bool {
+        findValue(in: node,
+                  key: "imageAttachmentViewModel") != nil
+            || findValue(
+                in: node,
+                key: "commentImageAttachmentViewModel")
+                != nil
+    }
+
     private static func commentAttachment(
         in node: Any?) -> (url: URL, aspectRatio: Double?)? {
         guard let subtree = dict(findValue(
@@ -4235,8 +4332,12 @@ enum ITParse {
             }
         }
         for surface in surfaces {
-            guard let attachment =
+            // URL無しプレースホルダでも対応付けだけは
+            // 確認し、印を付けてWEB取り直しの対象にする
+            let attachment =
                 commentAttachment(in: surface)
+            guard attachment != nil
+                    || hasCommentAttachment(in: surface)
             else { continue }
             var surfaceKeys = Set<String>()
             func collect(_ node: Any?) {
@@ -4255,11 +4356,53 @@ enum ITParse {
             }
             collect(surface)
             if !keys.isDisjoint(with: surfaceKeys) {
-                item.attachmentURL = attachment.url
-                item.attachmentAspectRatio =
-                    attachment.aspectRatio
+                if let attachment {
+                    item.attachmentURL = attachment.url
+                    item.attachmentAspectRatio =
+                        attachment.aspectRatio
+                    item.hasAttachmentWithoutURL = false
+                } else {
+                    item.hasAttachmentWithoutURL = true
+                }
                 return
             }
+        }
+    }
+
+    /// 旧形式（commentRenderer）で取れたコメントに
+    /// URL無し添付がある場合、新形式payload／surface側に
+    /// URLが入っていないかコメントID一致で補う。
+    /// WEB応答が両形式を併せ持つ形への備え
+    private static func fillAttachmentFromPayloads(
+        _ items: inout [CommentItem],
+        payloads: [(payload: JDict, entityKey: String?)],
+        surfaces: [JDict]) {
+        guard items.contains(
+            where: \.hasAttachmentWithoutURL),
+              !payloads.isEmpty || !surfaces.isEmpty
+        else { return }
+        for index in items.indices
+        where items[index].hasAttachmentWithoutURL {
+            let entry = payloads.first {
+                string(dict($0.payload["properties"])?
+                    ["commentId"]) == items[index].id
+            }
+            if let entry,
+               let attachment = commentAttachment(
+                   in: entry.payload) {
+                items[index].attachmentURL =
+                    attachment.url
+                items[index].attachmentAspectRatio =
+                    attachment.aspectRatio
+                items[index].hasAttachmentWithoutURL =
+                    false
+                continue
+            }
+            applySurfaceAttachment(
+                to: &items[index],
+                payload: entry?.payload,
+                entityKey: entry?.entityKey,
+                surfaces: surfaces)
         }
     }
 
@@ -4299,7 +4442,9 @@ enum ITParse {
             isCreatorHearted: heart.hearted,
             creatorHeartAvatarURL: heart.avatarURL,
             attachmentURL: attachment?.url,
-            attachmentAspectRatio: attachment?.aspectRatio
+            attachmentAspectRatio: attachment?.aspectRatio,
+            hasAttachmentWithoutURL: attachment == nil
+                && hasCommentAttachment(in: r)
         )
     }
 
@@ -4355,7 +4500,9 @@ enum ITParse {
             isCreatorHearted: hearted,
             creatorHeartAvatarURL: heartAvatarURL,
             attachmentURL: attachment?.url,
-            attachmentAspectRatio: attachment?.aspectRatio
+            attachmentAspectRatio: attachment?.aspectRatio,
+            hasAttachmentWithoutURL: attachment == nil
+                && hasCommentAttachment(in: payload)
         )
     }
 

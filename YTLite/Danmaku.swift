@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 弾幕コメント（ニコニコ風）。右から左へ流す。取得元は
 /// 時刻付きコメント（通常動画）／ライブチャット（配信中）／
@@ -13,6 +14,10 @@ struct DanmakuComment: Identifiable {
     /// 空文字はOFF時に表示しない（絵文字だけのコメント）。
     /// トグル切替で取得済み分も即切り替わるよう両方持つ
     var filteredText: String? = nil
+    /// 絵文字画像付き表示用の断片（無ければ平文表示）。
+    /// 画像化できる断片は表示幅が絵文字1個分になるため、
+    /// 移動距離の概算も断片から数える
+    var segments: [EmojiTextSegment] = []
     /// 移動距離の概算用。毎フレームtext.countを数え直さない
     let characterCount: Int
     let filteredCharacterCount: Int
@@ -35,19 +40,48 @@ struct DanmakuComment: Identifiable {
     var superChatText: UInt32? = nil
 
     init(time: Double, text: String,
-         filteredText: String? = nil, lane: Int? = nil,
+         filteredText: String? = nil,
+         segments: [EmojiTextSegment] = [],
+         lane: Int? = nil,
          isMember: Bool = false,
          superChatBackground: UInt32? = nil,
          superChatText: UInt32? = nil) {
         self.time = time
         self.text = text
         self.filteredText = filteredText
-        self.characterCount = text.count
-        self.filteredCharacterCount =
-            (filteredText ?? text).count
-        self.filteredIsBlank = (filteredText ?? text)
-            .trimmingCharacters(
-                in: .whitespacesAndNewlines).isEmpty
+        self.segments = segments
+        if segments.isEmpty {
+            self.characterCount = text.count
+            self.filteredCharacterCount =
+                (filteredText ?? text).count
+            self.filteredIsBlank = (filteredText ?? text)
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty
+        } else {
+            // 画像化できる断片はショートカット表記の
+            // 長さでなく絵文字1個分で数える（表記のまま
+            // 数えると移動距離が長くなり速度がずれる）。
+            // 画像なし絵文字OFF時は、画像URLが引けない
+            // カスタム絵文字断片を落とした分で数える
+            func effectiveCount(
+                _ list: [EmojiTextSegment]) -> Int {
+                list.reduce(0) {
+                    $0 + ($1.emojiURL != nil
+                        ? 1 : $1.text.count)
+                }
+            }
+            self.characterCount = effectiveCount(segments)
+            let kept = segments.filter {
+                !($0.isCustomEmoji && $0.emojiURL == nil)
+            }
+            self.filteredCharacterCount =
+                effectiveCount(kept)
+            self.filteredIsBlank = kept.allSatisfy {
+                $0.emojiURL == nil
+                    && $0.text.trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+            }
+        }
         self.lane = lane
         self.isMember = isMember
         self.superChatBackground = superChatBackground
@@ -883,6 +917,7 @@ final class DanmakuController: ObservableObject {
     private struct QueuedMessage {
         var text: String
         var filteredText: String?
+        var segments: [EmojiTextSegment] = []
         var isMember: Bool
         var superChatBackground: UInt32?
         var superChatText: UInt32?
@@ -1284,6 +1319,122 @@ final class DanmakuController: ObservableObject {
             .map { chatText($0) ?? "" }
     }
 
+    /// チャット断片を弾幕表示用に整える。学習済み
+    /// ショートカットは画像URLを補い、連結表記は
+    /// 切り分ける。通常テキストはchatTextと同じ整形
+    /// （改行を潰し標準絵文字を実絵文字に）を行い、
+    /// 全体で80文字までに切り詰める。画像化も
+    /// 画像なし判定も無い分は空を返し平文表示にする
+    private static func danmakuSegments(
+        from raw: [EmojiTextSegment]) -> [EmojiTextSegment] {
+        guard !raw.isEmpty else { return [] }
+        let store = EmojiImageStore.shared
+        var expanded: [EmojiTextSegment] = []
+        for segment in raw {
+            if segment.emojiURL == nil,
+               let url = store.resolvedURL(for: segment) {
+                expanded.append(.init(
+                    text: segment.text, emojiURL: url,
+                    isCustomEmoji: segment.isCustomEmoji))
+            } else if segment.emojiURL == nil,
+                      let pieces = store.splitKnownShortcuts(
+                        segment.text) {
+                for piece in pieces where !piece.text.isEmpty {
+                    expanded.append(.init(
+                        text: piece.text, emojiURL: piece.url,
+                        isCustomEmoji: piece.url != nil))
+                }
+            } else {
+                expanded.append(segment)
+            }
+        }
+        guard expanded.contains(where: {
+            $0.emojiURL != nil || $0.isCustomEmoji
+        }) else { return [] }
+        var result: [EmojiTextSegment] = []
+        var budget = 80
+        for segment in expanded {
+            guard budget > 0 else { break }
+            var text = segment.text
+            if segment.emojiURL == nil {
+                text = replacingStandardEmojiShortcuts(
+                    text.replacingOccurrences(
+                        of: "\n", with: " "))
+            }
+            if text.count > budget {
+                // 画像断片は表記の途中で切らず丸ごと落とす
+                if segment.emojiURL != nil { break }
+                text = String(text.prefix(budget))
+            }
+            budget -= segment.text.count
+            if !text.isEmpty || segment.emojiURL != nil {
+                result.append(.init(
+                    text: text, emojiURL: segment.emojiURL,
+                    isCustomEmoji: segment.isCustomEmoji))
+            }
+        }
+        return result
+    }
+
+    /// 時刻付きコメント本文中の既知ショートカットを
+    /// 画像断片に切り分ける（本文は時刻を抜いた後の
+    /// 文字列のため、元の断片とは位置が対応しない）。
+    /// 対応はコメント断片から学習済みの分だけ使う
+    private static func bodySegments(
+        _ body: String,
+        source: [EmojiTextSegment]) -> [EmojiTextSegment] {
+        guard !source.isEmpty else { return [] }
+        let store = EmojiImageStore.shared
+        store.learnShortcuts(source)
+        guard let pieces = store.splitKnownShortcuts(body),
+              pieces.contains(where: { $0.url != nil })
+        else { return [] }
+        // 画像URLが引けないカスタム絵文字も、元の断片に
+        // ある表記で切り分けて印を付ける（画像なし
+        // 絵文字OFF時に落とせるように）
+        let imageless = source.filter {
+            $0.isCustomEmoji && $0.emojiURL == nil
+                && $0.text.hasPrefix(":")
+                && $0.text.hasSuffix(":")
+                && $0.text.count > 2
+        }.map(\.text)
+        var result: [EmojiTextSegment] = []
+        for piece in pieces where !piece.text.isEmpty {
+            if piece.url != nil || imageless.isEmpty {
+                result.append(.init(
+                    text: piece.text, emojiURL: piece.url,
+                    isCustomEmoji: piece.url != nil))
+                continue
+            }
+            var rest = Substring(piece.text)
+            while !rest.isEmpty {
+                var best: (range: Range<Substring.Index>,
+                           token: String)? = nil
+                for token in imageless {
+                    guard let range = rest.range(of: token)
+                    else { continue }
+                    if best == nil
+                        || range.lowerBound
+                            < best!.range.lowerBound {
+                        best = (range, token)
+                    }
+                }
+                guard let best else {
+                    result.append(.init(text: String(rest)))
+                    break
+                }
+                if best.range.lowerBound > rest.startIndex {
+                    result.append(.init(text: String(
+                        rest[..<best.range.lowerBound])))
+                }
+                result.append(.init(
+                    text: best.token, isCustomEmoji: true))
+                rest = rest[best.range.upperBound...]
+            }
+        }
+        return result
+    }
+
     /// スパチャの背景色／文字色（ARGB整数）。応答の
     /// 公式色指定（body→headerの順）を優先し、色情報が
     /// 無い時だけ金額帯から公式の色を判定する。文字色が
@@ -1395,15 +1546,24 @@ final class DanmakuController: ObservableObject {
                 .learnShortcuts(message.segments)
         }
         var fresh: [(text: String, filteredText: String?,
+                     segments: [EmojiTextSegment],
                      isMember: Bool,
                      superChatBackground: UInt32?,
                      superChatText: UInt32?)] = []
         for message in unseen {
             if let text = Self.chatText(message.text) {
                 let colors = Self.superChatColors(message)
+                let segments = Self.danmakuSegments(
+                    from: message.segments)
+                // 流れる前に画像取得を始めておく
+                // （同じ絵文字はストア側で1回だけ取得）
+                if !segments.isEmpty {
+                    EmojiImageStore.shared.request(segments)
+                }
                 fresh.append((
                     text,
                     Self.filteredText(segments: message.segments),
+                    segments,
                     message.isMember,
                     colors?.background, colors?.text))
             }
@@ -1416,6 +1576,7 @@ final class DanmakuController: ObservableObject {
         liveQueue += fresh.map {
             QueuedMessage(text: $0.text,
                           filteredText: $0.filteredText,
+                          segments: $0.segments,
                           isMember: $0.isMember,
                           superChatBackground: $0.superChatBackground,
                           superChatText: $0.superChatText,
@@ -1473,6 +1634,7 @@ final class DanmakuController: ObservableObject {
             comments.append(DanmakuComment(
                 time: mediaNow, text: item.text,
                 filteredText: item.filteredText,
+                segments: item.segments,
                 lane: assignLane(),
                 isMember: item.isMember,
                 superChatBackground: item.superChatBackground,
@@ -1554,11 +1716,17 @@ final class DanmakuController: ObservableObject {
             guard let offset = message.offsetMs,
                   let text = Self.chatText(message.text) else { continue }
             let colors = Self.superChatColors(message)
+            let segments = Self.danmakuSegments(
+                from: message.segments)
+            if !segments.isEmpty {
+                EmojiImageStore.shared.request(segments)
+            }
             fresh.append(DanmakuComment(
                 time: Double(offset) / 1000,
                 text: text,
                 filteredText: Self.filteredText(
                     segments: message.segments),
+                segments: segments,
                 isMember: message.isMember,
                 superChatBackground: colors?.background,
                 superChatText: colors?.text))
@@ -1763,30 +1931,37 @@ final class DanmakuController: ObservableObject {
                 }
             }
             guard !entries.isEmpty else { continue }
+            var filteredByTime: [Double: String]? = nil
             if let filteredRaw = filteredRawText(
                 segments: comment.segments) {
                 // 落とした側も同じ時刻で本文だけ差し替える
                 // （時刻表記は通常テキスト断片なので落ちない）
-                var filteredByTime: [Double: String] = [:]
+                var byTime: [Double: String] = [:]
                 for entry in parseTimedAll(filteredRaw)
-                where filteredByTime[entry.time] == nil {
-                    filteredByTime[entry.time] = entry.text
+                where byTime[entry.time] == nil {
+                    byTime[entry.time] = entry.text
                 }
-                if filteredByTime.isEmpty,
+                if byTime.isEmpty,
                    let seconds = comment.timedSeconds {
                     let body = cleanedTimedBody(filteredRaw)
                     if !body.isEmpty, body.count <= 80 {
-                        filteredByTime[seconds] = body
+                        byTime[seconds] = body
                     }
                 }
-                for entry in entries {
-                    collected.append(DanmakuComment(
-                        time: entry.time, text: entry.text,
-                        filteredText: filteredByTime[entry.time]
-                            ?? ""))
+                filteredByTime = byTime
+            }
+            for entry in entries {
+                let segments = bodySegments(
+                    entry.text, source: comment.segments)
+                if !segments.isEmpty {
+                    EmojiImageStore.shared.request(segments)
                 }
-            } else {
-                collected += entries
+                collected.append(DanmakuComment(
+                    time: entry.time, text: entry.text,
+                    filteredText: filteredByTime.map {
+                        $0[entry.time] ?? ""
+                    },
+                    segments: segments))
             }
         }
         return collected.sorted { $0.time < $1.time }
@@ -1848,6 +2023,8 @@ struct DanmakuOverlayView: View {
                         // たびに文字と影の描画がCPU側で走る
                         DanmakuTextView(
                             text: item.text,
+                            segments: item.comment.segments,
+                            imagelessEmojiOn: imagelessEmojiOn,
                             fontSize: clampedFontSize,
                             isMember: item.comment.isMember,
                             superChatBackground:
@@ -1978,6 +2155,11 @@ struct DanmakuOverlayView: View {
 /// 配置側で同じ分だけ戻して従来の位置に合わせる
 private struct DanmakuTextView: View, Equatable {
     let text: String
+    /// 絵文字画像付き断片（無ければ平文textを表示）
+    var segments: [EmojiTextSegment] = []
+    /// 画像なし絵文字表示。OFF時は画像URLが引けない
+    /// カスタム絵文字断片を落とす（チャット欄と同じ）
+    var imagelessEmojiOn = true
     let fontSize: Double
     /// メンバーは緑色。チャット欄のメンバー名と
     /// 同じ色相で、映像上でも読めるよう明るめにする
@@ -2013,8 +2195,79 @@ private struct DanmakuTextView: View, Equatable {
         return luminance > 0.4 ? .black : .white
     }
 
+    static func == (lhs: DanmakuTextView,
+                    rhs: DanmakuTextView) -> Bool {
+        lhs.text == rhs.text
+            && lhs.segments == rhs.segments
+            && lhs.imagelessEmojiOn == rhs.imagelessEmojiOn
+            && lhs.fontSize == rhs.fontSize
+            && lhs.isMember == rhs.isMember
+            && lhs.superChatBackground
+                == rhs.superChatBackground
+            && lhs.superChatText == rhs.superChatText
+    }
+
+    private let store = EmojiImageStore.shared
+    @State private var emojiRevision = 0
+
+    /// 断片をTextへ合成する（チャット欄のEmojiTextView
+    /// と同じ規則）。未取得の間はショートカット表記で
+    /// 出し、取得できたらその弾幕だけ差し替わる
+    private var composedText: Text {
+        guard !segments.isEmpty else {
+            return Text(verbatim: text)
+        }
+        var result = Text(verbatim: "")
+        for segment in segments {
+            if let image = store.image(for: segment) {
+                result = result + emojiText(image)
+            } else if store.resolvedURL(for: segment) == nil,
+                      let pieces =
+                        store.splitKnownShortcuts(segment.text) {
+                for piece in pieces {
+                    if let url = piece.url,
+                       let image = store.image(for: url) {
+                        result = result + emojiText(image)
+                    } else {
+                        result = result
+                            + Text(verbatim: piece.text)
+                    }
+                }
+            } else if !imagelessEmojiOn,
+                      segment.isCustomEmoji,
+                      store.resolvedURL(for: segment) == nil {
+                continue
+            } else {
+                result = result + Text(verbatim: segment.text)
+            }
+        }
+        return result
+    }
+
+    private func emojiText(_ image: UIImage) -> Text {
+        // ストアの画像は16pt。弾幕の文字サイズに合わせて
+        // 拡大縮小する（合成は画像到着・サイズ変更時だけ）
+        let side = CGFloat(fontSize)
+        let scaled: UIImage
+        if abs(side - 16) < 0.5 {
+            scaled = image
+        } else {
+            let format = UIGraphicsImageRendererFormat.default()
+            format.opaque = false
+            scaled = UIGraphicsImageRenderer(
+                size: CGSize(width: side, height: side),
+                format: format).image { _ in
+                image.draw(in: CGRect(
+                    x: 0, y: 0, width: side, height: side))
+            }.withRenderingMode(.alwaysOriginal)
+        }
+        return Text(Image(uiImage: scaled))
+            .baselineOffset(-side * 0.2)
+    }
+
     var body: some View {
-        Text(text)
+        let _ = emojiRevision
+        return composedText
             .font(.system(size: fontSize, weight: .bold))
             .foregroundColor(textColor)
             .shadow(color: superChatBackground == nil
@@ -2032,5 +2285,16 @@ private struct DanmakuTextView: View, Equatable {
                         argbColor($0)
                     } ?? .clear))
             .drawingGroup()
+            .onReceive(store.changes(for: segments)) { _ in
+                // 画像が届いた弾幕だけ作り直す
+                emojiRevision += 1
+            }
+            .task(id: segments) {
+                // 取得済みでない分の保険（通常は投入時に
+                // 取得開始済み。同じ絵文字は1回だけ取得）
+                if !segments.isEmpty {
+                    store.request(segments)
+                }
+            }
     }
 }
