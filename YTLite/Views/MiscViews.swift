@@ -2995,7 +2995,7 @@ private struct WidgetLayoutEditor: View {
     // そのままのpt数で実物通りに見える
     private var artworkSize: CGFloat {
         switch sizeKey {
-        case "small": return 44
+        case "small": return 40
         case "large": return 168
         default: return 104
         }
@@ -3027,7 +3027,7 @@ private struct WidgetLayoutEditor: View {
 
     private var controlSize: CGFloat {
         switch sizeKey {
-        case "small": return 30
+        case "small": return 24
         case "large": return 34
         default: return 28
         }
@@ -3076,10 +3076,19 @@ private struct WidgetLayoutEditor: View {
 
     private func textWidth(width: CGFloat) -> CGFloat {
         switch sizeKey {
-        case "small": return width * 0.78
+        case "small": return width
         case "large": return min(width * 0.78, 240)
         default: return width * 0.58
         }
+    }
+
+    /// 進捗バーの幅。ウィジェット本体と同じく、
+    /// 中は右列（曲名と同じ幅）に収める
+    private func progressWidth(width: CGFloat) -> CGFloat {
+        let k = width / (actualSize.width - 32)
+        return sizeKey == "medium"
+            ? textWidth(width: width)
+            : max(0, width - 16 * k)
     }
 
     /// 部品の概算サイズ。ウィジェット本体と同じ計算で、
@@ -3103,8 +3112,9 @@ private struct WidgetLayoutEditor: View {
             return CGSize(width: controlSize * k,
                           height: controlSize * k)
         case .progress:
-            return CGSize(width: max(0, size.width - 16),
-                          height: 24 * k)
+            return CGSize(
+                width: progressWidth(width: size.width),
+                height: (sizeKey == "small" ? 12 : 24) * k)
         }
     }
 
@@ -3136,29 +3146,49 @@ private struct WidgetLayoutEditor: View {
 
     var body: some View {
         Group {
-            HStack(spacing: 0) {
+            // 公式チップと同じ、選択中だけ反転する
+            // セグメント。.borderedだと各ボタンに
+            // 青い枠が付き、入れ物と二重になって見える
+            HStack(spacing: 2) {
                 ForEach([("small", L("小")),
                          ("medium", L("中")),
                          ("large", L("大"))],
                         id: \.0) { key, label in
+                    let isSelected = sizeKey == key
                     Button {
-                        sizeKey = key
+                        withAnimation(
+                            .easeInOut(duration: 0.18)) {
+                            sizeKey = key
+                        }
                     } label: {
                         Text(verbatim: label)
+                            .font(.subheadline.weight(
+                                isSelected
+                                    ? .semibold : .medium))
+                            .foregroundStyle(isSelected
+                                ? YTColor.background
+                                : YTColor.secondaryText)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(sizeKey == key
-                                ? YTColor.surfaceDim
-                                : Color.clear)
-                            .clipShape(RoundedRectangle(
-                                cornerRadius: 8))
+                            .frame(height: 32)
+                            .background(
+                                isSelected
+                                    ? YTColor.primaryText
+                                    : Color.clear,
+                                in: RoundedRectangle(
+                                    cornerRadius: 8,
+                                    style: .continuous))
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(
+                        isSelected ? .isSelected : [])
                 }
             }
-            .padding(2)
-            .background(YTColor.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .padding(3)
+            .background(
+                YTColor.background,
+                in: RoundedRectangle(
+                    cornerRadius: 11, style: .continuous))
             GeometryReader { outer in
               GeometryReader { geo in
                 ZStack {
@@ -3180,13 +3210,13 @@ private struct WidgetLayoutEditor: View {
             }
             .aspectRatio(aspect / widthFraction,
                          contentMode: .fit)
-            HStack {
+            HStack(spacing: 8) {
                 Text(verbatim: L(
                     "部品をドラッグして移動"))
                     .font(.caption)
-                    .foregroundColor(YTColor.secondaryText)
+                    .foregroundStyle(YTColor.secondaryText)
                 Spacer()
-                Button(L("配置を戻す")) {
+                Button {
                     var updated = config
                     for part in MusicWidgetPart.allCases {
                         updated.placements.removeValue(
@@ -3201,9 +3231,19 @@ private struct WidgetLayoutEditor: View {
                             forKey: "\(sizeKey).\(part.rawValue)")
                     }
                     config = updated
+                } label: {
+                    Label(L("配置を戻す"),
+                          systemImage:
+                            "arrow.counterclockwise")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(YTColor.primaryText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(
+                            YTColor.background,
+                            in: Capsule())
                 }
-                .font(.caption)
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
             }
             offsetControls
         }
@@ -3222,38 +3262,122 @@ private struct WidgetLayoutEditor: View {
         }
     }
 
+    /// 選択中部品の微調整。行の面より一段沈めた
+    /// カードにまとめ、矢印は十字キー、中央は
+    /// リセット、右に x / y の入力欄を積む
     private var offsetControls: some View {
-        return VStack(spacing: 6) {
-            HStack {
+        // 表示は既定配置からのずれ。既定のずれ自体は
+        // 見せない（0が既定の位置）
+        let base = config.baseOffset(
+            part: selected, sizeKey: sizeKey)
+        let absolute = config.offset(
+            part: selected, sizeKey: sizeKey)
+        let offset = (x: absolute.x - base.x,
+                      y: absolute.y - base.y)
+        let isReset = config.offsets[
+            "\(sizeKey).\(selected.rawValue)"] == nil
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Text(verbatim: partName(selected))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YTColor.primaryText)
                 Spacer()
+                Text(verbatim:
+                    "x \(Int(offset.x.rounded()))"
+                    + " · y \(Int(offset.y.rounded()))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(YTColor.secondaryText)
             }
-            .font(.caption)
             HStack(spacing: 12) {
-                arrowButton("chevron.left") { adjust(dx: -1, dy: 0) }
-                arrowButton("chevron.up") { adjust(dx: 0, dy: -1) }
-                arrowButton("chevron.down") { adjust(dx: 0, dy: 1) }
-                arrowButton("chevron.right") { adjust(dx: 1, dy: 0) }
-                Button(L("戻す")) {
-                    var updated = config
-                    updated.offsets.removeValue(
-                        forKey: "\(sizeKey).\(selected.rawValue)")
-                    config = updated
+                VStack(spacing: 4) {
+                    HStack(spacing: 4) {
+                        Color.clear
+                            .frame(width: 38, height: 38)
+                        arrowButton("chevron.up") {
+                            adjust(dx: 0, dy: -1)
+                        }
+                        Color.clear
+                            .frame(width: 38, height: 38)
+                    }
+                    HStack(spacing: 4) {
+                        arrowButton("chevron.left") {
+                            adjust(dx: -1, dy: 0)
+                        }
+                        Button {
+                            var updated = config
+                            updated.offsets.removeValue(
+                                forKey: "\(sizeKey).\(selected.rawValue)")
+                            config = updated
+                        } label: {
+                            Image(systemName:
+                                "arrow.counterclockwise")
+                                .font(.system(
+                                    size: 13,
+                                    weight: .semibold))
+                                .foregroundStyle(
+                                    YTColor.primaryText)
+                                .frame(
+                                    width: 38, height: 38)
+                                .background(
+                                    YTColor.surface,
+                                    in: RoundedRectangle(
+                                        cornerRadius: 10,
+                                        style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isReset)
+                        .opacity(isReset ? 0.35 : 1)
+                        .accessibilityLabel(L("戻す"))
+                        arrowButton("chevron.right") {
+                            adjust(dx: 1, dy: 0)
+                        }
+                    }
+                    HStack(spacing: 4) {
+                        Color.clear
+                            .frame(width: 38, height: 38)
+                        arrowButton("chevron.down") {
+                            adjust(dx: 0, dy: 1)
+                        }
+                        Color.clear
+                            .frame(width: 38, height: 38)
+                    }
                 }
-                .buttonStyle(.borderless)
+                VStack(spacing: 8) {
+                    offsetField("x", isX: true)
+                    offsetField("y", isX: false)
+                }
             }
-            HStack {
-                Text(verbatim: "横")
-                TextField("0", value: offsetBinding(isX: true),
-                          format: .number)
-                    .keyboardType(.numbersAndPunctuation)
-                Text(verbatim: "縦")
-                TextField("0", value: offsetBinding(isX: false),
-                          format: .number)
-                    .keyboardType(.numbersAndPunctuation)
-            }
-            .font(.caption)
         }
+        .padding(12)
+        .background(
+            YTColor.background,
+            in: RoundedRectangle(
+                cornerRadius: 14, style: .continuous))
+    }
+
+    private func offsetField(
+        _ label: String, isX: Bool
+    ) -> some View {
+        HStack(spacing: 4) {
+            Text(verbatim: label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(YTColor.secondaryText)
+            TextField("0", value: offsetBinding(isX: isX),
+                      format: .number)
+                .keyboardType(.numbersAndPunctuation)
+                .multilineTextAlignment(.trailing)
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(YTColor.primaryText)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        // 十字キー（38×3＋間隔4×2）の高さに
+        // 2欄で合わせる
+        .frame(height: 57)
+        .background(
+            YTColor.surface,
+            in: RoundedRectangle(
+                cornerRadius: 10, style: .continuous))
     }
 
     private func partName(_ part: MusicWidgetPart) -> String {
@@ -3271,17 +3395,23 @@ private struct WidgetLayoutEditor: View {
     private func offsetBinding(isX: Bool) -> Binding<Double> {
         Binding(
             get: {
+                // 既定配置からのずれとして見せる
+                let base = config.baseOffset(
+                    part: selected, sizeKey: sizeKey)
                 let off = config.offset(
                     part: selected, sizeKey: sizeKey)
-                return isX ? off.x : off.y
+                return isX ? off.x - base.x : off.y - base.y
             },
             set: { value in
                 var updated = config
+                let base = updated.baseOffset(
+                    part: selected, sizeKey: sizeKey)
                 let off = updated.offset(
                     part: selected, sizeKey: sizeKey)
                 updated.offsets[
                     "\(sizeKey).\(selected.rawValue)"] =
-                    isX ? [value, off.y] : [off.x, value]
+                    isX ? [value + base.x, off.y]
+                        : [off.x, value + base.y]
                 config = updated
             })
     }
@@ -3289,19 +3419,33 @@ private struct WidgetLayoutEditor: View {
     private func adjust(dx: Double, dy: Double) {
         var updated = config
         let off = updated.offset(part: selected, sizeKey: sizeKey)
+        // 既に保存されている小数のずれも、
+        // 十字キーを押した時点で整数に寄せる
         updated.offsets["\(sizeKey).\(selected.rawValue)"] =
-            [off.x + dx, off.y + dy]
+            [(off.x + dx).rounded(),
+             (off.y + dy).rounded()]
         config = updated
     }
 
     private func arrowButton(
         _ icon: String, action: @escaping () -> Void
     ) -> some View {
+        // 十字キーの1マス。長押しリピートは
+        // 下のドラッグ監視だけで行う（長押し
+        // ジェスチャと重ねると二重に進む）
         Button(action: action) {
             Image(systemName: icon)
-                .frame(width: 36, height: 28)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(YTColor.primaryText)
+                .frame(width: 38, height: 38)
+                .background(
+                    YTColor.surface,
+                    in: RoundedRectangle(
+                        cornerRadius: 10,
+                        style: .continuous))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
@@ -3320,17 +3464,6 @@ private struct WidgetLayoutEditor: View {
                     repeatTask?.cancel()
                     repeatTask = nil
                 })
-        .background(YTColor.surfaceDim)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .onLongPressGesture(minimumDuration: 0.4) {
-            Task {
-                for _ in 0..<20 {
-                    action()
-                    try? await Task.sleep(
-                        nanoseconds: 100_000_000)
-                }
-            }
-        }
     }
 
     @ViewBuilder
@@ -3368,13 +3501,16 @@ private struct WidgetLayoutEditor: View {
             ProgressView(value: elapsed, total: total)
                 .progressViewStyle(.linear)
                 .tint(.white)
-            HStack {
-                Text(verbatim: timeText(elapsed))
-                Spacer()
-                Text(verbatim: timeText(total))
+            // 小は実物と同じくバーだけ
+            if sizeKey != "small" {
+                HStack {
+                    Text(verbatim: timeText(elapsed))
+                    Spacer()
+                    Text(verbatim: timeText(total))
+                }
+                .font(.system(size: 11))
+                .opacity(0.75)
             }
-            .font(.system(size: 11))
-            .opacity(0.75)
         }
     }
 
@@ -3436,12 +3572,17 @@ private struct WidgetLayoutEditor: View {
                         var updated = config
                         let off = updated.offset(
                             part: part, sizeKey: sizeKey)
+                        // ドラッグ量は連続値なので、そのまま
+                        // 足すと小数だらけになる。十字キーと
+                        // 同じ1pt刻みに丸めて保存する
                         updated.offsets[
                             "\(sizeKey).\(part.rawValue)"] = [
-                            off.x + value.translation.width
-                                / (size.width / actualSize.width),
-                            off.y + value.translation.height
-                                / (size.width / actualSize.width)]
+                            (off.x + value.translation.width
+                                / (size.width / actualSize.width))
+                                .rounded(),
+                            (off.y + value.translation.height
+                                / (size.width / actualSize.width))
+                                .rounded()]
                         config = updated
                         dragging = nil
                         dragTranslation = .zero
@@ -3508,8 +3649,9 @@ private struct WidgetLayoutEditor: View {
                         size: controlSize * 0.8 * k)
         case .progress:
             previewProgress
-                .frame(width: max(0, width - 16 * k),
-                       height: 24 * k)
+                .frame(width: progressWidth(width: width),
+                       height: (sizeKey == "small"
+                           ? 12 : 24) * k)
         }
     }
 

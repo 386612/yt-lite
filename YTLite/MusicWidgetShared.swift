@@ -85,8 +85,30 @@ struct MusicWidgetConfig: Codable, Equatable {
     var placementGridVersion = 2
     var offsets: [String: [Double]] = [:]
     func offset(part: MusicWidgetPart, sizeKey: String) -> (x: Double, y: Double) {
-        let v = offsets["\(sizeKey).\(part.rawValue)"] ?? []
-        return (v.count > 0 ? v[0] : 0, v.count > 1 ? v[1] : 0)
+        if let v = offsets["\(sizeKey).\(part.rawValue)"] {
+            return (v.count > 0 ? v[0] : 0,
+                    v.count > 1 ? v[1] : 0)
+        }
+        return baseOffset(part: part, sizeKey: sizeKey)
+    }
+
+    /// 保存済みのずれが無い時に効く既定のずれ。
+    /// 既定配置の部品だけに効かせる。配置を保存済みの
+    /// 部品にまで足すと、利用者の配置が勝手にずれる
+    func baseOffset(part: MusicWidgetPart,
+                    sizeKey: String) -> (x: Double, y: Double) {
+        if placements["\(sizeKey).\(part.rawValue)"] != nil {
+            return (0, 0)
+        }
+        switch part {
+        case .previous, .playPause, .next:
+            if placements["\(sizeKey).controls"] != nil {
+                return (0, 0)
+            }
+        case .artwork, .title, .artist, .progress:
+            break
+        }
+        return Self.defaultOffset(part: part, sizeKey: sizeKey)
     }
 
     init() {}
@@ -143,7 +165,11 @@ struct MusicWidgetConfig: Codable, Equatable {
         return (row * 2) * gridColumns + column * 2
     }
 
-    /// サイズごとの既定配置（従来の見た目に寄せた枠）
+    /// サイズごとの既定配置。小は上からアートワーク・
+    /// 曲名・アーティスト・進捗・操作、中は左に
+    /// アートワーク、右列に曲名・アーティスト・操作・
+    /// 進捗、大は中央アートワークの下に曲名・
+    /// アーティスト・進捗・操作を積む
     static func defaultPlacement(
         part: MusicWidgetPart, sizeKey: String) -> Int {
         switch (sizeKey, part) {
@@ -155,20 +181,53 @@ struct MusicWidgetConfig: Codable, Equatable {
         case ("small", .next): return 44
         case ("small", .progress): return 37
         case ("large", .artwork): return 2
-        case ("large", .title): return 20
+        case ("large", .title): return 25
         case ("large", .artist): return 30
-        case ("large", .previous): return 40
+        case ("large", .previous): return 41
         case ("large", .playPause): return 42
-        case ("large", .next): return 44
+        case ("large", .next): return 43
         case ("large", .progress): return 37
         // medium（既定）
         case (_, .artwork): return 20
         case (_, .title): return 14
         case (_, .artist): return 24
-        case (_, .previous): return 40
-        case (_, .playPause): return 42
-        case (_, .next): return 44
+        case (_, .previous): return 32
+        case (_, .playPause): return 33
+        case (_, .next): return 34
         case (_, .progress): return 37
+        }
+    }
+
+    /// 既定配置の枠中心から、部品同士が重ならない
+    /// 位置までのずれ（pt）。枠だけでは小・中の
+    /// 縦方向が14pt刻みになり、進捗と操作ボタンが
+    /// 必ず重なるため、既定値として持つ
+    static func defaultOffset(
+        part: MusicWidgetPart, sizeKey: String
+    ) -> (x: Double, y: Double) {
+        switch (sizeKey, part) {
+        case ("small", .title): return (0, -3)
+        case ("small", .artist): return (0, -7)
+        case ("small", .progress): return (0, -9)
+        case ("small", .artwork),
+             ("small", .previous),
+             ("small", .playPause),
+             ("small", .next): return (0, 0)
+        case ("large", .artwork): return (0, 6)
+        case ("large", .title): return (0, 2)
+        case ("large", .artist): return (0, 0)
+        case ("large", .previous): return (1, -6)
+        case ("large", .playPause): return (0, -6)
+        case ("large", .next): return (-1, -6)
+        case ("large", .progress): return (0, -6)
+        // medium（既定）
+        case (_, .title): return (-4, -9)
+        case (_, .artist): return (-4, -8)
+        case (_, .previous): return (-3, -12)
+        case (_, .playPause): return (3, -12)
+        case (_, .next): return (9, -12)
+        case (_, .progress): return (64, 2)
+        case (_, .artwork): return (0, 0)
         }
     }
 

@@ -144,9 +144,9 @@ struct MusicWidgetView: View {
     // MARK: サイズ別
 
     private var smallView: some View {
-        gridView(sizeKey: "small", artworkSize: 44,
+        gridView(sizeKey: "small", artworkSize: 40,
                  artworkCorner: 8, titleSize: 14,
-                 artistSize: 12, controlSize: 30)
+                 artistSize: 12, controlSize: 24)
     }
 
     private var mediumView: some View {
@@ -240,19 +240,29 @@ struct MusicWidgetView: View {
         case .next:
             nextButton(size: controlSize * 0.8)
         case .progress:
-            progressView
-                .frame(width: max(0, width - 16),
-                       height: 24)
+            progressView(sizeKey: sizeKey)
+                .frame(width: progressWidth(sizeKey: sizeKey,
+                                            width: width),
+                       height: sizeKey == "small" ? 12 : 24)
         }
     }
 
     private func textWidth(sizeKey: String,
                            width: CGFloat) -> CGFloat {
         switch sizeKey {
-        case "small": return width * 0.78
+        case "small": return width
         case "large": return min(width * 0.78, 240)
         default: return width * 0.58
         }
+    }
+
+    /// 進捗バーの幅。中はアートワークに被らない
+    /// よう右列（曲名と同じ幅）に収める
+    private func progressWidth(sizeKey: String,
+                               width: CGFloat) -> CGFloat {
+        sizeKey == "medium"
+            ? textWidth(sizeKey: sizeKey, width: width)
+            : max(0, width - 16)
     }
 
     /// 部品の概算サイズ。枠中心への配置で
@@ -283,8 +293,9 @@ struct MusicWidgetView: View {
                           height: controlSize)
         case .progress:
             return CGSize(
-                width: max(0, geoSize.width - 16),
-                height: 24)
+                width: progressWidth(sizeKey: sizeKey,
+                                     width: geoSize.width),
+                height: sizeKey == "small" ? 12 : 24)
         }
     }
 
@@ -402,7 +413,7 @@ struct MusicWidgetView: View {
     }
 
     @ViewBuilder
-    private var progressView: some View {
+    private func progressView(sizeKey: String) -> some View {
         if state.hasTrack, state.duration > 0 {
             let elapsed = state.estimatedElapsed(at: entry.date)
             VStack(spacing: 2) {
@@ -424,13 +435,17 @@ struct MusicWidgetView: View {
                     .progressViewStyle(.linear)
                     .tint(.white)
             }
-            HStack {
-                Text(timeText(elapsed))
-                Spacer()
-                Text(timeText(state.duration))
+            // 小は時刻まで出すと操作ボタンと重なる
+            // ため、バーだけにする
+            if sizeKey != "small" {
+                HStack {
+                    Text(timeText(elapsed))
+                    Spacer()
+                    Text(timeText(state.duration))
+                }
+                .font(.system(size: 11))
+                .opacity(0.75)
             }
-            .font(.system(size: 11))
-            .opacity(0.75)
             }
         }
     }
