@@ -47,7 +47,7 @@ enum OAuth {
     }
 
     /// OAuth ログイン済みか（refresh token を保持しているか）
-    static var isLoggedIn: Bool { Settings.isLoggedIn }
+    static var isLoggedIn: Bool { Settings.oauthLoggedIn }
 
     /// ログイン世代。ログアウトのたびに進め、通信中だった
     /// ログイン／トークン更新が、完了時に古いトークンを

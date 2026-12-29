@@ -940,10 +940,12 @@ enum InnerTube {
     enum PlayerAuth {
         case guest
         case oauth
+        case cookie
         var label: String {
             switch self {
             case .guest: return L("ゲスト")
             case .oauth: return L("認証")
+            case .cookie: return "Cookie"
             }
         }
     }
@@ -1587,10 +1589,10 @@ enum InnerTube {
                 "tracking取得: 設定OFF（サーバー履歴OFF）")
             return nil
         }
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Diag.record(
                 Diag.history,
-                "tracking取得: OAuth未ログイン"
+                "tracking取得: 未ログイン"
                     + "（サーバー履歴は送信しない）")
             return nil
         }
@@ -1604,11 +1606,38 @@ enum InnerTube {
             return nil
         }
         if Task.isCancelled { return nil }
+        // Cookie→TVの順で試す
+        var attempts: [(Client, PlayerAuth)] = []
+        if CookieAuth.isLoggedIn {
+            attempts.append((.webData, .cookie))
+        }
+        if OAuth.isLoggedIn {
+            attempts.append((.tv, .oauth))
+        }
+        var lastFailure: (String, Bool)?
+        for (client, auth) in attempts {
+            if let tracking = await trackingAttempt(
+                    videoID: videoID, client: client,
+                    auth: auth,
+                    failure: &lastFailure) {
+                return tracking
+            }
+            if Task.isCancelled { return nil }
+        }
+        return finishTrackingFailure(
+            attemptLine: lastFailure?.0 ?? "試行なし",
+            botDetected: lastFailure?.1 ?? false)
+    }
+
+    private static func trackingAttempt(
+        videoID: String, client: Client, auth: PlayerAuth,
+        failure: inout (String, Bool)?)
+        async -> PlaybackTracking? {
         var attemptLine: String
         var botDetected = false
         do {
             let fetched = try await fetchPlayerJSON(
-                videoID: videoID, client: .tv, auth: .oauth,
+                videoID: videoID, client: client, auth: auth,
                 minInterval: 2.0)
             if fetched.diag.playability == "LOGIN_REQUIRED" {
                 botDetected = true
@@ -1617,9 +1646,8 @@ enum InnerTube {
                 attemptLine = fetched.diag.line
                     + " authApplied=false"
                     + "（ゲスト扱いのため不使用）"
-                return finishTrackingFailure(
-                    attemptLine: attemptLine,
-                    botDetected: botDetected)
+                failure = (attemptLine, botDetected)
+                return nil
             }
             // LOGIN_REQUIREDはbot判定でゲスト同等なので使わない。
             // 一方TV＋OAuthは形式が取れずUNPLAYABLEでも、
@@ -1635,12 +1663,11 @@ enum InnerTube {
                     + " 不採用=playability"
                     + "\(state ?? "不明")"
                     + " " + playbackTrackingDiag(fetched.json)
-                return finishTrackingFailure(
-                    attemptLine: attemptLine,
-                    botDetected: botDetected)
+                failure = (attemptLine, botDetected)
+                return nil
             }
             if let tracking = parsePlaybackTracking(
-                    fetched.json, auth: .oauth),
+                    fetched.json, auth: auth),
                tracking.playbackURL != nil {
                 // UNPLAYABLEでのtracking採用だけではbot
                 // クールダウンを解除しない（再生可否とは別）
@@ -1668,12 +1695,11 @@ enum InnerTube {
             attemptLine = failure.diag.line
         } catch {
             if Task.isCancelled { return nil }
-            attemptLine = label(client: .tv, auth: .oauth)
+            attemptLine = label(client: client, auth: auth)
                 + ": " + error.localizedDescription
         }
-        return finishTrackingFailure(
-            attemptLine: attemptLine,
-            botDetected: botDetected)
+        failure = (attemptLine, botDetected)
+        return nil
     }
 
     private static func finishTrackingFailure(
@@ -1707,8 +1733,9 @@ enum InnerTube {
                                    isWatchtime: Bool,
                                    isFinal: Bool) async {
         guard Settings.serverHistoryEnabled,
-              OAuth.isLoggedIn,
-              tracking.auth == .oauth,
+              tracking.auth == .oauth || tracking.auth == .cookie,
+              tracking.auth == .cookie
+                ? CookieAuth.isLoggedIn : OAuth.isLoggedIn,
               let base = isWatchtime ? tracking.watchtimeURL
                   : tracking.playbackURL
         else { return }
@@ -1746,8 +1773,14 @@ enum InnerTube {
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard await Auth.applyOAuth(to: &request) else { return }
-        let client = Client.tv
+        if tracking.auth == .cookie {
+            CookieAuth.apply(to: &request)
+        } else {
+            guard await Auth.applyOAuth(to: &request)
+            else { return }
+        }
+        let client = tracking.auth == .cookie
+            ? Client.webData : Client.tv
         InnerTubeTransport.applyClientHeaders(
             to: &request, profile: client)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
@@ -1901,7 +1934,8 @@ enum InnerTube {
         func accountChanged() -> Bool {
             auth == .oauth && Auth.loginScope != loginScope
         }
-        var authApplied = auth == .oauth && OAuth.isLoggedIn
+        var authApplied = (auth == .oauth && OAuth.isLoggedIn)
+            || (auth == .cookie && CookieAuth.isLoggedIn)
         try Task.checkCancellation()
         // visitorDataはゲスト候補だけにゲスト用を付ける。
         // TV＋OAuthはvisitorDataを混ぜるとセッション不整合に
@@ -1911,9 +1945,9 @@ enum InnerTube {
             // AAC probe403で引き直した個体。保存済みは
             // 通った場合だけ呼び出し側が置き換える
             visitorData = visitorDataOverride
-        } else if client == .tv {
-            // TV文脈にはOAuth成功時も失敗時もvisitorDataを
-            // 付けない（失敗時にゲスト用を混ぜない）
+        } else if client == .tv || auth == .cookie {
+            // TV文脈とCookie認証にはvisitorDataを付けない
+            // （失敗時にゲスト用を混ぜない）
             visitorData = ""
         } else {
             visitorData = await ensureVisitorData()
@@ -1999,6 +2033,13 @@ enum InnerTube {
                 to: &request, forceRefresh: retriedAfterRefresh)
             if !authApplied {
                 diag.detail = L("トークン取得失敗（ゲスト扱い）")
+            }
+        case .cookie:
+            authApplied = CookieAuth.isLoggedIn
+            if authApplied {
+                CookieAuth.apply(to: &request)
+            } else {
+                diag.detail = "Cookie未ログイン（ゲスト扱い）"
             }
         }
         try Task.checkCancellation()

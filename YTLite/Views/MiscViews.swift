@@ -4436,8 +4436,7 @@ struct SettingsSheetView: View {
 
     fileprivate var accountPage: some View {
         Form {
-            oauthSection
-            cookieSection
+            accountSection
         }
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4988,7 +4987,7 @@ struct SettingsSheetView: View {
                 doneMessage = L("検索履歴をクリアしました。")
             }
         } header: {
-            infoHeader(L("履歴とプライバシー"), L("サーバー履歴はデバイスコードログイン時のみ。再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。Musicの再生はサーバー履歴にもローカル履歴にも送らない。"))
+            infoHeader(L("履歴とプライバシー"), L("再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。Musicの再生はサーバー履歴にもローカル履歴にも送らない。"))
         }
     }
 
@@ -5292,9 +5291,11 @@ struct SettingsSheetView: View {
         return Lf("あと%@分", "\(max(1, Int(remaining / 60)))")
     }
 
+    /// アカウント（案A）。1セクションに2方式を並べる。
+    /// 最終的にはどちらのログインだけでも全部使える形にする
     @ViewBuilder
-    private var oauthSection: some View {
-        Section(LK("アカウント")) {
+    private var accountSection: some View {
+        Section {
             if oauthLoggedIn {
                 HStack(spacing: 14) {
                     ZStack {
@@ -5304,15 +5305,17 @@ struct SettingsSheetView: View {
                                     maxPixelSize: 168, fadesIn: false)
                             .scaledToFill()
                     }
-                    .frame(width: 56, height: 56)
+                    .frame(width: 48, height: 48)
                     .clipShape(Circle())
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: accountInfo?.name ?? L("アカウント"))
-                            .font(.headline)
-                        if let handle = accountInfo?.handle {
-                            Text(verbatim: handle)
-                                .font(.subheadline)
-                                .foregroundColor(.gray)
+                        HStack(spacing: 6) {
+                            Text(verbatim: accountInfo?.name ?? L("アカウント"))
+                                .font(.headline)
+                            if let handle = accountInfo?.handle {
+                                Text(verbatim: handle)
+                                    .font(.subheadline)
+                                    .foregroundColor(.gray)
+                            }
                         }
                         HStack(spacing: 5) {
                             PulsingDot()
@@ -5323,19 +5326,9 @@ struct SettingsSheetView: View {
                     }
                 }
                 .padding(.vertical, 4)
-                LabeledContent(LK("ログイン方式"),
-                               value: L("デバイスコード"))
-                LabeledContent(LK("トークン期限"),
-                               value: tokenExpiryText)
-                Button(L("ログアウト"), role: .destructive) {
-                    OAuth.logout()
-                    if !Settings.isLoggedIn {
-                        Settings.accountAvatarURL = ""
-                    }
-                    oauthLoggedIn = false
-                    onChange()
-                }
-            } else if let deviceCode {
+            }
+            // デバイスコード行
+            if let deviceCode {
                 Text(verbatim: Lf("ブラウザで %@ を開き、下のコードを入力してください。", "\(deviceCode.verificationURL)"))
                     .font(.caption)
                     .foregroundColor(.gray)
@@ -5364,43 +5357,60 @@ struct SettingsSheetView: View {
                     self.deviceCode = nil
                 }
             } else {
-                Button(L("Googleアカウントでログイン")) {
-                    startDeviceLogin()
+                HStack {
+                    Text(verbatim: L("デバイスコード"))
+                    Spacer()
+                    if oauthLoggedIn {
+                        Button(L("ログアウト"),
+                               role: .destructive) {
+                            OAuth.logout()
+                            if !Settings.isLoggedIn {
+                                Settings.accountAvatarURL = ""
+                            }
+                            oauthLoggedIn = false
+                            onChange()
+                        }
+                    } else {
+                        Button(L("ログイン")) {
+                            startDeviceLogin()
+                        }
+                    }
                 }
-                Text(verbatim: L("テレビアプリ方式のログインです。表示されたコードを google.com/device で入力してください。"))
-                    .font(.caption)
-                    .foregroundColor(.gray)
+                if oauthLoggedIn {
+                    LabeledContent(LK("トークン期限"),
+                                   value: tokenExpiryText)
+                }
+            }
+            // Cookie行
+            HStack {
+                Text(verbatim: L("Cookie"))
+                Spacer()
+                if cookieLoggedIn {
+                    Button(L("ログアウト"),
+                           role: .destructive) {
+                        CookieAuth.logout()
+                        cookieLoggedIn = false
+                        onChange()
+                    }
+                } else {
+                    Button(L("ログイン")) {
+                        showCookieLogin = true
+                    }
+                }
+            }
+            if cookieLoggedIn, let expiry = CookieAuth.expiryDate {
+                LabeledContent(LK("Cookie期限"),
+                               value: expiry.formatted(
+                                date: .abbreviated,
+                                time: .omitted))
             }
             if let loginError {
                 Text(loginError)
                     .font(.caption)
                     .foregroundColor(.red)
             }
-        }
-    }
-
-    /// Cookieログイン（第1段階）。使い道は赤バッジ取得だけ。
-    /// 最終的にはどちらのログインだけでも全部使える形にする
-    @ViewBuilder
-    private var cookieSection: some View {
-        Section(LK("Cookieログイン")) {
-            if cookieLoggedIn {
-                LabeledContent(LK("状態"),
-                               value: L("ログイン済み"))
-                Button(L("Cookieログアウト"),
-                       role: .destructive) {
-                    CookieAuth.logout()
-                    cookieLoggedIn = false
-                    onChange()
-                }
-            } else {
-                Button(L("Cookieでログイン")) {
-                    showCookieLogin = true
-                }
-                Text(verbatim: L("ブラウザ画面でログインします。今は登録タブのライブ表示（赤丸）の取得だけに使います。"))
-                    .font(.caption)
-                    .foregroundColor(.gray)
-            }
+        } header: {
+            infoHeader(L("アカウント"), L("ログイン方法はデバイスコードとCookieの2つ。最終的にはどちらか片方だけでも全部使える形にします。今はデバイスコードが書き込みと個人向け取得、Cookieは登録タブのライブ表示（赤丸）の取得だけに使います。"))
         }
         .sheet(isPresented: $showCookieLogin) {
             CookieLoginView {
@@ -5614,14 +5624,27 @@ struct LyricsProviderSettingsView: View {
 
 /// Cookieログイン用Web画面。ログイン完了でyoutube.comへ
 /// 戻ったらCookieを保存して閉じる。手動の完了ボタンも置く
+private final class CookieLoginModel: ObservableObject {
+    weak var webView: WKWebView?
+
+    func finish(onDone: @escaping () -> Void) {
+        guard let webView else { onDone(); return }
+        webView.configuration.websiteDataStore
+            .httpCookieStore.getAllCookies { cookies in
+                _ = CookieAuth.save(from: cookies)
+                onDone()
+            }
+    }
+}
+
 private struct CookieLoginView: View {
     var onDone: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var webView: WKWebView?
+    @StateObject private var model = CookieLoginModel()
 
     var body: some View {
         NavigationStack {
-            CookieLoginWebView(webView: $webView,
+            CookieLoginWebView(model: model,
                                onLoggedIn: onDone)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(LK("Cookieでログイン"))
@@ -5631,24 +5654,17 @@ private struct CookieLoginView: View {
                         Button(L("キャンセル")) { dismiss() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(L("完了")) { finish() }
+                        Button(L("完了")) {
+                            model.finish(onDone: onDone)
+                        }
                     }
                 }
         }
     }
-
-    private func finish() {
-        guard let webView else { dismiss(); return }
-        webView.configuration.websiteDataStore
-            .httpCookieStore.getAllCookies { cookies in
-                _ = CookieAuth.save(from: cookies)
-                onDone()
-            }
-    }
 }
 
 private struct CookieLoginWebView: UIViewRepresentable {
-    @Binding var webView: WKWebView?
+    var model: CookieLoginModel
     var onLoggedIn: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -5669,13 +5685,13 @@ private struct CookieLoginWebView: UIViewRepresentable {
             + " like Mac OS X) AppleWebKit/605.1.15"
             + " (KHTML, like Gecko) Version/18.0"
             + " Mobile/15E148 Safari/604.1"
+        model.webView = view
         if let url = URL(string:
             "https://accounts.google.com/ServiceLogin"
             + "?service=youtube"
             + "&continue=https://www.youtube.com/") {
             view.load(URLRequest(url: url))
         }
-        DispatchQueue.main.async { webView = view }
         return view
     }
 

@@ -9,6 +9,7 @@ import CryptoKit
 enum CookieAuth {
 
     private static let storageKey = "ytlite.cookieAuth"
+    private static let expiryKey = "ytlite.cookieAuthExpiry"
 
     /// 保存済みCookie（名前→値）
     static var cookies: [String: String] {
@@ -22,7 +23,10 @@ enum CookieAuth {
     }
 
     static var isLoggedIn: Bool {
+        // SAPISIDは未ログインでも付くため、ログイン済みを
+        // 示すLOGIN_INFOと両方ある時だけログイン扱いにする
         !(cookies["SAPISID"] ?? "").isEmpty
+            && !(cookies["LOGIN_INFO"] ?? "").isEmpty
     }
 
     /// WebViewのCookieストアからyoutube/google分を保存する。
@@ -36,16 +40,35 @@ enum CookieAuth {
             dict[cookie.name] = cookie.value
         }
         guard !(dict["SAPISID"] ?? "").isEmpty,
+              !(dict["LOGIN_INFO"] ?? "").isEmpty,
               let data = try? JSONSerialization.data(
                 withJSONObject: dict),
               let raw = String(data: data, encoding: .utf8)
         else { return false }
         SecureStore.setString(raw, forKey: storageKey)
+        // SAPISID系の期限を表示用に残す（無ければ空）
+        let expiry = allCookies
+            .filter { ["SAPISID", "__Secure-1PSID",
+                       "__Secure-3PSID"].contains($0.name) }
+            .compactMap(\.expiresDate).max()
+        SecureStore.setString(
+            expiry.map { String($0.timeIntervalSince1970) }
+                ?? "",
+            forKey: expiryKey)
         return true
     }
 
     static func logout() {
         SecureStore.setString("", forKey: storageKey)
+        SecureStore.setString("", forKey: expiryKey)
+    }
+
+    /// Cookieの期限（保存時に取れた場合だけ）
+    static var expiryDate: Date? {
+        let raw = SecureStore.string(forKey: expiryKey)
+        guard let seconds = Double(raw), seconds > 0
+        else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     /// WEB文脈リクエストへCookie認証を付ける。

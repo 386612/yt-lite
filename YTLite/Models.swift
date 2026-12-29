@@ -230,11 +230,18 @@ enum Settings {
         oauthTokenExpiry = Date(timeIntervalSince1970: 0)
     }
 
-    /// ログイン済みか（デバイスコード方式のみ）。
+    /// ログイン済みか（デバイスコードかCookieのどちらか）。
+    /// 画面・個人向け取得の判定はこれを使う。書き込み等
+    /// デバイスコード必須の判定はoauthLoggedInを使う
+    static var isLoggedIn: Bool {
+        oauthLoggedIn || CookieAuth.isLoggedIn
+    }
+
+    /// デバイスコード方式でログイン済みか。
     /// refresh tokenの有無をキャッシュし、判定のたびに
     /// Keychain（SecureStore）を読まない。初回だけ読み、
     /// 以後はoauthRefreshTokenのsetterで更新する
-    static var isLoggedIn: Bool {
+    static var oauthLoggedIn: Bool {
         oauthStateLock.lock()
         defer { oauthStateLock.unlock() }
         if let cachedIsLoggedIn { return cachedIsLoggedIn }

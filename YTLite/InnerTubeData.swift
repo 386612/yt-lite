@@ -1108,6 +1108,35 @@ struct InnerTubeData {
                       mwebAuthenticated: Bool = false,
                       cookieAuthenticated: Bool = false)
         async throws -> [String: Any] {
+        // 個人向け読み取りはCookie→TVの順。書き込みと
+        // プレイリスト取得（明示的に順序制御済み）は除く
+        let browseID = body["browseId"] as? String
+        if authenticated, !cookieAuthenticated,
+           !mwebAuthenticated, CookieAuth.isLoggedIn,
+           !Self.isWriteEndpoint(endpoint),
+           browseID != "FElibrary",
+           browseID != "FEplaylist_aggregation",
+           endpoint != "playlist/get_add_to_playlist",
+           diagnosticLabel != "guide" {
+            do {
+                return try await post(
+                    endpoint, body: body,
+                    authenticated: false,
+                    lightweight: lightweight,
+                    cacheTTL: cacheTTL,
+                    forceRefresh: forceRefresh,
+                    diagnosticLabel: diagnosticLabel,
+                    diagName: diagName,
+                    resultTTL: resultTTL,
+                    cacheScope: cacheScope,
+                    cookieAuthenticated: true)
+            } catch {
+                if Task.isCancelled || !OAuth.isLoggedIn {
+                    throw error
+                }
+                // TVへフォールバック
+            }
+        }
         var ttl: TimeInterval
         switch endpoint {
         case "search", "browse": ttl = 120
@@ -5287,9 +5316,26 @@ extension InnerTubeData {
     /// 取得の内訳は Settings.playlistDebug へ残す（設定→
     /// 設定→診断。タイトル・IDは含めない）。
     func myPlaylists(forceRefresh: Bool = false) async -> [PlaylistItem]? {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
+            return LinkedPlaylists.all()
+        }
+        // Cookie→TVの順。Cookieで取れればTVは使わない
+        if CookieAuth.isLoggedIn,
+           let cookieResult = await fetchMyPlaylists(
+                cookie: true, forceRefresh: forceRefresh),
+           !cookieResult.isEmpty {
+            return cookieResult
+        }
         guard OAuth.isLoggedIn else {
             return LinkedPlaylists.all()
         }
+        return await fetchMyPlaylists(
+            cookie: false, forceRefresh: forceRefresh)
+    }
+
+    private func fetchMyPlaylists(cookie: Bool,
+                                  forceRefresh: Bool)
+        async -> [PlaylistItem]? {
         let effectiveForce = forceRefresh
             || Self.shouldRetryEmptyPlaylists()
         Self.clearPostMetas([
@@ -5297,17 +5343,19 @@ extension InnerTubeData {
             "guide",
         ])
         var diagnostics: [String] = [
-            "login=device-code(OAuth)"
+            (cookie ? "login=cookie" : "login=device-code(OAuth)")
                 + " force=\(effectiveForce)"
-                + " route=TVHTML5+OAuth",
+                + (cookie ? " route=WEB+Cookie"
+                   : " route=TVHTML5+OAuth"),
         ]
         async let libraryTask = playlistSource(
-            browseID: "FElibrary", forceRefresh: effectiveForce)
+            browseID: "FElibrary", forceRefresh: effectiveForce,
+            cookie: cookie)
         async let aggregationTask = playlistSource(
             browseID: "FEplaylist_aggregation",
-            forceRefresh: effectiveForce)
+            forceRefresh: effectiveForce, cookie: cookie)
         async let guideTask = guidePlaylists(
-            forceRefresh: effectiveForce)
+            forceRefresh: effectiveForce, cookie: cookie)
         let library = await libraryTask
         let aggregation = await aggregationTask
         let guide = await guideTask
@@ -5450,19 +5498,21 @@ extension InnerTubeData {
     /// guide項目の形式（guideEntryRenderer等）だけを拾い、
     /// 汎用スキャンはしない。WL／LLの有無は認証が通って
     /// いる証拠として使う
-    private func guidePlaylists(forceRefresh: Bool) async
+    private func guidePlaylists(forceRefresh: Bool,
+                                cookie: Bool = false) async
         -> (items: [PlaylistItem], provesAuth: Bool,
             diagnostic: String) {
         let label = "guide"
         let sourceName = "guide"
         guard let json = try? await post(
-            "guide", body: [:], authenticated: true,
+            "guide", body: [:], authenticated: !cookie,
             forceRefresh: forceRefresh,
             diagnosticLabel: label,
             resultTTL: { json in
                 Self.jsonContainsKey(json, "guideEntryRenderer")
                     ? 600 : 15
-            }) else {
+            },
+            cookieAuthenticated: cookie) else {
             return ([], false, Self.playlistDiagnostic(
                 source: sourceName, label: label, itemCount: 0,
                 json: nil))
@@ -5484,7 +5534,8 @@ extension InnerTubeData {
     /// 取れた分までを成功として返す（初回失敗だけ失敗扱い）。
     /// 空結果の応答キャッシュは15秒だけにする
     private func playlistSource(browseID: String,
-                                forceRefresh: Bool)
+                                forceRefresh: Bool,
+                                cookie: Bool = false)
         async -> (items: [PlaylistItem], succeeded: Bool,
                   diagnostic: String) {
         let maxPages = 50
@@ -5524,7 +5575,7 @@ extension InnerTubeData {
         do {
             firstJSON = try await post(
                 "browse", body: ["browseId": browseID],
-                authenticated: true,
+                authenticated: !cookie,
                 forceRefresh: forceRefresh,
                 diagnosticLabel: label,
                 resultTTL: { json in
@@ -5533,7 +5584,8 @@ extension InnerTubeData {
                         ["playlistRenderer", "lockupViewModel"])
                         ? 120 : 15
                 },
-                cacheScope: "myPlaylists")
+                cacheScope: "myPlaylists",
+                cookieAuthenticated: cookie)
         } catch {
             return ([], false, Self.playlistDiagnostic(
                 source: sourceName,
@@ -5556,7 +5608,7 @@ extension InnerTubeData {
             do {
                 json = try await post(
                     "browse", body: ["continuation": token],
-                    authenticated: true,
+                    authenticated: !cookie,
                     forceRefresh: forceRefresh,
                     diagnosticLabel: label,
                     diagName: "browse:\(browseID):cont",
@@ -5567,7 +5619,8 @@ extension InnerTubeData {
                              "lockupViewModel"])
                             ? 120 : 15
                     },
-                    cacheScope: "myPlaylists")
+                    cacheScope: "myPlaylists",
+                    cookieAuthenticated: cookie)
             } catch {
                 if Task.isCancelled { break }
                 // continuation途中失敗は部分取得として返す
@@ -5669,15 +5722,29 @@ extension InnerTubeData {
     /// （postのTTL対象外エンドポイント）
     func savePlaylistOptions(videoID: String)
         async -> [SavePlaylistOption]? {
+        // Cookie→TVの順
+        if CookieAuth.isLoggedIn,
+           let cookieOptions = await fetchSavePlaylistOptions(
+                videoID: videoID, cookie: true) {
+            return cookieOptions
+        }
         guard OAuth.isLoggedIn else { return nil }
+        return await fetchSavePlaylistOptions(
+            videoID: videoID, cookie: false)
+    }
+
+    private func fetchSavePlaylistOptions(videoID: String,
+                                          cookie: Bool)
+        async -> [SavePlaylistOption]? {
         let body: [String: Any] = [
             "videoIds": [videoID],
             "excludeWatchLater": false,
         ]
         guard let json = try? await post(
             "playlist/get_add_to_playlist", body: body,
-            authenticated: true,
-            diagName: "get_add_to_playlist") else {
+            authenticated: !cookie,
+            diagName: "get_add_to_playlist",
+            cookieAuthenticated: cookie) else {
             Self.recordDiagLine(
                 key: Diag.playlist, label: "saveOptions",
                 line: "saveOptions: 取得失敗 フォールバック")

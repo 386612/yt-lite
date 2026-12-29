@@ -103,7 +103,7 @@ enum Diag {
     /// キャッシュ済み判定のため、記録のたびにKeychainを
     /// 読まない（OAuth.isLoggedInと同義）
     static var authForm: String {
-        Settings.isLoggedIn ? "oauth" : "guest"
+        Settings.oauthLoggedIn ? "oauth" : (CookieAuth.isLoggedIn ? "cookie" : "guest")
     }
 
     /// 診断を記録する。時刻・版・認証形態を前置し、

@@ -325,6 +325,7 @@ final class PlayerController: ObservableObject {
             switch source.auth {
             case .guest: authName = "guest"
             case .oauth: authName = "oauth"
+            case .cookie: authName = "cookie"
             }
             text += "/src=\(source.clientName)/\(authName)"
         }
@@ -1141,6 +1142,7 @@ final class PlayerController: ObservableObject {
         switch tracking?.auth {
         case .guest: authName = "guest"
         case .oauth: authName = "oauth"
+        case .cookie: authName = "cookie"
         case nil: authName = "無し"
         }
         return "送信: \(kind)"
