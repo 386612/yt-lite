@@ -1,0 +1,91 @@
+import Foundation
+import CryptoKit
+
+/// Cookieログイン（第1段階）。
+/// 最終形は「TVログインだけでもCookieログインだけでも
+/// 全部使える」こと。第1段階では使い道をWEB guideの
+/// 赤バッジ取得だけに絞り、他の経路は変えない。
+/// CookieはKeychain（SecureStore）に保存する
+enum CookieAuth {
+
+    private static let storageKey = "ytlite.cookieAuth"
+
+    /// 保存済みCookie（名前→値）
+    static var cookies: [String: String] {
+        let raw = SecureStore.string(forKey: storageKey)
+        guard !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(
+                with: data) as? [String: String]
+        else { return [:] }
+        return dict
+    }
+
+    static var isLoggedIn: Bool {
+        !(cookies["SAPISID"] ?? "").isEmpty
+    }
+
+    /// WebViewのCookieストアからyoutube/google分を保存する。
+    /// SAPISIDが無ければログイン未完了として保存しない
+    @discardableResult
+    static func save(from allCookies: [HTTPCookie]) -> Bool {
+        var dict: [String: String] = [:]
+        for cookie in allCookies
+        where cookie.domain.contains("youtube.com")
+            || cookie.domain.contains("google.com") {
+            dict[cookie.name] = cookie.value
+        }
+        guard !(dict["SAPISID"] ?? "").isEmpty,
+              let data = try? JSONSerialization.data(
+                withJSONObject: dict),
+              let raw = String(data: data, encoding: .utf8)
+        else { return false }
+        SecureStore.setString(raw, forKey: storageKey)
+        return true
+    }
+
+    static func logout() {
+        SecureStore.setString("", forKey: storageKey)
+    }
+
+    /// WEB文脈リクエストへCookie認証を付ける。
+    /// SAPISIDHASHは「時刻 SAPISID origin」のSHA1
+    @discardableResult
+    static func apply(to request: inout URLRequest) -> Bool {
+        let dict = cookies
+        guard let sapisid = dict["SAPISID"],
+              !sapisid.isEmpty else { return false }
+        let cookieHeader = dict
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+        request.setValue(cookieHeader,
+                         forHTTPHeaderField: "Cookie")
+        let timestamp = Int(Date().timeIntervalSince1970)
+        func hash(_ value: String) -> String {
+            Insecure.SHA1.hash(
+                data: Data(
+                    "\(timestamp) \(value) \(Auth.origin)"
+                        .utf8))
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        var authorization =
+            "SAPISIDHASH \(timestamp)_\(hash(sapisid))"
+        if let value = dict["__Secure-1PAPISID"],
+           !value.isEmpty {
+            authorization +=
+                " SAPISID1PHASH \(timestamp)_\(hash(value))"
+        }
+        if let value = dict["__Secure-3PAPISID"],
+           !value.isEmpty {
+            authorization +=
+                " SAPISID3PHASH \(timestamp)_\(hash(value))"
+        }
+        request.setValue(authorization,
+                         forHTTPHeaderField: "Authorization")
+        request.setValue("0",
+                         forHTTPHeaderField: "X-Goog-AuthUser")
+        request.setValue(Auth.origin,
+                         forHTTPHeaderField: "X-Origin")
+        return true
+    }
+}

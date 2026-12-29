@@ -21,15 +21,21 @@ import SwiftUI
 final class CollapsingHeaderState: ObservableObject {
     @Published private(set) var height: CGFloat = 0
     @Published private(set) var offset: CGFloat = 0
-    /// プル量（0〜80）。標準スピナーはヘッダーの裏に
-    /// 隠れるため、境目に自前スピナーを出す判定に使う
+    /// プル量（0〜80）。ヘッダーの追従量と境目スピナーに使う。
+    /// 標準refreshableのスピナーはヘッダーの上に変な位置で
+    /// 出るため使わず、プル更新自体を自前判定にする
     @Published private(set) var pullDistance: CGFloat = 0
+    @Published private(set) var isRefreshing = false
 
     /// スクロール量に応じた畳み量。プル時（offsetが正）は
     /// 0で固定され、一覧だけが下がる
     var collapse: CGFloat {
         guard height > 0 else { return 0 }
         return min(max(-offset, 0), height)
+    }
+
+    func setRefreshing(_ value: Bool) {
+        if isRefreshing != value { isRefreshing = value }
     }
 
     func updateHeight(_ newHeight: CGFloat) {
@@ -83,6 +89,21 @@ struct CollapsingHeader<Content: View>: View {
             } action: { newHeight in
                 state.updateHeight(newHeight)
             }
+            // 境目スピナー。offsetより前に付ける
+            // （後だとレイアウト位置基準でチップ行に重なる）
+            .overlay(alignment: .bottom) {
+                if state.pullDistance > 14
+                    || state.isRefreshing {
+                    PullSpinner(
+                        progress: min(
+                            state.pullDistance / 64, 1),
+                        isRefreshing: state.isRefreshing)
+                    .offset(y: max(
+                        state.pullDistance * 0.45 / 2, 16)
+                        + 12)
+                    .allowsHitTesting(false)
+                }
+            }
             // 背景より後にずらす（前に付けると背景だけ
             // 元の位置に残る）。プル時は引く量の55%だけ
             // 追従し、境目の開きを45%に減衰させる
@@ -90,22 +111,6 @@ struct CollapsingHeader<Content: View>: View {
                     + state.pullDistance * 0.55)
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
-            .overlay(alignment: .bottom) {
-                if state.pullDistance > 14 {
-                    // 標準同様、引く量で回る（常時回転しない）
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(YTColor.secondaryText)
-                        .rotationEffect(.degrees(
-                            Double(state.pullDistance) * 4))
-                        .scaleEffect(0.7 + min(
-                            (state.pullDistance - 14) / 100, 0.3))
-                        .opacity(Double(min(
-                            (state.pullDistance - 14) / 30, 1)))
-                        .offset(y: 24)
-                        .allowsHitTesting(false)
-                }
-            }
     }
 }
 
@@ -124,12 +129,64 @@ extension View {
     /// 一覧のScrollViewに付ける。スクロール量を直接受け取り、
     /// アンカー計測はしない（iOS 18以降）
     func collapsingHeaderScroll(
-        _ state: CollapsingHeaderState
+        _ state: CollapsingHeaderState,
+        onRefresh: (() async -> Void)? = nil
     ) -> some View {
         onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top
         } action: { _, amount in
             state.updateScroll(amount)
         }
+        // 指を離した時点で引く量が64pt以上なら更新する。
+        // 標準refreshableより浅い引きで発動する
+        .onScrollPhaseChange { oldPhase, newPhase in
+            guard let onRefresh,
+                  oldPhase == .interacting,
+                  newPhase != .interacting,
+                  state.pullDistance >= 64,
+                  !state.isRefreshing else { return }
+            state.setRefreshing(true)
+            Task {
+                await onRefresh()
+                state.setRefreshing(false)
+            }
+        }
+    }
+}
+
+
+/// 公式風プルスピナー。引く量で円弧が伸び、
+/// 更新中は円弧のまま回り続ける
+private struct PullSpinner: View {
+    var progress: CGFloat
+    var isRefreshing: Bool
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(YTColor.surfaceDim, lineWidth: 3)
+            Circle()
+                .trim(from: 0,
+                      to: isRefreshing
+                        ? 0.75
+                        : max(progress * 0.85, 0.08))
+                .stroke(YTColor.secondaryText,
+                        style: StrokeStyle(
+                            lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 26, height: 26)
+        .rotationEffect(.degrees(spinning ? 360 : 0))
+        .animation(
+            spinning
+                ? .linear(duration: 0.8)
+                    .repeatForever(autoreverses: false)
+                : .default,
+            value: spinning)
+        .onChange(of: isRefreshing) { _, refreshing in
+            spinning = refreshing
+        }
+        .onAppear { spinning = isRefreshing }
     }
 }

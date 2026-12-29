@@ -1106,8 +1106,7 @@ struct InnerTubeData {
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
                       cacheScope: String? = nil,
                       mwebAuthenticated: Bool = false,
-                      authProfileOverride:
-                        InnerTubeTransport.Profile? = nil)
+                      cookieAuthenticated: Bool = false)
         async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -1124,8 +1123,8 @@ struct InnerTubeData {
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName,
                                          mwebAuthenticated: mwebAuthenticated,
-                                         authProfileOverride:
-                                            authProfileOverride).json
+                                         cookieAuthenticated:
+                                            cookieAuthenticated).json
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1134,7 +1133,7 @@ struct InnerTubeData {
         // アカウント状態をキーに含める。含めないとログイン／
         // ログアウト／切替直後も最大TTL（guide・account_menuは
         // 600秒）だけ切替前の応答が返り、旧アカウント表示が残る
-        var key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(mwebAuthenticated)|"
+        var key = "\(Auth.responseCacheScope)|\(endpoint)|\(authenticated)|\(lightweight)|\(mwebAuthenticated)|\(cookieAuthenticated)|"
             + (String(data: bodyData, encoding: .utf8)
                 ?? bodyData.base64EncodedString())
         // 世代スコープ付き取得（いいね全件・プレイリスト詳細・
@@ -1162,7 +1161,9 @@ struct InnerTubeData {
                             lightweight: lightweight,
                             diagnosticLabel: diagnosticLabel,
                             diagName: diagName,
-                            mwebAuthenticated: mwebAuthenticated)
+                            mwebAuthenticated: mwebAuthenticated,
+                            cookieAuthenticated:
+                                cookieAuthenticated)
                         let json = result.json
                         // 認証を要求したのにBearerが付かなかった
                         // 応答（トークン更新失敗時のゲスト応答等）と
@@ -1275,8 +1276,7 @@ struct InnerTubeData {
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil,
                              mwebAuthenticated: Bool = false,
-                             authProfileOverride:
-                                InnerTubeTransport.Profile? = nil)
+                             cookieAuthenticated: Bool = false)
         async throws -> (json: [String: Any], cacheable: Bool) {
         let diagStartedAt = Date()
         let diagLabel = diagName
@@ -1309,11 +1309,10 @@ struct InnerTubeData {
         else {
             throw APIError.badResponse
         }
-        // authProfileOverrideは一括バッジ診断専用。
-        // 通常経路では使わず、Bearer文脈はTV／MWEBに限る
+        // Cookie認証はWEB文脈固定（第1段階はguideだけ）
         let profile: InnerTubeTransport.Profile =
-            authProfileOverride
-            ?? (useMWEB ? .mweb : (useTV ? .tv : .webData))
+            cookieAuthenticated ? .webData
+            : (useMWEB ? .mweb : (useTV ? .tv : .webData))
         // MWEB／WEB読み取りはゲスト固定でゲスト用visitorData
         // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
@@ -1324,8 +1323,10 @@ struct InnerTubeData {
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
         let authRequested = useTV || mwebAuthenticated
-            || authProfileOverride != nil
-        if authRequested {
+            || cookieAuthenticated
+        if cookieAuthenticated {
+            authApplied = CookieAuth.apply(to: &request)
+        } else if authRequested {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
             // 同じOAuthが2台に見えないようにする
@@ -5710,48 +5711,83 @@ extension InnerTubeData {
                 contains: contains))
             return true
         }
+        // 欠けた分が別rendererで入っていないか数える診断
+        var rendererCounts: [String: Int] = [:]
+        ITParse.walk(json) { dict in
+            for key in dict.keys
+            where key.hasSuffix("Renderer") {
+                rendererCounts[key, default: 0] += 1
+            }
+        }
+        let rendererText = rendererCounts
+            .sorted { $0.value > $1.value }.prefix(6)
+            .map { "\($0.key):\($0.value)" }
+            .joined(separator: ",")
         Self.recordDiagLine(
             key: Diag.playlist, label: "saveOptions",
             line: "saveOptions: 件数=\(options.count)"
-                + " 保存済み=\(options.filter { $0.contains == true }.count)")
+                + " 保存済み=\(options.filter { $0.contains == true }.count)"
+                + " renderers=[\(rendererText)]")
         return options.isEmpty ? nil : options
     }
 
-    /// 一括バッジ診断（2026-12-29）。TV文脈のguideには
-    /// バッジが無かったため、WEB／MWEB／ANDROID文脈へ
-    /// OAuthを付けてguideを取り、バッジ系キーを数える。
-    /// 結果が出たらこの診断ごと消す。登録タブの
-    /// プル更新時だけ呼ぶ（3リクエスト）
-    func guideBadgeProbe() async {
-        guard OAuth.isLoggedIn else { return }
-        let profiles: [(String, InnerTubeTransport.Profile)] = [
-            ("guide-WEB", .webData),
-            ("guide-MWEB", .mweb),
-            ("guide-ANDROID", .android),
-        ]
-        for (source, profile) in profiles {
-            do {
-                let json = try await post(
-                    "guide", body: [:], authenticated: true,
-                    cacheTTL: 0,
-                    diagName: source,
-                    authProfileOverride: profile)
-                var entries = 0
-                ITParse.walk(json) { dict in
-                    if dict["guideEntryRenderer"] != nil {
-                        entries += 1
+    /// Cookieログイン時の赤バッジ取得（第1段階）。
+    /// WEB guideを1回取り、ライブバッジ付きチャンネルIDを返す。
+    /// 取得失敗・バッジ形状不明ならnil（呼び出し側は全確認へ戻る）。
+    /// バッジの正確な形状は実機未確認のため診断に件数を残す
+    func cookieGuideLiveIDs() async -> Set<String>? {
+        guard CookieAuth.isLoggedIn else { return nil }
+        guard let json = try? await post(
+            "guide", body: [:], cacheTTL: 0,
+            diagName: "guide-cookie",
+            cookieAuthenticated: true) else {
+            Self.recordDiagLine(
+                key: Diag.liveBadge,
+                label: "liveBadge:guide-cookie",
+                line: "liveBadge:guide-cookie: 取得失敗")
+            return nil
+        }
+        var liveIDs = Set<String>()
+        var entries = 0
+        var badgeEntries = 0
+        ITParse.walk(json) { dict in
+            guard let entry = ITParse.dict(
+                dict["guideEntryRenderer"]) else { return }
+            entries += 1
+            let browseID = ITParse.string(
+                ITParse.dict(ITParse.dict(
+                    entry["navigationEndpoint"])?[
+                        "browseEndpoint"])?["browseId"])
+            // バッジ配下にLIVE系の文字列があるか探す
+            var hasLiveBadge = false
+            var hasBadge = false
+            ITParse.walk(entry) { inner in
+                for (key, value) in inner {
+                    if key.lowercased().contains("badge") {
+                        hasBadge = true
+                    }
+                    if let text = value as? String,
+                       text.contains("LIVE")
+                        || text == "ライブ" {
+                        hasLiveBadge = true
                     }
                 }
-                Self.recordLiveBadgeDiag(
-                    source: source, json: json,
-                    extra: "guide項目=\(entries)")
-            } catch {
-                Self.recordDiagLine(
-                    key: Diag.liveBadge,
-                    label: "liveBadge:\(source)",
-                    line: "liveBadge:\(source): 取得失敗")
+            }
+            if hasBadge { badgeEntries += 1 }
+            if hasLiveBadge, let browseID,
+               ITParse.isValidChannelID(browseID) {
+                liveIDs.insert(browseID)
             }
         }
+        Self.recordDiagLine(
+            key: Diag.liveBadge,
+            label: "liveBadge:guide-cookie",
+            line: "liveBadge:guide-cookie: guide項目=\(entries)"
+                + " バッジ付き=\(badgeEntries)"
+                + " ライブ=\(liveIDs.count)")
+        // 項目自体が取れていなければ認証切れ等として
+        // 全確認へ戻す。項目がありライブ0件は正常結果
+        return entries > 0 ? liveIDs : nil
     }
 
     /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、

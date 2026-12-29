@@ -73,9 +73,10 @@ struct ChannelView: View {
                 // 高さを固定すると、スクロール範囲自体が
                 // 表示領域分に制限されてスクロールできない
                 .scrollBounceBehavior(.always)
-                .collapsingHeaderScroll(headerState)
-                // プル更新。くるくるはタブと動画の間に出る
-                .refreshable { await refresh() }
+                // プル更新は自前判定。スピナーは境目に出る
+                .collapsingHeaderScroll(headerState) {
+                    await refresh()
+                }
                 .onChange(of: selectedTab) { _, _ in
                     proxy.scrollTo("channel-top", anchor: .top)
                 }

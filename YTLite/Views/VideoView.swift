@@ -5094,14 +5094,23 @@ struct SaveToPlaylistSheet: View {
     }
 
     private func load() async {
+        // 曲用プレイリスト等はget_add_to_playlist応答に
+        // 入らないことがあるため、自分のプレイリスト一覧も
+        // 並行に取り、欠けた分を保存済み不明で足す
+        async let mineTask = api.myPlaylists()
         if let fetched = await api.savePlaylistOptions(
             videoID: video.id) {
-            // 後で見るを先頭に。リンク追加分は応答に入らない
-            // ため、保存済み不明として後ろへ足す
+            // 後で見るを先頭に
             var merged = fetched.sorted {
                 ($0.id == "WL" ? 0 : 1) < ($1.id == "WL" ? 0 : 1)
             }
-            let known = Set(merged.map(\.id))
+            var known = Set(merged.map(\.id))
+            for playlist in (await mineTask) ?? []
+            where !known.contains(playlist.id) {
+                known.insert(playlist.id)
+                merged.append(SavePlaylistOption(
+                    playlist: playlist, contains: nil))
+            }
             for linked in LinkedPlaylists.all()
             where !known.contains(linked.id) {
                 merged.append(SavePlaylistOption(
@@ -5109,7 +5118,7 @@ struct SaveToPlaylistSheet: View {
             }
             options = merged
         } else {
-            let playlists = (await api.myPlaylists()) ?? []
+            let playlists = (await mineTask) ?? []
             options = [SavePlaylistOption(
                 playlist: PlaylistItem(
                     id: "WL", title: L("後で見る")),

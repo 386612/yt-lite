@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import WidgetKit
+import WebKit
 
 /// 設定の説明文。常時出さずⓘからシートで出す
 private struct SettingsInfo: Identifiable {
@@ -167,6 +168,8 @@ struct SubscriptionsView: View {
     /// ライブは初期ページに現れない。各チャンネルのライブタブを
     /// 直接確認して拾い、絞り込み一覧とアバター赤丸へ統合する
     @State private var allLiveVideos: [VideoItem] = []
+    /// Cookieログイン時のWEB guide赤バッジ分（第1段階）
+    @State private var cookieLiveIDs: Set<String> = []
     @State private var liveSweepAt: Date?
     @State private var isLiveSweeping = false
     /// 全確認のキャッシュ時間。タブ表示・チップ押下のたびに
@@ -383,6 +386,7 @@ struct SubscriptionsView: View {
         // 全確認・選択時取得でライブ中と分かったチャンネル
         // （フィードに現れない長期ライブの赤丸用）
         var liveIDs = Set(allLiveVideos.map(\.channelID))
+            .union(cookieLiveIDs)
         for (channelID, live) in channelLiveVideos where !live.isEmpty {
             liveIDs.insert(channelID)
         }
@@ -682,8 +686,9 @@ struct SubscriptionsView: View {
                 }
             }
             .scrollBounceBehavior(.always)
-            .collapsingHeaderScroll(headerState)
-            .refreshable { await load(forceRefresh: true) }
+            .collapsingHeaderScroll(headerState) {
+                await load(forceRefresh: true)
+            }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
                 // 戻る（マイページと同じ公式方式）
@@ -1019,8 +1024,6 @@ struct SubscriptionsView: View {
         // プル更新時はライブ全確認のキャッシュも捨てて
         // 確認し直す（赤丸を最新にするため絞り込みによらない）
         if forceRefresh {
-            // 一括バッジ診断（他文脈guide）。結果が出たら消す
-            Task { await api.guideBadgeProbe() }
             liveSweepAt = nil
             await sweepAllLive()
         }
@@ -1066,6 +1069,14 @@ struct SubscriptionsView: View {
         var seenIDs = Set<String>()
         ids = ids.filter { seenIDs.insert($0).inserted }
         guard !ids.isEmpty else { return }
+        // Cookieログイン中はWEB guideの赤バッジで済ませ、
+        // 全チャンネル確認をしない。取れなければ従来通り
+        if CookieAuth.isLoggedIn,
+           let badgeIDs = await api.cookieGuideLiveIDs() {
+            cookieLiveIDs = badgeIDs
+            liveSweepAt = Date()
+            return
+        }
         isLiveSweeping = true
         defer { isLiveSweeping = false }
         let api = self.api
@@ -3098,6 +3109,8 @@ struct SettingsSheetView: View {
     @State private var widgetConfig2 =
         MusicWidgetStore.loadConfig(slot: 2)
     @State private var oauthLoggedIn = OAuth.isLoggedIn
+    @State private var cookieLoggedIn = CookieAuth.isLoggedIn
+    @State private var showCookieLogin = false
     @State private var accountInfo: AccountInfo?
     @State private var deviceCode: OAuth.DeviceCode?
     @State private var loginError: String?
@@ -4424,6 +4437,7 @@ struct SettingsSheetView: View {
     fileprivate var accountPage: some View {
         Form {
             oauthSection
+            cookieSection
         }
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -5365,6 +5379,38 @@ struct SettingsSheetView: View {
         }
     }
 
+    /// Cookieログイン（第1段階）。使い道は赤バッジ取得だけ。
+    /// 最終的にはどちらのログインだけでも全部使える形にする
+    @ViewBuilder
+    private var cookieSection: some View {
+        Section(LK("Cookieログイン")) {
+            if cookieLoggedIn {
+                LabeledContent(LK("状態"),
+                               value: L("ログイン済み"))
+                Button(L("Cookieログアウト"),
+                       role: .destructive) {
+                    CookieAuth.logout()
+                    cookieLoggedIn = false
+                    onChange()
+                }
+            } else {
+                Button(L("Cookieでログイン")) {
+                    showCookieLogin = true
+                }
+                Text(verbatim: L("ブラウザ画面でログインします。今は登録タブのライブ表示（赤丸）の取得だけに使います。"))
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+        }
+        .sheet(isPresented: $showCookieLogin) {
+            CookieLoginView {
+                cookieLoggedIn = CookieAuth.isLoggedIn
+                showCookieLogin = false
+                onChange()
+            }
+        }
+    }
+
     private func startDeviceLogin() {
         loginError = nil
         loginTask = Task {
@@ -5563,5 +5609,101 @@ struct LyricsProviderSettingsView: View {
                 }
                 Settings.disabledLyricsProviders = disabled
             })
+    }
+}
+
+/// Cookieログイン用Web画面。ログイン完了でyoutube.comへ
+/// 戻ったらCookieを保存して閉じる。手動の完了ボタンも置く
+private struct CookieLoginView: View {
+    var onDone: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var webView: WKWebView?
+
+    var body: some View {
+        NavigationStack {
+            CookieLoginWebView(webView: $webView,
+                               onLoggedIn: onDone)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(LK("Cookieでログイン"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(L("キャンセル")) { dismiss() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L("完了")) { finish() }
+                    }
+                }
+        }
+    }
+
+    private func finish() {
+        guard let webView else { dismiss(); return }
+        webView.configuration.websiteDataStore
+            .httpCookieStore.getAllCookies { cookies in
+                _ = CookieAuth.save(from: cookies)
+                onDone()
+            }
+    }
+}
+
+private struct CookieLoginWebView: UIViewRepresentable {
+    @Binding var webView: WKWebView?
+    var onLoggedIn: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLoggedIn: onLoggedIn)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        // 非永続ストア。保存するのはCookieAuth側だけ
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero,
+                             configuration: config)
+        view.navigationDelegate = context.coordinator
+        // Googleの埋め込みWebView拒否を避けるため
+        // SafariのUAを名乗る
+        view.customUserAgent =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0"
+            + " like Mac OS X) AppleWebKit/605.1.15"
+            + " (KHTML, like Gecko) Version/18.0"
+            + " Mobile/15E148 Safari/604.1"
+        if let url = URL(string:
+            "https://accounts.google.com/ServiceLogin"
+            + "?service=youtube"
+            + "&continue=https://www.youtube.com/") {
+            view.load(URLRequest(url: url))
+        }
+        DispatchQueue.main.async { webView = view }
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView,
+                      context: Context) {}
+
+    final class Coordinator: NSObject,
+        WKNavigationDelegate {
+        var onLoggedIn: () -> Void
+        private var finished = false
+
+        init(onLoggedIn: @escaping () -> Void) {
+            self.onLoggedIn = onLoggedIn
+        }
+
+        func webView(_ webView: WKWebView,
+                     didFinish navigation: WKNavigation!) {
+            guard !finished,
+                  webView.url?.host?
+                    .contains("youtube.com") == true
+            else { return }
+            webView.configuration.websiteDataStore
+                .httpCookieStore.getAllCookies { cookies in
+                    guard CookieAuth.save(from: cookies)
+                    else { return }
+                    self.finished = true
+                    self.onLoggedIn()
+                }
+        }
     }
 }
