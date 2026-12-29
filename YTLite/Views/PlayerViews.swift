@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import AVFoundation
+import AVKit
 import UIKit
 
 /// 購読なしでセッション参照だけ渡すためのキー。

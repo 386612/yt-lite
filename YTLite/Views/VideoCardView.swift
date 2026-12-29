@@ -164,6 +164,30 @@ struct VideoCardView: View {
                            ?? AvatarStore.shared.avatarURL(for: resolved))
     }
 
+    private var thumbnail: some View {
+        ZStack(alignment: .bottomTrailing) {
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .overlay {
+                    CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
+                }
+                .clipped()
+                .background(ThumbnailFrameReporter(box: frameBox))
+            ThumbnailBadge(video: video)
+        }
+        .overlay(alignment: .topLeading) {
+            if video.isMembersOnly {
+                MembersOnlyBadge()
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let percent = video.watchedPercent, percent > 0 {
+                WatchedProgressBar(percent: percent)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // カード全体へ onTapGesture を付けると中の「…」メニューが
