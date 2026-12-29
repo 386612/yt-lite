@@ -54,6 +54,8 @@ extension Notification.Name {
     /// isOffline（圏外判定との合成）の更新に使う
     static let ytOfflineModeChanged =
         Notification.Name("ytlite.offlineModeChanged")
+    static let ytPlayerRateWarning =
+        Notification.Name("ytlite.playerRateWarning")
 }
 
 enum Settings {

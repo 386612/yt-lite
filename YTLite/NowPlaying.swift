@@ -288,18 +288,6 @@ final class NowPlayingCenter {
 
     // MARK: - Musicウィジェットへの公開
 
-    /// ウィジェット保存の成否を診断へ残す（設定→診断→
-    /// Musicウィジェット）。App Groupが剥がれた環境では
-    /// 保存も共有コンテナも無言で失敗するため、groupID・
-    /// コンテナ有無と合わせて切り分けられるようにする。
-    /// 記録時刻はDiagの前置で分かる。曲名・IDは含めない
-    private func recordWidgetDiagnostic(
-        _ action: String, saved: Bool) {
-        Diag.record(
-            Diag.musicWidget,
-            "\(action) 保存=\(saved ? "成功" : "失敗") "
-                + MusicWidgetStore.diagnosticSummary())
-    }
 
     /// アートワークの共有ファイル名。曲ごとに分け、
     /// ウィジェット側の画像キャッシュと混ざらないようにする
@@ -350,7 +338,6 @@ final class NowPlayingCenter {
         }
         lastWidgetState = state
         let saved = MusicWidgetStore.save(state)
-        recordWidgetDiagnostic("再生状態", saved: saved)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -362,10 +349,7 @@ final class NowPlayingCenter {
         guard key != widgetArtworkKey else { return }
         guard let container = MusicWidgetStore.containerURL
         else {
-            recordWidgetDiagnostic(
-                "アートワーク（共有コンテナ無し）",
-                saved: false)
-            return
+                return
         }
         let maxSide: CGFloat = 512
         let scale = min(1, maxSide
@@ -382,18 +366,14 @@ final class NowPlayingCenter {
         }
         guard let data = resized.jpegData(
             compressionQuality: 0.85) else {
-            recordWidgetDiagnostic(
-                "アートワーク（JPEG化失敗）", saved: false)
-            return
+                return
         }
         let name = widgetArtworkFileName(videoID: videoID)
         let url = container.appendingPathComponent(name)
         do {
             try data.write(to: url, options: .atomic)
         } catch {
-            recordWidgetDiagnostic(
-                "アートワーク（書き込み失敗）", saved: false)
-            return
+                return
         }
         widgetArtworkKey = key
         // 前の曲のアートワークを残さない
@@ -410,7 +390,6 @@ final class NowPlayingCenter {
         state.updatedAt = Date()
         lastWidgetState = state
         let saved = MusicWidgetStore.save(state)
-        recordWidgetDiagnostic("アートワーク", saved: saved)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -420,7 +399,6 @@ final class NowPlayingCenter {
         let state = MusicWidgetState(updatedAt: Date())
         lastWidgetState = state
         let saved = MusicWidgetStore.save(state)
-        recordWidgetDiagnostic("表示消去", saved: saved)
         WidgetCenter.shared.reloadAllTimelines()
     }
 

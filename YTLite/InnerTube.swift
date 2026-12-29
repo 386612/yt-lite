@@ -441,6 +441,16 @@ enum InnerTube {
     private static var playerGateWaiters: [PlayerGateWaiter] = []
     private static var playerGateSequence = 0
     private static var playerGateTimer: Task<Void, Never>?
+    private static var playerRequestTimes: [Date] = []
+    private static var playerRateWarned500 = false
+    private static var playerRateWarned800 = false
+    static var playerRequestsLastHour: Int {
+        gateLock.lock(); defer { gateLock.unlock() }
+        let now = Date()
+        return playerRequestTimes.filter {
+            now.timeIntervalSince($0) <= 3600
+        }.count
+    }
     private static var playerGateTimerGeneration = 0
 
     /// ゲート状態を評価する（gateLock保持中に呼ぶ）。
@@ -464,6 +474,26 @@ enum InnerTube {
         if now >= earliest {
             playerGateWaiters.removeAll { $0.id == head.id }
             lastPlayerRequestAt = now
+            playerRequestTimes.append(now)
+            playerRequestTimes.removeAll {
+                now.timeIntervalSince($0) > 3600
+            }
+            let count = playerRequestTimes.count
+            if count < 400 {
+                playerRateWarned500 = false
+                playerRateWarned800 = false
+            }
+            if count >= 800, !playerRateWarned800 {
+                playerRateWarned800 = true
+                NotificationCenter.default.post(
+                    name: .ytPlayerRateWarning,
+                    object: nil, userInfo: ["count": count])
+            } else if count >= 500, !playerRateWarned500 {
+                playerRateWarned500 = true
+                NotificationCenter.default.post(
+                    name: .ytPlayerRateWarning,
+                    object: nil, userInfo: ["count": count])
+            }
             return head.continuation
         }
         let generation = playerGateTimerGeneration
@@ -728,16 +758,6 @@ enum InnerTube {
                                 userAgent: pair.0.userAgent,
                                 routeSource: routeSource,
                                 streamKind: .hls))
-                    }
-                    if audioOnly, CookieAuth.isLoggedIn,
-                       !isPrefetch {
-                        // 256kbps形式がCookie認証の
-                        // Music文脈で返るか診断だけ取る
-                        let probeID = videoID
-                        Task {
-                            await Self.probeMusic256(
-                                videoID: probeID)
-                        }
                     }
                     if audioOnly {
                         // 診断は先頭候補（AAC）を見る。以前は
@@ -1921,44 +1941,6 @@ enum InnerTube {
             return value
         }
         return nil
-    }
-
-    /// 256kbps（Premium）形式の有無だけを
-    /// WEB_REMIX＋Cookieで確認する診断
-    private static func probeMusic256(
-        videoID: String) async {
-        do {
-            let (json, diag, _) = try await fetchPlayerJSON(
-                videoID: videoID, client: .webRemix,
-                auth: .cookie, minInterval: 2.0)
-            let adaptive = ((json["streamingData"]
-                as? [String: Any])?["adaptiveFormats"]
-                as? [[String: Any]]) ?? []
-            let audio = adaptive.filter {
-                (($0["mimeType"] as? String) ?? "")
-                    .hasPrefix("audio/")
-            }
-            let summary = audio.map { format in
-                let itag = (format["itag"] as? Int)
-                    .map(String.init) ?? "?"
-                let rate = ((format["bitrate"] as? Int)
-                    ?? (format["averageBitrate"] as? Int)
-                    ?? 0) / 1000
-                let url = format["url"] as? String
-                return "[\(itag) \(rate)kbps url="
-                    + (url == nil ? "無" : "有") + "]"
-            }.joined(separator: " ")
-            let status = (json["playabilityStatus"]
-                as? [String: Any])?["status"] as? String
-            Diag.record(
-                Diag.musicFormats,
-                "256確認: status=\(status ?? diag.playability ?? "?") "
-                    + summary)
-        } catch {
-            Diag.record(
-                Diag.musicFormats,
-                "256確認: 失敗 \(error.localizedDescription)")
-        }
     }
 
     private static func fetchPlayerJSON(

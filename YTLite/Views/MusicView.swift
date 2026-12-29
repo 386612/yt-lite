@@ -207,6 +207,10 @@ final class MusicQueueState: ObservableObject {
     /// 保留タスク（表示には使わない）
     var lastResolveAt: Date? = nil
     var pendingResolveTask: Task<Void, Never>? = nil
+    /// シャッフル再生連打の取得まとめ用
+    var pendingShuffleTask: Task<Void, Never>? = nil
+    var lastShuffleAt: Date? = nil
+    var lastPressAt: Date? = nil
     /// クロスフェード監視タスクと対象曲（表示には使わない）
     var crossfadeMonitorTask: Task<Void, Never>? = nil
     /// フェード対象・武装済みのキュー位置。曲IDだけだと
@@ -7178,9 +7182,39 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// 連打時は最後の1回だけ取得する（初回は即時）
+    private func debounceShuffle(_ action: @escaping () -> Void) {
+        let now = Date()
+        let rapid = state.queueState.lastPressAt.map {
+            now.timeIntervalSince($0) < 3
+        } ?? false
+        state.queueState.lastPressAt = now
+        state.queueState.pendingShuffleTask?.cancel()
+        if rapid {
+            state.queueState.pendingShuffleTask = Task {
+                try? await Task.sleep(
+                    nanoseconds: 800_000_000)
+                guard !Task.isCancelled else { return }
+                state.queueState.lastShuffleAt = Date()
+                action()
+            }
+        } else {
+            state.queueState.lastShuffleAt = now
+            action()
+        }
+    }
+
+    private func shufflePlayPlaylist(_ playlist: PlaylistItem) {
+        debounceShuffle { shufflePlayPlaylistNow(playlist) }
+    }
+
+    private func shufflePlayLiked() {
+        debounceShuffle { shufflePlayLikedNow() }
+    }
+
     /// ライブラリのプレイリストをその場でシャッフル再生する
     /// （詳細を開かずに曲一覧を取得してランダムな曲から開始）
-    private func shufflePlayPlaylist(_ playlist: PlaylistItem) {
+    private func shufflePlayPlaylistNow(_ playlist: PlaylistItem) {
         // 取得待ちの間に別の再生を始めたら、この結果では
         // 再生しない（世代照合）
         let generation = beginPlaybackRequest()
@@ -7216,7 +7250,7 @@ private struct MusicViewContent: View {
     /// （詳細を開かずに曲一覧を取得してランダムな曲から開始。
     /// 棚表示は先頭30件までなので、行のシャッフルでは
     /// 一覧を取り直す）
-    private func shufflePlayLiked() {
+    private func shufflePlayLikedNow() {
         let generation = beginPlaybackRequest()
         Task {
             let result = await api.likedTracks()
@@ -7488,9 +7522,10 @@ private struct MusicViewContent: View {
             // 解決し、その間に次のスキップが来たら捨てる。
             // キャッシュ済み曲は上の分岐で即再生する
             let now = Date()
-            let rapid = state.queueState.lastResolveAt.map {
-                now.timeIntervalSince($0) < 2
+            let rapid = state.queueState.lastPressAt.map {
+                now.timeIntervalSince($0) < 3
             } ?? false
+            state.queueState.lastPressAt = now
             state.queueState.pendingResolveTask?.cancel()
             if rapid {
                 let videoID = video.id

@@ -140,9 +140,6 @@ final class MusicCacheStore: ObservableObject {
     /// 上書きのため、早期終了の理由が次の記録（予約成功
     /// 等）で潰れないよう、ここで直近分を束ねてから
     /// 記録する。タイトル・曲ID・プレイリストIDは含めない
-    private var cacheReserveDiagLines:
-        [(seq: Int, text: String, count: Int)] = []
-    private var cacheReserveDiagSeq = 0
     /// 直列キューの上限。これを超えた自動キャッシュは
     /// 候補が古くなるため予約しない
     private static let maxQueuedDownloads = 32
@@ -732,33 +729,7 @@ final class MusicCacheStore: ObservableObject {
         } ? nil : "all-owners-excluded"
     }
 
-    /// 自動キャッシュ予約診断へ1行追加する（直近16件を
-    /// 束ねてDiag.cacheReserveへ記録し、理由を潰さない）。
-    /// 手動追加分は呼び出し側でmanual=を付ける
-    func recordCacheReserveDiagnostic(_ text: String) {
-        cacheReserveDiagSeq += 1
-        // 同じ失敗の繰り返しは×Nに畳む
-        if var last = cacheReserveDiagLines.last,
-           last.text == text {
-            last.count += 1
-            cacheReserveDiagLines[
-                cacheReserveDiagLines.count - 1] = last
-        } else {
-            cacheReserveDiagLines.append(
-                (seq: cacheReserveDiagSeq, text: text,
-                 count: 1))
-        }
-        if cacheReserveDiagLines.count > 12 {
-            cacheReserveDiagLines.removeFirst(
-                cacheReserveDiagLines.count - 12)
-        }
-        Diag.record(Diag.cacheReserve,
-                    cacheReserveDiagLines.map {
-                        "#\($0.seq) \($0.text)"
-                            + ($0.count > 1
-                               ? " ×\($0.count)" : "")
-                    }.joined(separator: "\n"))
-    }
+    func recordCacheReserveDiagnostic(_ text: String) {}
 
     /// プレイリスト（いいねした曲を含む）に属する
     /// キャッシュ済み曲を、覚えた曲順で返す。
@@ -1292,9 +1263,7 @@ final class MusicCacheStore: ObservableObject {
                     autoSourceBrowseID: current.manual
                         ? nil : (current.sourceBrowseID ?? ""))
             } catch {
-                self.recordCacheReserveDiagnostic(
-                    "reason=capture-move-failed")
-                current.writer.discard()
+                self.                current.writer.discard()
             }
             let waiters = self.playbackCaptures[videoID]?
                 .manualWaiters ?? current.manualWaiters
@@ -1321,8 +1290,6 @@ final class MusicCacheStore: ObservableObject {
         // 保存済みでもアートワーク未保存・画質変更分は補う
         if isCached(video.id) {
             refreshArtworkIfNeeded()
-            recordCacheReserveDiagnostic(
-                "reason=already-cached")
             return
         }
         // 早期終了は全部、理由コードで予約診断へ残す
@@ -1330,7 +1297,6 @@ final class MusicCacheStore: ObservableObject {
         // 切り分けられないため。ID・タイトルは含めない）
         guard Settings.musicCacheEnabled else {
             cancelPlaybackCapture(videoID: video.id)
-            recordCacheReserveDiagnostic("reason=cache-off")
             return
         }
         guard candidate.audioOnlyFormat else {
@@ -1467,12 +1433,10 @@ final class MusicCacheStore: ObservableObject {
         candidate: InnerTube.StreamCandidate? = nil) async -> Bool {
         guard Settings.musicCacheEnabled else {
             Settings.musicCacheDebug = "stage=manual reason=cache-off"
-            recordCacheReserveDiagnostic("manual=cache-off")
             return false
         }
         if isCached(video.id) {
             refreshArtworkIfNeeded()
-            recordCacheReserveDiagnostic("manual=already-cached")
             return true
         }
         if var capture = playbackCaptures[video.id] {
@@ -1577,9 +1541,7 @@ final class MusicCacheStore: ObservableObject {
                 // 解決できても取得開始直前に無効化されていた
                 // 場合は形式理由と区別する
                 if let resolved, resolved.audioOnlyFormat {
-                    self.recordCacheReserveDiagnostic(
-                        "manual=superseded stage=resolve-end")
-                } else {
+                    self.                } else {
                     self.recordCacheReserveDiagnostic(
                         resolved == nil
                             ? "manual=resolve-nil"

@@ -68,6 +68,7 @@ struct RootView: View {
     /// 小さく滑らせて離すと両方が同じタブで発火し得る
     @State private var lastCustomTabTapIndex = -1
     @State private var lastCustomTabTapAt = Date.distantPast
+    @State private var playerRateWarning: String?
 
     /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
     /// iOS 26のみ。タブバー以外は通常のLiquid Glass）
@@ -680,6 +681,21 @@ struct RootView: View {
                 }
             }
             .tint(musicMode ? Color.white : YTColor.primaryText)
+            .onReceive(NotificationCenter.default.publisher(
+                for: .ytPlayerRateWarning)) { note in
+                let count = note.userInfo?["count"] as? Int ?? 0
+                playerRateWarning =
+                    "直近1時間のplayerリクエストが\(count)回です。"
+                    + "bot判定の目安（約1000回/時）に近づいています。"
+            }
+            .alert("botリスク警告",
+                   isPresented: Binding(
+                       get: { playerRateWarning != nil },
+                       set: { if !$0 { playerRateWarning = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(playerRateWarning ?? "")
+            }
             .modifier(ModeSwitchModifier(
                 phase: modeSwitchPhase,
                 style: modeSwitchAnimation,
