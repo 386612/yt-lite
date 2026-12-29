@@ -761,6 +761,7 @@ struct CommentAttachmentImageView: View {
     @State private var isVideo = false
     @State private var failed = false
     @State private var visible = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var userRequested = false
     @State private var retryToken = 0
 
@@ -777,6 +778,12 @@ struct CommentAttachmentImageView: View {
         return CGSize(width: width, height: max(height, 60))
     }
 
+    /// 画面外に加え、バックグラウンド再生で
+    /// アプリが生きている間も止める
+    private var shouldAnimate: Bool {
+        visible && scenePhase == .active
+    }
+
     private var needsTapToLoad: Bool {
         Settings.dataSaverEnabled && !userRequested
             && image == nil && !isVideo
@@ -786,10 +793,10 @@ struct CommentAttachmentImageView: View {
         Group {
             if isVideo {
                 CommentAttachmentVideoView(
-                    url: url, playing: visible)
+                    url: url, playing: shouldAnimate)
             } else if let image {
                 AnimatedUIImageView(
-                    image: image, animating: visible)
+                    image: image, animating: shouldAnimate)
             } else {
                 ZStack {
                     YTColor.surface
@@ -998,6 +1005,7 @@ private struct CommentAttachmentVideoView:
     final class Coordinator {
         var player: AVPlayer?
         var observer: NSObjectProtocol?
+        var shouldPlay = false
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1010,13 +1018,17 @@ private struct CommentAttachmentVideoView:
         player.isMuted = true
         player.actionAtItemEnd = .none
         context.coordinator.player = player
+        context.coordinator.shouldPlay = playing
         context.coordinator.observer =
             NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
                 object: player.currentItem, queue: .main) {
-                    [weak player] _ in
+                    [weak player,
+                     weak coordinator = context.coordinator] _ in
                     player?.seek(to: .zero)
-                    player?.play()
+                    if coordinator?.shouldPlay == true {
+                        player?.play()
+                    }
                 }
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspectFill
@@ -1032,6 +1044,7 @@ private struct CommentAttachmentVideoView:
         view.layer.sublayers?.first?.frame = view.bounds
         guard let player = context.coordinator.player
         else { return }
+        context.coordinator.shouldPlay = playing
         if playing {
             if player.timeControlStatus != .playing {
                 player.play()
