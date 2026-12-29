@@ -729,6 +729,16 @@ enum InnerTube {
                                 routeSource: routeSource,
                                 streamKind: .hls))
                     }
+                    if audioOnly, CookieAuth.isLoggedIn,
+                       !isPrefetch {
+                        // 256kbps形式がCookie認証の
+                        // Music文脈で返るか診断だけ取る
+                        let probeID = videoID
+                        Task {
+                            await Self.probeMusic256(
+                                videoID: probeID)
+                        }
+                    }
                     if audioOnly {
                         // 診断は先頭候補（AAC）を見る。以前は
                         // 末尾のHLSを見てaudioOnlyFormat=falseと
@@ -1913,6 +1923,44 @@ enum InnerTube {
         return nil
     }
 
+    /// 256kbps（Premium）形式の有無だけを
+    /// WEB_REMIX＋Cookieで確認する診断
+    private static func probeMusic256(
+        videoID: String) async {
+        do {
+            let (json, diag, _) = try await fetchPlayerJSON(
+                videoID: videoID, client: .webRemix,
+                auth: .cookie, minInterval: 2.0)
+            let adaptive = ((json["streamingData"]
+                as? [String: Any])?["adaptiveFormats"]
+                as? [[String: Any]]) ?? []
+            let audio = adaptive.filter {
+                (($0["mimeType"] as? String) ?? "")
+                    .hasPrefix("audio/")
+            }
+            let summary = audio.map { format in
+                let itag = (format["itag"] as? Int)
+                    .map(String.init) ?? "?"
+                let rate = ((format["bitrate"] as? Int)
+                    ?? (format["averageBitrate"] as? Int)
+                    ?? 0) / 1000
+                let url = format["url"] as? String
+                return "[\(itag) \(rate)kbps url="
+                    + (url == nil ? "無" : "有") + "]"
+            }.joined(separator: " ")
+            let status = (json["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            Diag.record(
+                Diag.musicFormats,
+                "256確認: status=\(status ?? diag.playability ?? "?") "
+                    + summary)
+        } catch {
+            Diag.record(
+                Diag.musicFormats,
+                "256確認: 失敗 \(error.localizedDescription)")
+        }
+    }
+
     private static func fetchPlayerJSON(
         videoID: String, client: Client, auth: PlayerAuth,
         retriedAfterRefresh: Bool = false,
@@ -2037,7 +2085,11 @@ enum InnerTube {
         case .cookie:
             authApplied = CookieAuth.isLoggedIn
             if authApplied {
-                CookieAuth.apply(to: &request)
+                CookieAuth.apply(
+                    to: &request,
+                    origin: client == .webRemix
+                        ? "https://music.youtube.com"
+                        : Auth.origin)
             } else {
                 diag.detail = "Cookie未ログイン（ゲスト扱い）"
             }
