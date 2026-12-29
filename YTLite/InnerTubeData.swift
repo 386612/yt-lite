@@ -260,15 +260,6 @@ struct InnerTubeData {
                                   forceRefresh: forceRefresh,
                                   cacheScope: cacheScope)
         let parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
-        // サーバー視聴進捗％がTV応答に含まれるかの実機確認用
-        let progressCount = parsed.videos.filter {
-            ($0.watchedPercent ?? 0) > 0
-        }.count
-        Self.recordDiagLine(
-            key: Diag.data, label: "browse:\(browseID):progress",
-            line: "browse:\(browseID): 進捗付き\(progressCount)件"
-                + "／全\(parsed.videos.count)件"
-                + (continuation != nil ? "（続き）" : ""))
         if parsed.videos.isEmpty {
             Self.recordDataZero(
                 label: "browse:\(browseID)"
@@ -448,12 +439,6 @@ struct InnerTubeData {
                 "next", body: ["videoId": videoID],
                 diagName: "comments:sort")
             let tokens = ITParse.commentSortTokens(in: json)
-            Self.recordDiagLine(
-                key: Diag.data, label: "comments:sort",
-                line: "comments:sort: WEB watchメニュー"
-                    + " top=\(tokens?.top != nil)"
-                    + " newest=\(tokens?.newest != nil)"
-                    + " timed=\(tokens?.timed != nil)")
             return tokens
         } catch {
             Self.recordDiagLine(
@@ -479,7 +464,6 @@ struct InnerTubeData {
                 lightweight: true,
                 diagName: "comments:mweb")
             let parsed = ITParse.comments(in: json)
-            Self.recordCommentGifDiag(source: "mweb", json: json)
             if parsed.isEmpty,
                Self.emptyFallbackSuppressed("comments") {
                 let meta = ITParse.commentsPageMeta(in: json)
@@ -487,12 +471,6 @@ struct InnerTubeData {
                         meta.commentCount, meta.sortTokens)
             }
             if !parsed.isEmpty {
-                Self.recordDiagLine(
-                    key: Diag.data, label: "comments:replies",
-                    line: "comments:replies: MWEB 返信表示"
-                        + "\(parsed.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
-                        + "／全\(parsed.count)件 token"
-                        + "\(parsed.filter { $0.repliesToken != nil }.count)件")
                 let meta = ITParse.commentsPageMeta(in: json)
                 // GIF添付はMWEB応答にURLが無く
                 // プレースホルダだけ返る（実機診断
@@ -531,15 +509,6 @@ struct InnerTubeData {
             "next", body: ["continuation": continuation],
             diagName: "comments:web")
         let comments = ITParse.comments(in: json)
-        Self.recordCommentGifDiag(source: "web", json: json)
-        if !comments.isEmpty {
-            Self.recordDiagLine(
-                key: Diag.data, label: "comments:replies",
-                line: "comments:replies: WEB 返信表示"
-                    + "\(comments.filter { $0.replyCount > 0 || $0.replyCountText != nil }.count)件"
-                    + "／全\(comments.count)件 token"
-                    + "\(comments.filter { $0.repliesToken != nil }.count)件")
-        }
         let meta = ITParse.commentsPageMeta(in: json)
         if !forceWeb {
             Self.recordEmptyFallback(
@@ -606,10 +575,6 @@ struct InnerTubeData {
                 return merged
             }
             fetchedPages += 1
-            Self.recordCommentGifDiag(
-                source: fetchedPages > 1
-                    ? "webNext" : "web",
-                json: json)
             var byID: [String: CommentItem] = [:]
             for comment in ITParse.comments(in: json)
             where comment.attachmentURL != nil {
@@ -690,14 +655,6 @@ struct InnerTubeData {
             throw APIError.http(httpStatus, nil)
         }
         let parsed = ITParse.timedComments(in: json)
-        Self.recordCommentGifDiag(source: "android", json: json)
-        Self.recordDiagLine(
-            key: Diag.data, label: "comments:timedAndroid",
-            line: "comments:timedAndroid: ok"
-                + " http=\(httpStatus) \(data.count / 1024)KB"
-                + " ctx=ANDROID"
-                + " markers=\(parsed.markersPresent)"
-                + " comments=\(parsed.comments.count)件")
         return parsed
     }
 
@@ -940,7 +897,6 @@ struct InnerTubeData {
         defer { diagLock.unlock() }
         diagLines = [:]
         diagLastAt = [:]
-        gifDiagLockedSources = []
         liveChatFailureActive = false
         liveChatReplayFailureActive = false
     }
@@ -1014,223 +970,6 @@ struct InnerTubeData {
                 + (detail.isEmpty ? "" : " \(detail)")
                 + " keys=[\(keys)]"
                 + " renderers=[\(renderers)]")
-    }
-
-    /// GIFコメント添付のキー形式調査用（一時診断）。
-    /// コメントノード内の添付系キー（gif/attachment/
-    /// sticker/mediaを含むキー）・未知キー・.gif URLの
-    /// 所在と、本文が空のコメント（GIFのみの可能性）の
-    /// キー構成を記録する。パス・件数・ホストのみで、
-    /// 本文・ID・URL値・トークンは含めない。
-    /// 添付が見つかった取得元は、後続ページの
-    /// 「無し」記録で証拠が上書きされないよう固定する。
-    /// 形式が確定したら呼び出しごと削除する
-    private static var gifDiagLockedSources: Set<String> = []
-
-    static func recordCommentGifDiag(source: String,
-                                     json: [String: Any]) {
-        var nodes: [(kind: String, node: [String: Any])] = []
-        ITParse.walk(json) { d in
-            for kind in ["commentRenderer",
-                         "commentEntityPayload",
-                         "commentViewModel"] {
-                if let node = ITParse.dict(d[kind]) {
-                    nodes.append((kind, node))
-                }
-            }
-        }
-        guard !nodes.isEmpty else { return }
-        // 解析済み・既知のキー。これ以外が未知キーとして出る
-        let known: Set<String> = [
-            "commentId", "contentText", "publishedTimeText",
-            "authorText", "authorThumbnail", "voteCount",
-            "replyCount", "createReplyParams",
-            "authorIsChannelOwner", "pinnedCommentBadge",
-            "actionButtons", "properties", "author",
-            "toolbar", "content", "publishedTime",
-            "toolbarStateKey", "heartState", "displayName",
-            "avatarThumbnailUrl", "isCreator",
-            "likeCountNotliked", "creatorThumbnailUrl",
-            "creatorThumbnail", "isHearted", "hearted",
-            "runs", "simpleText", "text", "emoji",
-            "thumbnails", "url", "width", "height",
-            "accessibility", "accessibilityData", "label",
-            "key", "trackingParams",
-        ]
-        let attachWords = ["gif", "attachment",
-                           "sticker", "media"]
-        var attach: [String: Int] = [:]
-        var gifURLs: [String: Int] = [:]
-        var unknown: [String: Int] = [:]
-        var emptyCount = 0
-        var emptyTree = ""
-        for (kind, node) in nodes {
-            let isEmpty: Bool
-            switch kind {
-            case "commentRenderer":
-                isEmpty = ITParse.text(
-                    node["contentText"]) == nil
-            case "commentEntityPayload":
-                isEmpty = ITParse.text(
-                    ITParse.dict(node["properties"])?["content"])
-                    == nil
-            default:
-                isEmpty = false
-            }
-            if isEmpty {
-                emptyCount += 1
-                if emptyTree.isEmpty {
-                    var paths: [String] = []
-                    collectKeyPaths(node, path: kind, depth: 0,
-                                    into: &paths)
-                    emptyTree = paths.prefix(40)
-                        .joined(separator: ",")
-                }
-            }
-            scanCommentNode(
-                node, path: kind, depth: 0,
-                collectUnknown: kind != "commentViewModel",
-                known: known, attachWords: attachWords,
-                attach: &attach, gifURLs: &gifURLs,
-                unknown: &unknown)
-        }
-        let found = !attach.isEmpty || !gifURLs.isEmpty
-        diagLock.lock()
-        let locked = gifDiagLockedSources.contains(source)
-        if found { gifDiagLockedSources.insert(source) }
-        diagLock.unlock()
-        if locked && !found { return }
-        func summary(_ counts: [String: Int],
-                     cap: Int) -> String {
-            counts.sorted {
-                $0.value != $1.value
-                    ? $0.value > $1.value
-                    : $0.key < $1.key
-            }.prefix(cap)
-            .map { "\(String($0.key.prefix(80)))×\($0.value)" }
-            .joined(separator: ",")
-        }
-        // 添付配下のキー構成（深さ5まで）。所在は
-        // imageAttachmentViewModelと確定したが配下の
-        // URL・寸法キーは未確定のため、表示実装後も
-        // 実機で確認できるまで残す（キー名のみ）
-        var attachTree = ""
-        var surfaceCount = 0
-        ITParse.walk(json) { d in
-            if d["commentSurfaceEntityPayload"] != nil {
-                surfaceCount += 1
-            }
-            if attachTree.isEmpty,
-               let node = ITParse.dict(
-                   d["imageAttachmentViewModel"]) {
-                var paths: [String] = []
-                collectKeyPaths(
-                    node, path: "imageAttachmentViewModel",
-                    depth: 0, maxDepth: 5, into: &paths)
-                attachTree = paths.prefix(40)
-                    .joined(separator: ",")
-            }
-        }
-        recordDiagLine(
-            key: Diag.data, label: "comments:gif(\(source))",
-            line: "comments:gif(\(source)): nodes=\(nodes.count)"
-                + " empty=\(emptyCount)"
-                + " attach=[\(summary(attach, cap: 12))]"
-                + " gifURL=[\(summary(gifURLs, cap: 8))]"
-                + " unknown=[\(summary(unknown, cap: 16))]"
-                + " surfaces=\(surfaceCount)"
-                + (attachTree.isEmpty
-                   ? "" : " attachKeys=[\(attachTree)]")
-                + (emptyTree.isEmpty
-                   ? "" : " emptyKeys=[\(emptyTree)]"))
-    }
-
-    /// コメントノード内を走査し、添付系キー・.gif URL・
-    /// 浅い階層の未知キーをパス別に数える
-    private static func scanCommentNode(
-        _ node: [String: Any], path: String, depth: Int,
-        collectUnknown: Bool,
-        known: Set<String>, attachWords: [String],
-        attach: inout [String: Int],
-        gifURLs: inout [String: Int],
-        unknown: inout [String: Int]) {
-        guard depth <= 6 else { return }
-        for (key, value) in node {
-            let childPath = path + "." + key
-            let lower = key.lowercased()
-            if attachWords.contains(
-                where: { lower.contains($0) }) {
-                attach[childPath
-                       + "(" + diagValueType(value) + ")",
-                       default: 0] += 1
-            }
-            if collectUnknown, depth <= 1,
-               !known.contains(key) {
-                unknown[childPath, default: 0] += 1
-            }
-            if let s = value as? String {
-                let ls = s.lowercased()
-                if ls.contains(".gif")
-                    || ls.contains("tenor.com")
-                    || ls.contains("giphy.com") {
-                    let host = URL(string: s)?.host ?? "?"
-                    gifURLs[childPath + "@" + host,
-                            default: 0] += 1
-                }
-            } else if let d = value as? [String: Any] {
-                scanCommentNode(
-                    d, path: childPath, depth: depth + 1,
-                    collectUnknown: collectUnknown,
-                    known: known, attachWords: attachWords,
-                    attach: &attach, gifURLs: &gifURLs,
-                    unknown: &unknown)
-            } else if let a = value as? [Any] {
-                for element in a {
-                    if let d = element as? [String: Any] {
-                        scanCommentNode(
-                            d, path: childPath,
-                            depth: depth + 1,
-                            collectUnknown: collectUnknown,
-                            known: known,
-                            attachWords: attachWords,
-                            attach: &attach, gifURLs: &gifURLs,
-                            unknown: &unknown)
-                    }
-                }
-            }
-        }
-    }
-
-    /// 空本文コメントのキー構成（パス一覧、深さ3まで）
-    private static func collectKeyPaths(
-        _ node: [String: Any], path: String, depth: Int,
-        maxDepth: Int = 3,
-        into paths: inout [String]) {
-        guard depth <= maxDepth, paths.count < 60 else { return }
-        for key in node.keys.sorted() {
-            let childPath = path + "." + key
-            paths.append(childPath)
-            if let d = node[key] as? [String: Any] {
-                collectKeyPaths(d, path: childPath,
-                                depth: depth + 1,
-                                maxDepth: maxDepth, into: &paths)
-            } else if let a = node[key] as? [Any],
-                      let d = a.first as? [String: Any] {
-                collectKeyPaths(d, path: childPath + "[]",
-                                depth: depth + 1,
-                                maxDepth: maxDepth, into: &paths)
-            }
-        }
-    }
-
-    private static func diagValueType(_ value: Any) -> String {
-        switch value {
-        case is [String: Any]: return "obj"
-        case is [Any]: return "arr"
-        case is String: return "str"
-        case is NSNumber: return "num"
-        default: return "other"
-        }
     }
 
     /// 書き込みを送る前に中止した理由（未ログイン等）。

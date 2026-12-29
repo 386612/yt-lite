@@ -404,9 +404,10 @@ enum TimedCommentFetcher {
         result.nextNewestToken = nextNewest
         result.sortTokens = session.sortTokens
         result.failed = session.failed
-        Diag.record(
-            Diag.data,
-            "comments:timed:\(label)"
+        InnerTubeData.recordDiagLine(
+            key: Diag.data,
+            label: "comments:timed:\(label)",
+            line: "comments:timed:\(label)"
                 + (moreOnly ? "続き" : "")
                 + " pages=時刻\(result.pagesTimed)"
                 + "/人気\(result.pagesTop)"

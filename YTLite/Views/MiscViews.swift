@@ -961,9 +961,9 @@ struct SubscriptionsView: View {
             // フィード側チャンネルが一覧と照合できているか
             let listedIDs = Set(channels.map(\.id))
             let feed = feedChannels
-            Diag.record(
-                Diag.data,
-                "subsAvatar: videos=\(videos.count)"
+            InnerTubeData.recordDiagLine(
+                key: Diag.data, label: "subsAvatar",
+                line: "subsAvatar: videos=\(videos.count)"
                     + " channelID有=\(videos.filter { !$0.channelID.isEmpty }.count)"
                     + " feedChannels=\(feed.count)"
                     + " 一覧一致=\(feed.filter { listedIDs.contains($0.id) }.count)"
@@ -976,9 +976,9 @@ struct SubscriptionsView: View {
                 self.selectedChannelID = nil
             }
         } else {
-            Diag.record(
-                Diag.data,
-                "subsAvatar: 一覧取得失敗 videos=\(videos.count)"
+            InnerTubeData.recordDiagLine(
+                key: Diag.data, label: "subsAvatar",
+                line: "subsAvatar: 一覧取得失敗 videos=\(videos.count)"
                     + " channelID有=\(videos.filter { !$0.channelID.isEmpty }.count)")
         }
         // 青バッジの初回初期化。フィードと登録一覧に出ている
