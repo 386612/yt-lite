@@ -1263,7 +1263,7 @@ final class MusicCacheStore: ObservableObject {
                     autoSourceBrowseID: current.manual
                         ? nil : (current.sourceBrowseID ?? ""))
             } catch {
-                self.                current.writer.discard()
+                current.writer.discard()
             }
             let waiters = self.playbackCaptures[videoID]?
                 .manualWaiters ?? current.manualWaiters
@@ -1541,7 +1541,7 @@ final class MusicCacheStore: ObservableObject {
                 // 解決できても取得開始直前に無効化されていた
                 // 場合は形式理由と区別する
                 if let resolved, resolved.audioOnlyFormat {
-                    self.                } else {
+                } else {
                     self.recordCacheReserveDiagnostic(
                         resolved == nil
                             ? "manual=resolve-nil"
