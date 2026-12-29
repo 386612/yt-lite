@@ -6703,6 +6703,12 @@ private struct MusicViewContent: View {
         updateWaveformAnalyzer()
         UserDefaults.standard.removeObject(
             forKey: "ytlite.musicRecentTracks")
+        // 保存分から読んだ一覧（アカウント切替で消した分も
+        // 含む）を小ウィジェットへ公開し直す。ライブラリ
+        // 取得前でも編集候補とキャッシュ曲数が合うように
+        MusicWidgetPlaylistPublisher.publish(
+            playlists: myPlaylists,
+            includeLiked: Settings.isLoggedIn)
     }
 
     /// アートワーク表示用URL。オフライン曲の保存済み
@@ -7018,6 +7024,10 @@ private struct MusicViewContent: View {
             UserDefaults.standard.set(
                 data, forKey: Self.myPlaylistsKey)
         }
+        // 小ウィジェットの一覧・編集候補へも公開する
+        MusicWidgetPlaylistPublisher.publish(
+            playlists: myPlaylists,
+            includeLiked: Settings.isLoggedIn)
     }
 
     private func persistOwnPlaylistTrackIDs() {

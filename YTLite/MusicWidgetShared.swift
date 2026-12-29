@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import WidgetKit
 
 /// Musicウィジェットと本体アプリで共有する定義。
 /// このファイルは本体・ウィジェット拡張の両ターゲットで
@@ -84,6 +85,10 @@ struct MusicWidgetConfig: Codable, Equatable {
     /// 旧保存分は読み取り時に位置を保って換算する
     var placementGridVersion = 2
     var offsets: [String: [Double]] = [:]
+    /// 小ウィジェットでプレイリスト一覧画面を出すか。
+    /// 再生中画面の一覧ボタンで立て、再生開始で下ろす。
+    /// 曲が無い時はこのフラグによらず一覧を出す
+    var showsPlaylistList = false
     func offset(part: MusicWidgetPart, sizeKey: String) -> (x: Double, y: Double) {
         if let v = offsets["\(sizeKey).\(part.rawValue)"] {
             return (v.count > 0 ? v[0] : 0,
@@ -147,6 +152,8 @@ struct MusicWidgetConfig: Codable, Equatable {
             [String: [Double]].self, forKey: .offsets) ?? [:]
         placementGridVersion = try container.decodeIfPresent(
             Int.self, forKey: .placementGridVersion) ?? 1
+        showsPlaylistList = try container.decodeIfPresent(
+            Bool.self, forKey: .showsPlaylistList) ?? false
     }
 
     static let gridColumns = 5
@@ -316,10 +323,63 @@ struct MusicWidgetConfig: Codable, Equatable {
     }
 }
 
+/// 小ウィジェットの一覧・長押し編集へ出すプレイリスト。
+/// 本体がライブラリ取得時にApp Groupへ公開する
+/// （ウィジェット拡張からは本体の保存一覧を読めないため）
+struct MusicWidgetPlaylist: Codable, Equatable, Identifiable {
+    /// 「いいねした曲」のID（MusicのbrowseIDそのもの。
+    /// 本体側MusicCacheStore.likedBrowseIDと同値）
+    static let likedID = "FEmusic_liked_videos"
+    /// 自動プレイリスト「オフライン」のID
+    /// （本体側MusicPlaylistEntity.offlineIDと同値）
+    static let offlineID = "ytlite-cached-playlist"
+
+    var id: String
+    var title: String
+    /// サーバー側の曲数テキスト（「128曲」等）。不明ならnil
+    var countText: String?
+    /// このプレイリストに属するキャッシュ済み曲数。
+    /// オフライン項目ではキャッシュ済み全曲数
+    var cachedCount: Int
+    /// 共有コンテナ内のアートワークファイル名。
+    /// 本体がキャッシュ済み曲のアートワーク（無ければ
+    /// プレイリストのサムネイル）をコピーして置く。
+    /// 無い場合はアイコン表示
+    var artworkFileName: String? = nil
+
+    var iconName: String {
+        if id == Self.likedID { return "heart.fill" }
+        if id == Self.offlineID {
+            return "arrow.down.circle.fill"
+        }
+        return "music.note.list"
+    }
+
+    /// 公開一覧が無い環境でも出せる固定2件
+    static func fixed(id: String) -> MusicWidgetPlaylist? {
+        switch id {
+        case likedID:
+            return MusicWidgetPlaylist(
+                id: id, title: "いいねした曲",
+                countText: nil, cachedCount: 0)
+        case offlineID:
+            return MusicWidgetPlaylist(
+                id: id, title: "オフライン",
+                countText: nil, cachedCount: 0)
+        default:
+            return nil
+        }
+    }
+}
+
 enum MusicWidgetStore {
     /// entitlementsに宣言するApp Group ID
     static let declaredGroupID = "group.com.386612.ytlite"
     private static let stateKey = "ytlite.musicWidgetState"
+    private static let playlistsKey =
+        "ytlite.musicWidgetPlaylists"
+    private static let offlineModeKey =
+        "ytlite.musicWidgetOfflineMode"
 
     /// ALTAppGroups（文字列または文字列配列）に入っている
     /// App Group ID候補。書く署名ツールでのみ入る
@@ -668,6 +728,136 @@ enum MusicWidgetStore {
             data, forKey: "ytlite.musicWidgetConfig\(slot)")
     }
 
+    // MARK: プレイリスト一覧・オフラインモードの公開
+
+    static func loadPlaylists() -> [MusicWidgetPlaylist] {
+        guard let data = defaults?.data(forKey: playlistsKey),
+              let list = try? JSONDecoder().decode(
+                [MusicWidgetPlaylist].self, from: data)
+        else { return [] }
+        return list
+    }
+
+    /// 公開一覧を保存する。変わった時だけtrueを返す
+    /// （呼び出し側がウィジェット更新の要否に使う）
+    @discardableResult
+    static func savePlaylists(
+        _ playlists: [MusicWidgetPlaylist]) -> Bool {
+        guard let defaults,
+              let data = try? JSONEncoder().encode(playlists),
+              defaults.data(forKey: playlistsKey) != data
+        else { return false }
+        defaults.set(data, forKey: playlistsKey)
+        return true
+    }
+
+    /// 長押し編集で選ばれたIDを表示用に解決する。
+    /// 削除済み（公開一覧に無い）分は外し、未選択・
+    /// 全滅時は「いいねした曲」「オフライン」を出す。
+    // MARK: プレイリストアートワーク（共有コンテナ）
+
+    private static var playlistArtworkDirectory: URL? {
+        containerURL?.appendingPathComponent(
+            "PlaylistArtwork", isDirectory: true)
+    }
+
+    private static func isSafeArtworkFileName(
+        _ fileName: String) -> Bool {
+        !fileName.isEmpty && !fileName.contains("/")
+            && !fileName.contains("..")
+    }
+
+    /// 保存済みアートワークのURL。無ければnil
+    /// （ウィジェット側はアイコン表示へ落ちる）
+    static func playlistArtworkURL(
+        fileName: String) -> URL? {
+        guard isSafeArtworkFileName(fileName),
+              let directory = playlistArtworkDirectory
+        else { return nil }
+        let url = directory.appendingPathComponent(fileName)
+        return FileManager.default.fileExists(
+            atPath: url.path) ? url : nil
+    }
+
+    /// アートワークを共有コンテナへ置く。
+    /// 内容が変わった時だけtrueを返す
+    @discardableResult
+    static func savePlaylistArtwork(
+        _ data: Data, fileName: String) -> Bool {
+        guard isSafeArtworkFileName(fileName),
+              let directory = playlistArtworkDirectory
+        else { return false }
+        let url = directory.appendingPathComponent(fileName)
+        if let existing = try? Data(contentsOf: url),
+           existing == data {
+            return false
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 公開一覧に無いプレイリストのアートワークを消す
+    static func prunePlaylistArtwork(
+        keeping fileNames: Set<String>) {
+        guard let directory = playlistArtworkDirectory,
+              let names = try? FileManager.default
+                .contentsOfDirectory(atPath: directory.path)
+        else { return }
+        for name in names where !fileNames.contains(name) {
+            try? FileManager.default.removeItem(
+                at: directory.appendingPathComponent(name))
+        }
+    }
+
+    /// 小ウィジェット用に先頭2件へ絞る
+    static func resolvedPlaylists(
+        selectedIDs: [String]) -> [MusicWidgetPlaylist] {
+        let published = loadPlaylists()
+        func lookup(_ id: String) -> MusicWidgetPlaylist? {
+            published.first { $0.id == id }
+                ?? MusicWidgetPlaylist.fixed(id: id)
+        }
+        var seen = Set<String>()
+        let selected = selectedIDs.compactMap(lookup)
+            .filter { seen.insert($0.id).inserted }
+        if !selected.isEmpty {
+            return Array(selected.prefix(2))
+        }
+        return [MusicWidgetPlaylist.likedID,
+                MusicWidgetPlaylist.offlineID]
+            .compactMap(lookup)
+    }
+
+    /// オフラインモード設定（本体側Settings）の公開値。
+    /// 圏外判定はウィジェット側でNWPathMonitorでも見る
+    static func loadOfflineMode() -> Bool {
+        defaults?.bool(forKey: offlineModeKey) ?? false
+    }
+
+    @discardableResult
+    static func saveOfflineMode(_ enabled: Bool) -> Bool {
+        guard let defaults,
+              defaults.bool(forKey: offlineModeKey) != enabled
+        else { return false }
+        defaults.set(enabled, forKey: offlineModeKey)
+        return true
+    }
+
+    /// 小ウィジェットの一覧表示フラグを切り替える
+    static func setShowsPlaylistList(_ show: Bool, slot: Int) {
+        var config = loadConfig(slot: slot)
+        guard config.showsPlaylistList != show else { return }
+        config.showsPlaylistList = show
+        saveConfig(config, slot: slot)
+    }
+
     static func load() -> MusicWidgetState? {
         guard let data = defaults?.data(forKey: stateKey)
         else { return nil }
@@ -703,6 +893,9 @@ enum MusicWidgetAction {
     case togglePlayPause
     case nextTrack
     case previousTrack
+    /// プレイリスト再生開始（曲が無くても実行する。
+    /// IDはいいね／オフライン／通常プレイリスト共通）
+    case playPlaylist(id: String, shuffle: Bool)
 }
 
 /// 操作の実行先。本体側（PlaybackSession）が登録する。
@@ -778,5 +971,188 @@ struct MusicWidgetPreviousIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult {
         await MusicWidgetActionHandler.perform(.previousTrack)
         return .result()
+    }
+}
+
+/// 小ウィジェットの一覧からプレイリストを再生する。
+/// AudioPlaybackIntentとして本体プロセスで実行され、
+/// 本体側ハンドラがMusicShortcutCommandへ橋渡しする
+struct MusicWidgetPlayPlaylistIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource =
+        "プレイリストを再生"
+    static var isDiscoverable = false
+    static let openAppWhenRun: Bool = false
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes {
+        [.background]
+    }
+    #endif
+
+    @Parameter(title: "プレイリストID")
+    var playlistID: String
+    @Parameter(title: "シャッフル")
+    var shuffle: Bool
+    @Parameter(title: "スロット")
+    var slot: Int
+
+    init() {
+        playlistID = ""
+        shuffle = false
+        slot = 1
+    }
+
+    init(playlistID: String, shuffle: Bool, slot: Int) {
+        self.playlistID = playlistID
+        self.shuffle = shuffle
+        self.slot = slot
+    }
+
+    func perform() async throws -> some IntentResult {
+        let startedAt = Date()
+        await MusicWidgetActionHandler.perform(
+            .playPlaylist(id: playlistID, shuffle: shuffle))
+        // 再生開始前に戻るとプロセスが止められ得るため、
+        // 状態スナップショットへ新しい曲が載るまで待つ
+        // （最大約10秒。曲取得失敗時はそのまま戻り、
+        // 一覧画面に留まる）
+        for _ in 0..<50 {
+            if let state = MusicWidgetStore.load(),
+               state.hasTrack,
+               state.updatedAt >= startedAt
+                   .addingTimeInterval(-1) {
+                MusicWidgetStore.setShowsPlaylistList(
+                    false, slot: slot)
+                WidgetCenter.shared.reloadAllTimelines()
+                break
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return .result()
+    }
+}
+
+/// 小ウィジェットの一覧／再生中画面を切り替える。
+/// 再生自体には触らない（拡張プロセスで完結する）
+struct MusicWidgetShowListIntent: AppIntent {
+    static var title: LocalizedStringResource =
+        "プレイリスト一覧の表示切替"
+    static var isDiscoverable = false
+
+    @Parameter(title: "スロット")
+    var slot: Int
+    @Parameter(title: "一覧を表示")
+    var show: Bool
+
+    init() {
+        slot = 1
+        show = true
+    }
+
+    init(slot: Int, show: Bool) {
+        self.slot = slot
+        self.show = show
+    }
+
+    func perform() async throws -> some IntentResult {
+        MusicWidgetStore.setShowsPlaylistList(show, slot: slot)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+// MARK: - 長押し編集（表示するプレイリストの選択）
+
+/// 編集画面で選ぶプレイリスト。候補は本体がApp Groupへ
+/// 公開した一覧＋固定2件（いいねした曲／オフライン）
+struct MusicWidgetPlaylistEntity: AppEntity {
+    var id: String
+    var title: String
+    var countText: String?
+
+    static var typeDisplayRepresentation:
+        TypeDisplayRepresentation {
+        "プレイリスト"
+    }
+    static var defaultQuery = MusicWidgetPlaylistQuery()
+
+    init(playlist: MusicWidgetPlaylist) {
+        id = playlist.id
+        title = playlist.title
+        countText = playlist.countText
+    }
+
+    var displayRepresentation: DisplayRepresentation {
+        let icon = MusicWidgetPlaylist.fixed(id: id) != nil
+            ? (id == MusicWidgetPlaylist.likedID
+                ? "heart.fill" : "arrow.down.circle.fill")
+            : "music.note.list"
+        // 動的なプレイリスト名はstringLiteralで渡す
+        // （本体側MusicPlaylistEntityと同じ理由）
+        if let countText, !countText.isEmpty {
+            return DisplayRepresentation(
+                title: LocalizedStringResource(
+                    stringLiteral: title),
+                subtitle: LocalizedStringResource(
+                    stringLiteral: countText),
+                image: .init(systemName: icon))
+        }
+        return DisplayRepresentation(
+            title: LocalizedStringResource(
+                stringLiteral: title),
+            image: .init(systemName: icon))
+    }
+}
+
+struct MusicWidgetPlaylistQuery: EntityQuery {
+    /// 候補一覧。公開一覧がまだ無ければ固定2件だけ出す
+    private func candidates() -> [MusicWidgetPlaylist] {
+        let published = MusicWidgetStore.loadPlaylists()
+        if !published.isEmpty { return published }
+        return [MusicWidgetPlaylist.likedID,
+                MusicWidgetPlaylist.offlineID]
+            .compactMap { MusicWidgetPlaylist.fixed(id: $0) }
+    }
+
+    func entities(for identifiers: [String]) async throws
+        -> [MusicWidgetPlaylistEntity] {
+        let all = candidates()
+        // 削除済みプレイリストは解決しない
+        // （表示側でも外れる）。要求順を保つ
+        return identifiers.compactMap { id in
+            all.first { $0.id == id }
+                .map { MusicWidgetPlaylistEntity(playlist: $0) }
+        }
+    }
+
+    func suggestedEntities() async throws
+        -> [MusicWidgetPlaylistEntity] {
+        candidates().map {
+            MusicWidgetPlaylistEntity(playlist: $0)
+        }
+    }
+}
+
+/// 長押し→「ウィジェットを編集」で表示する
+/// プレイリストを選ぶ。未選択時は固定2件を出すため、
+/// 既定値は空配列にする
+struct MusicWidgetConfigurationIntent:
+    WidgetConfigurationIntent {
+    static var title: LocalizedStringResource =
+        "プレイリストを選択"
+    static var description = IntentDescription(
+        "小ウィジェットの一覧に表示するプレイリストを選びます（先頭2件まで表示）。")
+    static var isDiscoverable = false
+
+    @Parameter(title: "プレイリスト")
+    var playlists: [MusicWidgetPlaylistEntity]
+
+    init() {
+        playlists = []
+    }
+
+    func perform() async throws -> some IntentResult {
+        .result()
     }
 }

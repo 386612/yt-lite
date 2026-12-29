@@ -1,4 +1,5 @@
 import AppIntents
+import Network
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -16,10 +17,20 @@ struct MusicWidgetEntry: TimelineEntry {
     let state: MusicWidgetState
     let artwork: UIImage?
     var config = MusicWidgetConfig()
+    /// ウィジェット1／2のどちらか（設定・一覧フラグ用）
+    var slot = 1
+    /// 小の一覧に出すプレイリスト（解決済み・最大2件）
+    var playlists: [MusicWidgetPlaylist] = []
+    /// オフライン（圏外またはオフラインモード）か
+    var isOffline = false
 }
 
-struct MusicWidgetProvider: TimelineProvider {
+struct MusicWidgetProvider: AppIntentTimelineProvider {
+    typealias Intent = MusicWidgetConfigurationIntent
+    typealias Entry = MusicWidgetEntry
+
     var slot = 1
+
     func placeholder(in context: Context) -> MusicWidgetEntry {
         MusicWidgetEntry(
             date: Date(),
@@ -28,20 +39,28 @@ struct MusicWidgetProvider: TimelineProvider {
                 artist: "アーティスト", isPlaying: true,
                 duration: 240, elapsed: 60,
                 updatedAt: Date(), artworkFileName: nil),
-            artwork: nil)
+            artwork: nil, slot: slot,
+            playlists: MusicWidgetStore.resolvedPlaylists(
+                selectedIDs: []))
     }
 
-    func getSnapshot(in context: Context,
-                     completion: @escaping (MusicWidgetEntry) -> Void) {
-        completion(currentEntry())
+    func snapshot(
+        for configuration: MusicWidgetConfigurationIntent,
+        in context: Context
+    ) async -> MusicWidgetEntry {
+        await currentEntry(configuration: configuration)
     }
 
-    func getTimeline(in context: Context,
-                     completion: @escaping (Timeline<MusicWidgetEntry>) -> Void) {
-        let entry = currentEntry()
+    func timeline(
+        for configuration: MusicWidgetConfigurationIntent,
+        in context: Context
+    ) async -> Timeline<MusicWidgetEntry> {
+        let entry = await currentEntry(
+            configuration: configuration)
         // 状態変化は本体がreloadAllTimelinesで知らせる。
         // 念のため再生中は曲終わり頃、停止中は1時間後に
-        // 取り直す（進捗バー自体はtimerIntervalで進む）
+        // 取り直す（進捗バー自体はtimerIntervalで進む）。
+        // オフライン表示の切替もこの再取得に乗る
         var refresh = Date().addingTimeInterval(3600)
         if entry.state.hasTrack, entry.state.isPlaying,
            entry.state.duration > 0 {
@@ -50,11 +69,13 @@ struct MusicWidgetProvider: TimelineProvider {
             refresh = entry.date.addingTimeInterval(
                 max(30, remaining + 5))
         }
-        completion(Timeline(entries: [entry],
-                            policy: .after(refresh)))
+        return Timeline(entries: [entry],
+                        policy: .after(refresh))
     }
 
-    private func currentEntry() -> MusicWidgetEntry {
+    private func currentEntry(
+        configuration: MusicWidgetConfigurationIntent
+    ) async -> MusicWidgetEntry {
         let state = MusicWidgetStore.load()
             ?? MusicWidgetState()
         var artwork: UIImage?
@@ -65,9 +86,50 @@ struct MusicWidgetProvider: TimelineProvider {
                 artwork = UIImage(data: data)
             }
         }
-        return MusicWidgetEntry(date: Date(), state: state,
-                                artwork: artwork,
-                                config: MusicWidgetStore.loadConfig(slot: slot))
+        return MusicWidgetEntry(
+            date: Date(), state: state, artwork: artwork,
+            config: MusicWidgetStore.loadConfig(slot: slot),
+            slot: slot,
+            playlists: MusicWidgetStore.resolvedPlaylists(
+                selectedIDs: configuration.playlists
+                    .map { $0.id }),
+            isOffline: await Self.isOfflineNow())
+    }
+
+    /// オフラインかどうか。オフラインモード設定は
+    /// 本体がApp Groupへ公開した値を読み、圏外は
+    /// NWPathMonitorで一回だけ確認する（ウィジェットは
+    /// 常駐しないため、接続変化そのものでは起こされない。
+    /// 切替は次回タイムライン生成か本体の更新に乗る）
+    private static func isOfflineNow() async -> Bool {
+        if MusicWidgetStore.loadOfflineMode() {
+            return true
+        }
+        let monitor = NWPathMonitor()
+        return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            func resume(_ value: Bool) {
+                lock.lock()
+                let shouldResume = !resumed
+                resumed = true
+                lock.unlock()
+                if shouldResume {
+                    monitor.cancel()
+                    continuation.resume(returning: value)
+                }
+            }
+            monitor.pathUpdateHandler = { path in
+                resume(path.status == .unsatisfied)
+            }
+            monitor.start(
+                queue: DispatchQueue.global(qos: .utility))
+            // 最初の通知が来ない環境でも表示を止めない
+            DispatchQueue.global(qos: .utility)
+                .asyncAfter(deadline: .now() + 1) {
+                    resume(false)
+                }
+        }
     }
 }
 
@@ -143,10 +205,282 @@ struct MusicWidgetView: View {
 
     // MARK: サイズ別
 
+    /// 小だけ、曲が無い時と一覧フラグが立っている時は
+    /// プレイリスト一覧画面になる。再生中画面には
+    /// 右上に一覧ボタンを重ねる（配置カスタムとは別枠）
+    @ViewBuilder
     private var smallView: some View {
-        gridView(sizeKey: "small", artworkSize: 40,
-                 artworkCorner: 8, titleSize: 14,
-                 artistSize: 12, controlSize: 24)
+        if !state.hasTrack || config.showsPlaylistList {
+            playlistListView
+        } else {
+            gridView(sizeKey: "small", artworkSize: 40,
+                     artworkCorner: 8, titleSize: 14,
+                     artistSize: 12, controlSize: 24)
+                .overlay(alignment: .topTrailing) {
+                    Button(intent: MusicWidgetShowListIntent(
+                        slot: entry.slot, show: true)) {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 12, weight: .semibold))
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Color.white.opacity(0.2),
+                                in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                }
+        }
+    }
+
+    // MARK: 小・プレイリスト一覧
+
+    @ViewBuilder
+    private var playlistListView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if state.hasTrack {
+                nowPlayingBar
+            } else {
+                HStack(spacing: 4) {
+                    Text("プレイリスト")
+                        .font(.system(size: 11, weight: .bold))
+                        .opacity(0.9)
+                    Spacer()
+                    if entry.isOffline {
+                        offlineBadge
+                    }
+                }
+            }
+            if entry.playlists.count == 1,
+               let playlist = entry.playlists.first {
+                singlePlaylistView(playlist)
+            } else {
+                ForEach(entry.playlists) { playlist in
+                    playlistRow(playlist)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity,
+               alignment: .topLeading)
+    }
+
+    /// 一覧画面から再生中画面へ戻るバー
+    /// （再生は止めない）
+    private var nowPlayingBar: some View {
+        Button(intent: MusicWidgetShowListIntent(
+            slot: entry.slot, show: false)) {
+            HStack(spacing: 5) {
+                Image(systemName: state.isPlaying
+                      ? "waveform" : "pause.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(state.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if entry.isOffline {
+                    offlineBadge
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(0.7)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(Color.white.opacity(0.16),
+                        in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var offlineBadge: some View {
+        HStack(spacing: 2) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 9, weight: .semibold))
+            Text("オフライン")
+                .font(.system(size: 9, weight: .semibold))
+        }
+        .opacity(0.85)
+    }
+
+    /// 曲数表示。オンライン時は総曲数＋キャッシュ済み、
+    /// オフライン時はキャッシュ済み曲数を主にする
+    private func countLabel(
+        _ playlist: MusicWidgetPlaylist) -> String {
+        let cached = "キャッシュ\(playlist.cachedCount)曲"
+        if entry.isOffline {
+            return cached
+        }
+        if let countText = playlist.countText,
+           !countText.isEmpty {
+            return "\(countText) · \(cached)"
+        }
+        return cached
+    }
+
+    /// オフラインでキャッシュが無い行は薄くする
+    /// （押しても再生できないことが先に分かるように）
+    private func rowOpacity(
+        _ playlist: MusicWidgetPlaylist) -> Double {
+        entry.isOffline && playlist.cachedCount == 0
+            ? 0.45 : 1
+    }
+
+    /// プレイリストのアートワーク。本体がキャッシュ済み曲の
+    /// 保存済み画像（無ければサムネイル）を共有コンテナへ
+    /// 置いた分を読む。無い時はアイコン表示
+    private func playlistIcon(
+        _ playlist: MusicWidgetPlaylist,
+        size: CGFloat) -> some View {
+        Group {
+            if let fileName = playlist.artworkFileName,
+               let url = MusicWidgetStore.playlistArtworkURL(
+                   fileName: fileName),
+               let image = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: size * 0.28,
+                        style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.28,
+                                 style: .continuous)
+                    .fill(Color.white.opacity(0.22))
+                    .frame(width: size, height: size)
+                    .overlay {
+                        Image(systemName: playlist.iconName)
+                            .font(.system(size: size * 0.48))
+                    }
+            }
+        }
+    }
+
+    /// 2件表示の1行。行タップで通常再生、
+    /// 右の丸ボタンでシャッフル再生
+    private func playlistRow(
+        _ playlist: MusicWidgetPlaylist) -> some View {
+        HStack(spacing: 8) {
+            Button(intent: MusicWidgetPlayPlaylistIntent(
+                playlistID: playlist.id, shuffle: false,
+                slot: entry.slot)) {
+                HStack(spacing: 8) {
+                    playlistIcon(playlist,
+                                 size: state.hasTrack ? 26 : 30)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(playlist.title)
+                            .font(.system(
+                                size: 13, weight: .bold))
+                            .lineLimit(1)
+                        Text(countLabel(playlist))
+                            .font(.system(size: 10))
+                            .opacity(0.75)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button(intent: MusicWidgetPlayPlaylistIntent(
+                playlistID: playlist.id, shuffle: true,
+                slot: entry.slot)) {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(
+                        Color(red: 0.78, green: 0.12,
+                              blue: 0.3))
+                    .frame(width: 32, height: 32)
+                    .background(Color.white, in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, state.hasTrack ? 5 : 7)
+        .background(
+            Color.white.opacity(0.16),
+            in: RoundedRectangle(cornerRadius: 14,
+                                 style: .continuous))
+        .opacity(rowOpacity(playlist))
+    }
+
+    /// 1件だけ選ばれている時は大きく表示し、
+    /// 下に「再生」「シャッフル」のピルボタンを置く
+    private func singlePlaylistView(
+        _ playlist: MusicWidgetPlaylist) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if state.hasTrack {
+                // 再生中バーと同居する分、横並びで詰める
+                HStack(spacing: 9) {
+                    playlistIcon(playlist, size: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(playlist.title)
+                            .font(.system(
+                                size: 15, weight: .bold))
+                            .lineLimit(2)
+                        Text(countLabel(playlist))
+                            .font(.system(size: 11))
+                            .opacity(0.78)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+            } else {
+                playlistIcon(playlist, size: 44)
+                Text(playlist.title)
+                    .font(.system(size: 16, weight: .bold))
+                    .lineLimit(2)
+                    .padding(.top, 8)
+                Text(countLabel(playlist))
+                    .font(.system(size: 11))
+                    .opacity(0.78)
+                    .lineLimit(1)
+                    .padding(.top, 2)
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 8) {
+                Button(intent: MusicWidgetPlayPlaylistIntent(
+                    playlistID: playlist.id, shuffle: false,
+                    slot: entry.slot)) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 11))
+                        Text("再生")
+                            .font(.system(
+                                size: 13, weight: .bold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(0.22),
+                                in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Button(intent: MusicWidgetPlayPlaylistIntent(
+                    playlistID: playlist.id, shuffle: true,
+                    slot: entry.slot)) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shuffle")
+                            .font(.system(
+                                size: 12, weight: .semibold))
+                        Text("シャッフル")
+                            .font(.system(
+                                size: 13, weight: .bold))
+                    }
+                    .foregroundStyle(
+                        Color(red: 0.78, green: 0.12,
+                              blue: 0.3))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(Color.white, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .opacity(rowOpacity(playlist))
     }
 
     private var mediumView: some View {
@@ -489,13 +823,15 @@ struct MusicWidget: Widget {
     }
 
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind,
-                            provider: MusicWidgetProvider(slot: slot)) {
+        AppIntentConfiguration(
+            kind: kind,
+            intent: MusicWidgetConfigurationIntent.self,
+            provider: MusicWidgetProvider(slot: slot)) {
             entry in
             MusicWidgetView(entry: entry)
         }
         .configurationDisplayName(slot == 1 ? "Music 1" : "Music 2")
-        .description("再生中の曲を表示し、再生／一時停止・前後の曲へ操作できます。")
+        .description("再生中の曲を表示し、再生／一時停止・前後の曲へ操作できます。小ではプレイリスト一覧から再生もできます。")
         .supportedFamilies([
             .systemSmall, .systemMedium, .systemLarge,
             .accessoryRectangular, .accessoryCircular,

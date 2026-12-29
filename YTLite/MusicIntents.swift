@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import WidgetKit
 
 /// iOSショートカット（App Intents）連携。Music関連の操作を
 /// 純正ショートカットアプリ／Siriへ出す。
@@ -224,6 +225,154 @@ final class MusicShortcutCenter: ObservableObject {
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
+    }
+}
+
+/// 小ウィジェットの一覧・長押し編集へ出すプレイリストを
+/// App Groupへ公開する。キャッシュ済み曲数もここで数える
+/// （ウィジェット拡張からはキャッシュストアを読めない）。
+/// アートワークはキャッシュ済み曲の保存済み画像を
+/// 共有コンテナへコピーし、キャッシュが無い
+/// プレイリストだけサムネイルを取得して置く
+enum MusicWidgetPlaylistPublisher {
+    /// サムネイル取得中に新しい公開が来たら古い方を捨てる
+    @MainActor private static var generation = 0
+
+    /// 呼び出し側のactorを問わないよう、数え上げは
+    /// MainActorへ寄せて非同期に行う
+    static func publish(playlists: [PlaylistItem],
+                        includeLiked: Bool) {
+        Task { @MainActor in
+            await publishOnMain(playlists: playlists,
+                                includeLiked: includeLiked)
+        }
+    }
+
+    private static func artworkFileName(
+        for playlistID: String) -> String {
+        let safe = playlistID.filter {
+            $0.isLetter || $0.isNumber
+                || $0 == "-" || $0 == "_"
+        }
+        return (safe.isEmpty ? "playlist" : safe) + ".img"
+    }
+
+    @MainActor
+    private static func publishOnMain(
+        playlists: [PlaylistItem],
+        includeLiked: Bool) async {
+        generation += 1
+        let current = generation
+        let cache = MusicCacheStore.shared
+        var entries: [MusicWidgetPlaylist] = []
+        /// キャッシュに絵が無くサムネイル取得が要る分
+        var pendingThumbnails:
+            [(index: Int, url: URL, fileName: String)] = []
+        var artworkChanged = false
+
+        /// キャッシュ済み曲のアートワークを共有コンテナへ
+        /// コピーする。絵が無ければnilを返し、サムネイル
+        /// URLがあれば取得待ちへ回す
+        func resolveArtwork(
+            playlistID: String,
+            cachedItems: [MusicCacheStore.Item],
+            thumbnailURL: URL?) -> String? {
+            let fileName = artworkFileName(for: playlistID)
+            for item in cachedItems {
+                guard let artwork = cache.artworkFileURL(
+                        for: item),
+                      let data = try? Data(
+                        contentsOf: artwork.url)
+                else { continue }
+                if MusicWidgetStore.savePlaylistArtwork(
+                    data, fileName: fileName) {
+                    artworkChanged = true
+                }
+                return fileName
+            }
+            if MusicWidgetStore.playlistArtworkURL(
+                fileName: fileName) != nil {
+                // 前回取得したサムネイルが残っている
+                return fileName
+            }
+            if let thumbnailURL {
+                pendingThumbnails.append(
+                    (entries.count, thumbnailURL, fileName))
+            }
+            return nil
+        }
+
+        if includeLiked {
+            let likedItems = cache.cachedItems(
+                forPlaylistID: MusicCacheStore.likedBrowseID)
+            entries.append(MusicWidgetPlaylist(
+                id: MusicWidgetPlaylist.likedID,
+                title: L("いいねした曲"), countText: nil,
+                cachedCount: likedItems.count,
+                artworkFileName: resolveArtwork(
+                    playlistID: MusicWidgetPlaylist.likedID,
+                    cachedItems: likedItems,
+                    thumbnailURL: nil)))
+        }
+        // オフラインは最近聴いた曲の絵を代表にする
+        let recentItems = cache.items.sorted {
+            $0.lastPlayedAt > $1.lastPlayedAt
+        }
+        entries.append(MusicWidgetPlaylist(
+            id: MusicWidgetPlaylist.offlineID,
+            title: L("オフライン"), countText: nil,
+            cachedCount: cache.items.count,
+            artworkFileName: resolveArtwork(
+                playlistID: MusicWidgetPlaylist.offlineID,
+                cachedItems: recentItems,
+                thumbnailURL: nil)))
+        for playlist in playlists where
+            playlist.id != MusicWidgetPlaylist.likedID
+            && playlist.id != MusicWidgetPlaylist.offlineID {
+            let cachedItems = cache.cachedItems(
+                forPlaylistID: "VL\(playlist.id)")
+            entries.append(MusicWidgetPlaylist(
+                id: playlist.id, title: playlist.title,
+                countText: playlist.videoCountText,
+                cachedCount: cachedItems.count,
+                artworkFileName: resolveArtwork(
+                    playlistID: playlist.id,
+                    cachedItems: cachedItems,
+                    thumbnailURL: playlist.thumbnailURL)))
+        }
+
+        MusicWidgetStore.prunePlaylistArtwork(
+            keeping: Set(entries.compactMap(
+                \.artworkFileName))
+                .union(pendingThumbnails.map(\.fileName)))
+        if MusicWidgetStore.savePlaylists(entries)
+            || artworkChanged {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+
+        // サムネイル取得は後追い。失敗した分は
+        // アイコン表示のまま次回公開時に再試行する
+        var fetched = false
+        for pending in pendingThumbnails {
+            guard generation == current else { return }
+            guard let (data, response) = try? await URLSession
+                    .shared.data(from: pending.url),
+                  (response as? HTTPURLResponse)?
+                    .statusCode == 200,
+                  !data.isEmpty, data.count < 2_000_000
+            else { continue }
+            if MusicWidgetStore.savePlaylistArtwork(
+                data, fileName: pending.fileName) {
+                fetched = true
+            }
+            if entries.indices.contains(pending.index) {
+                entries[pending.index].artworkFileName =
+                    pending.fileName
+            }
+        }
+        guard generation == current, fetched else { return }
+        _ = MusicWidgetStore.savePlaylists(entries)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 }
 
@@ -490,6 +639,16 @@ struct MusicPlaylistQuery: EntityStringQuery {
             UserDefaults.standard.set(
                 Date().timeIntervalSince1970, forKey: savedAtKey)
             UserDefaults.standard.set(scope, forKey: savedScopeKey)
+        }
+        // 小ウィジェットの一覧・編集候補へも公開する。
+        // アカウント切替直後の古い結果は公開しない
+        if !Settings.isLoggedIn || Auth.loginScope == scope {
+            let includeLiked = Settings.isLoggedIn
+            await MainActor.run {
+                MusicWidgetPlaylistPublisher.publish(
+                    playlists: fetched,
+                    includeLiked: includeLiked)
+            }
         }
         return fetched
     }

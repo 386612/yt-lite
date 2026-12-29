@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import Network
+import WidgetKit
 
 /// 圏外（機内モード等）とオフラインモード設定の合成。
 /// ヘッダーの虫眼鏡をwifi.slashへ替える表示判定用で、
@@ -16,6 +17,10 @@ final class OfflineState: ObservableObject {
     private let pathMonitor = NWPathMonitor()
 
     private init() {
+        // 小ウィジェットのオフライン表示用に、現在の
+        // オフラインモード設定をApp Groupへ公開しておく
+        MusicWidgetStore.saveOfflineMode(
+            Settings.offlineModeEnabled)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let offline = path.status == .unsatisfied
             Task { @MainActor [weak self] in
@@ -36,8 +41,19 @@ final class OfflineState: ObservableObject {
     }
 
     private func refresh() {
-        isOffline = pathOffline
+        let newValue = pathOffline
             || Settings.offlineModeEnabled
+        // 小ウィジェットへオフラインモード設定を公開し、
+        // 状態が変わったら表示（圏外判定の再取得含む）を
+        // 更新させる
+        let modeChanged = MusicWidgetStore.saveOfflineMode(
+            Settings.offlineModeEnabled)
+        if newValue != isOffline {
+            isOffline = newValue
+            WidgetCenter.shared.reloadAllTimelines()
+        } else if modeChanged {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 }
 

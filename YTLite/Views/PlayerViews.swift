@@ -375,7 +375,17 @@ final class PlaybackSession: NSObject, ObservableObject,
         // 無い時は操作しない（通常動画再生中にウィジェットの
         // 次曲でMusicキューを進めないため）
         MusicWidgetActionHandler.handler = { [weak self] action in
-            guard let self, self.isMusicTrack,
+            guard let self else { return }
+            // プレイリスト再生は曲が無い状態から始める操作
+            // なので、Music再生中ガードの外で処理する。
+            // 実行はショートカットと同じ経路（MusicView消費）
+            if case .playPlaylist(let id, let shuffle) = action {
+                MusicShortcutCenter.shared.enqueue(
+                    .playPlaylist(id: id, shuffle: shuffle,
+                                  opensMusic: false))
+                return
+            }
+            guard self.isMusicTrack,
                   self.currentVideo != nil else { return }
             switch action {
             case .togglePlayPause:
@@ -397,6 +407,8 @@ final class PlaybackSession: NSObject, ObservableObject,
                     MusicShortcutCenter.shared
                         .enqueue(.previousTrack)
                 }
+            case .playPlaylist:
+                break // 上で処理済み
             }
         }
         let center = NowPlayingCenter.shared
