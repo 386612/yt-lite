@@ -57,6 +57,18 @@ final class NowPlayingCenter {
     func configureIfNeeded() {
         guard !configured else { return }
         configured = true
+        // コールド起動直後は再生中の曲が無い。前プロセスが
+        // 残したウィジェット状態（タスクキル時の曲名・
+        // アートワーク等）はもう無効なので消して一覧へ戻す。
+        // ウィジェットのボタンで起きた場合もここを通るため、
+        // 無反応のまま古い表示が残ることがなくなる
+        if let saved = MusicWidgetStore.load(),
+           saved.hasTrack {
+            let empty = MusicWidgetState(updatedAt: Date())
+            lastWidgetState = empty
+            _ = MusicWidgetStore.save(empty)
+            WidgetCenter.shared.reloadAllTimelines()
+        }
         let center = MPRemoteCommandCenter.shared()
 
         center.playCommand.addTarget { [weak self] _ in

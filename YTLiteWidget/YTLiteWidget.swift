@@ -71,8 +71,11 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
            entry.state.duration > 0 {
             let remaining = entry.state.duration
                 - entry.state.estimatedElapsed(at: entry.date)
+            // 曲終わり＋失効判定（30秒）の後に取り直す。
+            // 次曲が始まれば本体の更新が先に来るため、
+            // この再取得が効くのはタスクキル時だけ
             refresh = entry.date.addingTimeInterval(
-                max(30, remaining + 5))
+                max(30, remaining + 35))
         }
         return Timeline(entries: [entry],
                         policy: .after(refresh))
@@ -82,8 +85,19 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
         configuration: MusicWidgetConfigurationIntent,
         family: WidgetFamily
     ) async -> MusicWidgetEntry {
-        let state = MusicWidgetStore.load()
+        var state = MusicWidgetStore.load()
             ?? MusicWidgetState()
+        // 再生中表示のまま曲長を大きく過ぎていたら失効と
+        // みなして一覧へ戻す。タスクキルされると状態を
+        // 消す側がいないため。次曲の解決待ちやバッファ
+        // 停止で一時的に過ぎる分は30秒の猶予で吸収する
+        if state.hasTrack, state.isPlaying,
+           state.duration > 0,
+           state.elapsed
+               + Date().timeIntervalSince(state.updatedAt)
+               > state.duration + 30 {
+            state = MusicWidgetState(updatedAt: Date())
+        }
         var artwork: UIImage?
         if let name = state.artworkFileName,
            let container = MusicWidgetStore.containerURL {
@@ -378,8 +392,14 @@ struct MusicWidgetView: View {
         }
         if let countText = playlist.countText,
            !countText.isEmpty {
+            // "38本の動画"のような表記は数字だけ拾って
+            // "38曲"に短縮する（タイルで見切れるため）
+            let digits = countText.prefix(
+                while: { $0.isNumber || $0 == "," })
+            let total = digits.isEmpty
+                ? countText : "\(digits)曲"
             return Text(
-                "\(countText) · \(icon)\(playlist.cachedCount)曲")
+                "\(total) · \(icon)\(playlist.cachedCount)曲")
         }
         return Text("\(icon)\(playlist.cachedCount)曲")
     }
@@ -424,55 +444,61 @@ struct MusicWidgetView: View {
     /// 右の丸ボタンでシャッフル再生
     private func playlistRow(
         _ playlist: MusicWidgetPlaylist) -> some View {
-        HStack(spacing: 8) {
+        // 行全体の通常再生ボタンは下に敷き、内容は
+        // その上に重ねる。ボタンのラベル内にSpacerや
+        // maxWidthを入れてもボタン自体が中身の最小
+        // サイズで決まってしまい、タイトルが潰れるため
+        ZStack {
             Button(intent: MusicWidgetPlayPlaylistIntent(
                 playlistID: playlist.id, shuffle: false,
                 slot: entry.slot)) {
-                HStack(spacing: 8) {
-                    playlistIcon(
-                        playlist,
-                        size: family == .systemLarge
-                            ? 32
-                            : (state.hasTrack ? 26 : 30))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(playlist.title)
-                            .font(.system(
-                                size: family == .systemLarge
-                                    ? 14 : 13,
-                                weight: .bold))
-                            .lineLimit(1)
-                        countLabel(playlist)
-                            .font(.system(
-                                size: family == .systemLarge
-                                    ? 11 : 10))
-                            .opacity(0.75)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
+                Color.clear
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            HStack(spacing: 8) {
+                playlistIcon(
+                    playlist,
+                    size: family == .systemLarge
+                        ? 32
+                        : (state.hasTrack ? 26 : 30))
+                    .allowsHitTesting(false)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(playlist.title)
+                        .font(.system(
+                            size: family == .systemLarge
+                                ? 14 : 13,
+                            weight: .bold))
+                        .lineLimit(1)
+                    countLabel(playlist)
+                        .font(.system(
+                            size: family == .systemLarge
+                                ? 11 : 10))
+                        .opacity(0.75)
+                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity,
                        alignment: .leading)
-                .contentShape(Rectangle())
+                .allowsHitTesting(false)
+                Button(intent: MusicWidgetPlayPlaylistIntent(
+                    playlistID: playlist.id, shuffle: true,
+                    slot: entry.slot)) {
+                    Image(systemName: "shuffle")
+                        .font(.system(
+                            size: 14, weight: .semibold))
+                        .foregroundStyle(
+                            Color(red: 0.78, green: 0.12,
+                                  blue: 0.3))
+                        .frame(width: 32, height: 32)
+                        .background(Color.white, in: Circle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-            Button(intent: MusicWidgetPlayPlaylistIntent(
-                playlistID: playlist.id, shuffle: true,
-                slot: entry.slot)) {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(
-                        Color(red: 0.78, green: 0.12,
-                              blue: 0.3))
-                    .frame(width: 32, height: 32)
-                    .background(Color.white, in: Circle())
-            }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 9)
+            .padding(.vertical,
+                     family == .systemLarge
+                         ? 4 : (state.hasTrack ? 5 : 7))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical,
-                 family == .systemLarge
-                     ? 4 : (state.hasTrack ? 5 : 7))
         .background(
             Color.black.opacity(0.28),
             in: RoundedRectangle(cornerRadius: 14,
@@ -582,6 +608,8 @@ struct MusicWidgetView: View {
                         Text("再生")
                             .font(.system(
                                 size: 13, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 34)
@@ -600,6 +628,8 @@ struct MusicWidgetView: View {
                         Text("シャッフル")
                             .font(.system(
                                 size: 13, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                     .foregroundStyle(
                         Color(red: 0.78, green: 0.12,
@@ -921,7 +951,22 @@ struct MusicWidgetView: View {
             // ため、バーだけにする
             if sizeKey != "small" {
                 HStack {
-                    Text(timeText(elapsed))
+                    // 経過時間もバーと同じくシステムに
+                    // 進めてもらう（静的Textだと次の
+                    // タイムライン更新まで止まって見える）
+                    if state.isPlaying,
+                       elapsed < state.duration {
+                        Text(
+                            timerInterval:
+                                entry.date.addingTimeInterval(
+                                    -elapsed)
+                                ... entry.date.addingTimeInterval(
+                                    state.duration - elapsed),
+                            countsDown: false,
+                            showsHours: false)
+                    } else {
+                        Text(timeText(elapsed))
+                    }
                     Spacer()
                     Text(timeText(state.duration))
                 }
