@@ -247,10 +247,14 @@ struct SubscriptionsView: View {
     }
 
     private func hasNewVideos(channelID: String,
+                              title: String,
                               latest: [String: Date]) -> Bool {
+        // フィード動画にchannelIDが無い場合は最新投稿時刻が
+        // title:キーで入っているため、名前でも引く
         guard channelSeenInitialized,
               selectedChannelID != channelID,
-              let latestDate = latest[channelID] else { return false }
+              let latestDate = latest[channelID]
+                ?? latest["title:" + title] else { return false }
         let lastSeen = channelLastSeenAt[channelID] ?? 0
         return latestDate.timeIntervalSince1970 > lastSeen
     }
@@ -285,11 +289,19 @@ struct SubscriptionsView: View {
         }
         if let selectedChannelID {
             // そのチャンネルから直接読み込んだ分（ライブ中→新着順）を
-            // 先に、フィード内にだけある分を後ろに足す
+            // 先に、フィード内にだけある分を後ろに足す。
+            // フィード動画にchannelIDが無い場合は名前で照合する
+            let selectedTitle = allChannels
+                .first { $0.id == selectedChannelID }?.title ?? ""
             var seen = Set<String>()
             result = ((channelLiveVideos[selectedChannelID] ?? [])
                 + (channelVideos[selectedChannelID] ?? [])
-                + videos.filter { $0.channelID == selectedChannelID })
+                + videos.filter {
+                    $0.channelID == selectedChannelID
+                        || ($0.channelID.isEmpty
+                            && !selectedTitle.isEmpty
+                            && $0.channelTitle == selectedTitle)
+                })
                 .filter { seen.insert($0.id).inserted }
         }
         // 手元データでの絞り込み（視聴済みIDの集合は
@@ -394,7 +406,9 @@ struct SubscriptionsView: View {
             result.append((resolvedID,
                            channel.title.isEmpty ? (item?.title ?? "") : channel.title,
                            channel.avatar ?? item?.avatarURL,
-                           channel.isLive || liveIDs.contains(channel.id)))
+                           channel.isLive
+                               || liveIDs.contains(resolvedID)
+                               || liveIDs.contains(channel.id)))
         }
         // タイトルが取れない項目はID照合用に含めているだけなので、
         // アイコン行には出さない（フィード側で名前が取れていれば
@@ -816,6 +830,7 @@ struct SubscriptionsView: View {
                                         .padding(.trailing, 6)
                                 } else if hasNewVideos(
                                     channelID: channel.id,
+                                    title: channel.title,
                                     latest: latestPublished) {
                                     Circle()
                                         .fill(YTColor.blue)
@@ -1041,8 +1056,10 @@ struct SubscriptionsView: View {
         // 登録一覧が取れていれば全件、無ければアバター行の分
         var ids = allChannels.map(\.id).filter { !$0.isEmpty }
         if ids.isEmpty {
+            // title:擬似IDのままbrowseしないよう実IDだけに絞る
             ids = displayChannels(
                 latest: latestPublishedAtByChannel).map(\.id)
+                .filter { ITParse.isValidChannelID($0) }
         }
         var seenIDs = Set<String>()
         ids = ids.filter { seenIDs.insert($0).inserted }

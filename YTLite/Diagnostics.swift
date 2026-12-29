@@ -43,6 +43,7 @@ enum Diag {
     static let shortcut = "shortcut"
     static let storage = "storage"
     static let requestHistory = "requestHistory"
+    static let liveBadge = "liveBadge"
 
     /// 診断ページの表示順（キー, ラベル）
     static let entries: [(key: String, label: String)] = [
@@ -75,6 +76,7 @@ enum Diag {
         (shorts, "ショート"),
         (shortcut, "ショートカット"),
         (storage, "ストレージ"),
+        (liveBadge, "ライブバッジ"),
     ]
 
     private static func storageKey(_ key: String) -> String {

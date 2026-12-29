@@ -259,6 +259,10 @@ struct InnerTubeData {
         let json = try await post("browse", body: body, authenticated: authenticated,
                                   forceRefresh: forceRefresh,
                                   cacheScope: cacheScope)
+        if browseID == "FEsubscriptions", continuation == nil {
+            Self.recordLiveBadgeDiag(
+                source: "FEsubscriptions", json: json)
+        }
         let parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
         if parsed.videos.isEmpty {
             Self.recordDataZero(
@@ -899,6 +903,46 @@ struct InnerTubeData {
         diagLastAt = [:]
         liveChatFailureActive = false
         liveChatReplayFailureActive = false
+    }
+
+    /// 一括ライブバッジ調査用。FEchannels／FEsubscriptions／
+    /// guide応答の中にライブ中バッジ相当が含まれるか数える。
+    /// 追加通信なし、既に取った応答だけを見る。専用項目に
+    /// 分けて他の取得行に押し出されないようにする
+    static func recordLiveBadgeDiag(source: String,
+                                    json: [String: Any]) {
+        var counts: [String: Int] = [:]
+        var nodes = 0
+        func walk(_ value: Any, depth: Int) {
+            guard depth < 40, nodes < 200_000 else { return }
+            nodes += 1
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    if key.lowercased().contains("badge") {
+                        counts[key, default: 0] += 1
+                    }
+                    if let text = child as? String,
+                       text.contains("LIVE_NOW")
+                        || text.contains("BADGE_STYLE_TYPE_NEW") {
+                        counts[text, default: 0] += 1
+                    }
+                    walk(child, depth: depth + 1)
+                }
+            } else if let array = value as? [Any] {
+                for child in array {
+                    walk(child, depth: depth + 1)
+                }
+            }
+        }
+        walk(json, depth: 0)
+        let detail = counts.keys.sorted()
+            .map { "\($0)=\(counts[$0] ?? 0)" }
+            .joined(separator: " ")
+        recordDiagLine(
+            key: Diag.liveBadge,
+            label: "liveBadge:\(source)",
+            line: "liveBadge:\(source): "
+                + (detail.isEmpty ? "バッジ系キーなし" : detail))
     }
 
     /// 書き込み系エンドポイントか（Diag.write へ分ける）
@@ -5410,6 +5454,7 @@ extension InnerTubeData {
                 source: sourceName, label: label, itemCount: 0,
                 json: nil))
         }
+        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let items = ITParse.playlists(
             in: json, includeGuideEntries: true)
         return (items,
@@ -5631,6 +5676,10 @@ extension InnerTubeData {
                 forceRefresh: forceRefresh,
                 cacheScope: "subscriptions")
             pages += 1
+            if pages == 1 {
+                Self.recordLiveBadgeDiag(
+                    source: "FEchannels", json: json)
+            }
             var added = 0
             for channel in ITParse.channels(
                 in: json, requireTitle: !includeTitleless)
@@ -6103,6 +6152,7 @@ extension InnerTubeData {
             debug.append(L("guide: 取得失敗"))
             return nil
         }
+        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let info = ITParse.account(in: json)
         let guideKeys = (info?.name.isEmpty != false
                          || info?.avatarURL == nil)
