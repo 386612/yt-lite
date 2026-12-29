@@ -5686,16 +5686,17 @@ private struct CookieLoginWebView: UIViewRepresentable {
         view.navigationDelegate = context.coordinator
         // Googleの埋め込みWebView拒否を避けるため
         // SafariのUAを名乗る
+        // 旧実装と同じデスクトップUA（iPhone UAだと
+        // youtube.com側のCookieが揃わないことがある）
         view.customUserAgent =
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0"
-            + " like Mac OS X) AppleWebKit/605.1.15"
-            + " (KHTML, like Gecko) Version/18.0"
-            + " Mobile/15E148 Safari/604.1"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+            + " AppleWebKit/605.1.15 (KHTML, like Gecko)"
+            + " Version/17.4 Safari/605.1.15"
         model.webView = view
         if let url = URL(string:
-            "https://accounts.google.com/ServiceLogin"
-            + "?service=youtube"
-            + "&continue=https://www.youtube.com/") {
+            "https://www.youtube.com/signin"
+            + "?action_handle_signin=true&app=desktop&hl=ja"
+            + "&next=https%3A%2F%2Fwww.youtube.com%2F") {
             view.load(URLRequest(url: url))
         }
         return view
