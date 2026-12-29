@@ -1,7 +1,7 @@
+import Combine
 import Foundation
 import AVFoundation
 import ImageIO
-import Network
 import UIKit
 import UniformTypeIdentifiers
 
@@ -145,23 +145,20 @@ final class MusicCacheStore: ObservableObject {
     private static let maxQueuedDownloads = 32
     /// 圏外（機内モード等）か、オフラインモード
     /// （設定、YTLite／Music共通）かどうか。
-    /// NWPathMonitorの判定と手動設定の合成で、
+    /// OfflineState（圏外判定と手動設定の合成）で、
     /// オフライン時はプレイリスト／いいねした曲を
     /// キャッシュ済み曲だけで再生するために使う。
     /// 起動直後は圏外判定前で手動設定分だけのため、
     /// 取得失敗時のキャッシュ代替（MusicView側）と併用する
     @Published private(set) var isOffline =
         Settings.offlineModeEnabled
-    /// NWPathMonitor側の圏外判定（手動設定とは別に保持）
-    private var pathOffline = false
-    private let pathMonitor = NWPathMonitor()
+    /// OfflineState（圏外＋手動設定の合成）の購読
+    private var offlineCancellable: AnyCancellable?
 
-    /// 圏外判定とオフラインモード設定からisOfflineを
-    /// 作り直す。オフライン→オンライン復帰時は
-    /// アートワーク補完の再試行も行う
-    private func refreshOfflineState() {
-        let offline = pathOffline
-            || Settings.offlineModeEnabled
+    /// OfflineStateの変化をisOfflineへ反映する。
+    /// オフライン→オンライン復帰時はアートワーク補完の
+    /// 再試行も行う
+    private func applyOfflineState(_ offline: Bool) {
         let wasOffline = isOffline
         isOffline = offline
         if wasOffline, !offline {
@@ -307,23 +304,11 @@ final class MusicCacheStore: ObservableObject {
                 self.persistItems()
             }
         }
-        pathMonitor.pathUpdateHandler = { [weak self] path in
-            let offline = path.status == .unsatisfied
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.pathOffline = offline
-                self.refreshOfflineState()
+        offlineCancellable = OfflineState.shared.$isOffline
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] offline in
+                self?.applyOfflineState(offline)
             }
-        }
-        pathMonitor.start(queue: .main)
-        // オフラインモードの切替をisOfflineへ即反映する
-        NotificationCenter.default.addObserver(
-            forName: .ytOfflineModeChanged,
-            object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshOfflineState()
-            }
-        }
         if canCleanup {
             // 実ファイル確認・孤児掃除・実長補完・
             // アートワーク補完は再生開始の後へ回す
@@ -500,24 +485,6 @@ final class MusicCacheStore: ObservableObject {
               let expire = TimeInterval(expireText)
         else { return false }
         return expire < Date().timeIntervalSince1970 + 60
-    }
-
-    /// 候補失効診断用（予約からの経過とURL期限までの残り。
-    /// URL自体・トークン値は含めない）
-    private static func staleCandidateDetail(
-        _ candidate: InnerTube.StreamCandidate,
-        enqueuedAt: Date) -> String {
-        let elapsed = Int(Date().timeIntervalSince(enqueuedAt))
-        var expireIn = "none"
-        if let components = URLComponents(
-               url: candidate.url,
-               resolvingAgainstBaseURL: false),
-           let expireText = components.queryItems?
-               .first(where: { $0.name == "expire" })?.value,
-           let expire = TimeInterval(expireText) {
-            expireIn = "\(Int(expire - Date().timeIntervalSince1970))s"
-        }
-        return "elapsed=\(elapsed)s expireIn=\(expireIn)"
     }
 
     /// 実長が無い旧キャッシュ分をファイルから補う。
@@ -728,7 +695,6 @@ final class MusicCacheStore: ObservableObject {
             !isCacheExcluded(browseID: $0)
         } ? nil : "all-owners-excluded"
     }
-
 
     /// プレイリスト（いいねした曲を含む）に属する
     /// キャッシュ済み曲を、覚えた曲順で返す。
@@ -1487,6 +1453,43 @@ final class MusicCacheStore: ObservableObject {
         return await task.value
     }
 
+    /// 取得・登録の再判定（世代切替等の無効化と、
+    /// 除外指定への変更を区別する）。手動追加
+    /// （autoSourceBrowseID=nil）は除外指定より優先し、
+    /// 自動取得は除外指定されたら保存しない
+    private func cacheJudge(
+        videoID: String, token: UUID,
+        generation: Int, itemGeneration: Int,
+        autoSourceBrowseID: String?)
+        -> (autoSkipReason: @MainActor () -> String?,
+            isCurrent: @MainActor () -> Bool,
+            rejudgeReason: @MainActor () -> String) {
+        func autoSkipReason() -> String? {
+            guard let autoSourceBrowseID else { return nil }
+            return autoCacheSkipReason(
+                videoID: videoID,
+                sourceBrowseID: autoSourceBrowseID.isEmpty
+                    ? nil : autoSourceBrowseID)
+        }
+        func generationCurrent() -> Bool {
+            isCurrent(videoID: videoID, token: token,
+                      generation: generation,
+                      itemGeneration: itemGeneration)
+        }
+        return (
+            autoSkipReason: { autoSkipReason() },
+            isCurrent: {
+                generationCurrent()
+                    && autoSkipReason() == nil
+            },
+            rejudgeReason: {
+                if !generationCurrent() {
+                    return "superseded"
+                }
+                return autoSkipReason() ?? "superseded"
+            })
+    }
+
     /// autoSourceBrowseIDがnilの取得は手動追加で、
     /// 除外指定より優先して保存する。自動取得は順番待ち・
     /// 取得の途中で除外指定されたら保存しない
@@ -1496,38 +1499,15 @@ final class MusicCacheStore: ObservableObject {
                           itemGeneration: Int,
                           autoSourceBrowseID: String? = nil)
         async -> Bool {
-        func autoSkipReason() -> String? {
-            // 手動追加（autoSourceBrowseID=nilで呼ばれる
-            // 経路）は除外指定より優先する。自動取得は
-            // cacheIfEligibleが再生元（不明含む）を渡すため、
-            // ここでもautoCacheSkipReasonで再判定する
-            guard let autoSourceBrowseID else { return nil }
-            return autoCacheSkipReason(
-                videoID: video.id,
-                sourceBrowseID: autoSourceBrowseID.isEmpty
-                    ? nil : autoSourceBrowseID)
-        }
-        func isExcludedAutoSource() -> Bool {
-            autoSkipReason() != nil
-        }
-        // 取得開始直前・登録直前の再判定で外れた理由
-        // （世代切替等の無効化と、除外指定への変更を区別）
+        let judge = cacheJudge(
+            videoID: video.id, token: token,
+            generation: generation,
+            itemGeneration: itemGeneration,
+            autoSourceBrowseID: autoSourceBrowseID)
         func rejudgeReason() -> String {
-            if !self.isCurrent(videoID: video.id, token: token,
-                               generation: generation,
-                               itemGeneration: itemGeneration) {
-                return "superseded"
-            }
-            return autoSkipReason() ?? "superseded"
+            judge.rejudgeReason()
         }
-        let manual = autoSourceBrowseID == nil
-        let reasonPrefix = manual ? "manual=" : "reason="
-        func isCurrent() -> Bool {
-            self.isCurrent(videoID: video.id, token: token,
-                      generation: generation,
-                      itemGeneration: itemGeneration)
-                && !isExcludedAutoSource()
-        }
+        func isCurrent() -> Bool { judge.isCurrent() }
         // 順番待ちの間にOFF／削除されていたらやめる。
         // 再判定で外れた理由は予約診断へ残す
         guard Settings.musicCacheEnabled else {
@@ -1641,29 +1621,15 @@ final class MusicCacheStore: ObservableObject {
         expectedDuration: Double?, token: UUID,
         generation: Int, itemGeneration: Int,
         autoSourceBrowseID: String?) async -> Bool {
-        func autoSkipReason() -> String? {
-            guard let autoSourceBrowseID else { return nil }
-            return autoCacheSkipReason(
-                videoID: video.id,
-                sourceBrowseID: autoSourceBrowseID.isEmpty
-                    ? nil : autoSourceBrowseID)
-        }
-        func isCurrent() -> Bool {
-            self.isCurrent(videoID: video.id, token: token,
-                           generation: generation,
-                           itemGeneration: itemGeneration)
-                && autoSkipReason() == nil
-        }
+        let judge = cacheJudge(
+            videoID: video.id, token: token,
+            generation: generation,
+            itemGeneration: itemGeneration,
+            autoSourceBrowseID: autoSourceBrowseID)
         func rejudgeReason() -> String {
-            if !self.isCurrent(videoID: video.id, token: token,
-                               generation: generation,
-                               itemGeneration: itemGeneration) {
-                return "superseded"
-            }
-            return autoSkipReason() ?? "superseded"
+            judge.rejudgeReason()
         }
-        let manual = autoSourceBrowseID == nil
-        let reasonPrefix = manual ? "manual=" : "reason="
+        func isCurrent() -> Bool { judge.isCurrent() }
         failureSuppression[video.id] = nil
         // エラーページ等を掴んでいないか、音声として
         // 読めるか確かめてから登録する。実長が分かる
@@ -1963,15 +1929,8 @@ final class MusicCacheStore: ObservableObject {
         let transformed = MusicArtworkURL.transform(
             sourceURL, size: quality)
         if transformed.absoluteString.contains("i.ytimg.com/vi/") {
-            let names = quality == 256
-                ? ["mqdefault", "hq720", "maxresdefault"]
-                : ["maxresdefault", "hq720", "mqdefault"]
-            candidates = names.compactMap { name in
-                URL(string: transformed.absoluteString
-                    .replacingOccurrences(
-                        of: "/maxresdefault.jpg",
-                        with: "/\(name).jpg"))
-            }
+            candidates = MusicArtworkURL.candidates(
+                transformed, size: quality)
         } else {
             candidates = [transformed]
         }
@@ -1999,9 +1958,10 @@ final class MusicCacheStore: ObservableObject {
                     image.size.height >= 16 else { return nil }
                 // maxresdefaultが無い動画の代替小画像
                 // （120x90）は失敗扱いにして次を試す
-                if candidate.absoluteString
-                    .contains("maxresdefault"),
-                   image.size.width < 320 { return nil }
+                if MusicArtworkURL.isSmallPlaceholder(
+                    candidate: candidate,
+                    width: image.size.width,
+                    includeShorts: false) { return nil }
                 let alpha = image.cgImage?.alphaInfo
                 let hasAlpha = alpha == .first || alpha == .last
                     || alpha == .premultipliedFirst

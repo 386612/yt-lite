@@ -565,26 +565,21 @@ enum MusicWidgetStore {
             fromMachOSlice: data, offset: 0, size: data.count)
     }
 
-    /// 実際に付与されているApp Group IDと、その解決元。
+    /// 実際に付与されているApp Group ID。
     /// 実行ファイルのentitlements→プロファイル→
     /// ALTAppGroups→宣言IDの順に読む。一度だけ解決する
-    private static let resolvedGroup:
-        (id: String, source: String) = {
+    static let groupID: String = {
         if let id = pickGroupID(from: executableGroupIDs) {
-            return (id, "entitlements")
+            return id
         }
         if let id = pickGroupID(from: profileGroupIDs) {
-            return (id, "profile")
+            return id
         }
         if let id = altGroupID {
-            return (id, "ALT")
+            return id
         }
-        return (declaredGroupID, "declared")
+        return declaredGroupID
     }()
-
-    static var groupID: String {
-        resolvedGroup.id
-    }
 
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: groupID)
@@ -641,29 +636,6 @@ enum MusicWidgetStore {
         return true
     }
 
-    /// 診断用の要約（曲名・IDは含めない）。
-    /// groupIDと共有コンテナの有無で、署名時に
-    /// App Groupが剥がれているかを切り分ける
-    static func diagnosticSummary() -> String {
-        var parts = [
-            "group=\(groupID)",
-            "解決元=\(resolvedGroup.source)",
-            "ALTAppGroups=\(altGroupID == nil ? "無" : "有")",
-            "defaults=\(defaults == nil ? "無" : "有")",
-            "container=\(containerURL == nil ? "無" : "有")",
-        ]
-        if let state = load() {
-            let age = Int(Date()
-                .timeIntervalSince(state.updatedAt))
-            parts.append(
-                "保存状態=有 hasTrack=\(state.hasTrack)"
-                + " isPlaying=\(state.isPlaying)"
-                + " \(max(0, age))秒前")
-        } else {
-            parts.append("保存状態=無")
-        }
-        return parts.joined(separator: " ")
-    }
 }
 
 // MARK: - 操作（ウィジェットのボタン）

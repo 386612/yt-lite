@@ -1,11 +1,7 @@
 import SwiftUI
-import Darwin
 import Combine
 import AVFoundation
-import AVKit
 import UIKit
-import UniformTypeIdentifiers
-import WebKit
 
 /// 購読なしでセッション参照だけ渡すためのキー。
 /// タップで開くだけの画面がEnvironmentObjectで購読すると、

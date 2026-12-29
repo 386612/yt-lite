@@ -421,8 +421,6 @@ struct MusicView: View {
         case tab(Int)
         /// 再生バー／再生画面／シート等のオーバーレイ
         case chrome
-        /// iOS 17用（タブ中身とオーバーレイを重ねた全体）
-        case all
     }
 
     /// 担当部分が購読する状態グループの変更通知
@@ -460,20 +458,6 @@ struct MusicView: View {
             // 再生バー／再生画面オーバーレイ（検索・ホームは
             // 購読しない。キュー・保存先でlibraryも見る）
             objects = [state.nav.objectWillChange,
-                       state.library.objectWillChange,
-                       state.queueState.objectWillChange,
-                       state.nowPlaying.objectWillChange,
-                       state.chrome.objectWillChange,
-                       state.waveform.objectWillChange,
-                       state.lyricsState.objectWillChange,
-                       state.commentsState.objectWillChange]
-        case .all:
-            // iOS 17用（タブ中身とオーバーレイを重ねた全体）。
-            // 一つの画面で全部表示するため全グループを購読する
-            objects = [state.nav.objectWillChange,
-                       state.home.objectWillChange,
-                       state.shelfExpansion.objectWillChange,
-                       state.search.objectWillChange,
                        state.library.objectWillChange,
                        state.queueState.objectWillChange,
                        state.nowPlaying.objectWillChange,
@@ -918,11 +902,6 @@ private struct MusicViewContent: View {
 
     typealias Part = MusicView.Part
 
-    private var isAllPart: Bool {
-        if case .all = part { return true }
-        return false
-    }
-
     // 共有状態への転送（本文側の参照を従来通り保つため）
     private var tab: Int {
         get { state.nav.tab }
@@ -1343,14 +1322,6 @@ private struct MusicViewContent: View {
             tabBody(index)
         case .chrome:
             chromeBody
-        case .all:
-            // iOS 17用。タブ中身と再生バー等を重ねる
-            // （背景はタブ中身と再生画面側がそれぞれ持ち、
-            // ボタンはRoot側の従来型タブバーが担う）
-            ZStack {
-                tabBody(tab)
-                chromeBody
-            }
         }
     }
 
@@ -1515,9 +1486,6 @@ private struct MusicViewContent: View {
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
         .environment(\.colorScheme, .dark)
-        // iOS 17（.all）では従来型バーがこの下に敷かれるため、
-        // その分だけ中身を上げてバーを覆わないようにする
-        .padding(.bottom, isAllPart ? tabBarFootprint : 0)
         // システムタブバー時はコンテンツを画面下端まで伸ばし、
         // カプセルの後ろをスクロールさせる。キーボード分は
         // 避けたままにするため.containerだけ無視する。
@@ -1874,7 +1842,6 @@ private struct MusicViewContent: View {
         }
     }
 
-
     private func chromeChangeModifiers<Content: View>(
         _ content: Content) -> some View {
         chromeChangeModifiersC(
@@ -2105,7 +2072,6 @@ private struct MusicViewContent: View {
         }
     }
 
-
     // MARK: - ヘッダー／タブ
 
     /// 高さはYTLite側ホーム上部バー（HomeView.topBar）と揃える。
@@ -2198,8 +2164,6 @@ private struct MusicViewContent: View {
     /// それ以外（通常Liquid Glass・旧iOS）はシステム
     /// タブバーで、Music表示中はボタンだけが切り替わる
     private var useFloatingTabBar: Bool {
-        // iOS 17（.all）はシステムバーではなく従来型バー
-        if isAllPart { return false }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             return false
@@ -2229,8 +2193,7 @@ private struct MusicViewContent: View {
     /// タブ中身へ伝わらないため、バー高さ分を足す
     /// （最下部がバーの後ろに隠れて出し切れなくなるため）
     private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
-        // .allはtabBody側でバー分を空けているため足さない
-        (useFloatingTabBar || isAllPart)
+        useFloatingTabBar
             ? base : base + tabBarFootprint
     }
 
@@ -2243,7 +2206,7 @@ private struct MusicViewContent: View {
     /// （バー高さ分はcontentBottomPadding側で足している）。
     /// システム型では0で、セーフエリアのまま
     private var searchScrollBottomExtra: CGFloat {
-        guard !useFloatingTabBar, !isAllPart else { return 0 }
+        guard !useFloatingTabBar else { return 0 }
         return UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets.bottom ?? 0
@@ -2299,28 +2262,12 @@ private struct MusicViewContent: View {
         } else if shelves.isEmpty && !hasHomeLocalContentValue {
             VStack(spacing: 12) {
                 Spacer()
-                if Settings.offlineModeEnabled {
-                    Image(systemName: "wifi.slash")
-                        .font(.largeTitle)
-                        .foregroundColor(.white)
-                    Text(verbatim: L("オフラインモードです"))
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                    Text(verbatim: L("オフラインモードのため表示できません"))
-                        .font(.footnote).foregroundColor(.gray)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                } else if musicCache.isOffline {
-                    Image(systemName: "wifi.slash")
-                        .font(.largeTitle)
-                        .foregroundColor(.white)
-                    Text(verbatim: L("オフラインです"))
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                    Text(verbatim: L("インターネット接続を確認してください"))
-                        .font(.footnote).foregroundColor(.gray)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
+                if Settings.offlineModeEnabled
+                    || musicCache.isOffline {
+                    OfflineNoticeView(
+                        offlineMode:
+                            Settings.offlineModeEnabled,
+                        primary: .white, secondary: .gray)
                 } else {
                     Text(homeError ?? L("取得できませんでした"))
                         .font(.footnote).foregroundColor(.gray)
@@ -3305,22 +3252,10 @@ private struct MusicViewContent: View {
     /// ホームと同じ形のオフライン表示
     /// （wifi.slash＋見出し＋説明）
     private var searchOfflineNotice: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "wifi.slash")
-                .font(.largeTitle)
-                .foregroundColor(.white)
-            Text(verbatim: L(Settings.offlineModeEnabled
-                ? "オフラインモードです" : "オフラインです"))
-                .font(.subheadline.bold())
-                .foregroundColor(.white)
-            Text(verbatim: L(Settings.offlineModeEnabled
-                ? "オフラインモードのため表示できません"
-                : "インターネット接続を確認してください"))
-                .font(.footnote).foregroundColor(.gray)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-        }
-        .frame(maxWidth: .infinity)
+        OfflineNoticeView(
+            offlineMode: Settings.offlineModeEnabled,
+            primary: .white, secondary: .gray)
+            .frame(maxWidth: .infinity)
     }
 
     private var searchView: some View {
@@ -3382,7 +3317,7 @@ private struct MusicViewContent: View {
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar || isAllPart
+                                 edges: useFloatingTabBar
                                      ? [] : .bottom)
             } else if searchResults.isEmpty {
                 if musicSearchHistory.isEmpty {
@@ -3443,7 +3378,7 @@ private struct MusicViewContent: View {
                                  + searchScrollBottomExtra)
                     }
                     .ignoresSafeArea(.container,
-                                     edges: useFloatingTabBar || isAllPart
+                                     edges: useFloatingTabBar
                                          ? [] : .bottom)
                 }
             } else {
@@ -3458,7 +3393,7 @@ private struct MusicViewContent: View {
                         + searchScrollBottomExtra)
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar || isAllPart
+                                 edges: useFloatingTabBar
                                      ? [] : .bottom)
             }
         }
@@ -4312,7 +4247,7 @@ private struct MusicViewContent: View {
                         MusicDetailScrollLockConfigurator())
                 }
                 .ignoresSafeArea(.container,
-                                 edges: useFloatingTabBar || isAllPart
+                                 edges: useFloatingTabBar
                                      ? [] : .bottom)
             }
         }
@@ -8171,8 +8106,6 @@ private struct MusicBarProgress: View {
 struct SkipTrianglesView: View {
     var direction: CGFloat
     var trigger: Int
-    @AppStorage(Settings.skipAnimationKey)
-    private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
     // 設定側に間隔の項目があるのに固定値で無視していた。
@@ -8228,8 +8161,6 @@ struct SkipTrianglesView: View {
         }
         .frame(width: 56, height: 36)
         .onChange(of: trigger) {
-            // アニメーション設定オフでは静止表示のまま
-            guard skipAnimation else { return }
             triggerGeneration += 1
             let generation = triggerGeneration
             phase = 0
@@ -8816,7 +8747,6 @@ private struct MusicArtworkFrameKey: PreferenceKey {
         value.merge(nextValue()) { _, new in new }
     }
 }
-
 
 /// 曲切替時のアートワーク本体とぼかし背景。
 /// SwiftUIのアニメーションは周りに伝播したり開始状態と

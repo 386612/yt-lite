@@ -103,6 +103,46 @@ enum MusicArtworkURL {
     }
 }
 
+extension MusicArtworkURL {
+    /// Musicアートワーク候補（表示時・保存時共通）。
+    /// 16:9形式だけを使い、256pxはmqdefault先行、
+    /// それ以外はmaxresdefault→hq720→mqdefault。
+    /// 既知の形式名が無いURLはそのまま1件
+    static func candidates(_ url: URL, size: Int) -> [URL] {
+        let names = size == 256
+            ? ["mqdefault", "hq720", "maxresdefault"]
+            : ["maxresdefault", "hq720", "mqdefault"]
+        let urls = names.compactMap { name -> URL? in
+            for known in ["maxresdefault", "hq720",
+                          "mqdefault", "sddefault",
+                          "hqdefault", "default"] {
+                if url.absoluteString
+                    .contains("/\(known).jpg") {
+                    return URL(string: url.absoluteString
+                        .replacingOccurrences(
+                            of: "/\(known).jpg",
+                            with: "/\(name).jpg"))
+                }
+            }
+            return nil
+        }
+        return urls.isEmpty ? [url] : urls
+    }
+
+    /// その寸法が無い動画の代替小画像（120x90）か。
+    /// includeShortsは表示側だけショート形式も対象にする
+    static func isSmallPlaceholder(
+        candidate: URL, width: CGFloat,
+        includeShorts: Bool) -> Bool {
+        let text = candidate.absoluteString
+        let targeted = text.contains("maxresdefault")
+            || (includeShorts
+                && (text.contains("/oar1.jpg")
+                    || text.contains("oardefault")))
+        return targeted && width < 320
+    }
+}
+
 /// 画像キャッシュ（AsyncImage はキャッシュが弱く再取得が多いため自前で持つ）
 final class ImageCache {
     static let shared = ImageCache()
@@ -300,24 +340,8 @@ final class ImageCache {
                 // 先に判定する。256pxはmqdefault（320x180）で
                 // 足りるため大きい形式の取得自体を避け、それ以外は
                 // maxresdefault→hq720→mqdefaultの順
-                let names = maxPixelSize == 256
-                    ? ["mqdefault", "hq720", "maxresdefault"]
-                    : ["maxresdefault", "hq720", "mqdefault"]
-                urls = names.compactMap { name in
-                    for known in ["maxresdefault", "hq720",
-                                  "mqdefault", "sddefault",
-                                  "hqdefault", "default"] {
-                        if url.absoluteString
-                            .contains("/\(known).jpg") {
-                            return URL(string: url.absoluteString
-                                .replacingOccurrences(
-                                    of: "/\(known).jpg",
-                                    with: "/\(name).jpg"))
-                        }
-                    }
-                    return nil
-                }
-                if urls.isEmpty { urls = [url] }
+                urls = MusicArtworkURL.candidates(
+                    url, size: maxPixelSize)
             } else if maxPixelSize <= 480,
                url.absoluteString.contains("maxresdefault"),
                let smaller = URL(string: url.absoluteString
@@ -408,10 +432,10 @@ final class ImageCache {
                     continue
                 }
                 // 代替の小さい画像（120x90）は失敗扱いにして次を試す
-                if (candidate.absoluteString.contains("maxresdefault")
-                        || candidate.absoluteString.contains("/oar1.jpg")
-                        || candidate.absoluteString.contains("oardefault")),
-                   decoded.size.width < 320 {
+                if MusicArtworkURL.isSmallPlaceholder(
+                    candidate: candidate,
+                    width: decoded.size.width,
+                    includeShorts: true) {
                     lastFailure = "代替小画像を棄却"
                         + "（幅\(Int(decoded.size.width))px）"
                     // その寸法が無い動画の代替画像は恒久的

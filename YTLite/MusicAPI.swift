@@ -10,7 +10,8 @@ struct MusicShelf: Identifiable {
 /// 一般読み取り（ホーム／検索／候補／詳細／公式歌詞）は
 /// 常にゲスト取得。TV用OAuthトークンはWEB_REMIX文脈と
 /// 組み合わせると400になるため付けない（いいねした曲は
-/// TV文脈、書き込みもTV固定）。
+/// Cookie優先・TVフォールバック、書き込みはInnerTubeData
+/// 側でCookie優先・TVフォールバック）。
 struct MusicAPI {
     /// 診断用のエラー表記。localizedDescriptionは
     /// サーバー側文言を含み得るため、種別とコードだけ出す
@@ -1672,22 +1673,6 @@ struct MusicAPI {
             likedItems: syncedItems)
     }
 
-    /// いいねした曲の棚にある曲ID（先頭30件まで）。
-    /// 取り消しがサーバーに反映されたかの確認用。
-    /// OAuth未ログイン・取得失敗時は nil
-    /// （確認できないので成功とみなす）
-    func likedVideoIDs() async -> Set<String>? {
-        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else { return nil }
-        // 確認は先頭100件で足りるため1ページだけ取る
-        let items = await tvLikedFetch(maxPages: 1).items
-        // 空でも取得失敗なら「消えた」と誤判定しない
-        if items.isEmpty,
-           Settings.musicLikedDebug.contains("error=") {
-            return nil
-        }
-        return Set(items.prefix(100).compactMap { $0.videoID })
-    }
-
     /// Music一般読み取りはWEB_REMIXゲスト固定。
     /// 書き込みと個人向け取得はここでは行わない
     /// （TVHTML5＋OAuth経路を使う）
@@ -1992,6 +1977,5 @@ struct MusicAPI {
             playlistSetVideoID: setVideoID(in: renderer))
     }
 }
-
 
 /// アートワーク枠の実測用（"bar"／"full"→グローバル座標の枠）

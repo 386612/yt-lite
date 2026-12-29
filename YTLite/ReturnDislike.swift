@@ -11,48 +11,21 @@ import Foundation
 /// 失敗時はnilで、画面は件数なしの従来表示に戻るだけ。
 enum ReturnDislike {
 
-    private struct Entry {
-        var count: Int64?
-        var expiresAt: Date
-        var storedAt: Date
-    }
-
-    private static var cache: [String: Entry] = [:]
-    private static var inFlight:
-        [String: Task<Int64?, Never>] = [:]
-    private static let lock = NSLock()
-    private static let maxEntries = 200
+    private static let cache =
+        SessionFetchCache<Int64?>()
     private static let successTTL: TimeInterval = 6 * 60 * 60
     private static let failureTTL: TimeInterval = 60
 
     static func count(videoID: String) async -> Int64? {
         guard Settings.returnDislikeEnabled,
               !Settings.dataSaverEnabled else { return nil }
-        lock.lock()
-        if let entry = cache[videoID],
-           entry.expiresAt > Date() {
-            let hit = entry.count
-            lock.unlock()
-            return hit
+        return await cache.value(key: videoID) {
+            await fetch(videoID: videoID)
         }
-        if let task = inFlight[videoID] {
-            lock.unlock()
-            return await task.value
-        }
-        let task = Task<Int64?, Never> {
-            await fetchAndStore(videoID: videoID)
-        }
-        inFlight[videoID] = task
-        lock.unlock()
-        let result = await task.value
-        lock.lock()
-        inFlight[videoID] = nil
-        lock.unlock()
-        return result
     }
 
-    private static func fetchAndStore(videoID: String)
-        async -> Int64? {
+    private static func fetch(videoID: String)
+        async -> SessionFetchCache<Int64?>.Outcome {
         var components = URLComponents(
             string: "https://returnyoutubedislikeapi.com/votes")
         components?.queryItems = [
@@ -74,23 +47,8 @@ enum ReturnDislike {
                 success = true
             }
         }
-        let now = Date()
-        lock.lock()
-        cache[videoID] = Entry(
-            count: result,
-            expiresAt: now.addingTimeInterval(
-                success ? successTTL : failureTTL),
-            storedAt: now)
-        if cache.count > maxEntries {
-            cache = cache.filter { $0.value.expiresAt > now }
-            while cache.count > maxEntries,
-                  let oldest = cache.min(by: {
-                      $0.value.storedAt < $1.value.storedAt
-                  })?.key {
-                cache[oldest] = nil
-            }
-        }
-        lock.unlock()
-        return result
+        return .init(
+            value: result,
+            ttl: success ? successTTL : failureTTL)
     }
 }

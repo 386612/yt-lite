@@ -40,8 +40,6 @@ enum Diag {
     static let shorts = "shorts"
     static let shortcut = "shortcut"
     static let storage = "storage"
-    static let requestHistory = "requestHistory"
-    static let liveBadge = "liveBadge"
 
     /// 診断ページの表示順（キー, ラベル）
     static let entries: [(key: String, label: String)] = [
@@ -72,7 +70,6 @@ enum Diag {
         (shorts, "ショート"),
         (shortcut, "ショートカット"),
         (storage, "ストレージ"),
-        (liveBadge, "ライブバッジ"),
     ]
 
     private static func storageKey(_ key: String) -> String {
@@ -116,8 +113,6 @@ enum Diag {
     /// 場合だけ、直近の記録が残らない
     private static var pending: [String: String] = [:]
     private static var flushWork: DispatchWorkItem?
-    /// clear後に古い書き出しが書き戻らないための世代
-    private static var flushGeneration = 0
     /// UserDefaultsへの書き出し自体を直列化する。
     /// recordLockとは分ける（書き出し中の変更通知が
     /// SwiftUI側のロック待ちになっても、record側が

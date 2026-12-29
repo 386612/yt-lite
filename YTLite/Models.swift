@@ -106,53 +106,61 @@ enum Settings {
     /// 返す。Diag.value（表示用・前置付き／未記録は「未取得」）
     /// を返すと isEmpty・hasPrefix・contains・+= の判定が
     /// 壊れるため。表示側はDiag.valueを直接使う
+    private static func diagBody(_ key: String) -> String {
+        Diag.body(key) ?? ""
+    }
+    private static func setDiagBody(
+        _ key: String, _ value: String) {
+        Diag.record(key, value)
+    }
+
     /// アカウント取得の診断（切り分け用。設定画面に小さく表示）
     static var accountDebug: String {
-        get { Diag.body(Diag.account) ?? "" }
-        set { Diag.record(Diag.account, newValue) }
+        get { diagBody(Diag.account) }
+        set { setDiagBody(Diag.account, newValue) }
     }
 
     /// ホーム取得元の診断（TVおすすめか検索代替か。設定画面に表示）
     static var playbackDebug: String {
-        get { Diag.body(Diag.playback) ?? "" }
-        set { Diag.record(Diag.playback, newValue) }
+        get { diagBody(Diag.playback) }
+        set { setDiagBody(Diag.playback, newValue) }
     }
     static var homeDebug: String {
-        get { Diag.body(Diag.home) ?? "" }
-        set { Diag.record(Diag.home, newValue) }
+        get { diagBody(Diag.home) }
+        set { setDiagBody(Diag.home, newValue) }
     }
 
     /// プレイリスト取得診断（ソースごとのHTTP状態・応答サイズ・
     /// 拾えた件数・renderer集計。タイトルやIDは含めない）
     static var playlistDebug: String {
-        get { Diag.body(Diag.playlist) ?? "" }
-        set { Diag.record(Diag.playlist, newValue) }
+        get { diagBody(Diag.playlist) }
+        set { setDiagBody(Diag.playlist, newValue) }
     }
 
     /// Musicいいねした曲のTV文脈取得診断（デバイスコード
     /// ログイン時の試行結果。タイトル・IDは含めない）
     static var musicLikedDebug: String {
-        get { Diag.body(Diag.musicLiked) ?? "" }
-        set { Diag.record(Diag.musicLiked, newValue) }
+        get { diagBody(Diag.musicLiked) }
+        set { setDiagBody(Diag.musicLiked, newValue) }
     }
 
     /// Music曲一覧取得診断（経路・ページ数・件数。
     /// タイトル・IDは含めない）
     static var musicTracksDebug: String {
-        get { Diag.body(Diag.musicTracks) ?? "" }
-        set { Diag.record(Diag.musicTracks, newValue) }
+        get { diagBody(Diag.musicTracks) }
+        set { setDiagBody(Diag.musicTracks, newValue) }
     }
 
     /// Music再生候補・キャッシュ取得の失敗理由診断
     /// （候補形式・pot有無・HTTP状態・取得位置。
     /// タイトル・ID・トークン値は含めない）
     static var musicStreamDebug: String {
-        get { Diag.body(Diag.musicStream) ?? "" }
-        set { Diag.record(Diag.musicStream, newValue) }
+        get { diagBody(Diag.musicStream) }
+        set { setDiagBody(Diag.musicStream, newValue) }
     }
     static var musicCacheDebug: String {
-        get { Diag.body(Diag.musicCache) ?? "" }
-        set { Diag.record(Diag.musicCache, newValue) }
+        get { diagBody(Diag.musicCache) }
+        set { setDiagBody(Diag.musicCache, newValue) }
     }
 
     /// Music膜（Metal）レイヤーのMetal HUD表示
@@ -322,7 +330,6 @@ enum Settings {
     /// デザイン（true=Liquid Glass / false=既存、デフォルトはLiquid Glass。
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
-    static let skipAnimationKey = "ytlite.skipAnimation"
     /// 間奏表示（"off" / "dots" / "bar"、デフォルトはドット）
     static let interludeStyleKey = "ytlite.interludeStyle"
     /// オフラインモード（デフォルトOFF）。ONの間は
@@ -364,7 +371,6 @@ enum Settings {
     static let tapDelayKey = "ytlite.tapDelay"
     static let skipDurationKey = "ytlite.skipDuration"
     static let skipDelayKey = "ytlite.skipDelay"
-    static let skipEdgeFadeKey = "ytlite.skipEdgeFade"
     static let skipSpacingKey = "ytlite.skipSpacing"
     static let skipMoveDelayKey = "ytlite.skipMoveDelay"
     static let skipMoveSpeedKey = "ytlite.skipMoveSpeed"

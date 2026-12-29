@@ -359,19 +359,6 @@ extension View {
                                         fallback: fallback))
     }
 
-    /// Liquid Glass時だけ円形ガラスを敷く（既存デザイン・旧iOSでは
-    /// 無背景のまま）。プレーヤーの歯車など、既存では素のアイコン
-    /// だった箇所用。fallback付きと違い既存の見た目を変えない。
-    /// fallbackを渡した箇所（右下の全画面矢印など）は、既存でも
-    /// 半透明黒円が敷かれて明るい映像上で見やすくなる。
-    func ytGlassCircleOnly(size: CGFloat = 36,
-                           fallback: Color? = nil,
-                           enabled: Bool = true) -> some View {
-        modifier(YTGlassCircleOnlyModifier(size: size,
-                                           fallback: fallback,
-                                           enabled: enabled))
-    }
-
     /// シート背景。iOS 26ではシステムがシート自体をガラス化する
     /// ため、既存デザインでは不透明背景を敷いて戻す。
     /// Liquid Glass時はシステム任せ（従来通り）。

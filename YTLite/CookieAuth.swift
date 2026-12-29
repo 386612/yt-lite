@@ -1,10 +1,10 @@
 import Foundation
 import CryptoKit
 
-/// Cookieログイン（第1段階）。
-/// 最終形は「TVログインだけでもCookieログインだけでも
-/// 全部使える」こと。第1段階では使い道をWEB guideの
-/// 赤バッジ取得だけに絞り、他の経路は変えない。
+/// Cookieログイン。
+/// 「TVログインだけでもCookieログインだけでも全部
+/// 使える」形で、個人向け取得・書き込み・赤バッジ取得に
+/// 使う（両方ログイン中はCookie優先、失敗時TVへ）。
 /// CookieはKeychain（SecureStore）に保存する
 enum CookieAuth {
 

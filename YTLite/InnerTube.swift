@@ -249,7 +249,6 @@ enum InnerTube {
         }
     }
 
-
     struct StreamCandidate {
         /// 候補URLがどの形式として選ばれたか。統計の再生経路表示で
         /// URL文字列から推測せず、候補生成時点で確定させる
@@ -444,13 +443,6 @@ enum InnerTube {
     private static var playerRequestTimes: [Date] = []
     private static var playerRateWarned500 = false
     private static var playerRateWarned800 = false
-    static var playerRequestsLastHour: Int {
-        gateLock.lock(); defer { gateLock.unlock() }
-        let now = Date()
-        return playerRequestTimes.filter {
-            now.timeIntervalSince($0) <= 3600
-        }.count
-    }
     private static var playerGateTimerGeneration = 0
 
     /// ゲート状態を評価する（gateLock保持中に呼ぶ）。
@@ -721,9 +713,6 @@ enum InnerTube {
                     var okDiag = diag
                     okDiag.detail = L("ストリーム取得OK")
                     diags.append(okDiag)
-                    if resolution.info == nil {
-                        resolution.info = parsePlaybackInfo(json)
-                    }
                     if resolution.tracking == nil {
                         // 認証を付けられなかった応答はゲスト扱い。
                         // ゲストtrackingは再生開始後に認証付き
@@ -1093,190 +1082,143 @@ enum InnerTube {
                     + " 残り約\(cooldown)分")
             return ([], false)
         }
-        let attempts: [(Client, PlayerAuth)] =
-            [(.visionOS, .guest)]
+        let client = Client.visionOS
+        let auth = PlayerAuth.guest
         let preferredItag = preferHigh ? 22 : 18
         let fallbackItag = preferHigh ? 18 : 22
-        // 優先itagがまだ取れていない間に得た非優先itag候補。
-        // 後段で優先itagが取れたら、その後ろへ回す
-        var fallbackCandidates: [StreamCandidate] = []
         var botDetected = false
-        // 候補ごとの結果（診断用。client／HTTP／
+        // 試行結果（診断用。client／HTTP／
         // playability／形式なし理由）
         var attemptLines: [String] = []
-        func recordAttempts(result: String,
-                            candidates: [StreamCandidate]) {
+        func finish(_ candidates: [StreamCandidate],
+                    result: String? = nil)
+            -> (candidates: [StreamCandidate], botStopped: Bool) {
+            // bot判定後はadaptive取得へ進ませず、候補が
+            // 無ければクールダウンに入る。候補が取れて
+            // いれば解除する
+            if botDetected {
+                if candidates.isEmpty {
+                    if Settings.cooldownEnabled { startCooldown() }
+                } else {
+                    clearCooldown()
+                }
+            }
             let summaries = candidates.map {
                 downloadCandidateSummary($0)
             }.joined(separator: " / ")
             recordDownloadAttemptDiag(
-                "候補取得(progressive): 結果=\(result)"
+                "候補取得(progressive): 結果="
+                    + (result ?? (candidates.isEmpty
+                        ? "候補なし" : "非優先itagのみ"))
                     + " 候補数=\(candidates.count)"
                     + " bot判定=\(botDetected ? "有" : "無")"
                     + " 試行=[\(attemptLines.joined(separator: " / "))]"
                     + (summaries.isEmpty
                         ? "" : " 候補=[\(summaries)]"))
+            return (candidates, botDetected)
         }
-        for (index, pair) in attempts.enumerated() {
-            let (client, auth) = pair
-            if Task.isCancelled {
-                recordAttempts(result: "中断",
-                               candidates: fallbackCandidates)
-                return (fallbackCandidates, botDetected)
-            }
-            if index > 0, botDetected {
-                if fallbackCandidates.isEmpty {
-                    if Settings.cooldownEnabled {
-                        startCooldown()
-                    }
-                } else {
-                    clearCooldown()
-                }
-                attemptLines.append(
-                    "bot判定後の他候補試行=試さない（固定）")
-                recordAttempts(
-                    result: fallbackCandidates.isEmpty
-                        ? "候補なし" : "非優先itagのみ",
-                    candidates: fallbackCandidates)
-                return (fallbackCandidates, true)
-            }
-
-            let json: [String: Any]
-            let routeSource: StreamCandidate.RouteSource
-            var fetchedDiagLine = ""
-            do {
-                let fetched = try await fetchPlayerJSON(
-                    videoID: videoID, client: client, auth: auth)
-                json = fetched.json
-                routeSource = StreamCandidate.RouteSource(
-                    clientName: client.clientName,
-                    auth: fetched.authApplied ? auth : .guest)
-                if fetched.diag.playability == "LOGIN_REQUIRED" {
-                    botDetected = true
-                }
-                fetchedDiagLine = fetched.diag.line
-                    + " authApplied=\(fetched.authApplied)"
-            } catch let failure as AttemptFailure {
-                if failure.diag.playability == "LOGIN_REQUIRED" {
-                    botDetected = true
-                }
-                attemptLines.append(failure.diag.line)
-                continue
-            } catch {
-                attemptLines.append(
-                    label(client: client, auth: auth)
-                        + ": " + error.localizedDescription)
-                continue
-            }
-            guard isPlayable(json) else {
-                let state = (json["playabilityStatus"]
-                    as? [String: Any])?["status"] as? String
-                attemptLines.append(
-                    fetchedDiagLine
-                        + " 不採用=playability"
-                        + "\(state ?? "不明")")
-                continue
-            }
-            guard let streaming = json["streamingData"]
-                    as? [String: Any] else {
-                attemptLines.append(
-                    fetchedDiagLine + " 形式なし=streamingData無し")
-                continue
-            }
-            guard let formats = streaming["formats"]
-                    as? [[String: Any]] else {
-                attemptLines.append(
-                    fetchedDiagLine
-                        + " 形式なし=formats無し"
-                        + "（adaptiveのみ等）")
-                continue
-            }
-            // itag 22=720p / 18=360p。設定のダウンロード画質で優先順を変える。
-            // playableでも対象itagの平文URLが無ければ成功扱いにしない
-            func candidates(forItag itag: Int) -> [StreamCandidate] {
-                var result: [StreamCandidate] = []
-                for format in formats where (format["itag"] as? Int) == itag {
-                    guard let urlText = format["url"] as? String,
-                          let url = URL(string: urlText),
-                          !result.contains(where: { $0.url == url })
-                    else { continue }
-                    result.append(StreamCandidate(
-                        url: url, userAgent: client.userAgent,
-                        routeSource: routeSource,
-                        streamKind: .progressive,
-                        qualityLabel: qualityLabel(format),
-                        estimatedBytes: estimatedBytes(format)))
-                }
-                return result
-            }
-            let preferredCandidates = candidates(forItag: preferredItag)
-            let responseFallbackCandidates =
-                candidates(forItag: fallbackItag)
-            if !preferredCandidates.isEmpty {
-                // 優先itagが取れたら即返す。同じ応答内の非優先itagと、
-                // それまでに集めたフォールバックは後ろへ回す。
-                // 同じURLが重なる場合は優先側・同一応答側を残す
-                let retainedFallbacks = fallbackCandidates.filter {
-                    fallback in
-                    !preferredCandidates.contains {
-                        $0.url == fallback.url
-                    } && !responseFallbackCandidates.contains {
-                        $0.url == fallback.url
-                    }
-                }
-                if botDetected { clearCooldown() }
-                attemptLines.append(
-                    fetchedDiagLine
-                        + " 優先itag\(preferredItag)有")
-                // bot判定が出ていた場合は、候補が取れていても
-                // botStopped=trueで返す。候補ファイル取得に
-                // 失敗した呼び出し側がadaptive取得でplayerを
-                // 叩き直さないため
-                let result = preferredCandidates
-                    + responseFallbackCandidates
-                    + retainedFallbacks
-                recordAttempts(result: "優先itag取得",
-                               candidates: result)
-                return (result, botDetected)
-            }
-            if responseFallbackCandidates.isEmpty {
-                let itags = formats.compactMap {
-                    $0["itag"] as? Int
-                }
-                attemptLines.append(
-                    fetchedDiagLine
-                        + " 形式なし=対象itag"
-                        + "(\(preferredItag)/\(fallbackItag))"
-                        + "平文URL無し formats=\(formats.count)"
-                        + " itags=\(itags)")
-            } else {
-                attemptLines.append(
-                    fetchedDiagLine
-                        + " 非優先itag\(fallbackItag)のみ")
-            }
-            for candidate in responseFallbackCandidates
-            where !fallbackCandidates.contains(where: {
-                $0.url == candidate.url
-            }) {
-                fallbackCandidates.append(candidate)
-            }
+        if Task.isCancelled {
+            return finish([], result: "中断")
         }
-        // 最後の候補でbot判定になった場合や、確認後に全候補が
-        // 失敗した場合もここへ来る。bot判定後はadaptive取得へ
-        // 進ませず、候補が無ければクールダウンに入る。
-        // 非優先itagフォールバックが取れていれば解除する
-        if botDetected {
-            if fallbackCandidates.isEmpty {
-                if Settings.cooldownEnabled { startCooldown() }
-            } else {
-                clearCooldown()
+        let json: [String: Any]
+        let routeSource: StreamCandidate.RouteSource
+        var fetchedDiagLine = ""
+        do {
+            let fetched = try await fetchPlayerJSON(
+                videoID: videoID, client: client, auth: auth)
+            json = fetched.json
+            routeSource = StreamCandidate.RouteSource(
+                clientName: client.clientName,
+                auth: fetched.authApplied ? auth : .guest)
+            if fetched.diag.playability == "LOGIN_REQUIRED" {
+                botDetected = true
             }
+            fetchedDiagLine = fetched.diag.line
+                + " authApplied=\(fetched.authApplied)"
+        } catch let failure as AttemptFailure {
+            if failure.diag.playability == "LOGIN_REQUIRED" {
+                botDetected = true
+            }
+            attemptLines.append(failure.diag.line)
+            return finish([])
+        } catch {
+            attemptLines.append(
+                label(client: client, auth: auth)
+                    + ": " + error.localizedDescription)
+            return finish([])
         }
-        recordAttempts(
-            result: fallbackCandidates.isEmpty
-                ? "候補なし" : "非優先itagのみ",
-            candidates: fallbackCandidates)
-        return (fallbackCandidates, botDetected)
+        guard isPlayable(json) else {
+            let state = (json["playabilityStatus"]
+                as? [String: Any])?["status"] as? String
+            attemptLines.append(
+                fetchedDiagLine
+                    + " 不採用=playability"
+                    + "\(state ?? "不明")")
+            return finish([])
+        }
+        guard let streaming = json["streamingData"]
+                as? [String: Any] else {
+            attemptLines.append(
+                fetchedDiagLine + " 形式なし=streamingData無し")
+            return finish([])
+        }
+        guard let formats = streaming["formats"]
+                as? [[String: Any]] else {
+            attemptLines.append(
+                fetchedDiagLine
+                    + " 形式なし=formats無し"
+                    + "（adaptiveのみ等）")
+            return finish([])
+        }
+        // itag 22=720p / 18=360p。設定のダウンロード画質で優先順を変える。
+        // playableでも対象itagの平文URLが無ければ成功扱いにしない
+        func candidates(forItag itag: Int) -> [StreamCandidate] {
+            var result: [StreamCandidate] = []
+            for format in formats where (format["itag"] as? Int) == itag {
+                guard let urlText = format["url"] as? String,
+                      let url = URL(string: urlText),
+                      !result.contains(where: { $0.url == url })
+                else { continue }
+                result.append(StreamCandidate(
+                    url: url, userAgent: client.userAgent,
+                    routeSource: routeSource,
+                    streamKind: .progressive,
+                    qualityLabel: qualityLabel(format),
+                    estimatedBytes: estimatedBytes(format)))
+            }
+            return result
+        }
+        let preferredCandidates = candidates(forItag: preferredItag)
+        let fallbackCandidates =
+            candidates(forItag: fallbackItag)
+        if !preferredCandidates.isEmpty {
+            attemptLines.append(
+                fetchedDiagLine
+                    + " 優先itag\(preferredItag)有")
+            // bot判定が出ていた場合は、候補が取れていても
+            // botStopped=trueで返す。候補ファイル取得に
+            // 失敗した呼び出し側がadaptive取得でplayerを
+            // 叩き直さないため
+            return finish(preferredCandidates
+                            + fallbackCandidates,
+                          result: "優先itag取得")
+        }
+        if fallbackCandidates.isEmpty {
+            let itags = formats.compactMap {
+                $0["itag"] as? Int
+            }
+            attemptLines.append(
+                fetchedDiagLine
+                    + " 形式なし=対象itag"
+                    + "(\(preferredItag)/\(fallbackItag))"
+                    + "平文URL無し formats=\(formats.count)"
+                    + " itags=\(itags)")
+        } else {
+            attemptLines.append(
+                fetchedDiagLine
+                    + " 非優先itag\(fallbackItag)のみ")
+        }
+        return finish(fallbackCandidates)
     }
 
     // MARK: - クライアント定義
@@ -2459,7 +2401,6 @@ enum InnerTube {
     struct AudioTrackInfo: Identifiable, Hashable {
         var id: String
         var displayName: String
-        var isDefault: Bool
         var languageCode: String {
             String(id.split(separator: ".").first ?? "")
         }
@@ -2535,9 +2476,7 @@ enum InnerTube {
                 info.audioTracks.append(AudioTrackInfo(
                     id: id,
                     displayName: (track["displayName"] as? String)
-                        ?? "",
-                    isDefault: (track["audioIsDefault"] as? Bool)
-                        ?? false))
+                        ?? ""))
             }
             // 高さごとにSDR最高ビットレートと、再生可能な
             // HDR形式（AV1・PQ/HLG・平文URL。同じ条件）の最高ビットレートを分けて持つ。

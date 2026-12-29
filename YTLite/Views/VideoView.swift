@@ -1242,34 +1242,11 @@ struct VideoView: View {
     /// Musicホーム・検索と同じ形のオフライン表示
     /// （wifi.slash＋見出し＋説明＋再試行）
     private var offlineDetailNotice: some View {
-        let offlineMode = detailOfflineFailure ?? false
-        return VStack(spacing: 12) {
-            Image(systemName: "wifi.slash")
-                .font(.largeTitle)
-                .foregroundColor(YTColor.primaryText)
-            Text(verbatim: L(offlineMode
-                ? "オフラインモードです" : "オフラインです"))
-                .font(.subheadline.bold())
-                .foregroundColor(YTColor.primaryText)
-            Text(verbatim: L(offlineMode
-                ? "オフラインモードのため表示できません"
-                : "インターネット接続を確認してください"))
-                .font(.footnote)
-                .foregroundColor(YTColor.secondaryText)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            Button(L("再試行")) {
-                Task { await loadDetails() }
-            }
-            .font(.subheadline.bold())
-            .foregroundColor(YTColor.background)
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(YTColor.primaryText)
-            .cornerRadius(20)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
+        OfflineNoticeView(
+            offlineMode: detailOfflineFailure ?? false,
+            onRetry: { Task { await loadDetails() } })
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
     }
 
     @ViewBuilder
@@ -1529,7 +1506,6 @@ struct VideoView: View {
         }
         actionBusy = false
     }
-
 
     // MARK: - 読み込み
 
@@ -2041,42 +2017,46 @@ struct LinkedTextView: View {
     /// 外部リンクのプラットフォーム文字アイコン。
     /// アイコン画像が取れない時の代用として
     /// ドメイン判定の文字で表示する
-    static func platformIcon(
-        for url: URL) -> String {
+    /// プラットフォーム判定表（ドメイン・文字アイコン・
+    /// 描画アイコン）。文字版と画像版で共用する
+    private static var platforms:
+        [(domains: [String], glyph: String,
+          image: () -> UIImage)] {
+        [
+            (["x.com", "twitter.com"], "𝕏", { xIconImage }),
+            (["instagram.com"], "◎", { instagramIconImage }),
+            (["tiktok.com"], "♪", { tiktokIconImage }),
+            (["twitch.tv"], "▣", { twitchIconImage }),
+            (["github.com"], "◐", { githubIconImage }),
+            (["discord.com", "discord.gg"], "💬",
+             { discordIconImage }),
+            (["facebook.com"], "f", { facebookIconImage }),
+            (["nicovideo.jp"], "n", { niconicoIconImage }),
+            (["pixiv.net"], "P", { pixivIconImage }),
+            (["youtube.com", "youtu.be"], "▶",
+             { youtubeIconImage }),
+        ]
+    }
+
+    private static func platform(
+        for url: URL)
+        -> (domains: [String], glyph: String,
+            image: () -> UIImage)? {
         // チャンネルメンションのチップ用
         if url.scheme == "ytlite-channel" {
-            return "▶"
+            return platforms.last
         }
         let host = url.host?.lowercased() ?? ""
-        func matches(_ domains: [String]) -> Bool {
-            domains.contains {
+        return platforms.first { platform in
+            platform.domains.contains {
                 host == $0 || host.hasSuffix("." + $0)
             }
         }
-        if matches(["x.com", "twitter.com"]) {
-            return "𝕏"
-        }
-        if matches(["instagram.com"]) { return "◎" }
-        if matches(["tiktok.com"]) { return "♪" }
-        if matches(["twitch.tv"]) { return "▣" }
-        if matches(["github.com"]) { return "◐" }
-        if matches(["discord.com", "discord.gg"]) {
-            return "💬"
-        }
-        if matches(["facebook.com"]) { return "f" }
-        if matches(["nicovideo.jp"]) { return "n" }
-        if matches(["pixiv.net"]) { return "P" }
-        if matches(["youtube.com", "youtu.be"]) {
-            return "▶"
-        }
-        return "↗"
     }
 
-    /// Twitchドメインか（描画アイコンを使う判定）
-    static func isTwitch(_ url: URL) -> Bool {
-        let host = url.host?.lowercased() ?? ""
-        return host == "twitch.tv"
-            || host.hasSuffix(".twitch.tv")
+    static func platformIcon(
+        for url: URL) -> String {
+        platform(for: url)?.glyph ?? "↗"
     }
 
     /// Twitch。円形画像
@@ -2085,13 +2065,6 @@ struct LinkedTextView: View {
             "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")!
         return UIImage(data: data)!
     }()
-
-    /// Facebookドメインか（描画アイコンを使う判定）
-    static func isFacebook(_ url: URL) -> Bool {
-        let host = url.host?.lowercased() ?? ""
-        return host == "facebook.com"
-            || host.hasSuffix(".facebook.com")
-    }
 
     /// Facebookの青丸＋白fアイコン（1回だけ生成）。
     /// 文字「f」の代わりにチップへ添付する
@@ -2147,15 +2120,6 @@ struct LinkedTextView: View {
         }.withRenderingMode(.alwaysOriginal)
     }()
 
-    /// Xドメインか（描画アイコンを使う判定）
-    static func isX(_ url: URL) -> Bool {
-        let host = url.host?.lowercased() ?? ""
-        return host == "x.com"
-            || host.hasSuffix(".x.com")
-            || host == "twitter.com"
-            || host.hasSuffix(".twitter.com")
-    }
-
     /// Xの黒丸＋白𝕏アイコン（1回だけ生成）。
     /// 文字「𝕏」の代わりにチップへ添付する
     static let xIconImage: UIImage = {
@@ -2205,52 +2169,11 @@ struct LinkedTextView: View {
         }.withRenderingMode(.alwaysOriginal)
     }()
 
-
     /// 描画アイコンがあるプラットフォームの画像。
     /// iconURLの画像が取れない時の代用
     static func platformIconImage(
         for url: URL) -> UIImage? {
-        // チャンネルメンションのチップ用
-        if url.scheme == "ytlite-channel" {
-            return youtubeIconImage
-        }
-        let host = url.host?.lowercased() ?? ""
-        func matches(_ domains: [String]) -> Bool {
-            domains.contains {
-                host == $0 || host.hasSuffix("." + $0)
-            }
-        }
-        if matches(["x.com", "twitter.com"]) {
-            return xIconImage
-        }
-        if matches(["twitch.tv"]) {
-            return twitchIconImage
-        }
-        if matches(["facebook.com"]) {
-            return facebookIconImage
-        }
-        if matches(["instagram.com"]) {
-            return instagramIconImage
-        }
-        if matches(["tiktok.com"]) {
-            return tiktokIconImage
-        }
-        if matches(["github.com"]) {
-            return githubIconImage
-        }
-        if matches(["discord.com", "discord.gg"]) {
-            return discordIconImage
-        }
-        if matches(["nicovideo.jp"]) {
-            return niconicoIconImage
-        }
-        if matches(["pixiv.net"]) {
-            return pixivIconImage
-        }
-        if matches(["youtube.com", "youtu.be"]) {
-            return youtubeIconImage
-        }
-        return nil
+        platform(for: url)?.image()
     }
 
     /// 48ptの描画アイコン生成の共通部

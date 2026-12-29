@@ -1,5 +1,109 @@
 import Foundation
 
+/// セッション内メモリキャッシュ＋同一キー同時取得の合流。
+/// SponsorBlock／ReturnDislike共通（動画IDをディスクへ
+/// 残さない）。取得側は結果と保持秒数を返し、保持秒数が
+/// nilなら保存しない。上限を超えたら期限切れ→古い順に
+/// 捨てる（全消ししない）。clear後は、消去前に始まった
+/// 取得へ相乗りさせず、その結果も保存しない。
+final class SessionFetchCache<Value>: @unchecked Sendable {
+    struct Outcome {
+        var value: Value
+        var ttl: TimeInterval?
+    }
+
+    private struct Entry {
+        var value: Value
+        var expiresAt: Date
+        var storedAt: Date
+    }
+
+    private var cache: [String: Entry] = [:]
+    private var inFlight:
+        [String: (generation: Int,
+                  task: Task<Value, Never>)] = [:]
+    private var generation = 0
+    private let lock = NSLock()
+    private let maxEntries: Int
+
+    init(maxEntries: Int = 200) {
+        self.maxEntries = maxEntries
+    }
+
+    func clear() {
+        lock.lock(); defer { lock.unlock() }
+        cache.removeAll()
+        generation += 1
+        inFlight.removeAll()
+    }
+
+    func value(
+        key: String,
+        fetch: @escaping @Sendable () async -> Outcome)
+        async -> Value {
+        lock.lock()
+        if let entry = cache[key],
+           entry.expiresAt > Date() {
+            let hit = entry.value
+            lock.unlock()
+            return hit
+        }
+        if let entry = inFlight[key] {
+            lock.unlock()
+            return await entry.task.value
+        }
+        let gen = generation
+        let task = Task<Value, Never> {
+            await self.fetchAndStore(
+                key: key, generation: gen, fetch: fetch)
+        }
+        inFlight[key] = (generation: gen, task: task)
+        lock.unlock()
+        let result = await task.value
+        lock.lock()
+        // clear後に登録された新タスクを消さないよう、
+        // 自分の世代の登録だけを外す
+        if inFlight[key]?.generation == gen {
+            inFlight[key] = nil
+        }
+        lock.unlock()
+        return result
+    }
+
+    private func fetchAndStore(
+        key: String, generation gen: Int,
+        fetch: @Sendable () async -> Outcome)
+        async -> Value {
+        let outcome = await fetch()
+        guard let ttl = outcome.ttl else {
+            return outcome.value
+        }
+        let now = Date()
+        lock.lock()
+        // clear後に完了した取得は保存しない
+        // （呼び出し側への結果返却はそのまま）
+        guard generation == gen else {
+            lock.unlock()
+            return outcome.value
+        }
+        cache[key] = Entry(
+            value: outcome.value,
+            expiresAt: now.addingTimeInterval(ttl),
+            storedAt: now)
+        if cache.count > maxEntries {
+            cache = cache.filter { $0.value.expiresAt > now }
+            while cache.count > maxEntries,
+                  let oldest = cache.min(by: {
+                      $0.value.storedAt < $1.value.storedAt
+                  })?.key {
+                cache[oldest] = nil
+            }
+        }
+        lock.unlock()
+        return outcome.value
+    }
+}
+
 /// SponsorBlock（sponsor.ajay.app）の区間取得。
 /// DeArrowと同じ基盤。候補が無い動画は404で空を返す。
 ///
@@ -28,73 +132,28 @@ enum SponsorBlock {
         }
     }
 
-    private struct Entry {
-        var segments: [Segment]
-        var expiresAt: Date
-        var storedAt: Date
-    }
-
-    private static var cache: [String: Entry] = [:]
-    private static var inFlight:
-        [String: (generation: Int,
-                  task: Task<[Segment], Never>)] = [:]
-    /// clearCacheの世代。取得中だった結果が、消去後に
-    /// キャッシュへ復活しないようにする
-    private static var generation = 0
-    private static let lock = NSLock()
-    private static let maxEntries = 200
+    private static let cache =
+        SessionFetchCache<[Segment]>()
     private static let successTTL: TimeInterval = 6 * 60 * 60
     private static let failureTTL: TimeInterval = 60
 
     static func clearCache() {
-        lock.lock(); defer { lock.unlock() }
-        cache.removeAll()
-        generation += 1
-        // 消去前に始まった取得へ相乗りさせない。
-        // 取得自体はキャンセルしないが、完了時に世代が
-        // 進んでいたらキャッシュへ入れない
-        inFlight.removeAll()
+        cache.clear()
     }
 
     static func segments(videoID: String) async -> [Segment] {
         let categories = Settings.sponsorBlockCategories
         guard Settings.sponsorBlockEnabled, !categories.isEmpty else { return [] }
         let cacheKey = videoID + "|" + categories.joined(separator: ",")
-        lock.lock()
-        if let entry = cache[cacheKey],
-           entry.expiresAt > Date() {
-            let hit = entry.segments
-            lock.unlock()
-            return hit
+        return await cache.value(key: cacheKey) {
+            await fetch(videoID: videoID,
+                        categories: categories)
         }
-        if let entry = inFlight[cacheKey] {
-            lock.unlock()
-            return await entry.task.value
-        }
-        let gen = generation
-        let task = Task<[Segment], Never> {
-            await fetchAndStore(cacheKey: cacheKey,
-                                videoID: videoID,
-                                categories: categories,
-                                generation: gen)
-        }
-        inFlight[cacheKey] = (generation: gen, task: task)
-        lock.unlock()
-        let result = await task.value
-        lock.lock()
-        // clear後に登録された新タスクを消さないよう、
-        // 自分の世代の登録だけを外す
-        if inFlight[cacheKey]?.generation == gen {
-            inFlight[cacheKey] = nil
-        }
-        lock.unlock()
-        return result
     }
 
-    private static func fetchAndStore(
-        cacheKey: String, videoID: String,
-        categories: [String], generation gen: Int)
-        async -> [Segment] {
+    private static func fetch(
+        videoID: String, categories: [String])
+        async -> SessionFetchCache<[Segment]>.Outcome {
         var components = URLComponents(
             string: "https://sponsor.ajay.app/api/skipSegments")
         let categoriesJSON = "[" + categories.map { "\"\($0)\"" }
@@ -106,7 +165,7 @@ enum SponsorBlock {
         guard let url = components?.url else {
             Diag.record(Diag.sponsor,
                         "取得失敗: URL生成失敗（キャッシュせず空）")
-            return []
+            return .init(value: [], ttl: nil)
         }
         var request = AppNetwork.request(url: url)
         request.timeoutInterval = 10
@@ -159,30 +218,8 @@ enum SponsorBlock {
                     + "（カテゴリ\(categories.count)件、"
                     + "60秒後に再試行可能）")
         }
-        let now = Date()
-        lock.lock()
-        // clearCache後に完了した取得は保存しない
-        // （呼び出し側への結果返却はそのまま）
-        guard generation == gen else {
-            lock.unlock()
-            return result
-        }
-        cache[cacheKey] = Entry(
-            segments: result,
-            expiresAt: now.addingTimeInterval(
-                failure == nil ? successTTL : failureTTL),
-            storedAt: now)
-        if cache.count > maxEntries {
-            // 期限切れを先に捨て、残れば古い順に捨てる
-            cache = cache.filter { $0.value.expiresAt > now }
-            while cache.count > maxEntries,
-                  let oldest = cache.min(by: {
-                      $0.value.storedAt < $1.value.storedAt
-                  })?.key {
-                cache[oldest] = nil
-            }
-        }
-        lock.unlock()
-        return result
+        return .init(
+            value: result,
+            ttl: failure == nil ? successTTL : failureTTL)
     }
 }

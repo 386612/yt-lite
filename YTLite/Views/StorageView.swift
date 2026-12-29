@@ -389,6 +389,61 @@ private extension View {
     }
 }
 
+/// ストレージ詳細ページの土台（スクロール＋余白＋
+/// ナビゲーションバー）。キャッシュ／Webサイトデータ／
+/// アプリ内データ詳細で共通
+private struct StorageDetailPage<Content: View>: View {
+    let title: LocalizedStringKey
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 20) { content() }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+        }
+        .background(YTColor.background)
+        .tint(YTColor.blue)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(YTColor.background,
+                           for: .navigationBar)
+    }
+}
+
+/// 容量行（名前＋容量＋任意の削除ボタン）
+private struct StorageSizeRow: View {
+    let title: String
+    let bytes: Int64
+    var caption = false
+    var leadingPadding: CGFloat = 0
+    var verticalPadding: CGFloat = 12
+    var deleteDisabled = false
+    var onDelete: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(caption ? .caption : .body)
+                .foregroundColor(caption
+                    ? YTColor.secondaryText
+                    : YTColor.primaryText)
+                .lineLimit(caption ? 1 : nil)
+                .truncationMode(.middle)
+            Spacer()
+            Text(Format.fileSize(bytes))
+                .font(caption ? .caption : .body)
+                .foregroundColor(YTColor.secondaryText)
+            if let onDelete {
+                deleteButton(disabled: deleteDisabled,
+                             action: onDelete)
+            }
+        }
+        .padding(.leading, leadingPadding)
+        .padding(.vertical, verticalPadding)
+    }
+}
+
 /// 見出し（任意でiボタン）＋角丸カード
 private struct StorageCard<Content: View>: View {
     var title: String? = nil
@@ -1080,8 +1135,7 @@ private struct CacheDetailView: View {
     @State private var deleteError: String?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 20) {
+        StorageDetailPage(title: LK("キャッシュ")) {
                 if let deleteError {
                     storageErrorBanner(deleteError)
                 }
@@ -1090,61 +1144,36 @@ private struct CacheDetailView: View {
                         title: L("キャッシュ"),
                         message: L("画像等のHTTPキャッシュ（上限128MB）と一時ファイルの合計。消すと再表示時に取り直すため一時的に遅くなる。"))
                 } content: {
-                    HStack(spacing: 12) {
-                        Text(verbatim: L("キャッシュフォルダ"))
-                            .foregroundColor(YTColor.primaryText)
-                        Spacer()
-                        Text(Format.fileSize(snapshot?.caches ?? 0))
-                            .foregroundColor(YTColor.secondaryText)
-                        deleteButton(disabled: busy) {
-                            run { await StorageScanner.clearCacheFolder() }
-                        }
+                    StorageSizeRow(
+                        title: L("キャッシュフォルダ"),
+                        bytes: snapshot?.caches ?? 0,
+                        deleteDisabled: busy) {
+                        run { await StorageScanner.clearCacheFolder() }
                     }
-                    .padding(.vertical, 12)
                     ForEach(snapshot?.cacheEntries ?? []) { entry in
                         storageDivider().padding(.leading, 16)
-                        HStack(spacing: 12) {
-                            Text(entry.name)
-                                .font(.caption)
-                                .foregroundColor(YTColor.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer()
-                            Text(Format.fileSize(entry.bytes))
-                                .font(.caption)
-                                .foregroundColor(YTColor.secondaryText)
-                            deleteButton(disabled: busy) {
-                                run {
-                                    await StorageScanner
-                                        .clearCacheEntry(entry.name)
-                                }
+                        StorageSizeRow(
+                            title: entry.name,
+                            bytes: entry.bytes,
+                            caption: true,
+                            leadingPadding: 16,
+                            verticalPadding: 6,
+                            deleteDisabled: busy) {
+                            run {
+                                await StorageScanner
+                                    .clearCacheEntry(entry.name)
                             }
                         }
-                        .padding(.leading, 16)
-                        .padding(.vertical, 6)
                     }
                     storageDivider()
-                    HStack(spacing: 12) {
-                        Text(verbatim: L("一時ファイル"))
-                            .foregroundColor(YTColor.primaryText)
-                        Spacer()
-                        Text(Format.fileSize(snapshot?.temporary ?? 0))
-                            .foregroundColor(YTColor.secondaryText)
-                        deleteButton(disabled: busy) {
-                            run { await StorageScanner.clearTemporary() }
-                        }
+                    StorageSizeRow(
+                        title: L("一時ファイル"),
+                        bytes: snapshot?.temporary ?? 0,
+                        deleteDisabled: busy) {
+                        run { await StorageScanner.clearTemporary() }
                     }
-                    .padding(.vertical, 12)
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 16)
         }
-        .background(YTColor.background)
-        .tint(YTColor.blue)
-        .navigationTitle(LK("キャッシュ"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await measure() }
         .storageInfoSheet($info)
     }
@@ -1185,21 +1214,15 @@ private struct WebDataDetailView: View {
     @State private var info: StorageInfo?
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 20) {
+        StorageDetailPage(title: LK("Webサイトデータ")) {
                 StorageCard(title: L("Webサイトデータ")) {
                     info = StorageInfo(
                         title: L("Webサイトデータ"),
                         message: L("公式ページ表示のWebView分。「Webキャッシュのみ削除」ではキャッシュだけ、「すべて削除」では全データが消える。"))
                 } content: {
-                    HStack(spacing: 12) {
-                        Text(verbatim: L("Webサイトデータ"))
-                            .foregroundColor(YTColor.primaryText)
-                        Spacer()
-                        Text(Format.fileSize(snapshot?.webKit ?? 0))
-                            .foregroundColor(YTColor.secondaryText)
-                    }
-                    .padding(.vertical, 12)
+                    StorageSizeRow(
+                        title: L("Webサイトデータ"),
+                        bytes: snapshot?.webKit ?? 0)
                     storageDivider()
                     Button(L("Webキャッシュのみ削除")) {
                         run { await StorageScanner.clearWebCache() }
@@ -1216,15 +1239,7 @@ private struct WebDataDetailView: View {
                     .padding(.vertical, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 16)
         }
-        .background(YTColor.background)
-        .tint(YTColor.blue)
-        .navigationTitle(LK("Webサイトデータ"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
         .task { await measure() }
         .storageInfoSheet($info)
         .confirmationDialog(L("Webサイトデータをすべて削除しますか？"),
@@ -1328,8 +1343,7 @@ private struct AppDataDetailView: View {
     @State private var refresh = 0
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 20) {
+        StorageDetailPage(title: LK("アプリ内データ")) {
                 if let deleteError {
                     storageErrorBanner(deleteError)
                 }
@@ -1341,36 +1355,22 @@ private struct AppDataDetailView: View {
                     ForEach(Array(AppDataKind.allCases.enumerated()),
                             id: \.offset) { index, kind in
                         if index > 0 { storageDivider() }
-                        HStack(spacing: 12) {
-                            Text(kind.title)
-                                .foregroundColor(YTColor.primaryText)
-                            Spacer()
-                            // refreshの変化で再計算させる
-                            Text(Format.fileSize(
-                                refresh >= 0 ? kind.bytes : 0))
-                                .foregroundColor(YTColor.secondaryText)
-                            deleteButton(disabled: false) {
-                                if kind == .history {
-                                    confirmHistory = true
-                                } else {
-                                    kind.clear()
-                                    checkCleared(kind)
-                                    refresh += 1
-                                }
+                        // refreshの変化で再計算させる
+                        StorageSizeRow(
+                            title: kind.title,
+                            bytes: refresh >= 0
+                                ? kind.bytes : 0) {
+                            if kind == .history {
+                                confirmHistory = true
+                            } else {
+                                kind.clear()
+                                checkCleared(kind)
+                                refresh += 1
                             }
                         }
-                        .padding(.vertical, 12)
                     }
                 }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 16)
         }
-        .background(YTColor.background)
-        .tint(YTColor.blue)
-        .navigationTitle(LK("アプリ内データ"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
         .storageInfoSheet($info)
         .confirmationDialog(L("視聴履歴をクリアしますか？"),
                             isPresented: $confirmHistory,

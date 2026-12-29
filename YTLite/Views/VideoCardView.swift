@@ -38,6 +38,96 @@ struct MembersOnlyBadge: View {
     }
 }
 
+/// サムネイル右下バッジ（ライブ／配信予定／再生時間）。
+/// 大カード・横型カード・履歴プレビュー・チャンネル棚で
+/// 共通。寸法だけstyleで変え、文字は黒地に白で統一する
+/// （横型・履歴はライトモードで黒文字になっていた）
+struct ThumbnailBadge: View {
+    enum Style { case large, row, shelf }
+
+    let video: VideoItem
+    var style: Style = .large
+    /// 履歴・棚は従来通り再生時間だけ出す
+    var includeStatus = true
+
+    private var outerPadding: CGFloat {
+        switch style {
+        case .large: return 6
+        case .row: return 4
+        case .shelf: return 5
+        }
+    }
+    private var statusHorizontal: CGFloat {
+        style == .large ? 6 : 5
+    }
+    private var durationHorizontal: CGFloat {
+        style == .shelf ? 5 : 4
+    }
+    private var statusVertical: CGFloat {
+        style == .large ? 2 : 1
+    }
+    private var durationVertical: CGFloat {
+        style == .shelf ? 2 : 1
+    }
+
+    var body: some View {
+        if includeStatus, video.isLive {
+            label(L("ライブ"), bold: true,
+                  horizontal: statusHorizontal,
+                  vertical: statusVertical,
+                  background: .red)
+        } else if includeStatus, video.isUpcoming {
+            label(L("配信予定"), bold: true,
+                  horizontal: statusHorizontal,
+                  vertical: statusVertical,
+                  background: Color.black.opacity(0.8))
+        } else if let duration = video.durationText
+                    ?? Format.duration(video.durationSeconds) {
+            label(duration, bold: style == .shelf,
+                  horizontal: durationHorizontal,
+                  vertical: durationVertical,
+                  background: Color.black.opacity(
+                    style == .shelf ? 0.75 : 0.8))
+        }
+    }
+
+    private func label(_ text: String, bold: Bool,
+                       horizontal: CGFloat,
+                       vertical: CGFloat,
+                       background: Color) -> some View {
+        Text(verbatim: text)
+            .font(bold ? .caption2.bold()
+                       : .caption2.monospacedDigit())
+            .foregroundColor(.white)
+            .padding(.horizontal, horizontal)
+            .padding(.vertical, vertical)
+            .background(background)
+            .cornerRadius(4)
+            .padding(outerPadding)
+    }
+}
+
+extension VideoItem {
+    /// カードのメタ行（チャンネル名・再生回数・投稿時期。
+    /// 配信予定は開始時刻）。大カード・横型カード共通
+    var cardMetaLine: String {
+        var parts = [channelTitle]
+        if isUpcoming, let start = scheduledStartAt {
+            parts.append(Format.scheduledStartText(start))
+            return parts.joined(separator: "  ")
+        }
+        if let views = Format.viewCountDisplay(
+            text: viewCountText, value: viewCount) {
+            parts.append(views)
+        }
+        if let age = Format.normalizePublishedText(publishedText)
+            ?? Format.relativeTime(publishedAt) {
+            parts.append(age)
+        }
+        return parts.joined(separator: "  ")
+    }
+}
+
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
@@ -95,64 +185,7 @@ struct VideoCardView: View {
                 .presentationDragIndicator(.visible)
         }
         .task(id: video.id) {
-            if video.isLive {
-                LiveChannelStore.shared.markLive(
-                    video.channelID, video: video)
-            }
-            async let dearrowEntry = DeArrowStore.shared.entry(for: video.id)
-            // アバターもIDも揃っているカードは解決取得をしない
-            if avatarURL == nil || !ITParse.isValidChannelID(resolvedChannelID),
-               let channel = await AvatarStore.shared.resolveChannel(
-                   videoID: video.id, channelID: video.channelID) {
-                resolvedChannelID = channel.channelID
-                if avatarURL == nil { avatarURL = channel.avatarURL }
-            }
-            if await dearrowEntry != nil {
-                dearrowTitle = DeArrowStore.shared.title(for: video.id)
-                dearrowThumbnail = DeArrowStore.shared.thumbnailURL(for: video.id)
-            }
-        }
-    }
-
-    private var thumbnail: some View {
-        ZStack(alignment: .bottomTrailing) {
-            Rectangle()
-                .fill(YTColor.placeholder)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .overlay {
-                    CachedImage(url: dearrowThumbnail ?? video.thumbnailURL)
-                }
-                .clipped()
-                .background(ThumbnailFrameReporter(box: frameBox))
-
-            if video.isLive {
-                Text(verbatim: L("ライブ"))
-                    .font(.caption2.bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.red)
-                    .cornerRadius(4)
-                    .padding(6)
-            } else if video.isUpcoming {
-                Text(verbatim: L("配信予定"))
-                    .font(.caption2.bold())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.8))
-                    .cornerRadius(4)
-                    .padding(6)
-            } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
-                Text(duration)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Color.black.opacity(0.8))
-                    .cornerRadius(4)
-                    .padding(6)
-            }
+            ThumbnailBadge(video: video)
         }
         .overlay(alignment: .topLeading) {
             if video.isMembersOnly {
@@ -213,7 +246,7 @@ struct VideoCardView: View {
                             .foregroundColor(YTColor.primaryText)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-                        Text(metaLine)
+                        Text(video.cardMetaLine)
                             .font(.caption)
                             .foregroundColor(YTColor.secondaryText)
                             .lineLimit(2)
@@ -264,16 +297,6 @@ struct VideoCardView: View {
         }
     }
 
-    private var metaLine: String {
-        var parts = [video.channelTitle]
-        if video.isUpcoming, let start = video.scheduledStartAt {
-            parts.append(Format.scheduledStartText(start))
-            return parts.joined(separator: "  ")
-        }
-        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
-        return parts.joined(separator: "  ")
-    }
 }
 
 /// 一覧の横型カード（履歴・再生リスト等の小カード用。
@@ -306,34 +329,7 @@ struct VideoRowView: View {
                 .cornerRadius(8)
                 .background(ThumbnailFrameReporter(box: frameBox))
 
-                if video.isLive {
-                    Text(verbatim: L("ライブ"))
-                        .font(.caption2.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.red)
-                        .cornerRadius(4)
-                        .padding(4)
-                } else if video.isUpcoming {
-                    Text(verbatim: L("配信予定"))
-                        .font(.caption2.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.black.opacity(0.8))
-                        .cornerRadius(4)
-                        .padding(4)
-                } else if let duration = video.durationText ?? Format.duration(video.durationSeconds) {
-                    Text(duration)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(YTColor.primaryText)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(Color.black.opacity(0.8))
-                        .cornerRadius(4)
-                        .padding(4)
-                }
+                ThumbnailBadge(video: video, style: .row)
             }
             .overlay(alignment: .topLeading) {
                 if video.isMembersOnly {
@@ -357,7 +353,7 @@ struct VideoRowView: View {
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
-                Text(metaLine)
+                Text(video.cardMetaLine)
                     .font(.caption2)
                     .foregroundColor(YTColor.secondaryText)
                     .lineLimit(2)
@@ -380,16 +376,6 @@ struct VideoRowView: View {
         }
     }
 
-    private var metaLine: String {
-        var parts = [video.channelTitle]
-        if video.isUpcoming, let start = video.scheduledStartAt {
-            parts.append(Format.scheduledStartText(start))
-            return parts.joined(separator: "  ")
-        }
-        if let views = Format.viewCountDisplay(text: video.viewCountText, value: video.viewCount) { parts.append(views) }
-        if let age = Format.normalizePublishedText(video.publishedText) ?? Format.relativeTime(video.publishedAt) { parts.append(age) }
-        return parts.joined(separator: "  ")
-    }
 }
 
 

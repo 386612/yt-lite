@@ -311,33 +311,11 @@ struct SearchView: View {
     /// （wifi.slash＋見出し＋説明）。色だけテーマに合わせる
     private func offlineErrorView(
         showRetry: Bool) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "wifi.slash")
-                .font(.largeTitle)
-                .foregroundColor(YTColor.primaryText)
-            Text(verbatim: L(Settings.offlineModeEnabled
-                ? "オフラインモードです" : "オフラインです"))
-                .font(.subheadline.bold())
-                .foregroundColor(YTColor.primaryText)
-            Text(verbatim: L(Settings.offlineModeEnabled
-                ? "オフラインモードのため表示できません"
-                : "インターネット接続を確認してください"))
-                .font(.footnote)
-                .foregroundColor(YTColor.secondaryText)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            if showRetry {
-                Button(L("再試行")) {
-                    Task { await runSearch(query) }
-                }
-                .font(.subheadline.bold())
-                .foregroundColor(YTColor.background)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .background(YTColor.primaryText)
-                .cornerRadius(20)
-            }
-        }
+        OfflineNoticeView(
+            offlineMode: Settings.offlineModeEnabled,
+            onRetry: showRetry
+                ? { Task { await runSearch(query) } }
+                : nil)
     }
 
     private func suggestionRow(icon: String, text: String) -> some View {

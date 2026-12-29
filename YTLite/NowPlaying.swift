@@ -337,7 +337,7 @@ final class NowPlayingCenter {
             return
         }
         lastWidgetState = state
-        let saved = MusicWidgetStore.save(state)
+        _ = MusicWidgetStore.save(state)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -389,7 +389,7 @@ final class NowPlayingCenter {
         state.elapsed = state.estimatedElapsed(at: Date())
         state.updatedAt = Date()
         lastWidgetState = state
-        let saved = MusicWidgetStore.save(state)
+        _ = MusicWidgetStore.save(state)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -398,7 +398,7 @@ final class NowPlayingCenter {
         else { return }
         let state = MusicWidgetState(updatedAt: Date())
         lastWidgetState = state
-        let saved = MusicWidgetStore.save(state)
+        _ = MusicWidgetStore.save(state)
         WidgetCenter.shared.reloadAllTimelines()
     }
 

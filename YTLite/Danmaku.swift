@@ -971,7 +971,7 @@ final class DanmakuController: ObservableObject {
             // （失敗時は適応型、トークンも無ければ0件）
             source = .timedComments
         }
-        if loadedVideoID == videoID, loadedSource == source, source != .none {
+        if loadedVideoID == videoID, loadedSource == source {
             // 同じ取得元で取得済み／取得中。ただし停止後の
             // ライブ／リプレイはポーリングを再開する
             if source == .timedComments || pollTask != nil
@@ -990,24 +990,17 @@ final class DanmakuController: ObservableObject {
         resetSeen()
         nextLane = 0
 
-        switch source {
-        case .none:
-            // トークンがどれも無いと弾幕は無言で出ない
-            Diag.record(
-                Diag.liveChat,
-                "弾幕取得元なし（liveChat/timed/fallback"
-                    + "トークン全て無し）→ 表示なし")
-        case .liveChat:
+        if source == .liveChat {
             if let liveChatContinuation {
                 startLive(continuation: liveChatContinuation,
                           videoID: videoID, generation: gen)
             }
-        case .chatReplay:
+        } else if source == .chatReplay {
             if let liveChatContinuation {
                 startReplay(continuation: liveChatContinuation,
                             videoID: videoID, generation: gen)
             }
-        case .timedComments:
+        } else {
             // 適応型取得（人気順4ページ→少なければ最大
             // 10ページ＋新着順併用、ページごと逐次公開）。
             // 新着順トークンが手元に無い場合は、少なかった

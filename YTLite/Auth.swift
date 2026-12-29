@@ -2,8 +2,8 @@ import Foundation
 import CryptoKit
 
 /// 認証ヘッダーの組み立て。
-/// ログインはデバイスコード方式のOAuth Bearerのみ
-/// （Cookieログインは削除済み）。
+/// ログインはデバイスコード方式のOAuth Bearerと
+/// Cookieログイン（CookieAuth）の2方式。
 enum Auth {
 
     static let origin = "https://www.youtube.com"

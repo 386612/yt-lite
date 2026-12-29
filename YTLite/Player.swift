@@ -2,10 +2,8 @@ import SwiftUI
 import Darwin
 import Combine
 import AVFoundation
-import AVKit
 import UIKit
 import UniformTypeIdentifiers
-import WebKit
 
 /// 再生位置だけを持つ小さな購読単位。0.25秒ごとの位置更新で
 /// プレーヤー全体（PlayerView/MiniPlayerView）が

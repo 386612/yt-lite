@@ -94,22 +94,9 @@ struct RootView: View {
         return false
     }
 
-    /// Tab API（タブの表示／非表示切替）が使えるか。
-    /// 使える場合はYTLite 5タブとMusic 3タブを同じ
-    /// システムTabViewに持ち、Music表示中はボタンだけを
-    /// 切り替える。iOS 17では従来通りMusicを重ねて表示し、
-    /// ボタンは従来型タブバーで切り替える
-    private var modernTabs: Bool {
-        if #available(iOS 18.0, *) {
-            return true
-        }
-        return false
-    }
-
-    /// 自前タブバーを敷くか（既存／公式風、または
-    /// iOS 17でMusic表示中）
+    /// 自前タブバーを敷くか（既存／公式風）
     private var showCustomBar: Bool {
-        useCustomTabBar || (musicMode && !modernTabs)
+        useCustomTabBar
     }
 
     /// 通常Liquid Glassのシステムタブバーが実際に表示されるか
@@ -583,14 +570,13 @@ struct RootView: View {
         }
     }
 
-    /// iOS 18以降のタブ構成。YTLite 5タブとMusic 3タブを
+    /// タブ構成。YTLite 5タブとMusic 3タブを
     /// 同じシステムTabViewに持ち、Music表示中はYTLite側を
     /// 隠してボタンだけを切り替える。.hiddenはタブ中身の
     /// 状態を保ったまま表示だけを切り替えるため、タブの
     /// 追加・削除やTabViewの作り直しは起きず、画面
     /// （UIViewController）が複数のUITabへ結び付け直される
     /// こともない
-    @available(iOS 18.0, *)
     private var modernTabView: some View {
         TabView(selection: tabSelection) {
             Tab(value: 0) {
@@ -646,40 +632,12 @@ struct RootView: View {
         }
     }
 
-    /// iOS 17用のタブ構成（Musicは重ねて表示する）
-    private var legacyTabView: some View {
-        TabView(selection: tabSelection) {
-            homeTabContent
-                .tabItem { tabLabel(L("ホーム"), icon: "house") }
-                .tag(0)
-            shortsTabContent
-                .tabItem { tabLabel(L("ショート"), icon: "bolt.square") }
-                .tag(1)
-            createTabContent
-                .tabItem { tabLabel("", icon: "plus.circle") }
-                .tag(2)
-            subscriptionsTabContent
-                .tabItem { tabLabel(L("登録チャンネル"),
-                                 icon: "rectangle.stack") }
-                .tag(3)
-            myPageTabContent
-                .tabItem { myPageTabLabel }
-                .tag(4)
-        }
-    }
-
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             // Musicの背景は各タブと再生画面側が持つ。
             // TabViewの背面に1枚置く形は、TabView自体の
             // 不透明描画に隠れて真っ暗なままになった
-            Group {
-                if #available(iOS 18.0, *) {
-                    modernTabView
-                } else {
-                    legacyTabView
-                }
-            }
+            modernTabView
             .tint(musicMode ? Color.white : YTColor.primaryText)
             .onReceive(NotificationCenter.default.publisher(
                 for: .ytPlayerRateWarning)) { note in
@@ -736,11 +694,10 @@ struct RootView: View {
                     }
                         // 再生画面の展開中は自前タブバーも消す
                         // （再生画面の背景の上にバーだけ
-                        // 残らないように。iOS 17ではMusic全体が
-                        // 上に重なるため不要）
+                        // 残らないように）
                         .modifier(MusicPlayerExpansionFadeModifier(
                             nowPlaying: musicState.nowPlaying,
-                            enabled: modernTabs && musicMode
+                            enabled: musicMode
                                 && session.isMusicTrack
                                 && session.currentVideo != nil))
                         .background {
@@ -761,13 +718,12 @@ struct RootView: View {
             // 切替）。タブ中身はTabView側にあり、ここは
             // その上に重ねる分だけ。一度開いたら階層に残し、
             // 通常UIへ戻ってもキュー再生を続ける。
-            // 動画ページ（zIndex 10）より下、タブより上に置く。
-            // iOS 17ではタブ中身もここに重ねる
+            // 動画ページ（zIndex 10）より下、タブより上に置く
             if musicOpened {
                 MusicView(isPresented: $musicMode,
                           player: session.player,
                           state: musicState,
-                          part: modernTabs ? .chrome : .all)
+                          part: .chrome)
                     .environmentObject(session)
                     .opacity(musicMode ? 1 : 0)
                     .allowsHitTesting(musicMode)

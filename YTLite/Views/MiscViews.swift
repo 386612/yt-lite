@@ -2599,17 +2599,9 @@ struct MyPageView: View {
                                         }
                                     }
                                     .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    if let duration = video.durationText
-                                        ?? Format.duration(video.durationSeconds) {
-                                        Text(duration)
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundColor(YTColor.primaryText)
-                                            .padding(.horizontal, 4)
-                                            .padding(.vertical, 1)
-                                            .background(Color.black.opacity(0.8))
-                                            .cornerRadius(4)
-                                            .padding(4)
-                                    }
+                                    ThumbnailBadge(
+                                        video: video, style: .row,
+                                        includeStatus: false)
                                 }
                                 Text(video.title)
                                     .font(.caption)
@@ -2982,6 +2974,7 @@ private struct WidgetLayoutEditor: View {
     @State private var dragTranslation = CGSize.zero
     @State private var previewState = MusicWidgetStore.load()
     @State private var previewArtwork: UIImage?
+    @State private var repeatTask: Task<Void, Never>?
 
     private var aspect: CGFloat {
         switch sizeKey {
@@ -3142,23 +3135,25 @@ private struct WidgetLayoutEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        Group {
             HStack(spacing: 0) {
                 ForEach([("small", L("小")),
                          ("medium", L("中")),
                          ("large", L("大"))],
                         id: \.0) { key, label in
-                    Text(verbatim: label)
-                        .foregroundColor(YTColor.blue)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                        .background(sizeKey == key
-                            ? YTColor.surfaceDim
-                            : Color.clear)
-                        .clipShape(RoundedRectangle(
-                            cornerRadius: 8))
-                        .contentShape(Rectangle())
-                        .onTapGesture { sizeKey = key }
+                    Button {
+                        sizeKey = key
+                    } label: {
+                        Text(verbatim: label)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(sizeKey == key
+                                ? YTColor.surfaceDim
+                                : Color.clear)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 8))
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
             .padding(2)
@@ -3307,6 +3302,24 @@ private struct WidgetLayoutEditor: View {
                 .frame(width: 36, height: 28)
         }
         .buttonStyle(.borderless)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    guard repeatTask == nil else { return }
+                    repeatTask = Task { @MainActor in
+                        try? await Task.sleep(
+                            nanoseconds: 400_000_000)
+                        while !Task.isCancelled {
+                            action()
+                            try? await Task.sleep(
+                                nanoseconds: 100_000_000)
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    repeatTask?.cancel()
+                    repeatTask = nil
+                })
         .background(YTColor.surfaceDim)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .onLongPressGesture(minimumDuration: 0.4) {
@@ -3561,13 +3574,11 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    @AppStorage(Settings.skipAnimationKey) private var skipAnimation = true
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.tapDelayKey) private var tapDelay = false
     @AppStorage(Settings.miniTransitionAnimationKey)
     private var miniTransitionAnimation = true
     @AppStorage(Settings.skipDelayKey) private var skipDelay = 0.65
-    @AppStorage(Settings.skipEdgeFadeKey) private var skipEdgeFade = 8.0
     @AppStorage(Settings.skipSpacingKey) private var skipSpacing = 9.0
     @AppStorage(Settings.skipMoveDelayKey) private var skipMoveDelay = 0.0
     @AppStorage(Settings.skipMoveSpeedKey) private var skipMoveSpeed = 1.0
@@ -3594,8 +3605,6 @@ struct SettingsSheetView: View {
     private var modeSwitchAnimation = "fade"
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
-    @AppStorage(Settings.musicArtworkAnimationKey)
-    private var musicArtworkAnimation = true
     @AppStorage(Settings.musicArtworkMatchAspectKey)
     private var musicArtworkMatchAspect = false
     @AppStorage(Settings.musicAmbientBackgroundKey)

@@ -259,10 +259,6 @@ struct InnerTubeData {
         let json = try await post("browse", body: body, authenticated: authenticated,
                                   forceRefresh: forceRefresh,
                                   cacheScope: cacheScope)
-        if browseID == "FEsubscriptions", continuation == nil {
-            Self.recordLiveBadgeDiag(
-                source: "FEsubscriptions", json: json)
-        }
         if browseID == "FEhistory" {
             Self.recordHistorySections(json: json)
         }
@@ -1030,48 +1026,6 @@ struct InnerTubeData {
         diagLastAt = [:]
         liveChatFailureActive = false
         liveChatReplayFailureActive = false
-    }
-
-    /// 一括ライブバッジ調査用。FEchannels／FEsubscriptions／
-    /// guide応答の中にライブ中バッジ相当が含まれるか数える。
-    /// 追加通信なし、既に取った応答だけを見る。専用項目に
-    /// 分けて他の取得行に押し出されないようにする
-    static func recordLiveBadgeDiag(source: String,
-                                    json: [String: Any],
-                                    extra: String = "") {
-        var counts: [String: Int] = [:]
-        var nodes = 0
-        func walk(_ value: Any, depth: Int) {
-            guard depth < 40, nodes < 200_000 else { return }
-            nodes += 1
-            if let dict = value as? [String: Any] {
-                for (key, child) in dict {
-                    if key.lowercased().contains("badge") {
-                        counts[key, default: 0] += 1
-                    }
-                    if let text = child as? String,
-                       text.contains("LIVE_NOW")
-                        || text.contains("BADGE_STYLE_TYPE_NEW") {
-                        counts[text, default: 0] += 1
-                    }
-                    walk(child, depth: depth + 1)
-                }
-            } else if let array = value as? [Any] {
-                for child in array {
-                    walk(child, depth: depth + 1)
-                }
-            }
-        }
-        walk(json, depth: 0)
-        let detail = counts.keys.sorted()
-            .map { "\($0)=\(counts[$0] ?? 0)" }
-            .joined(separator: " ")
-        recordDiagLine(
-            key: Diag.liveBadge,
-            label: "liveBadge:\(source)",
-            line: "liveBadge:\(source): "
-                + (detail.isEmpty ? "バッジ系キーなし" : detail)
-                + (extra.isEmpty ? "" : " " + extra))
     }
 
     /// 書き込み系エンドポイントか（Diag.write へ分ける）
@@ -2146,20 +2100,6 @@ enum ITParse {
         return found
     }
 
-    /// 応答全体を走査し、emojiIdと画像を両方持つ辞書
-    /// （customEmojis一覧の項目・画像付き絵文字run等）を
-    /// 対応表へ登録する。拾えた件数を返す
-    @discardableResult
-    static func registerEmojiImages(in json: Any?) -> Int {
-        var found = 0
-        walk(json) { d in
-            if registerEmojiImageIfPresent(in: d) {
-                found += 1
-            }
-        }
-        return found
-    }
-
     /// 辞書1件がemojiId＋画像を持てば対応表へ登録する。
     /// watchPageの統合走査からも使う
     @discardableResult
@@ -2896,7 +2836,6 @@ enum ITParse {
         return (membersOnly, upcoming, scheduled)
     }
 
-
     /// コラボ動画かどうか（avatarStack形状の有無）。
     /// 通常カードでは余分な走査をしないための入口判定
     static func hasAvatarStack(in node: Any?) -> Bool {
@@ -3093,7 +3032,6 @@ enum ITParse {
                 ?? string(findValue(in: r["menu"], key: "setVideoId"))
         )
     }
-
 
     /// TVHTML5 文脈の tileRenderer（登録チャンネル/履歴等）
     private static func parseTile(_ r: JDict) -> VideoItem? {
@@ -3377,19 +3315,8 @@ enum ITParse {
             for key in keys where found[key] == nil {
                 if let value = d[key] { found[key] = value }
             }
-            // コメント並び替えメニューの項目
-            // （commentSortTokensと同じ集め方）
-            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
-                for entry in array(menu["subMenuItems"]) {
-                    if let item = dict(entry) {
-                        sortItems.append(
-                            dict(item["sortFilterSubMenuItemRenderer"])
-                                ?? item)
-                    }
-                }
-            }
+            collectSortItems(from: d, into: &sortItems)
             if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
-                sortItems.append(item)
                 // 「時刻に合わせて」のトークン（先勝ち）
                 if timedToken == nil {
                     let title = text(item["title"]) ?? ""
@@ -3723,18 +3650,7 @@ enum ITParse {
                let value = d["commentsHeaderRenderer"] {
                 header = value
             }
-            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
-                for entry in array(menu["subMenuItems"]) {
-                    if let item = dict(entry) {
-                        sortItems.append(
-                            dict(item["sortFilterSubMenuItemRenderer"])
-                                ?? item)
-                    }
-                }
-            }
-            if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
-                sortItems.append(item)
-            }
+            collectSortItems(from: d, into: &sortItems)
         }
         return (continuation ?? fallback,
                 commentCount(header: header),
@@ -3784,14 +3700,6 @@ enum ITParse {
                 continuation: audioContinuation)
         }
         return (commentCount, likeTitle, audio)
-    }
-
-    static func shortsCommentCount(in json: JDict) -> Int64? {
-        shortsMeta(in: json).commentCount
-    }
-
-    static func shortsLikeCountText(in json: JDict) -> String? {
-        shortsMeta(in: json).likeCountText
     }
 
     static func shortsAudioInfo(in json: JDict) -> ShortsAudioInfo? {
@@ -3875,30 +3783,36 @@ enum ITParse {
         return (toggled == true) ? 1 : 0
     }
 
+    /// 並び替えメニュー項目の収集（watchPage／
+    /// commentsPageMeta／commentSortTokens共通）。
+    /// 実形状はsortFilterSubMenuRenderer.subMenuItemsの
+    /// 直接の辞書。旧来想定の
+    /// sortFilterSubMenuItemRenderer包みも受ける
+    private static func collectSortItems(
+        from d: JDict, into items: inout [JDict]) {
+        if let menu = dict(d["sortFilterSubMenuRenderer"]) {
+            for entry in array(menu["subMenuItems"]) {
+                if let item = dict(entry) {
+                    items.append(
+                        dict(item["sortFilterSubMenuItemRenderer"])
+                            ?? item)
+                }
+            }
+        }
+        if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
+            items.append(item)
+        }
+    }
+
     /// コメント並び替えメニューから人気順／新しい順のトークンを拾う。
     /// ライブチャットの表示モードメニュー（トップチャット等）と
     /// 混ざらないよう、チャット系タイトルは除外する。
     /// 初期順は人気順（WEB応答でselected。VM実測2026-12-24）
     static func commentSortTokens(in json: JDict)
         -> CommentSortTokens? {
-        // 実形状はsortFilterSubMenuRenderer.subMenuItemsの
-        // 直接の辞書（title/serviceEndpoint）。旧来想定の
-        // sortFilterSubMenuItemRenderer包みも受ける
-        // （VM実測2026-12-24: 包み形式では0件だった）
         var items: [JDict] = []
         walk(json) { d in
-            if let menu = dict(d["sortFilterSubMenuRenderer"]) {
-                for entry in array(menu["subMenuItems"]) {
-                    if let item = dict(entry) {
-                        items.append(
-                            dict(item["sortFilterSubMenuItemRenderer"])
-                                ?? item)
-                    }
-                }
-            }
-            if let item = dict(d["sortFilterSubMenuItemRenderer"]) {
-                items.append(item)
-            }
+            collectSortItems(from: d, into: &items)
         }
         return commentSortTokens(items: items)
     }
@@ -4099,7 +4013,6 @@ enum ITParse {
         }
         return nil
     }
-
 
     /// コメント時刻文字列から編集済み判定を取り出す。
     /// 応答では「3日前（編集済み）」のように時刻末尾へ
@@ -5702,7 +5615,6 @@ extension InnerTubeData {
                 source: sourceName, label: label, itemCount: 0,
                 json: nil))
         }
-        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let items = ITParse.playlists(
             in: json, includeGuideEntries: true)
         return (items,
@@ -6084,25 +5996,19 @@ extension InnerTubeData {
         return options.isEmpty ? nil : options
     }
 
-    /// Cookieログイン時の赤バッジ取得（第1段階）。
+    /// Cookieログイン時の赤バッジ取得。
     /// WEB guideを1回取り、ライブバッジ付きチャンネルIDを返す。
-    /// 取得失敗・バッジ形状不明ならnil（呼び出し側は全確認へ戻る）。
-    /// バッジの正確な形状は実機未確認のため診断に件数を残す
+    /// 取得失敗ならnil（呼び出し側は全確認へ戻る）
     func cookieGuideLiveIDs() async -> Set<String>? {
         guard CookieAuth.isLoggedIn else { return nil }
         guard let json = try? await post(
             "guide", body: [:], cacheTTL: 0,
             diagName: "guide-cookie",
             cookieAuthenticated: true) else {
-            Self.recordDiagLine(
-                key: Diag.liveBadge,
-                label: "liveBadge:guide-cookie",
-                line: "liveBadge:guide-cookie: 取得失敗")
             return nil
         }
         var liveIDs = Set<String>()
         var entries = 0
-        var badgeEntries = 0
         ITParse.walk(json) { dict in
             guard let entry = ITParse.dict(
                 dict["guideEntryRenderer"]) else { return }
@@ -6113,12 +6019,8 @@ extension InnerTubeData {
                         "browseEndpoint"])?["browseId"])
             // バッジ配下にLIVE系の文字列があるか探す
             var hasLiveBadge = false
-            var hasBadge = false
             ITParse.walk(entry) { inner in
-                for (key, value) in inner {
-                    if key.lowercased().contains("badge") {
-                        hasBadge = true
-                    }
+                for (_, value) in inner {
                     if let text = value as? String,
                        text.contains("LIVE")
                         || text == "ライブ" {
@@ -6126,18 +6028,11 @@ extension InnerTubeData {
                     }
                 }
             }
-            if hasBadge { badgeEntries += 1 }
             if hasLiveBadge, let browseID,
                ITParse.isValidChannelID(browseID) {
                 liveIDs.insert(browseID)
             }
         }
-        Self.recordDiagLine(
-            key: Diag.liveBadge,
-            label: "liveBadge:guide-cookie",
-            line: "liveBadge:guide-cookie: guide項目=\(entries)"
-                + " バッジ付き=\(badgeEntries)"
-                + " ライブ=\(liveIDs.count)")
         // 項目自体が取れていなければ認証切れ等として
         // 全確認へ戻す。項目がありライブ0件は正常結果
         return entries > 0 ? liveIDs : nil
@@ -6171,10 +6066,6 @@ extension InnerTubeData {
                 forceRefresh: forceRefresh,
                 cacheScope: "subscriptions")
             pages += 1
-            if pages == 1 {
-                Self.recordLiveBadgeDiag(
-                    source: "FEchannels", json: json)
-            }
             var added = 0
             for channel in ITParse.channels(
                 in: json, requireTitle: !includeTitleless)
@@ -6677,7 +6568,6 @@ extension InnerTubeData {
             debug.append(L("guide: 取得失敗"))
             return nil
         }
-        Self.recordLiveBadgeDiag(source: "guide", json: json)
         let info = ITParse.account(in: json)
         let guideKeys = (info?.name.isEmpty != false
                          || info?.avatarURL == nil)
@@ -7636,7 +7526,6 @@ extension ITParse {
         )
     }
 }
-
 
 /// InnerTube読み取り応答の短時間メモリキャッシュ＋同時重複リクエスト合流。
 /// 応答は展開後1MB級でオブジェクト化すると数MB級になり得るため

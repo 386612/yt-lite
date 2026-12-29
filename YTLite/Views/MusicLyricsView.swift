@@ -777,15 +777,13 @@ private enum LyricRow: Identifiable {
     }
 }
 
-/// 間奏の弾むドット（Apple Music風）。前後の歌詞と
-/// 重ならないよう間奏の前後1秒は静止し、残りの
-/// 時間で1個目→2個目→3個目と順に、弾みながら
-/// 濃くなる（8秒の間奏なら1個あたり2秒）。
-/// 間奏中かつ再生中だけ30fpsで描き直し、それ以外は
-/// 静止表示にする。LazyVStack内なので画面外の行は
-/// 生成されない。再生位置はカラオケ行と同じく
-/// 0.25秒ごとのclock更新をアンカーに補間する
-private struct InterludeDotsView: View {
+/// 間奏表示の共通基盤（ドット／バー）。間奏中かつ
+/// 再生中だけ30fpsで描き直し、それ以外は静止表示。
+/// LazyVStack内なので画面外の行は生成されない。
+/// 再生位置はカラオケ行と同じく0.25秒ごとのclock
+/// 更新をアンカーに補間する。contentへ進行率0〜1と
+/// アクティブ可否を渡す
+private struct InterludeProgressView<Content: View>: View {
     /// 非アクティブな間奏までclockで再描画しないよう
     /// 購読せずonReceiveで受ける（アクティブ時だけ書く）
     let player: PlayerController
@@ -794,16 +792,19 @@ private struct InterludeDotsView: View {
     /// 間奏の開始・終了（メディア時刻）
     let start: Double
     let end: Double
+    let content: (Double, Bool) -> Content
 
     @State private var anchor = InterpolatedAnchor()
 
     init(player: PlayerController, active: Bool,
-         start: Double, end: Double) {
+         start: Double, end: Double,
+         @ViewBuilder content: @escaping (Double, Bool) -> Content) {
         self.player = player
         _isPlaying = State(initialValue: player.isPlaying)
         self.active = active
         self.start = start
         self.end = end
+        self.content = content
     }
 
     private var playing: Bool { isPlaying }
@@ -813,20 +814,10 @@ private struct InterludeDotsView: View {
             .animation(minimumInterval: 1.0 / 30.0,
                        paused: !(active && playing))
         ) { context in
-            let progress = gapProgress(
-                at: interpolatedTime(at: context.date))
-            HStack(spacing: 10) {
-                ForEach(0..<3, id: \.self) { index in
-                    Circle()
-                        .fill(Color.white.opacity(
-                            dotOpacity(index: index,
-                                       progress: progress)))
-                        .frame(width: 11, height: 11)
-                        .offset(y: bounce(
-                            index: index, progress: progress))
-                }
-            }
-            .frame(height: 30)
+            content(
+                gapProgress(
+                    at: interpolatedTime(at: context.date)),
+                active)
         }
         .onChange(of: active) { _, nowActive in
             // アクティブになった時点でアンカーを合わせ直す
@@ -865,8 +856,7 @@ private struct InterludeDotsView: View {
     }
 
     /// 間奏の進行率0〜1。間奏中でなければ0。
-    /// 前後1秒は余白として進行させず（ドット静止・
-    /// 濃さもそのまま）、残りを3等分して進める。
+    /// 前後1秒は余白として進行させず、残りを進める。
     /// 余白を引くと残らないほど短い場合は、凍結して
     /// 見えないよう余白を比例的に縮める
     private func gapProgress(at now: Double) -> Double {
@@ -877,6 +867,38 @@ private struct InterludeDotsView: View {
         return min(max((now - start - padding)
                        / activeSpan, 0), 1)
     }
+}
+
+/// 間奏の弾むドット（Apple Music風）。前後の歌詞と
+/// 重ならないよう間奏の前後1秒は静止し、残りの
+/// 時間で1個目→2個目→3個目と順に、弾みながら
+/// 濃くなる（8秒の間奏なら1個あたり2秒）
+private struct InterludeDotsView: View {
+    let player: PlayerController
+    let active: Bool
+    let start: Double
+    let end: Double
+
+    var body: some View {
+        InterludeProgressView(
+            player: player, active: active,
+            start: start, end: end
+        ) { progress, active in
+            HStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { index in
+                    Circle()
+                        .fill(Color.white.opacity(
+                            dotOpacity(index: index,
+                                       progress: progress)))
+                        .frame(width: 11, height: 11)
+                        .offset(y: bounce(
+                            index: index, progress: progress,
+                            active: active))
+                }
+            }
+            .frame(height: 30)
+        }
+    }
 
     /// 進行率を3等分し、ドットごとに順に濃くする
     private func dotOpacity(index: Int,
@@ -886,13 +908,11 @@ private struct InterludeDotsView: View {
     }
 
     /// 濃くなるのと同じ進行で順に弾む。進行率を
-    /// 3等分し、自分の区間（8秒の間奏なら前後の
-    /// 余白を引いて2秒）の間だけ1回弾んで、
-    /// 区間の終わりで着地する。
-    /// 前後のドットは静止する。一時停止中は進行率が
-    /// 止まるので、弾みもその位置で止まる
-    private func bounce(index: Int,
-                        progress: Double) -> Double {
+    /// 3等分し、自分の区間の間だけ1回弾んで、
+    /// 区間の終わりで着地する。前後のドットは静止。
+    /// 一時停止中は進行率が止まるので弾みも止まる
+    private func bounce(index: Int, progress: Double,
+                        active: Bool) -> Double {
         guard active else { return 0 }
         let local = progress * 3 - Double(index)
         guard local > 0, local < 1 else { return 0 }
@@ -901,37 +921,18 @@ private struct InterludeDotsView: View {
 }
 
 /// 間奏の進捗バー。ドットと同じ区間・余白で、
-/// 横バーの白い部分が間奏の進行で伸びる。
-/// 間奏中かつ再生中だけ30fpsで描き直す
+/// 横バーの白い部分が間奏の進行で伸びる
 private struct InterludeBarView: View {
-    /// 非アクティブな間奏までclockで再描画しないよう
-    /// 購読せずonReceiveで受ける（アクティブ時だけ書く）
     let player: PlayerController
-    @State private var isPlaying: Bool
     let active: Bool
     let start: Double
     let end: Double
 
-    @State private var anchor = InterpolatedAnchor()
-
-    init(player: PlayerController, active: Bool,
-         start: Double, end: Double) {
-        self.player = player
-        _isPlaying = State(initialValue: player.isPlaying)
-        self.active = active
-        self.start = start
-        self.end = end
-    }
-
-    private var playing: Bool { isPlaying }
-
     var body: some View {
-        TimelineView(
-            .animation(minimumInterval: 1.0 / 30.0,
-                       paused: !(active && playing))
-        ) { context in
-            let progress = gapProgress(
-                at: interpolatedTime(at: context.date))
+        InterludeProgressView(
+            player: player, active: active,
+            start: start, end: end
+        ) { progress, _ in
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
@@ -945,49 +946,5 @@ private struct InterludeBarView: View {
             .frame(height: 4)
             .padding(.vertical, 13)
         }
-        .onChange(of: active) { _, nowActive in
-            // アクティブになった時点でアンカーを合わせ直す
-            // （非アクティブの間はclock更新を受けていない）
-            guard nowActive else { return }
-            anchor.reset(media: player.currentTime,
-                         rate: Double(player.effectiveRate))
-        }
-        .onReceive(player.clock.$currentTime) { newValue in
-            guard active else { return }
-            anchor.follow(clockTime: newValue,
-                          playing: playing,
-                          rate: Double(player.effectiveRate))
-        }
-        .onReceive(player.$effectiveRate) { newRate in
-            // 再生速度の変更に間奏の進みも追従させる
-            guard active else { return }
-            anchor.reset(media: interpolatedTime(at: Date()),
-                         rate: Double(newRate))
-        }
-        .onReceive(player.$isPlaying) { playing in
-            if isPlaying != playing { isPlaying = playing }
-            guard active else { return }
-            anchor.reset(media: player.currentTime,
-                         rate: Double(player.effectiveRate))
-        }
-        .onAppear {
-            anchor.reset(media: player.currentTime,
-                         rate: Double(player.effectiveRate))
-        }
-    }
-
-    private func interpolatedTime(at date: Date) -> Double {
-        anchor.time(at: date, playing: playing,
-                    fallback: player.currentTime)
-    }
-
-    /// ドットと同じ進行率（前後1秒は余白）
-    private func gapProgress(at now: Double) -> Double {
-        guard active else { return 0 }
-        let span = max(end - start, 0.1)
-        let padding = min(1, span / 4)
-        let activeSpan = span - padding * 2
-        return min(max((now - start - padding)
-                       / activeSpan, 0), 1)
     }
 }

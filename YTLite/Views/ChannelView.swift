@@ -510,17 +510,8 @@ struct ChannelView: View {
             ZStack(alignment: .bottomTrailing) {
                 Rectangle().fill(YTColor.placeholder)
                 CachedImage(url: video.thumbnailURL, maxPixelSize: 640)
-                if let duration = video.durationText
-                    ?? Format.duration(video.durationSeconds) {
-                    Text(duration)
-                        .font(.caption2.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.black.opacity(0.75))
-                        .cornerRadius(4)
-                        .padding(5)
-                }
+                ThumbnailBadge(video: video, style: .shelf,
+                               includeStatus: false)
             }
             .frame(width: 240, height: 135)
             .overlay(alignment: .topLeading) {
