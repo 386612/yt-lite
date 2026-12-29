@@ -3086,6 +3086,17 @@ private struct WidgetLayoutEditor: View {
         return row * MusicWidgetConfig.gridColumns + column
     }
 
+    private var actualSize: CGSize {
+        switch sizeKey {
+        case "small": return CGSize(width: 158, height: 158)
+        case "large": return CGSize(width: 338, height: 354)
+        default: return CGSize(width: 338, height: 158)
+        }
+    }
+    private func scale(_ size: CGSize) -> CGFloat {
+        size.width / actualSize.width
+    }
+
     private func textWidth(width: CGFloat) -> CGFloat {
         switch sizeKey {
         case "small": return width * 0.78
@@ -3098,24 +3109,25 @@ private struct WidgetLayoutEditor: View {
     /// 枠中心への配置ではみ出しを抑えるために使う
     private func partSize(_ part: MusicWidgetPart,
                           size: CGSize) -> CGSize {
+        let k = scale(size)
         switch part {
         case .artwork:
-            return CGSize(width: artworkSize,
-                          height: artworkSize)
+            return CGSize(width: artworkSize * k,
+                          height: artworkSize * k)
         case .title:
             return CGSize(
                 width: textWidth(width: size.width),
-                height: titleSize * 2.6)
+                height: titleSize * 2.6 * k)
         case .artist:
             return CGSize(
                 width: textWidth(width: size.width),
-                height: artistSize * 1.5)
+                height: artistSize * 1.5 * k)
         case .previous, .playPause, .next:
-            return CGSize(width: controlSize,
-                          height: controlSize)
+            return CGSize(width: controlSize * k,
+                          height: controlSize * k)
         case .progress:
             return CGSize(width: max(0, size.width - 16),
-                          height: 24)
+                          height: 24 * k)
         }
     }
 
@@ -3141,7 +3153,8 @@ private struct WidgetLayoutEditor: View {
             y = size.height / 2
         }
         let off = config.offset(part: part, sizeKey: sizeKey)
-        return CGPoint(x: x + off.x, y: y + off.y)
+        let k = scale(size)
+        return CGPoint(x: x + off.x * k, y: y + off.y * k)
     }
 
     var body: some View {
@@ -3152,7 +3165,7 @@ private struct WidgetLayoutEditor: View {
                          ("large", L("大"))],
                         id: \.0) { key, label in
                     Button(label) { sizeKey = key }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                         .background(sizeKey == key
@@ -3221,9 +3234,14 @@ private struct WidgetLayoutEditor: View {
                     // 既定配置へ戻らない
                     updated.placements.removeValue(
                         forKey: "\(sizeKey).controls")
+                    for part in MusicWidgetPart.allCases {
+                        updated.offsets.removeValue(
+                            forKey: "\(sizeKey).\(part.rawValue)")
+                    }
                     config = updated
                 }
                 .font(.caption)
+                .buttonStyle(.borderless)
             }
             offsetControls
         }
@@ -3243,13 +3261,10 @@ private struct WidgetLayoutEditor: View {
     }
 
     private var offsetControls: some View {
-        let off = config.offset(part: selected, sizeKey: sizeKey)
         return VStack(spacing: 6) {
             HStack {
-                Text(verbatim: selected.rawValue)
+                Text(verbatim: partName(selected))
                 Spacer()
-                Text(verbatim: "X \(Int(off.x)) Y \(Int(off.y))")
-                    .monospacedDigit()
             }
             .font(.caption)
             HStack(spacing: 12) {
@@ -3263,18 +3278,31 @@ private struct WidgetLayoutEditor: View {
                         forKey: "\(sizeKey).\(selected.rawValue)")
                     config = updated
                 }
+                .buttonStyle(.borderless)
             }
             HStack {
-                Text(verbatim: "X")
+                Text(verbatim: "横")
                 TextField("0", value: offsetBinding(isX: true),
                           format: .number)
                     .keyboardType(.numbersAndPunctuation)
-                Text(verbatim: "Y")
+                Text(verbatim: "縦")
                 TextField("0", value: offsetBinding(isX: false),
                           format: .number)
                     .keyboardType(.numbersAndPunctuation)
             }
             .font(.caption)
+        }
+    }
+
+    private func partName(_ part: MusicWidgetPart) -> String {
+        switch part {
+        case .artwork: return L("アートワーク")
+        case .title: return L("曲名")
+        case .artist: return L("アーティスト")
+        case .previous: return L("前の曲")
+        case .playPause: return L("再生")
+        case .next: return L("次の曲")
+        case .progress: return L("進捗バー")
         }
     }
 
@@ -3311,7 +3339,7 @@ private struct WidgetLayoutEditor: View {
             Image(systemName: icon)
                 .frame(width: 36, height: 28)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
         .background(YTColor.surfaceDim)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .onLongPressGesture(minimumDuration: 0.4) {
@@ -3417,10 +3445,14 @@ private struct WidgetLayoutEditor: View {
         let center = anchor(part: part, size: size)
         let isDragging = dragging == part
         let visible = isVisible(part)
-        return partContent(part, width: size.width)
+        return partContent(part, size: size)
             .opacity(visible ? 1 : 0.35)
             .overlay {
-                if !visible || isDragging {
+                if selected == part {
+                    RoundedRectangle(
+                        cornerRadius: 8, style: .continuous)
+                        .stroke(Color.yellow, lineWidth: 2)
+                } else if !visible || isDragging {
                     RoundedRectangle(
                         cornerRadius: 8, style: .continuous)
                         .stroke(
@@ -3459,8 +3491,10 @@ private struct WidgetLayoutEditor: View {
                             part: part, sizeKey: sizeKey)
                         updated.offsets[
                             "\(sizeKey).\(part.rawValue)"] = [
-                            off.x + value.translation.width,
-                            off.y + value.translation.height]
+                            off.x + value.translation.width
+                                / scale(size),
+                            off.y + value.translation.height
+                                / scale(size)]
                         config = updated
                         dragging = nil
                         dragTranslation = .zero
@@ -3469,36 +3503,38 @@ private struct WidgetLayoutEditor: View {
 
     @ViewBuilder
     private func partContent(_ part: MusicWidgetPart,
-                             width: CGFloat) -> some View {
+                             size: CGSize) -> some View {
+        let width = size.width
+        let k = scale(size)
         switch part {
         case .artwork:
             if let previewArtwork {
                 Image(uiImage: previewArtwork)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: artworkSize,
-                           height: artworkSize)
+                    .frame(width: artworkSize * k,
+                           height: artworkSize * k)
                     .clipShape(RoundedRectangle(
-                        cornerRadius: artworkCorner,
+                        cornerRadius: artworkCorner * k,
                         style: .continuous))
             } else {
                 RoundedRectangle(
-                    cornerRadius: artworkCorner,
+                    cornerRadius: artworkCorner * k,
                     style: .continuous)
                     .fill(Color.white.opacity(0.22))
-                    .frame(width: artworkSize,
-                           height: artworkSize)
+                    .frame(width: artworkSize * k,
+                           height: artworkSize * k)
                     .overlay {
                         Image(systemName: "music.note")
                             .font(.system(
-                                size: artworkSize * 0.4))
+                                size: artworkSize * 0.4 * k))
                     }
             }
         case .title:
             Text(verbatim: previewState?.hasTrack == true
                  ? previewState?.title ?? ""
                  : L("曲名"))
-                .font(.system(size: titleSize,
+                .font(.system(size: titleSize * k,
                               weight: .bold))
                 .lineLimit(2)
                 .frame(width: textWidth(width: width),
@@ -3507,26 +3543,26 @@ private struct WidgetLayoutEditor: View {
             Text(verbatim: previewState?.hasTrack == true
                  ? previewState?.artist ?? ""
                  : L("アーティスト"))
-                .font(.system(size: artistSize))
+                .font(.system(size: artistSize * k))
                 .opacity(0.75)
                 .lineLimit(1)
                 .frame(width: textWidth(width: width),
                        alignment: .leading)
         case .previous:
             controlIcon("backward.fill",
-                        size: controlSize * 0.8)
+                        size: controlSize * 0.8 * k)
         case .playPause:
             controlIcon(
                 previewState?.isPlaying == true
                     ? "pause.fill" : "play.fill",
-                size: controlSize)
+                size: controlSize * k)
         case .next:
             controlIcon("forward.fill",
-                        size: controlSize * 0.8)
+                        size: controlSize * 0.8 * k)
         case .progress:
             previewProgress
-                .frame(width: max(0, width - 16),
-                       height: 24)
+                .frame(width: max(0, width - 16 * k),
+                       height: 24 * k)
         }
     }
 

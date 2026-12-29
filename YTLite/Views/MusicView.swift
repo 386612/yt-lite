@@ -6507,13 +6507,9 @@ private struct MusicViewContent: View {
     /// 曲も対象。再生中の曲は解決済み候補を再利用する
     private func cacheManually(_ item: MusicItem) {
         guard let video = item.asVideoItem else {
-            musicCache.recordCacheReserveDiagnostic(
-                "manual=no-video-item stage=menu")
             return
         }
         guard Settings.musicCacheEnabled else {
-            musicCache.recordCacheReserveDiagnostic(
-                "manual=cache-off stage=menu")
             showToast(L("キャッシュがオフです（設定→ダウンロード）"))
             return
         }
@@ -7136,14 +7132,9 @@ private struct MusicViewContent: View {
         let sourceBrowseID = currentQueueSourceBrowseID
         guard let candidate = player.currentStreamCandidate
         else {
-            musicCache.recordCacheReserveDiagnostic(
-                "reason=no-candidate stage=schedule")
             return
         }
         guard candidate.audioOnlyFormat else {
-            musicCache.recordCacheReserveDiagnostic(
-                "reason=not-audio-format stage=schedule kind="
-                    + "\(String(describing: candidate.streamKind))")
             return
         }
         if let skipReason = musicCache.autoCacheSkipReason(
@@ -7156,9 +7147,6 @@ private struct MusicViewContent: View {
             } else {
                 sourceKind = "none"
             }
-            musicCache.recordCacheReserveDiagnostic(
-                "reason=\(skipReason) stage=schedule"
-                    + " source=\(sourceKind)")
             return
         }
         cacheScheduleTask?.cancel()
@@ -7171,9 +7159,6 @@ private struct MusicViewContent: View {
                   player.currentVideoID == track.id,
                   currentQueueSourceBrowseID == sourceBrowseID
             else {
-                musicCache.recordCacheReserveDiagnostic(
-                    "reason=track-or-source-changed"
-                        + " stage=schedule-wait")
                 return
             }
             musicCache.cacheIfEligible(

@@ -975,25 +975,71 @@ private struct AnimatedUIImageView: UIViewRepresentable {
     let image: UIImage
     let animating: Bool
 
+    final class Coordinator {
+        var timer: Timer?
+        var index = 0
+        var frames: [UIImage] = []
+        var interval: TimeInterval = 0.1
+        func stop() { timer?.invalidate(); timer = nil }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UIImageView {
         let view = UIImageView()
         view.contentMode = .scaleAspectFill
         view.clipsToBounds = true
-        view.image = image
-        if animating { view.startAnimating() }
+        setup(view, context.coordinator)
         return view
     }
 
     func updateUIView(_ view: UIImageView,
                       context: Context) {
-        if view.image !== image { view.image = image }
+        if context.coordinator.frames.first !== image.images?.first
+            && view.image !== image {
+            setup(view, context.coordinator)
+            return
+        }
         if animating {
-            if !view.isAnimating { view.startAnimating() }
-        } else if view.isAnimating {
-            view.stopAnimating()
+            start(view, context.coordinator)
+        } else {
+            context.coordinator.stop()
         }
     }
 
+    static func dismantleUIView(
+        _ view: UIImageView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    private func setup(_ view: UIImageView,
+                       _ coordinator: Coordinator) {
+        coordinator.stop()
+        coordinator.frames = image.images ?? [image]
+        coordinator.index = 0
+        let count = max(coordinator.frames.count, 1)
+        coordinator.interval = image.duration > 0
+            ? image.duration / Double(count) : 0.1
+        view.image = coordinator.frames.first
+        if animating { start(view, coordinator) }
+    }
+
+    private func start(_ view: UIImageView,
+                       _ coordinator: Coordinator) {
+        guard coordinator.timer == nil,
+              coordinator.frames.count > 1 else { return }
+        let timer = Timer(
+            timeInterval: coordinator.interval,
+            repeats: true) { [weak view, weak coordinator] _ in
+            guard let view, let coordinator else { return }
+            coordinator.index =
+                (coordinator.index + 1)
+                % coordinator.frames.count
+            view.image =
+                coordinator.frames[coordinator.index]
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        coordinator.timer = timer
+    }
 }
 
 /// 動画形式の添付を無音ループ再生する。画面外では止める
