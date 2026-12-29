@@ -2978,6 +2978,7 @@ private struct WidgetLayoutEditor: View {
     @Binding var config: MusicWidgetConfig
     @State private var sizeKey = "medium"
     @State private var dragging: MusicWidgetPart?
+    @State private var selected: MusicWidgetPart = .artwork
     @State private var dragTranslation = CGSize.zero
     @State private var previewState = MusicWidgetStore.load()
     @State private var previewArtwork: UIImage?
@@ -2985,15 +2986,15 @@ private struct WidgetLayoutEditor: View {
     private var aspect: CGFloat {
         switch sizeKey {
         case "small": return 1
-        case "large": return 0.93
-        default: return 2.12
+        case "large": return 338.0 / 354.0
+        default: return 338.0 / 158.0
         }
     }
 
     // 小は実物比（中・大の約47%幅）で中央に置く。
     // 全幅に広げると大とほぼ同じ大きさに見えるため
     private var widthFraction: CGFloat {
-        sizeKey == "small" ? 0.47 : 1
+        sizeKey == "small" ? 158.0 / 338.0 : 1
     }
 
     // 部品寸法はウィジェット本体（YTLiteWidget）と
@@ -3139,17 +3140,31 @@ private struct WidgetLayoutEditor: View {
         } else {
             y = size.height / 2
         }
-        return CGPoint(x: x, y: y)
+        let off = config.offset(part: part, sizeKey: sizeKey)
+        return CGPoint(x: x + off.x, y: y + off.y)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker(L("サイズ"), selection: $sizeKey) {
-                Text(verbatim: L("小")).tag("small")
-                Text(verbatim: L("中")).tag("medium")
-                Text(verbatim: L("大")).tag("large")
+            HStack(spacing: 0) {
+                ForEach([("small", L("小")),
+                         ("medium", L("中")),
+                         ("large", L("大"))],
+                        id: \.0) { key, label in
+                    Button(label) { sizeKey = key }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(sizeKey == key
+                            ? YTColor.surfaceDim
+                            : Color.clear)
+                        .clipShape(RoundedRectangle(
+                            cornerRadius: 8))
+                }
             }
-            .pickerStyle(.segmented)
+            .padding(2)
+            .background(YTColor.surface)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
             GeometryReader { outer in
               GeometryReader { geo in
                 ZStack {
@@ -3173,7 +3188,8 @@ private struct WidgetLayoutEditor: View {
                             .position(cellCenter(
                                 cell, size: geo.size))
                     }
-                    ForEach(MusicWidgetPart.allCases,
+                    ForEach(MusicWidgetPart.allCases
+                                .filter { isVisible($0) },
                             id: \.rawValue) { part in
                         previewPart(part, size: geo.size)
                     }
@@ -3209,6 +3225,7 @@ private struct WidgetLayoutEditor: View {
                 }
                 .font(.caption)
             }
+            offsetControls
         }
         .padding(.vertical, 4)
         .task {
@@ -3222,6 +3239,89 @@ private struct WidgetLayoutEditor: View {
                         .appendingPathComponent(name))
             else { return }
             previewArtwork = UIImage(data: data)
+        }
+    }
+
+    private var offsetControls: some View {
+        let off = config.offset(part: selected, sizeKey: sizeKey)
+        return VStack(spacing: 6) {
+            HStack {
+                Text(verbatim: selected.rawValue)
+                Spacer()
+                Text(verbatim: "X \(Int(off.x)) Y \(Int(off.y))")
+                    .monospacedDigit()
+            }
+            .font(.caption)
+            HStack(spacing: 12) {
+                arrowButton("chevron.left") { adjust(dx: -1, dy: 0) }
+                arrowButton("chevron.up") { adjust(dx: 0, dy: -1) }
+                arrowButton("chevron.down") { adjust(dx: 0, dy: 1) }
+                arrowButton("chevron.right") { adjust(dx: 1, dy: 0) }
+                Button(L("戻す")) {
+                    var updated = config
+                    updated.offsets.removeValue(
+                        forKey: "\(sizeKey).\(selected.rawValue)")
+                    config = updated
+                }
+            }
+            HStack {
+                Text(verbatim: "X")
+                TextField("0", value: offsetBinding(isX: true),
+                          format: .number)
+                    .keyboardType(.numbersAndPunctuation)
+                Text(verbatim: "Y")
+                TextField("0", value: offsetBinding(isX: false),
+                          format: .number)
+                    .keyboardType(.numbersAndPunctuation)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func offsetBinding(isX: Bool) -> Binding<Double> {
+        Binding(
+            get: {
+                let off = config.offset(
+                    part: selected, sizeKey: sizeKey)
+                return isX ? off.x : off.y
+            },
+            set: { value in
+                var updated = config
+                let off = updated.offset(
+                    part: selected, sizeKey: sizeKey)
+                updated.offsets[
+                    "\(sizeKey).\(selected.rawValue)"] =
+                    isX ? [value, off.y] : [off.x, value]
+                config = updated
+            })
+    }
+
+    private func adjust(dx: Double, dy: Double) {
+        var updated = config
+        let off = updated.offset(part: selected, sizeKey: sizeKey)
+        updated.offsets["\(sizeKey).\(selected.rawValue)"] =
+            [off.x + dx, off.y + dy]
+        config = updated
+    }
+
+    private func arrowButton(
+        _ icon: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(width: 36, height: 28)
+        }
+        .buttonStyle(.plain)
+        .background(YTColor.surfaceDim)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onLongPressGesture(minimumDuration: 0.4) {
+            Task {
+                for _ in 0..<20 {
+                    action()
+                    try? await Task.sleep(
+                        nanoseconds: 100_000_000)
+                }
+            }
         }
     }
 
@@ -3338,6 +3438,7 @@ private struct WidgetLayoutEditor: View {
                         isDragging ? 0.4 : 0),
                     radius: 6)
             .contentShape(Rectangle())
+            .onTapGesture { selected = part }
             .position(
                 x: center.x + (isDragging
                     ? dragTranslation.width : 0),
@@ -3351,19 +3452,18 @@ private struct WidgetLayoutEditor: View {
                         dragging = part
                         dragTranslation = value.translation
                     }
-                    .onEnded { _ in
-                        let cell = targetCell(
-                            part: part, size: size)
-                        withAnimation(
-                            .easeInOut(duration: 0.2)) {
-                            var updated = config
-                            updated.move(
-                                part: part, sizeKey: sizeKey,
-                                to: cell)
-                            config = updated
-                            dragging = nil
-                            dragTranslation = .zero
-                        }
+                    .onEnded { value in
+                        selected = part
+                        var updated = config
+                        let off = updated.offset(
+                            part: part, sizeKey: sizeKey)
+                        updated.offsets[
+                            "\(sizeKey).\(part.rawValue)"] = [
+                            off.x + value.translation.width,
+                            off.y + value.translation.height]
+                        config = updated
+                        dragging = nil
+                        dragTranslation = .zero
                     })
     }
 

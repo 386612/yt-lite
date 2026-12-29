@@ -323,7 +323,8 @@ struct MusicWidgetView: View {
         } else {
             y = geoSize.height / 2
         }
-        return CGPoint(x: x, y: y)
+        let off = config.offset(part: part, sizeKey: sizeKey)
+        return CGPoint(x: x + off.x, y: y + off.y)
     }
 
     private var rectangularView: some View {

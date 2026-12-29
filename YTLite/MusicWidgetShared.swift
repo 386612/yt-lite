@@ -83,6 +83,11 @@ struct MusicWidgetConfig: Codable, Equatable {
     /// 配置枠の世代。1は旧3列×5行、2は現行5列×9行。
     /// 旧保存分は読み取り時に位置を保って換算する
     var placementGridVersion = 2
+    var offsets: [String: [Double]] = [:]
+    func offset(part: MusicWidgetPart, sizeKey: String) -> (x: Double, y: Double) {
+        let v = offsets["\(sizeKey).\(part.rawValue)"] ?? []
+        return (v.count > 0 ? v[0] : 0, v.count > 1 ? v[1] : 0)
+    }
 
     init() {}
 
@@ -116,6 +121,8 @@ struct MusicWidgetConfig: Codable, Equatable {
             0), 0.8)
         placements = try container.decodeIfPresent(
             [String: Int].self, forKey: .placements) ?? [:]
+        offsets = try container.decodeIfPresent(
+            [String: [Double]].self, forKey: .offsets) ?? [:]
         placementGridVersion = try container.decodeIfPresent(
             Int.self, forKey: .placementGridVersion) ?? 1
     }
