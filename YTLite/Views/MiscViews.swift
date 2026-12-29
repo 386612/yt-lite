@@ -1260,6 +1260,12 @@ struct VideoListView: View {
     var fetch: (String?, Bool) async throws -> FeedPage
     private let api = InnerTubeData()
     @State private var removeAlert: String?
+    @State private var showRename = false
+    @State private var renameTitle = ""
+    @State private var showDelete = false
+    @State private var headerDescription: String?
+    @State private var showEditDescription = false
+    @State private var editDescription = ""
 
     @Environment(\.playbackSessionRef) private var sessionRef
     private var session: PlaybackSession {
@@ -1294,6 +1300,17 @@ struct VideoListView: View {
                 // ScrollView+LazyVStackからListへ。見た目は区切り線なし・
                 // 余白を従来に寄せて変えない
                 List {
+                    if let headerDescription,
+                       !headerDescription.isEmpty {
+                        Text(headerDescription)
+                            .font(.subheadline)
+                            .foregroundColor(
+                                YTColor.secondaryText)
+                            .lineLimit(2)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(
+                                YTColor.background)
+                    }
                     ForEach(videos) { video in
                         VideoRowView(video: video,
                                      onTap: { session.open(video) })
@@ -1348,6 +1365,94 @@ struct VideoListView: View {
         .ytLegacyBackButton(path: $path, forcePlain: true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .toolbar {
+            if let removablePlaylistID {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if let url = URL(string:
+                            "https://www.youtube.com/playlist?list="
+                            + (removablePlaylistID
+                                .hasPrefix("VL")
+                               ? String(removablePlaylistID
+                                   .dropFirst(2))
+                               : removablePlaylistID)) {
+                            ShareLink(item: url) {
+                                Label(L("共有"),
+                                      systemImage:
+                                        "square.and.arrow.up")
+                            }
+                        }
+                        Button(L("説明文を編集")) {
+                            editDescription =
+                                headerDescription ?? ""
+                            showEditDescription = true
+                        }
+                        Button(L("名前を変更")) {
+                            renameTitle = title
+                            showRename = true
+                        }
+                        Button(L("再生リストを削除"),
+                               role: .destructive) {
+                            showDelete = true
+                        }
+                        Menu(L("公開範囲")) {
+                            Button(L("公開")) {
+                                setPrivacy(
+                                    removablePlaylistID,
+                                    "PUBLIC")
+                            }
+                            Button(L("限定公開")) {
+                                setPrivacy(
+                                    removablePlaylistID,
+                                    "UNLISTED")
+                            }
+                            Button(L("非公開")) {
+                                setPrivacy(
+                                    removablePlaylistID,
+                                    "PRIVATE")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            L("再生リストを削除しますか？"),
+            isPresented: $showDelete,
+            titleVisibility: .visible) {
+            Button(L("削除"), role: .destructive) {
+                if let removablePlaylistID {
+                    deletePlaylist(removablePlaylistID)
+                }
+            }
+            Button(L("キャンセル"), role: .cancel) {}
+        }
+        .alert(L("説明文を編集"),
+               isPresented: $showEditDescription) {
+            TextField(L("説明文"),
+                      text: $editDescription)
+            Button(L("キャンセル"), role: .cancel) {}
+            Button(L("保存")) {
+                if let removablePlaylistID {
+                    saveDescription(removablePlaylistID)
+                }
+            }
+        }
+        .alert(L("名前を変更"),
+               isPresented: $showRename) {
+            TextField(L("新しい再生リスト名"),
+                      text: $renameTitle)
+            Button(L("キャンセル"), role: .cancel) {}
+            Button(L("保存")) {
+                if let removablePlaylistID {
+                    rename(removablePlaylistID)
+                }
+            }
+            .disabled(renameTitle.trimmingCharacters(
+                in: .whitespaces).isEmpty)
+        }
         .alert(LK("削除できませんでした"),
                isPresented: Binding(
                    get: { removeAlert != nil },
@@ -1356,7 +1461,69 @@ struct VideoListView: View {
         } message: {
             Text(removeAlert ?? "")
         }
-        .task { await load() }
+        .task {
+            await load()
+            if let removablePlaylistID {
+                headerDescription = await api
+                    .playlistMetadata(
+                        id: removablePlaylistID)?
+                    .description
+            }
+        }
+    }
+
+    private func saveDescription(_ playlistID: String) {
+        let value = editDescription
+        Task {
+            let ok = await api.setPlaylistDescription(
+                playlistID: playlistID,
+                description: value)
+            if ok {
+                headerDescription = value
+            } else {
+                removeAlert =
+                    L("説明文を変更できませんでした。")
+            }
+        }
+    }
+
+    private func deletePlaylist(_ playlistID: String) {
+        Task {
+            let ok = await api.deletePlaylist(
+                playlistID: playlistID)
+            if ok {
+                if !path.isEmpty { path.removeLast() }
+            } else {
+                removeAlert =
+                    L("再生リストを削除できませんでした。")
+            }
+        }
+    }
+
+    private func rename(_ playlistID: String) {
+        let newTitle = renameTitle.trimmingCharacters(
+            in: .whitespaces)
+        guard !newTitle.isEmpty else { return }
+        Task {
+            let ok = await api.renamePlaylist(
+                playlistID: playlistID, title: newTitle)
+            if !ok {
+                removeAlert =
+                    L("名前を変更できませんでした。")
+            }
+        }
+    }
+
+    private func setPrivacy(_ playlistID: String,
+                            _ privacy: String) {
+        Task {
+            let ok = await api.setPlaylistPrivacy(
+                playlistID: playlistID, privacy: privacy)
+            if !ok {
+                removeAlert =
+                    L("公開範囲を変更できませんでした。")
+            }
+        }
     }
 
     /// スワイプ削除。先に一覧から消し、サーバー側で失敗したら
@@ -4453,7 +4620,7 @@ struct SettingsSheetView: View {
         }
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
-            if oauthLoggedIn {
+            if oauthLoggedIn || cookieLoggedIn {
                 accountInfo = await InnerTubeData().account()
             }
         }
@@ -5303,7 +5470,7 @@ struct SettingsSheetView: View {
     @ViewBuilder
     private var accountSection: some View {
         Section {
-            if oauthLoggedIn {
+            if oauthLoggedIn || cookieLoggedIn {
                 HStack(spacing: 14) {
                     ZStack {
                         Circle().fill(YTColor.surface)

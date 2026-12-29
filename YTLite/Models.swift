@@ -1234,6 +1234,7 @@ struct PlaylistItem: Identifiable, Hashable, Codable {
     var title: String
     var videoCountText: String?
     var thumbnailURL: URL?
+    var description: String? = nil
 }
 
 /// 保存シートの1行。contains は対象動画が入っているか。

@@ -5046,6 +5046,10 @@ struct SaveToPlaylistSheet: View {
     @State private var isLoading = true
     @State private var busyIDs: Set<String> = []
     @State private var message: String?
+    @State private var showCreate = false
+    @State private var newTitle = ""
+    @State private var creating = false
+    @State private var newPrivacy = "PRIVATE"
     private let api = InnerTubeData()
 
     var body: some View {
@@ -5086,11 +5090,102 @@ struct SaveToPlaylistSheet: View {
                     ForEach(options) { option in
                         optionRow(option)
                     }
+                    if !isLoading {
+                        createRow
+                    }
                 }
             }
         }
         .background(YTColor.background)
         .task { await load() }
+        .sheet(isPresented: $showCreate) {
+            NavigationStack {
+                Form {
+                    TextField(L("新しい再生リスト名"),
+                              text: $newTitle)
+                    Picker(L("公開範囲"),
+                           selection: $newPrivacy) {
+                        Text(verbatim: L("公開"))
+                            .tag("PUBLIC")
+                        Text(verbatim: L("限定公開"))
+                            .tag("UNLISTED")
+                        Text(verbatim: L("非公開"))
+                            .tag("PRIVATE")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .navigationTitle(LK("新しい再生リスト"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(
+                        placement: .topBarLeading) {
+                        Button(L("キャンセル")) {
+                            showCreate = false
+                        }
+                    }
+                    ToolbarItem(
+                        placement: .topBarTrailing) {
+                        Button(L("作成")) {
+                            showCreate = false
+                            Task { await create() }
+                        }
+                        .disabled(newTitle
+                            .trimmingCharacters(
+                                in: .whitespaces)
+                            .isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.height(220)])
+        }
+    }
+
+    private var createRow: some View {
+        Button {
+            newTitle = ""
+            showCreate = true
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "plus")
+                    .font(.title3)
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 56, height: 32)
+                    .background(YTColor.surfaceDim)
+                    .cornerRadius(6)
+                Text(verbatim: L("新しい再生リスト"))
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.primaryText)
+                Spacer()
+                if creating {
+                    ProgressView()
+                        .tint(YTColor.primaryText)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(creating)
+    }
+
+    private func create() async {
+        let title = newTitle.trimmingCharacters(
+            in: .whitespaces)
+        guard !title.isEmpty else { return }
+        creating = true
+        defer { creating = false }
+        if let id = await api.createPlaylist(
+            title: title, videoID: video.id,
+            privacy: newPrivacy) {
+            message = nil
+            options.append(SavePlaylistOption(
+                playlist: PlaylistItem(
+                    id: id, title: title),
+                contains: true))
+        } else {
+            message = L("再生リストの作成に失敗しました。")
+        }
     }
 
     private func load() async {
@@ -6298,7 +6393,7 @@ struct LiveChatView: View {
     /// 投稿欄（同上）
     @ViewBuilder
     private var chatInputBar: some View {
-            if !isReplay, OAuth.isLoggedIn {
+            if !isReplay, Settings.isLoggedIn {
                 Divider().background(YTColor.divider)
                 if let sendRestriction {
                     Text(sendRestriction)
@@ -6399,7 +6494,7 @@ struct LiveChatView: View {
             }
         }
         .task {
-            if !isReplay, OAuth.isLoggedIn {
+            if !isReplay, Settings.isLoggedIn {
                 if let initialSendParams {
                     sendParams = initialSendParams
                 } else {

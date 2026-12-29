@@ -20,6 +20,7 @@ enum Auth {
     /// 旧文脈の応答を返さないため
     static var responseCacheScope: String {
         return "oauth=\(fingerprint(oauthIdentity))"
+            + "|cookie=\(fingerprint(cookieIdentity))"
             + "|guestVisitor="
             + fingerprint(Settings.guestVisitorData)
     }
@@ -30,6 +31,11 @@ enum Auth {
     /// visitorDataはログインと無関係に取得され得るため含めない
     static var loginScope: String {
         "oauth=\(fingerprint(oauthIdentity))"
+            + "|cookie=\(fingerprint(cookieIdentity))"
+    }
+
+    private static var cookieIdentity: String {
+        CookieAuth.cookies["SAPISID"] ?? ""
     }
 
     private static var oauthIdentity: String {

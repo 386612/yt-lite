@@ -1016,6 +1016,7 @@ struct InnerTubeData {
             || endpoint.hasPrefix("comment/")
             || endpoint == "browse/edit_playlist"
             || endpoint == "playlist/create"
+            || endpoint == "playlist/delete"
             || endpoint == "live_chat/send_message"
     }
 
@@ -4862,7 +4863,7 @@ extension InnerTubeData {
             // continuationも同じ順で試す（トークンの発行元
             // 文脈と合わない場合は空・失敗になり、次へ進む）
             var guestPage: FeedPage?
-            let skipGuest = OAuth.isLoggedIn
+            let skipGuest = Settings.isLoggedIn
                 && !forceRefresh
                 && Self.emptyFallbackSuppressed(
                     "playlistRoute:\(bareID)")
@@ -4887,11 +4888,11 @@ extension InnerTubeData {
                     continuation: parsed.continuation)
             } catch {
                 if error is CancellationError { throw error }
-                if !OAuth.isLoggedIn { throw error }
+                if !Settings.isLoggedIn { throw error }
             }
             }
             if Task.isCancelled { throw CancellationError() }
-            if OAuth.isLoggedIn {
+            if Settings.isLoggedIn {
                 let json = try await post(
                     "browse", body: body, authenticated: true,
                     forceRefresh: forceRefresh,
@@ -4947,7 +4948,7 @@ extension InnerTubeData {
             ? String(id.dropFirst(2)) : id
         // ゲスト→TVの順（playlist() のリンク分と同じ）
         for authenticated in [false, true]
-        where !authenticated || OAuth.isLoggedIn {
+        where !authenticated || Settings.isLoggedIn {
             if Task.isCancelled { return nil }
             guard let json = try? await post(
                 "browse", body: ["browseId": "VL" + bareID],
@@ -5723,6 +5724,105 @@ extension InnerTubeData {
     /// 既存再生リストへ追加。リンクから追加した
     /// 共同制作者プレイリストも保存先候補に入り、
     /// 同じ経路で編集を試す
+    /// 再生リストを作成して動画を入れる。
+    /// 成功したら新しいプレイリストID
+    func createPlaylist(title: String,
+                        videoID: String,
+                        privacy: String = "PRIVATE")
+        async -> String? {
+        guard Settings.isLoggedIn else { return nil }
+        let body: [String: Any] = [
+            "title": title,
+            "privacyStatus": privacy,
+            "videoIds": [videoID],
+        ]
+        do {
+            let json = try await post(
+                "playlist/create", body: body,
+                authenticated: true,
+                diagnosticLabel: "createPlaylist")
+            var found: String?
+            ITParse.walk(json) { dict in
+                if found == nil,
+                   let id = dict["playlistId"] as? String,
+                   !id.isEmpty {
+                    found = id
+                }
+            }
+            return found
+        } catch {
+            return nil
+        }
+    }
+
+    /// 公開範囲を変更（PUBLIC／UNLISTED／PRIVATE）
+    func setPlaylistPrivacy(playlistID: String,
+                            privacy: String) async -> Bool {
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        return await editPlaylist(
+            body: [
+                "playlistId": bareID,
+                "actions": [[
+                    "action":
+                        "ACTION_SET_PLAYLIST_PRIVACY",
+                    "playlistPrivacy": privacy,
+                ]],
+            ],
+            action: "setPlaylistPrivacy")
+    }
+
+    /// プレイリスト名を変更
+    func renamePlaylist(playlistID: String,
+                        title: String) async -> Bool {
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        return await editPlaylist(
+            body: [
+                "playlistId": bareID,
+                "actions": [[
+                    "action": "ACTION_SET_PLAYLIST_NAME",
+                    "playlistName": title,
+                ]],
+            ],
+            action: "renamePlaylist")
+    }
+
+    /// プレイリスト自体を削除
+    func deletePlaylist(playlistID: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        do {
+            let json = try await post(
+                "playlist/delete",
+                body: ["playlistId": bareID],
+                authenticated: true,
+                diagName: "deletePlaylist")
+            return Self.writeSucceeded(json)
+        } catch {
+            return false
+        }
+    }
+
+    /// 説明文を変更
+    func setPlaylistDescription(playlistID: String,
+                                description: String)
+        async -> Bool {
+        let bareID = playlistID.hasPrefix("VL")
+            ? String(playlistID.dropFirst(2)) : playlistID
+        return await editPlaylist(
+            body: [
+                "playlistId": bareID,
+                "actions": [[
+                    "action":
+                        "ACTION_SET_PLAYLIST_DESCRIPTION",
+                    "playlistDescription": description,
+                ]],
+            ],
+            action: "setPlaylistDescription")
+    }
+
     func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
         guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
@@ -6651,6 +6751,7 @@ extension ITParse {
         var title: String?
         var thumbnailURL: URL?
         var countText: String?
+        var description: String?
 
         walkUntil(json) { d in
             for key in ["playlistHeaderRenderer",
@@ -6659,6 +6760,12 @@ extension ITParse {
                 guard let r = dict(d[key]) else { continue }
                 if title == nil {
                     title = text(r["title"])
+                }
+                if description == nil {
+                    let value = text(r["description"])
+                    if !value.isEmpty {
+                        description = value
+                    }
                 }
                 if thumbnailURL == nil {
                     thumbnailURL =
@@ -6700,7 +6807,8 @@ extension ITParse {
               title != L("再生リスト") else { return nil }
         return PlaylistItem(id: id, title: title,
                             videoCountText: countText,
-                            thumbnailURL: thumbnailURL)
+                            thumbnailURL: thumbnailURL,
+                            description: description)
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /
