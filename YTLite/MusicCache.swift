@@ -1711,7 +1711,6 @@ final class MusicCacheStore: ObservableObject {
                 + (durationRatio.map {
                     String(format: "%.2f", $0)
                 } ?? "none")
-                    } ?? "none"))
             try? FileManager.default.removeItem(at: destination)
             return false
         }
