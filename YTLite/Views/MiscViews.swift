@@ -5631,8 +5631,14 @@ private final class CookieLoginModel: ObservableObject {
         guard let webView else { onDone(); return }
         webView.configuration.websiteDataStore
             .httpCookieStore.getAllCookies { cookies in
-                _ = CookieAuth.save(from: cookies)
-                onDone()
+                if CookieAuth.save(from: cookies) {
+                    onDone()
+                } else if let url = URL(
+                        string: "https://www.youtube.com/") {
+                    // youtube.com側のCookie（LOGIN_INFO等）が
+                    // まだ無い。開いて付けさせてから自動保存
+                    webView.load(URLRequest(url: url))
+                }
             }
     }
 }
@@ -5707,18 +5713,31 @@ private struct CookieLoginWebView: UIViewRepresentable {
             self.onLoggedIn = onLoggedIn
         }
 
+        private var movedToYouTube = false
+
         func webView(_ webView: WKWebView,
                      didFinish navigation: WKNavigation!) {
-            guard !finished,
-                  webView.url?.host?
-                    .contains("youtube.com") == true
-            else { return }
+            guard !finished else { return }
+            let host = webView.url?.host ?? ""
             webView.configuration.websiteDataStore
                 .httpCookieStore.getAllCookies { cookies in
-                    guard CookieAuth.save(from: cookies)
-                    else { return }
-                    self.finished = true
-                    self.onLoggedIn()
+                    if host.contains("youtube.com") {
+                        guard CookieAuth.save(from: cookies)
+                        else { return }
+                        self.finished = true
+                        self.onLoggedIn()
+                    } else if !self.movedToYouTube,
+                              cookies.contains(where: {
+                                  $0.name == "SID"
+                                      && !$0.value.isEmpty
+                              }),
+                              let url = URL(string:
+                                  "https://www.youtube.com/") {
+                        // Google側ログイン完了。youtube.comを
+                        // 開いてLOGIN_INFO等を付けさせる
+                        self.movedToYouTube = true
+                        webView.load(URLRequest(url: url))
+                    }
                 }
         }
     }

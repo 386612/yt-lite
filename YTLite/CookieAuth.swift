@@ -24,9 +24,12 @@ enum CookieAuth {
 
     static var isLoggedIn: Bool {
         // SAPISIDは未ログインでも付くため、ログイン済みを
-        // 示すLOGIN_INFOと両方ある時だけログイン扱いにする
-        !(cookies["SAPISID"] ?? "").isEmpty
-            && !(cookies["LOGIN_INFO"] ?? "").isEmpty
+        // 示すCookieと両方ある時だけログイン扱いにする
+        let dict = cookies
+        return !(dict["SAPISID"] ?? "").isEmpty
+            && ["LOGIN_INFO", "SID", "SSID"].contains {
+                !(dict[$0] ?? "").isEmpty
+            }
     }
 
     /// WebViewのCookieストアからyoutube/google分を保存する。
@@ -39,8 +42,14 @@ enum CookieAuth {
             || cookie.domain.contains("google.com") {
             dict[cookie.name] = cookie.value
         }
+        // 失敗時は名前だけ診断へ残す（値は出さない）
+        Diag.record(
+            Diag.data,
+            "cookieSave: names="
+                + dict.keys.sorted().joined(separator: ","))
         guard !(dict["SAPISID"] ?? "").isEmpty,
-              !(dict["LOGIN_INFO"] ?? "").isEmpty,
+              ["LOGIN_INFO", "SID", "SSID"].contains(
+                where: { !(dict[$0] ?? "").isEmpty }),
               let data = try? JSONSerialization.data(
                 withJSONObject: dict),
               let raw = String(data: data, encoding: .utf8)
