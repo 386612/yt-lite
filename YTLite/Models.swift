@@ -1217,6 +1217,12 @@ struct CommentItem: Identifiable, Hashable {
     /// commentsPageがこの印のあるページだけWEBで
     /// 取り直してURLをマージする。表示には使わない
     var hasAttachmentWithoutURL: Bool = false
+    /// 自分のコメントの編集用params（応答の
+    /// アクションメニューから。無ければnil）
+    var editParams: String? = nil
+    var editParamsKey: String? = nil
+    /// 自分のコメントの削除用action
+    var deleteAction: String? = nil
 }
 
 extension Array where Element == CommentItem {

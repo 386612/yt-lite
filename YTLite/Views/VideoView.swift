@@ -3331,6 +3331,12 @@ struct CommentRowView: View {
     /// 返信ボタンは出さない。返信一覧の閲覧・翻訳はそのまま
     var readOnly: Bool = false
     @State private var liked = false
+    @State private var editedText: String?
+    @State private var deleted = false
+    @State private var showEditComment = false
+    @State private var editDraft = ""
+    @State private var showDeleteComment = false
+    @State private var commentActionError: String?
     @State private var showReplies = false
     @State private var replies: [CommentItem] = []
     @State private var repliesNextToken: String?
@@ -3356,12 +3362,75 @@ struct CommentRowView: View {
     }
 
     var body: some View {
+        if deleted {
+            EmptyView()
+        } else {
         ImagelessEmojiOnlyHider(
             segments: comment.segments,
             enabled: !(showTranslated
                        && translatedText != nil)) {
             rowContent
                 .padding(.top, topPadding)
+        }
+        .alert(L("コメントを編集"),
+               isPresented: $showEditComment) {
+            TextField(L("コメント"), text: $editDraft)
+            Button(L("キャンセル"), role: .cancel) {}
+            Button(L("保存")) {
+                Task { await saveEdit() }
+            }
+            .disabled(editDraft.trimmingCharacters(
+                in: .whitespaces).isEmpty)
+        }
+        .confirmationDialog(
+            L("コメントを削除しますか？"),
+            isPresented: $showDeleteComment,
+            titleVisibility: .visible) {
+            Button(L("削除"), role: .destructive) {
+                Task { await deleteComment() }
+            }
+            Button(L("キャンセル"), role: .cancel) {}
+        }
+        .alert(L("エラー"),
+               isPresented: Binding(
+                   get: { commentActionError != nil },
+                   set: { if !$0 {
+                       commentActionError = nil
+                   } })) {
+            Button("OK", role: .cancel) {
+                commentActionError = nil
+            }
+        } message: {
+            Text(commentActionError ?? "")
+        }
+        }
+    }
+
+    private func saveEdit() async {
+        guard let params = comment.editParams else { return }
+        let text = editDraft.trimmingCharacters(
+            in: .whitespaces)
+        guard !text.isEmpty else { return }
+        if await api.editComment(
+            params: params,
+            paramsKey: comment.editParamsKey,
+            text: text) {
+            editedText = text
+        } else {
+            commentActionError =
+                L("コメントを編集できませんでした。")
+        }
+    }
+
+    private func deleteComment() async {
+        guard let action = comment.deleteAction else {
+            return
+        }
+        if await api.deleteComment(action: action) {
+            deleted = true
+        } else {
+            commentActionError =
+                L("コメントを削除できませんでした。")
         }
     }
 
@@ -3400,6 +3469,33 @@ struct CommentRowView: View {
                                 .font(.caption2)
                                 .foregroundColor(YTColor.secondaryText)
                         }
+                        Spacer()
+                        if !readOnly,
+                           comment.editParams != nil
+                            || comment.deleteAction != nil {
+                            Menu {
+                                if comment.editParams != nil {
+                                    Button(L("編集")) {
+                                        editDraft = editedText
+                                            ?? comment.text
+                                        showEditComment = true
+                                    }
+                                }
+                                if comment.deleteAction != nil {
+                                    Button(L("削除"),
+                                           role: .destructive) {
+                                        showDeleteComment = true
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .foregroundColor(
+                                        YTColor.secondaryText)
+                                    .frame(width: 28,
+                                           height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                        }
                     }
                 }
                 // GIFのみ（本文が空）のコメントでは
@@ -3419,11 +3515,13 @@ struct CommentRowView: View {
                         segments: [],
                         text: displayText,
                         linkify: true, onSeek: onSeek)
-                } else if !comment.text.isEmpty
+                } else if !(editedText ?? comment.text)
+                            .isEmpty
                             || comment.attachmentURL == nil {
                     SelectableEmojiTextView(
-                        segments: comment.segments,
-                        text: comment.text,
+                        segments: editedText == nil
+                            ? comment.segments : [],
+                        text: editedText ?? comment.text,
                         linkify: true, onSeek: onSeek)
                 }
                 if let attachmentURL = comment.attachmentURL {

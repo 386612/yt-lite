@@ -61,7 +61,12 @@ private struct SettingsInfoButton: View {
 // MARK: - 作成シート（＋ボタン、公式方式）
 
 struct CreateSheetView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var alertMessage: String?
+    @State private var showCreatePlaylist = false
+    @State private var newTitle = ""
+    @State private var newPrivacy = "PRIVATE"
+    @State private var creating = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -77,11 +82,57 @@ struct CreateSheetView: View {
             createRow(icon: "dot.radiowaves.left.and.right", label: L("ライブ配信を開始"))
             createRow(icon: "square.and.pencil", label: L("投稿を作成"))
             createRow(icon: "list.bullet.rectangle",
-                      label: L("再生リストを作成"))
+                      label: L("再生リストを作成")) {
+                if Settings.isLoggedIn {
+                    newTitle = ""
+                    showCreatePlaylist = true
+                } else {
+                    alertMessage = L("ログインが必要です")
+                }
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(YTColor.background)
+        .sheet(isPresented: $showCreatePlaylist) {
+            NavigationStack {
+                Form {
+                    TextField(L("新しい再生リスト名"),
+                              text: $newTitle)
+                    Picker(L("公開範囲"),
+                           selection: $newPrivacy) {
+                        Text(verbatim: L("公開"))
+                            .tag("PUBLIC")
+                        Text(verbatim: L("限定公開"))
+                            .tag("UNLISTED")
+                        Text(verbatim: L("非公開"))
+                            .tag("PRIVATE")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                .navigationTitle(LK("新しい再生リスト"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(
+                        placement: .topBarLeading) {
+                        Button(L("キャンセル")) {
+                            showCreatePlaylist = false
+                        }
+                    }
+                    ToolbarItem(
+                        placement: .topBarTrailing) {
+                        Button(L("作成")) {
+                            Task { await createPlaylist() }
+                        }
+                        .disabled(creating || newTitle
+                            .trimmingCharacters(
+                                in: .whitespaces)
+                            .isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.height(220)])
+        }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -89,6 +140,23 @@ struct CreateSheetView: View {
             Button("OK", role: .cancel) { alertMessage = nil }
         } message: {
             Text(alertMessage ?? "")
+        }
+    }
+
+    private func createPlaylist() async {
+        let title = newTitle.trimmingCharacters(
+            in: .whitespaces)
+        guard !title.isEmpty, !creating else { return }
+        creating = true
+        defer { creating = false }
+        if await InnerTubeData().createPlaylist(
+            title: title, privacy: newPrivacy) != nil {
+            showCreatePlaylist = false
+            dismiss()
+        } else {
+            showCreatePlaylist = false
+            alertMessage =
+                L("再生リストの作成に失敗しました。")
         }
     }
 
@@ -536,6 +604,19 @@ struct SubscriptionsView: View {
             .onChange(of: selectedTab) { _, tab in
                 if tab == 3 {
                     Task { await sweepLiveOnTabShown() }
+                }
+            }
+            // 表示中は60秒ごとに赤丸を確認し直す
+            // （Cookie時はguide1回、全確認時は
+            // 600秒キャッシュで実質通信しない）
+            .task(id: selectedTab) {
+                guard selectedTab == 3 else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(
+                        nanoseconds: 60_000_000_000)
+                    guard !Task.isCancelled,
+                          selectedTab == 3 else { return }
+                    await sweepAllLive()
                 }
             }
         }
@@ -1053,9 +1134,14 @@ struct SubscriptionsView: View {
     /// 表示を壊さず飛ばし、1件も成功しなければ前回結果を保持する
     private func sweepAllLive() async {
         guard !isLiveSweeping else { return }
+        // Cookieのguideバッジは1回1通信で軽いので
+        // 抑制を60秒にし、ライブ開始直後でも
+        // 赤丸が遅れないようにする。全確認は600秒
+        let cacheSeconds = CookieAuth.isLoggedIn
+            ? 60 : Self.liveSweepCacheSeconds
         if let liveSweepAt,
            Date().timeIntervalSince(liveSweepAt)
-               < Self.liveSweepCacheSeconds {
+               < cacheSeconds {
             return
         }
         // 登録一覧が取れていれば全件、無ければアバター行の分
@@ -1069,11 +1155,14 @@ struct SubscriptionsView: View {
         var seenIDs = Set<String>()
         ids = ids.filter { seenIDs.insert($0).inserted }
         guard !ids.isEmpty else { return }
-        // Cookieログイン中はWEB guideの赤バッジで済ませ、
-        // 全チャンネル確認をしない。取れなければ従来通り
-        if CookieAuth.isLoggedIn,
-           let badgeIDs = await api.cookieGuideLiveIDs() {
-            cookieLiveIDs = badgeIDs
+        // Cookieログイン中はWEB guideの赤バッジだけ。
+        // 失敗しても全チャンネル確認には落とさず、
+        // 60秒後の再確認に任せる
+        if CookieAuth.isLoggedIn {
+            if let badgeIDs =
+                await api.cookieGuideLiveIDs() {
+                cookieLiveIDs = badgeIDs
+            }
             liveSweepAt = Date()
             return
         }
@@ -1463,7 +1552,11 @@ struct VideoListView: View {
         }
         .task {
             await load()
-            if let removablePlaylistID {
+            // 説明文は自分の再生リストだけ。
+            // 後で見る／高評価は対象外で通信しない
+            if let removablePlaylistID,
+               removablePlaylistID.hasPrefix("PL")
+                || removablePlaylistID.hasPrefix("VLPL") {
                 headerDescription = await api
                     .playlistMetadata(
                         id: removablePlaylistID)?
@@ -2479,9 +2572,6 @@ struct MyPageView: View {
             }
             libraryRow(icon: "arrow.down.to.line", label: L("オフライン")) {
                 path.append(.downloads)
-            }
-            libraryRow(icon: "rectangle.stack", label: L("登録チャンネル")) {
-                path.append(.subscribedChannels)
             }
         }
     }

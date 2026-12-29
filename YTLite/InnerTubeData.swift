@@ -3941,6 +3941,7 @@ enum ITParse {
                 item.replyCountText = replyText
             }
             item.repliesToken = repliesToken(in: thread)
+            applyCommentActions(to: &item, in: thread)
             seen.insert(item.id)
             result.append(item)
         }
@@ -3951,8 +3952,9 @@ enum ITParse {
             return result
         }
         for renderer in singles {
-            guard let comment = parseCommentRenderer(renderer),
+            guard var comment = parseCommentRenderer(renderer),
                   !seen.contains(comment.id) else { continue }
+            applyCommentActions(to: &comment, in: renderer)
             seen.insert(comment.id)
             result.append(comment)
         }
@@ -3988,6 +3990,10 @@ enum ITParse {
                 entityKey: entry.entityKey,
                 surfaces: surfaces)
             let index = result.count
+            if index < threads.count {
+                applyCommentActions(
+                    to: &item, in: threads[index])
+            }
             if index < threadInfos.count {
                 if let replyText = threadInfos[index].text {
                     item.replyCountText = replyText
@@ -4327,6 +4333,50 @@ enum ITParse {
                 payload: entry?.payload,
                 entityKey: entry?.entityKey,
                 surfaces: surfaces)
+        }
+    }
+
+    /// 自分のコメントの編集params／削除actionを
+    /// アクションメニューから拾う。ラベルで
+    /// 編集・削除を判別し、他人の通報等は拾わない
+    private static func applyCommentActions(
+        to item: inout CommentItem, in node: Any?) {
+        guard let node else { return }
+        walk(node) { d in
+            if item.editParams == nil {
+                for key in ["updateCommentParams",
+                            "editCommentParams"] {
+                    if let value = string(d[key]),
+                       !value.isEmpty {
+                        item.editParams = value
+                        item.editParamsKey = key
+                    }
+                }
+            }
+            let label = text(d["text"]) ?? ""
+            let isDelete = label == "削除"
+                || label.lowercased() == "delete"
+            let isEdit = label == "編集"
+                || label.lowercased() == "edit"
+            guard isDelete || isEdit else { return }
+            if isDelete, item.deleteAction == nil,
+               let endpoint = dict(findValue(
+                   in: d,
+                   key: "performCommentActionEndpoint")),
+               let action = string(endpoint["action"]),
+               !action.isEmpty {
+                item.deleteAction = action
+            }
+            if isEdit, item.editParams == nil {
+                for key in ["updateCommentParams",
+                            "editCommentParams"] {
+                    if let value = findText(in: d, key: key),
+                       !value.isEmpty {
+                        item.editParams = value
+                        item.editParamsKey = key
+                    }
+                }
+            }
         }
     }
 
@@ -4851,7 +4901,7 @@ extension InnerTubeData {
         // 中身が返らない
         let bareID = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
         let isLinked = LinkedPlaylists.contains(bareID)
-        let kind = ["WL", "LL"].contains(bareID)
+        let kind = ["WL", "LL", "LM"].contains(bareID)
             ? bareID : (isLinked ? "linked" : "playlist")
         let diagName = "playlist:\(kind)"
             + (continuation != nil ? ":cont" : "")
@@ -4918,7 +4968,7 @@ extension InnerTubeData {
             return guestPage
                 ?? FeedPage(videos: [], continuation: nil)
         }
-        let needsAuth = ["WL", "LL"].contains(bareID)
+        let needsAuth = ["WL", "LL", "LM"].contains(bareID)
             || (Settings.isLoggedIn && bareID.hasPrefix("PL"))
         let json = try await post(
             "browse", body: body, authenticated: needsAuth,
@@ -4952,8 +5002,8 @@ extension InnerTubeData {
             if Task.isCancelled { return nil }
             guard let json = try? await post(
                 "browse", body: ["browseId": "VL" + bareID],
-                authenticated: authenticated,
-                forceRefresh: true) else { continue }
+                authenticated: authenticated)
+            else { continue }
             if let item = ITParse.playlistHeader(
                 in: json, id: bareID),
                !item.title.isEmpty {
@@ -5727,15 +5777,17 @@ extension InnerTubeData {
     /// 再生リストを作成して動画を入れる。
     /// 成功したら新しいプレイリストID
     func createPlaylist(title: String,
-                        videoID: String,
+                        videoID: String? = nil,
                         privacy: String = "PRIVATE")
         async -> String? {
         guard Settings.isLoggedIn else { return nil }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "title": title,
             "privacyStatus": privacy,
-            "videoIds": [videoID],
         ]
+        if let videoID {
+            body["videoIds"] = [videoID]
+        }
         do {
             let json = try await post(
                 "playlist/create", body: body,
@@ -6132,6 +6184,36 @@ extension InnerTubeData {
         guard let json = try? await post(
             "like/like", body: body,
             authenticated: true, diagName: "likeComment")
+        else { return false }
+        let ok = Self.writeSucceeded(json)
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
+    }
+
+    /// コメント編集
+    func editComment(params: String, paramsKey: String?,
+                     text: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        let body: [String: Any] = [
+            paramsKey ?? "updateCommentParams": params,
+            "commentText": text,
+        ]
+        guard let json = try? await post(
+            "comment/update_comment", body: body,
+            authenticated: true, diagName: "editComment")
+        else { return false }
+        let ok = Self.writeSucceeded(json)
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
+    }
+
+    /// コメント削除
+    func deleteComment(action: String) async -> Bool {
+        guard Settings.isLoggedIn else { return false }
+        guard let json = try? await post(
+            "comment/perform_comment_action",
+            body: ["actions": [action]],
+            authenticated: true, diagName: "deleteComment")
         else { return false }
         let ok = Self.writeSucceeded(json)
         if ok { Self.invalidateEndpoint("next") }

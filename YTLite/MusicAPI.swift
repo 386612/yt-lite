@@ -811,6 +811,44 @@ struct MusicAPI {
     /// FEmusic_liked_videosを取る（TV用IDはWEBで400）
     private func cookieLikedFetch(maxPages: Int)
         async -> (items: [MusicItem], complete: Bool) {
+        // デバイスコード時と同じVLLM（いいねした曲
+        // プレイリストLM）をWEB＋Cookieで取る。
+        // FEmusic_liked_videosは中身がずれるため
+        // 空の時のフォールバックに回す
+        let api = InnerTubeData()
+        var items: [MusicItem] = []
+        var seen = Set<String>()
+        var continuation: String?
+        var pages = 0
+        do {
+            while pages < maxPages {
+                let page = try await api.playlist(
+                    id: "LM", continuation: continuation)
+                pages += 1
+                for video in page.videos
+                where seen.insert(video.id).inserted {
+                    items.append(MusicItem(
+                        id: video.id, title: video.title,
+                        subtitle: video.channelTitle,
+                        thumbnailURL: video.thumbnailURL,
+                        videoID: video.id, browseID: nil,
+                        durationText: video.durationText,
+                        playlistSetVideoID:
+                            video.playlistSetVideoID))
+                }
+                continuation = page.continuation
+                if continuation == nil { break }
+            }
+            if !items.isEmpty {
+                Settings.musicLikedDebug =
+                    "route=WEB+Cookie LM items=\(items.count)"
+                return (items, continuation == nil)
+            }
+        } catch {
+            if error is CancellationError {
+                return (items, false)
+            }
+        }
         do {
             let json = try await post(
                 "browse",

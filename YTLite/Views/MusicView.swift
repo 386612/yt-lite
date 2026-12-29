@@ -6540,21 +6540,10 @@ private struct MusicViewContent: View {
             // 付け外しは通常YouTube側と同じTVHTML5＋OAuth
             // 経路で送る。棚もTV取得
             // なので、取り消し後は棚を取り直して反映を確認する
-            var ok = await dataAPI.rate(
+            // 送信成功を信じる。確認取得はサーバー反映
+            // 遅れで残って見え、失敗扱いに戻してしまう
+            let ok = await dataAPI.rate(
                 videoID: track.id, action: liked ? .remove : .like)
-            if liked, ok {
-                // サーバー反映の遅れで残って見える場合がある
-                // ため少し待って確認する。棚は先頭30件まで
-                // なので、確認できる範囲に残っている場合だけ
-                // 失敗にする。確認できない（nil）場合は
-                // 送信成功をそのまま成功扱いにする
-                try? await Task.sleep(
-                    nanoseconds: 1_000_000_000)
-                if let ids = await api.likedVideoIDs(),
-                   ids.contains(track.id) {
-                    ok = false
-                }
-            }
             state.queueState.likeInFlightIDs.remove(track.id)
             if ok {
                 reflectLikeChange(track: track, liked: !liked)
