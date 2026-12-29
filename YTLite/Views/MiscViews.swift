@@ -3063,29 +3063,6 @@ private struct WidgetLayoutEditor: View {
                 / CGFloat(MusicWidgetConfig.gridRows))
     }
 
-    private func targetCell(part: MusicWidgetPart,
-                            size: CGSize) -> Int {
-        // 吸着先は枠中心基準で判定する。表示位置は
-        // はみ出し防止で寄せられるため、表示位置基準
-        // だと動かしていない部品まで枠がずれる
-        let center = cellCenter(
-            config.placement(part: part, sizeKey: sizeKey),
-            size: size)
-        let x = center.x + dragTranslation.width
-        let y = center.y + dragTranslation.height
-        let column = min(
-            max(Int(x / size.width
-                    * CGFloat(MusicWidgetConfig.gridColumns)),
-                0),
-            MusicWidgetConfig.gridColumns - 1)
-        let row = min(
-            max(Int(y / size.height
-                    * CGFloat(MusicWidgetConfig.gridRows)),
-                0),
-            MusicWidgetConfig.gridRows - 1)
-        return row * MusicWidgetConfig.gridColumns + column
-    }
-
     private var actualSize: CGSize {
         switch sizeKey {
         case "small": return CGSize(width: 158, height: 158)
@@ -3093,8 +3070,15 @@ private struct WidgetLayoutEditor: View {
         default: return CGSize(width: 338, height: 158)
         }
     }
+    private func margin(_ size: CGSize) -> CGFloat {
+        16 * size.width / actualSize.width
+    }
+    private func innerSize(_ size: CGSize) -> CGSize {
+        CGSize(width: size.width - margin(size) * 2,
+               height: size.height - margin(size) * 2)
+    }
     private func scale(_ size: CGSize) -> CGFloat {
-        size.width / actualSize.width
+        size.width / (actualSize.width - 32)
     }
 
     private func textWidth(width: CGFloat) -> CGFloat {
@@ -3164,8 +3148,8 @@ private struct WidgetLayoutEditor: View {
                          ("medium", L("中")),
                          ("large", L("大"))],
                         id: \.0) { key, label in
-                    Button(label) { sizeKey = key }
-                        .buttonStyle(.borderless)
+                    Text(verbatim: label)
+                        .foregroundColor(YTColor.blue)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                         .background(sizeKey == key
@@ -3173,6 +3157,8 @@ private struct WidgetLayoutEditor: View {
                             : Color.clear)
                         .clipShape(RoundedRectangle(
                             cornerRadius: 8))
+                        .contentShape(Rectangle())
+                        .onTapGesture { sizeKey = key }
                 }
             }
             .padding(2)
@@ -3182,25 +3168,6 @@ private struct WidgetLayoutEditor: View {
               GeometryReader { geo in
                 ZStack {
                     previewBackground(size: geo.size)
-                    gridLines(size: geo.size)
-                    if let dragging {
-                        let cell = targetCell(
-                            part: dragging, size: geo.size)
-                        RoundedRectangle(cornerRadius: 6,
-                                         style: .continuous)
-                            .fill(Color.blue.opacity(0.35))
-                            .frame(
-                                width: geo.size.width
-                                    / CGFloat(
-                                        MusicWidgetConfig
-                                            .gridColumns) - 2,
-                                height: geo.size.height
-                                    / CGFloat(
-                                        MusicWidgetConfig
-                                            .gridRows) - 2)
-                            .position(cellCenter(
-                                cell, size: geo.size))
-                    }
                     ForEach(MusicWidgetPart.allCases
                                 .filter { isVisible($0) },
                             id: \.rawValue) { part in
@@ -3220,7 +3187,7 @@ private struct WidgetLayoutEditor: View {
                          contentMode: .fit)
             HStack {
                 Text(verbatim: L(
-                    "部品をドラッグして枠へ移動"))
+                    "部品をドラッグして移動"))
                     .font(.caption)
                     .foregroundColor(YTColor.secondaryText)
                 Spacer()
@@ -3404,48 +3371,15 @@ private struct WidgetLayoutEditor: View {
             + String(format: "%02d", total % 60)
     }
 
-    private func gridLines(size: CGSize) -> some View {
-        ZStack {
-            ForEach(1..<MusicWidgetConfig.gridColumns,
-                    id: \.self) { column in
-                Rectangle()
-                    .fill(Color.white.opacity(
-                        abs(column * 2
-                            - MusicWidgetConfig.gridColumns)
-                            == 1 ? 0.3 : 0.14))
-                    .frame(width: 1, height: size.height)
-                    .position(
-                        x: size.width * CGFloat(column)
-                            / CGFloat(
-                                MusicWidgetConfig.gridColumns),
-                        y: size.height / 2)
-            }
-            ForEach(1..<MusicWidgetConfig.gridRows,
-                    id: \.self) { row in
-                Rectangle()
-                    .fill(Color.white.opacity(
-                        abs(row * 2
-                            - MusicWidgetConfig.gridRows)
-                            == 1 ? 0.3 : 0.14))
-                    .frame(width: size.width, height: 1)
-                    .position(
-                        x: size.width / 2,
-                        y: size.height * CGFloat(row)
-                            / CGFloat(
-                                MusicWidgetConfig.gridRows))
-            }
-        }
-    }
-
     /// 実物と同じ部品を、ドラッグできる形で出す。
     /// 非表示の部品は薄く＋破線枠で、配置だけ
     /// 先に変えられるようにする
     private func previewPart(_ part: MusicWidgetPart,
                              size: CGSize) -> some View {
-        let center = anchor(part: part, size: size)
+        let center = anchor(part: part, size: innerSize(size))
         let isDragging = dragging == part
         let visible = isVisible(part)
-        return partContent(part, size: size)
+        return partContent(part, size: innerSize(size))
             .opacity(visible ? 1 : 0.35)
             .overlay {
                 if selected == part {
@@ -3472,9 +3406,9 @@ private struct WidgetLayoutEditor: View {
             .contentShape(Rectangle())
             .onTapGesture { selected = part }
             .position(
-                x: center.x + (isDragging
+                x: center.x + margin(size) + (isDragging
                     ? dragTranslation.width : 0),
-                y: center.y + (isDragging
+                y: center.y + margin(size) + (isDragging
                     ? dragTranslation.height : 0))
             .zIndex(isDragging ? 1 : 0)
             // Formのスクロールよりドラッグを優先する
@@ -3492,9 +3426,9 @@ private struct WidgetLayoutEditor: View {
                         updated.offsets[
                             "\(sizeKey).\(part.rawValue)"] = [
                             off.x + value.translation.width
-                                / scale(size),
+                                / (size.width / actualSize.width),
                             off.y + value.translation.height
-                                / scale(size)]
+                                / (size.width / actualSize.width)]
                         config = updated
                         dragging = nil
                         dragTranslation = .zero
