@@ -143,6 +143,7 @@ enum L10n {
         "→検索代替": "→ search fallback",
         "「%@」は未対応です。": "\"%@\" is not supported.",
         "「%@」への保存に失敗しました。": "Failed to save to “%@”.",
+        "「%@」からの削除に失敗しました。": "Failed to remove from “%@”.",
         "「後で見る」に保存しました": "Saved to Watch later",
         "あなた": "You",
         "あり": "Yes",

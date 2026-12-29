@@ -5035,24 +5035,40 @@ struct CommentsSheetView: View {
     }
 }
 
-/// 保存先再生リスト選択シート（公式の「保存」）
+/// 保存先再生リスト選択シート（公式の「保存」）。
+/// get_add_to_playlistで保存済み状態まで取り、チェックの
+/// 付け外しで追加／解除する。取れなければ従来の一覧取得へ
+/// 落とし、保存済み不明（チェックなし）で出す
 struct SaveToPlaylistSheet: View {
     let video: VideoItem
     @Environment(\.dismiss) private var dismiss
-    @State private var playlists: [PlaylistItem] = []
+    @State private var options: [SavePlaylistOption] = []
     @State private var isLoading = true
-    @State private var busy = false
+    @State private var busyIDs: Set<String> = []
     @State private var message: String?
     private let api = InnerTubeData()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(verbatim: L("再生リストに保存"))
-                .font(.headline)
-                .foregroundColor(YTColor.primaryText)
-                .padding(.horizontal, 20)
-                .padding(.top, 20)
-                .padding(.bottom, 12)
+            HStack {
+                Text(verbatim: L("再生リストに保存"))
+                    .font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.bold())
+                        .foregroundColor(YTColor.primaryText)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 8)
             if let message {
                 Text(message)
                     .font(.caption)
@@ -5062,59 +5078,134 @@ struct SaveToPlaylistSheet: View {
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    playlistRow(id: "WL", title: L("後で見る"), icon: "clock")
                     if isLoading {
                         ProgressView().tint(YTColor.primaryText)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 16)
                     }
-                    ForEach(playlists) { playlist in
-                        playlistRow(id: playlist.id, title: playlist.title,
-                                    icon: "list.bullet.rectangle")
+                    ForEach(options) { option in
+                        optionRow(option)
                     }
                 }
             }
         }
         .background(YTColor.background)
-        .task {
-            playlists = (await api.myPlaylists()) ?? []
-            isLoading = false
-        }
+        .task { await load() }
     }
 
-    private func playlistRow(id: String, title: String, icon: String) -> some View {
-        Button {
-            Task { await save(to: id, title: title) }
+    private func load() async {
+        if let fetched = await api.savePlaylistOptions(
+            videoID: video.id) {
+            // 後で見るを先頭に。リンク追加分は応答に入らない
+            // ため、保存済み不明として後ろへ足す
+            var merged = fetched.sorted {
+                ($0.id == "WL" ? 0 : 1) < ($1.id == "WL" ? 0 : 1)
+            }
+            let known = Set(merged.map(\.id))
+            for linked in LinkedPlaylists.all()
+            where !known.contains(linked.id) {
+                merged.append(SavePlaylistOption(
+                    playlist: linked, contains: nil))
+            }
+            options = merged
+        } else {
+            let playlists = (await api.myPlaylists()) ?? []
+            options = [SavePlaylistOption(
+                playlist: PlaylistItem(
+                    id: "WL", title: L("後で見る")),
+                contains: nil)]
+                + playlists.filter { $0.id != "WL" }.map {
+                    SavePlaylistOption(
+                        playlist: $0, contains: nil)
+                }
+        }
+        isLoading = false
+    }
+
+    private func optionRow(
+        _ option: SavePlaylistOption) -> some View {
+        let playlist = option.playlist
+        return Button {
+            Task { await toggle(option) }
         } label: {
-            HStack(spacing: 16) {
-                Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundColor(YTColor.primaryText)
-                    .frame(width: 28)
-                Text(title)
-                    .font(.subheadline)
-                    .foregroundColor(YTColor.primaryText)
-                    .lineLimit(1)
+            HStack(spacing: 14) {
+                if playlist.id == "WL" {
+                    Image(systemName: "clock")
+                        .font(.title3)
+                        .foregroundColor(YTColor.primaryText)
+                        .frame(width: 56, height: 32)
+                        .background(YTColor.surfaceDim)
+                        .cornerRadius(6)
+                } else {
+                    CachedImage(url: playlist.thumbnailURL,
+                                maxPixelSize: 168)
+                        .frame(width: 56, height: 32)
+                        .background(YTColor.surfaceDim)
+                        .cornerRadius(6)
+                        .clipped()
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(playlist.title)
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.primaryText)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if let count = playlist.videoCountText,
+                       !count.isEmpty {
+                        Text(count)
+                            .font(.caption)
+                            .foregroundColor(YTColor.secondaryText)
+                            .lineLimit(1)
+                    }
+                }
                 Spacer()
+                if busyIDs.contains(playlist.id) {
+                    ProgressView()
+                        .tint(YTColor.primaryText)
+                        .frame(width: 24, height: 24)
+                } else {
+                    Image(systemName: option.contains == true
+                          ? "checkmark.square.fill" : "square")
+                        .font(.title3)
+                        .foregroundColor(
+                            option.contains == true
+                                ? YTColor.primaryText
+                                : YTColor.secondaryText)
+                        .frame(width: 24, height: 24)
+                }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 13)
+            .padding(.vertical, 10)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(busy)
+        .disabled(busyIDs.contains(playlist.id))
     }
 
-    private func save(to playlistID: String, title: String) async {
-        busy = true
-        if await api.addToPlaylist(playlistID: playlistID, videoID: video.id) {
-            dismiss()
+    private func toggle(_ option: SavePlaylistOption) async {
+        let playlist = option.playlist
+        busyIDs.insert(playlist.id)
+        defer { busyIDs.remove(playlist.id) }
+        let removing = option.contains == true
+        let ok = removing
+            ? await api.removeFromPlaylist(
+                playlistID: playlist.id, video: video)
+            : await api.addToPlaylist(
+                playlistID: playlist.id, videoID: video.id)
+        if ok {
+            message = nil
+            if let index = options.firstIndex(
+                where: { $0.id == playlist.id }) {
+                options[index].contains = !removing
+            }
         } else {
-            message = Lf("「%@」への保存に失敗しました。", "\(title)")
+            message = removing
+                ? Lf("「%@」からの削除に失敗しました。",
+                     "\(playlist.title)")
+                : Lf("「%@」への保存に失敗しました。",
+                     "\(playlist.title)")
         }
-        busy = false
     }
-
 }
 
 /// ライブチャット欄（表示のみ。投稿は削除に

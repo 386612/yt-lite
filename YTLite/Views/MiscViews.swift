@@ -1019,6 +1019,8 @@ struct SubscriptionsView: View {
         // プル更新時はライブ全確認のキャッシュも捨てて
         // 確認し直す（赤丸を最新にするため絞り込みによらない）
         if forceRefresh {
+            // 一括バッジ診断（他文脈guide）。結果が出たら消す
+            Task { await api.guideBadgeProbe() }
             liveSweepAt = nil
             await sweepAllLive()
         }

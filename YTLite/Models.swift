@@ -1229,6 +1229,14 @@ struct PlaylistItem: Identifiable, Hashable, Codable {
     var thumbnailURL: URL?
 }
 
+/// 保存シートの1行。contains は対象動画が入っているか。
+/// nil は不明（リンク追加分・フォールバック取得分）
+struct SavePlaylistOption: Identifiable, Hashable {
+    var playlist: PlaylistItem
+    var contains: Bool?
+    var id: String { playlist.id }
+}
+
 /// リンクから追加したプレイリスト（設定→その他）。
 /// 別アカウントの限定公開・共同制作者プレイリストは
 /// デバイスコード（TV OAuth）の一覧に返らないため、

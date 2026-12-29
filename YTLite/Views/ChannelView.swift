@@ -208,7 +208,7 @@ struct ChannelView: View {
     /// 上へずれながら高さが縮み、チップもプロフィールと
     /// 同じく畳み切って消える（登録タブのアバター行＋
     /// チップ行と同じ処理）。プル時は畳み量0のため
-    /// ヘッダーは止まり、一覧だけ下がる
+    /// ヘッダーは半分追従し、境目が開く
     private func channelHeader(_ channel: ChannelItem) -> some View {
         CollapsingHeader(state: headerState) {
             VStack(alignment: .leading, spacing: 0) {

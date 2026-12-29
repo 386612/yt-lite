@@ -910,7 +910,8 @@ struct InnerTubeData {
     /// 追加通信なし、既に取った応答だけを見る。専用項目に
     /// 分けて他の取得行に押し出されないようにする
     static func recordLiveBadgeDiag(source: String,
-                                    json: [String: Any]) {
+                                    json: [String: Any],
+                                    extra: String = "") {
         var counts: [String: Int] = [:]
         var nodes = 0
         func walk(_ value: Any, depth: Int) {
@@ -942,7 +943,8 @@ struct InnerTubeData {
             key: Diag.liveBadge,
             label: "liveBadge:\(source)",
             line: "liveBadge:\(source): "
-                + (detail.isEmpty ? "バッジ系キーなし" : detail))
+                + (detail.isEmpty ? "バッジ系キーなし" : detail)
+                + (extra.isEmpty ? "" : " " + extra))
     }
 
     /// 書き込み系エンドポイントか（Diag.write へ分ける）
@@ -1103,7 +1105,9 @@ struct InnerTubeData {
                       diagName: String? = nil,
                       resultTTL: (([String: Any]) -> TimeInterval)? = nil,
                       cacheScope: String? = nil,
-                      mwebAuthenticated: Bool = false)
+                      mwebAuthenticated: Bool = false,
+                      authProfileOverride:
+                        InnerTubeTransport.Profile? = nil)
         async throws -> [String: Any] {
         var ttl: TimeInterval
         switch endpoint {
@@ -1119,7 +1123,9 @@ struct InnerTubeData {
                                          lightweight: lightweight,
                                          diagnosticLabel: diagnosticLabel,
                                          diagName: diagName,
-                                         mwebAuthenticated: mwebAuthenticated).json
+                                         mwebAuthenticated: mwebAuthenticated,
+                                         authProfileOverride:
+                                            authProfileOverride).json
         }
         let diagLabel = diagName
             ?? Self.diagSurface(endpoint: endpoint, body: body)
@@ -1268,7 +1274,9 @@ struct InnerTubeData {
                              lightweight: Bool = false,
                              diagnosticLabel: String? = nil,
                              diagName: String? = nil,
-                             mwebAuthenticated: Bool = false)
+                             mwebAuthenticated: Bool = false,
+                             authProfileOverride:
+                                InnerTubeTransport.Profile? = nil)
         async throws -> (json: [String: Any], cacheable: Bool) {
         let diagStartedAt = Date()
         let diagLabel = diagName
@@ -1301,8 +1309,11 @@ struct InnerTubeData {
         else {
             throw APIError.badResponse
         }
+        // authProfileOverrideは一括バッジ診断専用。
+        // 通常経路では使わず、Bearer文脈はTV／MWEBに限る
         let profile: InnerTubeTransport.Profile =
-            useMWEB ? .mweb : (useTV ? .tv : .webData)
+            authProfileOverride
+            ?? (useMWEB ? .mweb : (useTV ? .tv : .webData))
         // MWEB／WEB読み取りはゲスト固定でゲスト用visitorData
         // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
@@ -1313,6 +1324,7 @@ struct InnerTubeData {
             visitorData: visitorData.isEmpty ? nil : visitorData)
         var authApplied = false
         let authRequested = useTV || mwebAuthenticated
+            || authProfileOverride != nil
         if authRequested {
             // TVHTML5文脈はBearerだけ。失敗時はゲストTVで送る。
             // サーバー履歴用TV取得と同じPS4名乗り（profile.tv）で、
@@ -5646,6 +5658,100 @@ extension InnerTubeData {
         ]
         return await editPlaylist(
             body: body, action: "removeFromPlaylist")
+    }
+
+    /// 保存シート用。公式の保存シート専用エンドポイントで
+    /// 再生リスト一覧と「対象動画が入っているか」を1回で取る。
+    /// TV＋OAuthで通るかは実機未確認のため、失敗・0件なら
+    /// nilを返して呼び出し側が従来取得へ落とす。
+    /// 状態が古くならないようキャッシュしない
+    /// （postのTTL対象外エンドポイント）
+    func savePlaylistOptions(videoID: String)
+        async -> [SavePlaylistOption]? {
+        guard OAuth.isLoggedIn else { return nil }
+        let body: [String: Any] = [
+            "videoIds": [videoID],
+            "excludeWatchLater": false,
+        ]
+        guard let json = try? await post(
+            "playlist/get_add_to_playlist", body: body,
+            authenticated: true,
+            diagName: "get_add_to_playlist") else {
+            Self.recordDiagLine(
+                key: Diag.playlist, label: "saveOptions",
+                line: "saveOptions: 取得失敗 フォールバック")
+            return nil
+        }
+        var options: [SavePlaylistOption] = []
+        var seenIDs = Set<String>()
+        ITParse.walkPruning(json) { dict in
+            guard let renderer = ITParse.dict(
+                dict["playlistAddToOptionRenderer"]),
+                  let playlistID = ITParse.string(
+                    renderer["playlistId"]),
+                  !playlistID.isEmpty,
+                  seenIDs.insert(playlistID).inserted
+            else { return false }
+            let containsText = ITParse.string(
+                renderer["containsSelectedVideos"])
+            let contains = containsText == "ALL"
+                || containsText == "SOME"
+                || containsText == "true"
+                || (renderer["isSelected"] as? Bool) == true
+            options.append(SavePlaylistOption(
+                playlist: PlaylistItem(
+                    id: playlistID,
+                    title: ITParse.text(renderer["title"]) ?? "",
+                    videoCountText: ITParse.text(
+                        renderer["subtitle"]),
+                    thumbnailURL: ITParse.imageURL(
+                        renderer["thumbnailRenderer"],
+                        maxWidth: 320)),
+                contains: contains))
+            return true
+        }
+        Self.recordDiagLine(
+            key: Diag.playlist, label: "saveOptions",
+            line: "saveOptions: 件数=\(options.count)"
+                + " 保存済み=\(options.filter { $0.contains == true }.count)")
+        return options.isEmpty ? nil : options
+    }
+
+    /// 一括バッジ診断（2026-12-29）。TV文脈のguideには
+    /// バッジが無かったため、WEB／MWEB／ANDROID文脈へ
+    /// OAuthを付けてguideを取り、バッジ系キーを数える。
+    /// 結果が出たらこの診断ごと消す。登録タブの
+    /// プル更新時だけ呼ぶ（3リクエスト）
+    func guideBadgeProbe() async {
+        guard OAuth.isLoggedIn else { return }
+        let profiles: [(String, InnerTubeTransport.Profile)] = [
+            ("guide-WEB", .webData),
+            ("guide-MWEB", .mweb),
+            ("guide-ANDROID", .android),
+        ]
+        for (source, profile) in profiles {
+            do {
+                let json = try await post(
+                    "guide", body: [:], authenticated: true,
+                    cacheTTL: 0,
+                    diagName: source,
+                    authProfileOverride: profile)
+                var entries = 0
+                ITParse.walk(json) { dict in
+                    if dict["guideEntryRenderer"] != nil {
+                        entries += 1
+                    }
+                }
+                Self.recordLiveBadgeDiag(
+                    source: source, json: json,
+                    extra: "guide項目=\(entries)")
+            } catch {
+                Self.recordDiagLine(
+                    key: Diag.liveBadge,
+                    label: "liveBadge:\(source)",
+                    line: "liveBadge:\(source): 取得失敗")
+            }
+        }
     }
 
     /// 登録チャンネル全一覧。includeTitleless は登録状態の照合用で、

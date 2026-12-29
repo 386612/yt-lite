@@ -6,8 +6,10 @@ import SwiftUI
 /// 一覧は画面全体をスクロールし、先頭にヘッダー高さ分の
 /// 余白を持つ。ヘッダーはその余白へ重ねて置き、
 /// スクロール時は一覧と同速度で上へずれる（同じ一枚に
-/// 見える）。プル時は畳み量0でヘッダーは止まり、
-/// 一覧だけ下がって境目にスピナーが出る（2枚に分かれる）。
+/// 見える）。プル時はヘッダーが引く量の半分ほど追従し、
+/// 一覧との境目が開いてスピナーが出る（2枚に分かれる）。
+/// 完全に止めると境目の開きが引く量そのままになり、
+/// 硬く大きく感じるため追従で減衰させる
 /// 以前はヘッダーの高さ自体を縮めていたため、スクロール
 /// 領域の上端も上がって一覧だけ2倍速で動き、一体感が
 /// 無かった
@@ -44,7 +46,7 @@ final class CollapsingHeaderState: ObservableObject {
     }
 
     /// スクロール量（最上部で0、プルで負）を受け取る。
-    /// プル時は畳み量0のままヘッダーが止まる
+    /// プル時は畳み量0のまま、表示側で半分追従させる
     func updateScroll(_ amount: CGFloat) {
         let pull = min(max(-amount, 0), 80)
         // 同値代入でも通知が飛ぶため、変わった時だけ書く
@@ -82,12 +84,14 @@ struct CollapsingHeader<Content: View>: View {
                 state.updateHeight(newHeight)
             }
             // 背景より後にずらす（前に付けると背景だけ
-            // 元の位置に残る）
-            .offset(y: -state.collapse)
+            // 元の位置に残る）。プル時は引く量の55%だけ
+            // 追従し、境目の開きを45%に減衰させる
+            .offset(y: -state.collapse
+                    + state.pullDistance * 0.55)
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
             .overlay(alignment: .bottom) {
-                if state.pullDistance > 20 {
+                if state.pullDistance > 14 {
                     // 標準同様、引く量で回る（常時回転しない）
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.semibold))
@@ -95,10 +99,10 @@ struct CollapsingHeader<Content: View>: View {
                         .rotationEffect(.degrees(
                             Double(state.pullDistance) * 4))
                         .scaleEffect(0.7 + min(
-                            (state.pullDistance - 20) / 100, 0.3))
+                            (state.pullDistance - 14) / 100, 0.3))
                         .opacity(Double(min(
-                            (state.pullDistance - 20) / 30, 1)))
-                        .offset(y: 36)
+                            (state.pullDistance - 14) / 30, 1)))
+                        .offset(y: 24)
                         .allowsHitTesting(false)
                 }
             }
