@@ -4444,6 +4444,13 @@ struct SettingsSheetView: View {
         .tint(YTColor.blue)
         .navigationTitle(LK("アカウント"))
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showCookieLogin) {
+            CookieLoginView {
+                cookieLoggedIn = CookieAuth.isLoggedIn
+                showCookieLogin = false
+                onChange()
+            }
+        }
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
             if oauthLoggedIn {
@@ -5411,13 +5418,6 @@ struct SettingsSheetView: View {
             }
         } header: {
             infoHeader(L("アカウント"), L("ログイン方法はデバイスコードとCookieの2つ。最終的にはどちらか片方だけでも全部使える形にします。今はデバイスコードが書き込みと個人向け取得、Cookieは登録タブのライブ表示（赤丸）の取得だけに使います。"))
-        }
-        .sheet(isPresented: $showCookieLogin) {
-            CookieLoginView {
-                cookieLoggedIn = CookieAuth.isLoggedIn
-                showCookieLogin = false
-                onChange()
-            }
         }
     }
 
