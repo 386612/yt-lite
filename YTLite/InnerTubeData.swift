@@ -263,6 +263,9 @@ struct InnerTubeData {
             Self.recordLiveBadgeDiag(
                 source: "FEsubscriptions", json: json)
         }
+        if browseID == "FEhistory" {
+            Self.recordHistorySections(json: json)
+        }
         let parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
         if parsed.videos.isEmpty {
             Self.recordDataZero(
@@ -274,6 +277,64 @@ struct InnerTubeData {
         }
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
+    }
+
+    /// 履歴応答の日付セクション見出し診断。
+    /// itemSectionRenderer等のheader文字列を数える
+    static func recordHistorySections(json: [String: Any]) {
+        var titles: [String] = []
+        func text(of node: Any?) -> String {
+            guard let dict = node as? [String: Any]
+            else { return "" }
+            if let simple = dict["simpleText"] as? String {
+                return simple
+            }
+            if let runs = dict["runs"] as? [[String: Any]] {
+                return runs.compactMap {
+                    $0["text"] as? String
+                }.joined()
+            }
+            return ""
+        }
+        func walk(_ node: Any, depth: Int) {
+            guard depth < 14, titles.count < 20 else { return }
+            if let dict = node as? [String: Any] {
+                for key in ["itemSectionRenderer",
+                            "sectionListRenderer",
+                            "richSectionRenderer",
+                            "shelfRenderer"] {
+                    if let section = dict[key]
+                        as? [String: Any],
+                       let header = section["header"]
+                        as? [String: Any] {
+                        for value in header.values {
+                            if let inner = value
+                                as? [String: Any] {
+                                let title = text(
+                                    of: inner["title"])
+                                if !title.isEmpty {
+                                    titles.append(title)
+                                }
+                            }
+                        }
+                    }
+                }
+                for value in dict.values {
+                    walk(value, depth: depth + 1)
+                }
+            } else if let array = node as? [Any] {
+                for value in array {
+                    walk(value, depth: depth + 1)
+                }
+            }
+        }
+        walk(json, depth: 0)
+        recordDiagLine(
+            key: Diag.data, label: "historySections",
+            line: "historySections: "
+                + (titles.isEmpty
+                   ? "見出しなし"
+                   : titles.joined(separator: " / ")))
     }
 
     // MARK: - 検索

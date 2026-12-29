@@ -85,7 +85,8 @@ enum CookieAuth {
     /// WEB文脈リクエストへCookie認証を付ける。
     /// SAPISIDHASHは「時刻 SAPISID origin」のSHA1
     @discardableResult
-    static func apply(to request: inout URLRequest) -> Bool {
+    static func apply(to request: inout URLRequest,
+                      origin: String = Auth.origin) -> Bool {
         let dict = cookies
         guard let sapisid = dict["SAPISID"],
               !sapisid.isEmpty else { return false }
@@ -98,29 +99,21 @@ enum CookieAuth {
         func hash(_ value: String) -> String {
             Insecure.SHA1.hash(
                 data: Data(
-                    "\(timestamp) \(value) \(Auth.origin)"
+                    "\(timestamp) \(value) \(origin)"
                         .utf8))
                 .map { String(format: "%02x", $0) }.joined()
         }
-        var authorization =
+        // 旧実装と同じSAPISIDHASH単独。1P/3Pを足すと
+        // 書き込みで403になる可能性がある
+        let authorization =
             "SAPISIDHASH \(timestamp)_\(hash(sapisid))"
-        if let value = dict["__Secure-1PAPISID"],
-           !value.isEmpty {
-            authorization +=
-                " SAPISID1PHASH \(timestamp)_\(hash(value))"
-        }
-        if let value = dict["__Secure-3PAPISID"],
-           !value.isEmpty {
-            authorization +=
-                " SAPISID3PHASH \(timestamp)_\(hash(value))"
-        }
         request.setValue(authorization,
                          forHTTPHeaderField: "Authorization")
         request.setValue("0",
                          forHTTPHeaderField: "X-Goog-AuthUser")
-        request.setValue(Auth.origin,
+        request.setValue(origin,
                          forHTTPHeaderField: "X-Origin")
-        request.setValue(Auth.origin,
+        request.setValue(origin,
                          forHTTPHeaderField: "Origin")
         return true
     }

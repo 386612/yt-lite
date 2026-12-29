@@ -807,6 +807,37 @@ struct MusicAPI {
         return result
     }
 
+    /// Cookie時のいいねした曲。WEB_REMIX＋Cookieで
+    /// FEmusic_liked_videosを取る（TV用IDはWEBで400）
+    private func cookieLikedFetch(maxPages: Int)
+        async -> (items: [MusicItem], complete: Bool) {
+        do {
+            let json = try await post(
+                "browse",
+                body: ["browseId":
+                    MusicCacheStore.likedBrowseID],
+                cookie: true)
+            let followed = await followTrackContinuation(
+                firstJSON: json, maxPages: maxPages,
+                extractPage: { Self.trackPage(in: $0) }
+            ) { token in
+                try? await self.post(
+                    "browse",
+                    body: ["continuation": token],
+                    cookie: true)
+            }
+            Settings.musicLikedDebug =
+                "route=WEB_REMIX+Cookie items="
+                + "\(followed.items.count)"
+            return (followed.items, followed.exhausted)
+        } catch {
+            Settings.musicLikedDebug =
+                "route=WEB_REMIX+Cookie error="
+                + Self.diagError(error)
+            return ([], false)
+        }
+    }
+
     private func tvLikedFetch(maxPages: Int = 100) async
         -> (items: [MusicItem], complete: Bool) {
         guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
@@ -816,6 +847,16 @@ struct MusicAPI {
                 "route=TV skipped reason=no-oauth"
                 + " oauth=false"
             return ([], false)
+        }
+        if CookieAuth.isLoggedIn {
+            let cookieResult = await cookieLikedFetch(
+                maxPages: maxPages)
+            if !cookieResult.items.isEmpty {
+                return cookieResult
+            }
+            if !OAuth.isLoggedIn {
+                return cookieResult
+            }
         }
         var lines: [String] = []
         for browseID in ["VLLM", MusicCacheStore.likedBrowseID] {
@@ -1615,10 +1656,12 @@ struct MusicAPI {
     private func post(_ endpoint: String,
                       body: [String: Any],
                       cached: Bool = false,
-                      forceRefresh: Bool = false)
+                      forceRefresh: Bool = false,
+                      cookie: Bool = false)
         async throws -> [String: Any] {
         guard cached else {
-            return try await performPost(endpoint, body: body)
+            return try await performPost(endpoint, body: body,
+                                         cookie: cookie)
         }
         // プレイリスト詳細は開くたび全ページ取り直さないよう
         // 300秒キャッシュ＋取得中合流（いいねした曲の
@@ -1683,7 +1726,8 @@ struct MusicAPI {
     }
 
     private func performPost(_ endpoint: String,
-                             body: [String: Any])
+                             body: [String: Any],
+                             cookie: Bool = false)
         async throws -> [String: Any] {
         // 公式WEB_REMIX／ytmusicapiと同じく公開クライアント
         // キーを付ける
@@ -1696,11 +1740,17 @@ struct MusicAPI {
         // Referer・visitorDataの付け方）はInnerTubeTransport
         // へ集約済みの定義を使う。タイムアウトは従来の
         // 未設定（60秒）から共通既定の15秒へ揃える
-        let visitorData = Settings.guestVisitorData
-        let request = InnerTubeTransport.makePost(
+        let visitorData = cookie
+            ? "" : Settings.guestVisitorData
+        var request = InnerTubeTransport.makePost(
             url: url, profile: .webRemix, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData,
             timeout: 15)
+        if cookie {
+            _ = CookieAuth.apply(
+                to: &request,
+                origin: "https://music.youtube.com")
+        }
         let response: URLResponse
         let json: [String: Any]?
         do {
