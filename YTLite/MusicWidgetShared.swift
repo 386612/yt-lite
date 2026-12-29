@@ -85,7 +85,7 @@ struct MusicWidgetConfig: Codable, Equatable {
     /// 旧保存分は読み取り時に位置を保って換算する
     var placementGridVersion = 2
     var offsets: [String: [Double]] = [:]
-    /// 小ウィジェットでプレイリスト一覧画面を出すか。
+    /// ウィジェットでプレイリスト一覧画面を出すか。
     /// 再生中画面の一覧ボタンで立て、再生開始で下ろす。
     /// 曲が無い時はこのフラグによらず一覧を出す
     var showsPlaylistList = false
@@ -323,7 +323,7 @@ struct MusicWidgetConfig: Codable, Equatable {
     }
 }
 
-/// 小ウィジェットの一覧・長押し編集へ出すプレイリスト。
+/// ウィジェットの一覧・長押し編集へ出すプレイリスト。
 /// 本体がライブラリ取得時にApp Groupへ公開する
 /// （ウィジェット拡張からは本体の保存一覧を読めないため）
 struct MusicWidgetPlaylist: Codable, Equatable, Identifiable {
@@ -816,9 +816,13 @@ enum MusicWidgetStore {
         }
     }
 
-    /// 小ウィジェット用に先頭2件へ絞る
+    /// 長押し編集で選ばれたIDを表示用に解決する。
+    /// 削除済み（公開一覧に無い）分は外し、未選択・
+    /// 全滅時は「いいねした曲」「オフライン」を出す。
+    /// 件数はサイズ別上限（小2・中3・大6）へ絞る
     static func resolvedPlaylists(
-        selectedIDs: [String]) -> [MusicWidgetPlaylist] {
+        selectedIDs: [String],
+        limit: Int = 2) -> [MusicWidgetPlaylist] {
         let published = loadPlaylists()
         func lookup(_ id: String) -> MusicWidgetPlaylist? {
             published.first { $0.id == id }
@@ -828,7 +832,7 @@ enum MusicWidgetStore {
         let selected = selectedIDs.compactMap(lookup)
             .filter { seen.insert($0.id).inserted }
         if !selected.isEmpty {
-            return Array(selected.prefix(2))
+            return Array(selected.prefix(max(1, limit)))
         }
         return [MusicWidgetPlaylist.likedID,
                 MusicWidgetPlaylist.offlineID]
@@ -850,7 +854,7 @@ enum MusicWidgetStore {
         return true
     }
 
-    /// 小ウィジェットの一覧表示フラグを切り替える
+    /// ウィジェットの一覧表示フラグを切り替える
     static func setShowsPlaylistList(_ show: Bool, slot: Int) {
         var config = loadConfig(slot: slot)
         guard config.showsPlaylistList != show else { return }
@@ -974,7 +978,7 @@ struct MusicWidgetPreviousIntent: AudioPlaybackIntent {
     }
 }
 
-/// 小ウィジェットの一覧からプレイリストを再生する。
+/// ウィジェットの一覧からプレイリストを再生する。
 /// AudioPlaybackIntentとして本体プロセスで実行され、
 /// 本体側ハンドラがMusicShortcutCommandへ橋渡しする
 struct MusicWidgetPlayPlaylistIntent: AudioPlaybackIntent {
@@ -1033,7 +1037,7 @@ struct MusicWidgetPlayPlaylistIntent: AudioPlaybackIntent {
     }
 }
 
-/// 小ウィジェットの一覧／再生中画面を切り替える。
+/// ウィジェットの一覧／再生中画面を切り替える。
 /// 再生自体には触らない（拡張プロセスで完結する）
 struct MusicWidgetShowListIntent: AppIntent {
     static var title: LocalizedStringResource =
@@ -1142,7 +1146,7 @@ struct MusicWidgetConfigurationIntent:
     static var title: LocalizedStringResource =
         "プレイリストを選択"
     static var description = IntentDescription(
-        "小ウィジェットの一覧に表示するプレイリストを選びます（先頭2件まで表示）。")
+        "ウィジェットの一覧に表示するプレイリストを選びます（小は2件、中は3件、大は6件まで表示）。")
     static var isDiscoverable = false
 
     // WidgetConfigurationIntentのパラメータは

@@ -19,9 +19,9 @@ struct MusicWidgetEntry: TimelineEntry {
     var config = MusicWidgetConfig()
     /// ウィジェット1／2のどちらか（設定・一覧フラグ用）
     var slot = 1
-    /// 小の一覧に出すプレイリスト（解決済み・最大2件）
+    /// 一覧に出すプレイリスト（解決済み・小2/中3/大6件）
     var playlists: [MusicWidgetPlaylist] = []
-    /// プレイリストID→アートワーク（小の時だけ読む。
+    /// プレイリストID→アートワーク（小・中・大の時だけ読む。
     /// 表示のたびにファイルを読まないよう入口で済ませる）
     var playlistArtwork: [String: UIImage] = [:]
     /// オフライン（圏外またはオフラインモード）か
@@ -92,11 +92,19 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
                 artwork = UIImage(data: data)
             }
         }
+        let limit: Int
+        switch family {
+        case .systemMedium: limit = 3
+        case .systemLarge: limit = 6
+        default: limit = 2
+        }
         let playlists = MusicWidgetStore.resolvedPlaylists(
             selectedIDs: configuration.playlists?
-                .map { $0.id } ?? [])
+                .map { $0.id } ?? [],
+            limit: limit)
         var playlistArtwork: [String: UIImage] = [:]
-        if family == .systemSmall {
+        if family == .systemSmall || family == .systemMedium
+            || family == .systemLarge {
             for playlist in playlists {
                 guard let fileName = playlist.artworkFileName,
                       let url = MusicWidgetStore
@@ -241,38 +249,47 @@ struct MusicWidgetView: View {
 
     // MARK: サイズ別
 
-    /// 小だけ、曲が無い時と一覧フラグが立っている時は
+    /// 曲が無い時と一覧フラグが立っている時は
     /// プレイリスト一覧画面になる。再生中画面には
     /// 右上に一覧ボタンを重ねる（配置カスタムとは別枠）
+    private var showsList: Bool {
+        !state.hasTrack || config.showsPlaylistList
+    }
+
+    private var listButton: some View {
+        Button(intent: MusicWidgetShowListIntent(
+            slot: entry.slot, show: true)) {
+            Image(systemName: "list.bullet")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 28, height: 28)
+                .background(
+                    Color.white.opacity(0.2),
+                    in: Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+    }
+
     @ViewBuilder
     private var smallView: some View {
-        if !state.hasTrack || config.showsPlaylistList {
+        if showsList {
             playlistListView
         } else {
             gridView(sizeKey: "small", artworkSize: 40,
                      artworkCorner: 8, titleSize: 14,
                      artistSize: 12, controlSize: 24)
                 .overlay(alignment: .topTrailing) {
-                    Button(intent: MusicWidgetShowListIntent(
-                        slot: entry.slot, show: true)) {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                            .background(
-                                Color.white.opacity(0.2),
-                                in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white)
+                    listButton
                 }
         }
     }
 
-    // MARK: 小・プレイリスト一覧
+    // MARK: プレイリスト一覧（小・中・大）
 
     @ViewBuilder
     private var playlistListView: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading,
+               spacing: family == .systemLarge ? 6 : 8) {
             if state.hasTrack {
                 nowPlayingBar
             } else {
@@ -289,6 +306,14 @@ struct MusicWidgetView: View {
             if entry.playlists.count == 1,
                let playlist = entry.playlists.first {
                 singlePlaylistView(playlist)
+            } else if family == .systemMedium {
+                // 中は縦が狭いため3件を横並びタイルにする
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(entry.playlists) { playlist in
+                        playlistTile(playlist)
+                    }
+                }
+                Spacer(minLength: 0)
             } else {
                 ForEach(entry.playlists) { playlist in
                     playlistRow(playlist)
@@ -323,7 +348,7 @@ struct MusicWidgetView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 22)
-            .background(Color.white.opacity(0.16),
+            .background(Color.black.opacity(0.28),
                         in: Capsule())
             .contentShape(Capsule())
         }
@@ -340,19 +365,23 @@ struct MusicWidgetView: View {
         .opacity(0.85)
     }
 
-    /// 曲数表示。オンライン時は総曲数＋キャッシュ済み、
-    /// オフライン時はキャッシュ済み曲数を主にする
+    /// 曲数表示。キャッシュ済み曲数はダウンロード済み
+    /// アイコン＋曲数で短く出す。オンライン時は
+    /// 総曲数＋キャッシュ済み、オフライン時は
+    /// キャッシュ済み曲数だけにする
     private func countLabel(
-        _ playlist: MusicWidgetPlaylist) -> String {
-        let cached = "キャッシュ\(playlist.cachedCount)曲"
+        _ playlist: MusicWidgetPlaylist) -> Text {
+        let icon = Image(systemName: "arrow.down.circle")
         if entry.isOffline {
-            return cached
+            return Text(
+                "\(icon)\(playlist.cachedCount)曲")
         }
         if let countText = playlist.countText,
            !countText.isEmpty {
-            return "\(countText) · \(cached)"
+            return Text(
+                "\(countText) · \(icon)\(playlist.cachedCount)曲")
         }
-        return cached
+        return Text("\(icon)\(playlist.cachedCount)曲")
     }
 
     /// オフラインでキャッシュが無い行は薄くする
@@ -400,23 +429,33 @@ struct MusicWidgetView: View {
                 playlistID: playlist.id, shuffle: false,
                 slot: entry.slot)) {
                 HStack(spacing: 8) {
-                    playlistIcon(playlist,
-                                 size: state.hasTrack ? 26 : 30)
+                    playlistIcon(
+                        playlist,
+                        size: family == .systemLarge
+                            ? 32
+                            : (state.hasTrack ? 26 : 30))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(playlist.title)
                             .font(.system(
-                                size: 13, weight: .bold))
+                                size: family == .systemLarge
+                                    ? 14 : 13,
+                                weight: .bold))
                             .lineLimit(1)
-                        Text(countLabel(playlist))
-                            .font(.system(size: 10))
+                        countLabel(playlist)
+                            .font(.system(
+                                size: family == .systemLarge
+                                    ? 11 : 10))
                             .opacity(0.75)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             Button(intent: MusicWidgetPlayPlaylistIntent(
                 playlistID: playlist.id, shuffle: true,
                 slot: entry.slot)) {
@@ -431,9 +470,61 @@ struct MusicWidgetView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, state.hasTrack ? 5 : 7)
+        .padding(.vertical,
+                 family == .systemLarge
+                     ? 4 : (state.hasTrack ? 5 : 7))
         .background(
-            Color.white.opacity(0.16),
+            Color.black.opacity(0.28),
+            in: RoundedRectangle(cornerRadius: 14,
+                                 style: .continuous))
+        .opacity(rowOpacity(playlist))
+    }
+
+    /// 中サイズの横並びタイル。タップで通常再生、
+    /// 右下の丸ボタンでシャッフル再生
+    private func playlistTile(
+        _ playlist: MusicWidgetPlaylist) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .top) {
+                playlistIcon(playlist, size: 34)
+                Spacer(minLength: 0)
+                Button(intent: MusicWidgetPlayPlaylistIntent(
+                    playlistID: playlist.id, shuffle: true,
+                    slot: entry.slot)) {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 12,
+                                      weight: .semibold))
+                        .foregroundStyle(
+                            Color(red: 0.78, green: 0.12,
+                                  blue: 0.3))
+                        .frame(width: 28, height: 28)
+                        .background(Color.white, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            Button(intent: MusicWidgetPlayPlaylistIntent(
+                playlistID: playlist.id, shuffle: false,
+                slot: entry.slot)) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(playlist.title)
+                        .font(.system(size: 12, weight: .bold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    countLabel(playlist)
+                        .font(.system(size: 9))
+                        .opacity(0.75)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity,
+                       alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            Color.black.opacity(0.28),
             in: RoundedRectangle(cornerRadius: 14,
                                  style: .continuous))
         .opacity(rowOpacity(playlist))
@@ -447,13 +538,17 @@ struct MusicWidgetView: View {
             if state.hasTrack {
                 // 再生中バーと同居する分、横並びで詰める
                 HStack(spacing: 9) {
-                    playlistIcon(playlist, size: 36)
+                    playlistIcon(
+                        playlist,
+                        size: family == .systemLarge ? 52
+                            : family == .systemMedium ? 44
+                            : 36)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(playlist.title)
                             .font(.system(
                                 size: 15, weight: .bold))
                             .lineLimit(2)
-                        Text(countLabel(playlist))
+                        countLabel(playlist)
                             .font(.system(size: 11))
                             .opacity(0.78)
                             .lineLimit(1)
@@ -461,12 +556,16 @@ struct MusicWidgetView: View {
                     Spacer(minLength: 0)
                 }
             } else {
-                playlistIcon(playlist, size: 44)
+                playlistIcon(
+                    playlist,
+                    size: family == .systemLarge ? 76
+                        : family == .systemMedium ? 52
+                        : 44)
                 Text(playlist.title)
                     .font(.system(size: 16, weight: .bold))
                     .lineLimit(2)
                     .padding(.top, 8)
-                Text(countLabel(playlist))
+                countLabel(playlist)
                     .font(.system(size: 11))
                     .opacity(0.78)
                     .lineLimit(1)
@@ -516,16 +615,32 @@ struct MusicWidgetView: View {
         .opacity(rowOpacity(playlist))
     }
 
+    @ViewBuilder
     private var mediumView: some View {
-        gridView(sizeKey: "medium", artworkSize: 104,
-                 artworkCorner: 12, titleSize: 16,
-                 artistSize: 13, controlSize: 28)
+        if showsList {
+            playlistListView
+        } else {
+            gridView(sizeKey: "medium", artworkSize: 104,
+                     artworkCorner: 12, titleSize: 16,
+                     artistSize: 13, controlSize: 28)
+                .overlay(alignment: .topTrailing) {
+                    listButton
+                }
+        }
     }
 
+    @ViewBuilder
     private var largeView: some View {
-        gridView(sizeKey: "large", artworkSize: 168,
-                 artworkCorner: 16, titleSize: 19,
-                 artistSize: 15, controlSize: 34)
+        if showsList {
+            playlistListView
+        } else {
+            gridView(sizeKey: "large", artworkSize: 168,
+                     artworkCorner: 16, titleSize: 19,
+                     artistSize: 15, controlSize: 34)
+                .overlay(alignment: .topTrailing) {
+                    listButton
+                }
+        }
     }
 
     /// 部品を設定の区切り枠（5列×9行）へ置く。

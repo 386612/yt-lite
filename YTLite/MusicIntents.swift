@@ -230,7 +230,7 @@ final class MusicShortcutCenter: ObservableObject {
     }
 }
 
-/// 小ウィジェットの一覧・長押し編集へ出すプレイリストを
+/// ウィジェットの一覧・長押し編集へ出すプレイリストを
 /// App Groupへ公開する。キャッシュ済み曲数もここで数える
 /// （ウィジェット拡張からはキャッシュストアを読めない）。
 /// アートワークはキャッシュ済み曲の保存済み画像を
@@ -673,7 +673,7 @@ struct MusicPlaylistQuery: EntityStringQuery {
                 Date().timeIntervalSince1970, forKey: savedAtKey)
             UserDefaults.standard.set(scope, forKey: savedScopeKey)
         }
-        // 小ウィジェットの一覧・編集候補へも公開する。
+        // ウィジェットの一覧・編集候補へも公開する。
         // アカウント切替直後の古い結果は公開しない
         if !Settings.isLoggedIn || Auth.loginScope == scope {
             let includeLiked = Settings.isLoggedIn
