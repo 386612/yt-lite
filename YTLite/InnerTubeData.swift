@@ -6762,7 +6762,7 @@ extension ITParse {
                     title = text(r["title"])
                 }
                 if description == nil {
-                    let value = text(r["description"])
+                    let value = text(r["description"]) ?? ""
                     if !value.isEmpty {
                         description = value
                     }
