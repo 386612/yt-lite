@@ -809,7 +809,7 @@ struct MusicAPI {
 
     private func tvLikedFetch(maxPages: Int = 100) async
         -> (items: [MusicItem], complete: Bool) {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             // 対象外（未ログイン）も毎回
             // 記録し、前回のTV結果が残らないようにする
             Settings.musicLikedDebug =
@@ -1598,7 +1598,7 @@ struct MusicAPI {
     /// OAuth未ログイン・取得失敗時は nil
     /// （確認できないので成功とみなす）
     func likedVideoIDs() async -> Set<String>? {
-        guard OAuth.isLoggedIn else { return nil }
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else { return nil }
         // 確認は先頭100件で足りるため1ページだけ取る
         let items = await tvLikedFetch(maxPages: 1).items
         // 空でも取得失敗なら「消えた」と誤判定しない

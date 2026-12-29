@@ -37,9 +37,15 @@ enum CookieAuth {
     @discardableResult
     static func save(from allCookies: [HTTPCookie]) -> Bool {
         var dict: [String: String] = [:]
+        // 同名Cookieがyoutube/google両方にある場合は
+        // youtube.com側を優先する（上書き順でSAPISIDが
+        // google側の値になると認証が通らない）
         for cookie in allCookies
-        where cookie.domain.contains("youtube.com")
-            || cookie.domain.contains("google.com") {
+        where cookie.domain.contains("google.com") {
+            dict[cookie.name] = cookie.value
+        }
+        for cookie in allCookies
+        where cookie.domain.contains("youtube.com") {
             dict[cookie.name] = cookie.value
         }
         // 失敗時は名前だけ診断へ残す（値は出さない）

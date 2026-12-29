@@ -628,10 +628,7 @@ struct InnerTubeData {
         guard let url = URL(
             string: "https://www.youtube.com/youtubei/v1/next")
         else { throw APIError.badResponse }
-        // Cookie認証にゲストvisitorDataを混ぜると
-        // セッション不整合で未ログイン扱いになる
-        let visitorData = cookieAuthenticated
-            ? "" : Settings.guestVisitorData
+        let visitorData = Settings.guestVisitorData
         let request = InnerTubeTransport.makePost(
             url: url, profile: .android,
             body: ["continuation":
@@ -1116,7 +1113,6 @@ struct InnerTubeData {
         let browseID = body["browseId"] as? String
         if authenticated, !cookieAuthenticated,
            !mwebAuthenticated, CookieAuth.isLoggedIn,
-           !Self.isWriteEndpoint(endpoint),
            browseID != "FElibrary",
            browseID != "FEplaylist_aggregation",
            endpoint != "playlist/get_add_to_playlist",
@@ -1322,7 +1318,7 @@ struct InnerTubeData {
             && !mwebAuthenticated
         // 書き込みはTVHTML5＋OAuth固定。未ログインでは送らない
         if Self.isWriteEndpoint(endpoint), !useTV,
-            !mwebAuthenticated {
+            !mwebAuthenticated, !cookieAuthenticated {
             Self.recordWriteGuard(
                 action: diagLabel,
                 reason: "デバイスコード未ログイン")
@@ -1349,7 +1345,10 @@ struct InnerTubeData {
         // だけを使う。TVではtransport側でも落とされる
         // （個人向け取得はTV＋OAuth、書き込みもTV固定。
         // 未ログインの個人向け取得はゲストWEBで空が返る）
-        let visitorData = Settings.guestVisitorData
+        // Cookie認証にゲストvisitorDataを混ぜると
+        // セッション不整合で未ログイン扱いになる
+        let visitorData = cookieAuthenticated
+            ? "" : Settings.guestVisitorData
         var request = InnerTubeTransport.makePost(
             url: url, profile: profile, body: body,
             visitorData: visitorData.isEmpty ? nil : visitorData)
@@ -1378,7 +1377,9 @@ struct InnerTubeData {
                 + " http=\(http) \(bytes / 1024)KB"
                 + " ctx=\(contextName)"
                 + (Self.isWriteEndpoint(endpoint)
-                   ? " route=\(contextName)+OAuth" : "")
+                   ? " route=\(contextName)+"
+                       + (cookieAuthenticated ? "Cookie" : "OAuth")
+                   : "")
                 + " auth=\(authApplied ? "yes" : "no")"
                 + (authenticated && !authApplied
                    ? "（認証要求だが未適用）" : "")
@@ -5015,7 +5016,7 @@ extension InnerTubeData {
         case .dislike: actionName = "dislike"
         case .remove: actionName = "removeLike"
         }
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: actionName,
                 reason: "デバイスコード未ログイン")
@@ -5051,7 +5052,7 @@ extension InnerTubeData {
     /// チャンネル登録/解除。成功したら true。
     func setSubscribed(channelID: String, subscribed: Bool) async -> Bool {
         let actionName = subscribed ? "subscribe" : "unsubscribe"
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: actionName,
                 reason: "デバイスコード未ログイン")
@@ -5126,7 +5127,7 @@ extension InnerTubeData {
     }
 
     func subscriptionState(channelID: String) async -> Bool? {
-        guard OAuth.isLoggedIn, !channelID.isEmpty else { return nil }
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn, !channelID.isEmpty else { return nil }
         if let ids = Self.cachedSubscribedIDs() {
             return ids.contains(channelID)
         }
@@ -5145,7 +5146,7 @@ extension InnerTubeData {
     private func editPlaylist(body: [String: Any],
                               action: String = "editPlaylist")
         async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: action,
                 reason: "デバイスコード未ログイン")
@@ -5175,7 +5176,7 @@ extension InnerTubeData {
 
     /// 「後で見る」に追加（ベストエフォート）。成功したら true。
     func saveToWatchLater(videoID: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "saveToWatchLater",
                 reason: "デバイスコード未ログイン")
@@ -5662,7 +5663,7 @@ extension InnerTubeData {
     /// 共同制作者プレイリストも保存先候補に入り、
     /// 同じ経路で編集を試す
     func addToPlaylist(playlistID: String, videoID: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "addToPlaylist",
                 reason: "デバイスコード未ログイン")
@@ -5685,7 +5686,7 @@ extension InnerTubeData {
     /// 高く評価（LL）はいいね取り消しが削除に当たる
     func removeFromPlaylist(playlistID: String,
                             video: VideoItem) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "removeFromPlaylist",
                 reason: "デバイスコード未ログイン")
@@ -5916,7 +5917,7 @@ extension InnerTubeData {
 
     /// コメント投稿
     func postComment(params: String, text: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "postComment",
                 reason: "デバイスコード未ログイン")
@@ -5939,7 +5940,7 @@ extension InnerTubeData {
 
     /// コメント返信
     func postReply(params: String, text: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "postReply",
                 reason: "デバイスコード未ログイン")
@@ -5960,7 +5961,7 @@ extension InnerTubeData {
 
     /// コメントいいね
     func likeComment(commentID: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "likeComment",
                 reason: "デバイスコード未ログイン")
@@ -5981,7 +5982,7 @@ extension InnerTubeData {
     /// に入っている。認証済みでないと入力欄自体が出ない
     func liveChatSendParams(continuation: String) async
         -> (params: String?, restriction: String?) {
-        guard OAuth.isLoggedIn else { return (nil, nil) }
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else { return (nil, nil) }
         // TVHTML5で入力欄が返らなければMWEBでも試す2段だけ。
         // WEB／VISIONOS文脈へTV発行Bearerを送る試行はしない
         // （文脈不一致で400になる経路を増やすだけのため。
@@ -6028,7 +6029,7 @@ extension InnerTubeData {
 
     /// ライブチャットへ投稿する
     func postLiveChat(params: String, text: String) async -> Bool {
-        guard OAuth.isLoggedIn else {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             Self.recordWriteGuard(
                 action: "postLiveChat",
                 reason: "デバイスコード未ログイン")
