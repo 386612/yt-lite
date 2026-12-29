@@ -628,7 +628,10 @@ struct InnerTubeData {
         guard let url = URL(
             string: "https://www.youtube.com/youtubei/v1/next")
         else { throw APIError.badResponse }
-        let visitorData = Settings.guestVisitorData
+        // Cookie認証にゲストvisitorDataを混ぜると
+        // セッション不整合で未ログイン扱いになる
+        let visitorData = cookieAuthenticated
+            ? "" : Settings.guestVisitorData
         let request = InnerTubeTransport.makePost(
             url: url, profile: .android,
             body: ["continuation":

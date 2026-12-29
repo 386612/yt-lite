@@ -118,6 +118,8 @@ enum CookieAuth {
                          forHTTPHeaderField: "X-Goog-AuthUser")
         request.setValue(Auth.origin,
                          forHTTPHeaderField: "X-Origin")
+        request.setValue(Auth.origin,
+                         forHTTPHeaderField: "Origin")
         return true
     }
 }
