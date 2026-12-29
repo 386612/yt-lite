@@ -137,6 +137,20 @@ private struct UnifiedPlayerView: View {
 private final class CommentPagerState: ObservableObject {
     @Published var page = 0 // 0=コメント 1=チャットリプレイ
     @Published var drag: CGFloat = 0
+    /// 方向ロック。nil=未判定、true=横で確定、
+    /// false=このドラッグでは横追従しない（縦優勢）。
+    /// 一度決めたらドラッグ終了まで変えない（横スワイプ中に
+    /// 指が縦へ逃げても追従が止まらないように）。
+    /// 購読不要なので@Publishedにしない
+    var swipeLockedHorizontal: Bool?
+    /// 1ページ分を越えて引き過ぎた分の基準付け替え量。
+    /// これが無いと、行き過ぎた分だけ指を戻しても
+    /// カードが動かない死に区間になる
+    var swipeRebase: CGFloat = 0
+    /// 進行中ドラッグの開始位置。onEndedが来ないまま
+    /// キャンセルされた場合に、次のドラッグの開始位置が
+    /// 変わったことでロックと基準付け替えを捨てるため
+    var swipeStartLocation: CGPoint?
 }
 
 /// ページャの横ずれ。isReplayCard側は1ページ分右に置く
@@ -148,7 +162,21 @@ private struct CommentPagerOffsetModifier: ViewModifier {
     func body(content: Content) -> some View {
         let offset = -CGFloat(pager.page) * width + pager.drag
             + (isReplayCard ? width : 0)
-        content.offset(x: offset)
+        content
+            .offset(x: offset)
+            // 枠外へはみ出した側の端が枠内に残っても
+            // タップを受けないよう、表示中ページだけ有効
+            .allowsHitTesting(pager.page == (isReplayCard ? 1 : 0))
+    }
+}
+
+/// コメント⇄チャットリプレイの固定枠（公式方式）。
+/// 枠は一つで固定し、中身だけが枠内で横スライドする。
+/// 外側余白（横12・縦6）の内側が枠の範囲
+private struct CommentPagerFrameShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: 12)
+            .path(in: rect.insetBy(dx: 12, dy: 6))
     }
 }
 
@@ -997,8 +1025,8 @@ struct VideoView: View {
         }
     }
 
-    /// チャットリプレイ側のカード。コメントプレビューと
-    /// 同じ寸法・見た目で、押すとリプレイが開く
+    /// チャットリプレイ側の中身。枠は固定側が描くので
+    /// 背景は持たず、押すとリプレイが開く
     private var chatReplayCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -1023,8 +1051,6 @@ struct VideoView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(YTColor.surfaceDim)
-        .cornerRadius(12)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         // コメントプレビューと高さを揃える（実測値）。
@@ -1042,16 +1068,18 @@ struct VideoView: View {
         }
     }
 
-    /// 公式同様、配信終了後はコメントプレビューと
-    /// 「チャットのリプレイ」のカードが横並びになっていて、
-    /// カード全体を横スライドして切り替える。
-    /// 右上の丸印インジケータは固定表示
+    /// 公式同様、配信終了後は枠が一つで固定され、
+    /// コメントプレビューと「チャットのリプレイ」の
+    /// 中身だけが枠内で横スライドして切り替わる。
+    /// 右上の丸印インジケータも固定表示
     @ViewBuilder
     private func commentSwipeContainer<Content: View>(
         @ViewBuilder content: () -> Content) -> some View {
         if hasChatReplay {
-            let width = commentPagerWidth > 0
-                ? commentPagerWidth : UIScreen.main.bounds.width
+            // 移動量は固定枠の内幅（外側余白の横12×2を引く）
+            let width = max(0, (commentPagerWidth > 0
+                ? commentPagerWidth
+                : UIScreen.main.bounds.width) - 24)
             // 横ずれは専用モディファイアだけが購読する。
             // ここでdragを読むとドラッグのたびに動画ページ
             // 全体が再評価されてしまう
@@ -1077,7 +1105,13 @@ struct VideoView: View {
                         pager: commentPager, width: width,
                         isReplayCard: true))
             }
-            .clipped()
+            // 枠は固定で一つだけ描き、中身は枠の形で
+            // 切り抜く（背景ごと滑らせない）
+            .background {
+                CommentPagerFrameShape()
+                    .fill(YTColor.surfaceDim)
+            }
+            .clipShape(CommentPagerFrameShape())
             .overlay(alignment: .topTrailing) {
                 CommentPagerIndicator(pager: commentPager)
                     .padding(.top, 24)
@@ -1097,19 +1131,60 @@ struct VideoView: View {
             .gesture(
                 DragGesture(minimumDistance: 14)
                     .onChanged { value in
-                        // 縦スクロールを邪魔しないよう横優位の時だけ追従
-                        guard abs(value.translation.width)
-                                > abs(value.translation.height) else {
-                            return
+                        if commentPager.swipeStartLocation
+                            != value.startLocation {
+                            commentPager.swipeStartLocation =
+                                value.startLocation
+                            commentPager.swipeLockedHorizontal = nil
+                            commentPager.swipeRebase = 0
                         }
+                        // 方向ロック：最初に横／縦どちらが優勢かで
+                        // このドラッグの扱いを固定する（Music詳細の
+                        // 戻りスワイプと同じ1.15倍判定。判定が付く
+                        // までは追従しない）。横で確定したら、途中で
+                        // 指が縦へ逃げても追従を止めない。縦で確定
+                        // したらこのドラッグでは横追従しない
+                        if commentPager.swipeLockedHorizontal == nil {
+                            let horizontal = abs(value.translation.width)
+                            let vertical = abs(value.translation.height)
+                            if horizontal > vertical * 1.15 {
+                                commentPager.swipeLockedHorizontal = true
+                            } else if vertical > horizontal * 1.15 {
+                                commentPager.swipeLockedHorizontal = false
+                            } else {
+                                return
+                            }
+                        }
+                        guard commentPager.swipeLockedHorizontal == true
+                        else { return }
                         commentSwipeMoved = true
-                        // 端のページでは外側へ引けないようにする
+                        // 端のページでは外側へ引けないようにする。
+                        // 1ページ分を越えて引き過ぎたら基準を
+                        // 付け替え、指を戻した瞬間から追従を
+                        // 再開させる（行き過ぎ分の死に区間を無くす）。
+                        // 外側（原点の向こう）への引き過ぎは付け替え
+                        // ない。付け替えると原点へ戻しただけで
+                        // 反対側へ動き出してしまうため
+                        let raw = value.translation.width
+                            + commentPager.swipeRebase
                         if commentPager.page == 0 {
-                            commentPager.drag = min(
-                                0, max(-width, value.translation.width))
+                            if raw < -width {
+                                commentPager.swipeRebase += -width - raw
+                            } else if raw > 0 {
+                                // 付け替え分だけ原点側へ戻す
+                                // （0を越えて負にはしない）
+                                commentPager.swipeRebase = max(
+                                    0, commentPager.swipeRebase - raw)
+                            }
+                            commentPager.drag = min(0, max(-width, raw))
                         } else {
-                            commentPager.drag = max(
-                                0, min(width, value.translation.width))
+                            if raw > width {
+                                commentPager.swipeRebase += width - raw
+                            } else if raw < 0 {
+                                commentPager.swipeRebase = min(
+                                    0, commentPager.swipeRebase - raw)
+                            }
+                            commentPager.drag = max(0, min(width, raw))
                         }
                     }
                     .onEnded { value in
@@ -1117,15 +1192,25 @@ struct VideoView: View {
                             commentSwipeEndedAt = Date()
                         }
                         commentSwipeMoved = false
-                        let threshold = width * 0.25
+                        // 確定判定は方向ロック後の実効量で行う
+                        // （基準付け替え分を反映し、縦で確定した
+                        // ドラッグではページを変えない）
+                        let wasHorizontal =
+                            commentPager.swipeLockedHorizontal == true
+                        let effective = commentPager.drag
                         let predicted = value.predictedEndTranslation.width
+                            + commentPager.swipeRebase
+                        commentPager.swipeLockedHorizontal = nil
+                        commentPager.swipeRebase = 0
+                        commentPager.swipeStartLocation = nil
+                        let threshold = width * 0.25
                         var target = commentPager.page
-                        if commentPager.page == 0,
-                           value.translation.width < -threshold
+                        if wasHorizontal, commentPager.page == 0,
+                           effective < -threshold
                             || predicted < -width * 0.5 {
                             target = 1
-                        } else if commentPager.page == 1,
-                                  value.translation.width > threshold
+                        } else if wasHorizontal, commentPager.page == 1,
+                                  effective > threshold
                                     || predicted > width * 0.5 {
                             target = 0
                         }
@@ -1135,7 +1220,12 @@ struct VideoView: View {
                         }
                     })
         } else {
+            // リプレイが無い時も同じ固定枠だけ描く
             content()
+                .background {
+                    CommentPagerFrameShape()
+                        .fill(YTColor.surfaceDim)
+                }
         }
     }
 
@@ -1285,8 +1375,6 @@ struct VideoView: View {
                     }
                 }
                 .padding(12)
-                .background(YTColor.surfaceDim)
-                .cornerRadius(12)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
             }
@@ -1316,8 +1404,6 @@ struct VideoView: View {
                     CommentPreviewRowView(comments: comments)
                 }
                 .padding(12)
-                .background(YTColor.surfaceDim)
-                .cornerRadius(12)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .contentShape(Rectangle())

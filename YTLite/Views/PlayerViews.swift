@@ -3445,12 +3445,13 @@ struct PlayerView: View {
                 HStack(spacing: 0) {
                     Spacer()
                     PlayerSettingsSheet(controller: controller,
-                                        danmakuEnabled: $session.danmakuOn) {
+                                        danmakuEnabled: $session.danmakuOn,
+                                        showsCloseButton: true) {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             showSettings = false
                         }
                     }
-                    .frame(width: 380)
+                    .frame(width: 340)
                     .frame(maxHeight: .infinity)
                     // セーフエリア分だけ内容を内側へ寄せ、
                     // 背景は上下・右の画面端まで伸ばす
@@ -3466,9 +3467,9 @@ struct PlayerView: View {
                 .ignoresSafeArea()
                 // HStackは画面全幅のため.move(edge:)だと移動量が
                 // 画面幅分になり、パネルが見えるのは後半だけになる。
-                // パネル幅（380＋右セーフエリア）分だけずらす
+                // パネル幅（340＋右セーフエリア）分だけずらす
                 .transition(.offset(
-                    x: 380 + (interfaceLandscape
+                    x: 340 + (interfaceLandscape
                               ? windowSafeInsets.right : 0)))
             }
 
@@ -4015,8 +4016,8 @@ struct PlayerView: View {
                     VStack {
                         // 間隔2pt＋歯車枠内の円の余白4ptで、
                         // 吹き出し円と歯車円の見た目の間隔は6pt。
-                        // 吹き出し44ptは歯車48ptに対して上下中央に
-                        // 収まり、上端10pt・中心32ptで従来通り
+                        // 吹き出し円40ptは歯車円40ptと同寸で、
+                        // 上端12pt・中心32ptに揃う
                         HStack(spacing: 2) {
                             Button { session.exitFullscreen() } label: {
                                 Image(systemName: "chevron.down")
@@ -4034,7 +4035,7 @@ struct PlayerView: View {
                                     Image(systemName: "text.bubble")
                                         .foregroundColor(.white)
                                         .font(.title3)
-                                        .frame(width: 44, height: 44)
+                                        .frame(width: 40, height: 40)
                                         .ytFrostedCircle()
                                         .contentShape(Circle())
                                 }

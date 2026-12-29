@@ -97,6 +97,9 @@ struct PlayerSettingsBottomPanel: View {
 struct PlayerSettingsSheet: View {
     @ObservedObject var controller: PlayerController
     var danmakuEnabled: Binding<Bool>? = nil
+    /// 横全画面の右側パネルでは、再読み込みを左へ移し、
+    /// 右端に閉じるボタンを置く（縦画面は従来通り）
+    var showsCloseButton = false
     /// シートではなくパネルとして埋め込む時の閉じ方（nilならdismiss）
     var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
@@ -146,10 +149,11 @@ struct PlayerSettingsSheet: View {
                     .ytToolbarGlass(liquidGlass)
                 }
                 if page == .main {
-                    // 「設定」行の右端に再読み込み。位置を保持して
-                    // バッファを捨て、再生し直す。押したら閉じて
-                    // 再生画面へ戻る
-                    ToolbarItem(placement: .topBarTrailing) {
+                    // 再読み込み。位置を保持してバッファを捨て、
+                    // 再生し直す。押したら閉じて再生画面へ戻る。
+                    // 横全画面パネルでは左端、それ以外は右端
+                    ToolbarItem(placement: showsCloseButton
+                                ? .topBarLeading : .topBarTrailing) {
                         Button {
                             controller.reloadCurrentPlayback()
                             close()
@@ -158,6 +162,17 @@ struct PlayerSettingsSheet: View {
                         }
                         .disabled(!controller.canReload)
                         .accessibilityLabel(LK("再読み込み"))
+                    }
+                    .ytToolbarGlass(liquidGlass)
+                }
+                if showsCloseButton {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            close()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .accessibilityLabel(L("閉じる"))
                     }
                     .ytToolbarGlass(liquidGlass)
                 }
