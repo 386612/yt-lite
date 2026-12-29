@@ -1145,11 +1145,13 @@ struct MusicWidgetConfigurationIntent:
         "小ウィジェットの一覧に表示するプレイリストを選びます（先頭2件まで表示）。")
     static var isDiscoverable = false
 
+    // WidgetConfigurationIntentのパラメータは
+    // Optionalでなければならない（未選択はnil）
     @Parameter(title: "プレイリスト")
-    var playlists: [MusicWidgetPlaylistEntity]
+    var playlists: [MusicWidgetPlaylistEntity]?
 
     init() {
-        playlists = []
+        playlists = nil
     }
 
     func perform() async throws -> some IntentResult {

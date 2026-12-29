@@ -21,6 +21,9 @@ struct MusicWidgetEntry: TimelineEntry {
     var slot = 1
     /// 小の一覧に出すプレイリスト（解決済み・最大2件）
     var playlists: [MusicWidgetPlaylist] = []
+    /// プレイリストID→アートワーク（小の時だけ読む。
+    /// 表示のたびにファイルを読まないよう入口で済ませる）
+    var playlistArtwork: [String: UIImage] = [:]
     /// オフライン（圏外またはオフラインモード）か
     var isOffline = false
 }
@@ -48,7 +51,8 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
         for configuration: MusicWidgetConfigurationIntent,
         in context: Context
     ) async -> MusicWidgetEntry {
-        await currentEntry(configuration: configuration)
+        await currentEntry(configuration: configuration,
+                           family: context.family)
     }
 
     func timeline(
@@ -56,7 +60,8 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
         in context: Context
     ) async -> Timeline<MusicWidgetEntry> {
         let entry = await currentEntry(
-            configuration: configuration)
+            configuration: configuration,
+            family: context.family)
         // 状態変化は本体がreloadAllTimelinesで知らせる。
         // 念のため再生中は曲終わり頃、停止中は1時間後に
         // 取り直す（進捗バー自体はtimerIntervalで進む）。
@@ -74,7 +79,8 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
     }
 
     private func currentEntry(
-        configuration: MusicWidgetConfigurationIntent
+        configuration: MusicWidgetConfigurationIntent,
+        family: WidgetFamily
     ) async -> MusicWidgetEntry {
         let state = MusicWidgetStore.load()
             ?? MusicWidgetState()
@@ -86,13 +92,27 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
                 artwork = UIImage(data: data)
             }
         }
+        let playlists = MusicWidgetStore.resolvedPlaylists(
+            selectedIDs: configuration.playlists?
+                .map { $0.id } ?? [])
+        var playlistArtwork: [String: UIImage] = [:]
+        if family == .systemSmall {
+            for playlist in playlists {
+                guard let fileName = playlist.artworkFileName,
+                      let url = MusicWidgetStore
+                          .playlistArtworkURL(
+                              fileName: fileName),
+                      let image = UIImage(
+                          contentsOfFile: url.path)
+                else { continue }
+                playlistArtwork[playlist.id] = image
+            }
+        }
         return MusicWidgetEntry(
             date: Date(), state: state, artwork: artwork,
             config: MusicWidgetStore.loadConfig(slot: slot),
-            slot: slot,
-            playlists: MusicWidgetStore.resolvedPlaylists(
-                selectedIDs: configuration.playlists
-                    .map { $0.id }),
+            slot: slot, playlists: playlists,
+            playlistArtwork: playlistArtwork,
             isOffline: await Self.isOfflineNow())
     }
 
@@ -107,28 +127,44 @@ struct MusicWidgetProvider: AppIntentTimelineProvider {
         }
         let monitor = NWPathMonitor()
         return await withCheckedContinuation { continuation in
-            let lock = NSLock()
-            var resumed = false
-            func resume(_ value: Bool) {
-                lock.lock()
-                let shouldResume = !resumed
-                resumed = true
-                lock.unlock()
-                if shouldResume {
-                    monitor.cancel()
-                    continuation.resume(returning: value)
-                }
-            }
+            let box = OfflineCheckBox(
+                monitor: monitor, continuation: continuation)
             monitor.pathUpdateHandler = { path in
-                resume(path.status == .unsatisfied)
+                box.resume(path.status == .unsatisfied)
             }
             monitor.start(
                 queue: DispatchQueue.global(qos: .utility))
             // 最初の通知が来ない環境でも表示を止めない
             DispatchQueue.global(qos: .utility)
                 .asyncAfter(deadline: .now() + 1) {
-                    resume(false)
+                    box.resume(false)
                 }
+        }
+    }
+}
+
+/// NWPathMonitorの一回確認用。最初の通知か
+/// タイムアウトのどちらか早い方で一度だけ再開する
+private final class OfflineCheckBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private let monitor: NWPathMonitor
+    private let continuation: CheckedContinuation<Bool, Never>
+
+    init(monitor: NWPathMonitor,
+         continuation: CheckedContinuation<Bool, Never>) {
+        self.monitor = monitor
+        self.continuation = continuation
+    }
+
+    func resume(_ value: Bool) {
+        lock.lock()
+        let shouldResume = !resumed
+        resumed = true
+        lock.unlock()
+        if shouldResume {
+            monitor.cancel()
+            continuation.resume(returning: value)
         }
     }
 }
@@ -334,10 +370,7 @@ struct MusicWidgetView: View {
         _ playlist: MusicWidgetPlaylist,
         size: CGFloat) -> some View {
         Group {
-            if let fileName = playlist.artworkFileName,
-               let url = MusicWidgetStore.playlistArtworkURL(
-                   fileName: fileName),
-               let image = UIImage(contentsOfFile: url.path) {
+            if let image = entry.playlistArtwork[playlist.id] {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()

@@ -1,5 +1,7 @@
 import AppIntents
 import Foundation
+import ImageIO
+import UIKit
 import WidgetKit
 
 /// iOSショートカット（App Intents）連携。Music関連の操作を
@@ -257,6 +259,27 @@ enum MusicWidgetPlaylistPublisher {
         return (safe.isEmpty ? "playlist" : safe) + ".img"
     }
 
+    /// ウィジェットのメモリ上限に収まるよう最大256pxの
+    /// JPEGへ縮小する（表示は最大44ptなので十分）。
+    /// ImageIOのサムネイル生成で原寸を展開しない。
+    /// 画像として読めなければnil
+    private static func shrunkArtworkData(
+        _ data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(
+                data as CFData, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, [
+                    kCGImageSourceCreateThumbnailFromImageAlways:
+                        true,
+                    kCGImageSourceThumbnailMaxPixelSize: 256,
+                    kCGImageSourceCreateThumbnailWithTransform:
+                        true,
+                ] as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: thumbnail)
+            .jpegData(compressionQuality: 0.85)
+    }
+
     @MainActor
     private static func publishOnMain(
         playlists: [PlaylistItem],
@@ -281,8 +304,9 @@ enum MusicWidgetPlaylistPublisher {
             for item in cachedItems {
                 guard let artwork = cache.artworkFileURL(
                         for: item),
-                      let data = try? Data(
-                        contentsOf: artwork.url)
+                      let raw = try? Data(
+                        contentsOf: artwork.url),
+                      let data = shrunkArtworkData(raw)
                 else { continue }
                 if MusicWidgetStore.savePlaylistArtwork(
                     data, fileName: fileName) {
@@ -290,9 +314,17 @@ enum MusicWidgetPlaylistPublisher {
                 }
                 return fileName
             }
-            if MusicWidgetStore.playlistArtworkURL(
-                fileName: fileName) != nil {
-                // 前回取得したサムネイルが残っている
+            if let existing = MusicWidgetStore
+                .playlistArtworkURL(fileName: fileName) {
+                // 前回取得したサムネイルが残っている。
+                // 縮小前に置いた大きい分はここで詰める
+                if let raw = try? Data(contentsOf: existing),
+                   raw.count > 60_000,
+                   let data = shrunkArtworkData(raw),
+                   MusicWidgetStore.savePlaylistArtwork(
+                       data, fileName: fileName) {
+                    artworkChanged = true
+                }
                 return fileName
             }
             if let thumbnailURL {
@@ -359,10 +391,11 @@ enum MusicWidgetPlaylistPublisher {
                     .shared.data(from: pending.url),
                   (response as? HTTPURLResponse)?
                     .statusCode == 200,
-                  !data.isEmpty, data.count < 2_000_000
+                  !data.isEmpty, data.count < 2_000_000,
+                  let shrunk = shrunkArtworkData(data)
             else { continue }
             if MusicWidgetStore.savePlaylistArtwork(
-                data, fileName: pending.fileName) {
+                shrunk, fileName: pending.fileName) {
                 fetched = true
             }
             if entries.indices.contains(pending.index) {
