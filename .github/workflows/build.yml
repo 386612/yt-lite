@@ -269,10 +269,17 @@ jobs:
           # レース相手も同時に公開しに来ると、--clobberの
           # 削除とアップロードが交錯してIPAだけ消えた状態に
           # なり得る（実際にapps.jsonだけ残った）。公開前に
-          # 残りのレースrunを止めてから上げる
+          # 残りのレースrunを止めてから上げる。
+          # キュー待ちのrunはrun-nameが付く前で既定名のままの
+          # ことがあるため、名前では絞らない。代わりに自分と
+          # ほぼ同時（±3分）にdispatchされたrunだけを対象にし、
+          # 後から手動実行したrunを巻き込まないようにする。
+          # statusもqueued/in_progressに限らず、未完了なら対象
           if [ "${{ inputs.race }}" = "true" ]; then
+            OWN_EPOCH=$(gh api "repos/$REPO/actions/runs/${{ github.run_id }}" \
+              --jq '.created_at | fromdateiso8601')
             gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
-              --jq ".workflow_runs[] | select(.id != ${{ github.run_id }}) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | endswith(\" race\")) | .id" \
+              --jq ".workflow_runs[] | select(.id != ${{ github.run_id }}) | select(.status != \"completed\") | select((.created_at | fromdateiso8601) >= ($OWN_EPOCH - 180) and (.created_at | fromdateiso8601) <= ($OWN_EPOCH + 180)) | .id" \
             | while read -r ID; do
                 echo "cancelling race run $ID before publish"
                 gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
@@ -296,8 +303,12 @@ jobs:
           SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
+          # 公開前キャンセルと同じ条件（名前で絞らず、自分と
+          # ±3分以内にdispatchされた未完了runだけが対象）
+          OWN_EPOCH=$(gh api "repos/$REPO/actions/runs/$RUN_ID" \
+            --jq '.created_at | fromdateiso8601')
           gh api "repos/$REPO/actions/workflows/build.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=30" \
-            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status == \"queued\" or .status == \"in_progress\") | select(.name | endswith(\" race\")) | .id" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID) | select(.status != \"completed\") | select((.created_at | fromdateiso8601) >= ($OWN_EPOCH - 180) and (.created_at | fromdateiso8601) <= ($OWN_EPOCH + 180)) | .id" \
           | while read -r ID; do
               echo "cancelling race run $ID"
               gh api -X POST "repos/$REPO/actions/runs/$ID/cancel" || true
