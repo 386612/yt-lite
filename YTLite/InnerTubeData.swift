@@ -266,7 +266,11 @@ struct InnerTubeData {
         if browseID == "FEhistory" {
             Self.recordHistorySections(json: json)
         }
-        let parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
+        var parsed = ITParse.feedVideos(in: json, includeShorts: includeShorts)
+        if browseID == "FEhistory" {
+            Self.applyHistorySections(
+                json: json, videos: &parsed.videos)
+        }
         if parsed.videos.isEmpty {
             Self.recordDataZero(
                 label: "browse:\(browseID)"
@@ -277,6 +281,68 @@ struct InnerTubeData {
         }
         return FeedPage(videos: parsed.videos,
                         continuation: parsed.continuation)
+    }
+
+    /// 履歴の日付セクションを動画へ割り当てる
+    static func applyHistorySections(
+        json: [String: Any],
+        videos: inout [VideoItem]) {
+        var sectionByID: [String: String] = [:]
+        func text(of node: Any?) -> String {
+            guard let dict = node as? [String: Any]
+            else { return "" }
+            if let simple = dict["simpleText"] as? String {
+                return simple
+            }
+            if let runs = dict["runs"] as? [[String: Any]] {
+                return runs.compactMap {
+                    $0["text"] as? String
+                }.joined()
+            }
+            return ""
+        }
+        func walk(_ node: Any, depth: Int) {
+            guard depth < 14 else { return }
+            if let dict = node as? [String: Any] {
+                if let section = dict["itemSectionRenderer"]
+                    as? [String: Any],
+                   let header = section["header"]
+                    as? [String: Any] {
+                    var title = ""
+                    for value in header.values {
+                        if let inner = value
+                            as? [String: Any] {
+                            let candidate = text(
+                                of: inner["title"])
+                            if !candidate.isEmpty {
+                                title = candidate
+                            }
+                        }
+                    }
+                    if !title.isEmpty {
+                        let page = ITParse.feedVideos(
+                            in: section,
+                            includeShorts: true)
+                        for video in page.videos
+                        where sectionByID[video.id] == nil {
+                            sectionByID[video.id] = title
+                        }
+                    }
+                }
+                for value in dict.values {
+                    walk(value, depth: depth + 1)
+                }
+            } else if let array = node as? [Any] {
+                for value in array {
+                    walk(value, depth: depth + 1)
+                }
+            }
+        }
+        walk(json, depth: 0)
+        for index in videos.indices {
+            videos[index].historySection =
+                sectionByID[videos[index].id]
+        }
     }
 
     /// 履歴応答の日付セクション見出し診断。
@@ -5443,7 +5509,10 @@ extension InnerTubeData {
             return cookieResult
         }
         guard OAuth.isLoggedIn else {
-            return LinkedPlaylists.all()
+            // Cookie取得が空・失敗。空一覧で上書き
+            // しないようnil（リンク追加分だけなら返す）
+            let linked = LinkedPlaylists.all()
+            return linked.isEmpty ? nil : linked
         }
         return await fetchMyPlaylists(
             cookie: false, forceRefresh: forceRefresh)
@@ -6834,6 +6903,7 @@ extension ITParse {
         var thumbnailURL: URL?
         var countText: String?
         var description: String?
+        var privacy: String?
 
         walkUntil(json) { d in
             for key in ["playlistHeaderRenderer",
@@ -6872,8 +6942,17 @@ extension ITParse {
                     }
                 }
             }
+            if privacy == nil {
+                for key in ["privacy", "privacyStatus"] {
+                    if let value = d[key] as? String,
+                       ["PUBLIC", "UNLISTED", "PRIVATE"]
+                        .contains(value) {
+                        privacy = value
+                    }
+                }
+            }
             return title != nil && thumbnailURL != nil
-                && countText != nil
+                && countText != nil && privacy != nil
         }
         // ヘッダー形式が合わなければ、一覧形式で同じIDの
         // 項目が拾えるかも見る（サイドバー等）
@@ -6890,7 +6969,8 @@ extension ITParse {
         return PlaylistItem(id: id, title: title,
                             videoCountText: countText,
                             thumbnailURL: thumbnailURL,
-                            description: description)
+                            description: description,
+                            privacy: privacy)
     }
 
     /// 再生リスト項目（gridPlaylistRenderer / playlistRenderer /

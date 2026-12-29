@@ -619,6 +619,7 @@ enum L10n {
         "コメントを削除しますか？": "Delete this comment?",
         "コメントを削除できませんでした。": "Couldn't delete comment.",
         "エラー": "Error",
+        "ログイン方法はデバイスコードとCookieの2つ。どちらか片方だけでも使えます。両方ログイン中はCookieを優先し、失敗したらデバイスコードへ切り替えます。再生はどちらでもゲスト取得のままです。": "There are two sign-in methods: device code and Cookie. Either one alone is enough. When both are signed in, Cookie is preferred and it falls back to the device code on failure. Playback uses guest fetching either way.",
         "削除できませんでした": "Couldn't delete",
         "削除できませんでした。": "Couldn't delete.",
         "前回TV空のため検索代替（再試行は次回起動時）": "TV was empty last time, using search fallback (retry on next launch)",

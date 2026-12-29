@@ -1081,6 +1081,8 @@ struct VideoItem: Identifiable, Hashable, Codable {
     /// ショート形式（reelItemRenderer／shortsLockupViewModel等）
     /// 由来の印。旧キャッシュ互換のためOptional（nil=不明）
     var isShort: Bool? = nil
+    /// 履歴の日付セクション見出し
+    var historySection: String? = nil
     var isMembersOnly: Bool = false
     /// 配信・プレミア公開予定（まだ再生できない）
     var isUpcoming: Bool = false
@@ -1241,6 +1243,7 @@ struct PlaylistItem: Identifiable, Hashable, Codable {
     var videoCountText: String?
     var thumbnailURL: URL?
     var description: String? = nil
+    var privacy: String? = nil
 }
 
 /// 保存シートの1行。contains は対象動画が入っているか。

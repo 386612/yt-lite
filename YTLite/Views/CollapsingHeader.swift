@@ -95,22 +95,29 @@ struct CollapsingHeader<Content: View>: View {
                 if state.pullDistance > 14
                     || state.isRefreshing {
                     PullSpinner(
-                        progress: min(
-                            state.pullDistance / 64, 1),
+                        progress: state.pullDistance / 64,
                         isRefreshing: state.isRefreshing)
-                    .offset(y: max(
-                        state.pullDistance * 0.45 / 2, 16)
-                        + 12)
+                        .opacity(state.isRefreshing
+                            ? 1
+                            : min(state.pullDistance / 64, 1))
+                    .offset(y: state.isRefreshing
+                        ? 28
+                        : max(state.pullDistance / 2, 16)
+                            + 12)
                     .allowsHitTesting(false)
                 }
             }
             // 背景より後にずらす（前に付けると背景だけ
-            // 元の位置に残る）。プル時は引く量の55%だけ
-            // 追従し、境目の開きを45%に減衰させる
-            .offset(y: -state.collapse
-                    + state.pullDistance * 0.55)
+            // 元の位置に残る）。プル時は固定し、
+            // 一覧だけが下がる
+            .offset(y: -state.collapse)
             // 畳み切ったらタップ判定を残さない
             .allowsHitTesting(state.collapse < state.height)
+            // 標準refreshableのように発動位置で
+            // 軽く振動させる
+            .sensoryFeedback(
+                .impact(weight: .light),
+                trigger: state.pullDistance >= 64)
     }
 }
 
@@ -121,7 +128,13 @@ struct CollapsingHeader<Content: View>: View {
 struct CollapsingHeaderSpacer: View {
     @ObservedObject var state: CollapsingHeaderState
     var body: some View {
-        Color.clear.frame(height: state.height)
+        // 更新中は標準refreshableのように一覧を
+        // 下げたまま保持し、スピナーの場所を残す
+        Color.clear.frame(
+            height: state.height
+                + (state.isRefreshing ? 56 : 0))
+            .animation(.easeOut(duration: 0.25),
+                       value: state.isRefreshing)
     }
 }
 
@@ -155,8 +168,9 @@ extension View {
 }
 
 
-/// 公式風プルスピナー。引く量で円弧が伸び、
-/// 更新中は円弧のまま回り続ける
+
+/// iOS標準風スピナー。引く量に合わせて回り、
+/// 更新中は一定速度で回り続ける
 private struct PullSpinner: View {
     var progress: CGFloat
     var isRefreshing: Bool
@@ -164,28 +178,30 @@ private struct PullSpinner: View {
 
     var body: some View {
         ZStack {
-            Circle()
-                .stroke(YTColor.surfaceDim, lineWidth: 3)
-            Circle()
-                .trim(from: 0,
-                      to: isRefreshing
-                        ? 0.75
-                        : max(progress * 0.85, 0.08))
-                .stroke(YTColor.secondaryText,
-                        style: StrokeStyle(
-                            lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+            ForEach(0..<8, id: \.self) { index in
+                Capsule()
+                    .fill(YTColor.secondaryText)
+                    .frame(width: 2.5, height: 7)
+                    .offset(y: -8)
+                    .rotationEffect(
+                        .degrees(Double(index) * 45))
+                    .opacity(0.25
+                        + Double(index) * 0.1)
+            }
         }
-        .frame(width: 26, height: 26)
-        .rotationEffect(.degrees(spinning ? 360 : 0))
+        .frame(width: 24, height: 24)
+        .rotationEffect(.degrees(
+            spinning ? 360
+                : Double(min(progress, 1)) * 270))
         .animation(
-            spinning
+            isRefreshing
                 ? .linear(duration: 0.8)
-                    .repeatForever(autoreverses: false)
+                    .repeatForever(
+                        autoreverses: false)
                 : .default,
             value: spinning)
-        .onChange(of: isRefreshing) { _, refreshing in
-            spinning = refreshing
+        .onChange(of: isRefreshing) { _, value in
+            spinning = value
         }
         .onAppear { spinning = isRefreshing }
     }

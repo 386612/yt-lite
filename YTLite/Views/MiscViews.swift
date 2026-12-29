@@ -1353,6 +1353,7 @@ struct VideoListView: View {
     @State private var renameTitle = ""
     @State private var showDelete = false
     @State private var headerDescription: String?
+    @State private var currentPrivacy: String?
     @State private var showEditDescription = false
     @State private var editDescription = ""
 
@@ -1485,20 +1486,44 @@ struct VideoListView: View {
                             showDelete = true
                         }
                         Menu(L("公開範囲")) {
-                            Button(L("公開")) {
+                            Button {
                                 setPrivacy(
                                     removablePlaylistID,
                                     "PUBLIC")
+                            } label: {
+                                if currentPrivacy == "PUBLIC" {
+                                    Label(L("公開"),
+                                          systemImage:
+                                            "checkmark")
+                                } else {
+                                    Text(L("公開"))
+                                }
                             }
-                            Button(L("限定公開")) {
+                            Button {
                                 setPrivacy(
                                     removablePlaylistID,
                                     "UNLISTED")
+                            } label: {
+                                if currentPrivacy == "UNLISTED" {
+                                    Label(L("限定公開"),
+                                          systemImage:
+                                            "checkmark")
+                                } else {
+                                    Text(L("限定公開"))
+                                }
                             }
-                            Button(L("非公開")) {
+                            Button {
                                 setPrivacy(
                                     removablePlaylistID,
                                     "PRIVATE")
+                            } label: {
+                                if currentPrivacy == "PRIVATE" {
+                                    Label(L("非公開"),
+                                          systemImage:
+                                            "checkmark")
+                                } else {
+                                    Text(L("非公開"))
+                                }
                             }
                         }
                     } label: {
@@ -1557,10 +1582,12 @@ struct VideoListView: View {
             if let removablePlaylistID,
                removablePlaylistID.hasPrefix("PL")
                 || removablePlaylistID.hasPrefix("VLPL") {
-                headerDescription = await api
+                let metadata = await api
                     .playlistMetadata(
-                        id: removablePlaylistID)?
-                    .description
+                        id: removablePlaylistID)
+                headerDescription =
+                    metadata?.description
+                currentPrivacy = metadata?.privacy
             }
         }
     }
@@ -1612,7 +1639,9 @@ struct VideoListView: View {
         Task {
             let ok = await api.setPlaylistPrivacy(
                 playlistID: playlistID, privacy: privacy)
-            if !ok {
+            if ok {
+                currentPrivacy = privacy
+            } else {
                 removeAlert =
                     L("公開範囲を変更できませんでした。")
             }
@@ -1732,12 +1761,18 @@ struct HistoryView: View {
             if let monthAgo, date >= monthAgo { return "今月" }
             return "それ以前"
         }
-        let order = ["今日", "昨日", "今週", "今月", "それ以前"]
         let map = recordMap
+        var order: [String] = []
         var grouped: [String: [VideoItem]] = [:]
         for video in filteredVideos(recordMap: map) {
-            grouped[bucket(map[video.id]?.watchedAt),
-                    default: []].append(video)
+            // サーバーの日付セクションを優先し、
+            // 無い分だけローカル記録で分ける
+            let title = video.historySection
+                ?? bucket(map[video.id]?.watchedAt)
+            if grouped[title] == nil {
+                order.append(title)
+            }
+            grouped[title, default: []].append(video)
         }
         return order.compactMap { title in
             grouped[title].map { (title, $0) }
@@ -1765,7 +1800,32 @@ struct HistoryView: View {
                                    pinnedViews: [.sectionHeaders]) {
                             ForEach(currentGroups, id: \.title) { group in
                                 Section {
-                                    ForEach(group.videos) { video in
+                                    // 日付ごとにショートを
+                                    // 横並び、通常動画を縦に
+                                    let shorts = group.videos.filter {
+                                        kind(of: $0,
+                                             recordMap: recordMap)
+                                            == "ショート"
+                                    }
+                                    let normals = group.videos.filter {
+                                        kind(of: $0,
+                                             recordMap: recordMap)
+                                            != "ショート"
+                                    }
+                                    if !shorts.isEmpty {
+                                        ScrollView(
+                                            .horizontal,
+                                            showsIndicators: false) {
+                                            LazyHStack(
+                                                alignment: .top,
+                                                spacing: 12) {
+                                                ForEach(shorts) { short in
+                                                    historyShortCard(short)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ForEach(normals) { video in
                                         VideoRowView(
                                             video: video,
                                             onTap: { session.open(video) })
@@ -1829,6 +1889,35 @@ struct HistoryView: View {
                 }
             }
             .ytToolbarGlass(false)
+        }
+    }
+
+    private func historyShortCard(
+        _ short: VideoItem) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            Rectangle()
+                .fill(YTColor.placeholder)
+                .overlay {
+                    CachedImage(
+                        url: short.thumbnailURL,
+                        maxPixelSize: 640)
+                }
+            Text(short.title)
+                .font(.caption2.bold())
+                .foregroundColor(.white)
+                .lineLimit(2)
+                .shadow(color: .black, radius: 2)
+                .padding(6)
+        }
+        .frame(width: 110, height: 196)
+        .clipped()
+        .cornerRadius(10)
+        .contentShape(Rectangle())
+        .onTapGesture { session.open(short) }
+        .onAppear {
+            if short.id == videos.last?.id {
+                Task { await loadMore() }
+            }
         }
     }
 
@@ -2718,7 +2807,10 @@ struct MyPageView: View {
         }
         historyLoading = false
         if let fetched = await playlistsTask,
-           generation == loadGeneration {
+           generation == loadGeneration,
+           (!fetched.isEmpty || myPlaylists.isEmpty
+            || !Settings.isLoggedIn) {
+            // 空応答で既存一覧を消さない
             myPlaylists = fetched
         }
         playlistsLoading = false
@@ -3904,6 +3996,11 @@ struct SettingsSheetView: View {
         .navigationTitle(LK("診断"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        // 開いた時点で最新診断を読む
+        .onAppear {
+            diagRevision += 1
+            playlistDebug = Settings.playlistDebug
+        }
     }
 
     /// 通信。HUD・リクエスト履歴とそのプレビュー
@@ -5674,7 +5771,7 @@ struct SettingsSheetView: View {
                     .foregroundColor(.red)
             }
         } header: {
-            infoHeader(L("アカウント"), L("ログイン方法はデバイスコードとCookieの2つ。最終的にはどちらか片方だけでも全部使える形にします。今はデバイスコードが書き込みと個人向け取得、Cookieは登録タブのライブ表示（赤丸）の取得だけに使います。"))
+            infoHeader(L("アカウント"), L("ログイン方法はデバイスコードとCookieの2つ。どちらか片方だけでも使えます。両方ログイン中はCookieを優先し、失敗したらデバイスコードへ切り替えます。再生はどちらでもゲスト取得のままです。"))
         }
     }
 
