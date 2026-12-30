@@ -8443,18 +8443,18 @@ private struct MusicVolumeBar: View {
     private var curve = false
 
     /// 音量→バー位置。曲線ON時は左半分で0〜25%
-    private func fraction(for volume: Double) -> Double {
+    private func barFraction(for volume: Double) -> Double {
         curve ? sqrt(min(max(volume, 0), 1)) : volume
     }
 
     /// バー位置→音量
-    private func volume(for fraction: Double) -> Double {
+    private func volumeValue(for fraction: Double) -> Double {
         let f = min(max(fraction, 0), 1)
         return curve ? f * f : f
     }
 
     var body: some View {
-        let fraction = scrubbing ?? fraction(for: volume)
+        let fraction = scrubbing ?? barFraction(for: volume)
         HStack(spacing: 10) {
             Image(systemName: "speaker.fill")
                 .font(.caption2)
@@ -8482,7 +8482,7 @@ private struct MusicVolumeBar: View {
                         .onChanged { value in
                             if dragStartFraction == nil {
                                 dragStartFraction =
-                                    fraction(for: volume)
+                                    barFraction(for: volume)
                             }
                             guard let start = dragStartFraction
                             else { return }
@@ -8493,7 +8493,7 @@ private struct MusicVolumeBar: View {
                                 0), 1)
                             scrubbing = target
                             setter.set(Float(
-                                volume(for: target)))
+                                volumeValue(for: target)))
                         }
                         .onEnded { _ in
                             scrubbing = nil

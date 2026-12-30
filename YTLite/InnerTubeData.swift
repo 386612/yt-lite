@@ -590,6 +590,7 @@ struct InnerTubeData {
                 "next", body: ["continuation": continuation],
                 lightweight: true,
                 diagName: "comments:mweb")
+            Self.recordGIFKeyDiag(json: json, route: "mweb")
             let parsed = ITParse.comments(in: json)
             if parsed.isEmpty,
                Self.emptyFallbackSuppressed("comments") {
@@ -635,6 +636,7 @@ struct InnerTubeData {
         let json = try await post(
             "next", body: ["continuation": continuation],
             diagName: "comments:web")
+        Self.recordGIFKeyDiag(json: json, route: "web")
         let comments = ITParse.comments(in: json)
         let meta = ITParse.commentsPageMeta(in: json)
         if !forceWeb {
@@ -649,6 +651,36 @@ struct InnerTubeData {
         }
         return (comments, meta.continuation,
                 meta.commentCount, meta.sortTokens)
+    }
+
+    /// GIF投稿対応の調査用。コメント応答の中で
+    /// キー名にgifを含む場所を診断へ残す（値自体は
+    /// 残さず、キー名と階層だけ。最大12件）
+    private static func recordGIFKeyDiag(
+        json: [String: Any], route: String) {
+        var found: [String] = []
+        func walk(_ value: Any, _ path: String, _ depth: Int) {
+            guard found.count < 12, depth < 14 else { return }
+            if let dict = value as? [String: Any] {
+                for (key, child) in dict {
+                    if key.lowercased().contains("gif") {
+                        found.append(path + "." + key)
+                    }
+                    walk(child, path + "." + key, depth + 1)
+                }
+            } else if let array = value as? [Any] {
+                for child in array.prefix(40) {
+                    walk(child, path + "[]", depth + 1)
+                }
+            }
+        }
+        walk(json, route, 0)
+        recordDiagLine(
+            key: Diag.data, label: "comments:gifKeys",
+            line: "comments:gifKeys \(route): "
+                + (found.isEmpty
+                    ? "無し"
+                    : found.joined(separator: ", ")))
     }
 
     /// GIF添付URL無しページをWEBで取り直し、

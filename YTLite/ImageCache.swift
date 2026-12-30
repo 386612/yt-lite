@@ -865,6 +865,8 @@ struct CommentAttachmentImageView: View {
     let url: URL
     var aspectRatio: Double? = nil
     var maxWidth: CGFloat = 220
+    /// 通常タップ時（取得・再試行でない時）
+    var onTap: (() -> Void)? = nil
     @State private var image: UIImage?
     @State private var isVideo = false
     @State private var failed = false
@@ -927,6 +929,8 @@ struct CommentAttachmentImageView: View {
             } else if failed {
                 failed = false
                 retryToken += 1
+            } else {
+                onTap?()
             }
         }
         .onAppear { visible = true }

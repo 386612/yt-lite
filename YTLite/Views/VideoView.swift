@@ -3258,6 +3258,8 @@ struct CommentRowView: View {
     /// 返信ボタンは出さない。返信一覧の閲覧・翻訳はそのまま
     var readOnly: Bool = false
     @State private var liked = false
+    /// GIFをタップで閉じた状態（文字だけ表示）
+    @State private var attachmentHidden = false
     @State private var editedText: String?
     @State private var deleted = false
     @State private var showEditComment = false
@@ -3452,15 +3454,37 @@ struct CommentRowView: View {
                         linkify: true, onSeek: onSeek)
                 }
                 if let attachmentURL = comment.attachmentURL {
-                    CommentAttachmentImageView(
-                        url: attachmentURL,
-                        aspectRatio:
-                            comment.attachmentAspectRatio,
-                        maxWidth: preview ? 140 : 220)
-                        // プレビューはタップでシートを
-                        // 開くため添付側で吸わない
-                        .allowsHitTesting(!preview)
+                    if attachmentHidden {
+                        // 閉じたGIFは小さな表示に戻し、
+                        // タップで開き直せる
+                        Button {
+                            attachmentHidden = false
+                        } label: {
+                            Text("GIF")
+                                .font(.caption2.bold())
+                                .foregroundColor(
+                                    YTColor.secondaryText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(YTColor.surface,
+                                            in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                         .padding(.top, 4)
+                    } else {
+                        CommentAttachmentImageView(
+                            url: attachmentURL,
+                            aspectRatio:
+                                comment.attachmentAspectRatio,
+                            maxWidth: preview ? 140 : 220,
+                            onTap: {
+                                attachmentHidden = true
+                            })
+                            // プレビューはタップでシートを
+                            // 開くため添付側で吸わない
+                            .allowsHitTesting(!preview)
+                            .padding(.top, 4)
+                    }
                 }
                 if !preview {
                     HStack(spacing: 18) {
@@ -5714,9 +5738,11 @@ private struct CommentPreviewRowView: View {
             if let comment = comments
                 .pinnedThenCreatorFirst
                 .first(where: {
-                    imagelessEmojiOn
-                        || !store.isImagelessEmojiOnly(
-                            $0.segments)
+                    // GIF付きはプレビューに出さず次を出す
+                    $0.attachmentURL == nil
+                        && (imagelessEmojiOn
+                            || !store.isImagelessEmojiOnly(
+                                $0.segments))
                 }) {
                 CommentRowView(comment: comment,
                                preview: true)
