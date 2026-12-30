@@ -3817,6 +3817,12 @@ struct SettingsSheetView: View {
     private var musicComments = true
     @AppStorage(Settings.musicAudioInfoKey)
     private var musicAudioInfo = true
+    @AppStorage(Settings.musicVolumeBarKey)
+    private var musicVolumeBar = false
+    @AppStorage(Settings.musicVolumeCurveKey)
+    private var musicVolumeCurve = false
+    @AppStorage(Settings.musicRelativeSeekKey)
+    private var musicRelativeSeek = false
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -5289,6 +5295,11 @@ struct SettingsSheetView: View {
                 }
             }
             Toggle(LK("音質表示"), isOn: $musicAudioInfo)
+            Toggle(LK("相対シーク"), isOn: $musicRelativeSeek)
+            Toggle(LK("音量バー"), isOn: $musicVolumeBar)
+            if musicVolumeBar {
+                Toggle(LK("曲線音量"), isOn: $musicVolumeCurve)
+            }
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)

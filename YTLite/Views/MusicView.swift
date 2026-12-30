@@ -3,6 +3,7 @@ import UIKit
 import Combine
 import AVKit
 import AVFoundation
+import MediaPlayer
 import CoreImage
 
 /// YouTube Music専用UI。ホーム左上のロゴタップで切り替わり、
@@ -1342,6 +1343,9 @@ private struct MusicViewContent: View {
     // アートワーク下の音質表示（デフォルトON）
     @AppStorage(Settings.musicAudioInfoKey)
     private var musicAudioInfo = true
+    // 音量バー（デフォルトOFF）
+    @AppStorage(Settings.musicVolumeBarKey)
+    private var musicVolumeBar = false
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -4961,7 +4965,7 @@ private struct MusicViewContent: View {
                 Text(info)
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.4))
-                    .padding(.top, 10)
+                    .padding(.top, 4)
             }
             Spacer()
             }
@@ -5002,7 +5006,7 @@ private struct MusicViewContent: View {
                 // 曲切替時に前曲の位置で伸びないよう作り直す
                 .id(track.id)
                 .padding(.horizontal, 24)
-                .padding(.top, 18)
+                .padding(.top, musicVolumeBar ? 10 : 18)
 
             HStack(spacing: 0) {
                 Button {
@@ -5059,7 +5063,17 @@ private struct MusicViewContent: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
-            .padding(.vertical, 18)
+            .padding(.top, musicVolumeBar ? 8 : 18)
+            .padding(.bottom, musicVolumeBar ? 2 : 18)
+
+            // 音量バー分の高さは下側の余白を詰めて捻出し、
+            // 歌詞・コメント・アートワークのスペースは
+            // 変えない
+            if musicVolumeBar {
+                MusicVolumeBar()
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 6)
+            }
 
             if let error = player.errorMessage {
                 Text(error)
@@ -5148,7 +5162,7 @@ private struct MusicViewContent: View {
                 .accessibilityLabel(L("キュー"))
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 18)
+            .padding(.bottom, musicVolumeBar ? 12 : 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは
@@ -8414,6 +8428,125 @@ struct SkipTrianglesView: View {
     }
 }
 
+/// 音量バー。見た目はシークバーと同じ自前バー
+/// （触ってる間膨らむ）で、音量の読みは
+/// AVAudioSession、書き込みは隠したMPVolumeViewの
+/// スライダー経由（公式APIに音量設定が無いため。
+/// AirPlay先の音量にも追従する）
+private struct MusicVolumeBar: View {
+    @State private var volume: Double =
+        Double(AVAudioSession.sharedInstance().outputVolume)
+    @State private var scrubbing: Double?
+    @State private var dragStartFraction: Double?
+    @State private var setter = VolumeSetter()
+    @AppStorage(Settings.musicVolumeCurveKey)
+    private var curve = false
+
+    /// 音量→バー位置。曲線ON時は左半分で0〜25%
+    private func fraction(for volume: Double) -> Double {
+        curve ? sqrt(min(max(volume, 0), 1)) : volume
+    }
+
+    /// バー位置→音量
+    private func volume(for fraction: Double) -> Double {
+        let f = min(max(fraction, 0), 1)
+        return curve ? f * f : f
+    }
+
+    var body: some View {
+        let fraction = scrubbing ?? fraction(for: volume)
+        HStack(spacing: 10) {
+            Image(systemName: "speaker.fill")
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.55))
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.ultraThinMaterial)
+                        .frame(height: scrubbing != nil ? 12 : 7)
+                    Capsule().fill(Color.white)
+                        .frame(width: width * fraction,
+                               height: scrubbing != nil ? 12 : 7)
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                .animation(.spring(response: 0.35,
+                                   dampingFraction: 0.85),
+                           value: scrubbing != nil)
+                .contentShape(Rectangle())
+                .gesture(
+                    // 相対ドラッグ。誤タップで音量が
+                    // 跳ねないよう、置いた位置では
+                    // 動かさず移動量だけ反映する
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if dragStartFraction == nil {
+                                dragStartFraction =
+                                    fraction(for: volume)
+                            }
+                            guard let start = dragStartFraction
+                            else { return }
+                            let target = min(max(
+                                start + Double(
+                                    value.translation.width
+                                        / width),
+                                0), 1)
+                            scrubbing = target
+                            setter.set(Float(
+                                volume(for: target)))
+                        }
+                        .onEnded { _ in
+                            scrubbing = nil
+                            dragStartFraction = nil
+                        }
+                )
+            }
+            .frame(height: 28)
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.55))
+        }
+        .background {
+            HiddenVolumeView(setter: setter)
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+        }
+        .onReceive(AVAudioSession.sharedInstance()
+            .publisher(for: \.outputVolume)) { value in
+            if scrubbing == nil {
+                volume = Double(value)
+            }
+        }
+    }
+}
+
+/// 隠したMPVolumeViewのスライダーへ音量を書く受け口
+private final class VolumeSetter {
+    weak var slider: UISlider?
+    func set(_ value: Float) {
+        slider?.setValue(value, animated: false)
+        slider?.sendActions(for: .valueChanged)
+    }
+}
+
+private struct HiddenVolumeView: UIViewRepresentable {
+    let setter: VolumeSetter
+
+    func makeUIView(context: Context) -> MPVolumeView {
+        let view = MPVolumeView(frame: .zero)
+        view.showsRouteButton = false
+        view.isUserInteractionEnabled = false
+        DispatchQueue.main.async {
+            setter.slider = view.subviews
+                .compactMap { $0 as? UISlider }.first
+        }
+        return view
+    }
+
+    func updateUIView(_ view: MPVolumeView,
+                      context: Context) {}
+}
+
 private struct MusicSeekBar: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var clock: PlaybackClock
@@ -8421,6 +8554,9 @@ private struct MusicSeekBar: View {
     var fallbackDuration: Double = 0
     var trackID: String = ""
     @State private var scrubbing: Double?
+    @State private var dragStartPosition: Double?
+    @AppStorage(Settings.musicRelativeSeekKey)
+    private var relativeSeek = false
     /// 横ドラッグと判定してシーク中か
     @State private var dragActive = false
     /// 縦ドラッグと判定して無視中か（離すまでシークしない）
@@ -8489,10 +8625,24 @@ private struct MusicSeekBar: View {
                                 }
                                 dragActive = true
                             }
-                            scrubbing = min(
-                                max(Double(value.location.x / width)
-                                    * duration, 0),
-                                duration)
+                            if relativeSeek {
+                                if dragStartPosition == nil {
+                                    dragStartPosition = position
+                                }
+                                let start = dragStartPosition
+                                    ?? position
+                                scrubbing = min(max(
+                                    start + Double(
+                                        value.translation.width
+                                            / width) * duration,
+                                    0), duration)
+                            } else {
+                                scrubbing = min(
+                                    max(Double(value.location.x
+                                               / width)
+                                        * duration, 0),
+                                    duration)
+                            }
                         }
                         .onEnded { value in
                             let wasActive = dragActive
@@ -8501,17 +8651,22 @@ private struct MusicSeekBar: View {
                             dragIgnored = false
                             guard duration > 0, !wasIgnored else {
                                 scrubbing = nil
+                                dragStartPosition = nil
                                 return
                             }
                             // ドラッグ終了位置、タップなら
                             // タップ位置へシークする
+                            // 相対時はタップで動かさない
                             let target = wasActive
                                 ? (scrubbing ?? position)
+                                : relativeSeek
+                                ? position
                                 : min(max(Double(value.location.x
                                                  / width) * duration,
                                           0),
                                       duration)
                             scrubbing = nil
+                            dragStartPosition = nil
                             player.seek(to: target)
                         }
                 )

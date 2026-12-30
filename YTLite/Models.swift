@@ -806,6 +806,19 @@ enum Settings {
     /// デフォルトON）
     static let musicAudioInfoKey = "ytlite.musicAudioInfo"
 
+    /// Music再生画面の音量バー（デフォルトOFF）
+    static let musicVolumeBarKey = "ytlite.musicVolumeBar"
+
+    /// 音量バーの曲線音量（デフォルトOFF）。ONの間は
+    /// バー左半分で音量0〜25%になる曲線で、低音量を
+    /// 細かく決められる。音量バーON時のみ設定に出る
+    static let musicVolumeCurveKey = "ytlite.musicVolumeCurve"
+
+    /// Musicシークバーの相対ドラッグ（デフォルトOFF）。
+    /// ONの間は置いた位置へ飛ばず、移動量だけ
+    /// 再生位置が前後する。タップでは動かない
+    static let musicRelativeSeekKey = "ytlite.musicRelativeSeek"
+
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）
     static let logoTextKey = "ytlite.logoText"
