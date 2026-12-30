@@ -196,7 +196,7 @@ struct RootView: View {
         -> some View {
         if !musicMode, index == 4, let url = accountAvatarURL {
             AvatarView(url: url, size: avatarSize)
-        } else if !musicMode, index == 0 {
+        } else if index == 0 {
             templateTabIcon("HomeTabIcon",
                             size: iconSize + 6,
                             selected: selected)
@@ -662,7 +662,19 @@ struct RootView: View {
             Tab(value: 5) {
                 musicTabContent(0)
             } label: {
-                tabLabel(L("ホーム"), icon: "house.fill")
+                if isLiquidGlassTabBar {
+                    templateTabIcon("HomeTabIcon", size: 23,
+                                    selected: selectedTab == 5)
+                        .accessibilityLabel(L("ホーム"))
+                } else {
+                    Label {
+                        Text(L("ホーム"))
+                    } icon: {
+                        templateTabIcon(
+                            "HomeTabIcon", size: 23,
+                            selected: selectedTab == 5)
+                    }
+                }
             }
             .hidden(!musicMode)
             Tab(value: 6) {
@@ -1521,7 +1533,7 @@ private struct OfficialTabBarView: View {
         -> some View {
         if !musicMode, index == 4, let url = accountAvatarURL {
             AvatarView(url: url, size: avatarSize)
-        } else if !musicMode, index == 0 || index == 1 {
+        } else if index == 0 || (!musicMode && index == 1) {
             Image((index == 0
                    ? "HomeTabIcon" : "ShortsTabIcon")
                   + (selected ? "Fill" : ""))

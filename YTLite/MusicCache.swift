@@ -50,6 +50,9 @@ final class MusicCacheStore: ObservableObject {
         /// 保存時の設定画質（長辺px）。設定が変わったら
         /// その画質で取り直す判定に使う
         var artworkQuality: Int? = nil
+        /// 保存した音声形式のビットレート（kbps）。
+        /// 旧キャッシュはnilで、容量÷長さの逆算で表示する
+        var audioBitrateKbps: Int? = nil
     }
 
     @Published private(set) var items: [Item] = [] {
@@ -738,6 +741,9 @@ final class MusicCacheStore: ObservableObject {
     /// 候補の申告値ではなく実ファイル容量÷実長で出すため、
     /// 旧キャッシュでも表示できる。実長が未補完の間はnil
     func audioBitrateKbps(for item: Item) -> Int? {
+        if let stored = item.audioBitrateKbps, stored > 0 {
+            return stored
+        }
         guard item.bytes > 0,
               let duration = item.durationSeconds,
               duration > 0 else { return nil }
@@ -745,6 +751,23 @@ final class MusicCacheStore: ObservableObject {
             / Double(duration) / 1000
         guard (8...2000).contains(kbps) else { return nil }
         return Int(kbps.rounded())
+    }
+
+    /// 旧キャッシュのビットレート補完。再保存しなくても、
+    /// 再生時に解決した形式が保存済みファイルと同程度
+    /// （逆算値と15%以内）なら、その値を記録する。
+    /// 音質設定が変わって別形式を解決した場合は記録しない
+    func backfillBitrate(videoID: String,
+                         candidate: InnerTube.StreamCandidate) {
+        guard let rate = candidate.audioBitrateKbps, rate > 0,
+              let index = items.firstIndex(where: {
+                  $0.id == videoID
+              }), items[index].audioBitrateKbps == nil,
+              let estimated = audioBitrateKbps(for: items[index]),
+              abs(Double(estimated - rate)) <= Double(rate) * 0.15
+        else { return }
+        items[index].audioBitrateKbps = rate
+        persistItems()
     }
 
     /// 保存済みアートワークの実ピクセル寸法。
@@ -1241,6 +1264,8 @@ final class MusicCacheStore: ObservableObject {
                          sourceBrowseID: String? = nil) {
         // 保存済みでもアートワーク未保存・画質変更分は補う
         if isCached(video.id) {
+            backfillBitrate(videoID: video.id,
+                            candidate: candidate)
             refreshArtworkIfNeeded()
             return
         }
@@ -1353,6 +1378,10 @@ final class MusicCacheStore: ObservableObject {
             return false
         }
         if isCached(video.id) {
+            if let candidate {
+                backfillBitrate(videoID: video.id,
+                                candidate: candidate)
+            }
             refreshArtworkIfNeeded()
             return true
         }
@@ -1754,7 +1783,9 @@ final class MusicCacheStore: ObservableObject {
                           artworkFileName: artworkFileName,
                           artworkBytes: artworkBytes,
                           artworkQuality: artworkFileName == nil
-                              ? nil : artworkQuality),
+                              ? nil : artworkQuality,
+                          audioBitrateKbps:
+                              fetchCandidate.audioBitrateKbps),
                      at: 0)
         persistItems()
         enforceLimit()
@@ -1901,7 +1932,7 @@ final class MusicCacheStore: ObservableObject {
                 if data == nil {
                     // 試行済みとしてセッション内固定されるため、
                     // 失敗した事実を診断に残す
-                    Diag.record(Diag.dearrow,
+                    Diag.record(Diag.musicCache,
                         "アートワーク補完失敗 quality=\(quality)"
                             + "（試行済み固定）")
                 }
@@ -1919,7 +1950,7 @@ final class MusicCacheStore: ObservableObject {
                 guard (try? data.write(to: artworkURL,
                                        options: .atomic)) != nil
                 else {
-                    Diag.record(Diag.dearrow,
+                    Diag.record(Diag.musicCache,
                         "アートワーク保存失敗 quality=\(quality)"
                             + "（試行済み固定）")
                     continue

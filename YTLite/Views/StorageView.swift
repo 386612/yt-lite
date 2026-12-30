@@ -1619,7 +1619,10 @@ struct MusicCacheListView: View {
         _ item: MusicCacheStore.Item) -> String {
         var parts: [String] = []
         if let kbps = musicCache.audioBitrateKbps(for: item) {
-            parts.append(Lf("約%@kbps", "\(kbps)"))
+            // 直接記録した値はそのまま、逆算分だけ「約」を付ける
+            parts.append(item.audioBitrateKbps != nil
+                         ? "\(kbps)kbps"
+                         : Lf("約%@kbps", "\(kbps)"))
         }
         if item.artworkFileName == nil {
             parts.append(L("アートワークなし"))

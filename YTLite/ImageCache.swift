@@ -260,7 +260,7 @@ final class ImageCache {
         diagLock.unlock()
         guard shouldRecord else { return }
         Diag.record(
-            Diag.dearrow,
+            Diag.data,
             "画像取得失敗: host=\(host) size=\(size)"
                 + " 候補\(candidates)件 理由=\(reason)"
                 + "（間引き中\(suppressed)件）")
@@ -1373,7 +1373,7 @@ final class AvatarStore: ObservableObject {
             return
         }
         Diag.record(
-            Diag.dearrow,
+            Diag.data,
             "\(reason)（\(Int(Self.failureRetryInterval))秒後に"
                 + "再試行可、間引き中\(suppressedDiagCount)件）")
         lastDiagAt = Date()

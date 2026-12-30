@@ -244,11 +244,14 @@ struct SearchView: View {
                         ForEach(results) { video in
                             VideoCardView(video: video,
                                           onVideoTap: {
-                                              close()
+                                              // 検索は閉じずに残す。
+                                              // プレーヤーを閉じたら
+                                              // 検索結果へ戻れる
+                                              voice.stop()
                                               session.open(video)
                                           },
                                           onLiveVideoTap: {
-                                              close()
+                                              voice.stop()
                                               session.open($0)
                                           }) { channelID in
                                 close()

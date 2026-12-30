@@ -208,25 +208,19 @@ struct VideoCardView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytDeArrowSettingChanged)) { _ in
+            dearrowTitle = DeArrowStore.shared.title(for: video.id)
+            dearrowThumbnail = DeArrowStore.shared
+                .thumbnailURL(for: video.id)
+        }
         .task(id: video.id) {
-            ThumbnailBadge(video: video)
-        }
-        .overlay(alignment: .topLeading) {
-            if video.isMembersOnly {
-                MembersOnlyBadge()
+            if await DeArrowStore.shared.entry(for: video.id) != nil {
+                dearrowTitle = DeArrowStore.shared.title(for: video.id)
+                dearrowThumbnail = DeArrowStore.shared
+                    .thumbnailURL(for: video.id)
             }
         }
-        .overlay(alignment: .bottom) {
-            if let percent = video.watchedPercent, percent > 0 {
-                WatchedProgressBar(percent: percent)
-            }
-        }
-        // 16:9でないサムネイル（sddefault/hqdefaultの4:3等）は
-        // fill表示で画像の実フレームが枠より縦に大きくなり、
-        // clipped()で見た目は切れても当たり判定が上下の黒い
-        // 余白へはみ出していた。判定を表示枠（16:9）に一致させる
-        .clipped()
-        .contentShape(Rectangle())
     }
 
     private var infoRow: some View {
@@ -391,6 +385,12 @@ struct VideoRowView: View {
                 ThumbnailFrameStore.shared.record(frame, for: video.id)
             }
             onTap?()
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytDeArrowSettingChanged)) { _ in
+            dearrowTitle = DeArrowStore.shared.title(for: video.id)
+            dearrowThumbnail = DeArrowStore.shared
+                .thumbnailURL(for: video.id)
         }
         .task(id: video.id) {
             if await DeArrowStore.shared.entry(for: video.id) != nil {

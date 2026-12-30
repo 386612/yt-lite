@@ -2822,7 +2822,25 @@ struct MyPageView: View {
         if Settings.isLoggedIn {
             if let page = try? await api.history(forceRefresh: forceRefresh),
                generation == loadGeneration {
-                historyPreview = Array(page.videos.prefix(10))
+                // 履歴一覧と同じ並び（ローカル記録を先頭に、
+                // サーバー履歴を重複なしで続ける）。プレビュー
+                // だけサーバー順だと一覧と順番が食い違う
+                let hidden = Set(Settings.hiddenHistoryIDs)
+                var seen = Set<String>()
+                var merged: [VideoItem] = []
+                for record in LocalWatchHistory.records
+                where !hidden.contains(record.video.id) {
+                    if seen.insert(record.video.id).inserted {
+                        merged.append(record.video)
+                    }
+                }
+                for video in page.videos
+                where !hidden.contains(video.id) {
+                    if seen.insert(video.id).inserted {
+                        merged.append(video)
+                    }
+                }
+                historyPreview = Array(merged.prefix(10))
             }
         } else {
             historyPreview = []
@@ -3797,6 +3815,8 @@ struct SettingsSheetView: View {
     private var musicGapless = false
     @AppStorage(Settings.musicCommentsKey)
     private var musicComments = true
+    @AppStorage(Settings.musicAudioInfoKey)
+    private var musicAudioInfo = true
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -5268,6 +5288,7 @@ struct SettingsSheetView: View {
                     }
                 }
             }
+            Toggle(LK("音質表示"), isOn: $musicAudioInfo)
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)

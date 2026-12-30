@@ -54,6 +54,10 @@ extension Notification.Name {
     /// isOffline（圏外判定との合成）の更新に使う
     static let ytOfflineModeChanged =
         Notification.Name("ytlite.offlineModeChanged")
+    /// DeArrowトグルの変更。表示中のカードが即座に
+    /// 元のタイトル／サムネイルへ戻るために使う
+    static let ytDeArrowSettingChanged =
+        Notification.Name("ytlite.dearrowSettingChanged")
     static let ytPlayerRateWarning =
         Notification.Name("ytlite.playerRateWarning")
 }
@@ -624,7 +628,12 @@ enum Settings {
             UserDefaults.standard.object(forKey: dearrowThumbnailKey) == nil
                 || UserDefaults.standard.bool(forKey: dearrowThumbnailKey)
         }
-        set { UserDefaults.standard.set(newValue, forKey: dearrowThumbnailKey) }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: dearrowThumbnailKey)
+            NotificationCenter.default.post(
+                name: .ytDeArrowSettingChanged, object: nil)
+        }
     }
 
     static var dearrowTitleEnabled: Bool {
@@ -632,7 +641,12 @@ enum Settings {
             UserDefaults.standard.object(forKey: dearrowTitleKey) == nil
                 || UserDefaults.standard.bool(forKey: dearrowTitleKey)
         }
-        set { UserDefaults.standard.set(newValue, forKey: dearrowTitleKey) }
+        set {
+            UserDefaults.standard.set(newValue,
+                                      forKey: dearrowTitleKey)
+            NotificationCenter.default.post(
+                name: .ytDeArrowSettingChanged, object: nil)
+        }
     }
 
     // MARK: 再生
@@ -786,6 +800,11 @@ enum Settings {
     /// YouTubeコメントを閲覧のみで表示する。
     /// 取得は開いた時だけで、OFFではボタン自体を出さない
     static let musicCommentsKey = "ytlite.musicComments"
+
+    /// Music再生画面のアートワーク下の音質表示
+    /// （コーデック・サンプリングレート・ビットレート。
+    /// デフォルトON）
+    static let musicAudioInfoKey = "ytlite.musicAudioInfo"
 
     /// 左上ロゴ文字（設定→表示→外観。空・空白だけなら
     /// 既定のYTLiteを表示する）

@@ -264,6 +264,7 @@ enum L10n {
         "コメディ": "Comedy",
         "コメント": "Comments",
         "コメントボタン": "Comments button",
+        "音質表示": "Audio quality info",
         "コメントがありません": "No comments",
         "ONにすると、Music再生画面の下部にコメントボタンを出します。押すとアートワークと差し替えて、その曲のYouTubeコメントを表示します（閲覧のみ）。コメントの取得は開いた時だけ行います。": "When on, a comments button appears at the bottom of the Music player. Tapping it replaces the artwork with the song's YouTube comments (view only). Comments are fetched only when opened.",
         "コメントを追加…": "Add a comment…",

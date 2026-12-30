@@ -283,6 +283,13 @@ enum InnerTube {
         /// AVPlayerが長さを約2倍に誤認して後半を無音で
         /// 再生し続けることがあるため、表示・終端の補正に使う
         var expectedDuration: Double? = nil
+        /// 音声のみ形式のビットレート（kbps）。
+        /// Musicキャッシュの音質表示用に保存時に記録する
+        var audioBitrateKbps: Int? = nil
+        /// 音声のみ形式のコーデック名（例: AAC）と
+        /// サンプリングレート（Hz）。再生画面の音質表示用
+        var audioCodec: String? = nil
+        var audioSampleRate: Int? = nil
         /// 音声のみ／プログレッシブ形式の全体長
         /// （contentLength）。Musicキャッシュ取得の区切りを
         /// 共通Fetcherと同じ時間換算（約25秒分）で
@@ -731,6 +738,9 @@ enum InnerTube {
                         streamKind: stream.kind,
                         audioOnlyFormat: stream.audioOnlyFormat,
                         expectedDuration: stream.expectedDuration,
+                        audioBitrateKbps: stream.audioBitrateKbps,
+                        audioCodec: stream.audioCodec,
+                        audioSampleRate: stream.audioSampleRate,
                         contentLength: stream.contentLength))
                     // MusicはAAC→HLSの順。AAC候補が再生で
                     // 失敗したら、同じ応答のHLSへ落とす
@@ -2211,7 +2221,10 @@ enum InnerTube {
         -> (url: URL, audioOnlyFormat: Bool,
             expectedDuration: Double?,
             kind: StreamCandidate.StreamKind,
-            contentLength: Int64?) {
+            contentLength: Int64?,
+            audioBitrateKbps: Int?,
+            audioCodec: String?,
+            audioSampleRate: Int?) {
         // Music解決では、再生可否で落ちる応答も含めて
         // 音声形式一覧を先に診断へ残す（選択が決まったら
         // 下で選択印付きに上書きする）
@@ -2271,18 +2284,27 @@ enum InnerTube {
                let audioURL = URL(string: urlText) {
                 recordMusicAudioFormats(
                     adaptive: adaptive, selectedURL: urlText)
+                let rate = audioBitrate(audio)
+                let mime = (audio["mimeType"] as? String) ?? ""
+                let codec = mime.contains("mp4a") ? "AAC"
+                    : mime.contains("opus") ? "Opus" : nil
+                let sampleRate = (audio["audioSampleRate"]
+                    as? String).flatMap(Int.init)
+                    ?? (audio["audioSampleRate"] as? Int)
                 return (audioURL, true,
                         expectedDuration(from: json, format: audio,
                                          url: audioURL),
                         .audioOnly,
-                        contentLength(of: audio))
+                        contentLength(of: audio),
+                        rate > 0 ? rate / 1000 : nil,
+                        codec, sampleRate)
             }
         }
 
         // HLS（ライブ・通常動画ともマニフェストで返る）
         if let hls = streaming["hlsManifestUrl"] as? String,
            let hlsURL = URL(string: hls) {
-            return (hlsURL, false, nil, .hls, nil)
+            return (hlsURL, false, nil, .hls, nil, nil, nil, nil)
         }
 
         // プログレッシブ形式（音声+映像一体）。signatureCipher のものは使えない。
@@ -2293,7 +2315,8 @@ enum InnerTube {
                     if let urlText = format["url"] as? String,
                        let streamURL = URL(string: urlText) {
                         return (streamURL, false, nil, .progressive,
-                                contentLength(of: format))
+                                contentLength(of: format), nil,
+                                nil, nil)
                     }
                 }
             }
@@ -2302,7 +2325,8 @@ enum InnerTube {
                 if let urlText = format["url"] as? String,
                    let streamURL = URL(string: urlText) {
                     return (streamURL, false, nil, .progressive,
-                            contentLength(of: format))
+                            contentLength(of: format), nil,
+                            nil, nil)
                 }
             }
         }

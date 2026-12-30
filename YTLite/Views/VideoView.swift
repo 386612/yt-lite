@@ -647,6 +647,10 @@ struct VideoView: View {
             guard !Task.isCancelled else { return }
             await loadDetails()
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytDeArrowSettingChanged)) { _ in
+            dearrowTitle = DeArrowStore.shared.title(for: video.id)
+        }
         .task(id: video.id) {
             // 自動画のDeArrowタイトルだけ個別に待つ（ストア全体の
             // 購読をやめた代わり。詳細取得の遅延とは独立に進める）

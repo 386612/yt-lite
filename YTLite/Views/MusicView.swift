@@ -1339,6 +1339,9 @@ private struct MusicViewContent: View {
     // コメントボタン（デフォルトON）
     @AppStorage(Settings.musicCommentsKey)
     private var musicCommentsEnabled = true
+    // アートワーク下の音質表示（デフォルトON）
+    @AppStorage(Settings.musicAudioInfoKey)
+    private var musicAudioInfo = true
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -4801,6 +4804,36 @@ private struct MusicViewContent: View {
             }
     }
 
+    /// アートワーク下の音質表示（例: AAC · 44.1kHz ·
+    /// 128kbps）。取れた分だけ出す。キャッシュ再生で
+    /// 候補が無い時は記録済みビットレートだけ出す
+    private var audioInfoText: String? {
+        var parts: [String] = []
+        if let candidate = player.currentStreamCandidate,
+           candidate.audioOnlyFormat {
+            if let codec = candidate.audioCodec {
+                parts.append(codec)
+            }
+            if let rate = candidate.audioSampleRate, rate > 0 {
+                let khz = Double(rate) / 1000
+                parts.append(khz == khz.rounded()
+                             ? "\(Int(khz))kHz"
+                             : String(format: "%.1fkHz", khz))
+            }
+            if let kbps = candidate.audioBitrateKbps {
+                parts.append("\(kbps)kbps")
+            }
+        }
+        if parts.isEmpty, let track = currentTrack,
+           let item = musicCache.items.first(where: {
+               $0.id == track.id
+           }), let kbps = musicCache.audioBitrateKbps(for: item) {
+            parts.append(item.audioBitrateKbps != nil
+                         ? "\(kbps)kbps" : "約\(kbps)kbps")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private func nowPlayingView(_ track: VideoItem) -> some View {
         VStack(spacing: 0) {
             HStack {
@@ -4924,6 +4957,12 @@ private struct MusicViewContent: View {
                     }
                 }
                 .padding(.horizontal, 28)
+            if musicAudioInfo, let info = audioInfoText {
+                Text(info)
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.4))
+                    .padding(.top, 10)
+            }
             Spacer()
             }
 
