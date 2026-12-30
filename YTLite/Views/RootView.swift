@@ -198,11 +198,11 @@ struct RootView: View {
             AvatarView(url: url, size: avatarSize)
         } else if !musicMode, index == 0 {
             templateTabIcon("HomeTabIcon",
-                            size: iconSize + 3,
+                            size: iconSize + 6,
                             selected: selected)
         } else if !musicMode, index == 1 {
             templateTabIcon("ShortsTabIcon",
-                            size: iconSize + 3,
+                            size: iconSize + 6,
                             selected: selected)
         } else {
             Image(systemName: icon)
@@ -608,7 +608,7 @@ struct RootView: View {
                 homeTabContent
             } label: {
                 if isLiquidGlassTabBar {
-                    templateTabIcon("HomeTabIcon", size: 20,
+                    templateTabIcon("HomeTabIcon", size: 23,
                                     selected: selectedTab == 0)
                         .accessibilityLabel(L("ホーム"))
                 } else {
@@ -616,7 +616,7 @@ struct RootView: View {
                         Text(L("ホーム"))
                     } icon: {
                         templateTabIcon(
-                            "HomeTabIcon", size: 20,
+                            "HomeTabIcon", size: 23,
                             selected: selectedTab == 0)
                     }
                 }
@@ -626,7 +626,7 @@ struct RootView: View {
                 shortsTabContent
             } label: {
                 if isLiquidGlassTabBar {
-                    templateTabIcon("ShortsTabIcon", size: 20,
+                    templateTabIcon("ShortsTabIcon", size: 23,
                                     selected: selectedTab == 1)
                         .accessibilityLabel(L("ショート"))
                 } else {
@@ -634,7 +634,7 @@ struct RootView: View {
                         Text(L("ショート"))
                     } icon: {
                         templateTabIcon(
-                            "ShortsTabIcon", size: 20,
+                            "ShortsTabIcon", size: 23,
                             selected: selectedTab == 1)
                     }
                 }
@@ -1528,8 +1528,8 @@ private struct OfficialTabBarView: View {
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(width: iconSize + 3,
-                       height: iconSize + 3)
+                .frame(width: iconSize + 6,
+                       height: iconSize + 6)
         } else {
             Image(systemName: icon)
                 .font(.system(size: iconSize, weight: weight))
