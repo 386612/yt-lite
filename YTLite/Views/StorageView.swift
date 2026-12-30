@@ -939,6 +939,7 @@ struct StorageManagementView: View {
                         + " lastError="
                         + (musicCache.lastError ?? "なし"))
             }
+            musicCache.flushPersistedItems()
             let persisted = persistedRecordCount(
                 key: "ytlite.musicCache.items")
             if persisted != musicCache.items.count {
@@ -1585,6 +1586,7 @@ struct MusicCacheListView: View {
                     + "（再生中の曲の可能性） lastError="
                     + (musicCache.lastError ?? "なし"))
         }
+        musicCache.flushPersistedItems()
         let persisted = persistedRecordCount(
             key: "ytlite.musicCache.items")
         if persisted != musicCache.items.count {

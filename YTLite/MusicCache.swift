@@ -2282,6 +2282,12 @@ final class MusicCacheStore: ObservableObject {
     /// ような、直近分が失われても次回補える更新用。
     /// 最後の更新から2秒後、遅くとも最初の予約から
     /// 10秒後にまとめて書く。前面を離れる時も書き切る
+    /// 永続化キューに溜まった書き込みの完了を待つ。
+    /// 削除直後の照合が古い保存件数を読まないため
+    func flushPersistedItems() {
+        Self.persistQueue.sync {}
+    }
+
     private func persistItemsDebounced() {
         let now = Date()
         if persistItemsPendingSince == nil {

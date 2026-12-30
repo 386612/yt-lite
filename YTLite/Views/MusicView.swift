@@ -326,6 +326,8 @@ final class MusicLyricsState: ObservableObject {
     @Published var lyricsLoadingID: String?
     @Published var lyricsFailedIDs: Set<String> = []
     @Published var showLyricsProviderPicker: Bool = false
+    /// 提供元シートでiを押した提供元（説明表示用）
+    @Published var lyricsInfoProvider: LyricsProvider?
     /// この曲で取得を試して取れなかった歌詞提供元
     /// （曲ID→提供元）。手動選択シートで押せなくする。
     /// 未取得（自動取得が成功して下位を試していない等）の
@@ -1271,6 +1273,12 @@ private struct MusicViewContent: View {
     private var showLyricsProviderPicker: Bool {
         get { state.lyricsState.showLyricsProviderPicker }
         nonmutating set { state.lyricsState.showLyricsProviderPicker = newValue }
+    }
+    private var lyricsInfoProvider: LyricsProvider? {
+        get { state.lyricsState.lyricsInfoProvider }
+        nonmutating set {
+            state.lyricsState.lyricsInfoProvider = newValue
+        }
     }
     private var lyricsUnavailableProviders:
         [String: Set<LyricsProvider>] {
@@ -5646,13 +5654,6 @@ private struct MusicViewContent: View {
                     Toggle(LK("アートワーク"), isOn: Binding(
                         get: { waveformArtworkOn },
                         set: { setWaveformArtworkOn($0) }))
-                    Toggle(L("アートワーク遷移アニメーション"), isOn: $musicArtworkAnimation)
-                    Picker(L("切り替えアニメーション"), selection: $artworkTransition) {
-                        Text(L("オフ")).tag("existing")
-                        Text(L("クロスフェード")).tag("crossfade")
-                        Text(L("スライド")).tag("slide")
-                        Text(L("シャッフル")).tag("shuffle")
-                    }
                     Picker(L("アートワーク位置"), selection: Binding(
                         get: { artworkPosition },
                         set: { setArtworkPosition($0) })) {
@@ -5877,6 +5878,7 @@ private struct MusicViewContent: View {
                                 lyricsUnavailableProviders[track.id]?
                                     .contains(provider) == true
                                 && displayed != provider
+                            HStack(spacing: 2) {
                             Button {
                                 selectLyricsProvider(provider,
                                                      track: track)
@@ -5900,6 +5902,10 @@ private struct MusicViewContent: View {
                                             == track.id)
                             }
                             .disabled(unavailable)
+                            SettingsInfoButton {
+                                lyricsInfoProvider = provider
+                            }
+                            }
                             .listRowBackground(Color.clear)
                         }
                     }
@@ -5924,6 +5930,14 @@ private struct MusicViewContent: View {
         .preferredColorScheme(.dark)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .sheet(item: Binding(
+            get: { lyricsInfoProvider },
+            set: { lyricsInfoProvider = $0 })) { provider in
+            LyricsProviderInfoSheet(provider: provider) {
+                lyricsInfoProvider = nil
+            }
+            .preferredColorScheme(.dark)
+        }
     }
 
     /// 提供元シート最上層の誤差調整。±0.1秒ずつ、

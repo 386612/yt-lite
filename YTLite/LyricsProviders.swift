@@ -66,21 +66,25 @@ private final class MusixmatchTokenCache {
 /// 他の画面には影響しない。歌詞画面を開いた時だけ取得し、
 /// 結果は曲ごとにメモリキャッシュされる（MusicView側）。
 
-/// 歌詞提供元。並び順がそのまま既定の取得順
+/// 歌詞提供元。並び順がそのまま既定の取得順。
+/// 動画ID一致→単語同期→行同期→YouTube字幕→
+/// プレーン（公式・Genius）。行同期内はカバー範囲の
+/// 広い順で、匿名トークン頼みのMusixmatchや
+/// スクレイピング系は後ろ
 enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
-    case lrclib
+    case simpMusic
+    case unison
     case betterLyrics
     case lyricsPlus
-    case simpMusic
     case biniLyrics
-    case kuGou
-    case official
-    case youtubeCaptions
-    case musixmatch
     case paxSenix
     case lrcRed
-    case unison
+    case lrclib
+    case kuGou
+    case musixmatch
     case megalobiz
+    case youtubeCaptions
+    case official
     case genius
 
     var id: String { rawValue }
@@ -125,6 +129,40 @@ enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
             return L("プレーン（同期なし）")
         }
     }
+
+    /// 設定画面のiボタンで出す詳しい説明
+    var infoText: String {
+        switch self {
+        case .simpMusic:
+            return L("SimpMusicのコミュニティ歌詞DB。YouTubeの動画IDで引くため誤マッチが起きにくい。同期歌詞（行・単語は投稿次第）。カバー範囲は投稿次第で狭め。")
+        case .unison:
+            return L("BetterLyrics系のコミュニティ歌詞DB。まず動画IDで引き、無ければ曲名・アーティスト・長さで検索して一致確認する。同期歌詞（行・単語は投稿次第）。カバー範囲は投稿次第で狭め。")
+        case .betterLyrics:
+            return L("Apple Music由来の単語同期歌詞（TTML）。ミラー2件を順に試す。カバー範囲はApple Musicの歌詞がある曲。")
+        case .lyricsPlus:
+            return L("単語・音節同期歌詞。ミラー2件を順に試す。")
+        case .biniLyrics:
+            return L("単語同期歌詞のAPI。")
+        case .paxSenix:
+            return L("iTunes検索で曲を特定し、Apple Music由来の単語同期歌詞（TTML）を取る。")
+        case .lrcRed:
+            return L("単語同期歌詞の検索サイト。検索して候補ページから取得する。")
+        case .lrclib:
+            return L("コミュニティ投稿の行同期歌詞DB。カバー範囲が広い。曲名・アーティスト・長さで照合する。")
+        case .kuGou:
+            return L("中国の音楽サービスKuGouの行同期歌詞。曲検索→候補→LRC取得。中華圏の曲に強い。")
+        case .musixmatch:
+            return L("Musixmatchの行同期歌詞。匿名トークン経由で取るため、仕様変更で使えなくなることがある。カバー範囲は広い。")
+        case .megalobiz:
+            return L("Megalobizの無料API（キー不要）の行同期歌詞。曖昧検索のため照合して採用する。デフォルトではオフ。")
+        case .youtubeCaptions:
+            return L("再生中動画の字幕トラックを歌詞として使う。字幕がある動画だけ。タイミングは字幕の表示時刻。")
+        case .official:
+            return L("YouTube Music公式の歌詞。同期なし（プレーン）。同期歌詞が全滅した時だけ取得する。")
+        case .genius:
+            return L("Geniusの歌詞ページから取得するプレーン歌詞（同期なし）。HTML取得で通信量が重く、公式と役割が重なるためデフォルトではオフ。")
+        }
+    }
 }
 
 extension Settings {
@@ -160,11 +198,20 @@ extension Settings {
         }
     }
 
-    /// 無効化された歌詞提供元（取得しない）
+    /// デフォルトで無効な提供元。Geniusはプレーンで
+    /// 公式と重なりHTML取得が重い、Megalobizは曖昧検索で
+    /// 他の行同期と重なるため。設定で有効化できる
+    static let defaultDisabledLyricsProviders:
+        Set<LyricsProvider> = [.genius, .megalobiz]
+
+    /// 無効化された歌詞提供元（取得しない）。
+    /// 未保存時はデフォルト無効分を返す
     static var disabledLyricsProviders: Set<LyricsProvider> {
         get {
-            Set((UserDefaults.standard
-                .stringArray(forKey: lyricsDisabledKey) ?? [])
+            guard let saved = UserDefaults.standard
+                .stringArray(forKey: lyricsDisabledKey)
+            else { return defaultDisabledLyricsProviders }
+            return Set(saved
                 .compactMap(LyricsProvider.init(rawValue:)))
         }
         set {

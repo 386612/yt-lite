@@ -379,12 +379,16 @@ struct MusicWidgetView: View {
         .buttonStyle(.plain)
     }
 
+    /// オフライン表示。小は幅が無いためアイコンだけ
     private var offlineBadge: some View {
         HStack(spacing: 2) {
             Image(systemName: "wifi.slash")
                 .font(.system(size: 9, weight: .semibold))
-            Text("オフライン")
-                .font(.system(size: 9, weight: .semibold))
+            if family != .systemSmall {
+                Text("オフライン")
+                    .font(.system(size: 9,
+                                  weight: .semibold))
+            }
         }
         .opacity(0.85)
     }

@@ -43,7 +43,7 @@ private struct PulsingDot: View {
     }
 }
 
-private struct SettingsInfoButton: View {
+struct SettingsInfoButton: View {
     var action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -55,6 +55,36 @@ private struct SettingsInfoButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L("詳細"))
+    }
+}
+
+/// 歌詞提供元の説明シート。設定とプレーヤーの
+/// 提供元シートで共通
+struct LyricsProviderInfoSheet: View {
+    var provider: LyricsProvider
+    var onClose: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(provider.displayName)
+                    .font(.headline)
+                    .foregroundColor(YTColor.primaryText)
+                Spacer()
+                Button(L("閉じる")) { onClose() }
+                    .font(.subheadline.weight(.semibold))
+            }
+            Text(provider.detail)
+                .font(.caption)
+                .foregroundColor(.gray)
+            Text(verbatim: provider.infoText)
+                .font(.subheadline)
+                .foregroundColor(YTColor.secondaryText)
+            Spacer()
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .presentationDetents([.medium])
+        .ytSheetBackground()
     }
 }
 
@@ -3755,6 +3785,10 @@ struct SettingsSheetView: View {
     private var musicArtworkMatchAspect = false
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
+    @AppStorage(Settings.musicArtworkAnimationKey)
+    private var musicArtworkAnimation = true
+    @AppStorage(Settings.artworkTransitionKey)
+    private var artworkTransition = "shuffle"
     @AppStorage(Settings.musicPlaylistIconFollowTrackKey)
     private var playlistIconFollowTrack = false
     @AppStorage(Settings.musicCrossfadeKey)
@@ -5204,18 +5238,6 @@ struct SettingsSheetView: View {
 
     private var musicSection: some View {
         Section(LK("音楽")) {
-            Toggle(LK("アートワーク背景"),
-                   isOn: $musicAmbientBackground)
-            Toggle(isOn: $playlistIconFollowTrack) {
-                HStack(spacing: 2) {
-                    Text(verbatim: L("アイコンを再生中の曲にする"))
-                    SettingsInfoButton {
-                        settingsInfo = SettingsInfo(
-                            title: L("アイコンを再生中の曲にする"),
-                            message: L("ONにすると、再生元プレイリストのアイコンが再生中の曲のアートワークにフェードで切り替わります。OFFでは元のプレイリストアイコンのままです。"))
-                    }
-                }
-            }
             Toggle(isOn: $musicCrossfade) {
                 HStack(spacing: 2) {
                     Text(verbatim: L("クロスフェード"))
@@ -5256,25 +5278,46 @@ struct SettingsSheetView: View {
     }
 
     private var musicArtworkSection: some View {
-            Section(LK("Musicアートワーク")) {
-                Picker(LK("Musicアートワーク画質"),
-                       selection: $musicArtworkQuality) {
-                    Text("256px").tag(256)
-                    Text("544px").tag(544)
-                    Text("720px").tag(720)
-                    Text("1080px").tag(1080)
+        Section(LK("Musicアートワーク")) {
+            Toggle(LK("アートワーク背景"),
+                   isOn: $musicAmbientBackground)
+            Toggle(isOn: $playlistIconFollowTrack) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("アイコンを再生中の曲にする"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("アイコンを再生中の曲にする"),
+                            message: L("ONにすると、再生元プレイリストのアイコンが再生中の曲のアートワークにフェードで切り替わります。OFFでは元のプレイリストアイコンのままです。"))
+                    }
                 }
-                .onChange(of: musicArtworkQuality) { _, _ in
-                    // オフライン曲の保存済みアートワークも
-                    // 新しい設定画質で取り直す
-                    MusicCacheStore.shared.refreshArtworkIfNeeded()
-                }
-                // 横長サムネ等は正方形枠へ中央切り抜きせず、
-                // 再生画面の枠自体を画像の縦横比にする
-                // （表示だけの切り替えでキャッシュは増えない）
-                Toggle(LK("画像比率に合わせる"),
-                       isOn: $musicArtworkMatchAspect)
             }
+            // 横長サムネ等は正方形枠へ中央切り抜きせず、
+            // 再生画面の枠自体を画像の縦横比にする
+            // （表示だけの切り替えでキャッシュは増えない）
+            Toggle(LK("画像比率に合わせる"),
+                   isOn: $musicArtworkMatchAspect)
+            Toggle(L("アートワーク遷移アニメーション"),
+                   isOn: $musicArtworkAnimation)
+            Picker(L("切り替えアニメーション"),
+                   selection: $artworkTransition) {
+                Text(L("オフ")).tag("existing")
+                Text(L("クロスフェード")).tag("crossfade")
+                Text(L("スライド")).tag("slide")
+                Text(L("シャッフル")).tag("shuffle")
+            }
+            Picker(LK("Musicアートワーク画質"),
+                   selection: $musicArtworkQuality) {
+                Text("256px").tag(256)
+                Text("544px").tag(544)
+                Text("720px").tag(720)
+                Text("1080px").tag(1080)
+            }
+            .onChange(of: musicArtworkQuality) { _, _ in
+                // オフライン曲の保存済みアートワークも
+                // 新しい設定画質で取り直す
+                MusicCacheStore.shared.refreshArtworkIfNeeded()
+            }
+        }
     }
 
     // MARK: 歌詞
@@ -6173,6 +6216,7 @@ private struct SettingsLicensePage: View {
 /// 取り直す（MusicView側で設定の署名を見ている）
 struct LyricsProviderSettingsView: View {
     @State private var showInfo = false
+    @State private var infoProvider: LyricsProvider?
     @State private var providers = Settings.lyricsProviderOrder
     @State private var disabled = Settings.disabledLyricsProviders
 
@@ -6181,14 +6225,21 @@ struct LyricsProviderSettingsView: View {
             Section {
                 ForEach(providers) { provider in
                     Toggle(isOn: enabledBinding(provider)) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(provider.displayName)
-                                .foregroundColor(
-                                    disabled.contains(provider)
-                                        ? .gray : YTColor.primaryText)
-                            Text(provider.detail)
-                                .font(.caption)
-                                .foregroundColor(.gray)
+                        HStack(spacing: 2) {
+                            VStack(alignment: .leading,
+                                   spacing: 2) {
+                                Text(provider.displayName)
+                                    .foregroundColor(
+                                        disabled.contains(provider)
+                                            ? .gray
+                                            : YTColor.primaryText)
+                                Text(provider.detail)
+                                    .font(.caption)
+                                    .foregroundColor(.gray)
+                            }
+                            SettingsInfoButton {
+                                infoProvider = provider
+                            }
                         }
                     }
                 }
@@ -6237,6 +6288,11 @@ struct LyricsProviderSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .presentationDetents([.medium])
             .ytSheetBackground()
+        }
+        .sheet(item: $infoProvider) { provider in
+            LyricsProviderInfoSheet(provider: provider) {
+                infoProvider = nil
+            }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
