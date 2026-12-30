@@ -1785,9 +1785,69 @@ final class MusicCacheStore: ObservableObject {
     /// 従来通り取り直す）。取得は直列で、
     /// 失敗した曲はセッション内では繰り返さない
     /// （オンライン復帰時に再試行する）
+    /// 黒帯設定の切替時に、保存済みアートワークを
+    /// 設定通りの形で取り直して上書きする。
+    /// キャッシュに無い曲・オフライン中は何もしない
+    /// （次回保存時に設定が効く）
+    func rewriteArtwork(videoID: String) {
+        guard Settings.musicCacheEnabled,
+              let item = items.first(where: {
+                  $0.id == videoID
+              }),
+              let thumbnailURL = item.thumbnailURL
+        else { return }
+        // オフライン中はオンライン復帰時に上書きする
+        guard !isOffline else {
+            ArtworkBlackBars.setPendingRewrite(
+                true, videoID: videoID)
+            return
+        }
+        ArtworkBlackBars.setPendingRewrite(
+            false, videoID: videoID)
+        let quality = item.artworkQuality
+            ?? Settings.musicArtworkQuality
+        Task { [weak self] in
+            guard let self,
+                  let data = await Self.fetchArtwork(
+                      sourceURL: thumbnailURL,
+                      quality: quality, videoID: videoID),
+                  let index = self.items.firstIndex(where: {
+                      $0.id == videoID
+                          && $0.thumbnailURL == thumbnailURL
+                  })
+            else { return }
+            let name = Self.artworkFileName(
+                videoID: videoID, quality: quality)
+            let artworkURL = self.directory
+                .appendingPathComponent(name)
+            guard (try? data.write(to: artworkURL,
+                                   options: .atomic)) != nil
+            else { return }
+            let oldArtwork = self.items[index]
+                .artworkFileName
+            var updatedItem = self.items[index]
+            updatedItem.artworkFileName = name
+            updatedItem.artworkBytes =
+                self.fileSize(at: artworkURL)
+            updatedItem.artworkQuality = quality
+            self.items[index] = updatedItem
+            if let oldArtwork, oldArtwork != name {
+                try? FileManager.default.removeItem(
+                    at: self.directory
+                        .appendingPathComponent(oldArtwork))
+            }
+            self.persistItems()
+            self.enforceLimit()
+        }
+    }
+
     func refreshArtworkIfNeeded() {
         guard Settings.musicCacheEnabled, !isOffline
         else { return }
+        // オフライン中に切り替えた黒帯設定の上書き分
+        for videoID in ArtworkBlackBars.pendingRewriteIDs {
+            rewriteArtwork(videoID: videoID)
+        }
         // 実行中なら対象を数え直す印だけ付ける。画質変更や
         // 保存完了が実行中の対象一覧に入っていない分も、
         // 完了後の数え直しで拾えるようにする

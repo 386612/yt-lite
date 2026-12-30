@@ -248,6 +248,13 @@ final class MusicNowPlayingState: ObservableObject {
     @Published var keepBlackBarIDs: Set<String> = Set(
         UserDefaults.standard.stringArray(
             forKey: "ytlite.artworkKeepBlackBarIDs") ?? [])
+    /// 黒帯を検出した曲ID（メニュー表示用）
+    @Published var detectedBlackBarIDs: Set<String> = Set(
+        UserDefaults.standard.stringArray(
+            forKey: "ytlite.artworkBlackBarDetectedIDs")
+            ?? [])
+    /// このセッションで黒帯判定済みの曲ID
+    var blackBarCheckedIDs: Set<String> = []
     @Published var nowPlayingPullLocked: Bool?
     /// プル中の指速度の計測（表示には使わない）。
     /// 離した瞬間に初速度としてバネへ引き継ぎ、
@@ -1097,6 +1104,12 @@ private struct MusicViewContent: View {
         get { state.nowPlaying.keepBlackBarIDs }
         nonmutating set {
             state.nowPlaying.keepBlackBarIDs = newValue
+        }
+    }
+    private var detectedBlackBarIDs: Set<String> {
+        get { state.nowPlaying.detectedBlackBarIDs }
+        nonmutating set {
+            state.nowPlaying.detectedBlackBarIDs = newValue
         }
     }
     private var artworkHighRes: Bool {
@@ -2777,7 +2790,12 @@ private struct MusicViewContent: View {
                             })
                     }
                     if let liked = likedShelf,
-                       !liked.items.isEmpty {
+                       !liked.items.isEmpty,
+                       !playlistsOfflineOnly
+                        || !cachedTracks(
+                            forPlaylistBrowseID:
+                                Self.likedPlaylistID)
+                            .isEmpty {
                         // いいね棚取得済み
                         homeSpecialPlaylistCard(
                             title: L("いいねした曲"),
@@ -3495,8 +3513,11 @@ private struct MusicViewContent: View {
         }
         // オフライン起動等で棚が無い時は、ホームと同じく
         // キャッシュ済みのいいね曲があれば行を出す
+        // オフライン絞り込み中は他と同じく
+        // キャッシュ曲がある時だけ出す
         if shown(Self.likedPlaylistID),
-           !(likedShelf?.items.isEmpty ?? true)
+           (!playlistsOfflineOnly
+            && !(likedShelf?.items.isEmpty ?? true))
             || !cachedTracks(
                 forPlaylistBrowseID: Self.likedPlaylistID)
                 .isEmpty {
@@ -4408,6 +4429,8 @@ private struct MusicViewContent: View {
         } else {
             keepBlackBarIDs.remove(videoID)
         }
+        // 保存済みアートワークも設定通りの形へ上書き
+        musicCache.rewriteArtwork(videoID: videoID)
         artworkAspects[videoID] = nil
         if let track = currentTrack, track.id == videoID {
             Task { await loadArtworkPalette(track) }
@@ -4480,7 +4503,10 @@ private struct MusicViewContent: View {
                     }
                 }
             }
-            if let videoID = item.videoID {
+            // 黒帯を検出した曲と、既にONの曲だけに出す
+            if let videoID = item.videoID,
+               detectedBlackBarIDs.contains(videoID)
+                || keepBlackBarIDs.contains(videoID) {
                 Button {
                     toggleKeepBlackBars(videoID)
                 } label: {
@@ -5374,6 +5400,11 @@ private struct MusicViewContent: View {
         // 枠の形用で、追加の取得は無い
         let needsPalette = artworkPalettes[track.id] == nil
         let needsAspect = artworkAspects[track.id] == nil
+        let needsBlackBarCheck =
+            !detectedBlackBarIDs.contains(track.id)
+            && !keepBlackBarIDs.contains(track.id)
+            && !state.nowPlaying.blackBarCheckedIDs
+                .contains(track.id)
         if !needsPalette {
             touchLRU(&state.chrome.artworkPaletteOrder,
                      id: track.id)
@@ -5382,13 +5413,30 @@ private struct MusicViewContent: View {
             touchLRU(&state.nowPlaying.artworkAspectOrder,
                      id: track.id)
         }
-        guard needsPalette || needsAspect,
+        guard needsPalette || needsAspect
+                || needsBlackBarCheck,
               let url = artwork(track.thumbnailURL, size: 256),
-              let image = await ImageCache.shared.image(
+              let rawImage = await ImageCache.shared.image(
                 for: url, maxPixelSize: 256,
-                cropsBlackBars: !keepBlackBarIDs
-                    .contains(track.id))
+                cropsBlackBars: false)
         else { return }
+        // 黒帯の有無を覚えて、メニューを黒帯のある
+        // 曲だけに出す。保存済みが切り抜き済みの場合は
+        // 検出できないため、オンライン時のみ判定する
+        if needsBlackBarCheck, !musicCache.isOffline {
+            state.nowPlaying.blackBarCheckedIDs
+                .insert(track.id)
+            let detected = ImageCache.hasBlackBars(rawImage)
+            ArtworkBlackBars.setDetected(
+                detected, videoID: track.id)
+            if detected {
+                detectedBlackBarIDs.insert(track.id)
+            }
+        }
+        let image = keepBlackBarIDs.contains(track.id)
+            ? rawImage
+            : ImageCache.croppingBlackBars(rawImage)
+                ?? rawImage
         if needsAspect, image.size.width > 0,
            image.size.height > 0 {
             // 極端な比率で枠が潰れないよう範囲を限る

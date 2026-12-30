@@ -14,6 +14,48 @@ enum ArtworkBlackBars {
         return ids.contains(videoID)
     }
 
+    /// 黒帯を検出した曲ID。メニューを黒帯のある
+    /// 曲だけに出すための記録
+    private static let detectedKey =
+        "ytlite.artworkBlackBarDetectedIDs"
+
+    static func detected(videoID: String) -> Bool {
+        let ids = UserDefaults.standard
+            .stringArray(forKey: detectedKey) ?? []
+        return ids.contains(videoID)
+    }
+
+    static func setDetected(_ detected: Bool,
+                            videoID: String) {
+        var ids = UserDefaults.standard
+            .stringArray(forKey: detectedKey) ?? []
+        ids.removeAll { $0 == videoID }
+        if detected { ids.append(videoID) }
+        if ids.count > 1000 {
+            ids.removeFirst(ids.count - 1000)
+        }
+        UserDefaults.standard.set(ids, forKey: detectedKey)
+    }
+
+    /// オフライン中に切り替えて、保存分の上書きが
+    /// まだ済んでいない曲ID
+    private static let pendingRewriteKey =
+        "ytlite.artworkBlackBarPendingRewriteIDs"
+
+    static var pendingRewriteIDs: [String] {
+        UserDefaults.standard
+            .stringArray(forKey: pendingRewriteKey) ?? []
+    }
+
+    static func setPendingRewrite(_ pending: Bool,
+                                  videoID: String) {
+        var ids = pendingRewriteIDs
+        ids.removeAll { $0 == videoID }
+        if pending { ids.append(videoID) }
+        UserDefaults.standard.set(
+            ids, forKey: pendingRewriteKey)
+    }
+
     static func setKeeps(_ keeps: Bool, videoID: String) {
         var ids = UserDefaults.standard
             .stringArray(forKey: key) ?? []
@@ -587,6 +629,24 @@ extension ImageCache {
     /// （正方形に16:9を埋めた帯は各約21.9%）。
     /// 走査は幅320px以下へ縮めたグレースケールで行い、
     /// デコード済み画像1枚につき1回だけ
+    /// 黒帯があるか（切り抜き対象になるか）
+    static func hasBlackBars(_ image: UIImage) -> Bool {
+        guard image.imageOrientation == .up,
+              let cgImage = image.cgImage else { return false }
+        return croppingBlackBars(cgImage) != nil
+    }
+
+    /// 黒帯を切り抜いた画像。無ければnil
+    static func croppingBlackBars(
+        _ image: UIImage) -> UIImage? {
+        guard image.imageOrientation == .up,
+              let cgImage = image.cgImage,
+              let cropped = croppingBlackBars(cgImage)
+        else { return nil }
+        return UIImage(cgImage: cropped, scale: image.scale,
+                       orientation: .up)
+    }
+
     private static func croppingBlackBars(
         _ cgImage: CGImage) -> CGImage? {
         let width = cgImage.width
