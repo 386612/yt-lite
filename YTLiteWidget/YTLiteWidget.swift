@@ -310,7 +310,6 @@ struct MusicWidgetView: View {
 
     // MARK: プレイリスト一覧（小・中・大）
 
-    @ViewBuilder
     /// 中でプレイリスト1件の時だけ、左に大きな
     /// アイコン、右列にヘッダー・名前・曲数・ピルを
     /// 置くレイアウトにする
@@ -469,7 +468,7 @@ struct MusicWidgetView: View {
         size: CGFloat,
         cornerRadius: CGFloat? = nil) -> some View {
         let radius = cornerRadius ?? size * 0.28
-        Group {
+        return Group {
             if let image = entry.playlistArtwork[playlist.id] {
                 Image(uiImage: image)
                     .resizable()
