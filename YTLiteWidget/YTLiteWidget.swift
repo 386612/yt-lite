@@ -311,22 +311,30 @@ struct MusicWidgetView: View {
     // MARK: プレイリスト一覧（小・中・大）
 
     @ViewBuilder
+    /// 中でプレイリスト1件の時だけ、左に大きな
+    /// アイコン、右列にヘッダー・名前・曲数・ピルを
+    /// 置くレイアウトにする
+    private var isMediumSingle: Bool {
+        family == .systemMedium && entry.playlists.count == 1
+    }
+
+    @ViewBuilder
     private var playlistListView: some View {
+        if isMediumSingle, let playlist = entry.playlists.first {
+            mediumSingleView(playlist)
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity,
+                       alignment: .topLeading)
+        } else {
+            playlistListBody
+        }
+    }
+
+    private var playlistListBody: some View {
         VStack(alignment: .leading,
                spacing: family == .systemLarge ? 6 : 8) {
-            if state.hasTrack {
-                nowPlayingBar
-            } else {
-                HStack(spacing: 4) {
-                    Text("プレイリスト")
-                        .font(.system(size: 11, weight: .bold))
-                        .opacity(0.9)
-                    Spacer()
-                    if entry.isOffline {
-                        offlineBadge
-                    }
-                }
-            }
+            listHeader(symbolOnly: false)
             if entry.playlists.count == 1,
                let playlist = entry.playlists.first {
                 singlePlaylistView(playlist)
@@ -350,9 +358,35 @@ struct MusicWidgetView: View {
                alignment: .topLeading)
     }
 
+    /// 一覧上部。再生中は曲名バー、そうでなければ
+    /// 「プレイリスト」ヘッダー。どちらも高さ22で、
+    /// 切り替えで下の位置がずれない
+    @ViewBuilder
+    private func listHeader(
+        symbolOnly: Bool,
+        showsTitle: Bool = true) -> some View {
+        if state.hasTrack {
+            nowPlayingBar(symbolOnly: symbolOnly)
+        } else {
+            HStack(spacing: 4) {
+                if showsTitle {
+                    Text("プレイリスト")
+                        .font(.system(size: 11,
+                                      weight: .bold))
+                        .opacity(0.9)
+                }
+                Spacer()
+                if entry.isOffline {
+                    offlineBadge(symbolOnly: symbolOnly)
+                }
+            }
+            .frame(height: 22)
+        }
+    }
+
     /// 一覧画面から再生中画面へ戻るバー
     /// （再生は止めない）
-    private var nowPlayingBar: some View {
+    private func nowPlayingBar(symbolOnly: Bool) -> some View {
         Button(intent: MusicWidgetShowListIntent(
             slot: entry.slot, show: false)) {
             HStack(spacing: 5) {
@@ -364,7 +398,7 @@ struct MusicWidgetView: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if entry.isOffline {
-                    offlineBadge
+                    offlineBadge(symbolOnly: symbolOnly)
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .bold))
@@ -379,12 +413,13 @@ struct MusicWidgetView: View {
         .buttonStyle(.plain)
     }
 
-    /// オフライン表示。小は幅が無いためアイコンだけ
-    private var offlineBadge: some View {
+    /// オフライン表示。小と中1件（右列が狭い）は
+    /// アイコンだけ
+    private func offlineBadge(symbolOnly: Bool) -> some View {
         HStack(spacing: 2) {
             Image(systemName: "wifi.slash")
                 .font(.system(size: 9, weight: .semibold))
-            if family != .systemSmall {
+            if family != .systemSmall && !symbolOnly {
                 Text("オフライン")
                     .font(.system(size: 9,
                                   weight: .semibold))
@@ -431,7 +466,9 @@ struct MusicWidgetView: View {
     /// 置いた分を読む。無い時はアイコン表示
     private func playlistIcon(
         _ playlist: MusicWidgetPlaylist,
-        size: CGFloat) -> some View {
+        size: CGFloat,
+        cornerRadius: CGFloat? = nil) -> some View {
+        let radius = cornerRadius ?? size * 0.28
         Group {
             if let image = entry.playlistArtwork[playlist.id] {
                 Image(uiImage: image)
@@ -439,10 +476,10 @@ struct MusicWidgetView: View {
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(
-                        cornerRadius: size * 0.28,
+                        cornerRadius: radius,
                         style: .continuous))
             } else {
-                RoundedRectangle(cornerRadius: size * 0.28,
+                RoundedRectangle(cornerRadius: radius,
                                  style: .continuous)
                     .fill(Color.white.opacity(0.22))
                     .frame(width: size, height: size)
@@ -600,6 +637,41 @@ struct MusicWidgetView: View {
 
     /// 1件だけ選ばれている時は大きく表示し、
     /// 下に「再生」「シャッフル」のピルボタンを置く
+    /// 中1件：左に再生中画面と同じ104ptアイコン、
+    /// 右列にヘッダー／
+    /// 再生中バー・名前・曲数・再生／シャッフルピル。
+    /// 右列が狭いためオフライン表示は記号だけ
+    private func mediumSingleView(
+        _ playlist: MusicWidgetPlaylist) -> some View {
+        HStack(spacing: 12) {
+            playlistIcon(playlist, size: 104,
+                         cornerRadius: 12)
+                .opacity(rowOpacity(playlist))
+            VStack(alignment: .leading, spacing: 0) {
+                // 再生中バーは右列の中にあるが、
+                // オフライン0曲の薄表示には含めない
+                // （戻れることが分かるように）
+                listHeader(symbolOnly: true,
+                           showsTitle: false)
+                Group {
+                    Text(playlist.title)
+                        .font(.system(size: 15,
+                                      weight: .bold))
+                        .lineLimit(2)
+                        .padding(.top, 4)
+                    countLabel(playlist)
+                        .font(.system(size: 11))
+                        .opacity(0.78)
+                        .lineLimit(1)
+                        .padding(.top, 2)
+                    Spacer(minLength: 4)
+                    singlePills(playlist)
+                }
+                .opacity(rowOpacity(playlist))
+            }
+        }
+    }
+
     private func singlePlaylistView(
         _ playlist: MusicWidgetPlaylist) -> some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -640,59 +712,66 @@ struct MusicWidgetView: View {
                     .padding(.top, 2)
             }
             Spacer(minLength: 4)
-            HStack(spacing: 8) {
-                Button(intent: MusicWidgetPlayPlaylistIntent(
-                    playlistID: playlist.id, shuffle: false,
-                    slot: entry.slot)) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10))
-                        Text("再生")
-                            .font(.system(
-                                size: family == .systemSmall
-                                    ? 11 : 13,
-                                weight: .bold))
-                            .lineLimit(1)
-                            .fixedSize(
-                                horizontal: true,
-                                vertical: false)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(Color.white.opacity(0.22),
-                                in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                Button(intent: MusicWidgetPlayPlaylistIntent(
-                    playlistID: playlist.id, shuffle: true,
-                    slot: entry.slot)) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "shuffle")
-                            .font(.system(
-                                size: 10, weight: .semibold))
-                        Text("シャッフル")
-                            .font(.system(
-                                size: family == .systemSmall
-                                    ? 11 : 13,
-                                weight: .bold))
-                            .lineLimit(1)
-                            .fixedSize(
-                                horizontal: true,
-                                vertical: false)
-                    }
-                    .foregroundStyle(
-                        Color(red: 0.78, green: 0.12,
-                              blue: 0.3))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .background(Color.white, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+            singlePills(playlist)
         }
         .opacity(rowOpacity(playlist))
+    }
+
+    /// 1件表示の再生／シャッフルピル
+    private func singlePills(
+        _ playlist: MusicWidgetPlaylist) -> some View {
+        HStack(spacing: 8) {
+            Button(intent: MusicWidgetPlayPlaylistIntent(
+                playlistID: playlist.id, shuffle: false,
+                slot: entry.slot)) {
+                HStack(spacing: 4) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10))
+                    Text("再生")
+                        .font(.system(
+                            size: family == .systemSmall
+                                ? 11 : 13,
+                            weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize(
+                            horizontal: true,
+                            vertical: false)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .background(Color.white.opacity(0.22),
+                            in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            Button(intent: MusicWidgetPlayPlaylistIntent(
+                playlistID: playlist.id, shuffle: true,
+                slot: entry.slot)) {
+                HStack(spacing: 4) {
+                    Image(systemName: "shuffle")
+                        .font(.system(
+                            size: 10, weight: .semibold))
+                    Text("シャッフル")
+                        .font(.system(
+                            size: family == .systemSmall
+                                ? 11 : 13,
+                            weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize(
+                            horizontal: true,
+                            vertical: false)
+                }
+                .foregroundStyle(
+                    Color(red: 0.78, green: 0.12,
+                          blue: 0.3))
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .background(Color.white, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+
     }
 
     @ViewBuilder

@@ -2259,7 +2259,12 @@ private struct MusicViewContent: View {
             || !cachedTracks(
                 forPlaylistBrowseID: Self.likedPlaylistID)
                 .isEmpty
-        if isLoadingHome && shelves.isEmpty {
+        // 手元の内容（保存分プレイリスト等）が出せる時は
+        // スケルトンを出さない。オフラインで取得に失敗すると
+        // didLoadHomeが戻り、タブを行き来するたび再取得が
+        // 走るため、毎回一瞬スケルトンが見えていた
+        if isLoadingHome && shelves.isEmpty
+            && !hasHomeLocalContentValue {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
                     ForEach(0..<3, id: \.self) { _ in
