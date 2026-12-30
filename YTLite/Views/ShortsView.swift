@@ -55,8 +55,11 @@ struct ShortsView: View {
                 }
             } else if shorts.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "bolt.square")
-                        .font(.largeTitle)
+                    Image("ShortsTabIcon")
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 44, height: 44)
                         .foregroundColor(.gray)
                     Text(verbatim: L("ショートを取得できませんでした"))
                         .font(.headline)

@@ -191,14 +191,38 @@ struct RootView: View {
     private func customTabIcon(index: Int, icon: String,
                                iconSize: CGFloat,
                                avatarSize: CGFloat,
+                               selected: Bool = false,
                                weight: Font.Weight = .regular)
         -> some View {
         if !musicMode, index == 4, let url = accountAvatarURL {
             AvatarView(url: url, size: avatarSize)
+        } else if !musicMode, index == 0 {
+            templateTabIcon("HomeTabIcon",
+                            size: iconSize + 3,
+                            selected: selected)
+        } else if !musicMode, index == 1 {
+            templateTabIcon("ShortsTabIcon",
+                            size: iconSize + 3,
+                            selected: selected)
         } else {
             Image(systemName: icon)
                 .font(.system(size: iconSize, weight: weight))
         }
+    }
+
+    /// ホーム／ショートのタブアイコン。公式の輪郭画像を
+    /// テンプレート化したアセットを使い、色は
+    /// 前景色（選択状態・テーマ）に追従させる
+    private func templateTabIcon(
+        _ name: String, size: CGFloat,
+        selected: Bool = false) -> some View {
+        // 選択中は輪郭の内側を塗った版に替える
+        // （公式の選択時アイコンと同じ見せ方）
+        Image(selected ? name + "Fill" : name)
+            .renderingMode(.template)
+            .resizable()
+            .scaledToFit()
+            .frame(width: size, height: size)
     }
 
     /// システムタブバー用にアカウント画像を円形へ切り抜く。
@@ -323,7 +347,8 @@ struct RootView: View {
                                 index: index, icon: item.icon,
                                 iconSize: !musicMode
                                     && index == 2 ? 24 : 19,
-                                avatarSize: 24)
+                                avatarSize: 24,
+                                selected: selected == index)
                                 .frame(height: 24)
                                 // アカウント画像は文字色で
                                 // 変わらないため、未選択時は
@@ -582,13 +607,37 @@ struct RootView: View {
             Tab(value: 0) {
                 homeTabContent
             } label: {
-                tabLabel(L("ホーム"), icon: "house")
+                if isLiquidGlassTabBar {
+                    templateTabIcon("HomeTabIcon", size: 20,
+                                    selected: selectedTab == 0)
+                        .accessibilityLabel(L("ホーム"))
+                } else {
+                    Label {
+                        Text(L("ホーム"))
+                    } icon: {
+                        templateTabIcon(
+                            "HomeTabIcon", size: 20,
+                            selected: selectedTab == 0)
+                    }
+                }
             }
             .hidden(musicMode)
             Tab(value: 1) {
                 shortsTabContent
             } label: {
-                tabLabel(L("ショート"), icon: "bolt.square")
+                if isLiquidGlassTabBar {
+                    templateTabIcon("ShortsTabIcon", size: 20,
+                                    selected: selectedTab == 1)
+                        .accessibilityLabel(L("ショート"))
+                } else {
+                    Label {
+                        Text(L("ショート"))
+                    } icon: {
+                        templateTabIcon(
+                            "ShortsTabIcon", size: 20,
+                            selected: selectedTab == 1)
+                    }
+                }
             }
             .hidden(musicMode)
             Tab(value: 2) {
@@ -1467,10 +1516,20 @@ private struct OfficialTabBarView: View {
     private func tabIcon(index: Int, icon: String,
                          iconSize: CGFloat,
                          avatarSize: CGFloat,
+                         selected: Bool = false,
                          weight: Font.Weight = .regular)
         -> some View {
         if !musicMode, index == 4, let url = accountAvatarURL {
             AvatarView(url: url, size: avatarSize)
+        } else if !musicMode, index == 0 || index == 1 {
+            Image((index == 0
+                   ? "HomeTabIcon" : "ShortsTabIcon")
+                  + (selected ? "Fill" : ""))
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: iconSize + 3,
+                       height: iconSize + 3)
         } else {
             Image(systemName: icon)
                 .font(.system(size: iconSize, weight: weight))
@@ -1666,7 +1725,9 @@ private struct OfficialTabBarView: View {
                                 : item.icon,
                             iconSize: !musicMode && index == 2
                                 ? 25 : 20,
-                            avatarSize: 27, weight: .medium)
+                            avatarSize: 27,
+                            selected: activeIndex == index,
+                            weight: .medium)
                             .foregroundColor(
                                 dark ? Color.white
                                      : YTColor.primaryText)
