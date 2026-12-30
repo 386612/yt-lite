@@ -2255,8 +2255,16 @@ final class MusicCacheStore: ObservableObject {
         PersistedDataGuard.removeBackup(key: itemsKey)
         persistItems()
         // 部分取得等の残骸も掃除する（再生中の曲の
-        // ファイルは記録が残るため掃除対象にならない）
-        cleanupOrphanFiles()
+        // ファイルは記録が残るため掃除対象にならない）。
+        // ファイル数が多いとメインスレッドを塞ぐため
+        // 裏で行う
+        let referenced = Set(items.map(\.fileName))
+            .union(items.compactMap(\.artworkFileName))
+        let dir = directory
+        Task.detached(priority: .utility) {
+            OrphanFileCleanup.run(directory: dir,
+                                  referenced: referenced)
+        }
     }
 
     /// ストレージ管理用（音声＋アートワーク＋歌詞）

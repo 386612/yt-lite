@@ -8496,6 +8496,12 @@ private struct MusicVolumeBar: View {
                                 volumeValue(for: target)))
                         }
                         .onEnded { _ in
+                            // 反映待ちで戻らないよう
+                            // 終了位置を先に表示へ入れる
+                            if let scrubbing {
+                                volume = volumeValue(
+                                    for: scrubbing)
+                            }
                             scrubbing = nil
                             dragStartFraction = nil
                         }
@@ -8507,9 +8513,12 @@ private struct MusicVolumeBar: View {
                 .foregroundColor(.white.opacity(0.55))
         }
         .background {
+            // 1×1だと中のスライダーが作られず
+            // 音量が書けないため、実寸で置いて
+            // ほぼ透明にする
             HiddenVolumeView(setter: setter)
-                .frame(width: 1, height: 1)
                 .opacity(0.01)
+                .allowsHitTesting(false)
         }
         .onReceive(AVAudioSession.sharedInstance()
             .publisher(for: \.outputVolume)) { value in
@@ -8533,18 +8542,47 @@ private struct HiddenVolumeView: UIViewRepresentable {
     let setter: VolumeSetter
 
     func makeUIView(context: Context) -> MPVolumeView {
-        let view = MPVolumeView(frame: .zero)
+        let view = MPVolumeView(
+            frame: CGRect(x: 0, y: 0,
+                          width: 200, height: 40))
         view.showsRouteButton = false
         view.isUserInteractionEnabled = false
-        DispatchQueue.main.async {
-            setter.slider = view.subviews
-                .compactMap { $0 as? UISlider }.first
-        }
+        captureSlider(in: view)
         return view
     }
 
     func updateUIView(_ view: MPVolumeView,
-                      context: Context) {}
+                      context: Context) {
+        if setter.slider == nil {
+            captureSlider(in: view)
+        }
+    }
+
+    /// スライダーは配置後に作られることがあるため、
+    /// 少し待って再帰的に探す
+    private func captureSlider(in view: MPVolumeView) {
+        for delay in [0.0, 0.1, 0.5] {
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + delay) { [weak view] in
+                guard let view, setter.slider == nil
+                else { return }
+                setter.slider = Self.findSlider(in: view)
+            }
+        }
+    }
+
+    private static func findSlider(
+        in view: UIView) -> UISlider? {
+        for subview in view.subviews {
+            if let slider = subview as? UISlider {
+                return slider
+            }
+            if let found = findSlider(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
 }
 
 private struct MusicSeekBar: View {

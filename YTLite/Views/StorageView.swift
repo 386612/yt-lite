@@ -939,21 +939,30 @@ struct StorageManagementView: View {
                         + " lastError="
                         + (musicCache.lastError ?? "なし"))
             }
-            musicCache.flushPersistedItems()
-            let persisted = persistedRecordCount(
-                key: "ytlite.musicCache.items")
-            if persisted != musicCache.items.count {
-                problems.append(
-                    "Musicキャッシュ記録の永続化不整合"
-                        + "（メモリ\(musicCache.items.count)件"
-                        + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+            // 保存完了待ちでメインスレッドを塞がない
+            let expected = musicCache.items.count
+            Task {
+                await Task.detached(priority: .utility) {
+                    MusicCacheStore.shared
+                        .flushPersistedItems()
+                }.value
+                var problems = problems
+                let persisted = persistedRecordCount(
+                    key: "ytlite.musicCache.items")
+                if persisted != expected {
+                    problems.append(
+                        "Musicキャッシュ記録の永続化不整合"
+                            + "（メモリ\(expected)件"
+                            + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+                }
+                if !problems.isEmpty {
+                    let message = problems
+                        .joined(separator: "／")
+                    deleteError = message
+                    Diag.record(Diag.storage, message)
+                }
+                await measure()
             }
-            if !problems.isEmpty {
-                let message = problems.joined(separator: "／")
-                deleteError = message
-                Diag.record(Diag.storage, message)
-            }
-            Task { await measure() }
         case .allCaches:
             busy = true
             // メモリ上のキャッシュも対象（表示はしていない）
@@ -1586,22 +1595,30 @@ struct MusicCacheListView: View {
                     + "（再生中の曲の可能性） lastError="
                     + (musicCache.lastError ?? "なし"))
         }
-        musicCache.flushPersistedItems()
-        let persisted = persistedRecordCount(
-            key: "ytlite.musicCache.items")
-        if persisted != musicCache.items.count {
-            problems.append(
-                "Musicキャッシュ記録の永続化不整合"
-                    + "（メモリ\(musicCache.items.count)件"
-                    + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+        // 保存完了待ちでメインスレッドを塞がない
+        // （スワイプ削除が固まる原因になる）
+        let expected = musicCache.items.count
+        Task { @MainActor in
+            await Task.detached(priority: .utility) {
+                MusicCacheStore.shared.flushPersistedItems()
+            }.value
+            var problems = problems
+            let persisted = persistedRecordCount(
+                key: "ytlite.musicCache.items")
+            if persisted != expected {
+                problems.append(
+                    "Musicキャッシュ記録の永続化不整合"
+                        + "（メモリ\(expected)件"
+                        + " 保存\(persisted.map(String.init) ?? "読取不可")件）")
+            }
+            guard !problems.isEmpty else {
+                deleteError = nil
+                return
+            }
+            let message = problems.joined(separator: "／")
+            deleteError = message
+            Diag.record(Diag.storage, message)
         }
-        guard !problems.isEmpty else {
-            deleteError = nil
-            return
-        }
-        let message = problems.joined(separator: "／")
-        deleteError = message
-        Diag.record(Diag.storage, message)
     }
 
     private func subtitle(_ item: MusicCacheStore.Item) -> String {
