@@ -230,6 +230,14 @@ struct MusicWidgetView: View {
     // scaledToFillのはみ出し量がアートワークの縦横比で変わり、
     // 曲切替の遷移アニメーションで背景が伸びて見える。
     // 枠が一定なら遷移はフェードだけになる。
+    private var sizeKey: String {
+        switch family {
+        case .systemSmall: return "small"
+        case .systemLarge: return "large"
+        default: return "medium"
+        }
+    }
+
     private var background: some View {
         GeometryReader { geo in
             ZStack {
@@ -237,14 +245,16 @@ struct MusicWidgetView: View {
                     || family == .accessoryInline
                     || family == .accessoryRectangular {
                     Color.clear
-                } else if config.blurredBackground, let artwork = entry.artwork {
+                } else if config.blurredBackground(
+                    sizeKey: sizeKey), let artwork = entry.artwork {
                     Image(uiImage: artwork)
                         .resizable()
                         .scaledToFill()
                         .frame(width: geo.size.width,
                                height: geo.size.height)
                         .overlay(Color.black.opacity(
-                            config.backgroundDimOpacity))
+                            config.backgroundDimOpacity(
+                                sizeKey: sizeKey)))
                 } else {
                     LinearGradient(
                         colors: [Color(red: 0.98, green: 0.18,
@@ -456,26 +466,36 @@ struct MusicWidgetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            HStack(spacing: 8) {
+            HStack(spacing: family == .systemSmall ? 5 : 8) {
                 playlistIcon(
                     playlist,
                     size: family == .systemLarge
                         ? 32
-                        : (state.hasTrack ? 26 : 30))
+                        : (family == .systemSmall
+                            ? 22
+                            : (state.hasTrack ? 26 : 30)))
                     .allowsHitTesting(false)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(playlist.title)
                         .font(.system(
                             size: family == .systemLarge
-                                ? 14 : 13,
+                                ? 14
+                                : (family == .systemSmall
+                                    ? 11 : 13),
                             weight: .bold))
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     countLabel(playlist)
                         .font(.system(
                             size: family == .systemLarge
-                                ? 11 : 10))
+                                ? 11
+                                : (family == .systemSmall
+                                    ? 9 : 10)))
                         .opacity(0.75)
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                 }
                 .frame(maxWidth: .infinity,
                        alignment: .leading)
@@ -485,16 +505,23 @@ struct MusicWidgetView: View {
                     slot: entry.slot)) {
                     Image(systemName: "shuffle")
                         .font(.system(
-                            size: 14, weight: .semibold))
+                            size: family == .systemSmall
+                                ? 12 : 14,
+                            weight: .semibold))
                         .foregroundStyle(
                             Color(red: 0.78, green: 0.12,
                                   blue: 0.3))
-                        .frame(width: 32, height: 32)
+                        .frame(
+                            width: family == .systemSmall
+                                ? 26 : 32,
+                            height: family == .systemSmall
+                                ? 26 : 32)
                         .background(Color.white, in: Circle())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal,
+                     family == .systemSmall ? 6 : 9)
             .padding(.vertical,
                      family == .systemLarge
                          ? 4 : (state.hasTrack ? 5 : 7))
@@ -506,36 +533,48 @@ struct MusicWidgetView: View {
         .opacity(rowOpacity(playlist))
     }
 
-    /// 中サイズの横並びタイル。タップで通常再生、
-    /// 右下の丸ボタンでシャッフル再生
+    /// 中サイズの横並びタイル。タイル全体タップで
+    /// 通常再生、右上の丸ボタンでシャッフル再生。
+    /// 行と同じく全体ボタンを下に敷いて内容を重ねる
+    /// （アイコンや余白のタップでアプリが開かないよう）
     private func playlistTile(
         _ playlist: MusicWidgetPlaylist) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .top) {
-                playlistIcon(playlist, size: 34)
-                Spacer(minLength: 0)
-                Button(intent: MusicWidgetPlayPlaylistIntent(
-                    playlistID: playlist.id, shuffle: true,
-                    slot: entry.slot)) {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 12,
-                                      weight: .semibold))
-                        .foregroundStyle(
-                            Color(red: 0.78, green: 0.12,
-                                  blue: 0.3))
-                        .frame(width: 28, height: 28)
-                        .background(Color.white, in: Circle())
-                }
-                .buttonStyle(.plain)
-            }
+        ZStack {
             Button(intent: MusicWidgetPlayPlaylistIntent(
                 playlistID: playlist.id, shuffle: false,
                 slot: entry.slot)) {
+                Color.clear
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top) {
+                    playlistIcon(playlist, size: 34)
+                        .allowsHitTesting(false)
+                    Spacer(minLength: 0)
+                    Button(intent: MusicWidgetPlayPlaylistIntent(
+                        playlistID: playlist.id, shuffle: true,
+                        slot: entry.slot)) {
+                        Image(systemName: "shuffle")
+                            .font(.system(
+                                size: 12, weight: .semibold))
+                            .foregroundStyle(
+                                Color(red: 0.78, green: 0.12,
+                                      blue: 0.3))
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Color.white, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(playlist.title)
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(
+                            size: 12, weight: .bold))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     countLabel(playlist)
                         .font(.system(size: 9))
                         .opacity(0.75)
@@ -543,11 +582,10 @@ struct MusicWidgetView: View {
                 }
                 .frame(maxWidth: .infinity,
                        alignment: .leading)
-                .contentShape(Rectangle())
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
+            .padding(8)
         }
-        .padding(8)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
             Color.black.opacity(0.28),
@@ -602,14 +640,18 @@ struct MusicWidgetView: View {
                 Button(intent: MusicWidgetPlayPlaylistIntent(
                     playlistID: playlist.id, shuffle: false,
                     slot: entry.slot)) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 10))
                         Text("再生")
                             .font(.system(
-                                size: 13, weight: .bold))
+                                size: family == .systemSmall
+                                    ? 11 : 13,
+                                weight: .bold))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .fixedSize(
+                                horizontal: true,
+                                vertical: false)
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 34)
@@ -621,15 +663,19 @@ struct MusicWidgetView: View {
                 Button(intent: MusicWidgetPlayPlaylistIntent(
                     playlistID: playlist.id, shuffle: true,
                     slot: entry.slot)) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "shuffle")
                             .font(.system(
-                                size: 12, weight: .semibold))
+                                size: 10, weight: .semibold))
                         Text("シャッフル")
                             .font(.system(
-                                size: 13, weight: .bold))
+                                size: family == .systemSmall
+                                    ? 11 : 13,
+                                weight: .bold))
                             .lineLimit(1)
-                            .minimumScaleFactor(0.8)
+                            .fixedSize(
+                                horizontal: true,
+                                vertical: false)
                     }
                     .foregroundStyle(
                         Color(red: 0.78, green: 0.12,
@@ -685,7 +731,8 @@ struct MusicWidgetView: View {
             ZStack {
                 ForEach(MusicWidgetPart.allCases,
                         id: \.rawValue) { part in
-                    if isVisible(part) {
+                    if config.isVisible(
+                        part: part, sizeKey: sizeKey) {
                         partView(part, sizeKey: sizeKey,
                                  artworkSize: artworkSize,
                                  artworkCorner: artworkCorner,
@@ -708,18 +755,6 @@ struct MusicWidgetView: View {
                    height: geo.size.height)
         }
         .foregroundStyle(.white)
-    }
-
-    private func isVisible(_ part: MusicWidgetPart) -> Bool {
-        switch part {
-        case .artwork: return config.showArtwork
-        case .title: return config.showTitle
-        case .artist: return config.showArtist
-        case .previous: return config.showPrevious
-        case .playPause: return config.showPlayPause
-        case .next: return config.showNext
-        case .progress: return config.showProgress
-        }
     }
 
     @ViewBuilder

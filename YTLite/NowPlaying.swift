@@ -169,6 +169,8 @@ final class NowPlayingCenter {
             canNext ? "next" : "-",
             canPrevious ? "prev" : "-",
             canSeek ? "seek" : "-",
+            isMusic && ArtworkBlackBars.keeps(
+                videoID: videoID) ? "keepBars" : "-",
         ].joined(separator: "|")
         if !force, signature == lastSignature {
             // 内容が同じなら、システム側の補間と実際の位置が
@@ -187,6 +189,13 @@ final class NowPlayingCenter {
                   MusicCacheStore.shared.isOffline
                       || local.quality >= artworkSize
             else { return artworkURL }
+            // 黒帯を残す曲は、保存済みが切り抜き済みの
+            // 可能性があるためオンライン時は取り直す
+            if !MusicCacheStore.shared.isOffline,
+               ArtworkBlackBars.keeps(videoID: videoID),
+               let artworkURL {
+                return artworkURL
+            }
             return local.url
         }()
         lastSignature = signature
@@ -236,6 +245,8 @@ final class NowPlayingCenter {
         let artworkKey = effectiveArtworkURL.map {
             videoID + "|" + $0.absoluteString
                 + "|" + String(artworkSize)
+                + (ArtworkBlackBars.keeps(videoID: videoID)
+                    ? "|keepBars" : "")
         }
         if let artworkKey, artworkKey == cachedArtworkKey,
            let cachedArtwork {
@@ -256,7 +267,9 @@ final class NowPlayingCenter {
         Task { [weak self] in
             guard let image = await ImageCache.shared.image(
                 for: fetchURL, maxPixelSize: artworkSize,
-                cropsBlackBars: isMusic) else { return }
+                cropsBlackBars: isMusic
+                    && !ArtworkBlackBars.keeps(
+                        videoID: videoID)) else { return }
             guard let self, generation == self.artworkGeneration
             else { return }
             let artwork = MPMediaItemArtwork(

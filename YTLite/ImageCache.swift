@@ -3,6 +3,30 @@ import UIKit
 import ImageIO
 import AVFoundation
 
+/// 曲ごとに「アートワークの黒帯を残す」設定。
+/// 既定は黒帯を切り抜く。残す曲だけIDを保存する
+enum ArtworkBlackBars {
+    private static let key = "ytlite.artworkKeepBlackBarIDs"
+
+    static func keeps(videoID: String) -> Bool {
+        let ids = UserDefaults.standard
+            .stringArray(forKey: key) ?? []
+        return ids.contains(videoID)
+    }
+
+    static func setKeeps(_ keeps: Bool, videoID: String) {
+        var ids = UserDefaults.standard
+            .stringArray(forKey: key) ?? []
+        ids.removeAll { $0 == videoID }
+        if keeps { ids.append(videoID) }
+        // 無制限に溜めない。古い順に落とす
+        if ids.count > 500 {
+            ids.removeFirst(ids.count - 500)
+        }
+        UserDefaults.standard.set(ids, forKey: key)
+    }
+}
+
 /// MusicアートワークURLの寸法指定書き換え。
 /// 表示（MusicView）・Now Playing・オフライン保存
 /// （MusicCacheStore）で同じ取得先を使うため共通化する。

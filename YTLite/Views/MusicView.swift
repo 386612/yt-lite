@@ -243,6 +243,11 @@ final class MusicNowPlayingState: ObservableObject {
     /// 縦横比キャッシュのLRU順（古い順。購読対象外）
     var artworkAspectOrder: [String] = []
     @Published var artworkHighRes: Bool = false
+    /// 黒帯を残す曲ID（曲ごとの設定。保存は
+    /// ArtworkBlackBars、ここは表示更新用）
+    @Published var keepBlackBarIDs: Set<String> = Set(
+        UserDefaults.standard.stringArray(
+            forKey: "ytlite.artworkKeepBlackBarIDs") ?? [])
     @Published var nowPlayingPullLocked: Bool?
     /// プル中の指速度の計測（表示には使わない）。
     /// 離した瞬間に初速度としてバネへ引き継ぎ、
@@ -1087,6 +1092,12 @@ private struct MusicViewContent: View {
               let aspect = artworkAspects[track.id],
               aspect > 0 else { return 1 }
         return CGFloat(aspect)
+    }
+    private var keepBlackBarIDs: Set<String> {
+        get { state.nowPlaying.keepBlackBarIDs }
+        nonmutating set {
+            state.nowPlaying.keepBlackBarIDs = newValue
+        }
     }
     private var artworkHighRes: Bool {
         get { state.nowPlaying.artworkHighRes }
@@ -2643,6 +2654,23 @@ private struct MusicViewContent: View {
     /// 曲替わり・再生終了で0.25秒フェードして切り替わる。
     /// 設定OFF（デフォルト）と再生中でない時は従来の
     /// プレイリスト画像のまま
+    /// 黒帯を切り抜くか。曲IDが分かる場合はその曲の
+    /// 設定、プレイリスト画像はURL内の動画IDで判定し、
+    /// 分からなければ従来通り切り抜く
+    private func cropsBlackBars(videoID: String?,
+                                url: URL?) -> Bool {
+        let id = videoID ?? url.flatMap { url in
+            url.pathComponents.firstIndex(of: "vi")
+                .flatMap { index in
+                    url.pathComponents.indices
+                        .contains(index + 1)
+                        ? url.pathComponents[index + 1] : nil
+                }
+        }
+        guard let id else { return true }
+        return !keepBlackBarIDs.contains(id)
+    }
+
     private func playlistArtwork(baseURL: URL?,
                                  isPlayingSource: Bool,
                                  size: Int,
@@ -2650,16 +2678,23 @@ private struct MusicViewContent: View {
                                  cornerRadius: CGFloat,
                                  isCircular: Bool = false)
         -> some View {
-        PlaylistArtworkView(
+        let following = isPlayingSource
+            && playlistIconFollowTrack
+            && currentTrack != nil
+        return PlaylistArtworkView(
             url: artwork(
-                isPlayingSource && playlistIconFollowTrack
+                following
                     ? currentTrack?.thumbnailURL ?? baseURL
                     : baseURL,
                 size: size),
             size: size,
             dimension: dimension,
             cornerRadius: cornerRadius,
-            isCircular: isCircular)
+            isCircular: isCircular,
+            cropsBlackBars: cropsBlackBars(
+                videoID: following
+                    ? currentTrack?.id : nil,
+                url: baseURL))
     }
 
     /// アイコン右下の再生中バー（下地付き）
@@ -4144,7 +4179,16 @@ private struct MusicViewContent: View {
                                     ? tracks.first?.thumbnailURL
                                     : list.thumbnailURL,
                                 size: 544),
-                            maxPixelSize: 544)
+                            maxPixelSize: 544,
+                            cropsBlackBars: cropsBlackBars(
+                                videoID: isCachedList
+                                    ? tracks.first?.videoID
+                                    : nil,
+                                url: list.thumbnailURL))
+                    .id(cropsBlackBars(
+                        videoID: isCachedList
+                            ? tracks.first?.videoID : nil,
+                        url: list.thumbnailURL))
                     .frame(width: 110, height: 110)
                     .background(Color(white: 0.15))
                     .cornerRadius(8)
@@ -4289,7 +4333,13 @@ private struct MusicViewContent: View {
                         CachedImage(
                             url: artwork(item.thumbnailURL,
                                          size: 256),
-                            maxPixelSize: 256)
+                            maxPixelSize: 256,
+                            cropsBlackBars: cropsBlackBars(
+                                videoID: item.videoID,
+                                url: item.thumbnailURL))
+                            .id(cropsBlackBars(
+                                videoID: item.videoID,
+                                url: item.thumbnailURL))
                             .frame(width: 52, height: 52)
                             .background(Color(white: 0.15))
                             .cornerRadius(6)
@@ -4345,6 +4395,26 @@ private struct MusicViewContent: View {
             Color.clear.frame(width: 14)
         }
         }
+    }
+
+    /// 曲ごとにアートワークの黒帯を残すか切り替える。
+    /// 表示中なら比率を覚え直し、ロック画面・
+    /// ウィジェット側は次回更新で追従する
+    private func toggleKeepBlackBars(_ videoID: String) {
+        let keeps = !keepBlackBarIDs.contains(videoID)
+        ArtworkBlackBars.setKeeps(keeps, videoID: videoID)
+        if keeps {
+            keepBlackBarIDs.insert(videoID)
+        } else {
+            keepBlackBarIDs.remove(videoID)
+        }
+        artworkAspects[videoID] = nil
+        if let track = currentTrack, track.id == videoID {
+            Task { await loadArtworkPalette(track) }
+        }
+        showToast(keeps
+            ? L("この曲は黒帯を残します")
+            : L("この曲は黒帯を切り抜きます"))
     }
 
     private func trackMenu(_ item: MusicItem,
@@ -4408,6 +4478,18 @@ private struct MusicViewContent: View {
                         Label(L("キャッシュに追加"),
                               systemImage: "arrow.down.circle")
                     }
+                }
+            }
+            if let videoID = item.videoID {
+                Button {
+                    toggleKeepBlackBars(videoID)
+                } label: {
+                    Label(
+                        L("アートワークの黒帯を残す"),
+                        systemImage: keepBlackBarIDs
+                            .contains(videoID)
+                            ? "checkmark.rectangle"
+                            : "rectangle")
                 }
             }
             if let videoID = item.videoID,
@@ -4493,7 +4575,12 @@ private struct MusicViewContent: View {
                         CachedImage(
                             url: artwork(track.thumbnailURL,
                                          size: 256),
-                            maxPixelSize: 256, fadesIn: false)
+                            maxPixelSize: 256, fadesIn: false,
+                            cropsBlackBars: !keepBlackBarIDs
+                                .contains(track.id))
+                            // 黒帯設定の切替で読み直す
+                            .id(keepBlackBarIDs
+                                .contains(track.id))
                             .frame(width: 44, height: 44)
                             .clipped()
                             .clipShape(RoundedRectangle(
@@ -4743,6 +4830,8 @@ private struct MusicViewContent: View {
                             maxPixelSize: artworkHighRes
                                 ? expandedArtworkSize : 256,
                             style: artworkTransition,
+                            cropsBlackBars: !keepBlackBarIDs
+                                .contains(track.id),
                             width: geo.size.width,
                             height: geo.size.height,
                             // 波形時は円形。ただし比率枠で
@@ -5193,6 +5282,8 @@ private struct MusicViewContent: View {
                 ? artwork(track.thumbnailURL, size: 256) : nil,
             maxPixelSize: artworkSize,
             style: artworkTransition,
+            cropsBlackBars: !keepBlackBarIDs
+                .contains(track.id),
             width: fullWidth, height: fullHeight,
             cornerRadius: cornerRadius)
         .frame(width: fullWidth, height: fullHeight)
@@ -5294,7 +5385,9 @@ private struct MusicViewContent: View {
         guard needsPalette || needsAspect,
               let url = artwork(track.thumbnailURL, size: 256),
               let image = await ImageCache.shared.image(
-                for: url, maxPixelSize: 256)
+                for: url, maxPixelSize: 256,
+                cropsBlackBars: !keepBlackBarIDs
+                    .contains(track.id))
         else { return }
         if needsAspect, image.size.width > 0,
            image.size.height > 0 {
@@ -6721,7 +6814,21 @@ private struct MusicViewContent: View {
         if url.isFileURL { return url }
         if let local = musicCache.localArtwork(forRemoteURL: url),
            musicCache.isOffline || local.quality >= size {
-            return local.url
+            // 黒帯を残す曲は保存済みが切り抜き済みの
+            // 可能性があるためオンライン時は取り直す
+            let videoID = url.pathComponents
+                .firstIndex(of: "vi")
+                .flatMap { index in
+                    url.pathComponents.indices
+                        .contains(index + 1)
+                        ? url.pathComponents[index + 1] : nil
+                }
+            if musicCache.isOffline
+                || videoID.map({
+                    !keepBlackBarIDs.contains($0)
+                }) ?? true {
+                return local.url
+            }
         }
         return MusicArtworkURL.transform(url, size: size)
     }
@@ -8571,7 +8678,12 @@ private struct MusicQueueSheetView: View {
                         HStack(spacing: 12) {
                             CachedImage(
                                 url: artworkURL(video.thumbnailURL),
-                                maxPixelSize: 256)
+                                maxPixelSize: 256,
+                                cropsBlackBars:
+                                    !ArtworkBlackBars.keeps(
+                                        videoID: video.id))
+                                .id(ArtworkBlackBars.keeps(
+                                    videoID: video.id))
                                 .frame(width: 44, height: 44)
                                 .background(Color(white: 0.15))
                                 .cornerRadius(6)
@@ -8814,6 +8926,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
     let fallbackURL: URL?
     let maxPixelSize: Int
     let style: String
+    var cropsBlackBars = true
     let width: CGFloat
     let height: CGFloat
     let cornerRadius: CGFloat
@@ -8825,6 +8938,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
         // 寸法によらず同じローカルファイルURLになるため、
         // URLだけでは256px→高解像度の差し替えを検知できない
         var shownMaxPixelSize = 0
+        var shownCropsBlackBars = true
         var generation = 0
     }
 
@@ -8843,6 +8957,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             coordinator.shownID = trackID
             coordinator.shownURL = url
             coordinator.shownMaxPixelSize = maxPixelSize
+            coordinator.shownCropsBlackBars = cropsBlackBars
             load(into: view.frontImageView,
                  coordinator: coordinator)
             return
@@ -8851,6 +8966,7 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             coordinator.shownID = trackID
             coordinator.shownURL = url
             coordinator.shownMaxPixelSize = maxPixelSize
+            coordinator.shownCropsBlackBars = cropsBlackBars
             coordinator.generation += 1
             let generation = coordinator.generation
             // 前曲を後ろに残し、新曲を前でアニメーションさせる
@@ -8875,12 +8991,15 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
             return
         }
         if coordinator.shownURL != url
+            || coordinator.shownCropsBlackBars
+                != cropsBlackBars
             || maxPixelSize > coordinator.shownMaxPixelSize {
             // 同じ曲で画質だけ変わった時はアニメーションなし。
             // 保存済みアートワークはURLが変わらないため、
             // 寸法が増えた場合もここで再読み込みする
             // （寸法が減る時は高解像度のまま残してよい）
             coordinator.shownURL = url
+            coordinator.shownCropsBlackBars = cropsBlackBars
             coordinator.shownMaxPixelSize =
                 max(coordinator.shownMaxPixelSize, maxPixelSize)
             coordinator.generation += 1
@@ -8987,13 +9106,15 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
         if let url,
            let image = ImageCache.shared.cached(
                url, maxPixelSize: maxPixelSize,
-               allowSmaller: true) {
+               allowSmaller: true,
+               cropsBlackBars: cropsBlackBars) {
             return image
         }
         if let fallbackURL {
             return ImageCache.shared.cached(
                 fallbackURL, maxPixelSize: 256,
-                allowSmaller: true)
+                allowSmaller: true,
+                cropsBlackBars: cropsBlackBars)
         }
         return nil
     }
@@ -9020,10 +9141,12 @@ private struct SwitchingArtworkImage: UIViewRepresentable {
         let generation = generation ?? coordinator.generation
         Task { @MainActor in
             var image = await ImageCache.shared.image(
-                for: url, maxPixelSize: maxPixelSize)
+                for: url, maxPixelSize: maxPixelSize,
+                cropsBlackBars: cropsBlackBars)
             if image == nil, let fallbackURL {
                 image = await ImageCache.shared.image(
-                    for: fallbackURL, maxPixelSize: 256)
+                    for: fallbackURL, maxPixelSize: 256,
+                    cropsBlackBars: cropsBlackBars)
             }
             guard coordinator.generation == generation
             else { return }
@@ -9059,8 +9182,10 @@ private struct PlaylistArtworkView: View {
     let dimension: CGFloat
     let cornerRadius: CGFloat
     let isCircular: Bool
+    var cropsBlackBars = true
 
     @State private var shownURL: URL?
+    @State private var shownCropsBlackBars = true
     @State private var shownImage: UIImage?
     @State private var shownOpacity: Double = 1
     @State private var incomingURL: URL?
@@ -9068,18 +9193,23 @@ private struct PlaylistArtworkView: View {
     @State private var incomingOpacity: Double = 0
 
     init(url: URL?, size: Int, dimension: CGFloat,
-         cornerRadius: CGFloat, isCircular: Bool) {
+         cornerRadius: CGFloat, isCircular: Bool,
+         cropsBlackBars: Bool = true) {
         self.url = url
         self.size = size
         self.dimension = dimension
         self.cornerRadius = cornerRadius
         self.isCircular = isCircular
+        self.cropsBlackBars = cropsBlackBars
         // キャッシュ済みなら初回描画から出す
         let cached = url.flatMap {
             ImageCache.shared.cached(
-                $0, maxPixelSize: size, allowSmaller: true)
+                $0, maxPixelSize: size, allowSmaller: true,
+                cropsBlackBars: cropsBlackBars)
         }
         _shownURL = State(initialValue: cached == nil ? nil : url)
+        _shownCropsBlackBars = State(
+            initialValue: cropsBlackBars)
         _shownImage = State(initialValue: cached)
     }
 
@@ -9105,7 +9235,9 @@ private struct PlaylistArtworkView: View {
                    : AnyShape(RoundedRectangle(
                         cornerRadius: cornerRadius)))
         .clipped()
-        .task(id: url) { await transition(to: url) }
+        .task(id: "\(url?.absoluteString ?? "")|\(cropsBlackBars)") {
+            await transition(to: url)
+        }
     }
 
     private func transition(to target: URL?) async {
@@ -9120,7 +9252,8 @@ private struct PlaylistArtworkView: View {
             self.incomingURL = nil
             incomingOpacity = 0
         }
-        if target == shownURL {
+        if target == shownURL,
+           cropsBlackBars == shownCropsBlackBars {
             if shownImage != nil, shownOpacity < 1 {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     shownOpacity = 1
@@ -9134,14 +9267,16 @@ private struct PlaylistArtworkView: View {
             return
         }
         if let cached = ImageCache.shared.cached(
-            target, maxPixelSize: size, allowSmaller: true) {
+            target, maxPixelSize: size, allowSmaller: true,
+            cropsBlackBars: cropsBlackBars) {
             await crossfade(to: cached, url: target)
             await refine(target)
             return
         }
         // 取得が終わるまで旧アイコンを出したまま待つ
         let fetched = await ImageCache.shared.image(
-            for: target, maxPixelSize: size)
+            for: target, maxPixelSize: size,
+            cropsBlackBars: cropsBlackBars)
         guard !Task.isCancelled else { return }
         guard let fetched else {
             await fadeOutShown()
@@ -9172,6 +9307,7 @@ private struct PlaylistArtworkView: View {
         else { return }
         shownImage = image
         shownURL = target
+        shownCropsBlackBars = cropsBlackBars
         shownOpacity = 1
         incomingImage = nil
         incomingURL = nil
@@ -9198,9 +9334,12 @@ private struct PlaylistArtworkView: View {
     /// 同じ絵のまま鮮明化する（CachedImage従来挙動）
     private func refine(_ target: URL) async {
         guard ImageCache.shared.cached(
-            target, maxPixelSize: size) == nil else { return }
+            target, maxPixelSize: size,
+            cropsBlackBars: cropsBlackBars) == nil
+        else { return }
         let fetched = await ImageCache.shared.image(
-            for: target, maxPixelSize: size)
+            for: target, maxPixelSize: size,
+            cropsBlackBars: cropsBlackBars)
         guard !Task.isCancelled, let fetched else { return }
         if incomingURL == target {
             incomingImage = fetched

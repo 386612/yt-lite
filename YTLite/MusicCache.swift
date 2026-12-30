@@ -1694,7 +1694,8 @@ final class MusicCacheStore: ObservableObject {
         // 取れなくても音声の保存は成功とし、後から補う
         let artworkQuality = Settings.musicArtworkQuality
         let artwork = await Self.fetchArtwork(
-            sourceURL: video.thumbnailURL, quality: artworkQuality)
+            sourceURL: video.thumbnailURL,
+            quality: artworkQuality, videoID: video.id)
         var artworkFileName: String? = nil
         var artworkBytes: Int64? = nil
         if let artwork, isCurrent() {
@@ -1828,7 +1829,7 @@ final class MusicCacheStore: ObservableObject {
                 self.artworkAttempted.insert(attemptKey)
                 let data = await Self.fetchArtwork(
                     sourceURL: target.thumbnailURL,
-                    quality: quality)
+                    quality: quality, videoID: target.id)
                 // 取得中に画質が変わっていたら旧画質は
                 // 保存せず、新しい画質でやり直す（最後の
                 // 1曲で変わった場合も取りこぼさない）
@@ -1921,7 +1922,8 @@ final class MusicCacheStore: ObservableObject {
     /// （256pxはmqdefault、それ以外はmaxresdefault→
     /// hq720→mqdefault。4:3黒帯入りのsd/hqは使わない）
     private static func fetchArtwork(sourceURL: URL?,
-                                     quality: Int) async -> Data? {
+                                     quality: Int,
+                                     videoID: String) async -> Data? {
         guard let sourceURL, !sourceURL.isFileURL else {
             return nil
         }
@@ -1953,7 +1955,8 @@ final class MusicCacheStore: ObservableObject {
                 priority: .utility) { () -> Data? in
                 guard let image = ImageCache.decode(
                     data, maxPixelSize: quality,
-                    cropsBlackBars: true),
+                    cropsBlackBars: !ArtworkBlackBars.keeps(
+                        videoID: videoID)),
                     image.size.width >= 16,
                     image.size.height >= 16 else { return nil }
                 // maxresdefaultが無い動画の代替小画像

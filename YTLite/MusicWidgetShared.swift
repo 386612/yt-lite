@@ -89,6 +89,56 @@ struct MusicWidgetConfig: Codable, Equatable {
     /// 再生中画面の一覧ボタンで立て、再生開始で下ろす。
     /// 曲が無い時はこのフラグによらず一覧を出す
     var showsPlaylistList = false
+    /// サイズ別の表示ON/OFF。キーは「サイズ.部品」。
+    /// 無い分は上の共通フラグを使う（旧設定の引き継ぎ）
+    var visibility: [String: Bool] = [:]
+    /// サイズ別のぼかし背景と黒幕。無い分は共通値
+    var blurredBackgroundBySize: [String: Bool] = [:]
+    var backgroundDimOpacityBySize: [String: Double] = [:]
+
+    func isVisible(part: MusicWidgetPart,
+                   sizeKey: String) -> Bool {
+        if let value = visibility[
+            "\(sizeKey).\(part.rawValue)"] {
+            return value
+        }
+        switch part {
+        case .artwork: return showArtwork
+        case .title: return showTitle
+        case .artist: return showArtist
+        case .previous: return showPrevious
+        case .playPause: return showPlayPause
+        case .next: return showNext
+        case .progress: return showProgress
+        }
+    }
+
+    mutating func setVisible(_ value: Bool,
+                             part: MusicWidgetPart,
+                             sizeKey: String) {
+        visibility["\(sizeKey).\(part.rawValue)"] = value
+    }
+
+    func blurredBackground(sizeKey: String) -> Bool {
+        blurredBackgroundBySize[sizeKey]
+            ?? blurredBackground
+    }
+
+    mutating func setBlurredBackground(
+        _ value: Bool, sizeKey: String) {
+        blurredBackgroundBySize[sizeKey] = value
+    }
+
+    func backgroundDimOpacity(sizeKey: String) -> Double {
+        backgroundDimOpacityBySize[sizeKey]
+            ?? backgroundDimOpacity
+    }
+
+    mutating func setBackgroundDimOpacity(
+        _ value: Double, sizeKey: String) {
+        backgroundDimOpacityBySize[sizeKey] = value
+    }
+
     func offset(part: MusicWidgetPart, sizeKey: String) -> (x: Double, y: Double) {
         if let v = offsets["\(sizeKey).\(part.rawValue)"] {
             return (v.count > 0 ? v[0] : 0,
@@ -154,6 +204,16 @@ struct MusicWidgetConfig: Codable, Equatable {
             Int.self, forKey: .placementGridVersion) ?? 1
         showsPlaylistList = try container.decodeIfPresent(
             Bool.self, forKey: .showsPlaylistList) ?? false
+        visibility = try container.decodeIfPresent(
+            [String: Bool].self, forKey: .visibility) ?? [:]
+        blurredBackgroundBySize =
+            try container.decodeIfPresent(
+                [String: Bool].self,
+                forKey: .blurredBackgroundBySize) ?? [:]
+        backgroundDimOpacityBySize =
+            try container.decodeIfPresent(
+                [String: Double].self,
+                forKey: .backgroundDimOpacityBySize) ?? [:]
     }
 
     static let gridColumns = 5

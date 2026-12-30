@@ -2929,11 +2929,15 @@ private struct OfficialTabBarValueRow: View {
 /// （連続した保存とウィジェット再読込を避ける）
 private struct WidgetBackgroundDimRow: View {
     @Binding var config: MusicWidgetConfig
+    let sizeKey: String
     @State private var draft: Double?
 
     private var value: Binding<Double> {
         Binding(
-            get: { draft ?? config.backgroundDimOpacity },
+            get: {
+                draft ?? config.backgroundDimOpacity(
+                    sizeKey: sizeKey)
+            },
             set: { draft = $0 })
     }
 
@@ -2943,7 +2947,8 @@ private struct WidgetBackgroundDimRow: View {
             Slider(value: value, in: 0...0.8, step: 0.01) {
                 editing in
                 if !editing, let draft {
-                    config.backgroundDimOpacity = draft
+                    config.setBackgroundDimOpacity(
+                        draft, sizeKey: sizeKey)
                     self.draft = nil
                 }
             }
@@ -2953,8 +2958,10 @@ private struct WidgetBackgroundDimRow: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 44, alignment: .trailing)
         }
-        .disabled(!config.blurredBackground)
-        .opacity(config.blurredBackground ? 1 : 0.4)
+        .disabled(!config.blurredBackground(
+            sizeKey: sizeKey))
+        .opacity(config.blurredBackground(
+            sizeKey: sizeKey) ? 1 : 0.4)
     }
 }
 
@@ -2968,7 +2975,7 @@ private struct WidgetBackgroundDimRow: View {
 /// アートワークを使う
 private struct WidgetLayoutEditor: View {
     @Binding var config: MusicWidgetConfig
-    @State private var sizeKey = "medium"
+    @Binding var sizeKey: String
     @State private var dragging: MusicWidgetPart?
     @State private var selected: MusicWidgetPart = .artwork
     @State private var dragTranslation = CGSize.zero
@@ -3034,15 +3041,7 @@ private struct WidgetLayoutEditor: View {
     }
 
     private func isVisible(_ part: MusicWidgetPart) -> Bool {
-        switch part {
-        case .artwork: return config.showArtwork
-        case .title: return config.showTitle
-        case .artist: return config.showArtist
-        case .previous: return config.showPrevious
-        case .playPause: return config.showPlayPause
-        case .next: return config.showNext
-        case .progress: return config.showProgress
-        }
+        config.isVisible(part: part, sizeKey: sizeKey)
     }
 
     private func cellCenter(_ cell: Int,
@@ -3469,7 +3468,7 @@ private struct WidgetLayoutEditor: View {
     @ViewBuilder
     private func previewBackground(
         size: CGSize) -> some View {
-        if config.blurredBackground,
+        if config.blurredBackground(sizeKey: sizeKey),
            let previewArtwork {
             Image(uiImage: previewArtwork)
                 .resizable()
@@ -3477,7 +3476,8 @@ private struct WidgetLayoutEditor: View {
                 .frame(width: size.width,
                        height: size.height)
                 .overlay(Color.black.opacity(
-                    config.backgroundDimOpacity))
+                    config.backgroundDimOpacity(
+                        sizeKey: sizeKey)))
                 .clipped()
         } else {
             LinearGradient(
@@ -3682,6 +3682,10 @@ struct SettingsSheetView: View {
         MusicWidgetStore.loadConfig(slot: 1)
     @State private var widgetConfig2 =
         MusicWidgetStore.loadConfig(slot: 2)
+    // 表示チェック・背景・配置はサイズ別。編集中の
+    // サイズをチェック欄とプレビューで共有する
+    @State private var widgetSizeKey1 = "medium"
+    @State private var widgetSizeKey2 = "medium"
     @State private var oauthLoggedIn = OAuth.isLoggedIn
     @State private var cookieLoggedIn = CookieAuth.isLoggedIn
     @State private var showCookieLogin = false
@@ -4092,8 +4096,10 @@ struct SettingsSheetView: View {
 
     fileprivate var widgetPage: some View {
         Form {
-            widgetSection(slot: 1, config: $widgetConfig1)
-            widgetSection(slot: 2, config: $widgetConfig2)
+            widgetSection(slot: 1, config: $widgetConfig1,
+                          sizeKey: $widgetSizeKey1)
+            widgetSection(slot: 2, config: $widgetConfig2,
+                          sizeKey: $widgetSizeKey2)
         }
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4114,7 +4120,8 @@ struct SettingsSheetView: View {
 
     private func widgetSection(
         slot: Int,
-        config: Binding<MusicWidgetConfig>
+        config: Binding<MusicWidgetConfig>,
+        sizeKey: Binding<String>
     ) -> some View {
         Section(L("ウィジェット") + " \(slot)") {
             // 二列チェックマーク式で縦幅を抑える。
@@ -4123,25 +4130,82 @@ struct SettingsSheetView: View {
                           GridItem(.flexible(), spacing: 18)],
                 alignment: .leading, spacing: 4
             ) {
-                widgetCheck(L("アートワーク"),
-                            isOn: config.showArtwork)
-                widgetCheck(L("曲名"), isOn: config.showTitle)
-                widgetCheck(L("アーティスト"),
-                            isOn: config.showArtist)
-                widgetCheck(L("前の曲"),
-                            isOn: config.showPrevious)
-                widgetCheck(L("再生"),
-                            isOn: config.showPlayPause)
-                widgetCheck(L("次の曲"), isOn: config.showNext)
-                widgetCheck(L("進捗バー"),
-                            isOn: config.showProgress)
-                widgetCheck(L("ぼかし背景"),
-                            isOn: config.blurredBackground)
+                widgetCheck(
+                    L("アートワーク"),
+                    isOn: widgetPartBinding(
+                        config, part: .artwork,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("曲名"),
+                    isOn: widgetPartBinding(
+                        config, part: .title,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("アーティスト"),
+                    isOn: widgetPartBinding(
+                        config, part: .artist,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("前の曲"),
+                    isOn: widgetPartBinding(
+                        config, part: .previous,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("再生"),
+                    isOn: widgetPartBinding(
+                        config, part: .playPause,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("次の曲"),
+                    isOn: widgetPartBinding(
+                        config, part: .next,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("進捗バー"),
+                    isOn: widgetPartBinding(
+                        config, part: .progress,
+                        sizeKey: sizeKey.wrappedValue))
+                widgetCheck(
+                    L("ぼかし背景"),
+                    isOn: Binding(
+                        get: {
+                            config.wrappedValue
+                                .blurredBackground(
+                                    sizeKey:
+                                        sizeKey.wrappedValue)
+                        },
+                        set: {
+                            config.wrappedValue
+                                .setBlurredBackground(
+                                    $0,
+                                    sizeKey:
+                                        sizeKey.wrappedValue)
+                        }))
             }
             .padding(.vertical, 2)
-            WidgetBackgroundDimRow(config: config)
-            WidgetLayoutEditor(config: config)
+            WidgetBackgroundDimRow(
+                config: config,
+                sizeKey: sizeKey.wrappedValue)
+            WidgetLayoutEditor(config: config,
+                               sizeKey: sizeKey)
         }
+    }
+
+    /// サイズ別の表示ON/OFFバインディング
+    private func widgetPartBinding(
+        _ config: Binding<MusicWidgetConfig>,
+        part: MusicWidgetPart,
+        sizeKey: String
+    ) -> Binding<Bool> {
+        Binding(
+            get: {
+                config.wrappedValue.isVisible(
+                    part: part, sizeKey: sizeKey)
+            },
+            set: {
+                config.wrappedValue.setVisible(
+                    $0, part: part, sizeKey: sizeKey)
+            })
     }
 
     private func widgetCheck(
