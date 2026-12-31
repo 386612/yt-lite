@@ -6269,6 +6269,7 @@ struct LyricsProviderSettingsView: View {
                                     .font(.caption)
                                     .foregroundColor(.gray)
                             }
+                            Spacer()
                             SettingsInfoButton {
                                 infoProvider = provider
                             }

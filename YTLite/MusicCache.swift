@@ -2256,14 +2256,21 @@ final class MusicCacheStore: ObservableObject {
         persistItems()
         // 部分取得等の残骸も掃除する（再生中の曲の
         // ファイルは記録が残るため掃除対象にならない）。
-        // ファイル数が多いとメインスレッドを塞ぐため
-        // 裏で行う
+        // 対象の洗い出しは今この時点で済ませ、削除だけ
+        // 裏で行う。洗い出しまで裏に回すと、掃除が始まる
+        // までの間に始まった取得（キャプチャ途中ファイルや
+        // 登録直前の最終ファイル）まで消してしまう
         let referenced = Set(items.map(\.fileName))
             .union(items.compactMap(\.artworkFileName))
         let dir = directory
+        let orphans = ((try? FileManager.default
+            .contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { !referenced.contains($0) }
         Task.detached(priority: .utility) {
-            OrphanFileCleanup.run(directory: dir,
-                                  referenced: referenced)
+            for name in orphans {
+                try? FileManager.default.removeItem(
+                    at: dir.appendingPathComponent(name))
+            }
         }
     }
 

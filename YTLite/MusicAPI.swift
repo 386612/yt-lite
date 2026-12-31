@@ -252,6 +252,9 @@ struct MusicAPI {
         case .simpMusic:
             guard let query else { return nil }
             return await simpMusicLyrics(query)
+        case .lrcHub:
+            guard let query else { return nil }
+            return await lrcHubLyrics(query)
         case .lrcRed:
             guard let query else { return nil }
             return await lrcRedLyrics(query)

@@ -74,6 +74,7 @@ private final class MusixmatchTokenCache {
 enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
     case simpMusic
     case unison
+    case lrcHub
     case betterLyrics
     case lyricsPlus
     case biniLyrics
@@ -93,6 +94,7 @@ enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .unison: return "Unison"
         case .simpMusic: return "SimpMusic"
+        case .lrcHub: return "LRCHub"
         case .lrcRed: return "lrc.red"
         case .biniLyrics: return "BiniLyrics"
         case .betterLyrics: return "BetterLyrics"
@@ -118,7 +120,7 @@ enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .unison, .simpMusic:
             return L("動画ID一致・同期")
-        case .lrcRed, .biniLyrics, .betterLyrics,
+        case .lrcHub, .lrcRed, .biniLyrics, .betterLyrics,
              .lyricsPlus, .paxSenix:
             return L("単語同期")
         case .lrclib, .musixmatch, .kuGou, .megalobiz:
@@ -134,33 +136,35 @@ enum LyricsProvider: String, CaseIterable, Identifiable, Codable {
     var infoText: String {
         switch self {
         case .simpMusic:
-            return L("SimpMusicのコミュニティ歌詞DB。YouTubeの動画IDで引くため誤マッチが起きにくい。同期歌詞（行・単語は投稿次第）。カバー範囲は投稿次第で狭め。")
+            return L("SimpMusicのコミュニティ歌詞DB。YouTubeの動画IDそのもので引くため、同じ曲名の別曲やカバーを掴む誤マッチがほぼ起きない。同期の種類は投稿次第で、単語同期のことも行同期のこともある。カバー範囲は投稿次第で狭めだが、当たれば確実なので先頭に置いている。無料・キー不要。")
         case .unison:
-            return L("BetterLyrics系のコミュニティ歌詞DB。まず動画IDで引き、無ければ曲名・アーティスト・長さで検索して一致確認する。同期歌詞（行・単語は投稿次第）。カバー範囲は投稿次第で狭め。")
+            return L("BetterLyrics系のコミュニティ歌詞DB。まず動画IDで引き、無ければ曲名・アーティスト・長さで検索して名前の一致を確認してから採用する。同期の種類は投稿次第。カバー範囲は投稿次第で狭め。出典と投稿者名の表示が利用条件。無料・キー不要。")
+        case .lrcHub:
+            return L("単語同期歌詞のAPI。曲名・アーティスト・動画IDで引く。単語・文字単位の拡張LRCが中心で、行同期やプレーンに落ちることもある。長さが30秒以上違う候補と名前が合わない候補は捨てる。個人サーバーのため安定性は未知数。無料・キー不要。")
         case .betterLyrics:
-            return L("Apple Music由来の単語同期歌詞（TTML）。ミラー2件を順に試す。カバー範囲はApple Musicの歌詞がある曲。")
+            return L("Apple Music由来の単語同期歌詞（TTML）。曲名・アーティスト・長さで引く。ミラー2件を順に試すため、片方が落ちていても取れることがある。カバー範囲はApple Musicに同期歌詞がある曲。無料・キー不要。")
         case .lyricsPlus:
-            return L("単語・音節同期歌詞。ミラー2件を順に試す。")
+            return L("単語・音節同期歌詞のAPI。曲名・アーティスト・長さで引く。ミラー2件を順に試す。Apple Music由来のデータが中心。無料・キー不要。")
         case .biniLyrics:
-            return L("単語同期歌詞のAPI。")
+            return L("単語同期歌詞のAPI。曲名・アーティストで検索する。応答形式の揺れに備えて、TTML本文・歌詞URL・検索候補のどれでも拾う作り。無料・キー不要。")
         case .paxSenix:
-            return L("iTunes検索で曲を特定し、Apple Music由来の単語同期歌詞（TTML）を取る。")
+            return L("iTunes検索で曲を特定してから、Apple Music由来の単語同期歌詞（TTML）を取る。検索と取得で2リクエストになる。カバー範囲はApple Musicに同期歌詞がある曲。無料・キー不要。")
         case .lrcRed:
-            return L("単語同期歌詞の検索サイト。検索して候補ページから取得する。")
+            return L("単語同期歌詞の検索サイト。検索して候補のISRCからTTMLを取得する。モデル生成の同期は後回しにし、照合を通った候補だけ上位3件まで試す。User-Agent識別と出典表示が利用条件。無料・キー不要。")
         case .lrclib:
-            return L("コミュニティ投稿の行同期歌詞DB。カバー範囲が広い。曲名・アーティスト・長さで照合する。")
+            return L("コミュニティ投稿の行同期歌詞DB。カバー範囲が広く、単語同期が無い曲の受け皿になる。曲名・アーティスト・長さで照合し、長さが合わない候補は捨てる。無料・キー不要。")
         case .kuGou:
-            return L("中国の音楽サービスKuGouの行同期歌詞。曲検索→候補→LRC取得。中華圏の曲に強い。")
+            return L("中国の音楽サービスKuGouの行同期歌詞。曲検索→候補→LRC取得の3段階。中華圏の曲に強いが、日本語曲は候補の照合で弾かれることもある。無料・キー不要。")
         case .musixmatch:
-            return L("Musixmatchの行同期歌詞。匿名トークン経由で取るため、仕様変更で使えなくなることがある。カバー範囲は広い。")
+            return L("Musixmatchの行同期歌詞。カバー範囲は広い。匿名トークン経由で取るため、仕様変更で突然使えなくなることがある。無料・キー不要。")
         case .megalobiz:
-            return L("Megalobizの無料API（キー不要）の行同期歌詞。曖昧検索のため照合して採用する。デフォルトではオフ。")
+            return L("Megalobizの無料API（キー不要）の行同期歌詞。曖昧検索のため、名前と長さで照合してから採用する。他の行同期と役割が重なるためデフォルトではオフ。")
         case .youtubeCaptions:
-            return L("再生中動画の字幕トラックを歌詞として使う。字幕がある動画だけ。タイミングは字幕の表示時刻。")
+            return L("再生中動画の字幕トラックを歌詞として使う。字幕がある動画だけ。タイミングは字幕の表示時刻なので、歌い出しと少しずれることがある。自動生成字幕は誤りが多い。")
         case .official:
-            return L("YouTube Music公式の歌詞。同期なし（プレーン）。同期歌詞が全滅した時だけ取得する。")
+            return L("YouTube Music公式の歌詞。同期なし（プレーン）。同期歌詞が全滅した時だけ取得する。公式なので本文の正確さは高い。")
         case .genius:
-            return L("Geniusの歌詞ページから取得するプレーン歌詞（同期なし）。HTML取得で通信量が重く、公式と役割が重なるためデフォルトではオフ。")
+            return L("Geniusの歌詞ページから取得するプレーン歌詞（同期なし）。HTML取得で通信量が重く（数百KB）、公式と役割が重なるためデフォルトではオフ。")
         }
     }
 }
@@ -186,9 +190,19 @@ extension Settings {
                 else { continue }
                 order.append(provider)
             }
-            for provider in LyricsProvider.allCases
+            // 後から追加された提供元は末尾ではなく、
+            // 既定順で直前に来る提供元の後ろへ入れる
+            let all = LyricsProvider.allCases
+            for (index, provider) in all.enumerated()
             where seen.insert(provider).inserted {
-                order.append(provider)
+                var insertAt = order.count
+                for previous in all[..<index].reversed() {
+                    if let at = order.firstIndex(of: previous) {
+                        insertAt = at + 1
+                        break
+                    }
+                }
+                order.insert(provider, at: insertAt)
             }
             return order
         }
@@ -314,6 +328,7 @@ enum LyricsDiagLog {
         case "api.megalobiz.com": return "megalobiz"
         case "genius.com": return "genius"
         case "lrclib.net": return "lrclib"
+        case "lrchub.coreone.work": return "lrcHub"
         default: return "other"
         }
     }
@@ -831,6 +846,50 @@ extension MusicAPI {
                     return result
                 }
             }
+        }
+        return nil
+    }
+
+    /// LRCHub（lrchub.coreone.work）。単語同期歌詞のAPI。
+    /// 曲名・アーティスト・動画IDで引く。キー不要
+    func lrcHubLyrics(_ query: LyricsQuery) async -> MusicLyrics? {
+        LyricsDiagLog.noteQuery(provider: "lrcHub",
+                                query: query)
+        guard !query.artist.isEmpty,
+              let url = Self.lyricsURL(
+                "https://lrchub.coreone.work/api/lyrics",
+                [("track", query.title),
+                 ("artist", query.artist),
+                 ("video_id", query.videoID)]),
+              let json = await Self.lyricsJSON(url)
+        else { return nil }
+        // 長さが大きく違う候補は別曲として捨てる
+        if query.duration > 0,
+           let candidate = (json["duration"] as? Double)
+               ?? (json["duration"] as? Int).map(Double.init),
+           candidate > 0,
+           abs(candidate - query.duration) > 30 {
+            LyricsDiagLog.noteReject("duration")
+            return nil
+        }
+        if let title = json["title"] as? String
+            ?? json["track"] as? String,
+           let artist = json["artist_name"] as? String
+            ?? json["artist"] as? String,
+           !Self.lyricsNameMatches(
+               candidateTitle: title,
+               candidateArtist: artist, query: query) {
+            LyricsDiagLog.noteReject("name")
+            return nil
+        }
+        for key in ["dynamic_lrc", "dynamic_lyrics",
+                    "synced_lyrics", "lyrics"] {
+            guard let body = json[key] as? String,
+                  !body.isEmpty,
+                  let result = Self.lyricsFromText(
+                      body, footer: L("同期歌詞: LRCHub"))
+            else { continue }
+            return result
         }
         return nil
     }
