@@ -46,6 +46,16 @@ struct HomeView: View {
         ("科学技術", "科学技術"),
     ]
 
+    /// 検索・遷移先では横画面ヘッダーミニをやめて
+    /// 右下ミニに戻すようRootViewへ知らせる
+    private func reportHeaderMiniContext() {
+        NotificationCenter.default.post(
+            name: .ytHeaderMiniContextChanged,
+            object: nil,
+            userInfo: ["tab": 0,
+                       "eligible": !showSearch && path.isEmpty])
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             // 上部バーはsafeAreaInsetで浮かせ、フィードがその下を
@@ -103,6 +113,13 @@ struct HomeView: View {
             // 同じ）ため、タブ移動では閉じない
             .onChange(of: scrollTopSignal) { _, _ in
                 if showSearch { showSearch = false }
+            }
+            .onAppear { reportHeaderMiniContext() }
+            .onChange(of: showSearch) { _, _ in
+                reportHeaderMiniContext()
+            }
+            .onChange(of: path) { _, _ in
+                reportHeaderMiniContext()
             }
             .onChange(of: verticalSizeClass) { _, sizeClass in
                 if sizeClass != .compact, chromeHidden {

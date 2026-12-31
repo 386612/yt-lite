@@ -643,6 +643,16 @@ struct SubscriptionsView: View {
         return continuation != nil
     }
 
+    /// 検索・遷移先では横画面ヘッダーミニをやめて
+    /// 右下ミニに戻すようRootViewへ知らせる
+    private func reportHeaderMiniContext() {
+        NotificationCenter.default.post(
+            name: .ytHeaderMiniContextChanged,
+            object: nil,
+            userInfo: ["tab": 3,
+                       "eligible": !showSearch && path.isEmpty])
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             // 固定上部はホームと同じロゴ＋虫眼鏡＋歯車
@@ -696,6 +706,13 @@ struct SubscriptionsView: View {
             .animation(nil, value: showSearch)
             .onChange(of: scrollTopSignal) { _, _ in
                 if showSearch { showSearch = false }
+            }
+            .onAppear { reportHeaderMiniContext() }
+            .onChange(of: showSearch) { _, _ in
+                reportHeaderMiniContext()
+            }
+            .onChange(of: path) { _, _ in
+                reportHeaderMiniContext()
             }
             .background(YTColor.background)
             .navigationBarHidden(true)

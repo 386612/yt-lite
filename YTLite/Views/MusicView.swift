@@ -1749,7 +1749,11 @@ private struct MusicViewContent: View {
                              ? 0 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
-                    .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
+                    .opacity(session.miniClosing ? 0
+                             : 1 - smoothStep(
+                                nowPlayingProgress / 0.6))
+                    .animation(.easeOut(duration: 0.25),
+                               value: session.miniClosing)
                     .allowsHitTesting(nowPlayingProgress < 0.5)
                     // 初めて出る時はフェードインだけ
                     .transition(.opacity)
@@ -4505,7 +4509,10 @@ private struct MusicViewContent: View {
                 .transition(.opacity)
             }
         }
-        .frame(width: 360, alignment: .leading)
+        // padding込みで360pt（listHeaderと同じ総幅）。
+        // frame 360の後にpaddingを足すと388ptになり、
+        // 自分のプレイリスト詳細だけ右欄が狭くなる
+        .frame(width: 332, alignment: .leading)
         .padding(.horizontal, 14)
     }
 
@@ -5519,6 +5526,21 @@ private struct MusicViewContent: View {
             }
             .accessibilityLabel(L("次の曲"))
             .buttonStyle(.plain)
+            if compact {
+                // YTLite側ヘッダーミニと並びを揃える
+                // （切り替えでボタン位置がずれない）
+                Button {
+                    session.close()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.footnote.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 30, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(L("閉じる"))
+                .buttonStyle(.plain)
+            }
         }
         .padding(.horizontal, compact ? 4 : 10)
         // compactはボタン高さ40ptちょうどにする

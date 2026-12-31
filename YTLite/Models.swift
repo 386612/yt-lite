@@ -61,6 +61,10 @@ extension Notification.Name {
     /// フィードスクロールでヘッダー／タブバーを隠す
     static let ytChromeHiddenChanged =
         Notification.Name("ytlite.chromeHiddenChanged")
+    /// 横画面ヘッダーミニを出せる画面か（タブ番号と可否）。
+    /// 検索・遷移先では右下ミニに戻すためRootViewが使う
+    static let ytHeaderMiniContextChanged =
+        Notification.Name("ytlite.headerMiniContextChanged")
     static let ytPlayerRateWarning =
         Notification.Name("ytlite.playerRateWarning")
 }

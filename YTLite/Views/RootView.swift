@@ -78,6 +78,11 @@ struct RootView: View {
     /// ホームヘッダーがスクロールで隠れているか。
     /// ヘッダーミニも一緒に隠す（右下には戻さない）
     @State private var homeChromeHidden = false
+    /// タブごとのヘッダーミニ可否。ホーム・登録の
+    /// ルートだけ可で、検索・遷移先では右下に戻す。
+    /// マイページ・ショートはヘッダーが無いため常に不可
+    @State private var headerMiniEligibleByTab: [Int: Bool] =
+        [0: true, 3: true]
     @State private var playerRateWarning: String?
 
     /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
@@ -129,21 +134,18 @@ struct RootView: View {
     /// 従来の右下ミニのまま。ショートはヘッダーが
     /// 無いため対象外
     private var showsLandscapeMusicHeaderMini: Bool {
-        !musicMode
-            && verticalSizeClass == .compact
-            && selectedTab != 1
-            && session.isMusicTrack
-            && session.showsMiniPlayer
-            && !keyboardVisible
+        suppressesBottomMiniForHeader
+            && !session.miniClosing
             && !(selectedTab == 0 && homeChromeHidden)
     }
 
     /// 右下ミニを抑えるか。ホームヘッダーが隠れて
-    /// ヘッダーミニも消えている間も、右下には戻さない
+    /// ヘッダーミニも消えている間も、右下には戻さない。
+    /// マイページ・検索・遷移先では抑えず右下に戻す
     private var suppressesBottomMiniForHeader: Bool {
         !musicMode
             && verticalSizeClass == .compact
-            && selectedTab != 1
+            && headerMiniEligibleByTab[selectedTab] == true
             && session.isMusicTrack
             && session.showsMiniPlayer
             && !keyboardVisible
@@ -1189,6 +1191,14 @@ struct RootView: View {
             for: .ytChromeHiddenChanged)) { note in
             homeChromeHidden =
                 note.userInfo?["hidden"] as? Bool ?? false
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytHeaderMiniContextChanged)) { note in
+            guard let tab = note.userInfo?["tab"] as? Int,
+                  let eligible =
+                    note.userInfo?["eligible"] as? Bool
+            else { return }
+            headerMiniEligibleByTab[tab] = eligible
         }
         .onChange(of: musicMode) { _, toMusic in
             if !toMusic { ytliteOpened = true }
