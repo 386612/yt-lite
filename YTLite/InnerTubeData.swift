@@ -5007,10 +5007,12 @@ extension InnerTubeData {
     func playlistMetadata(id: String) async -> PlaylistItem? {
         let bareID = id.hasPrefix("VL")
             ? String(id.dropFirst(2)) : id
-        // ゲスト→TVの順（playlist() のリンク分と同じ）
-        for authenticated in [false, true]
+        // ログイン中はTVを先に試す。ゲスト応答だと
+        // 公開範囲が取れず、現在値チェックが出ない
+        var fallback: PlaylistItem?
+        for authenticated in [true, false]
         where !authenticated || Settings.isLoggedIn {
-            if Task.isCancelled { return nil }
+            if Task.isCancelled { return fallback }
             guard let json = try? await post(
                 "browse", body: ["browseId": "VL" + bareID],
                 authenticated: authenticated)
@@ -5018,10 +5020,13 @@ extension InnerTubeData {
             if let item = ITParse.playlistHeader(
                 in: json, id: bareID),
                !item.title.isEmpty {
-                return item
+                if item.privacy != nil {
+                    return item
+                }
+                fallback = fallback ?? item
             }
         }
-        return nil
+        return fallback
     }
 
     /// チャンネルのタブ別取得（ホーム/動画/ショート/ライブ/再生リスト）

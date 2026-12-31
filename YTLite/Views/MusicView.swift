@@ -1331,8 +1331,11 @@ private struct MusicViewContent: View {
     @State private var showPlaylistRename = false
     @State private var playlistRenameTitle = ""
     @State private var showPlaylistDescription = false
-    @State private var playlistDescription = ""
+    @State private var playlistDescription =
+                                currentPlaylistDescription ?? ""
     @State private var showPlaylistDelete = false
+    @State private var currentPlaylistPrivacy: String?
+    @State private var currentPlaylistDescription: String?
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
     // プレイリストアイコンの再生中曲への追従（デフォルトOFF）
@@ -4318,17 +4321,38 @@ private struct MusicViewContent: View {
                             showPlaylistRename = true
                         }
                         Menu(L("公開範囲")) {
-                            Button(L("公開")) {
+                            Button {
                                 setPlaylistPrivacy(
                                     removablePlaylistID, "PUBLIC")
+                            } label: {
+                                if currentPlaylistPrivacy == "PUBLIC" {
+                                    Label(L("公開"),
+                                          systemImage: "checkmark")
+                                } else {
+                                    Text(L("公開"))
+                                }
                             }
-                            Button(L("限定公開")) {
+                            Button {
                                 setPlaylistPrivacy(
                                     removablePlaylistID, "UNLISTED")
+                            } label: {
+                                if currentPlaylistPrivacy == "UNLISTED" {
+                                    Label(L("限定公開"),
+                                          systemImage: "checkmark")
+                                } else {
+                                    Text(L("限定公開"))
+                                }
                             }
-                            Button(L("非公開")) {
+                            Button {
                                 setPlaylistPrivacy(
                                     removablePlaylistID, "PRIVATE")
+                            } label: {
+                                if currentPlaylistPrivacy == "PRIVATE" {
+                                    Label(L("非公開"),
+                                          systemImage: "checkmark")
+                                } else {
+                                    Text(L("非公開"))
+                                }
                             }
                         }
                         Button(L("再生リストを削除"),
@@ -4377,6 +4401,16 @@ private struct MusicViewContent: View {
                     }
                 }
                 Button(L("キャンセル"), role: .cancel) {}
+            }
+            .task(id: removablePlaylistID) {
+                currentPlaylistPrivacy = nil
+                currentPlaylistDescription = nil
+                guard let removablePlaylistID else { return }
+                let metadata = await dataAPI
+                    .playlistMetadata(id: removablePlaylistID)
+                currentPlaylistPrivacy = metadata?.privacy
+                currentPlaylistDescription =
+                    metadata?.description
             }
 
             if isLoadingList {
@@ -4657,6 +4691,9 @@ private struct MusicViewContent: View {
         Task {
             let ok = await dataAPI.setPlaylistDescription(
                 playlistID: playlistID, description: value)
+            if ok {
+                currentPlaylistDescription = value
+            }
             showToast(ok ? L("説明文を変更しました")
                          : L("説明文を変更できませんでした。"))
         }
@@ -4667,6 +4704,9 @@ private struct MusicViewContent: View {
         Task {
             let ok = await dataAPI.setPlaylistPrivacy(
                 playlistID: playlistID, privacy: privacy)
+            if ok {
+                currentPlaylistPrivacy = privacy
+            }
             showToast(ok ? L("公開範囲を変更しました")
                          : L("公開範囲を変更できませんでした。"))
         }
@@ -5105,10 +5145,24 @@ private struct MusicViewContent: View {
                 }
                 .padding(.horizontal, 28)
             if musicAudioInfo, let info = audioInfoText {
-                Text(info)
-                    .font(.caption2)
-                    .foregroundColor(.white.opacity(0.4))
-                    .padding(.top, 4)
+                HStack(spacing: 4) {
+                    // キャッシュ済みの曲だけ左に記号を出す。
+                    // 再生中に保存が完了したらフェードインする
+                    if musicCache.isCached(track.id) {
+                        Image(systemName: "arrow.down.circle")
+                            .transition(.opacity
+                                .combined(with: .scale(
+                                    scale: 0.6)))
+                            .accessibilityLabel(LK("キャッシュ済み"))
+                    }
+                    Text(info)
+                }
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.4))
+                .padding(.top, 4)
+                .animation(.spring(response: 0.35,
+                                   dampingFraction: 0.85),
+                           value: musicCache.isCached(track.id))
             }
             Spacer()
             }
