@@ -430,7 +430,7 @@ struct VideoView: View {
                                           session.commentReplyBox.binding,
                                       externalRetained:
                                           session.commentsRetained)
-                    .frame(maxWidth: 560)
+                    .frame(maxWidth: 393)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     // 最小化ドラッグに連動してコンテンツと同じくフェードする。
                     // 残したままだとミニプレーヤー遷移中もコメントが残り、
@@ -467,6 +467,7 @@ struct VideoView: View {
                             }
                         },
                         externalDraft: session.chatDraftBox.binding)
+                    .ytSheetContentWidth()
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottom)
                     .modifier(PageTransitionFadeModifier(
@@ -499,6 +500,7 @@ struct VideoView: View {
                             }
                         })
                     .id("replay-" + liveChatContinuation)
+                    .ytSheetContentWidth()
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .bottom)
                     .modifier(PageTransitionFadeModifier(
@@ -590,6 +592,13 @@ struct VideoView: View {
                 comments = snapshot.comments
                 if upNext.isEmpty {
                     upNext = snapshot.upNext
+                }
+                // 横全画面「その他の動画」欄はセッション側を
+                // 読むため、保持分復元時も渡しておく。渡さないと
+                // 詳細取得を省く経路で欄が読み込み中のままになる
+                if session.currentVideo?.id == video.id,
+                   session.upNext.isEmpty, !upNext.isEmpty {
+                    session.upNext = upNext
                 }
                 commentsNextToken = snapshot.commentsNextToken
                 // 自分で操作済みの分は保持分で上書きしない
@@ -721,6 +730,7 @@ struct VideoView: View {
         }
         .sheet(isPresented: $showSaveSheet) {
             SaveToPlaylistSheet(video: current)
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -1537,6 +1547,10 @@ struct VideoView: View {
            snapshot.commentsFetched,
            snapshot.videoID == video.id,
            Date().timeIntervalSince(snapshot.fetchedAt) < 600 {
+            if session.currentVideo?.id == video.id,
+               session.upNext.isEmpty {
+                session.upNext = upNext
+            }
             detailOfflineFailure = nil
             detailLoading = false
             commentsLoading = false
@@ -5186,6 +5200,8 @@ struct SaveToPlaylistSheet: View {
                     }
                 }
             }
+            .ytSheetContentWidth()
+            .ytSheetBackground()
             .presentationDetents([.height(220)])
         }
     }

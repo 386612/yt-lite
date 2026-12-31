@@ -67,7 +67,7 @@ struct PlayerSettingsBottomPanel: View {
                                         onClose: closeAnimated)
                 }
                 .frame(height: min(geo.size.height * 0.68, 600))
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: 393)
                 // 内容はホームインジケーターを避け、背景は下端まで
                 .padding(.bottom, geo.safeAreaInsets.bottom)
                 .background(YTColor.background)

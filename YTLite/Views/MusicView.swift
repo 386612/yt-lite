@@ -895,6 +895,7 @@ private struct MusicViewContent: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Namespace private var playlistMorph
+    @AppStorage(Settings.leftHandedKey) private var leftHanded = false
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -1672,9 +1673,18 @@ private struct MusicViewContent: View {
                          : smoothStep(nowPlayingProgress / 0.9))
             if currentTrack != nil {
                 nowPlayingBar
+                    .frame(maxWidth: verticalSizeClass == .compact
+                           ? max(geo.size.width - 425, 200)
+                           : .infinity)
+                    .frame(maxWidth: .infinity,
+                           alignment: verticalSizeClass == .compact
+                           ? (leftHanded ? .trailing : .leading)
+                           : .center)
                     .padding(.horizontal, 8)
-                    // タブバーの占有高さ＋隙間8
-                    .padding(.bottom, tabBarFootprint + 8)
+                    // 横画面はタブバーの左の空きに入れる
+                    .padding(.bottom,
+                             verticalSizeClass == .compact
+                             ? 8 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
                     .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
@@ -1861,14 +1871,14 @@ private struct MusicViewContent: View {
             }
         }) {
             SettingsSheetView { }
+                .ytSheetContentWidth()
                 .ytSheetBackground()
         }
         .sheet(isPresented: Binding(
             get: { showQueue },
             set: { showQueue = $0 })) {
             queueView
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
+                .ytSheetContentWidth()
         }
     }
 
@@ -1879,6 +1889,8 @@ private struct MusicViewContent: View {
             get: { showWaveformSettings },
             set: { showWaveformSettings = $0 })) {
             waveformSettingsView
+                .ytSheetContentWidth()
+                .ytSheetBackground()
         }
         .sheet(isPresented: Binding(
             get: { showLyricsProviderPicker },
@@ -1887,8 +1899,8 @@ private struct MusicViewContent: View {
                    state.lyricsState.lyricsPickerPendingTrackID = nil
                }) {
             lyricsProviderPickerView
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
+                .ytSheetContentWidth()
+                .ytSheetBackground()
         }
     }
 
@@ -1899,8 +1911,7 @@ private struct MusicViewContent: View {
             get: { saveTarget },
             set: { saveTarget = $0 })) { target in
             SaveToPlaylistSheet(video: target)
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -3597,7 +3608,7 @@ private struct MusicViewContent: View {
                   ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 24))
                 .foregroundColor(visible ? YTColor.primaryText : .gray)
-                .frame(width: 36, height: 36)
+                .frame(width: 40, height: 40)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -4202,7 +4213,7 @@ private struct MusicViewContent: View {
         let shown = before
             ? Array(ids.prefix(currentIndex))
             : Array(ids.dropFirst(currentIndex + 1))
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             ForEach(shown, id: \.self) { id in
                 compactPlaylistRow(id: id, current: current)
             }
@@ -4271,16 +4282,14 @@ private struct MusicViewContent: View {
                 } else {
                     Image(systemName: id == Self.cachedPlaylistID
                           ? "arrow.down.circle.fill" : "heart.fill")
-                        .frame(width: isCurrent ? 48 : 36,
-                               height: isCurrent ? 48 : 36)
+                        .frame(width: 40, height: 40)
                         .background(YTColor.musicSurface(
                             darkWhite: 0.18))
                         .cornerRadius(6)
                 }
                 Text(title)
-                    .matchedGeometryEffect(
-                        id: "title-" + id, in: playlistMorph)
                     .font(.subheadline)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
                 Spacer()
@@ -4366,13 +4375,9 @@ private struct MusicViewContent: View {
                     .clipped()
                 VStack(alignment: .leading, spacing: 6) {
                     Text(list.title)
-                        .matchedGeometryEffect(
-                            id: "title-" + (list.browseID.map {
-                                $0.hasPrefix("VL")
-                                    ? String($0.dropFirst(2)) : $0
-                            } ?? list.id),
-                            in: playlistMorph)
                         .font(.headline)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(3)
                         .frame(maxWidth: .infinity,
@@ -5555,11 +5560,19 @@ private struct MusicViewContent: View {
             }
             .frame(maxWidth: .infinity)
             }
+            .frame(maxHeight: verticalSizeClass == .compact
+                   ? .infinity : nil)
             .padding(.horizontal, verticalSizeClass == .compact
                      ? 24 : 0)
         }
-        .frame(minHeight: geo.size.height)
+        // 横画面は高さを画面内に固定する。minHeightだけだと
+        // ScrollView内では高さ提案が無制限になり、歌詞・
+        // コメント欄（maxHeight: .infinity）が無限に伸びる
+        .frame(minHeight: geo.size.height,
+               maxHeight: verticalSizeClass == .compact
+                   ? geo.size.height : .infinity)
         }
+        .scrollDisabled(verticalSizeClass == .compact)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは
@@ -6391,6 +6404,7 @@ private struct MusicViewContent: View {
             LyricsProviderInfoSheet(provider: provider) {
                 lyricsInfoProvider = nil
             }
+            .ytSheetContentWidth()
             .preferredColorScheme(.dark)
         }
     }
@@ -9247,6 +9261,8 @@ private struct AirPlayRouteView: View {
                 Spacer()
             }
             .padding(24)
+            .ytSheetContentWidth()
+            .ytSheetBackground()
             .presentationDetents([.medium])
         }
     }

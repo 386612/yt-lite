@@ -40,6 +40,7 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.leftHandedKey) private var leftHanded = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// Music⇔YTLite切替アニメーション（設定→表示→フィードと起動）
     @AppStorage(Settings.modeSwitchAnimationKey)
@@ -321,8 +322,13 @@ struct RootView: View {
             // 横画面は少し下げ、短くして中央に寄せる
             .frame(maxWidth: verticalSizeClass == .compact
                    ? 393 : .infinity)
-            .frame(maxWidth: .infinity)
-            .offset(y: verticalSizeClass == .compact ? 5 : 0)
+            .frame(maxWidth: .infinity,
+                   alignment: verticalSizeClass == .compact
+                   ? (leftHanded ? .leading : .trailing)
+                   : .center)
+            .padding(.horizontal,
+                     verticalSizeClass == .compact ? 16 : 0)
+            .offset(y: verticalSizeClass == .compact ? 15 : 10)
     }
 
     /// 既存デザイン用の従来型タブバー（全幅）。
@@ -469,6 +475,25 @@ struct RootView: View {
             || abs(current.width - frame.width) > 0.5
             || abs(current.height - frame.height) > 0.5 {
             session.miniRestingFrame = frame
+            // 回転で定位置が動いたら、左・上へ吸い付いたままの
+            // ミニプレーヤーを新しい隅へ吸い付け直す。オフセットは
+            // 回転前の画面寸法で決まっているため、そのままだと
+            // 横画面でセーフエリア外へ出たり中央に残ったりする
+            let safe = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+                .first?.safeAreaInsets ?? .zero
+            var offset = session.miniBaseOffset
+            if offset.width < 0 {
+                offset.width = (safe.left + 10) - frame.minX
+            }
+            if offset.height < 0 {
+                let safeTop = session.portraitSafeTop > 0
+                    ? session.portraitSafeTop : safe.top
+                offset.height = (safeTop + 10) - frame.minY
+            }
+            if offset != session.miniBaseOffset {
+                session.miniBaseOffset = offset
+            }
         }
     }
 
@@ -782,11 +807,6 @@ struct RootView: View {
                             enabled: musicMode
                                 && session.isMusicTrack
                                 && session.currentVideo != nil))
-                        .offset(y: chromeHidden ? 90 : 0)
-                        .opacity(chromeHidden ? 0 : 1)
-                        .allowsHitTesting(!chromeHidden)
-                        .animation(.easeOut(duration: 0.25),
-                                   value: chromeHidden)
                         .onReceive(NotificationCenter.default
                             .publisher(
                                 for: .ytChromeHiddenChanged)) {
@@ -1104,6 +1124,7 @@ struct RootView: View {
         }
         .sheet(isPresented: $showCreateSheet) {
             CreateSheetView()
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.height(280)])
                 .presentationDragIndicator(.visible)

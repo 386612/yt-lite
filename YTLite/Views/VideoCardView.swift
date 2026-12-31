@@ -204,6 +204,7 @@ struct VideoCardView: View {
         }
         .sheet(isPresented: $showSaveSheet) {
             SaveToPlaylistSheet(video: video)
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)

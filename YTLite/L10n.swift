@@ -14,6 +14,7 @@ enum L10n {
     /// 日本語文字列 → 英語訳。キーはコード内のリテラルと完全一致。
     /// 補間を含む文字列は %@ プレースホルダ化したテンプレートで持つ。
     static let en: [String: String] = [
+        "左利き": "Left-handed",
         "AirPlay": "AirPlay",
         "Music": "Music",
         "ONにすると他アプリの音声と同時に再生できるが、ロック画面やコントロールセンターのNowPlaying表示とリモコン操作が出なくなる。": "When ON, audio can play at the same time as other apps, but Now Playing on the Lock Screen and Control Center and remote controls will not appear.",

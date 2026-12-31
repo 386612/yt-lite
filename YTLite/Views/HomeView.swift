@@ -481,6 +481,7 @@ struct YTLogoSearchBar: View {
             onLoginScopeChanged()
         }) {
             SettingsSheetView { }
+                .ytSheetContentWidth()
                 .ytSheetBackground()
         }
     }

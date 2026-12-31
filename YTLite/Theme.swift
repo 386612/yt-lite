@@ -376,6 +376,13 @@ extension View {
         modifier(YTSheetBackgroundModifier())
     }
 
+    /// シートの中身の幅。横画面でも縦画面（393pt）と同じ幅で
+    /// 中央に寄せる。シート自体の背景は全面のまま
+    func ytSheetContentWidth() -> some View {
+        frame(maxWidth: 393)
+            .frame(maxWidth: .infinity)
+    }
+
     /// pushされたページの戻るボタン統一。iOS 26のシステム戻る
     /// ボタンは既存デザインでもLiquid Glassのまま戻らず、
     /// スライドで閉じる時にガラスのモーフィングでガタつくため、

@@ -2827,6 +2827,9 @@ struct PlayerView: View {
     /// 欄のドラッグが始まったか（縦判定を一度で固定し、
     /// 指のぶれで追従が止まらないようにする）
     @State private var upNextDragActive = false
+    /// 「その他の動画」欄の取得を試した動画ID（同じ開閉で
+    /// ドラッグのたびに取得し直さないため。閉じたら戻す）
+    @State private var upNextFetchAttemptedID: String? = nil
     /// 横全画面プルの方向固定（公式方式）：一度のタッチで
     /// 画面回転（下プル解除）かその他の動画表示（上プル）の
     /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
@@ -3610,6 +3613,13 @@ struct PlayerView: View {
         // 横→縦の遷移完了（インライン配置へ復帰）でシークバーを
         // フェードインさせる。映像レイヤーは共通のため、
         // 静止画などの繋ぎは不要
+        .onChange(of: showUpNext) { _, shown in
+            if shown {
+                fetchUpNextIfNeeded()
+            } else {
+                upNextFetchAttemptedID = nil
+            }
+        }
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
@@ -3652,6 +3662,7 @@ struct PlayerView: View {
         // その他の動画カード「…」→「再生リストに保存」
         .sheet(item: $upNextSaveTarget) { target in
             SaveToPlaylistSheet(video: target)
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -3938,6 +3949,7 @@ struct PlayerView: View {
             session.updateFullscreenDrag(downAmount: 0)
         } else if down < 0 {
             // 上プル：「その他の動画」欄が指追従で出る
+            fetchUpNextIfNeeded()
             fullscreenTransition.upNextReveal = min(-down, upNextPanelHeight)
             session.updateFullscreenDrag(downAmount: 0)
         } else {
@@ -4312,6 +4324,31 @@ struct PlayerView: View {
         }
     }
 
+    /// 「その他の動画」欄が空のまま開かれたら関連動画を
+    /// 取得し直す。動画ページ側の詳細取得が省かれた／
+    /// 間に合わなかった場合に「読み込み中…」で止まるため。
+    /// キャッシュ分で空なら強制再取得を1回だけ試す
+    private func fetchUpNextIfNeeded() {
+        guard session.upNext.isEmpty,
+              !session.isMusicTrack,
+              let video = session.currentVideo,
+              upNextFetchAttemptedID != video.id else { return }
+        upNextFetchAttemptedID = video.id
+        Task { @MainActor in
+            let api = InnerTubeData()
+            var page = try? await api.watch(videoID: video.id)
+            if page?.upNext.isEmpty != false {
+                page = try? await api.watch(videoID: video.id,
+                                             forceRefresh: true)
+            }
+            guard session.currentVideo?.id == video.id,
+                  session.upNext.isEmpty,
+                  let upNext = page?.upNext, !upNext.isEmpty
+            else { return }
+            session.upNext = upNext
+        }
+    }
+
     private func openUpNext(_ next: VideoItem) {
         withAnimation(.spring(response: 0.38,
                               dampingFraction: 0.86)) {
@@ -4660,8 +4697,7 @@ struct MiniPlayerView: View {
                         // 160pt下まで運べる。上方向は上隅スナップ位置
                         // まで（ドラッグ中もダイナミックアイランドに
                         // 被らない）
-                        let screen = UIScreen.main.bounds
-                        let leftX = -(screen.width - 240 - 20)
+                        let leftX = leftSnapX
                         let totalX = transition.miniBaseOffset.width
                             + value.translation.width
                         let totalY = transition.miniBaseOffset.height
@@ -4744,8 +4780,7 @@ struct MiniPlayerView: View {
                         // 中点手前でも隅方向へ弾けばその隅へ吸い付く
                         // （公式方式）。予測分はそのまま使うと行き過ぎる
                         // ため係数で弱め、上限も付ける
-                        let screen = UIScreen.main.bounds
-                        let leftX = -(screen.width - 240 - 20)
+                        let leftX = leftSnapX
                         let projX = min(max(flingX * 0.35, -180), 180)
                         let projY = min(max(flingY * 0.35, -180), 180)
                         let targetX = transition.miniBaseOffset.width
@@ -4860,6 +4895,18 @@ struct MiniPlayerView: View {
         }
         return CGSize(width: frame.width,
                       height: frame.width / aspect)
+    }
+
+    /// 左隅スナップ時のXオフセット（右下の定位置が原点）。
+    /// 定位置は右セーフエリア＋10pt、左隅は左セーフエリア
+    /// ＋10ptに置く。画面全幅で計算すると横画面で左右の
+    /// セーフエリア分だけ左へ行き過ぎ、画面外へはみ出す
+    private var leftSnapX: CGFloat {
+        let screen = UIScreen.main.bounds
+        let safe = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+        return -(screen.width - safe.left - safe.right - 240 - 20)
     }
 
     /// 上隅スナップ時のYオフセット（右下の定位置が原点）。

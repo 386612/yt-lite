@@ -886,7 +886,7 @@ private struct ShortPageView: View {
                                     showComments = false
                                 }
                             })
-                        .frame(maxWidth: .infinity)
+                        .ytSheetContentWidth()
                         .ignoresSafeArea(.keyboard, edges: .bottom)
                         .transition(.move(edge: .bottom))
                     }
@@ -928,6 +928,7 @@ private struct ShortPageView: View {
         }
         .sheet(isPresented: $showSaveSheet) {
             SaveToPlaylistSheet(video: short)
+                .ytSheetContentWidth()
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -946,6 +947,8 @@ private struct ShortPageView: View {
                                resumeAfterReport = video.id == short.id
                                onSelectAudioShort(video)
                            })
+                .ytSheetContentWidth()
+                .ytSheetBackground()
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },

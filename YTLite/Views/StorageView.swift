@@ -383,6 +383,8 @@ private extension View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(YTColor.background)
+            .ytSheetContentWidth()
+            .ytSheetBackground()
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         }

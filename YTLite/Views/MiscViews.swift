@@ -161,6 +161,8 @@ struct CreateSheetView: View {
                     }
                 }
             }
+            .ytSheetContentWidth()
+            .ytSheetBackground()
             .presentationDetents([.height(220)])
         }
         .alert("YTLite", isPresented: Binding(
@@ -2473,6 +2475,7 @@ struct MyPageView: View {
                 SettingsSheetView {
                     Task { await loadAccount() }
                 }
+                .ytSheetContentWidth()
                 .ytSheetBackground()
             }
             .alert("YTLite", isPresented: Binding(
@@ -3780,6 +3783,8 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.leftHandedKey)
+    private var leftHanded = false
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.tapDelayKey) private var tapDelay = false
     @AppStorage(Settings.miniTransitionAnimationKey)
@@ -4047,7 +4052,7 @@ struct SettingsSheetView: View {
                     NavigationLink(L("診断")) { SettingsDiagnosticsPage(sheet: self) }
                 }
             }
-            .frame(maxWidth: 640)
+            .frame(maxWidth: 393)
             .frame(maxWidth: .infinity)
             .scrollContentBackground(.hidden)
             .listRowBackground(YTColor.surface)
@@ -4085,6 +4090,7 @@ struct SettingsSheetView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .ytSheetContentWidth()
             .presentationDetents([.medium])
             .ytSheetBackground()
         }
@@ -4111,7 +4117,7 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
         .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4129,7 +4135,7 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
         .animation(.easeInOut(duration: 0.2), value: liquidGlass)
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4144,7 +4150,7 @@ struct SettingsSheetView: View {
         Form {
             shortsSection
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4167,7 +4173,7 @@ struct SettingsSheetView: View {
             lyricsSection
             musicArtworkSection
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4186,7 +4192,7 @@ struct SettingsSheetView: View {
             widgetSection(slot: 2, config: $widgetConfig2,
                           sizeKey: $widgetSizeKey2)
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4329,7 +4335,7 @@ struct SettingsSheetView: View {
             historySection
             otherSection
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4363,7 +4369,7 @@ struct SettingsSheetView: View {
             }
             diagnosticsSection
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4432,6 +4438,8 @@ struct SettingsSheetView: View {
                         ShareLink(item: diagExportURL) {
                             Text(verbatim: L("共有"))
                         }
+                        .ytSheetContentWidth()
+                        .ytSheetBackground()
                         .presentationDetents([.height(160)])
                     }
                 }
@@ -4459,7 +4467,7 @@ struct SettingsSheetView: View {
                 }
             }
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4563,7 +4571,7 @@ struct SettingsSheetView: View {
                 }
             }
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -4914,7 +4922,7 @@ struct SettingsSheetView: View {
                 }
             }
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -5174,7 +5182,7 @@ struct SettingsSheetView: View {
         Form {
             accountSection
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -5188,6 +5196,8 @@ struct SettingsSheetView: View {
                 showCookieLogin = false
                 onChange()
             }
+            .ytSheetContentWidth()
+            .ytSheetBackground()
         }
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
@@ -5543,6 +5553,7 @@ struct SettingsSheetView: View {
                     Text(verbatim: L("ライト")).tag("light")
                     Text(verbatim: L("システム")).tag("system")
                 }
+                Toggle(LK("左利き"), isOn: $leftHanded)
                 Picker(LK("デザイン"), selection: designSelection) {
                     Text("Liquid Glass").tag("liquid")
                     Text(verbatim: L("既存")).tag("classic")
@@ -5827,6 +5838,8 @@ struct SettingsSheetView: View {
                     ShareLink(item: diagExportURL) {
                         Text(verbatim: L("共有"))
                     }
+                    .ytSheetContentWidth()
+                    .ytSheetBackground()
                     .presentationDetents([.height(160)])
                 }
             }
@@ -6358,7 +6371,7 @@ struct LyricsProviderSettingsView: View {
                 }
             }
         }
-        .frame(maxWidth: 640)
+        .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
@@ -6384,6 +6397,7 @@ struct LyricsProviderSettingsView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .ytSheetContentWidth()
             .presentationDetents([.medium])
             .ytSheetBackground()
         }
@@ -6391,6 +6405,7 @@ struct LyricsProviderSettingsView: View {
             LyricsProviderInfoSheet(provider: provider) {
                 infoProvider = nil
             }
+            .ytSheetContentWidth()
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
