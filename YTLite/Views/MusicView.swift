@@ -892,6 +892,7 @@ private struct MusicViewContent: View {
     @Environment(\.ytLiquidGlass) private var liquidGlass
     /// バックグラウンドでは波形FFT解析を止める
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -1458,9 +1459,11 @@ private struct MusicViewContent: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        // Musicは常時ダーク配色（タブ中身と同じく固定し、
-        // ライトテーマで単色背景だけ白くならないように）
-        .environment(\.colorScheme, .dark)
+        // アートワーク背景の時だけダーク配色に固定し、
+        // それ以外はテーマ（ライト含む）に追従する
+        .environment(\.colorScheme,
+                     musicAmbientBackground && currentTrack != nil
+                     ? .dark : systemColorScheme)
     }
 
     /// プレイリスト詳細の背景。詳細はタブ中身の上に
@@ -1530,7 +1533,7 @@ private struct MusicViewContent: View {
             }
         }
         // 背景は上の.backgroundで敷く
-        .foregroundColor(.white)
+        .foregroundColor(YTColor.primaryText)
         // Musicは白文字前提の常時ダーク配色。ライトテーマでも
         // 背景と上部すりガラスの被せが白にならないよう固定する
         .environment(\.colorScheme, .dark)
@@ -1650,6 +1653,8 @@ private struct MusicViewContent: View {
         .animation(.easeInOut(duration: 0.3),
                    value: artworkPosition)
         .animation(.easeInOut(duration: 0.2), value: toast)
+        .animation(.easeOut(duration: 0.35),
+                   value: currentTrack == nil)
     }
 
     @ViewBuilder
@@ -1672,6 +1677,10 @@ private struct MusicViewContent: View {
                     // オーバーレイで残って大きくなっていく）
                     .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
                     .allowsHitTesting(nowPlayingProgress < 0.5)
+                    // 初めて出る時は下から上がって
+                    // フェードイン（行き過ぎなし）
+                    .transition(.move(edge: .bottom)
+                        .combined(with: .opacity))
             }
             if let track = currentTrack {
                 // 常駐させてアートワーク枠を実測しておく。
@@ -2143,7 +2152,7 @@ private struct MusicViewContent: View {
                 HStack(spacing: 5) {
                     ModeLogoView(isMusic: true)
                     ModeLogoTextView(text: "Music",
-                                     color: .white)
+                                     color: YTColor.primaryText)
 
                 }
                 .contentShape(Rectangle())
@@ -2167,7 +2176,7 @@ private struct MusicViewContent: View {
                 Image(systemName: musicCache.isOffline
                       ? "wifi.slash" : "magnifyingglass")
                     .font(.title3)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
             .buttonStyle(.plain)
             .disabled(musicCache.isOffline)
@@ -2184,7 +2193,7 @@ private struct MusicViewContent: View {
             } label: {
                 Image(systemName: "gearshape")
                     .font(.title3)
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("設定"))
@@ -2272,7 +2281,7 @@ private struct MusicViewContent: View {
                     ForEach(0..<3, id: \.self) { _ in
                         VStack(alignment: .leading, spacing: 12) {
                             RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.white.opacity(0.12))
+                                .fill(YTColor.musicOverlay(0.12))
                                 .frame(width: 160, height: 20)
                                 .padding(.horizontal, 14)
                             HStack(spacing: 14) {
@@ -2280,13 +2289,13 @@ private struct MusicViewContent: View {
                                     VStack(alignment: .leading,
                                            spacing: 6) {
                                         RoundedRectangle(cornerRadius: 12)
-                                            .fill(Color.white.opacity(0.10))
+                                            .fill(YTColor.musicOverlay(0.10))
                                             .frame(width: 150, height: 150)
                                         RoundedRectangle(cornerRadius: 4)
-                                            .fill(Color.white.opacity(0.10))
+                                            .fill(YTColor.musicOverlay(0.10))
                                             .frame(width: 120, height: 14)
                                         RoundedRectangle(cornerRadius: 4)
-                                            .fill(Color.white.opacity(0.08))
+                                            .fill(YTColor.musicOverlay(0.08))
                                             .frame(width: 80, height: 12)
                                     }
                                 }
@@ -2306,7 +2315,7 @@ private struct MusicViewContent: View {
                     OfflineNoticeView(
                         offlineMode:
                             Settings.offlineModeEnabled,
-                        primary: .white, secondary: .gray)
+                        primary: YTColor.primaryText, secondary: .gray)
                 } else {
                     Text(homeError ?? L("取得できませんでした"))
                         .font(.footnote).foregroundColor(.gray)
@@ -2314,9 +2323,9 @@ private struct MusicViewContent: View {
                         .padding(.horizontal, 32)
                 }
                 Button(L("再試行")) { Task { await loadHome() } }
-                    .font(.subheadline.bold()).foregroundColor(.black)
+                    .font(.subheadline.bold()).foregroundColor(YTColor.background)
                     .padding(.horizontal, 18).padding(.vertical, 10)
-                    .background(Color.white).cornerRadius(20)
+                    .background(YTColor.primaryText).cornerRadius(20)
                 Spacer()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2538,7 +2547,7 @@ private struct MusicViewContent: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(greeting)
                     .font(.title2.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                 Text(verbatim: L("今日は何を聴く？"))
                     .font(.subheadline)
                     .foregroundColor(.gray)
@@ -2556,10 +2565,10 @@ private struct MusicViewContent: View {
                 } label: {
                     Label(L("シャッフル再生"), systemImage: "shuffle")
                         .font(.subheadline.bold())
-                        .foregroundColor(.black)
+                        .foregroundColor(YTColor.background)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .background(Color.white)
+                        .background(YTColor.primaryText)
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -2580,9 +2589,9 @@ private struct MusicViewContent: View {
                 } label: {
                     Image(systemName: "play.fill")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(.black)
+                        .foregroundColor(YTColor.background)
                         .frame(width: 34, height: 34)
-                        .background(Color.white)
+                        .background(YTColor.primaryText)
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -2594,13 +2603,13 @@ private struct MusicViewContent: View {
                               shuffle: true)
                 } label: {
                     Image(systemName: "shuffle")
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .frame(width: 34, height: 34)
                         .background(
                                     musicAmbientBackground
                                         && currentTrack != nil
-                                        ? Color.white.opacity(0.14)
-                                        : Color(white: 0.18))
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
@@ -2638,7 +2647,7 @@ private struct MusicViewContent: View {
                         } else {
                             Image(systemName: icon)
                                 .font(.system(size: 20))
-                                .foregroundColor(.white)
+                                .foregroundColor(YTColor.primaryText)
                                 .shadow(
                                     color: .black.opacity(0.6),
                                     radius: 2)
@@ -2647,7 +2656,7 @@ private struct MusicViewContent: View {
                     }
                 Text(verbatim: title)
                     .font(.subheadline.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 Text(verbatim: Lf("%@曲", "\(count)"))
@@ -2662,13 +2671,13 @@ private struct MusicViewContent: View {
                 shuffleAction()
             } label: {
                 Image(systemName: "shuffle")
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .frame(width: 34, height: 34)
                     .background(
                         musicAmbientBackground
                             && currentTrack != nil
-                            ? Color.white.opacity(0.14)
-                            : Color(white: 0.18))
+                            ? YTColor.musicOverlay(0.14)
+                            : YTColor.musicSurface(darkWhite: 0.18))
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
@@ -2914,7 +2923,7 @@ private struct MusicViewContent: View {
                                     }
                                 Text(playlist.title)
                                     .font(.subheadline.bold())
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 if let count = playlist.videoCountText {
@@ -2942,14 +2951,14 @@ private struct MusicViewContent: View {
                                 shufflePlayPlaylist(playlist)
                             } label: {
                                 Image(systemName: "shuffle")
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .frame(width: 34, height: 34)
                                     .background(
                                         musicAmbientBackground
                                             && currentTrack != nil
-                                            ? Color.white
+                                            ? YTColor.musicOverlay(0.14)
                                                 .opacity(0.14)
-                                            : Color(white: 0.18))
+                                            : YTColor.musicSurface(darkWhite: 0.18))
                                     .clipShape(Circle())
                             }
                             .buttonStyle(.plain)
@@ -3050,9 +3059,9 @@ private struct MusicViewContent: View {
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.black)
+                            .foregroundColor(YTColor.background)
                             .frame(width: 34, height: 34)
-                            .background(Color.white)
+                            .background(YTColor.primaryText)
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -3067,13 +3076,13 @@ private struct MusicViewContent: View {
                                       shuffle: true)
                         } label: {
                             Image(systemName: "shuffle")
-                                .foregroundColor(.white)
+                                .foregroundColor(YTColor.primaryText)
                                 .frame(width: 34, height: 34)
                                 .background(
                                     musicAmbientBackground
                                         && currentTrack != nil
-                                        ? Color.white.opacity(0.14)
-                                        : Color(white: 0.18))
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -3171,9 +3180,9 @@ private struct MusicViewContent: View {
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.black)
+                            .foregroundColor(YTColor.background)
                             .frame(width: 34, height: 34)
-                            .background(Color.white)
+                            .background(YTColor.primaryText)
                             .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
@@ -3186,13 +3195,13 @@ private struct MusicViewContent: View {
                                       shuffle: true)
                         } label: {
                             Image(systemName: "shuffle")
-                                .foregroundColor(.white)
+                                .foregroundColor(YTColor.primaryText)
                                 .frame(width: 34, height: 34)
                                 .background(
                                     musicAmbientBackground
                                         && currentTrack != nil
-                                        ? Color.white.opacity(0.14)
-                                        : Color(white: 0.18))
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -3215,7 +3224,7 @@ private struct MusicViewContent: View {
                 } else if loadingExtraShelfTitles
                     .contains(spec.title) {
                     HStack(spacing: 10) {
-                        ProgressView().tint(.white)
+                        ProgressView().tint(YTColor.primaryText)
                         Text(verbatim: L("読み込み中…"))
                             .font(.footnote)
                             .foregroundColor(.gray)
@@ -3233,7 +3242,7 @@ private struct MusicViewContent: View {
                             }
                         }
                         .font(.subheadline.bold())
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                     }
                     .padding(.horizontal, 14)
                 }
@@ -3287,7 +3296,7 @@ private struct MusicViewContent: View {
                             Image(systemName:
                                     "arrow.down.circle.fill")
                                 .font(.system(size: 16))
-                                .foregroundColor(.white)
+                                .foregroundColor(YTColor.primaryText)
                                 .shadow(color: .black.opacity(0.6),
                                         radius: 2)
                                 .padding(6)
@@ -3296,7 +3305,7 @@ private struct MusicViewContent: View {
                     }
                 Text(item.title)
                     .font(.subheadline.bold())
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .lineLimit(2)
                     .multilineTextAlignment(isArtist ? .center
                                             : .leading)
@@ -3322,7 +3331,7 @@ private struct MusicViewContent: View {
     private var searchOfflineNotice: some View {
         OfflineNoticeView(
             offlineMode: Settings.offlineModeEnabled,
-            primary: .white, secondary: .gray)
+            primary: YTColor.primaryText, secondary: .gray)
             .frame(maxWidth: .infinity)
     }
 
@@ -3332,7 +3341,7 @@ private struct MusicViewContent: View {
                 Image(systemName: "magnifyingglass").foregroundColor(.gray)
                 TextField(LK("曲、アーティスト、アルバムを検索"), text: Binding(get: { query },
                               set: { query = $0 }))
-                    .foregroundColor(.white)
+                    .foregroundColor(YTColor.primaryText)
                     .submitLabel(.search)
                     .focused($searchFocused)
                     .autocorrectionDisabled()
@@ -3357,15 +3366,15 @@ private struct MusicViewContent: View {
             .frame(height: 44)
             .background(
                 musicAmbientBackground && currentTrack != nil
-                    ? Color.white.opacity(0.14)
-                    : Color(white: 0.15))
+                    ? YTColor.musicOverlay(0.14)
+                    : YTColor.musicSurface(darkWhite: 0.15))
             .cornerRadius(10)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
 
             if isSearching {
                 Spacer()
-                ProgressView().tint(.white)
+                ProgressView().tint(YTColor.primaryText)
                 Spacer()
             } else if suggestionsActive,
                       !query.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -3420,7 +3429,7 @@ private struct MusicViewContent: View {
                                     HStack(spacing: 12) {
                                         Image(systemName: "clock.arrow.circlepath")
                                             .foregroundColor(.gray)
-                                        Text(term).foregroundColor(.white)
+                                        Text(term).foregroundColor(YTColor.primaryText)
                                             .lineLimit(1)
                                         Spacer()
                                     }
@@ -3579,7 +3588,7 @@ private struct MusicViewContent: View {
             Image(systemName: visible
                   ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 24))
-                .foregroundColor(visible ? .white : .gray)
+                .foregroundColor(visible ? YTColor.primaryText : .gray)
                 .frame(width: 36, height: 36)
                 .contentShape(Rectangle())
         }
@@ -3605,7 +3614,7 @@ private struct MusicViewContent: View {
                       ? "arrow.down.circle.fill"
                       : "arrow.down.circle")
                     .font(.system(size: 24))
-                    .foregroundColor(enabled ? .white : .gray)
+                    .foregroundColor(enabled ? YTColor.primaryText : .gray)
                 if !enabled {
                     Capsule()
                         .fill(Color.gray)
@@ -3663,7 +3672,7 @@ private struct MusicViewContent: View {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(index == 0
-                                     ? Color(white: 0.3)
+                                     ? Color.gray.opacity(0.4)
                                      : .gray)
                     .padding(.trailing, 2)
                     .frame(width: 36, height: 26,
@@ -3679,7 +3688,7 @@ private struct MusicViewContent: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(index == count - 1
-                                     ? Color(white: 0.3)
+                                     ? Color.gray.opacity(0.4)
                                      : .gray)
                     .padding(.trailing, 2)
                     .frame(width: 36, height: 26,
@@ -3772,13 +3781,13 @@ private struct MusicViewContent: View {
     /// プレイリスト行のシャッフル丸ボタン（共通ラベル）
     private var shuffleCircleLabel: some View {
         Image(systemName: "shuffle")
-            .foregroundColor(.white)
+            .foregroundColor(YTColor.primaryText)
             .frame(width: 36, height: 36)
             .background(
                                     musicAmbientBackground
                                         && currentTrack != nil
-                                        ? Color.white.opacity(0.14)
-                                        : Color(white: 0.18))
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
             .clipShape(Circle())
     }
 
@@ -3817,7 +3826,7 @@ private struct MusicViewContent: View {
                                       "arrow.down.circle.fill")
                                     .transition(.opacity)
                                     .font(.system(size: 16))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .shadow(
                                         color: .black
                                             .opacity(0.6),
@@ -3828,7 +3837,7 @@ private struct MusicViewContent: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: L("オフライン"))
                             .font(.callout.bold())
-                            .foregroundColor(.white)
+                            .foregroundColor(YTColor.primaryText)
                             .lineLimit(1)
                         Text(verbatim: Lf("%@曲", "\(musicCache.items.count)"))
                             .font(.footnote)
@@ -3917,7 +3926,7 @@ private struct MusicViewContent: View {
                                 Image(systemName: "heart.fill")
                                     .transition(.opacity)
                                     .font(.system(size: 14))
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .shadow(
                                         color: .black
                                             .opacity(0.6),
@@ -3928,7 +3937,7 @@ private struct MusicViewContent: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: L("いいねした曲"))
                             .font(.callout.bold())
-                            .foregroundColor(.white)
+                            .foregroundColor(YTColor.primaryText)
                             .lineLimit(1)
                         Text(verbatim: Lf("%@曲", "\(items.count)"))
                             .font(.footnote)
@@ -3976,7 +3985,7 @@ private struct MusicViewContent: View {
             if isLoadingLibrary && myPlaylists.isEmpty
                 && libraryShelves.isEmpty
                 && musicCache.items.isEmpty {
-                ProgressView().tint(.white)
+                ProgressView().tint(YTColor.primaryText)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 200)
             } else if myPlaylists.isEmpty
@@ -4025,8 +4034,7 @@ private struct MusicViewContent: View {
                                             Capsule().fill(
                                                 isEditingPlaylists
                                                 ? Color.blue
-                                                : Color.white
-                                                    .opacity(0.12)))
+                                                : YTColor.musicOverlay(0.12)))
                                         .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -4098,7 +4106,7 @@ private struct MusicViewContent: View {
                                             VStack(alignment: .leading, spacing: 4) {
                                                 Text(playlist.title)
                                                     .font(.callout.bold())
-                                                    .foregroundColor(.white)
+                                                    .foregroundColor(YTColor.primaryText)
                                                     .lineLimit(1)
                                                 if let count = playlist.videoCountText {
                                                     Text(count)
@@ -4226,13 +4234,13 @@ private struct MusicViewContent: View {
                             ? tracks.first?.videoID : nil,
                         url: list.thumbnailURL))
                     .frame(width: 110, height: 110)
-                    .background(Color(white: 0.15))
+                    .background(YTColor.musicSurface(darkWhite: 0.15))
                     .cornerRadius(8)
                     .clipped()
                 VStack(alignment: .leading, spacing: 6) {
                     Text(list.title)
                         .font(.headline)
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .lineLimit(3)
                     if isCachedList || showsOfflineCount
                         || !list.subtitle.isEmpty {
@@ -4252,10 +4260,10 @@ private struct MusicViewContent: View {
                             } label: {
                                 Label(L("再生"), systemImage: "play.fill")
                                     .font(.subheadline.bold())
-                                    .foregroundColor(.black)
+                                    .foregroundColor(YTColor.background)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 8)
-                                    .background(Color.white)
+                                    .background(YTColor.primaryText)
                                     .cornerRadius(18)
                             }
                             Button {
@@ -4269,13 +4277,13 @@ private struct MusicViewContent: View {
                                           shuffle: true)
                             } label: {
                                 Image(systemName: "shuffle")
-                                    .foregroundColor(.white)
+                                    .foregroundColor(YTColor.primaryText)
                                     .frame(width: 36, height: 36)
                                     .background(
                                     musicAmbientBackground
                                         && currentTrack != nil
-                                        ? Color.white.opacity(0.14)
-                                        : Color(white: 0.18))
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
                                     .clipShape(Circle())
                             }
                             .accessibilityLabel(L("シャッフル再生"))
@@ -4363,7 +4371,7 @@ private struct MusicViewContent: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .foregroundColor(.white)
+                        .foregroundColor(YTColor.primaryText)
                         .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -4417,7 +4425,7 @@ private struct MusicViewContent: View {
 
             if isLoadingList {
                 Spacer()
-                ProgressView().tint(.white)
+                ProgressView().tint(YTColor.primaryText)
                 Spacer()
             } else if tracks.isEmpty {
                 Spacer()
@@ -4506,7 +4514,7 @@ private struct MusicViewContent: View {
                                 videoID: item.videoID,
                                 url: item.thumbnailURL))
                             .frame(width: 52, height: 52)
-                            .background(Color(white: 0.15))
+                            .background(YTColor.musicSurface(darkWhite: 0.15))
                             .cornerRadius(6)
                             .clipped()
                     }
@@ -4526,7 +4534,7 @@ private struct MusicViewContent: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title)
                         .font(.subheadline)
-                        .foregroundColor(isCurrent ? YTColor.red : .white)
+                        .foregroundColor(isCurrent ? YTColor.red : YTColor.primaryText)
                         .lineLimit(1)
                     if !item.subtitle.isEmpty {
                         Text(item.subtitle)
@@ -5266,13 +5274,14 @@ private struct MusicViewContent: View {
             .padding(.bottom, musicVolumeBar ? 2 : 18)
             // 音量バーON時は再生ボタン類を14pt上げ、
             // シークバーと音量バーとの距離を揃える
-            .offset(y: musicVolumeBar ? -14 : 0)
+            .offset(y: musicVolumeBar ? -20 : 0)
 
             // 音量バー分の高さは下側の余白を詰めて捻出し、
             // 歌詞・コメント・アートワークのスペースは
             // 変えない
             if musicVolumeBar {
                 MusicVolumeBar(player: player)
+                    .offset(y: -6)
                     .padding(.horizontal, 28)
                     .padding(.bottom, 6)
             }
@@ -5364,7 +5373,7 @@ private struct MusicViewContent: View {
                 .accessibilityLabel(L("キュー"))
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, musicVolumeBar ? 6 : 18)
+            .padding(.bottom, musicVolumeBar ? 12 : 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは
@@ -8273,11 +8282,11 @@ private struct MusicViewContent: View {
     private func suggestionRow(_ term: String) -> some View {
         HStack(spacing: 16) {
             Image(systemName: "magnifyingglass")
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .frame(width: 22)
             Text(term)
                 .font(.subheadline.bold())
-                .foregroundColor(.white)
+                .foregroundColor(YTColor.primaryText)
                 .lineLimit(1)
             Spacer()
             Image(systemName: "arrow.up.left")

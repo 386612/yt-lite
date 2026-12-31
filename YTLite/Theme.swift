@@ -119,6 +119,16 @@ enum YTColor {
     static var divider: Color { palette.divider }
     static var creatorPill: Color { palette.creatorPill }
     static var placeholder: Color { palette.placeholder }
+    /// Music用。ダークでは白、ライトでは黒の重ね色
+    static func musicOverlay(_ opacity: Double) -> Color {
+        dynamic(light: UIColor(white: 0, alpha: opacity),
+                dark: UIColor(white: 1, alpha: opacity))
+    }
+    /// Music用。ダークでは指定の白さ、ライトでは薄い黒
+    static func musicSurface(darkWhite: Double) -> Color {
+        dynamic(light: UIColor(white: 0, alpha: 0.08),
+                dark: UIColor(white: darkWhite, alpha: 1))
+    }
     static let red = Color(red: 1.0, green: 0.0, blue: 0.2)
     /// 公式のリンク・トグルON色（#3ea6ff）
     static let blue = Color(red: 0.243, green: 0.651, blue: 1.0)
@@ -141,20 +151,20 @@ enum YTExperimentDefaults {
     static let officialTabDarkRimTop = 0.05
     static let officialTabDarkRimMiddle = 0.05
     static let officialTabDarkRimBottom = 0.05
-    static let officialTabDarkPill = 0.12
+    static let officialTabDarkPill = 0.20
     static let officialTabDarkPillRim = 0.12
     static let officialTabDarkShadow = 0.00
     // 公式風タブバー（ライト）
     static let officialTabLightTint = 0.30
-    static let officialTabLightGlossTop = 0.30
-    static let officialTabLightGlossMiddle = 0.10
-    static let officialTabLightGlossBottom = 0.03
-    static let officialTabLightRimTop = 0.55
-    static let officialTabLightRimMiddle = 0.20
-    static let officialTabLightRimBottom = 0.30
-    static let officialTabLightPill = 0.10
-    static let officialTabLightPillRim = 0.35
-    static let officialTabLightShadow = 0.12
+    static let officialTabLightGlossTop = 0.00
+    static let officialTabLightGlossMiddle = 0.00
+    static let officialTabLightGlossBottom = 0.00
+    static let officialTabLightRimTop = 0.05
+    static let officialTabLightRimMiddle = 0.05
+    static let officialTabLightRimBottom = 0.05
+    static let officialTabLightPill = 0.20
+    static let officialTabLightPillRim = 0.12
+    static let officialTabLightShadow = 0.00
     // 公式風タブバー（共通）
     static let officialTabSaturation = 1.35
     static let officialTabRimWidth = 0.8
