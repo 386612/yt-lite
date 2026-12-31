@@ -1331,8 +1331,7 @@ private struct MusicViewContent: View {
     @State private var showPlaylistRename = false
     @State private var playlistRenameTitle = ""
     @State private var showPlaylistDescription = false
-    @State private var playlistDescription =
-                                currentPlaylistDescription ?? ""
+    @State private var playlistDescription = ""
     @State private var showPlaylistDelete = false
     @State private var currentPlaylistPrivacy: String?
     @State private var currentPlaylistDescription: String?
@@ -4312,7 +4311,8 @@ private struct MusicViewContent: View {
                         Divider()
                         Button(L("説明文を編集")) {
                             playlistEditID = removablePlaylistID
-                            playlistDescription = ""
+                            playlistDescription =
+                                currentPlaylistDescription ?? ""
                             showPlaylistDescription = true
                         }
                         Button(L("名前を変更")) {
@@ -4408,6 +4408,8 @@ private struct MusicViewContent: View {
                 guard let removablePlaylistID else { return }
                 let metadata = await dataAPI
                     .playlistMetadata(id: removablePlaylistID)
+                // 切り替え済みなら前の結果で上書きしない
+                guard !Task.isCancelled else { return }
                 currentPlaylistPrivacy = metadata?.privacy
                 currentPlaylistDescription =
                     metadata?.description
@@ -5362,7 +5364,7 @@ private struct MusicViewContent: View {
                 .accessibilityLabel(L("キュー"))
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, musicVolumeBar ? 12 : 18)
+            .padding(.bottom, musicVolumeBar ? 6 : 18)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは
