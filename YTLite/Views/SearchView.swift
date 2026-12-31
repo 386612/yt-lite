@@ -469,7 +469,12 @@ struct SearchView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(YTColor.background)
+            // 横画面で中央393ptだけ不透明・両脇ガラスの
+            // 継ぎ目にならないよう、シート中身の背景は
+            // デザイン設定連動の共通処理に揃える
+            // （有効なLiquid Glass時は透明で全面ガラス、
+            // 既存デザイン／iOS 26未満では不透明）
+            .ytSheetInnerBackground()
             .navigationTitle(LK("検索フィルタ"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

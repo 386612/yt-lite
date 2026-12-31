@@ -70,7 +70,6 @@ struct RootView: View {
     /// 小さく滑らせて離すと両方が同じタブで発火し得る
     @State private var lastCustomTabTapIndex = -1
     @State private var lastCustomTabTapAt = Date.distantPast
-    @State private var chromeHidden = false
     /// ソフトウェアキーボード表示中か。自前タブバーは
     /// safeAreaInsetに置くため、そのままだとキーボードで
     /// 縮んだセーフエリアに追従してキーボード上へ浮く。
@@ -121,6 +120,15 @@ struct RootView: View {
         return 0
     }
 
+
+    /// 各画面の末尾余白用タブバー占有高さ。下げた分だけ
+    /// 占有も減るため差し引く（YTLiteApp側の初期値を
+    /// ここで上書きして配る）
+    private var adjustedTabBarBottomInset: CGFloat {
+        guard showCustomBar else { return 0 }
+        let base: CGFloat = useOfficialTabBar ? 54 : 42
+        return max(0, base - tabBarLowering)
+    }
 
     /// 通常Liquid Glassのシステムタブバーが実際に表示されるか
     /// （iOS 26で通常Liquid Glass設定の時だけ）。この時だけ
@@ -338,9 +346,12 @@ struct RootView: View {
             displaySelected: displaySelected,
             accountAvatarURL: accountAvatarURL,
             onTap: { customTabBarTap($0) })
-            // 横画面は少し下げ、短くして中央に寄せる
+            // 横画面は少し下げ、短くして右（左利きは左）に
+            // 寄せる。ビュー自体の左右余白16ptずつがあるため
+            // 枠は393+32=425ptにし、カプセル実幅を既存
+            // デザインと同じ393ptに揃える
             .frame(maxWidth: verticalSizeClass == .compact
-                   ? 393 : .infinity)
+                   ? 425 : .infinity)
             .frame(maxWidth: .infinity,
                    alignment: verticalSizeClass == .compact
                    ? (leftHanded ? .leading : .trailing)
@@ -504,7 +515,9 @@ struct RootView: View {
     }
 
     private func updateMiniRestingFrame(_ frame: CGRect) {
-        guard frame.width > 0, frame.height > 0 else { return }
+        // キーボード表示中は定位置がずれて測れるため記録しない
+        guard !keyboardVisible,
+              frame.width > 0, frame.height > 0 else { return }
         let current = session.miniRestingFrame
         if abs(current.minX - frame.minX) > 0.5
             || abs(current.minY - frame.minY) > 0.5
@@ -570,7 +583,8 @@ struct RootView: View {
         // 明示的に空ける
         ShortsView(isActive: !musicMode && selectedTab == 1,
                    bottomInset: useCustomTabBar
-                       ? customTabBarHeight : 0,
+                       ? max(0, customTabBarHeight
+                             - tabBarLowering) : 0,
                    tabBarGap: shortsTabBarGap)
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
         } else {
@@ -609,7 +623,8 @@ struct RootView: View {
         if ytliteOpened, !tabContentDeferred {
             MyPageView(scrollTopSignal: scrollTopSignals[4],
                    bottomInset: useCustomTabBar
-                       ? customTabBarHeight : 0)
+                       ? max(0, customTabBarHeight
+                             - tabBarLowering) : 0)
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
         } else {
             Color.clear
@@ -835,7 +850,7 @@ struct RootView: View {
             // 各画面側で足す。Music表示中は同じバーのボタン
             // だけが切り替わる
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showCustomBar, !keyboardVisible {
+                if showCustomBar {
                     Group {
                         if useOfficialTabBar {
                             officialTabBar
@@ -846,17 +861,16 @@ struct RootView: View {
                         // 再生画面の展開中は自前タブバーも消す
                         // （再生画面の背景の上にバーだけ
                         // 残らないように）
+                        // キーボード表示中はバーだけ隠し、
+                        // insetの高さは保つ。insetごと消すと
+                        // タブ中身の高さがバー分跳ねる
+                        .opacity(keyboardVisible ? 0 : 1)
+                        .allowsHitTesting(!keyboardVisible)
                         .modifier(MusicPlayerExpansionFadeModifier(
                             nowPlaying: musicState.nowPlaying,
                             enabled: musicMode
                                 && session.isMusicTrack
                                 && session.currentVideo != nil))
-                        .onReceive(NotificationCenter.default
-                            .publisher(
-                                for: .ytChromeHiddenChanged)) {
-                            chromeHidden = $0.userInfo?["hidden"]
-                                as? Bool ?? false
-                        }
                         .background {
                             GeometryReader { geo in
                                 Color.clear
@@ -921,6 +935,10 @@ struct RootView: View {
                         }
                     }
                     .padding(.trailing, 10)
+                    // キーボードのセーフエリアに追従して
+                    // キーボード上へ浮かないよう定位置を保つ
+                    // （キーボードの裏に隠れる）
+                    .ignoresSafeArea(.keyboard, edges: .bottom)
                     .padding(.bottom, showCustomBar
                              ? customTabBarHeight + 7
                                  - tabBarLowering
@@ -938,14 +956,18 @@ struct RootView: View {
                         transition: session.transition,
                         isMiniPlayer: true,
                         suppressed: session.miniClosing || musicMode,
+                        // キーボード表示中は検索結果等を覆わない
+                        // よう隠す（定位置自体は変えない）
                         restingOpacity:
-                            (session.showsMiniPlayer
-                             || session.miniRevealed) ? 1 : 0))
+                            !keyboardVisible
+                            && (session.showsMiniPlayer
+                                || session.miniRevealed) ? 1 : 0))
                     .animation(nil, value: session.showsMiniPlayer)
                     .animation(nil, value: session.miniRevealed)
                     .animation(.easeOut(duration: 0.25),
                                value: session.miniClosing)
                     .allowsHitTesting(session.showsMiniPlayer
+                                      && !keyboardVisible
                                       && !session.miniClosing && !musicMode)
                     .transition(.identity)
                     .zIndex(20)
@@ -1036,6 +1058,14 @@ struct RootView: View {
             for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardVisible = false
         }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)) {
+            note in
+            let height = (note.userInfo?[
+                UIResponder.keyboardFrameEndUserInfoKey]
+                as? CGRect)?.height ?? 0
+            if height <= 100 { keyboardVisible = false }
+        }
         // インターフェースが実際に横向きかを実寸でセッションへ伝える
         // （ジェスチャー座標変換と全画面解除の完了判定に使う）
         .background {
@@ -1056,6 +1086,8 @@ struct RootView: View {
             }
         }
         .background(YTColor.background)
+        .environment(\.ytCustomTabBarBottomInset,
+                     adjustedTabBarBottomInset)
         .environmentObject(session)
         .environment(\.playbackSessionRef, session)
         .animation(.spring(response: 0.45, dampingFraction: 0.86),
@@ -1099,7 +1131,6 @@ struct RootView: View {
             }
         }
         .onChange(of: musicMode) { _, toMusic in
-            chromeHidden = false
             if !toMusic { ytliteOpened = true }
             ModeSwitchTracker.lastSwitchAt = Date()
             guard modeSwitchAnimation != "none" else {
@@ -1124,6 +1155,14 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             AppVisibility.setActive(phase == .active)
             if phase == .active {
+                // キーボード通知を取りこぼしていた場合の保険。
+                // テキスト入力がFirst Responderでなければ
+                // 表示中フラグを戻す（タブバーが消えたままに
+                // ならないように）
+                if keyboardVisible,
+                   !Self.hasTextFirstResponder() {
+                    keyboardVisible = false
+                }
                 // 前面復帰で映像トラックを戻す
                 session.restoreVideoTracksAfterForeground()
                 // PiP中なら畳んで元の画面へ戻す
@@ -1184,9 +1223,31 @@ struct RootView: View {
             CreateSheetView()
                 .ytSheetContentWidth()
                 .ytSheetBackground()
-                .presentationDetents([.height(340)])
+                // Dynamic Type拡大時に5行目が切れないよう
+                // 大きいdetentへも広げられるようにする
+                .presentationDetents([.height(340),
+                                      .medium, .large])
                 .presentationDragIndicator(.visible)
         }
+    }
+}
+
+extension RootView {
+    /// テキスト入力系がFirst Responderか（キーボード表示中
+    /// フラグの取りこぼし再判定用）
+    static func hasTextFirstResponder() -> Bool {
+        func search(_ view: UIView) -> Bool {
+            if view.isFirstResponder,
+               view is UITextField || view is UITextView
+                || view is UISearchBar {
+                return true
+            }
+            return view.subviews.contains(where: search)
+        }
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .contains(where: search)
     }
 }
 

@@ -190,6 +190,10 @@ final class MusicQueueState: ObservableObject {
     /// シャッフル前のキューの並び（オフで戻す用）
     var queueBeforeShuffle: [VideoItem]?
     var queueSourcesBeforeShuffle: [String?]?
+    /// シャッフル後の各位置が、シャッフル前の何番目
+    /// だったか。同じ曲が複数あるキューで、解除時に
+    /// 現在位置を正しい重複へ戻すため
+    var queueOrderBeforeShuffle: [Int]?
     /// 再生開始リクエストの世代。曲一覧の取得を待ってから
     /// 再生する操作（プレイリストのシャッフル・
     /// ショートカット）が、待機中に始まった新しい再生や
@@ -703,6 +707,11 @@ private struct MusicListBackSwipe<Content: View>: View {
     /// 解除予約の世代。古い予約で新しいドラッグの
     /// ロックを外さないため
     @State private var suppressionGeneration = 0
+    /// ジェスチャ実行中フラグ。キャンセル時はonEndedが
+    /// 来ないがGestureStateは必ず戻るため、戻った時点で
+    /// ロックが残っていればキャンセルとみなして掃除する
+    @GestureState private var swipeGestureActive = false
+    @GestureState private var horizontalGestureActive = false
 
     init(generation: Int, onClose: @escaping (Int) -> Void,
          tapSuppressor: MusicDetailTapSuppressor,
@@ -730,6 +739,24 @@ private struct MusicListBackSwipe<Content: View>: View {
                 suppressionGeneration += 1
                 tapSuppressor.reset()
             }
+            .onChange(of: swipeGestureActive) { _, active in
+                // 通常終了はonEndedでロックを外すため、
+                // ここで残っているのはキャンセル時だけ
+                guard !active, lockedHorizontal != nil
+                else { return }
+                lockedHorizontal = nil
+                tapSuppressor.noteDragEnded()
+                withAnimation(.spring(response: 0.32,
+                                      dampingFraction: 0.86)) {
+                    offset = 0
+                }
+            }
+            .onChange(of: horizontalGestureActive) { _, active in
+                guard !active, dragAxisDecided else { return }
+                dragAxisDecided = false
+                horizontalDragLocked = false
+                tapSuppressor.noteDragEnded()
+            }
     }
 
     /// 開始位置を問わず、横優勢のドラッグで確定したら
@@ -741,6 +768,9 @@ private struct MusicListBackSwipe<Content: View>: View {
     private var horizontalDragGesture: some Gesture {
         DragGesture(minimumDistance: 8,
                     coordinateSpace: .global)
+            .updating($horizontalGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 // 軸判定前でも、8pt以上動いた時点でタップ
                 // 抑止を始める（離した時のButton発火防止）
@@ -786,6 +816,9 @@ private struct MusicListBackSwipe<Content: View>: View {
     /// 勢いよく離したら閉じる
     private var gesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($swipeGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 tapSuppressor.noteDragChanged()
                 if lockedHorizontal == nil {
@@ -886,10 +919,6 @@ private struct MusicDetailScrollLockConfigurator:
     }
 }
 
-/// 横画面の再生画面右欄だけをスクロール可能にする。
-/// 中身が欄高さに収まる通常時は中央寄せで動かず、
-/// エラー表示・音量バー・Dynamic Type拡大で溢れた
-/// 時だけスクロールで下端へ届く。縦画面は素通し
 private struct MusicViewContent: View {
     @Binding var isPresented: Bool
     /// 再生状態（isPlaying／ended等）はPlayerController側で
@@ -1372,6 +1401,10 @@ private struct MusicViewContent: View {
     // 音量バー（デフォルトOFF）
     @AppStorage(Settings.musicVolumeBarKey)
     private var musicVolumeBar = false
+    /// プルジェスチャ実行中フラグ。キャンセル時は
+    /// onEndedが来ないがGestureStateは必ず戻るため、
+    /// 戻った時点でロックが残っていれば掃除する
+    @GestureState private var pullGestureActive = false
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1651,7 +1684,8 @@ private struct MusicViewContent: View {
                     .background(Color(white: 0.22))
                     .clipShape(Capsule())
                     .padding(.bottom, tabBarFootprint
-                             + (currentTrack == nil ? 13 : 81))
+                             + (currentTrack == nil
+                                || miniBarInHeader ? 13 : 81))
                     .transition(.opacity)
             }
         }
@@ -1685,21 +1719,26 @@ private struct MusicViewContent: View {
                 .opacity(currentTrack == nil ? 0
                          : smoothStep(nowPlayingProgress / 0.9))
             if currentTrack != nil {
-                nowPlayingBar
-                    .frame(maxWidth: miniBarBesideTabBar
-                           ? max(geo.size.width - 425, 200)
-                           : .infinity)
+                // 横画面は置く場所が無いため、ロゴのある
+                // ヘッダー（高さ44pt）の中央へ入れる。
+                // 背景はヘッダーのすりガラスそのままで、
+                // バー自体のカプセル背景は付けない。
+                // ヘッダーはタブごとに複製されるため、
+                // 実物はここ（chromeStack）に1つだけ置いて
+                // ヘッダー位置へ重ねる（アートワーク枠の
+                // 実測が複数にならないように）
+                nowPlayingBar(compact: miniBarInHeader)
+                    .frame(maxWidth: miniBarInHeader
+                           ? 380 : .infinity)
                     .frame(maxWidth: .infinity,
-                           alignment: miniBarBesideTabBar
-                           ? (leftHanded ? .trailing : .leading)
-                           : .center)
+                           maxHeight: miniBarInHeader
+                           ? .infinity : nil,
+                           alignment: miniBarInHeader
+                           ? .top : .center)
                     .padding(.horizontal, 8)
-                    // 横画面・公式風はタブバー横の空きへ。
-                    // 既存デザインは全幅タブバーを覆わない
-                    // よう縦画面と同じくタブバーの上へ置く
-                    .padding(.bottom,
-                             miniBarBesideTabBar
-                             ? 8 - 15 : tabBarFootprint + 8)
+                    .padding(.top, miniBarInHeader ? 2 : 0)
+                    .padding(.bottom, miniBarInHeader
+                             ? 0 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
                     .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
@@ -2025,6 +2064,14 @@ private struct MusicViewContent: View {
         .onChange(of: showMusicComments) { _, _ in
             updateWaveformAnalyzer()
         }
+        .onChange(of: musicVolumeBar) { _, enabled in
+            // 音量バーを切るとバー自体が消え、細かい
+            // 音量のアプリ側ゲインを戻す経路が無くなる
+            // ため、ここで必ず1へ戻す
+            if !enabled {
+                player.setAppVolumeGain(1)
+            }
+        }
         .onChange(of: musicCommentsEnabled) { _, enabled in
             // 設定で切ったら表示中でも閉じて
             // アートワークへ戻す（ボタンも消える）
@@ -2272,18 +2319,10 @@ private struct MusicViewContent: View {
             - (verticalSizeClass == .compact ? 15 : 0)
     }
 
-    /// 横画面でミニバーをタブバー横の空きに入れられるか。
-    /// 公式風カプセル（Liquid Glass・iOS 26）だけ空きが
-    /// あり、既存デザイン／旧iOSの全幅タブバーでは
-    /// ミニバーがタブを覆ってしまうため対象外
-    private var miniBarBesideTabBar: Bool {
-        guard verticalSizeClass == .compact else { return false }
-        #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
-            return true
-        }
-        #endif
-        return false
+    /// 横画面ではミニバーをヘッダー中央へ入れる。
+    /// デザインによらず同じ場所で、下端はタブバーだけになる
+    private var miniBarInHeader: Bool {
+        verticalSizeClass == .compact
     }
 
     /// スクロール末尾の余白。システム型はタブバー分の
@@ -2292,13 +2331,11 @@ private struct MusicViewContent: View {
     /// タブ中身へ伝わらないため、バー高さ分を足す
     /// （最下部がバーの後ろに隠れて出し切れなくなるため）
     private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
-        // 横画面・公式風ではミニバーが下端から64pt
-        // （高さ56＋余白8）までしか覆わないため、
-        // 末尾余白は72ptあれば足りる。既存デザインは
-        // ミニバーがタブバーの上に全幅で乗る分
-        // （42＋8＋56＝106pt）が必要なので従来通り
-        if miniBarBesideTabBar, base >= 72 {
-            return 72
+        // 横画面はミニバーがヘッダーへ移り下端は
+        // タブバーだけのため、末尾余白はタブバー分＋
+        // 少しで足りる
+        if miniBarInHeader, base >= 72 {
+            return tabBarFootprint + 24
         }
         return useFloatingTabBar
             ? base : base + tabBarFootprint
@@ -4241,30 +4278,34 @@ private struct MusicViewContent: View {
 
     // MARK: - プレイリスト／アルバム詳細
 
-    /// 横画面の左欄に並べるプレイリスト（省略版）。
-    /// 順番・表示／非表示はライブラリタブと同じ。
-    /// 選択中の前／後だけを返し、詳細ヘッダーと
-    /// 一緒にスクロールさせる
-    @ViewBuilder
-    private func otherPlaylistsCompact(
-        current: MusicItem, before: Bool) -> some View {
-        let ids = libraryPlaylistIDs(includeHidden: false)
-        let currentIndex = ids.firstIndex {
-            $0 == current.id || "VL" + $0 == current.browseID
-                || ($0 == Self.likedPlaylistID
-                    && current.browseID
-                        == MusicCacheStore.likedBrowseID)
-        } ?? 0
-        let shown = before
-            ? Array(ids.prefix(currentIndex))
-            : Array(ids.dropFirst(currentIndex + 1))
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(shown, id: \.self) { id in
-                compactPlaylistRow(id: id, current: current)
-            }
+    /// 横画面の左欄は1つの一覧で、選択中の行だけが
+    /// その場で詳細ヘッダーに展開する。行のIDが
+    /// 現在の詳細を指すか（オフライン／いいね／
+    /// VL付きbrowseIDの表記ゆれを吸収）
+    private func isCurrentCompactID(
+        _ id: String, current: MusicItem) -> Bool {
+        id == current.id
+            || "VL" + id == current.browseID
+            || (id == Self.likedPlaylistID
+                && current.browseID
+                    == MusicCacheStore.likedBrowseID)
+            || (id == Self.cachedPlaylistID
+                && current.id == Self.cachedPlaylistID)
+    }
+
+    /// アートワーク遷移のID。行側（左欄のID）と
+    /// ヘッダー側（詳細のID）で同じ形に揃える
+    private func playlistMorphID(for list: MusicItem) -> String {
+        if list.id == Self.cachedPlaylistID {
+            return "art-" + Self.cachedPlaylistID
         }
-        .frame(width: 332, alignment: .leading)
-        .padding(.leading, 14)
+        if list.browseID == MusicCacheStore.likedBrowseID {
+            return "art-" + Self.likedPlaylistID
+        }
+        let raw = list.browseID.map {
+            $0.hasPrefix("VL") ? String($0.dropFirst(2)) : $0
+        } ?? list.id
+        return "art-" + raw
     }
 
     @ViewBuilder
@@ -4275,14 +4316,9 @@ private struct MusicViewContent: View {
             ? L("オフライン")
             : id == Self.likedPlaylistID
             ? L("いいねした曲") : playlist?.title ?? ""
-        let isCurrent = id == current.id
-            || "VL" + id == current.browseID
-            || (id == Self.likedPlaylistID
-                && current.browseID
-                    == MusicCacheStore.likedBrowseID)
         Button {
             withAnimation(.spring(
-                response: 0.4, dampingFraction: 0.85)) {
+                response: 0.4, dampingFraction: 0.92)) {
                 if id == Self.cachedPlaylistID {
                     openedList = MusicItem(
                         id: Self.cachedPlaylistID,
@@ -4318,19 +4354,36 @@ private struct MusicViewContent: View {
         } label: {
             HStack(spacing: 10) {
                 if let playlist {
-                    CachedImage(url: playlist.thumbnailURL)
-                        .matchedGeometryEffect(
-                            id: "art-" + id, in: playlistMorph)
-                        .frame(width: 36, height: 36)
+                    // ヘッダーと同じURL・サイズで取得し、
+                    // 遷移中に画像を読み直さない
+                    CachedImage(
+                        url: artwork(playlist.thumbnailURL,
+                                     size: 544),
+                        maxPixelSize: 544,
+                        cropsBlackBars: cropsBlackBars(
+                            videoID: nil,
+                            url: playlist.thumbnailURL))
+                        .id(cropsBlackBars(
+                            videoID: nil,
+                            url: playlist.thumbnailURL))
+                        .frame(width: 40, height: 40)
+                        .background(YTColor.musicSurface(
+                            darkWhite: 0.15))
                         .cornerRadius(6)
                         .clipped()
+                        .matchedGeometryEffect(
+                            id: "art-" + id, in: playlistMorph)
                 } else {
+                    // オフライン／いいねもヘッダー側の
+                    // アイコンタイルと遷移させる
                     Image(systemName: id == Self.cachedPlaylistID
                           ? "arrow.down.circle.fill" : "heart.fill")
                         .frame(width: 40, height: 40)
                         .background(YTColor.musicSurface(
                             darkWhite: 0.18))
                         .cornerRadius(6)
+                        .matchedGeometryEffect(
+                            id: "art-" + id, in: playlistMorph)
                 }
                 Text(title)
                     .font(.subheadline)
@@ -4341,11 +4394,232 @@ private struct MusicViewContent: View {
                     // 伸縮アニメーション中に狭まって
                     // 一時的に…になることはない
                     .frame(maxWidth: 282, alignment: .leading)
+                    .transition(.opacity)
                 Spacer()
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .frame(width: 332, alignment: .leading)
+        .padding(.leading, 14)
+    }
+
+    /// プレイリスト詳細ヘッダー。縦画面は単独、
+    /// 横画面は左欄一覧の選択行としてその場に展開する
+    @ViewBuilder
+    private func listHeader(
+        _ list: MusicItem, tracks: [MusicItem],
+        isCachedList: Bool, showsOfflineCount: Bool,
+        listSourceBrowseID: String?,
+        removablePlaylistID: String?) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Group {
+                if verticalSizeClass == .compact,
+                   isCachedList
+                    || list.browseID
+                        == MusicCacheStore.likedBrowseID {
+                    // 横画面は左欄のアイコンタイルと
+                    // そのまま遷移させる（縦画面は
+                    // 従来通り画像）
+                    Image(systemName: isCachedList
+                          ? "arrow.down.circle.fill"
+                          : "heart.fill")
+                        .font(.system(size: 44))
+                        .foregroundColor(
+                            YTColor.primaryText)
+                        .frame(width: 110, height: 110)
+                        .background(YTColor.musicSurface(
+                            darkWhite: 0.18))
+                        .cornerRadius(8)
+                } else {
+                    CachedImage(url: artwork(
+                                    isCachedList
+                                        ? tracks.first?
+                                            .thumbnailURL
+                                        : list.thumbnailURL,
+                                    size: 544),
+                                maxPixelSize: 544,
+                                cropsBlackBars:
+                                    cropsBlackBars(
+                                        videoID: isCachedList
+                                            ? tracks.first?
+                                                .videoID
+                                            : nil,
+                                        url: list
+                                            .thumbnailURL))
+                        .id(cropsBlackBars(
+                            videoID: isCachedList
+                                ? tracks.first?.videoID
+                                : nil,
+                            url: list.thumbnailURL))
+                        .frame(width: 110, height: 110)
+                        .background(YTColor.musicSurface(
+                            darkWhite: 0.15))
+                        .cornerRadius(8)
+                        .clipped()
+                }
+            }
+            .matchedGeometryEffect(
+                id: playlistMorphID(for: list),
+                in: playlistMorph)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(list.title)
+                    .font(.headline)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+                    .foregroundColor(YTColor.primaryText)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                if isCachedList || showsOfflineCount
+                    || !list.subtitle.isEmpty {
+                    Text(isCachedList || showsOfflineCount
+                         ? Lf("%@曲", "\(tracks.count)") : list.subtitle)
+                        .font(.caption).foregroundColor(.gray)
+                        .lineLimit(2)
+                }
+                if !tracks.isEmpty {
+                    HStack(spacing: 10) {
+                        Button {
+                            guard !state.nav.detailTapSuppressor
+                                .shouldSuppressTap
+                            else { return }
+                            playQueue(tracks, startAt: 0,
+                                      sourceBrowseID: listSourceBrowseID)
+                        } label: {
+                            Label(L("再生"), systemImage: "play.fill")
+                                .font(.subheadline.bold())
+                                .fixedSize(horizontal: true,
+                                           vertical: false)
+                                .foregroundColor(YTColor.background)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(YTColor.primaryText)
+                                .cornerRadius(18)
+                        }
+                        Button {
+                            guard !state.nav.detailTapSuppressor
+                                .shouldSuppressTap
+                            else { return }
+                            playQueue(tracks,
+                                      startAt: Int.random(
+                                        in: 0..<tracks.count),
+                                      sourceBrowseID: listSourceBrowseID,
+                                      shuffle: true)
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .foregroundColor(YTColor.primaryText)
+                                .frame(width: 36, height: 36)
+                                .background(
+                                musicAmbientBackground
+                                    && currentTrack != nil
+                                    ? YTColor.musicOverlay(0.14)
+                                    : YTColor.musicSurface(darkWhite: 0.18))
+                                .clipShape(Circle())
+                        }
+                        .accessibilityLabel(L("シャッフル再生"))
+                    }
+                }
+            }
+            .transition(verticalSizeClass == .compact
+                        ? .opacity : .identity)
+            Spacer()
+            // プレイリスト単位のメニュー。曲ごとの
+            // 「…」と同じ列（右端36pt）に揃える
+            Menu {
+                if let browseID = list.browseID,
+                   browseID.hasPrefix("VL"),
+                   let url = URL(string:
+                       "https://music.youtube.com/playlist?list="
+                       + String(browseID.dropFirst(2))) {
+                    ShareLink(item: url) {
+                        Label(L("共有"),
+                              systemImage:
+                                  "square.and.arrow.up")
+                    }
+                }
+                if !tracks.isEmpty {
+                    Button {
+                        for track in tracks {
+                            addToQueue(track)
+                        }
+                    } label: {
+                        Label(L("全曲をキューに追加"),
+                              systemImage: "text.append")
+                    }
+                }
+                if let removablePlaylistID {
+                    Divider()
+                    Button(L("説明文を編集")) {
+                        playlistEditID = removablePlaylistID
+                        playlistDescription =
+                            currentPlaylistDescription ?? ""
+                        showPlaylistDescription = true
+                    }
+                    Button(L("名前を変更")) {
+                        playlistEditID = removablePlaylistID
+                        playlistRenameTitle = list.title
+                        showPlaylistRename = true
+                    }
+                    Menu(L("公開範囲")) {
+                        Button {
+                            setPlaylistPrivacy(
+                                removablePlaylistID, "PUBLIC")
+                        } label: {
+                            if currentPlaylistPrivacy == "PUBLIC" {
+                                Label(L("公開"),
+                                      systemImage: "checkmark")
+                            } else {
+                                Text(L("公開"))
+                            }
+                        }
+                        Button {
+                            setPlaylistPrivacy(
+                                removablePlaylistID, "UNLISTED")
+                        } label: {
+                            if currentPlaylistPrivacy == "UNLISTED" {
+                                Label(L("限定公開"),
+                                      systemImage: "checkmark")
+                            } else {
+                                Text(L("限定公開"))
+                            }
+                        }
+                        Button {
+                            setPlaylistPrivacy(
+                                removablePlaylistID, "PRIVATE")
+                        } label: {
+                            if currentPlaylistPrivacy == "PRIVATE" {
+                                Label(L("非公開"),
+                                      systemImage: "checkmark")
+                            } else {
+                                Text(L("非公開"))
+                            }
+                        }
+                    }
+                    Button(L("再生リストを削除"),
+                           role: .destructive) {
+                        playlistEditID = removablePlaylistID
+                        showPlaylistDelete = true
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 36,
+                           height: verticalSizeClass == .compact
+                           ? 22 : 44)
+                    .padding(.trailing,
+                             verticalSizeClass == .compact
+                             ? 14 : 0)
+                    .contentShape(Rectangle())
+            }
+            .transition(verticalSizeClass == .compact
+                        ? .opacity : .identity)
+        }
+        .padding(14)
+        .frame(width: verticalSizeClass == .compact
+               ? 360 : nil,
+               alignment: .topLeading)
     }
 
     private func listView(_ list: MusicItem) -> some View {
@@ -4387,210 +4661,76 @@ private struct MusicViewContent: View {
             return myPlaylists.contains { $0.id == playlistID }
                 ? playlistID : nil
         }()
+        // 横画面左欄の一覧（ライブラリ順・非表示除外）
+        let compactIDs = verticalSizeClass == .compact
+            ? libraryPlaylistIDs(includeHidden: false) : []
+        let currentRowID = compactIDs.first {
+            isCurrentCompactID($0, current: list)
+        }
         return (verticalSizeClass == .compact
                 ? AnyLayout(HStackLayout(spacing: 0))
                 : AnyLayout(VStackLayout(spacing: 0))) {
           ScrollView {
-           VStack(alignment: .leading, spacing: 8) {
+           VStack(alignment: .leading,
+                  spacing: verticalSizeClass == .compact
+                      ? 4 : 8) {
             if verticalSizeClass == .compact {
-                otherPlaylistsCompact(
-                    current: list, before: true)
-            }
-            HStack(alignment: .top, spacing: 14) {
-                CachedImage(url: artwork(
-                                isCachedList
-                                    ? tracks.first?.thumbnailURL
-                                    : list.thumbnailURL,
-                                size: 544),
-                            maxPixelSize: 544,
-                            cropsBlackBars: cropsBlackBars(
-                                videoID: isCachedList
-                                    ? tracks.first?.videoID
-                                    : nil,
-                                url: list.thumbnailURL))
-                    .id(cropsBlackBars(
-                        videoID: isCachedList
-                            ? tracks.first?.videoID : nil,
-                        url: list.thumbnailURL))
-                    .matchedGeometryEffect(
-                        id: "art-" + (list.browseID.map {
-                            $0.hasPrefix("VL")
-                                ? String($0.dropFirst(2)) : $0
-                        } ?? list.id),
-                        in: playlistMorph)
-                    .frame(width: 110, height: 110)
-                    .background(YTColor.musicSurface(darkWhite: 0.15))
-                    .cornerRadius(8)
-                    .clipped()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(list.title)
-                        .font(.headline)
-                        .fixedSize(horizontal: false,
-                                   vertical: true)
-                        .foregroundColor(YTColor.primaryText)
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity,
-                               alignment: .leading)
-                    if isCachedList || showsOfflineCount
-                        || !list.subtitle.isEmpty {
-                        Text(isCachedList || showsOfflineCount
-                             ? Lf("%@曲", "\(tracks.count)") : list.subtitle)
-                            .font(.caption).foregroundColor(.gray)
-                            .lineLimit(2)
-                    }
-                    if !tracks.isEmpty {
-                        HStack(spacing: 10) {
-                            Button {
-                                guard !state.nav.detailTapSuppressor
-                                    .shouldSuppressTap
-                                else { return }
-                                playQueue(tracks, startAt: 0,
-                                          sourceBrowseID: listSourceBrowseID)
-                            } label: {
-                                Label(L("再生"), systemImage: "play.fill")
-                                    .font(.subheadline.bold())
-                                    .fixedSize(horizontal: true,
-                                               vertical: false)
-                                    .foregroundColor(YTColor.background)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .background(YTColor.primaryText)
-                                    .cornerRadius(18)
-                            }
-                            Button {
-                                guard !state.nav.detailTapSuppressor
-                                    .shouldSuppressTap
-                                else { return }
-                                playQueue(tracks,
-                                          startAt: Int.random(
-                                            in: 0..<tracks.count),
-                                          sourceBrowseID: listSourceBrowseID,
-                                          shuffle: true)
-                            } label: {
-                                Image(systemName: "shuffle")
-                                    .foregroundColor(YTColor.primaryText)
-                                    .frame(width: 36, height: 36)
-                                    .background(
-                                    musicAmbientBackground
-                                        && currentTrack != nil
-                                        ? YTColor.musicOverlay(0.14)
-                                        : YTColor.musicSurface(darkWhite: 0.18))
-                                    .clipShape(Circle())
-                            }
-                            .accessibilityLabel(L("シャッフル再生"))
+                // 左欄は1つの一覧。選択中の行だけが
+                // その場でヘッダーに展開し、前の行は
+                // その場でcompact行に戻る。スクロール
+                // 位置は押した行の場所のまま
+                if let currentRowID {
+                    ForEach(compactIDs, id: \.self) { id in
+                        if id == currentRowID {
+                            listHeader(
+                                list, tracks: tracks,
+                                isCachedList: isCachedList,
+                                showsOfflineCount:
+                                    showsOfflineCount,
+                                listSourceBrowseID:
+                                    listSourceBrowseID,
+                                removablePlaylistID:
+                                    removablePlaylistID)
+                        } else {
+                            compactPlaylistRow(
+                                id: id, current: list)
                         }
+                    }
+                } else {
+                    // 一覧に無い詳細（アルバム・他人の
+                    // プレイリスト等）はヘッダーの後ろに
+                    // 全行を並べる
+                    listHeader(
+                        list, tracks: tracks,
+                        isCachedList: isCachedList,
+                        showsOfflineCount: showsOfflineCount,
+                        listSourceBrowseID: listSourceBrowseID,
+                        removablePlaylistID:
+                            removablePlaylistID)
+                    ForEach(compactIDs, id: \.self) { id in
+                        compactPlaylistRow(
+                            id: id, current: list)
                     }
                 }
-                Spacer()
-                // プレイリスト単位のメニュー。曲ごとの
-                // 「…」と同じ列（右端36pt）に揃える
-                Menu {
-                    if let browseID = list.browseID,
-                       browseID.hasPrefix("VL"),
-                       let url = URL(string:
-                           "https://music.youtube.com/playlist?list="
-                           + String(browseID.dropFirst(2))) {
-                        ShareLink(item: url) {
-                            Label(L("共有"),
-                                  systemImage:
-                                      "square.and.arrow.up")
-                        }
-                    }
-                    if !tracks.isEmpty {
-                        Button {
-                            for track in tracks {
-                                addToQueue(track)
-                            }
-                        } label: {
-                            Label(L("全曲をキューに追加"),
-                                  systemImage: "text.append")
-                        }
-                    }
-                    if let removablePlaylistID {
-                        Divider()
-                        Button(L("説明文を編集")) {
-                            playlistEditID = removablePlaylistID
-                            playlistDescription =
-                                currentPlaylistDescription ?? ""
-                            showPlaylistDescription = true
-                        }
-                        Button(L("名前を変更")) {
-                            playlistEditID = removablePlaylistID
-                            playlistRenameTitle = list.title
-                            showPlaylistRename = true
-                        }
-                        Menu(L("公開範囲")) {
-                            Button {
-                                setPlaylistPrivacy(
-                                    removablePlaylistID, "PUBLIC")
-                            } label: {
-                                if currentPlaylistPrivacy == "PUBLIC" {
-                                    Label(L("公開"),
-                                          systemImage: "checkmark")
-                                } else {
-                                    Text(L("公開"))
-                                }
-                            }
-                            Button {
-                                setPlaylistPrivacy(
-                                    removablePlaylistID, "UNLISTED")
-                            } label: {
-                                if currentPlaylistPrivacy == "UNLISTED" {
-                                    Label(L("限定公開"),
-                                          systemImage: "checkmark")
-                                } else {
-                                    Text(L("限定公開"))
-                                }
-                            }
-                            Button {
-                                setPlaylistPrivacy(
-                                    removablePlaylistID, "PRIVATE")
-                            } label: {
-                                if currentPlaylistPrivacy == "PRIVATE" {
-                                    Label(L("非公開"),
-                                          systemImage: "checkmark")
-                                } else {
-                                    Text(L("非公開"))
-                                }
-                            }
-                        }
-                        Button(L("再生リストを削除"),
-                               role: .destructive) {
-                            playlistEditID = removablePlaylistID
-                            showPlaylistDelete = true
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .foregroundColor(YTColor.primaryText)
-                        .frame(width: 36,
-                               height: verticalSizeClass == .compact
-                               ? 22 : 44)
-                        .padding(.trailing,
-                                 verticalSizeClass == .compact
-                                 ? 14 : 0)
-                        .contentShape(Rectangle())
-                }
-            }
-            .padding(14)
-            .frame(width: verticalSizeClass == .compact
-                   ? 360 : nil,
-                   alignment: .topLeading)
-            .frame(maxHeight: verticalSizeClass == .compact
-                   ? .infinity : nil,
-                   alignment: .top)
-            if verticalSizeClass == .compact {
-                otherPlaylistsCompact(
-                    current: list, before: false)
+            } else {
+                listHeader(
+                    list, tracks: tracks,
+                    isCachedList: isCachedList,
+                    showsOfflineCount: showsOfflineCount,
+                    listSourceBrowseID: listSourceBrowseID,
+                    removablePlaylistID: removablePlaylistID)
             }
            }
            .padding(.bottom, 72)
           }
           .scrollDisabled(verticalSizeClass != .compact)
-          .frame(height: verticalSizeClass == .compact
+          // 縦画面は最低138pt。長いタイトルで中身が
+          // 伸びた分はヘッダー自体を高くし、再生ボタン
+          // 等が切れないようにする
+          .frame(minHeight: verticalSizeClass == .compact
                  ? nil : 138)
           .animation(.spring(response: 0.4,
-                             dampingFraction: 0.85),
+                             dampingFraction: 0.92),
                      value: list.id)
             .alert(L("名前を変更"),
                    isPresented: $showPlaylistRename) {
@@ -5000,8 +5140,11 @@ private struct MusicViewContent: View {
 
     // MARK: - 再生バー／再生画面
 
-    private var nowPlayingBar: some View {
+    /// compactは横画面ヘッダー用（高さ40pt、アートワーク
+    /// 32pt、背景なしでヘッダーのすりガラスに直接置く）
+    private func nowPlayingBar(compact: Bool) -> some View {
         let track = currentTrack
+        let artworkSize: CGFloat = compact ? 32 : 44
         return HStack(spacing: 10) {
             // 実物はオーバーレイが描く。ここは枠の実測用プレースホルダ。
             // 色を付けると一時停止でオーバーレイが縮んだ時に
@@ -5011,7 +5154,8 @@ private struct MusicViewContent: View {
             // 出さないため、ミニ枠自体に画像を常時残す
             // （展開時はバーごと透明）
             Color.clear
-                .frame(width: 44, height: 44)
+                .frame(width: artworkSize,
+                       height: artworkSize)
                 .cornerRadius(5)
                 .overlay {
                     if hidesArtworkLayer, let track {
@@ -5024,7 +5168,8 @@ private struct MusicViewContent: View {
                             // 黒帯設定の切替で読み直す
                             .id(keepBlackBarIDs
                                 .contains(track.id))
-                            .frame(width: 44, height: 44)
+                            .frame(width: artworkSize,
+                                   height: artworkSize)
                             .clipped()
                             .clipShape(RoundedRectangle(
                                 cornerRadius: 5,
@@ -5040,10 +5185,13 @@ private struct MusicViewContent: View {
                 }
             VStack(alignment: .leading, spacing: 2) {
                 Text(track?.title ?? "")
-                    .font(.subheadline.bold()).foregroundColor(.white)
+                    .font(compact ? .footnote.bold()
+                          : .subheadline.bold())
+                    .foregroundColor(.white)
                     .lineLimit(1)
                 Text(track?.channelTitle ?? "")
-                    .font(.caption).foregroundColor(.gray)
+                    .font(compact ? .caption2 : .caption)
+                    .foregroundColor(.gray)
                     .lineLimit(1)
             }
             Spacer()
@@ -5062,8 +5210,10 @@ private struct MusicViewContent: View {
                         .scaleEffect(player.isPlaybackActive
                                      ? 1 : 0.85)
                 }
-                .font(.title2).foregroundColor(.white)
-                .frame(width: 40, height: 44)
+                .font(compact ? .title3 : .title2)
+                .foregroundColor(.white)
+                .frame(width: compact ? 36 : 40,
+                       height: compact ? 40 : 44)
                 .animation(.easeInOut(duration: 0.25),
                            value: player.isPlaybackActive)
                 .contentShape(Rectangle())
@@ -5082,18 +5232,27 @@ private struct MusicViewContent: View {
                     trigger: state.nowPlaying
                         .skipNextTrigger)
                     .scaleEffect(20.0 / 24.0)
-                    .frame(width: 40, height: 44)
+                    .frame(width: compact ? 36 : 40,
+                           height: compact ? 40 : 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel(L("次の曲"))
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .ytGlassRounded(14, fallback: Color(white: 0.16))
+        .padding(.horizontal, compact ? 4 : 10)
+        .padding(.vertical, compact ? 4 : 6)
+        .background {
+            // ヘッダー用は背景なし（ヘッダーのすりガラス）
+            if !compact {
+                Color.clear.ytGlassRounded(
+                    14, fallback: Color(white: 0.16))
+            }
+        }
         .overlay(alignment: .bottom) {
+            // ヘッダー用は進捗線をヘッダー下端に合わせる
             MusicBarProgress(player: player)
-                .padding(.horizontal, 14)
+                .padding(.horizontal, compact ? 0 : 14)
+                .offset(y: compact ? 2 : 0)
         }
         .contentShape(Rectangle())
         .onTapGesture { openNowPlaying() }
@@ -5107,6 +5266,9 @@ private struct MusicViewContent: View {
     /// 始めたプルだけを対象にする
     private var nowPlayingPullGesture: some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($pullGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 let isFirst = nowPlayingPullLocked == nil
                 if isFirst {
@@ -5533,6 +5695,11 @@ private struct MusicViewContent: View {
                 Text(error)
                     .font(.caption).foregroundColor(.gray)
                     .multilineTextAlignment(.center)
+                    // 横画面は高さ固定でスクロールも無い
+                    // ため、エラー文で下段ボタンを押し
+                    // 出さないよう2行までに抑える
+                    .lineLimit(verticalSizeClass == .compact
+                               ? 2 : nil)
                     .padding(.horizontal, 24)
                     .padding(.bottom, 10)
             }
@@ -5620,6 +5787,13 @@ private struct MusicViewContent: View {
                      : verticalSizeClass == .compact ? 8 : 18)
             }
             .frame(maxWidth: .infinity)
+            // 横画面はスクロールさせない代わりに文字
+            // サイズの上限を付け、音量バー・エラー表示
+            // と重なっても右欄が欄高さに収まるように
+            // する（縦画面は従来通り無制限）
+            .dynamicTypeSize(verticalSizeClass == .compact
+                             ? ...DynamicTypeSize.xxLarge
+                             : ...DynamicTypeSize.accessibility5)
             }
             .frame(maxHeight: .infinity)
             .padding(.horizontal, verticalSizeClass == .compact
@@ -5646,6 +5820,22 @@ private struct MusicViewContent: View {
         // 下プルで閉じる（ボタン・シーク等の操作は同時判定で残す）
         .contentShape(Rectangle())
         .simultaneousGesture(nowPlayingPullGesture)
+        .onChange(of: pullGestureActive) { _, active in
+            // 通常終了はonEndedでロックを外すため、
+            // ここで残っているのはキャンセル時だけ。
+            // 途中位置で固まらないよう、引いた量に
+            // 応じて閉じる／戻す（速度は使わない）
+            guard !active, nowPlayingPullLocked != nil
+            else { return }
+            let wasPulling = nowPlayingPullLocked == true
+            nowPlayingPullLocked = nil
+            guard wasPulling else { return }
+            if nowPlayingProgress < 0.805 {
+                closeNowPlaying()
+            } else {
+                openNowPlaying()
+            }
+        }
     }
 
     /// 展開度をアニメーションで変える。モデル値
@@ -6936,6 +7126,7 @@ private struct MusicViewContent: View {
                || Set(saved.map(\.id)) != Set(queue.map(\.id)) {
             state.queueState.queueBeforeShuffle = nil
             state.queueState.queueSourcesBeforeShuffle = nil
+            state.queueState.queueOrderBeforeShuffle = nil
         }
         if state.queueState.queueBeforeShuffle == nil {
             state.queueState.queueBeforeShuffle = queue
@@ -6957,6 +7148,17 @@ private struct MusicViewContent: View {
                 }
             }
             queueIndex = 0
+            // 既にシャッフル済みのキューを混ぜ直した
+            // 場合は、既存の対応表と合成して保存分
+            // 基準の位置を保つ
+            if let previous = state.queueState
+                .queueOrderBeforeShuffle,
+               previous.count == order.count {
+                state.queueState.queueOrderBeforeShuffle =
+                    order.map { previous[$0] }
+            } else {
+                state.queueState.queueOrderBeforeShuffle = order
+            }
         }
     }
 
@@ -6969,10 +7171,25 @@ private struct MusicViewContent: View {
             // シャッフルを入れた時に古い並びを掴む）
             state.queueState.queueBeforeShuffle = nil
             state.queueState.queueSourcesBeforeShuffle = nil
+            state.queueState.queueOrderBeforeShuffle = nil
             return
         }
         let currentID = queue.indices.contains(queueIndex)
             ? queue[queueIndex].id : nil
+        // 重複曲では対応表で元の位置を特定する。
+        // キューが途中で変わって対応が崩れていたら
+        // ID検索へ落とす
+        let mappedIndex = state.queueState
+            .queueOrderBeforeShuffle.flatMap { order -> Int? in
+                guard order.count == queue.count,
+                      order.indices.contains(queueIndex)
+                else { return nil }
+                let index = order[queueIndex]
+                guard saved.indices.contains(index),
+                      saved[index].id == currentID
+                else { return nil }
+                return index
+            }
         withAnimation(.easeInOut(duration: 0.3)) {
             queue = saved
             if let sources =
@@ -6980,7 +7197,9 @@ private struct MusicViewContent: View {
                sources.count == saved.count {
                 queueSourceBrowseIDs = sources
             }
-            if let currentID,
+            if let mappedIndex {
+                queueIndex = mappedIndex
+            } else if let currentID,
                let index = saved.firstIndex(
                    where: { $0.id == currentID }) {
                 queueIndex = index
@@ -6988,6 +7207,7 @@ private struct MusicViewContent: View {
         }
         state.queueState.queueBeforeShuffle = nil
         state.queueState.queueSourcesBeforeShuffle = nil
+        state.queueState.queueOrderBeforeShuffle = nil
     }
 
     private var queueView: some View {
@@ -8072,6 +8292,7 @@ private struct MusicViewContent: View {
         // 前キューのシャッフル前並びは持ち越さない
         state.queueState.queueBeforeShuffle = nil
         state.queueState.queueSourcesBeforeShuffle = nil
+        state.queueState.queueOrderBeforeShuffle = nil
         var start = startAt
         if musicCache.isOffline {
             // オフライン時は未キャッシュ曲を解決できず
@@ -8112,10 +8333,12 @@ private struct MusicViewContent: View {
             state.queueState.queueBeforeShuffle = videos
             state.queueState.queueSourcesBeforeShuffle = Array(
                 repeating: sourceBrowseID, count: videos.count)
-            var rest = videos
-            let first = rest.remove(at: start)
-            rest.shuffle()
-            videos = [first] + rest
+            var restIndices = Array(videos.indices)
+            restIndices.remove(at: start)
+            restIndices.shuffle()
+            let order = [start] + restIndices
+            state.queueState.queueOrderBeforeShuffle = order
+            videos = order.map { videos[$0] }
             start = 0
         }
         queue = videos
@@ -8924,6 +9147,7 @@ private struct MusicVolumeBar: View {
     private var curve = false
     @AppStorage(Settings.musicFineVolumeKey)
     private var fine = false
+    @GestureState private var volumeGestureActive = false
 
     /// 実効音量を反映する。細かい音量ON時はシステム音量を
     /// 刻み（16段階）の上側へ合わせ、残りをアプリ側
@@ -8982,6 +9206,9 @@ private struct MusicVolumeBar: View {
                     // 跳ねないよう、置いた位置では
                     // 動かさず移動量だけ反映する
                     DragGesture(minimumDistance: 0)
+                        .updating($volumeGestureActive) {
+                            _, state, _ in state = true
+                        }
                         .onChanged { value in
                             if dragStartFraction == nil {
                                 dragStartFraction =
@@ -9032,6 +9259,16 @@ private struct MusicVolumeBar: View {
                     * (fine
                         ? Double(player.appVolumeGain) : 1)
             }
+        }
+        .onChange(of: volumeGestureActive) { _, active in
+            // キャンセル時はonEndedが来ない。スクラブ
+            // 状態を捨て、表示を実音量へ戻す
+            guard !active, scrubbing != nil else { return }
+            scrubbing = nil
+            dragStartFraction = nil
+            volume = Double(AVAudioSession
+                .sharedInstance().outputVolume)
+                * (fine ? Double(player.appVolumeGain) : 1)
         }
         .onChange(of: fine) { _, enabled in
             if !enabled {
@@ -9136,6 +9373,7 @@ private struct MusicSeekBar: View {
     @State private var dragActive = false
     /// 縦ドラッグと判定して無視中か（離すまでシークしない）
     @State private var dragIgnored = false
+    @GestureState private var seekGestureActive = false
 
     init(player: PlayerController, trackID: String = "",
          fallbackDuration: Double = 0) {
@@ -9185,6 +9423,9 @@ private struct MusicSeekBar: View {
                 // 横判定ならシーク、縦判定ならプル側が動く
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($seekGestureActive) {
+                            _, state, _ in state = true
+                        }
                         .onChanged { value in
                             guard duration > 0, !dragIgnored
                             else { return }
@@ -9247,6 +9488,19 @@ private struct MusicSeekBar: View {
                 )
             }
             .frame(height: 28)
+            .onChange(of: seekGestureActive) { _, active in
+                // キャンセル時はonEndedが来ない。残った
+                // スクラブ状態を捨てる（シークは確定
+                // しない。通常終了はonEndedで掃除済み）
+                guard !active,
+                      scrubbing != nil || dragActive
+                          || dragIgnored
+                else { return }
+                scrubbing = nil
+                dragStartPosition = nil
+                dragActive = false
+                dragIgnored = false
+            }
             HStack {
                 Text(Format.timeLabel(position))
                 Spacer()
@@ -9263,6 +9517,8 @@ private struct MusicSeekBar: View {
 /// 下に出し、タップで出力先変更シートが開く
 private struct AirPlayRouteView: View {
     @State private var routeName = ""
+    @Environment(\.verticalSizeClass)
+    private var verticalSizeClass
 
     var body: some View {
         // タップで直接標準ピッカー
@@ -9277,8 +9533,12 @@ private struct AirPlayRouteView: View {
                         .foregroundColor(.gray)
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
-                        .fixedSize()
-                        .offset(y: 34)
+                        // 横へ溢れないよう幅を区切って省略。
+                        // 横画面は下余白が8ptしかなく下に
+                        // 出すと画面外へはみ出すため上に出す
+                        .frame(width: 96)
+                        .offset(y: verticalSizeClass == .compact
+                                ? -18 : 34)
                 }
             }
         .contentShape(Rectangle())

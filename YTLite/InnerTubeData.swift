@@ -6187,6 +6187,25 @@ extension InnerTubeData {
         return ok
     }
 
+    /// コメントいいね取り消し（動画いいねと同じ
+    /// like/removelike＋commentId target）
+    func unlikeComment(commentID: String) async -> Bool {
+        guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
+            Self.recordWriteGuard(
+                action: "unlikeComment",
+                reason: "デバイスコード未ログイン")
+            return false
+        }
+        let body: [String: Any] = ["target": ["commentId": commentID]]
+        guard let json = try? await post(
+            "like/removelike", body: body,
+            authenticated: true, diagName: "unlikeComment")
+        else { return false }
+        let ok = Self.writeSucceeded(json)
+        if ok { Self.invalidateEndpoint("next") }
+        return ok
+    }
+
     /// コメント編集
     func editComment(params: String, paramsKey: String?,
                      text: String) async -> Bool {

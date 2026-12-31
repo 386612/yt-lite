@@ -4,6 +4,47 @@ import AVFoundation
 import WidgetKit
 import WebKit
 
+/// キーボードを閉じる（数値欄・リンク入力等、
+/// リターンで閉じられない欄のツールバー用）
+private func ytDismissKeyboard() {
+    UIApplication.shared.sendAction(
+        #selector(UIResponder.resignFirstResponder),
+        to: nil, from: nil, for: nil)
+}
+
+/// キーボード上の「完了」ボタン
+private struct KeyboardDoneToolbar: ToolbarContent {
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button(L("完了")) { ytDismissKeyboard() }
+        }
+    }
+}
+
+/// 診断エクスポート用の共有シート。システムの
+/// 共有シートをそのまま出し、共有／キャンセルが
+/// 終わったら onComplete で元のシートも閉じる
+/// （小さい中継シートが残らないようにする）
+private struct ExportShareSheet: UIViewControllerRepresentable {
+    var url: URL
+    var onComplete: () -> Void
+
+    func makeUIViewController(
+        context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: [url], applicationActivities: nil)
+        controller.completionWithItemsHandler = {
+            _, _, _, _ in onComplete()
+        }
+        return controller
+    }
+
+    func updateUIViewController(
+        _ controller: UIActivityViewController,
+        context: Context) {}
+}
+
 /// 設定の説明文。常時出さずⓘからシートで出す
 private struct SettingsInfo: Identifiable {
     var title: String
@@ -54,6 +95,12 @@ struct SettingsInfoButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // Toggleのラベル内にある時、ⓘのタップで
+        // トグルまで切り替わらないよう、タップを
+        // 先に奪う。Button側も発火した場合は同じ
+        // 設定をもう一度入れるだけ（冪等）で無害
+        .highPriorityGesture(
+            TapGesture().onEnded { action() })
         .accessibilityLabel(L("詳細"))
     }
 }
@@ -95,13 +142,22 @@ struct LyricsProviderInfoSheet: View {
 
 struct CreateSheetView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var alertMessage: String?
+    // アラート文は閉じるアニメーション中も残すため、
+    // 表示フラグと分けて保持する（nil化で空にしない）
+    @State private var alertMessage = ""
+    @State private var showAlert = false
     @State private var showCreatePlaylist = false
+    // 子シートを閉じてから親を閉じる／アラートを
+    // 出すまでの競合回避中か
+    @State private var finishingPlaylist = false
     @State private var newTitle = ""
     @State private var newPrivacy = "PRIVATE"
     @State private var creating = false
 
     var body: some View {
+        // Dynamic Type拡大・横画面で中身が切れないよう
+        // スクロール可能にする
+        ScrollView {
         VStack(alignment: .leading, spacing: 0) {
             Text(verbatim: L("作成"))
                 .font(.headline)
@@ -120,18 +176,20 @@ struct CreateSheetView: View {
                     newTitle = ""
                     showCreatePlaylist = true
                 } else {
-                    alertMessage = L("ログインが必要です")
+                    showAlertMessage(L("ログインが必要です"))
                 }
             }
-            Spacer()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(YTColor.background)
+        }
+        .ytSheetInnerBackground()
         .sheet(isPresented: $showCreatePlaylist) {
             NavigationStack {
                 Form {
                     TextField(L("新しい再生リスト名"),
                               text: $newTitle)
+                        .submitLabel(.done)
+                        .onSubmit { ytDismissKeyboard() }
                     Picker(L("公開範囲"),
                            selection: $newPrivacy) {
                         Text(verbatim: L("公開"))
@@ -145,7 +203,11 @@ struct CreateSheetView: View {
                 }
                 .navigationTitle(LK("新しい再生リスト"))
                 .navigationBarTitleDisplayMode(.inline)
+                // 横画面＋キーボードで公開範囲が隠れても、
+                // キーボードを閉じる／スクロールで届くように
+                .scrollDismissesKeyboard(.interactively)
                 .toolbar {
+                    KeyboardDoneToolbar()
                     ToolbarItem(
                         placement: .topBarLeading) {
                         Button(L("キャンセル")) {
@@ -155,7 +217,7 @@ struct CreateSheetView: View {
                     ToolbarItem(
                         placement: .topBarTrailing) {
                         Button(L("作成")) {
-                            Task { await createPlaylist() }
+                            Task { @MainActor in await createPlaylist() }
                         }
                         .disabled(creating || newTitle
                             .trimmingCharacters(
@@ -170,14 +232,16 @@ struct CreateSheetView: View {
             // なり公開範囲等が隠れるため、medium/largeにする
             .presentationDetents([.medium, .large])
         }
-        .alert("YTLite", isPresented: Binding(
-            get: { alertMessage != nil },
-            set: { if !$0 { alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { alertMessage = nil }
+        .alert("YTLite", isPresented: $showAlert) {
+            Button("OK", role: .cancel) {}
         } message: {
-            Text(alertMessage ?? "")
+            Text(alertMessage)
         }
+    }
+
+    private func showAlertMessage(_ message: String) {
+        alertMessage = message
+        showAlert = true
     }
 
     private func createPlaylist() async {
@@ -186,24 +250,34 @@ struct CreateSheetView: View {
         guard !title.isEmpty, !creating else { return }
         creating = true
         defer { creating = false }
-        if await InnerTubeData().createPlaylist(
-            title: title, privacy: newPrivacy) != nil {
-            showCreatePlaylist = false
+        let created = await InnerTubeData().createPlaylist(
+            title: title, privacy: newPrivacy) != nil
+        // 子シートの閉じアニメーションと親のdismiss／
+        // アラート提示が競合しないよう、閉じ終わるまで
+        // 待ってから次を出す
+        finishingPlaylist = true
+        showCreatePlaylist = false
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        finishingPlaylist = false
+        if created {
             dismiss()
         } else {
-            showCreatePlaylist = false
-            alertMessage =
-                L("再生リストの作成に失敗しました。")
+            showAlertMessage(
+                L("再生リストの作成に失敗しました。"))
         }
     }
 
     private func createRow(icon: String, label: String,
                            action: (() -> Void)? = nil) -> some View {
         Button {
+            // 子シートを閉じている最中の連打で
+            // 提示が競合しないようにする
+            guard !finishingPlaylist else { return }
             if let action {
                 action()
             } else {
-                alertMessage = Lf("「%@」は未対応です。", "\(label)")
+                showAlertMessage(
+                    Lf("「%@」は未対応です。", "\(label)"))
             }
         } label: {
             HStack(spacing: 18) {
@@ -596,7 +670,7 @@ struct SubscriptionsView: View {
                     allLiveVideos = []
                     liveSweepAt = nil
                     if Settings.isLoggedIn {
-                        Task { await load(forceRefresh: true) }
+                        Task { @MainActor in await load(forceRefresh: true) }
                     } else {
                         videos = []
                         allChannels = []
@@ -640,7 +714,7 @@ struct SubscriptionsView: View {
             }
             .onChange(of: selectedTab) { _, tab in
                 if tab == 3 {
-                    Task { await sweepLiveOnTabShown() }
+                    Task { @MainActor in await sweepLiveOnTabShown() }
                 }
             }
             // 表示中は60秒ごとに赤丸を確認し直す
@@ -708,7 +782,7 @@ struct SubscriptionsView: View {
             loadingHeader
             Spacer()
             ErrorStateView(message: errorMessage ?? L("登録チャンネルの動画を取得できませんでした。")) {
-                Task { await load() }
+                Task { @MainActor in await load() }
             }
             Spacer()
         } else {
@@ -749,7 +823,7 @@ struct SubscriptionsView: View {
                         }
                         .onAppear {
                             if tailIDs.contains(video.id) {
-                                Task { await loadMore() }
+                                Task { @MainActor in await loadMore() }
                             }
                         }
                     }
@@ -782,7 +856,7 @@ struct SubscriptionsView: View {
                             } ?? false)
                         Button {
                             bottomLoadStalled = false
-                            Task { await loadMore(fromBottom: true) }
+                            Task { @MainActor in await loadMore(fromBottom: true) }
                         } label: {
                             HStack(spacing: 8) {
                                 if loading {
@@ -824,7 +898,7 @@ struct SubscriptionsView: View {
                     // scrollToが打ち消されることがあるため、
                     // 少し置いてもう一度寄せる（既に最上部なら
                     // 見た目は変わらない）
-                    Task {
+                    Task { @MainActor in
                         try? await Task.sleep(
                             nanoseconds: 300_000_000)
                         withAnimation(.easeInOut(duration: 0.35)) {
@@ -920,7 +994,7 @@ struct SubscriptionsView: View {
                         } else {
                             selectedChannelID = channel.id
                             markChannelSeen(channel.id)
-                            Task { await loadChannelVideos(channel.id) }
+                            Task { @MainActor in await loadChannelVideos(channel.id) }
                         }
                         bottomLoadStalled = false
                     } label: {
@@ -1021,7 +1095,7 @@ struct SubscriptionsView: View {
                         // ライブ押下でも確認する（5分キャッシュ内は
                         // 再通信しない）
                         if filter == "ライブ" {
-                            Task { await sweepAllLive() }
+                            Task { @MainActor in await sweepAllLive() }
                         }
                     } label: {
                         Text(verbatim: L(filter))
@@ -1389,7 +1463,9 @@ struct VideoListView: View {
     var removablePlaylistID: String? = nil
     var fetch: (String?, Bool) async throws -> FeedPage
     private let api = InnerTubeData()
-    @State private var removeAlert: String?
+    // 閉じるアニメーション中も文を残すため分けて保持
+    @State private var removeAlert = ""
+    @State private var showRemoveAlert = false
     @State private var showRename = false
     @State private var renameTitle = ""
     @State private var showDelete = false
@@ -1418,7 +1494,7 @@ struct VideoListView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, videos.isEmpty {
                 ErrorStateView(message: errorMessage) {
-                    Task { await load() }
+                    Task { @MainActor in await load() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if videos.isEmpty {
@@ -1447,7 +1523,7 @@ struct VideoListView: View {
                                      onTap: { session.open(video) })
                             .onAppear {
                                 if video.id == videos.last?.id {
-                                    Task { await loadMore() }
+                                    Task { @MainActor in await loadMore() }
                                 }
                             }
                             .listRowInsets(EdgeInsets(
@@ -1609,12 +1685,10 @@ struct VideoListView: View {
                 in: .whitespaces).isEmpty)
         }
         .alert(LK("削除できませんでした"),
-               isPresented: Binding(
-                   get: { removeAlert != nil },
-                   set: { if !$0 { removeAlert = nil } })) {
+               isPresented: $showRemoveAlert) {
             Button("OK", role: .cancel) { }
         } message: {
-            Text(removeAlert ?? "")
+            Text(removeAlert)
         }
         .task {
             await load()
@@ -1633,30 +1707,35 @@ struct VideoListView: View {
         }
     }
 
+    private func showRemoveAlertMessage(_ message: String) {
+        removeAlert = message
+        showRemoveAlert = true
+    }
+
     private func saveDescription(_ playlistID: String) {
         let value = editDescription
-        Task {
+        Task { @MainActor in
             let ok = await api.setPlaylistDescription(
                 playlistID: playlistID,
                 description: value)
             if ok {
                 headerDescription = value
             } else {
-                removeAlert =
-                    L("説明文を変更できませんでした。")
+                showRemoveAlertMessage(
+                    L("説明文を変更できませんでした。"))
             }
         }
     }
 
     private func deletePlaylist(_ playlistID: String) {
-        Task {
+        Task { @MainActor in
             let ok = await api.deletePlaylist(
                 playlistID: playlistID)
             if ok {
                 if !path.isEmpty { path.removeLast() }
             } else {
-                removeAlert =
-                    L("再生リストを削除できませんでした。")
+                showRemoveAlertMessage(
+                    L("再生リストを削除できませんでした。"))
             }
         }
     }
@@ -1665,26 +1744,26 @@ struct VideoListView: View {
         let newTitle = renameTitle.trimmingCharacters(
             in: .whitespaces)
         guard !newTitle.isEmpty else { return }
-        Task {
+        Task { @MainActor in
             let ok = await api.renamePlaylist(
                 playlistID: playlistID, title: newTitle)
             if !ok {
-                removeAlert =
-                    L("名前を変更できませんでした。")
+                showRemoveAlertMessage(
+                    L("名前を変更できませんでした。"))
             }
         }
     }
 
     private func setPrivacy(_ playlistID: String,
                             _ privacy: String) {
-        Task {
+        Task { @MainActor in
             let ok = await api.setPlaylistPrivacy(
                 playlistID: playlistID, privacy: privacy)
             if ok {
                 currentPrivacy = privacy
             } else {
-                removeAlert =
-                    L("公開範囲を変更できませんでした。")
+                showRemoveAlertMessage(
+                    L("公開範囲を変更できませんでした。"))
             }
         }
     }
@@ -1696,7 +1775,7 @@ struct VideoListView: View {
               let index = videos.firstIndex(where: { $0.id == video.id })
         else { return }
         withAnimation { _ = videos.remove(at: index) }
-        Task {
+        Task { @MainActor in
             let ok = await api.removeFromPlaylist(
                 playlistID: playlistID, video: video)
             if !ok {
@@ -1704,7 +1783,8 @@ struct VideoListView: View {
                     videos.insert(video,
                                   at: min(index, videos.count))
                 }
-                removeAlert = L("再生リストから削除できませんでした。")
+                showRemoveAlertMessage(
+                    L("再生リストから削除できませんでした。"))
             }
         }
     }
@@ -1827,7 +1907,7 @@ struct HistoryView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, videos.isEmpty {
                 ErrorStateView(message: errorMessage) {
-                    Task { await load() }
+                    Task { @MainActor in await load() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1872,7 +1952,7 @@ struct HistoryView: View {
                                             onTap: { session.open(video) })
                                             .onAppear {
                                                 if video.id == videos.last?.id {
-                                                    Task { await loadMore() }
+                                                    Task { @MainActor in await loadMore() }
                                                 }
                                             }
                                     }
@@ -1957,7 +2037,7 @@ struct HistoryView: View {
         .onTapGesture { session.open(short) }
         .onAppear {
             if short.id == videos.last?.id {
-                Task { await loadMore() }
+                Task { @MainActor in await loadMore() }
             }
         }
     }
@@ -2160,7 +2240,7 @@ struct SubscribedChannelsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let errorMessage, channels.isEmpty {
                 ErrorStateView(message: errorMessage) {
-                    Task { await load() }
+                    Task { @MainActor in await load() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if channels.isEmpty {
@@ -2264,7 +2344,8 @@ struct MyPageView: View {
     @State private var myPlaylists: [PlaylistItem] = []
     @State private var playlistsLoading = true
     @State private var showSettings = false
-    @State private var alertMessage: String?
+    @State private var alertMessage = ""
+    @State private var showAlert = false
     /// アカウントアイコン由来の代表色（公式のマイページ上部
     /// グラデーション用）。アイコン未取得・未ログイン時はnil
     @State private var headerTint: Color?
@@ -2459,7 +2540,7 @@ struct MyPageView: View {
                     // scrollToが打ち消されることがあるため、
                     // 少し置いてもう一度寄せる（既に最上部なら
                     // 見た目は変わらない）
-                    Task {
+                    Task { @MainActor in
                         try? await Task.sleep(
                             nanoseconds: 300_000_000)
                         withAnimation(.easeInOut(duration: 0.35)) {
@@ -2483,18 +2564,15 @@ struct MyPageView: View {
             .task(id: headerAvatarURL) { await updateHeaderTint() }
             .sheet(isPresented: $showSettings) {
                 SettingsSheetView {
-                    Task { await loadAccount() }
+                    Task { @MainActor in await loadAccount() }
                 }
                 .ytSheetContentWidth()
                 .ytSheetBackground()
             }
-            .alert("YTLite", isPresented: Binding(
-                get: { alertMessage != nil },
-                set: { if !$0 { alertMessage = nil } }
-            )) {
-                Button("OK", role: .cancel) { alertMessage = nil }
+            .alert("YTLite", isPresented: $showAlert) {
+                Button("OK", role: .cancel) {}
             } message: {
-                Text(alertMessage ?? "")
+                Text(alertMessage)
             }
         }
     }
@@ -2936,10 +3014,18 @@ private struct OfficialTabBarValueRow: View {
     private var clampedValue: Binding<Double> {
         Binding(
             get: {
-                min(max(draft ?? value, range.lowerBound),
-                    range.upperBound)
+                // 過去にnan/infが保存されていても
+                // スライダーが壊れないよう初期値へ寄せる
+                let current = draft ?? value
+                guard current.isFinite else {
+                    return min(max(defaultValue,
+                                   range.lowerBound),
+                               range.upperBound)
+                }
+                return min(max(current, range.lowerBound),
+                           range.upperBound)
             },
-            set: { draft = $0 })
+            set: { if $0.isFinite { draft = $0 } })
     }
 
     var body: some View {
@@ -2978,6 +3064,14 @@ private struct OfficialTabBarValueRow: View {
         .onChange(of: focused) { _, isFocused in
             if !isFocused { commit() }
         }
+        .onDisappear {
+            // ドラッグ中に離脱しても下書きを保存する
+            if let draft {
+                value = draft
+                self.draft = nil
+            }
+            if focused { commit() }
+        }
     }
 
     private func formatted(_ number: Double) -> String {
@@ -2988,7 +3082,9 @@ private struct OfficialTabBarValueRow: View {
         let normalized = text
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
-        if let number = Double(normalized) {
+        // "nan" / "inf" の貼り付けはDoubleとして
+        // 読めてしまうため、有限値だけ受け付ける
+        if let number = Double(normalized), number.isFinite {
             value = min(max(number, range.lowerBound),
                         range.upperBound)
         }
@@ -3035,6 +3131,14 @@ private struct WidgetBackgroundDimRow: View {
             sizeKey: sizeKey))
         .opacity(config.blurredBackground(
             sizeKey: sizeKey) ? 1 : 0.4)
+        .onDisappear {
+            // ドラッグ中に離脱しても下書きを保存する
+            if let draft {
+                config.setBackgroundDimOpacity(
+                    draft, sizeKey: sizeKey)
+                self.draft = nil
+            }
+        }
     }
 }
 
@@ -3055,6 +3159,9 @@ private struct WidgetLayoutEditor: View {
     @State private var previewState = MusicWidgetStore.load()
     @State private var previewArtwork: UIImage?
     @State private var repeatTask: Task<Void, Never>?
+    // リピート中の矢印（古いジェスチャの終了で
+    // 新しいリピートを止めないため）
+    @State private var repeatOwner: String?
 
     private var aspect: CGFloat {
         switch sizeKey {
@@ -3212,8 +3319,57 @@ private struct WidgetLayoutEditor: View {
             y = size.height / 2
         }
         let off = config.offset(part: part, sizeKey: sizeKey)
+        // 既に画面外へ保存された値でも、編集画面では
+        // 見える範囲へ寄せて掴み直せるようにする
+        let clamped = clampedOffset(
+            part: part, x: off.x, y: off.y)
         let k = scale(size)
-        return CGPoint(x: x + off.x * k, y: y + off.y * k)
+        return CGPoint(x: x + clamped[0] * k,
+                       y: y + clamped[1] * k)
+    }
+
+    /// 部品がウィジェット内（余白16ptを除いた内側）に
+    /// 収まるオフセット範囲へクランプする。オフセットは
+    /// 実物pt（プレビュー寸法÷実物寸法で換算済み）で、
+    /// 内側寸法は実物寸法−32pt、部品寸法はk=1の値
+    private func clampedOffset(
+        part: MusicWidgetPart, x: Double, y: Double
+    ) -> [Double] {
+        let inner = CGSize(
+            width: actualSize.width - 32,
+            height: actualSize.height - 32)
+        let center = cellCenter(
+            config.placement(part: part, sizeKey: sizeKey),
+            size: inner)
+        let partSize = partSize(part, size: inner)
+        var cx = center.x
+        var cy = center.y
+        if partSize.width < inner.width {
+            cx = min(max(cx, partSize.width / 2),
+                     inner.width - partSize.width / 2)
+        } else {
+            cx = inner.width / 2
+        }
+        if partSize.height < inner.height {
+            cy = min(max(cy, partSize.height / 2),
+                     inner.height - partSize.height / 2)
+        } else {
+            cy = inner.height / 2
+        }
+        let minX = Double(partSize.width / 2 - cx)
+        let maxX = Double(
+            inner.width - partSize.width / 2 - cx)
+        let minY = Double(partSize.height / 2 - cy)
+        let maxY = Double(
+            inner.height - partSize.height / 2 - cy)
+        let safeX = x.isFinite ? x : 0
+        let safeY = y.isFinite ? y : 0
+        // 内側より大きい部品は中央固定（ずれ0）
+        let clampedX = partSize.width < inner.width
+            ? min(max(safeX, minX), maxX) : 0
+        let clampedY = partSize.height < inner.height
+            ? min(max(safeY, minY), maxY) : 0
+        return [clampedX, clampedY]
     }
 
     var body: some View {
@@ -3332,6 +3488,12 @@ private struct WidgetLayoutEditor: View {
             else { return }
             previewArtwork = UIImage(data: data)
         }
+        .onDisappear {
+            // 長押しリピートが画面外で動き続けないよう止める
+            repeatTask?.cancel()
+            repeatTask = nil
+            repeatOwner = nil
+        }
     }
 
     /// 選択中部品の微調整。行の面より一段沈めた
@@ -3437,6 +3599,8 @@ private struct WidgetLayoutEditor: View {
             TextField("0", value: offsetBinding(isX: isX),
                       format: .number)
                 .keyboardType(.numbersAndPunctuation)
+                .submitLabel(.done)
+                .onSubmit { ytDismissKeyboard() }
                 .multilineTextAlignment(.trailing)
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(YTColor.primaryText)
@@ -3475,15 +3639,19 @@ private struct WidgetLayoutEditor: View {
                 return isX ? off.x - base.x : off.y - base.y
             },
             set: { value in
+                guard value.isFinite else { return }
                 var updated = config
                 let base = updated.baseOffset(
                     part: selected, sizeKey: sizeKey)
                 let off = updated.offset(
                     part: selected, sizeKey: sizeKey)
+                // 画面外へ飛ばせないよう範囲内へ寄せる
                 updated.offsets[
                     "\(sizeKey).\(selected.rawValue)"] =
-                    isX ? [value + base.x, off.y]
-                        : [off.x, value + base.y]
+                    clampedOffset(
+                        part: selected,
+                        x: isX ? value + base.x : off.x,
+                        y: isX ? off.y : value + base.y)
                 config = updated
             })
     }
@@ -3494,8 +3662,10 @@ private struct WidgetLayoutEditor: View {
         // 既に保存されている小数のずれも、
         // 十字キーを押した時点で整数に寄せる
         updated.offsets["\(sizeKey).\(selected.rawValue)"] =
-            [(off.x + dx).rounded(),
-             (off.y + dy).rounded()]
+            clampedOffset(
+                part: selected,
+                x: (off.x + dx).rounded(),
+                y: (off.y + dy).rounded())
         config = updated
     }
 
@@ -3522,6 +3692,7 @@ private struct WidgetLayoutEditor: View {
             DragGesture(minimumDistance: 0)
                 .onChanged { _ in
                     guard repeatTask == nil else { return }
+                    repeatOwner = icon
                     repeatTask = Task { @MainActor in
                         try? await Task.sleep(
                             nanoseconds: 400_000_000)
@@ -3533,8 +3704,10 @@ private struct WidgetLayoutEditor: View {
                     }
                 }
                 .onEnded { _ in
+                    guard repeatOwner == icon else { return }
                     repeatTask?.cancel()
                     repeatTask = nil
+                    repeatOwner = nil
                 })
     }
 
@@ -3649,13 +3822,19 @@ private struct WidgetLayoutEditor: View {
                         // 足すと小数だらけになる。十字キーと
                         // 同じ1pt刻みに丸めて保存する
                         updated.offsets[
-                            "\(sizeKey).\(part.rawValue)"] = [
-                            (off.x + value.translation.width
-                                / (size.width / actualSize.width))
-                                .rounded(),
-                            (off.y + value.translation.height
-                                / (size.width / actualSize.width))
-                                .rounded()]
+                            "\(sizeKey).\(part.rawValue)"] =
+                            clampedOffset(
+                                part: part,
+                                x: (off.x
+                                    + value.translation.width
+                                    / (size.width
+                                       / actualSize.width))
+                                    .rounded(),
+                                y: (off.y
+                                    + value.translation.height
+                                    / (size.width
+                                       / actualSize.width))
+                                    .rounded())
                         config = updated
                         dragging = nil
                         dragTranslation = .zero
@@ -3766,6 +3945,12 @@ struct SettingsSheetView: View {
     @State private var deviceCode: OAuth.DeviceCode?
     @State private var loginError: String?
     @State private var loginTask: Task<Void, Never>?
+    // デバイスコードログインの世代。キャンセル後に
+    // 新しく始めたTaskを、旧Taskの後始末で消さない
+    @State private var loginGeneration = 0
+    // アカウント再取得の世代（古い取得結果で
+    // 新しいアカウント表示を上書きしない）
+    @State private var accountGeneration = 0
 
     // 再生
     @State private var defaultQuality = Settings.defaultQualityHeight
@@ -3853,7 +4038,9 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.musicFineVolumeKey)
     private var musicFineVolume = false
     @AppStorage(Settings.appLanguageKey)
-    private var appLanguage = Settings.defaultAppLanguage
+    // YTLiteApp側のデフォルト（"ja"）と揃える。
+    // 端末依存にすると未保存時に表示と実言語がずれる
+    private var appLanguage = "ja"
     @AppStorage(Settings.commentTranslationLanguageKey)
     private var commentTranslationLanguage =
         Settings.defaultCommentTranslationLanguage
@@ -4006,13 +4193,20 @@ struct SettingsSheetView: View {
     private var myPageGradientSaturation =
         YTExperimentDefaults.myPageGradientSaturation
     @State private var storageSizeText = ""
-    @State private var doneMessage: String?
+    // 完了メッセージはページごとに分ける（ショートの
+    // 結果がその他ページ等に残って見えないように）
+    @State private var shortsDoneMessage: String?
+    @State private var otherDoneMessage: String?
     @State private var settingsInfo: SettingsInfo?
     @State private var playlistDebug = Settings.playlistDebug
     @State private var playlistDebugLoading = false
     // 診断クリア後の再描画用
     @State private var diagRevision = 0
+    // 診断／通信で共有すると提示が競合するため分ける
     @State private var diagExportURL: URL? = nil
+    @State private var diagExportError: String?
+    @State private var historyExportURL: URL? = nil
+    @State private var historyExportError: String?
     // リンクから追加したプレイリスト（設定→その他）
     @State private var linkedPlaylists = LinkedPlaylists.all()
     @State private var linkedPlaylistInput = ""
@@ -4066,7 +4260,7 @@ struct SettingsSheetView: View {
             .frame(maxWidth: .infinity)
             .scrollContentBackground(.hidden)
             .listRowBackground(YTColor.surface)
-            .background(YTColor.background)
+            .ytSheetInnerBackground()
             .tint(YTColor.blue)
             .navigationTitle(LK("設定"))
             .navigationBarTitleDisplayMode(.inline)
@@ -4080,8 +4274,8 @@ struct SettingsSheetView: View {
             }
         }
         .onDisappear {
-            loginTask?.cancel()
-            loginTask = nil
+            // シートを閉じたらポーリングを止める
+            cancelDeviceLogin()
         }
         .sheet(item: $settingsInfo) { info in
             // 横画面のmediumでは長文が切れるためスクロール
@@ -4134,11 +4328,21 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("再生"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .onDisappear {
+            // 弾幕スライダーのドラッグ中に離脱しても
+            // 下書きを保存する
+            if danmakuSliderEditing {
+                Settings.danmakuFontSize = danmakuFontSize
+                Settings.danmakuDuration = danmakuDuration
+                Settings.danmakuOpacity = danmakuOpacity
+                danmakuSliderEditing = false
+            }
+        }
     }
 
     fileprivate var displayPage: some View {
@@ -4152,11 +4356,13 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("表示"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar { KeyboardDoneToolbar() }
     }
 
     fileprivate var shortsPage: some View {
@@ -4167,7 +4373,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("ショート"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4190,7 +4396,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("音楽"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4209,7 +4415,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("ウィジェット"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4222,6 +4428,8 @@ struct SettingsSheetView: View {
             MusicWidgetStore.saveConfig(value, slot: 2)
             WidgetCenter.shared.reloadAllTimelines()
         }
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar { KeyboardDoneToolbar() }
     }
 
     private func widgetSection(
@@ -4352,7 +4560,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("その他"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4363,7 +4571,7 @@ struct SettingsSheetView: View {
             Button(L("クリア"), role: .destructive) {
                 LocalWatchHistory.clear()
                 Settings.hiddenHistoryIDs = []
-                doneMessage = L("視聴履歴をクリアしました。")
+                otherDoneMessage = L("視聴履歴をクリアしました。")
                 onChange()
             }
             Button(L("キャンセル"), role: .cancel) {}
@@ -4386,7 +4594,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("診断"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4439,22 +4647,34 @@ struct SettingsSheetView: View {
                         .temporaryDirectory
                         .appendingPathComponent(
                             "ytlite-history.txt")
-                    try? RequestHistory.text().write(
-                        to: url, atomically: true,
-                        encoding: .utf8)
-                    diagExportURL = url
+                    do {
+                        try RequestHistory.text().write(
+                            to: url, atomically: true,
+                            encoding: .utf8)
+                        historyExportError = nil
+                        historyExportURL = url
+                    } catch {
+                        historyExportURL = nil
+                        historyExportError =
+                            L("エクスポートに失敗しました。")
+                    }
                 }
                 .sheet(isPresented: Binding(
-                    get: { diagExportURL != nil },
-                    set: { if !$0 { diagExportURL = nil } })) {
-                    if let diagExportURL {
-                        ShareLink(item: diagExportURL) {
-                            Text(verbatim: L("共有"))
+                    get: { historyExportURL != nil },
+                    set: { if !$0 {
+                        historyExportURL = nil
+                    } })) {
+                    if let historyExportURL {
+                        ExportShareSheet(
+                            url: historyExportURL) {
+                            self.historyExportURL = nil
                         }
-                        .ytSheetContentWidth()
-                        .ytSheetBackground()
-                        .presentationDetents([.height(160)])
                     }
+                }
+                if let historyExportError {
+                    Text(historyExportError)
+                        .font(.caption)
+                        .foregroundColor(.red)
                 }
                 Button(L("履歴をクリア"), role: .destructive) {
                     RequestHistory.clear()
@@ -4484,7 +4704,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("通信"))
         .navigationBarTitleDisplayMode(.inline)
@@ -4588,17 +4808,22 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("リンクから追加したプレイリスト"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
+        .scrollDismissesKeyboard(.interactively)
+        .toolbar { KeyboardDoneToolbar() }
         .onAppear {
             linkedPlaylists = LinkedPlaylists.all()
         }
     }
 
     private func addLinkedPlaylist() {
+        guard !linkedPlaylistAdding else { return }
+        // 取得中に書き換えた入力を、完了時に消さない
+        let requestedInput = linkedPlaylistInput
         guard let id = LinkedPlaylists.playlistID(
             from: linkedPlaylistInput) else {
             linkedPlaylistError =
@@ -4612,7 +4837,7 @@ struct SettingsSheetView: View {
         }
         linkedPlaylistError = nil
         linkedPlaylistAdding = true
-        Task {
+        Task { @MainActor in
             let item = await InnerTubeData()
                 .playlistMetadata(id: id)
             linkedPlaylistAdding = false
@@ -4627,7 +4852,9 @@ struct SettingsSheetView: View {
                 return
             }
             linkedPlaylists = LinkedPlaylists.all()
-            linkedPlaylistInput = ""
+            if linkedPlaylistInput == requestedInput {
+                linkedPlaylistInput = ""
+            }
             onChange()
         }
     }
@@ -4639,7 +4866,7 @@ struct SettingsSheetView: View {
                     UIPasteboard.general.string =
                         experimentChangedText
                     experimentCopied = true
-                    Task {
+                    Task { @MainActor in
                         try? await Task.sleep(
                             nanoseconds: 2_000_000_000)
                         experimentCopied = false
@@ -4939,7 +5166,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("実験"))
         .navigationBarTitleDisplayMode(.inline)
@@ -5199,7 +5426,7 @@ struct SettingsSheetView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("アカウント"))
         .navigationBarTitleDisplayMode(.inline)
@@ -5207,6 +5434,8 @@ struct SettingsSheetView: View {
             CookieLoginView {
                 cookieLoggedIn = CookieAuth.isLoggedIn
                 showCookieLogin = false
+                // 旧アカウント表示を残さず取り直す
+                refreshAccountInfo(clearFirst: true)
                 onChange()
             }
             .ytSheetContentWidth()
@@ -5214,10 +5443,40 @@ struct SettingsSheetView: View {
         }
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .task {
-            if oauthLoggedIn || cookieLoggedIn {
-                accountInfo = await InnerTubeData().account()
+            refreshAccountInfo(clearFirst: false)
+        }
+    }
+
+    /// アカウント表示の再取得。ログイン／ログアウト後は
+    /// clearFirstで旧アカウント（名前・アイコン）を
+    /// 先に消してから取り直し、未ログインなら消したまま。
+    /// 世代が進んだ古い取得結果は捨てる
+    private func refreshAccountInfo(clearFirst: Bool) {
+        accountGeneration += 1
+        let generation = accountGeneration
+        if clearFirst || !(oauthLoggedIn || cookieLoggedIn) {
+            accountInfo = nil
+            if clearFirst || !Settings.isLoggedIn {
+                Settings.accountAvatarURL = ""
             }
         }
+        guard oauthLoggedIn || cookieLoggedIn else { return }
+        Task { @MainActor in
+            let info = await InnerTubeData().account()
+            guard generation == accountGeneration,
+                  oauthLoggedIn || cookieLoggedIn
+            else { return }
+            accountInfo = info
+        }
+    }
+
+    /// デバイスコードログインを止める。世代を進めるので、
+    /// 旧Taskの後始末が新しいTaskを消すことはない
+    private func cancelDeviceLogin() {
+        loginGeneration += 1
+        loginTask?.cancel()
+        loginTask = nil
+        deviceCode = nil
     }
 
     // MARK: bot対策
@@ -5248,9 +5507,6 @@ struct SettingsSheetView: View {
             }
             .onChange(of: defaultQuality) { _, value in
                 Settings.defaultQualityHeight = value
-            }
-            .onChange(of: musicAudioQuality) { _, value in
-                Settings.musicAudioQualityKbps = value
             }
             Toggle(isOn: $startupQualityCap) {
                 HStack(spacing: 2) {
@@ -5363,6 +5619,11 @@ struct SettingsSheetView: View {
                 Text(verbatim: L("256kbps以下")).tag(256)
                 Text(verbatim: L("128kbps以下")).tag(128)
                 Text(verbatim: L("64kbps以下")).tag(64)
+            }
+            // 保存はこのPickerに付ける（再生ページ側に
+            // 付けると音楽ページで変えても保存されない）
+            .onChange(of: musicAudioQuality) { _, value in
+                Settings.musicAudioQualityKbps = value
             }
         }
     }
@@ -5587,6 +5848,8 @@ struct SettingsSheetView: View {
                     TextField("YTLite", text: $logoText)
                         .multilineTextAlignment(.trailing)
                         .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit { ytDismissKeyboard() }
                 }
                 Picker(LK("アプリアイコン"), selection: $appIcon) {
                     Text(verbatim: L("デフォルト")).tag("default")
@@ -5691,14 +5954,16 @@ struct SettingsSheetView: View {
                 }
             Button(L("視聴済みをリセット")) {
                 SeenShorts.clear()
-                doneMessage = L("視聴済みショートをリセットしました。")
+                shortsDoneMessage =
+                    L("視聴済みショートをリセットしました。")
             }
             Button(L("興味なしをリセット")) {
                 NotInterestedShorts.clear()
-                doneMessage = L("興味なしショートをリセットしました。")
+                shortsDoneMessage =
+                    L("興味なしショートをリセットしました。")
             }
-            if let doneMessage {
-                Text(doneMessage)
+            if let shortsDoneMessage {
+                Text(shortsDoneMessage)
                     .font(.caption)
                     .foregroundColor(.gray)
             }
@@ -5792,7 +6057,7 @@ struct SettingsSheetView: View {
             }
             Button(L("検索履歴をクリア"), role: .destructive) {
                 Settings.searchHistory = []
-                doneMessage = L("検索履歴をクリアしました。")
+                otherDoneMessage = L("検索履歴をクリアしました。")
             }
         } header: {
             infoHeader(L("履歴とプライバシー"), L("再生はVISIONOSゲストのままでも、視聴記録を送ってYouTube側の履歴に残す。ローカル履歴をOFFにすると新規視聴はこのアプリに保存されず、日付分けもできない。既存のローカル履歴はクリアするまで残る。Musicの再生はサーバー履歴にもローカル履歴にも送らない。"))
@@ -5839,22 +6104,31 @@ struct SettingsSheetView: View {
                 let url = FileManager.default
                     .temporaryDirectory
                     .appendingPathComponent("ytlite-diag.txt")
-                try? Diag.allText().write(
-                    to: url, atomically: true,
-                    encoding: .utf8)
-                diagExportURL = url
+                do {
+                    try Diag.allText().write(
+                        to: url, atomically: true,
+                        encoding: .utf8)
+                    diagExportError = nil
+                    diagExportURL = url
+                } catch {
+                    diagExportURL = nil
+                    diagExportError =
+                        L("エクスポートに失敗しました。")
+                }
             }
             .sheet(isPresented: Binding(
                 get: { diagExportURL != nil },
                 set: { if !$0 { diagExportURL = nil } })) {
                 if let diagExportURL {
-                    ShareLink(item: diagExportURL) {
-                        Text(verbatim: L("共有"))
+                    ExportShareSheet(url: diagExportURL) {
+                        self.diagExportURL = nil
                     }
-                    .ytSheetContentWidth()
-                    .ytSheetBackground()
-                    .presentationDetents([.height(160)])
                 }
+            }
+            if let diagExportError {
+                Text(diagExportError)
+                    .font(.caption)
+                    .foregroundColor(.red)
             }
             Button(L("診断をクリア"), role: .destructive) {
                 Diag.clearAll()
@@ -5878,7 +6152,7 @@ struct SettingsSheetView: View {
             // 出す（タイトル・IDは含めない）
             Button {
                 playlistDebugLoading = true
-                Task {
+                Task { @MainActor in
                     _ = await InnerTubeData().myPlaylists(
                         forceRefresh: true)
                     playlistDebug = Settings.playlistDebug
@@ -5900,8 +6174,8 @@ struct SettingsSheetView: View {
 
     private var otherSection: some View {
         Section(LK("その他")) {
-            if let doneMessage {
-                Text(doneMessage)
+            if let otherDoneMessage {
+                Text(otherDoneMessage)
                     .font(.caption)
                     .foregroundColor(.gray)
             }
@@ -6055,7 +6329,8 @@ struct SettingsSheetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
         }
-        .background(YTColor.background)
+        .ytSheetContentWidth()
+        .ytSheetInnerBackground()
         .navigationTitle(LK("ライセンス"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
@@ -6162,9 +6437,7 @@ struct SettingsSheetView: View {
                         .foregroundColor(.gray)
                 }
                 Button(L("キャンセル"), role: .destructive) {
-                    loginTask?.cancel()
-                    loginTask = nil
-                    self.deviceCode = nil
+                    cancelDeviceLogin()
                 }
             } else {
                 HStack {
@@ -6174,16 +6447,19 @@ struct SettingsSheetView: View {
                         Button(L("ログアウト"),
                                role: .destructive) {
                             OAuth.logout()
-                            if !Settings.isLoggedIn {
-                                Settings.accountAvatarURL = ""
-                            }
                             oauthLoggedIn = false
+                            // 旧アカウントを消し、残りの
+                            // 方式でログイン中なら取り直す
+                            refreshAccountInfo(clearFirst: true)
                             onChange()
                         }
                     } else {
                         Button(L("ログイン")) {
                             startDeviceLogin()
                         }
+                        // コード取得中（deviceCode未着）の
+                        // 二重起動を防ぐ
+                        .disabled(loginTask != nil)
                     }
                 }
                 if oauthLoggedIn {
@@ -6200,6 +6476,9 @@ struct SettingsSheetView: View {
                            role: .destructive) {
                         CookieAuth.logout()
                         cookieLoggedIn = false
+                        // アバターURLも含め旧アカウントを
+                        // 消し、残りの方式があれば取り直す
+                        refreshAccountInfo(clearFirst: true)
                         onChange()
                     }
                 } else {
@@ -6225,18 +6504,40 @@ struct SettingsSheetView: View {
     }
 
     private func startDeviceLogin() {
+        // 二重起動防止（ボタン無効化と合わせて二重に守る）
+        guard loginTask == nil else { return }
         loginError = nil
-        loginTask = Task {
+        loginGeneration += 1
+        let generation = loginGeneration
+        loginTask = Task { @MainActor in
+            defer {
+                // 自分の世代の時だけ後始末する。キャンセル後に
+                // 始めた新しいTaskを旧Taskが消さない
+                if generation == loginGeneration {
+                    loginTask = nil
+                }
+            }
             do {
                 let code = try await OAuth.requestDeviceCode()
+                guard generation == loginGeneration,
+                      !Task.isCancelled else { return }
                 deviceCode = code
                 try await OAuth.pollForToken(code)
+                guard generation == loginGeneration,
+                      !Task.isCancelled else { return }
                 deviceCode = nil
                 oauthLoggedIn = true
+                // 旧アカウント表示を消して取り直す
+                refreshAccountInfo(clearFirst: true)
                 onChange()
             } catch is CancellationError {
-                deviceCode = nil
+                if generation == loginGeneration {
+                    deviceCode = nil
+                }
             } catch {
+                guard generation == loginGeneration else {
+                    return
+                }
                 deviceCode = nil
                 if !Task.isCancelled {
                     // オフライン時は生のエラー文ではなく
@@ -6256,7 +6557,6 @@ struct SettingsSheetView: View {
                     }
                 }
             }
-            loginTask = nil
         }
     }
 }
@@ -6388,7 +6688,7 @@ struct LyricsProviderSettingsView: View {
         .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
-        .background(YTColor.background)
+        .ytSheetInnerBackground()
         .tint(YTColor.blue)
         .navigationTitle(LK("歌詞の取得順"))
         .navigationBarTitleDisplayMode(.inline)
@@ -6448,18 +6748,52 @@ struct LyricsProviderSettingsView: View {
 /// 戻ったらCookieを保存して閉じる。手動の完了ボタンも置く
 private final class CookieLoginModel: ObservableObject {
     weak var webView: WKWebView?
+    // 完了は手動／自動どちらでも1回だけ
+    private var finished = false
+    // Cookie確認中の連打防止
+    @Published var isChecking = false
+    // 未ログインで「完了」を押した時のフィードバック
+    @Published var message: String?
+
+    var isFinished: Bool { finished }
+
+    /// 完了を確定させる。既に確定済みならfalse
+    func claimFinish() -> Bool {
+        guard !finished else { return false }
+        finished = true
+        return true
+    }
 
     func finish(onDone: @escaping () -> Void) {
-        guard let webView else { onDone(); return }
+        guard !finished, !isChecking else { return }
+        guard let webView else {
+            message = L("まだログインできていません。ログインしてから完了を押してください。")
+            return
+        }
+        isChecking = true
+        message = nil
         webView.configuration.websiteDataStore
-            .httpCookieStore.getAllCookies { cookies in
+            .httpCookieStore.getAllCookies { [weak self] cookies in
+                guard let self else { return }
+                self.isChecking = false
+                guard !self.finished else { return }
                 if CookieAuth.save(from: cookies) {
-                    onDone()
-                } else if let url = URL(
-                        string: "https://www.youtube.com/") {
-                    // youtube.com側のCookie（LOGIN_INFO等）が
-                    // まだ無い。開いて付けさせてから自動保存
+                    if self.claimFinish() { onDone() }
+                } else if cookies.contains(where: {
+                    $0.name == "SID" && !$0.value.isEmpty
+                }), let url = URL(
+                    string: "https://www.youtube.com/") {
+                    // Google側はログイン済みだが
+                    // youtube.com側のCookieがまだ無い。
+                    // 開いて付けさせ、自動完了に任せる
+                    // （サインイン画面は失わない）
+                    self.message =
+                        L("ログインを確認しています…")
                     webView.load(URLRequest(url: url))
+                } else {
+                    // 未ログイン。遷移せずフィードバックだけ出す
+                    self.message =
+                        L("まだログインできていません。ログインしてから完了を押してください。")
                 }
             }
     }
@@ -6468,15 +6802,33 @@ private final class CookieLoginModel: ObservableObject {
 private struct CookieLoginView: View {
     var onDone: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass)
+    private var verticalSizeClass
     @StateObject private var model = CookieLoginModel()
 
     var body: some View {
         NavigationStack {
-            CookieLoginWebView(model: model,
-                               onLoggedIn: onDone)
+            CookieLoginWebView(
+                model: model,
+                // 横画面は393pt幅のまま中身だけ少し
+                // 縮小して窮屈さを和らげる（縦は等倍）
+                compactHeight: verticalSizeClass == .compact,
+                onLoggedIn: onDone)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(LK("Cookieでログイン"))
                 .navigationBarTitleDisplayMode(.inline)
+                .safeAreaInset(edge: .bottom) {
+                    if let message = model.message {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundColor(YTColor.primaryText)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity)
+                            .background(YTColor.surface)
+                    }
+                }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(L("キャンセル")) { dismiss() }
@@ -6485,6 +6837,7 @@ private struct CookieLoginView: View {
                         Button(L("完了")) {
                             model.finish(onDone: onDone)
                         }
+                        .disabled(model.isChecking)
                     }
                 }
         }
@@ -6493,10 +6846,11 @@ private struct CookieLoginView: View {
 
 private struct CookieLoginWebView: UIViewRepresentable {
     var model: CookieLoginModel
+    var compactHeight: Bool
     var onLoggedIn: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLoggedIn: onLoggedIn)
+        Coordinator(model: model, onLoggedIn: onLoggedIn)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -6514,6 +6868,7 @@ private struct CookieLoginWebView: UIViewRepresentable {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
             + " AppleWebKit/605.1.15 (KHTML, like Gecko)"
             + " Version/17.4 Safari/605.1.15"
+        view.pageZoom = compactHeight ? 0.85 : 1
         model.webView = view
         if let url = URL(string:
             "https://www.youtube.com/signin"
@@ -6525,30 +6880,44 @@ private struct CookieLoginWebView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: WKWebView,
-                      context: Context) {}
+                      context: Context) {
+        let zoom: CGFloat = compactHeight ? 0.85 : 1
+        if view.pageZoom != zoom {
+            view.pageZoom = zoom
+        }
+    }
 
     final class Coordinator: NSObject,
         WKNavigationDelegate {
+        var model: CookieLoginModel
         var onLoggedIn: () -> Void
-        private var finished = false
+        // Cookie確認中か。didFinishが連続しても
+        // 非同期確認を多重に走らせない（同期的に立てる）
+        private var checking = false
+        private var movedToYouTube = false
 
-        init(onLoggedIn: @escaping () -> Void) {
+        init(model: CookieLoginModel,
+             onLoggedIn: @escaping () -> Void) {
+            self.model = model
             self.onLoggedIn = onLoggedIn
         }
 
-        private var movedToYouTube = false
-
         func webView(_ webView: WKWebView,
                      didFinish navigation: WKNavigation!) {
-            guard !finished else { return }
+            guard !model.isFinished, !checking else { return }
+            checking = true
             let host = webView.url?.host ?? ""
             webView.configuration.websiteDataStore
                 .httpCookieStore.getAllCookies { cookies in
+                    self.checking = false
+                    guard !self.model.isFinished else { return }
                     if host.contains("youtube.com") {
                         guard CookieAuth.save(from: cookies)
                         else { return }
-                        self.finished = true
-                        self.onLoggedIn()
+                        // 手動完了と競合しても1回だけ
+                        if self.model.claimFinish() {
+                            self.onLoggedIn()
+                        }
                     } else if !self.movedToYouTube,
                               cookies.contains(where: {
                                   $0.name == "SID"

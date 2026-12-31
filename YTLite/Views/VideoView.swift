@@ -321,7 +321,11 @@ struct VideoView: View {
     private func fullscreenChatPanel(
         width: CGFloat
     ) -> FullscreenLiveChatPanel? {
-        guard session.isFullscreen, fullscreenChatOpen,
+        // 解除アニメーション中（isFullscreenは着地までtrue）も
+        // 全高で残さない。遷移開始のonChangeで閉じるのが主で、
+        // これは取りこぼし時の保険
+        guard session.isFullscreen, !session.fullscreenExiting,
+              fullscreenChatOpen,
               let liveChatContinuation else { return nil }
         return FullscreenLiveChatPanel(
             initialContinuation: liveChatContinuation,
@@ -424,12 +428,39 @@ struct VideoView: View {
                     transition: session.transition))
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .modifier(PageTransitionBackgroundModifier(
+                transition: session.transition))
+            .overlay(alignment: .top) {
+                UnifiedPlayerView(
+                    fullscreenTransition: session.fullscreenTransition,
+                    geo: geo,
+                    showsFullscreenChatButton:
+                        !fullscreenChatOpen
+                        && !session.fullscreenExiting
+                        && liveChatContinuation != nil,
+                    onFullscreenChatTap: {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            fullscreenChatOpen = true
+                        }
+                    },
+                    // 横全画面のライブチャット欄も、吹き出しと
+                    // 同じく設定パネルと同じプレーヤー内層で描く
+                    fullscreenChatPanel: fullscreenChatPanel(
+                        width: min(340, geo.size.width * 0.42)))
+            }
+            // パネルはプレーヤーより前面に置く。横画面で
+            // キーボードを開くと小さいパネルが上へ伸びるが、
+            // プレーヤーが前面だと伸びた分（ハンドル・
+            // ヘッダー・一覧上部）が映像の裏に隠れてしまう。
+            // 通常時はパネル上端がプレーヤー下端で止まるため
+            // 映像には被らない。全画面中は上の条件で描かず、
+            // 全画面プレーヤーの操作も塞がない
             // コメント欄は公式同様、プレーヤーの下から出るパネル。
             // シートだとプレーヤーに被ってヘッダーが崩れることがあったため
             // 自前パネルにし、高さ変更は上のバーのドラッグだけに限定する。
             // 上端がプレーヤーの下端より上に行かないよう高さもそこで止める
             .overlay {
-                if showCommentsSheet {
+                if showCommentsSheet, !session.isFullscreen {
                     let defaultHeight = max(geo.size.height - playerHeight, 200)
                     CommentsSheetView(comments: comments,
                                       countText: current.commentCount.map {
@@ -472,7 +503,8 @@ struct VideoView: View {
             // ライブチャットもコメントと同じく、プレーヤーの下から
             // 出るパネルで開く（「ライブ」のスペースを押した時だけ）
             .overlay {
-                if showLiveChatSheet, let liveChatContinuation,
+                if showLiveChatSheet, !session.isFullscreen,
+                   let liveChatContinuation,
                    !liveChatIsReplay {
                     let panelHeight = max(geo.size.height - playerHeight, 200)
                     LiveChatView(
@@ -507,7 +539,7 @@ struct VideoView: View {
             // プレーヤーの下から出るパネルで開く（リプレイの
             // カードを押した時だけ。上のバーのプルで下げて閉じられる）
             .overlay {
-                if chatReplayShown, hasChatReplay,
+                if chatReplayShown, !session.isFullscreen, hasChatReplay,
                    let liveChatContinuation {
                     let panelHeight = max(geo.size.height - playerHeight, 200)
                     LiveChatView(
@@ -534,25 +566,6 @@ struct VideoView: View {
                     .transition(.move(edge: .bottom))
                 }
             }
-            .modifier(PageTransitionBackgroundModifier(
-                transition: session.transition))
-            .overlay(alignment: .top) {
-                UnifiedPlayerView(
-                    fullscreenTransition: session.fullscreenTransition,
-                    geo: geo,
-                    showsFullscreenChatButton:
-                        !fullscreenChatOpen
-                        && liveChatContinuation != nil,
-                    onFullscreenChatTap: {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            fullscreenChatOpen = true
-                        }
-                    },
-                    // 横全画面のライブチャット欄も、吹き出しと
-                    // 同じく設定パネルと同じプレーヤー内層で描く
-                    fullscreenChatPanel: fullscreenChatPanel(
-                        width: min(340, geo.size.width * 0.42)))
-            }
         }
         // 下端は画面いっぱいまで（タブバーを覆う）。上端はセーフエリア内。
         // キーボードも無視する。無視しないとGeometryReader自体が
@@ -563,9 +576,40 @@ struct VideoView: View {
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
         // 全画面を解除したら横全画面チャット欄も閉じる
-        // （再び横にしても開いたまま復活させない）
+        // （再び横にしても開いたまま復活させない）。
+        // 入る時も下部パネルを閉じる（counter側の取りこぼし保険）
         .onChange(of: session.isFullscreen) { _, fullscreen in
-            if !fullscreen { fullscreenChatOpen = false }
+            if fullscreen {
+                showCommentsSheet = false
+                showLiveChatSheet = false
+                chatReplayShown = false
+            } else {
+                fullscreenChatOpen = false
+            }
+        }
+        // 全画面遷移の開始時点で畳む。isFullscreenは入る時は
+        // 少し遅れてtrue、解除時は着地までtrueのままなので、
+        // それだけ見ると下部パネルと入力欄が全画面の裏に残り
+        // キーボードだけ前面に出たり、解除中も全画面チャット欄が
+        // 全高で残って着地で突然消えたりする。下書きは
+        // セッション側の保持箱に残るため、閉じても消えない。
+        // ライブチャットは下部パネルと全画面欄の2つが同時に
+        // 生きると下書きが分かれて上書き・消失・再送の元になるため、
+        // ここで下部側を必ず落として1つだけにする
+        .onChange(of: session.fullscreenTransitionCounter) { _, _ in
+            withAnimation(.easeInOut(duration: 0.25)) {
+                showCommentsSheet = false
+                showLiveChatSheet = false
+                chatReplayShown = false
+                if session.fullscreenExiting {
+                    fullscreenChatOpen = false
+                }
+            }
+            // 入力欄が裏／消えた先に残ったままキーボードだけ
+            // 前面に出ないよう、遷移開始で下ろす
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
         }
         .onAppear {
             // 別動画ならコメント状態・下書きを初期化する
@@ -744,6 +788,8 @@ struct VideoView: View {
             Settings.danmakuEnabled = on
             if on {
                 Task {
+                    guard session.currentVideo?.id == video.id,
+                          !session.isMusicTrack else { return }
                     await session.danmaku.load(
                         videoID: video.id,
                         timedToken: timedToken,
@@ -1569,6 +1615,17 @@ struct VideoView: View {
     }
 
     private func loadDetails(retry: Int) async {
+        // 取得中に別動画へ移ったら結果を捨てる。非構造化Task
+        // 経路（再試行・ライブ入口タップ等）はビューが消えても
+        // キャンセルされず、遅れて完了した古い動画の取得が
+        // 新動画の保持分（detailSnapshot）・関連・弾幕を
+        // 上書きしてしまうため、各awaitの後で照合する
+        func stillCurrent() -> Bool {
+            !Task.isCancelled
+                && session.currentVideo?.id == video.id
+                && !session.isMusicTrack
+        }
+        guard stillCurrent() else { return }
         // 同じ動画の詳細を10分以内に取得済みで保持分を
         // 復元できている場合は取得を省く（通信と差し替え削減）
         if retry == 0, detail != nil, !upNext.isEmpty,
@@ -1596,6 +1653,7 @@ struct VideoView: View {
         // 読むと同じ応答になるため、再試行だけ取り直す
         guard let page = try? await api.watch(
             videoID: video.id, forceRefresh: retry > 0) else {
+            guard stillCurrent() else { return }
             // 失敗時も読み込み中表示を残さない。
             // オフライン起因なら無言で空にせず表示を出す
             // （通常の失敗は従来通り無言）
@@ -1605,6 +1663,7 @@ struct VideoView: View {
             commentsLoading = false
             return
         }
+        guard stillCurrent() else { return }
         detailOfflineFailure = nil
         if let fetched = page.video {
             var merged = fetched
@@ -1679,6 +1738,7 @@ struct VideoView: View {
                 if let state = await api.subscriptionState(
                     channelID: subscribedChannelID),
                    state, !subscribeTouched,
+                   session.currentVideo?.id == video.id,
                    current.channelID == subscribedChannelID {
                     isSubscribed = true
                 }
@@ -1710,6 +1770,7 @@ struct VideoView: View {
         // 取り直す（最大3回）
         if current.isLive, liveChatContinuation == nil, retry < 3 {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard stillCurrent() else { return }
             await loadDetails(retry: retry + 1)
             return
         }
@@ -1720,8 +1781,13 @@ struct VideoView: View {
             commentPager.drag = 0
         }
         // コメント取得と弾幕取得は並行（直列だと弾幕開始が遅れる）
-        let danmakuTask: Task<Void, Never>? = session.danmakuOn
+        let danmakuTask: Task<Void, Never>? =
+            session.danmakuOn && stillCurrent()
             ? Task {
+                // 開始直前に別動画へ移っていたら古い動画の
+                // 弾幕で上書きしない
+                guard session.currentVideo?.id == video.id,
+                      !session.isMusicTrack else { return }
                 await session.danmaku.load(
                     videoID: video.id,
                     timedToken: timedToken,
@@ -1735,6 +1801,7 @@ struct VideoView: View {
         var commentsFetched = page.commentsContinuation == nil
         if let token = page.commentsContinuation,
            let fetched = try? await api.commentsPage(continuation: token) {
+            guard stillCurrent() else { return }
             commentsFetched = true
             comments = fetched.comments
             commentsNextToken = fetched.continuation
@@ -1744,6 +1811,8 @@ struct VideoView: View {
                 detail?.commentCount = count
             }
         }
+        // 保持分は新動画の分を上書きしないよう、保存直前にも照合
+        guard stillCurrent() else { return }
         commentsLoading = false
         // コメント取得に失敗した回も詳細・概要は保存する
         // （戻った時に下部が空にならないよう）。ただし
@@ -3281,6 +3350,34 @@ private struct DescriptionChipTextView:
     }
 }
 
+/// コメントいいねのローカル保持。行はスクロールや
+/// パネル開閉で再生成されるため、@Stateだけだと塗りと
+/// 件数が戻ってしまう。コメントIDごとに、操作時点の
+/// 件数（baseCount）と現在のいいね状態を覚え、表示件数は
+/// baseCount＋（いいね中なら1）で出す。再取得でサーバー
+/// 件数が自分の分を含んでいても二重に増えない
+@MainActor
+private final class CommentLikeStore {
+    static let shared = CommentLikeStore()
+    private var entries:
+        [String: (liked: Bool, baseCount: Int64)] = [:]
+
+    func entry(for id: String)
+        -> (liked: Bool, baseCount: Int64)? {
+        entries[id]
+    }
+
+    func setLiked(_ liked: Bool, id: String,
+                  baseCount: Int64) {
+        if entries[id] == nil, entries.count >= 2000 {
+            entries.removeAll()
+        }
+        entries[id] = (
+            liked: liked,
+            baseCount: entries[id]?.baseCount ?? baseCount)
+    }
+}
+
 /// コメント1件の行
 struct CommentRowView: View {
     let comment: CommentItem
@@ -3301,7 +3398,30 @@ struct CommentRowView: View {
     /// 閲覧のみ（Musicコメント用）。いいねは件数表示だけにし、
     /// 返信ボタンは出さない。返信一覧の閲覧・翻訳はそのまま
     var readOnly: Bool = false
-    @State private var liked = false
+    /// いいね状態は共有ストアが正で、行再生成でも残る。
+    /// この行で操作した分はoverrideで即時反映する
+    @State private var likedOverride: Bool? = nil
+    @State private var likeBusy = false
+    private var liked: Bool {
+        likedOverride
+            ?? CommentLikeStore.shared
+                .entry(for: comment.id)?.liked
+            ?? false
+    }
+    private var likeBaseCount: Int64 {
+        CommentLikeStore.shared.entry(for: comment.id)?.baseCount
+            ?? comment.likeCount
+            ?? Format.countValue(comment.likeCountText)
+    }
+    private var likeCountText: String {
+        if CommentLikeStore.shared.entry(for: comment.id) != nil {
+            return Format.compactCount(
+                max(0, likeBaseCount + (liked ? 1 : 0)))
+        }
+        return Format.normalizeCountText(comment.likeCountText)
+            ?? comment.likeCount.map { Format.compactCount($0) }
+            ?? "0"
+    }
     /// GIFをタップで閉じた状態（文字だけ表示）
     @State private var attachmentHidden = false
     @State private var editedText: String?
@@ -3377,6 +3497,30 @@ struct CommentRowView: View {
             Text(commentActionError ?? "")
         }
         }
+    }
+
+    private func toggleCommentLike() async {
+        guard !likeBusy else { return }
+        let baseCount = likeBaseCount
+        if liked {
+            // 再タップで取り消し、件数も戻す
+            likeBusy = true
+            if await api.unlikeComment(commentID: comment.id) {
+                CommentLikeStore.shared.setLiked(
+                    false, id: comment.id,
+                    baseCount: baseCount)
+                likedOverride = false
+            }
+            likeBusy = false
+            return
+        }
+        likeBusy = true
+        if await api.likeComment(commentID: comment.id) {
+            CommentLikeStore.shared.setLiked(
+                true, id: comment.id, baseCount: baseCount)
+            likedOverride = true
+        }
+        likeBusy = false
     }
 
     private func saveEdit() async {
@@ -3533,25 +3677,20 @@ struct CommentRowView: View {
                 if !preview {
                     HStack(spacing: 18) {
                         if readOnly {
-                            Label(Format.normalizeCountText(comment.likeCountText)
-                                      ?? comment.likeCount.map { Format.compactCount($0) }
-                                      ?? "0",
-                                  systemImage: "hand.thumbsup")
+                            Label(likeCountText,
+                                  systemImage: liked
+                                      ? "hand.thumbsup.fill"
+                                      : "hand.thumbsup")
                         } else {
                         Button {
-                            Task {
-                                if await api.likeComment(commentID: comment.id) {
-                                    liked = true
-                                }
-                            }
+                            Task { await toggleCommentLike() }
                         } label: {
-                            Label(Format.normalizeCountText(comment.likeCountText)
-                                      ?? comment.likeCount.map { Format.compactCount($0) }
-                                      ?? "0",
+                            Label(likeCountText,
                                   systemImage: liked
                                       ? "hand.thumbsup.fill" : "hand.thumbsup")
                         }
                         .buttonStyle(.plain)
+                        .disabled(likeBusy)
                         .accessibilityLabel(L("いいね"))
                         .accessibilityAddTraits(
                             liked ? .isSelected : [])
@@ -3990,6 +4129,43 @@ private final class LiveChatScrollTracker {
     }
 }
 
+/// 現在のキーボード高さの共有値。パネル側は通知でしか
+/// 高さを知れないため、キーボード表示中に別パネルを開くと
+/// フレームが変わらず通知が来ず、持ち上げ量0のまま入力欄が
+/// キーボードの裏に隠れていた。常時監視する共有値を持ち、
+/// パネル表示時にそこから初期化する。監視はパネルが
+/// 一度でも表示された時点から始まる（それより前に開いて
+/// いたキーボードの高さは公開APIでは取れない）
+final class KeyboardHeightStore: @unchecked Sendable {
+    static let shared = KeyboardHeightStore()
+    private let lock = NSLock()
+    private var storedHeight: CGFloat = 0
+    private var observer: NSObjectProtocol?
+
+    var height: CGFloat {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedHeight
+    }
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName:
+                UIResponder.keyboardWillChangeFrameNotification,
+            object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let frame = note.userInfo?[
+                    UIResponder.keyboardFrameEndUserInfoKey]
+                    as? CGRect else { return }
+            let height = max(
+                0, UIScreen.main.bounds.height - frame.minY)
+            self.lock.lock()
+            self.storedHeight = height
+            self.lock.unlock()
+        }
+    }
+}
+
 private struct CommentPanelFrameModifier: ViewModifier {
     @ObservedObject var layout: CommentPanelLayoutState
     let defaultHeight: CGFloat?
@@ -4051,7 +4227,12 @@ private struct CommentPanelFrameModifier: ViewModifier {
                     YTColor.background
                 }
             }
-            .offset(y: layout.offset)
+            // 高さと同じく、下ずれも現在の上限で丸める。
+            // 縦で大きく下げたまま横へ回ると、ずれが横の
+            // パネル高さを超えてパネル全体が画面下へ消え、
+            // ハンドルを掴めなくなるため
+            .offset(y: defaultHeight == nil ? layout.offset
+                    : min(max(layout.offset, 0), currentHeight))
     }
 }
 
@@ -4175,6 +4356,9 @@ struct CommentsSheetView: View {
     @State private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
+    /// 進行中ドラッグの開始位置。キャンセルでonEndedが
+    /// 来なかった場合に、次のドラッグと区別するため
+    @State private var dragStartLocation: CGPoint? = nil
     @State private var keyboardHeight: CGFloat = 0
     /// パネル下端から画面下端までの距離（キーボード無し・
     /// プル下げ無しの静止時に実測する）。入力欄の持ち上げ量から
@@ -4407,6 +4591,11 @@ struct CommentsSheetView: View {
             }
         }
         .onAppear {
+            // キーボード表示中に開かれた場合、フレーム不変で
+            // 通知が来ないため共有値から初期化する
+            // （埋め込み表示は入力欄が無い／枠側で扱うため0）
+            keyboardHeight = defaultHeight == nil
+                ? 0 : KeyboardHeightStore.shared.height
             if nextToken == nil, !retained.nextTokenExhausted {
                 nextToken = continuation
             }
@@ -4424,8 +4613,31 @@ struct CommentsSheetView: View {
         .onChange(of: draft) { _, value in
             externalDraft?.wrappedValue = value
         }
+        // 外部保持側で下書き・返信先が変わったら追従する
+        // （別パネルと同時に生きても下書きが分かれない）
+        .onChange(of: externalDraft?.wrappedValue) { _, value in
+            if let value, draft != value { draft = value }
+        }
         .onChange(of: replyTarget) { _, value in
             externalReplyTarget?.wrappedValue = value
+        }
+        .onChange(of: externalReplyTarget?.wrappedValue) {
+            _, value in
+            if replyTarget?.id != value?.id {
+                replyTarget = value
+            }
+        }
+        // 回転でパネル高さが変わった時、少し下げたまま
+        // 残ったずれ（戻るアニメーションやドラッグ終了が
+        // 回転で途切れた分）を戻す。ドラッグ中と、閉じる
+        // 途中の大きなずれは触らない
+        .onChange(of: defaultHeight) { _, _ in
+            guard dragStartHeight == nil,
+                  panelLayout.offset > 0,
+                  panelLayout.offset <= 60 else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                panelLayout.offset = 0
+            }
         }
         // ショート等、表示後にトークンが届く場合に追従する
         .onChange(of: continuation) { _, token in
@@ -4967,27 +5179,39 @@ struct CommentsSheetView: View {
             return
         }
         guard !loadingMore, !sorting,
-              let token = nextToken else { return }
+              nextToken != nil else { return }
         loadingMore = true
         loadMoreFailed = false
         touchRetained()
         let generation = sortGeneration
-        let fetched = try? await api.commentsPage(continuation: token)
-        // 並び替え／曲切替を挟んだら捨てる。loadingMoreは
-        // 並び替え完了時／リセット時に落とされる
-        guard generation == sortGeneration else { return }
-        if let fetched {
+        // 全件重複のページ（新規0件）を引いても、継続トークンが
+        // 進んでいるなら続きがある。新規が増えるまで最大5ページ
+        // 進める。同一トークンの繰り返し・トークン無し・
+        // 件数上限では止める（無限ループ防止）
+        var pages = 0
+        while let token = nextToken, pages < 5 {
+            pages += 1
+            let fetched = try? await api.commentsPage(
+                continuation: token)
+            // 並び替え／曲切替を挟んだら捨てる。loadingMoreは
+            // 並び替え完了時／リセット時に落とされる
+            guard generation == sortGeneration else { return }
+            guard let fetched else {
+                loadMoreFailed = true
+                break
+            }
             let known = Set(allComments.map(\.id))
-            let added = fetched.comments.filter { !known.contains($0.id) }
+            let added = fetched.comments.filter {
+                !known.contains($0.id)
+            }
             extraComments += added
             refreshDisplayedCache()
             // 無制限に溜めない（表示・メモリ負荷の上限）
-            nextToken = (fetched.continuation == token || added.isEmpty
+            nextToken = (fetched.continuation == token
                          || known.count + added.count >= 1000)
                 ? nil : fetched.continuation
             retained.nextTokenExhausted = nextToken == nil
-        } else {
-            loadMoreFailed = true
+            if !added.isEmpty { break }
         }
         loadingMore = false
         touchRetained()
@@ -5046,11 +5270,19 @@ struct CommentsSheetView: View {
         DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { value in
                 guard let defaultHeight else { return }
-                if dragStartHeight == nil {
+                // キャンセルされるとonEndedが来ず基準が残る。
+                // 開始位置が違うドラッグが来たら前回は
+                // キャンセルされたとみなし、基準を現在値へ
+                // 戻してから始める（古い基準のままだと
+                // 次回ドラッグでパネルが跳ぶ）
+                if dragStartHeight == nil
+                    || dragStartLocation != value.startLocation {
                     dragStartHeight = min(
                         panelLayout.height ?? defaultHeight,
                         maxHeight ?? defaultHeight)
-                    dragStartOffset = panelLayout.offset
+                    dragStartOffset = min(
+                        max(panelLayout.offset, 0), defaultHeight)
+                    dragStartLocation = value.startLocation
                 }
                 let base = dragStartHeight ?? defaultHeight
                 let upper = maxHeight ?? defaultHeight
@@ -5080,6 +5312,7 @@ struct CommentsSheetView: View {
                 guard defaultHeight != nil else { return }
                 dragStartHeight = nil
                 dragStartOffset = 0
+                dragStartLocation = nil
                 if panelLayout.offset > 60 {
                     // panelLayout.offsetはリセットしない。0に戻すとパネルが
                     // 一瞬元の位置へ跳ねてから閉じるモーションになる。
@@ -5457,6 +5690,8 @@ final class EmojiImageStore: ObservableObject {
     private var inFlight: Set<String> = []
     /// ショートカット表記（:_やーらし:等）→画像URL
     private var shortcutURLs: [String: URL] = [:]
+    /// 覚えた順（上限を超えたら古い対応から落とすため）
+    private var shortcutOrder: [String] = []
     /// 取得失敗したURLの再試行可能時刻と試行回数。
     /// ImageCache側の負キャッシュ（通信30秒・HTTP60秒等）
     /// が明ける頃に、ストア側で再試行する
@@ -5515,6 +5750,11 @@ final class EmojiImageStore: ObservableObject {
         -> PassthroughSubject<Void, Never> {
         if let existing = changeSubjects[key] {
             return existing
+        }
+        // 無制限に溜めない。落としたSubjectの購読者は
+        // 次の再描画で作り直される（稀な全消し）
+        if changeSubjects.count > 2048 {
+            changeSubjects.removeAll()
         }
         let created = PassthroughSubject<Void, Never>()
         changeSubjects[key] = created
@@ -5641,8 +5881,19 @@ final class EmojiImageStore: ObservableObject {
                segment.text.count > 2,
                shortcutURLs[segment.text] == nil {
                 shortcutURLs[segment.text] = url
+                shortcutOrder.append(segment.text)
                 learned.append(segment.text)
             }
+        }
+        // 無制限に溜めない。古い対応から落とす（落とした分は
+        // 次にその行が出た時に覚え直す。splitKnownShortcutsは
+        // 全件走査のため、上限は性能面でも効く）
+        if shortcutOrder.count > 512 {
+            let drop = shortcutOrder.count - 384
+            for shortcut in shortcutOrder.prefix(drop) {
+                shortcutURLs[shortcut] = nil
+            }
+            shortcutOrder.removeFirst(drop)
         }
         if !learned.isEmpty {
             // そのショートカット表記を持つ行だけ反映する
@@ -5703,6 +5954,12 @@ final class EmojiImageStore: ObservableObject {
     /// 新しい行のrequestが来た時に再開できるよう
     /// retryAfterだけ残す
     private func scheduleRetry(_ url: URL, key: String) {
+        // 失敗記録も無制限に溜めない（消えてもImageCache側の
+        // 負キャッシュが再取得の間隔を守る）
+        if attempts.count > 512 || retryAfter.count > 512 {
+            attempts.removeAll()
+            retryAfter.removeAll()
+        }
         let count = (attempts[key] ?? 0) + 1
         attempts[key] = count
         let delays: [TimeInterval] = [35, 130]
@@ -6111,6 +6368,9 @@ struct LiveChatView: View {
     @State private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
+    /// 進行中ドラッグの開始位置。キャンセルでonEndedが
+    /// 来なかった場合に、次のドラッグと区別するため
+    @State private var dragStartLocation: CGPoint? = nil
     /// キーボード高さ（コメントパネルと同じ実測方式。
     /// 横全画面では画面の約半分を占めるため、入力欄を
     /// 持ち上げないとキーボードに完全に隠れる）
@@ -6417,6 +6677,9 @@ struct LiveChatView: View {
                             }
                     }
                 }
+                // 一覧スクロールでキーボードを閉じる
+                // （コメント一覧と同じ。下書きは保持される）
+                .scrollDismissesKeyboard(.immediately)
                 .onChange(of: jumpToMessageID) { _, target in
                     guard let target else { return }
                     withAnimation {
@@ -6577,6 +6840,9 @@ struct LiveChatView: View {
             chatInputBar
         }
         .onAppear {
+            // キーボード表示中に開かれた場合の初期化
+            // （コメントパネルと同じ理由）
+            keyboardHeight = KeyboardHeightStore.shared.height
             withAnimation(.easeOut(duration: 0.35).delay(0.1)) {
                 pinnedAppeared = true
             }
@@ -6589,6 +6855,21 @@ struct LiveChatView: View {
         }
         .onChange(of: draft) { _, value in
             externalDraft?.wrappedValue = value
+        }
+        // 外部保持側（下部パネル／全画面欄）で下書きが
+        // 変わったら追従する。両方が同時に生きても
+        // 下書きが分かれて上書き・消失・再送にならない
+        .onChange(of: externalDraft?.wrappedValue) { _, value in
+            if let value, draft != value { draft = value }
+        }
+        // 回転で残った小さい下ずれを戻す（コメントと同じ）
+        .onChange(of: defaultHeight) { _, _ in
+            guard dragStartHeight == nil,
+                  panelLayout.offset > 0,
+                  panelLayout.offset <= 60 else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                panelLayout.offset = 0
+            }
         }
         // 固定コメントはパネルを開いた後に届くことがあり、
         // メッセージ更新自体はアニメーション無しのため、
@@ -6792,11 +7073,19 @@ struct LiveChatView: View {
         DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { value in
                 guard let defaultHeight else { return }
-                if dragStartHeight == nil {
+                // キャンセルされるとonEndedが来ず基準が残る。
+                // 開始位置が違うドラッグが来たら前回は
+                // キャンセルされたとみなし、基準を現在値へ
+                // 戻してから始める（古い基準のままだと
+                // 次回ドラッグでパネルが跳ぶ）
+                if dragStartHeight == nil
+                    || dragStartLocation != value.startLocation {
                     dragStartHeight = min(
                         panelLayout.height ?? defaultHeight,
                         maxHeight ?? defaultHeight)
-                    dragStartOffset = panelLayout.offset
+                    dragStartOffset = min(
+                        max(panelLayout.offset, 0), defaultHeight)
+                    dragStartLocation = value.startLocation
                 }
                 let base = dragStartHeight ?? defaultHeight
                 let upper = maxHeight ?? defaultHeight
@@ -6819,6 +7108,7 @@ struct LiveChatView: View {
                 guard defaultHeight != nil else { return }
                 dragStartHeight = nil
                 dragStartOffset = 0
+                dragStartLocation = nil
                 if panelLayout.offset > 60 {
                     // offsetはリセットしない（コメント欄と同じ。
                     // 戻すと一瞬元の位置へ跳ねてから閉じる）。

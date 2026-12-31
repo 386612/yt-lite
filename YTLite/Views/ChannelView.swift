@@ -204,6 +204,21 @@ struct ChannelView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
+            // 説明文（実物は横1行・縦2行）の分も確保し、
+            // 取得完了時にヘッダーが伸びないようにする
+            VStack(alignment: .leading, spacing: 4) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(YTColor.placeholder)
+                    .frame(height: 14)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                if !isLandscape {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(YTColor.placeholder)
+                        .frame(width: 180, height: 14)
+                }
+            }
+            .padding(.horizontal, 12)
             RoundedRectangle(cornerRadius: 20)
                 .fill(YTColor.placeholder)
                 .frame(height: 38)

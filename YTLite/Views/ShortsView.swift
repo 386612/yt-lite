@@ -1064,6 +1064,11 @@ private struct ShortPageView: View {
             .accessibilityLabel(
                 audioInfo?.title ?? L("オリジナル音源"))
         }
+        // 横画面はページ高さが約308ptしかなく、Dynamic Type
+        // 拡大でラベルが伸びるとレール上部が切れるため上限を付ける
+        .dynamicTypeSize(...(isLandscape
+                             ? DynamicTypeSize.xxxLarge
+                             : DynamicTypeSize.accessibility5))
     }
 
 

@@ -282,6 +282,21 @@ private func ytGlass(transparency: String,
 }
 #endif
 
+/// デザイン設定がLiquid Glassでも、実際にシステムガラスが
+/// 出るのはiOS 26以降（かつXcode 26 SDKでビルドした場合）
+/// だけ。iOS 18〜25でLiquid Glass ONのままシート背景を
+/// システム任せにすると、従来の半透明素材のままになり
+/// 既存デザインの不透明背景に戻らないため、シート背景の
+/// 判定は必ずこの有効判定を通す。他ファイルでシート中身の
+/// 背景を切り替える場合も、ytLiquidGlass単体ではなく
+/// この判定（またはytSheetInnerBackground）を使うこと
+func ytEffectiveLiquidGlass(_ liquidGlass: Bool) -> Bool {
+    #if compiler(>=6.2)
+    if liquidGlass, #available(iOS 26.0, *) { return true }
+    #endif
+    return false
+}
+
 /// ホーム／Music上部バー用のすりガラス背景。既存デザインの
 /// タブバー（RootViewのclassicTabBar、通常表示時）と
 /// 同じ素材・同じ被せ濃さにする。clearガラス＋薄い
@@ -370,14 +385,34 @@ extension View {
     }
 
     /// シート背景。iOS 26ではシステムがシート自体をガラス化する
-    /// ため、既存デザインでは不透明背景を敷いて戻す。
-    /// Liquid Glass時はシステム任せ（従来通り）。
+    /// ため、既存デザイン（およびiOS 26未満）では不透明背景を
+    /// 敷いて戻す。有効なLiquid Glass時は透明にしてシステムの
+    /// ガラスをそのまま見せる。横画面で中身393ptの両脇を
+    /// タップしたら閉じる判定もここで付ける（中身側の
+    /// ytSheetContentWidthはシート以外のオーバーレイにも
+    /// 使われるため、dismiss判定はシート専用のこちらに置く）
     func ytSheetBackground() -> some View {
         modifier(YTSheetBackgroundModifier())
     }
 
+    /// シートの中身自体の背景（List／Form／VStack等に敷く分）。
+    /// 有効なLiquid Glass時は透明にしてシート全面のシステム
+    /// ガラスに統一し、既存デザイン／iOS 26未満では従来通り
+    /// 不透明にする。シート中身に直接
+    /// .background(YTColor.background)を敷くと、横画面で
+    /// 中央393ptだけ不透明・両脇ガラスの継ぎ目になるため、
+    /// シート中身の背景はこれを使うこと。分岐は背景色の
+    /// 値だけに寄せ、中身のidentityは変えない
+    func ytSheetInnerBackground() -> some View {
+        modifier(YTSheetInnerBackgroundModifier())
+    }
+
     /// シートの中身の幅。横画面でも縦画面（393pt）と同じ幅で
-    /// 中央に寄せる。シート自体の背景は全面のまま
+    /// 中央に寄せる。シート自体の背景は全面のまま。
+    /// なお中身の内側で敷かれた不透明背景はこの枠の内側
+    /// （393pt）で止まるため、継ぎ目を消すには中身側の背景を
+    /// ytSheetInnerBackgroundにする必要がある（外側の
+    /// モディファイアからは内側の背景色を消せない）
     func ytSheetContentWidth() -> some View {
         frame(maxWidth: 393)
             .frame(maxWidth: .infinity)
@@ -564,16 +599,71 @@ private struct YTGlassCircleOnlyModifier: ViewModifier {
     }
 }
 
-private struct YTSheetBackgroundModifier: ViewModifier {
+private struct YTSheetInnerBackgroundModifier: ViewModifier {
     @Environment(\.ytLiquidGlass) private var liquidGlass
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if liquidGlass {
-            content
-        } else {
-            content.presentationBackground(YTColor.background)
-        }
+        // if分岐で中身を包み替えるとデザイン切替時に
+        // 中身のidentityが変わり、スクロール位置や@Stateが
+        // 初期化されるため、モディファイアは常時付け
+        // 背景色の値だけを切り替える
+        content.background(
+            ytEffectiveLiquidGlass(liquidGlass)
+                ? Color.clear : YTColor.background)
+    }
+}
+
+private struct YTSheetBackgroundModifier: ViewModifier {
+    @Environment(\.ytLiquidGlass) private var liquidGlass
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    func body(content: Content) -> some View {
+        // YTSheetInnerBackgroundModifierと同じ理由で、
+        // if分岐ではなくpresentationBackgroundの値だけを
+        // 切り替える（設定シート内でデザインを切り替えた
+        // 瞬間にシート中身が作り直されて初期化されるのを防ぐ）。
+        // 有効なLiquid Glass時（iOS 26以降）の透明は
+        // システムのガラス背景をそのまま見せるための値で、
+        // iOS 26未満では有効判定がfalseになり既存デザインと
+        // 同じ不透明背景になる
+        content
+            .presentationBackground(
+                ytEffectiveLiquidGlass(liquidGlass)
+                    ? Color.clear : YTColor.background)
+            // 横画面では中身が中央393ptに寄り、両脇は
+            // 背景だけの死に領域になるため、両脇タップで
+            // 閉じられるようにする。判定は393ptの外側だけに
+            // 置き、中身の操作には被せない。縦画面では
+            // （幅430pt等の機種でも）従来の挙動を変えないよう
+            // 横画面（verticalSizeClassがcompact）の時だけ効かせ、
+            // それ以外は両脇の幅が0になり何もしない。
+            // シート中身の内側でytSheetBackgroundが付いている
+            // 場合は枠自体が393ptのため両脇は生まれず、
+            // 呼び出し側で付けた分だけが効く
+            .overlay {
+                GeometryReader { geometry in
+                    let sideWidth = verticalSizeClass == .compact
+                        ? max(0, (geometry.size.width - 393) / 2)
+                        : 0
+                    HStack(spacing: 0) {
+                        sideTapArea(width: sideWidth)
+                        Spacer(minLength: 0)
+                            .frame(width: min(
+                                geometry.size.width, 393))
+                        sideTapArea(width: sideWidth)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+    }
+
+    private func sideTapArea(width: CGFloat) -> some View {
+        Color.clear
+            .frame(width: width)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { dismiss() }
     }
 }
 

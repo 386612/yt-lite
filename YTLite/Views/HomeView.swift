@@ -8,6 +8,8 @@ struct HomeView: View {
     @EnvironmentObject private var session: PlaybackSession
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
+    @Environment(\.verticalSizeClass)
+    private var verticalSizeClass
     @State private var videos: [VideoItem] = FeedCache.load("home")
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -101,6 +103,15 @@ struct HomeView: View {
             // 同じ）ため、タブ移動では閉じない
             .onChange(of: scrollTopSignal) { _, _ in
                 if showSearch { showSearch = false }
+            }
+            .onChange(of: verticalSizeClass) { _, sizeClass in
+                if sizeClass != .compact, chromeHidden {
+                    chromeHidden = false
+                    NotificationCenter.default.post(
+                        name: .ytChromeHiddenChanged,
+                        object: nil,
+                        userInfo: ["hidden": false])
+                }
             }
             .task {
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
@@ -230,9 +241,13 @@ struct HomeView: View {
             } action: { _, y in
                 let delta = y - lastScrollY
                 lastScrollY = y
-                let hidden = y > 120 && delta > 2
-                    ? true : (delta < -2 || y <= 120
-                              ? false : chromeHidden)
+                // 縦画面はヘッダーを固定し、隠すのは
+                // 高さの少ない横画面だけ
+                let hidden = verticalSizeClass != .compact
+                    ? false
+                    : (y > 120 && delta > 2
+                       ? true : (delta < -2 || y <= 120
+                                 ? false : chromeHidden))
                 if hidden != chromeHidden {
                     chromeHidden = hidden
                     NotificationCenter.default.post(

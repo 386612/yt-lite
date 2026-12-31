@@ -45,13 +45,57 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 表示し、タップでMusicへ切り替わって再生画面が開く
     @Published var isMusicTrack = false {
         didSet {
-            // Musicは音声のみでPiP対象外。動画側の
-            // コントローラを残すとシステムが勝手に
-            // PiPを始める余地になるため破棄する
             if isMusicTrack {
+                // Musicは音声のみでPiP対象外。動画側の
+                // コントローラを残すとシステムが勝手に
+                // PiPを始める余地になるため破棄する
                 destroyPiPControllers()
                 // 同じIDの曲でも埋め込みは引き継がない
                 embedVideoID = nil
+                // Music開始はopen()/close()を通らないため、
+                // ここでセッション後始末を揃える。手動横全画面中に
+                // ウィジェット／ショートカットでMusicを始めると
+                // isFullscreenと横向きマスクが残り、ミニ消去
+                // フェード中だと残ったcloseTaskが新曲を消していた
+                let wasFullscreen = isFullscreen || fullscreenExiting
+                cancelCloseTask()
+                // 曲送りのたびに同値代入で再評価通知を出さない
+                if miniClosing { miniClosing = false }
+                minimizeTask?.cancel()
+                minimizeTask = nil
+                if isMinimizing { isMinimizing = false }
+                if miniRevealed { miniRevealed = false }
+                if miniLayerWarmed { miniLayerWarmed = false }
+                if !oldValue || wasFullscreen
+                    || transition.isExpandingFromMini
+                    || transition.lowerContentDeferred
+                    || transition.dragActive
+                    || transition.isFadeTransition {
+                    cancelExpandDeferral()
+                }
+                resetFullscreenState()
+                if wasFullscreen, miniBaseOffset != .zero {
+                    miniBaseOffset = .zero
+                }
+                if presentedVideo != nil {
+                    presentedVideo = nil
+                }
+                if pageDragProgress != 0 { pageDragProgress = 0 }
+                if openProgress != 1 { openProgress = 1 }
+                if openSourceFrame != nil { openSourceFrame = nil }
+                // Music以前の動画履歴・関連を持ち込まない
+                // （「前へ」でMusic以前の動画へ戻れないように）
+                if !oldValue {
+                    videoHistory = []
+                    videoHistoryIndex = -1
+                    upNext = []
+                }
+            } else if oldValue {
+                // Music終了（キュー削除で閉じた場合等）も履歴を
+                // 残さない。次に開く動画から履歴を始める
+                videoHistory = []
+                videoHistoryIndex = -1
+                upNext = []
             }
         }
     }
@@ -175,6 +219,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     @Published private(set) var miniClosing = false
     private var minimizeTask: Task<Void, Never>? = nil
     private var closeTask: Task<Void, Never>? = nil
+    /// closeTaskの世代。キャンセルが間に合わなくても、
+    /// 古いタスクが新しい再生を消さないための照合用
+    private var closeGeneration = 0
     /// 縦ドラッグの実体はセッション側に持つ。ジェスチャー層の
     /// ビュー同一性が変わると@State/@GestureState側の終了補完が
     /// 届かず、進行度が中間のまま半透明で固まることがあったため。
@@ -190,6 +237,9 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ミニからの拡大で遅らせた復帰（下部コンテンツ・描画倍率・
     /// 弾幕）を段階的に戻すタスク。最小化や別の動画を開いたら止める
     private var expandTask: Task<Void, Never>? = nil
+    /// 拡大遷移の世代。古い確定タイマーが新しい遷移や
+    /// ドラッグ中の進行度を上書きしないための照合用
+    private var expandGeneration = 0
     /// サムネイル起点の拡大遷移の進行度（実体はtransition側）
     var openProgress: CGFloat {
         get { transition.openProgress }
@@ -433,7 +483,10 @@ final class PlaybackSession: NSObject, ObservableObject,
             if self.isMusicTrack {
                 self.musicNextHandler?()
             } else {
-                self.goNextVideo()
+                self.goNextVideo(presentsPage:
+                    self.presentedVideo != nil
+                        && UIApplication.shared.applicationState
+                            == .active)
             }
         }
         center.onPrevious = { [weak self] in
@@ -441,7 +494,10 @@ final class PlaybackSession: NSObject, ObservableObject,
             if self.isMusicTrack {
                 self.musicPreviousHandler?()
             } else if self.canGoPreviousVideo {
-                self.goPreviousVideo()
+                self.goPreviousVideo(presentsPage:
+                    self.presentedVideo != nil
+                        && UIApplication.shared.applicationState
+                            == .active)
             } else {
                 // 前の動画が無ければ頭出し
                 self.player.seek(to: 0)
@@ -528,6 +584,7 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// ミニからの拡大で遅らせた復帰を取り消して通常状態へ戻す
     private func cancelExpandDeferral() {
+        expandGeneration += 1
         expandTask?.cancel()
         expandTask = nil
         transition.isExpandingFromMini = false
@@ -650,24 +707,145 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 以前は開く時もミニプレーヤー起点の遷移が流用され、
     /// 右下から画面が現れていた。
     /// 前の動画へ戻る（セッション内履歴）
-    func goPreviousVideo() {
+    func goPreviousVideo(presentsPage: Bool = true) {
         guard canGoPreviousVideo else { return }
         videoHistoryIndex -= 1
-        open(videoHistory[videoHistoryIndex],
-             recordsHistory: false)
+        let video = videoHistory[videoHistoryIndex]
+        if presentsPage {
+            open(video, recordsHistory: false)
+        } else {
+            switchVideoWithoutPresenting(video,
+                                         recordsHistory: false)
+        }
     }
 
     /// 次の動画へ進む。前へで戻った先では元の動画へ進み、
     /// 進み先が無ければ関連一覧の先頭へ（公式方式）
-    func goNextVideo() {
+    func goNextVideo(presentsPage: Bool = true) {
         if videoHistoryIndex + 1 < videoHistory.count {
             videoHistoryIndex += 1
-            open(videoHistory[videoHistoryIndex],
-                 recordsHistory: false)
+            let video = videoHistory[videoHistoryIndex]
+            if presentsPage {
+                open(video, recordsHistory: false)
+            } else {
+                switchVideoWithoutPresenting(video,
+                                             recordsHistory: false)
+            }
         } else if let next = upNext.first(
             where: { $0.id != currentVideo?.id }) {
-            open(next)
+            if presentsPage {
+                open(next)
+            } else {
+                switchVideoWithoutPresenting(next)
+            }
         }
+    }
+
+    /// 動画ページを開かずに再生対象だけ切り替える。
+    /// ミニ表示中／バックグラウンド中のリモート操作用で、
+    /// presentedVideoは変えない（既にページが開いている
+    /// 場合だけ中身を新しい動画へ合わせる）
+    private func switchVideoWithoutPresenting(
+        _ video: VideoItem, recordsHistory: Bool = true) {
+        cancelCloseTask()
+        let wasMiniClosing = miniClosing
+        miniClosing = false
+        player.sponsorBlockEnabled = true
+        let wasMusicTrack = isMusicTrack
+        isMusicTrack = false
+        if recordsHistory,
+           currentVideo?.id != video.id || wasMusicTrack {
+            if videoHistory.isEmpty, let current = currentVideo,
+               !wasMusicTrack, current.id != video.id {
+                videoHistory = [current]
+                videoHistoryIndex = 0
+            }
+            recordVideoHistory(video)
+        }
+        LocalWatchHistory.record(video)
+        if currentVideo?.id != video.id {
+            currentVideo = video
+            upNext = []
+            player.load(videoID: video.id)
+        } else if player.currentVideoID == nil || wasMusicTrack
+                    || player.currentAudioOnly {
+            player.load(videoID: video.id)
+        } else if wasMiniClosing {
+            if player.errorMessage != nil {
+                player.load(videoID: video.id)
+            } else {
+                player.play()
+            }
+        }
+        minimizeTask?.cancel()
+        isMinimizing = false
+        miniRevealed = false
+        miniLayerWarmed = false
+        cancelExpandDeferral()
+        if presentedVideo != nil {
+            // ページ自体は開いたまま中身だけ合わせる。
+            // 自前スタックはopen()と同じく閉じる
+            openCounter += 1
+            pageDragProgress = 0
+            openProgress = 1
+            openSourceFrame = nil
+            presentedVideo = video
+        }
+    }
+
+    /// 拡大遷移の確定タイマー。ドラッグ中は進行度を
+    /// 上書きせず、ドラッグが終わるまで先送りする
+    private func scheduleExpandProgressSettle(
+        generation: Int, videoID: String, delay: Double) {
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + delay) { [weak self] in
+            guard let self,
+                  self.presentedVideo?.id == videoID,
+                  !self.isMinimizing,
+                  self.expandGeneration == generation else { return }
+            if self.transition.dragActive
+                || self.verticalDragActive {
+                self.scheduleExpandProgressSettle(
+                    generation: generation, videoID: videoID,
+                    delay: 0.4)
+                return
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                self.pageDragProgress = 0
+                self.openProgress = 1
+            }
+        }
+    }
+
+    /// closeTaskを取り消し、世代を進めて古いタスクの
+    /// 後始末が新しい再生へ効かないようにする
+    private func cancelCloseTask() {
+        closeGeneration += 1
+        closeTask?.cancel()
+        closeTask = nil
+    }
+
+    /// 全画面状態と向きマスクを通常状態へ戻す。
+    /// close()・minimize()・Music開始で共通に使う
+    private func resetFullscreenState() {
+        guard isFullscreen || fullscreenExiting else { return }
+        fullscreenExitTask?.cancel()
+        fullscreenExitTask = nil
+        fullscreenExiting = false
+        isFullscreen = false
+        fullscreenIsAuto = false
+        suppressAutoFullscreen = false
+        manualFullscreenSawLandscape = false
+        fullscreenProgress = 0
+        fullscreenDragOffset = 0
+        upNextReveal = 0
+        fullscreenStartPull = 0
+        fullscreenEntering = false
+        // 設定パネル・その他の動画欄等のオーバーレイも閉じる
+        fullscreenTransitionCounter += 1
+        OrientationController.setMask([.portrait, .landscape])
     }
 
     /// 履歴へ積む。進み先がある状態で別の動画を開いたら
@@ -702,7 +880,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         if fromMini || presentedVideo != nil {
             _ = ThumbnailFrameStore.shared.consume(for: video.id)
         }
-        closeTask?.cancel()
+        cancelCloseTask()
         // 消去フェード中に開き直した場合、close()側で
         // 一時停止したままになるため、同じ動画なら再生へ戻す
         let wasMiniClosing = miniClosing
@@ -748,6 +926,7 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniRevealed = false
         miniLayerWarmed = false
         cancelExpandDeferral()
+        let expandGenerationAtOpen = expandGeneration
         if fromMini, !wasPresented,
            !Settings.miniTransitionAnimationEnabled {
             // 遷移アニメーションOFF：位置・大きさは補間せず、
@@ -771,7 +950,11 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.presentedVideo?.id == video.id,
-                      !self.isMinimizing else { return }
+                      !self.isMinimizing,
+                      self.expandGeneration
+                        == expandGenerationAtOpen,
+                      !self.transition.dragActive,
+                      !self.verticalDragActive else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
                     self.pageDragProgress = 0
                 }
@@ -781,6 +964,8 @@ final class PlaybackSession: NSObject, ObservableObject,
                 guard let self, !Task.isCancelled,
                       self.presentedVideo?.id == video.id,
                       !self.isMinimizing,
+                      self.expandGeneration
+                        == expandGenerationAtOpen,
                       self.pageDragProgress == 0 else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
@@ -808,7 +993,11 @@ final class PlaybackSession: NSObject, ObservableObject,
                 presentedVideo = video
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.presentedVideo?.id == video.id else { return }
+                guard let self, self.presentedVideo?.id == video.id,
+                      self.expandGeneration
+                        == expandGenerationAtOpen,
+                      !self.transition.dragActive,
+                      !self.verticalDragActive else { return }
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
                     self.pageDragProgress = 0
                 }
@@ -822,14 +1011,18 @@ final class PlaybackSession: NSObject, ObservableObject,
                 try? await Task.sleep(nanoseconds: 550_000_000)
                 guard let self, !Task.isCancelled,
                       self.presentedVideo?.id == video.id,
-                      !self.isMinimizing else { return }
+                      !self.isMinimizing,
+                      self.expandGeneration
+                        == expandGenerationAtOpen else { return }
                 withAnimation(.easeOut(duration: 0.25)) {
                     self.transition.lowerContentDeferred = false
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled,
                       self.presentedVideo?.id == video.id,
-                      !self.isMinimizing else { return }
+                      !self.isMinimizing,
+                      self.expandGeneration
+                        == expandGenerationAtOpen else { return }
                 withAnimation(.easeOut(duration: 0.2)) {
                     self.transition.isExpandingFromMini = false
                 }
@@ -837,18 +1030,9 @@ final class PlaybackSession: NSObject, ObservableObject,
             // 拡大アニメーションが途中で止まると下部一覧だけ
             // 透明のまま残るため、完了後に進行度を確定させる
             for delay in [0.8, 1.4] {
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now() + delay) { [weak self] in
-                    guard let self,
-                          self.presentedVideo?.id == video.id,
-                          !self.isMinimizing else { return }
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        self.pageDragProgress = 0
-                        self.openProgress = 1
-                    }
-                }
+                scheduleExpandProgressSettle(
+                    generation: expandGenerationAtOpen,
+                    videoID: video.id, delay: delay)
             }
         } else if !fromMini, !wasPresented,
            let frame = ThumbnailFrameStore.shared.consume(for: video.id),
@@ -859,25 +1043,20 @@ final class PlaybackSession: NSObject, ObservableObject,
             openProgress = 0
             presentedVideo = video
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.presentedVideo?.id == video.id else { return }
+                guard let self, self.presentedVideo?.id == video.id,
+                      self.expandGeneration
+                        == expandGenerationAtOpen,
+                      !self.transition.dragActive,
+                      !self.verticalDragActive else { return }
                 withAnimation(.spring(response: 0.5, dampingFraction: 0.88)) {
                     self.openProgress = 1
                 }
             }
             // サムネイル拡大が途中で止まると下部一覧が
             // 出ないまま残るため、完了後に確定させる
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + 0.8) { [weak self] in
-                guard let self,
-                      self.presentedVideo?.id == video.id,
-                      !self.isMinimizing else { return }
-                if self.openProgress != 1 {
-                    self.openProgress = 1
-                }
-                if self.pageDragProgress != 0 {
-                    self.pageDragProgress = 0
-                }
-            }
+            scheduleExpandProgressSettle(
+                generation: expandGenerationAtOpen,
+                videoID: video.id, delay: 0.8)
         } else {
             pageDragProgress = 0
             openSourceFrame = nil
@@ -890,7 +1069,7 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// ダウンロード済みファイルを開く
     func openLocal(video: VideoItem, fileURL: URL) {
-        closeTask?.cancel()
+        cancelCloseTask()
         miniClosing = false
         openCounter += 1
         minimizeTask?.cancel()
@@ -933,13 +1112,16 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// ドラッグ最小化でも着地位置が跳ばないようにする。
     func minimize(initialVelocity: Double = 2.5) {
         guard presentedVideo != nil, !isMinimizing else { return }
+        // 横全画面（公式埋め込みの縮小ボタン等）から最小化しても
+        // 横向き固定のままミニにならないよう、close()と揃えて戻す
+        resetFullscreenState()
         if !Settings.miniTransitionAnimationEnabled {
             // 遷移アニメーションOFF：着地までの位置・大きさの
             // 補間はせず、Musicプレーヤーの進捗と同じく
             // 進行度で不透明度だけを変えるフェードで最小化する。
             // miniRevealedを立てて下敷きサムネイルで映像
             // レイヤーの初回フレーム待ちを繋ぐ
-            closeTask?.cancel()
+            cancelCloseTask()
             miniClosing = false
             cancelExpandDeferral()
             minimizeTask?.cancel()
@@ -970,7 +1152,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             }
             return
         }
-        closeTask?.cancel()
+        cancelCloseTask()
         miniClosing = false
         cancelExpandDeferral()
         isMinimizing = true
@@ -1028,20 +1210,7 @@ final class PlaybackSession: NSObject, ObservableObject,
 
     /// ミニプレーヤーを閉じて再生終了
     func close() {
-        if isFullscreen {
-            fullscreenExitTask?.cancel()
-            fullscreenExiting = false
-            isFullscreen = false
-            fullscreenIsAuto = false
-            suppressAutoFullscreen = false
-            manualFullscreenSawLandscape = false
-            fullscreenProgress = 0
-            fullscreenDragOffset = 0
-            upNextReveal = 0
-            fullscreenStartPull = 0
-            fullscreenEntering = false
-            OrientationController.setMask([.portrait, .landscape])
-        }
+        resetFullscreenState()
         minimizeTask?.cancel()
         isMinimizing = false
         miniRevealed = false
@@ -1060,10 +1229,12 @@ final class PlaybackSession: NSObject, ObservableObject,
             withAnimation(.easeOut(duration: 0.25)) {
                 miniClosing = true
             }
-            closeTask?.cancel()
+            cancelCloseTask()
+            let generation = closeGeneration
             closeTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 260_000_000)
                 guard let self, !Task.isCancelled,
+                      self.closeGeneration == generation,
                       self.miniClosing else { return }
                 self.finishClose()
             }
@@ -1075,7 +1246,7 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 消去フェード完了後の後始末（位置リセットは消えた後に行い、
     /// フェード中にミニプレーヤーが定位置へ跳ばないようにする）
     private func finishClose() {
-        closeTask?.cancel()
+        cancelCloseTask()
         cancelExpandDeferral()
         presentedVideo = nil
         currentVideo = nil
@@ -1296,7 +1467,10 @@ final class PlaybackSession: NSObject, ObservableObject,
     /// 縦に戻したら解除。ミニプレーヤーや他タブでは何もしない
     private func handleInterfaceOrientationChange() {
         if interfaceIsLandscape {
-            guard presentedVideo != nil, !isFullscreen,
+            // 全画面解除の回転中に横へ回し直した場合も再入する
+            // （enterFullscreenは解除中再入に対応済み）
+            guard presentedVideo != nil,
+                  !isFullscreen || fullscreenExiting,
                   !suppressAutoFullscreen else { return }
             enterFullscreen(auto: true)
         } else if isFullscreen, fullscreenIsAuto {
@@ -1312,6 +1486,13 @@ final class PlaybackSession: NSObject, ObservableObject,
         if orientation.isLandscape {
             if isFullscreen, !fullscreenIsAuto {
                 manualFullscreenSawLandscape = true
+            }
+            // 解除中に端末を横へ回し直したが、インターフェースが
+            // まだ横向きのままで回転イベントが来ない場合も再入する
+            // （手動解除の抑止中は入らない）
+            if fullscreenExiting, !suppressAutoFullscreen,
+               presentedVideo != nil {
+                enterFullscreen(auto: true)
             }
             return
         }
@@ -1499,8 +1680,22 @@ final class PlaybackSession: NSObject, ObservableObject,
               !pipController.isPictureInPictureActive,
               player.currentVideoID != nil else { return }
         restorePresentedOnPiPStop = presentedVideo != nil
+        // 明示開始が古いブロック印より優先する
+        if blockedPiPController === pipController {
+            blockedPiPController = nil
+        }
         explicitPiPStartAt = Date()
         explicitPiPController = pipController
+        // willStartが来ないまま印が残り、次のシステム開始を
+        // 明示開始と誤認しないよう期限で消す
+        let startedAt = explicitPiPStartAt
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + 10) { [weak self] in
+            guard let self,
+                  self.explicitPiPStartAt == startedAt else { return }
+            self.explicitPiPStartAt = nil
+            self.explicitPiPController = nil
+        }
         pipController.startPictureInPicture()
     }
 
@@ -1592,6 +1787,9 @@ final class PlaybackSession: NSObject, ObservableObject,
             explicitPiPStartAt = nil
             explicitPiPController = nil
         }
+        if explicit, blockedPiPController === controller {
+            blockedPiPController = nil
+        }
         let blocked = !explicit
             && (!Settings.autoPiP
                 || !Settings.backgroundPlayback
@@ -1617,6 +1815,18 @@ final class PlaybackSession: NSObject, ObservableObject,
             restorePresentedOnPiPStop = false
             blockedPiPController = controller
             controller.stopPictureInPicture()
+            // willStart時点のstopで開始自体が取り消されると
+            // didStopが来ず印が残り、次の正規PiPまで止めて
+            // しまうため、期限で消す（開始してしまった場合は
+            // didStartで止め直し済みで、復帰抑止は
+            // restorePresentedOnPiPStop=falseが担う）
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 3) { [weak self] in
+                guard let self,
+                      self.blockedPiPController === controller
+                else { return }
+                self.blockedPiPController = nil
+            }
         }
     }
 
@@ -1720,7 +1930,22 @@ struct PlayerLayerView: UIViewRepresentable {
                              coordinator: Coordinator) {
         guard coordinator.reportedLayer !== layer else { return }
         coordinator.reportedLayer = layer
-        onLayerReady?(layer)
+        // make/updateUIView中（view更新中）に受け側の@Stateや
+        // セッションの@Publishedを変えると再評価が循環するため、
+        // 通知は次のメインループへ遅らせる。その間にビューが
+        // 外れていたら（dismantleで印が消える）通知しない
+        let callback = onLayerReady
+        DispatchQueue.main.async {
+            guard coordinator.reportedLayer === layer else { return }
+            callback?(layer)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PlayerUIView,
+                                coordinator: Coordinator) {
+        if coordinator.reportedLayer === uiView.playerLayer {
+            coordinator.reportedLayer = nil
+        }
     }
 
     func makeUIView(context: Context) -> PlayerUIView {
@@ -1821,6 +2046,16 @@ struct PlayerGestureLayer: View {
     @State private var seekResetTask: Task<Void, Never>? = nil
     @State private var boostTask: Task<Void, Never>? = nil
     @State private var lastTapDate: Date? = nil
+    /// タップ列の開始時点のコントロール表示状態。
+    /// やや遅いダブルタップでは2回目のシングルタップ判定も
+    /// 通って表示が反転するため、ダブルタップ確定時に
+    /// この状態へ戻す
+    @State private var controlsBeforeTapSequence: Bool? = nil
+    @State private var tapSequenceStart: Date? = nil
+    /// 横優勢と判定して無視中のタッチか（離すまで縦プルに
+    /// 移らない。斜めスクロールで途中で縦成分が勝っても
+    /// 追従が始まらないようにする）
+    @State private var verticalDragIgnored = false
     /// 縦ドラッグが始まったか。一度縦方向と判定したら、途中で
     /// 横成分が勝っても追従を止めない（指のぶれでプルが
     /// 引っかかったり、止まってから跳んだりするのを防ぐ）
@@ -1925,6 +2160,14 @@ struct PlayerGestureLayer: View {
                         }
                         return
                     }
+                    // ダブルタップ列の途中（2回目のシングル判定）
+                    // では開始時点の状態を上書きしない
+                    if tapSequenceStart.map({
+                        now.timeIntervalSince($0) > 0.4
+                    }) ?? true {
+                        controlsBeforeTapSequence = controlsVisible
+                        tapSequenceStart = now
+                    }
                     if !controlsVisible {
                         onShowControls()
                     } else {
@@ -1954,11 +2197,27 @@ struct PlayerGestureLayer: View {
                         if seekIndicator == nil,
                            !UserDefaults.standard.bool(
                                forKey: Settings.tapDelayKey) {
-                            if controlsVisible {
+                            // 1回目（と遅い場合は2回目）のシングル
+                            // タップで切り替わった分を、タップ列の
+                            // 開始時点の状態へ戻す
+                            if let before =
+                                controlsBeforeTapSequence,
+                               tapSequenceStart.map({
+                                   Date().timeIntervalSince($0)
+                                       < 0.6
+                               }) ?? false {
+                                if before {
+                                    onShowControls()
+                                } else {
+                                    onHideControls()
+                                }
+                            } else if controlsVisible {
                                 onHideControls()
                             } else {
                                 onShowControls()
                             }
+                            controlsBeforeTapSequence = nil
+                            tapSequenceStart = nil
                         }
                         accumulatedSeek += delta
                         seekIndicatorRight = delta > 0
@@ -1988,6 +2247,12 @@ struct PlayerGestureLayer: View {
                         guard tapsEnabled else { return }
                         // 倍速中は移動で解除しない。離すまで倍速のまま
                         guard !isBoosting else { return }
+                        // 一時停止中は「2x」表示もプル塞ぎもしない
+                        guard controller.isPlaybackActive else {
+                            boostTask?.cancel()
+                            boostTask = nil
+                            return
+                        }
                         if verticalDragActive
                             || abs(value.translation.width) > 12
                             || abs(value.translation.height) > 12 {
@@ -1999,6 +2264,7 @@ struct PlayerGestureLayer: View {
                         boostTask = Task {
                             try? await Task.sleep(nanoseconds: 100_000_000)
                             guard !Task.isCancelled, !isScrubbing,
+                                  controller.isPlaybackActive,
                                   !verticalDragActive else { return }
                             isBoosting = true
                             controller.setBoosting(true)
@@ -2024,11 +2290,17 @@ struct PlayerGestureLayer: View {
                         // 最小化が始まった後の継続ドラッグも受けない
                         // （進行度を書き戻して半透明で固まるため）
                         guard !isBoosting,
-                              !session.isMinimizing else { return }
+                              !session.isMinimizing,
+                              !verticalDragIgnored else { return }
                         if !verticalDragActive {
                             guard abs(downAmount(value.translation))
                                     > abs(sideAmount(value.translation))
-                            else { return }
+                            else {
+                                // 最初の判定で横優勢なら、この
+                                // タッチでは縦プルに移らない
+                                verticalDragIgnored = true
+                                return
+                            }
                             verticalDragActive = true
                             // プルが先に始まったら倍速判定は取り消す
                             boostTask?.cancel()
@@ -2052,6 +2324,7 @@ struct PlayerGestureLayer: View {
                         onVerticalDragChanged?(lastVerticalDown)
                     }
                     .onEnded { value in
+                        verticalDragIgnored = false
                         // 縦ドラッグとして始まっていないもの（横移動等）で
                         // 終了処理を走らせない
                         finishVerticalDrag(
@@ -2076,8 +2349,13 @@ struct PlayerGestureLayer: View {
             // 通常終了では先に後始末済みのため何もしない
             .onChange(of: verticalTouchActive) { _, active in
                 guard !active else { return }
+                verticalDragIgnored = false
                 finishVerticalDrag(down: lastVerticalDown,
                                    predicted: lastVerticalPredicted)
+            }
+            // 再生が止まったら倍速表示・ロックも終わらせる
+            .onChange(of: controller.isPlaybackActive) { _, active in
+                if !active { finishBoost() }
             }
             .onChange(of: boostTouchActive) { _, active in
                 guard !active else { return }
@@ -2086,6 +2364,7 @@ struct PlayerGestureLayer: View {
             // ビュー同一性が変わって作り直される場合も、
             // 旧ビューが消える時点で終了処理を確定させる
             .onDisappear {
+                verticalDragIgnored = false
                 finishVerticalDrag(down: lastVerticalDown,
                                    predicted: lastVerticalPredicted)
                 finishBoost()
@@ -2129,6 +2408,25 @@ struct SeekBarView: View {
     /// 軽く振動させるため、前回の番号を覚えておく
     @State private var scrubChapterIndex: Int? = nil
     @State private var chapterFeedback = UISelectionFeedbackGenerator()
+    /// タッチ中か。キャンセルでonEndedが来なくても
+    /// GestureStateは自動で戻るため、その変化で
+    /// スクラブ終了（シーク確定含む）を補う
+    @GestureState private var scrubTouchActive = false
+
+    /// スクラブ終了。確定を先に伝えてから状態を解く
+    /// （赤バーが開始位置からシーク先へ直接移る）
+    private func finishScrub() {
+        let wasActive = dragActive
+        if wasActive, duration > 0 {
+            onSeek(scrubValue)
+        }
+        dragActive = false
+        dragIgnored = false
+        dragStartOffset = 0
+        dragBaseTime = nil
+        scrubChapterIndex = nil
+        isScrubbing = false
+    }
 
     /// 指定位置のチャプター番号（最初のチャプターより前は-1）
     private func chapterIndex(at time: Double) -> Int {
@@ -2214,6 +2512,9 @@ struct SeekBarView: View {
                 // 移動するため、local座標だと自分の移動がtranslationに
                 // 混ざってシーク位置が勝手に動く
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($scrubTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         guard duration > 0, !dragIgnored else { return }
                         if !dragActive {
@@ -2256,23 +2557,18 @@ struct SeekBarView: View {
                         }
                     }
                     .onEnded { _ in
-                        let wasActive = dragActive
-                        // 確定を先に伝える：currentTimeがシーク先へ
-                        // 更新されてからスクラブ状態を解くことで、
-                        // 赤バーが開始位置からシーク先へ直接移る
-                        // （途中の再生位置へ一瞬跳ばない）
-                        if wasActive, duration > 0 {
-                            onSeek(scrubValue)
-                        }
-                        dragActive = false
-                        dragIgnored = false
-                        dragStartOffset = 0
-                        dragBaseTime = nil
-                        scrubChapterIndex = nil
-                        isScrubbing = false
+                        finishScrub()
                     }
             )
             .animation(.easeOut(duration: 0.15), value: isScrubbing)
+            // キャンセルでonEndedが来ない場合の補完。
+            // 通常終了ではfinishScrub済みのため何もしない
+            // （dragActiveが落ちている）。確定は落とさない
+            .onChange(of: scrubTouchActive) { _, active in
+                guard !active, dragActive || dragIgnored
+                        || isScrubbing else { return }
+                finishScrub()
+            }
             // ジェスチャーがキャンセルされてonEndedが来ない
             // 場合にスクラブ状態が残らないよう、消える時に戻す
             .onDisappear {
@@ -2286,6 +2582,23 @@ struct SeekBarView: View {
         // 枠沿いでも指判定は上に18pt取る（バー自体は下端）。
         // 以前は24ptで、その分だけ時間・矢印の列が上に浮いていた
         .frame(height: flushBottom ? 18 : 28)
+        // VoiceOver: 上下スワイプで10秒ずつシークできるように
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L("再生位置"))
+        .accessibilityValue(duration > 0
+            ? Format.timeLabel(isScrubbing ? scrubValue
+                               : currentTime)
+                + " / " + Format.timeLabel(duration)
+            : L("ライブ"))
+        .accessibilityAdjustableAction { direction in
+            guard duration > 0 else { return }
+            let base = isScrubbing ? scrubValue : currentTime
+            let delta: Double = direction == .increment ? 10 : -10
+            let target = min(max(base + delta, 0), duration)
+            scrubValue = target
+            onScrubStart()
+            onSeek(target)
+        }
     }
 }
 
@@ -2477,7 +2790,10 @@ struct CenterPlayButton: View {
     var isEnded: Bool = false
     var size: CGFloat = 48
     var action: () -> Void
-    @State private var pressed = false
+    /// 押下表示。GestureStateは終了・キャンセルのどちらでも
+    /// 自動で戻るため、キャンセルで押し込み表示が残らない
+    @GestureState private var pressed = false
+    @State private var actionFired = false
 
     var body: some View {
         Image(systemName: isEnded
@@ -2494,15 +2810,29 @@ struct CenterPlayButton: View {
                        value: pressed)
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($pressed) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { _ in
-                        guard !pressed else { return }
-                        pressed = true
+                        guard !actionFired else { return }
+                        actionFired = true
                         action()
                     }
                     .onEnded { _ in
-                        pressed = false
+                        actionFired = false
                     }
             )
+            // キャンセルでonEndedが来なくても次回押せるように
+            .onChange(of: pressed) { _, isPressed in
+                if !isPressed { actionFired = false }
+            }
+            .onDisappear { actionFired = false }
+            // VoiceOver: ボタンとして読み上げ・実行できるように
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(L(isEnded ? "もう一度見る"
+                                  : isPlaying ? "一時停止" : "再生"))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
     }
 }
 
@@ -2563,6 +2893,7 @@ private struct MiniTransitionTransformModifier: ViewModifier {
     var safeTop: CGFloat
     var safeBottom: CGFloat
     var showMiniButtons: Bool
+    var showMiniPlayButton: Bool = true
     var isPlaying: Bool
     /// プレーヤー枠の実幅。横画面インラインは画面幅より
     /// 狭いため、画面幅基準だと着地幅がミニ幅240とずれる
@@ -2665,13 +2996,16 @@ private struct MiniTransitionTransformModifier: ViewModifier {
                     // 見えていた。ガラスになるのは遷移後半の短時間
                     // だけで、着地後は従来通りミニ側のガラスが残る
                     HStack {
-                        Image(systemName: isPlaying
-                              ? "pause.fill" : "play.fill")
-                            .font(.footnote)
-                            .foregroundColor(.white)
-                            .frame(width: 30, height: 30)
-                            .ytFrostedCircle()
-                            .scaleEffect(1 / scale, anchor: .topLeading)
+                        if showMiniPlayButton {
+                            Image(systemName: isPlaying
+                                  ? "pause.fill" : "play.fill")
+                                .font(.footnote)
+                                .foregroundColor(.white)
+                                .frame(width: 30, height: 30)
+                                .ytFrostedCircle()
+                                .scaleEffect(1 / scale,
+                                             anchor: .topLeading)
+                        }
                         Spacer()
                         Image(systemName: "xmark")
                             .font(.footnote.bold())
@@ -2845,6 +3179,15 @@ struct PlayerView: View {
     /// 「その他の動画」欄の取得を試した動画ID（同じ開閉で
     /// ドラッグのたびに取得し直さないため。閉じたら戻す）
     @State private var upNextFetchAttemptedID: String? = nil
+    /// 取得失敗後の再試行時刻と失敗回数。失敗したまま
+    /// 「読み込み中…」で止まらないよう、開いたままでも
+    /// 時間を置いて再試行する（上限付き）
+    @State private var upNextFetchRetryAfter: Date? = nil
+    @State private var upNextFetchFailureCount = 0
+    /// 横優勢と判定して無視中のタッチか（斜めスクロールで
+    /// 途中で縦成分が勝っても閉じ追従を始めない）
+    @State private var upNextDragIgnored = false
+    @GestureState private var upNextTouchActive = false
     /// 横全画面プルの方向固定（公式方式）：一度のタッチで
     /// 画面回転（下プル解除）かその他の動画表示（上プル）の
     /// どちらかしかできない。指を戻せば元の位置までは戻せるが、
@@ -3194,9 +3537,9 @@ struct PlayerView: View {
                 isFullscreenMode: isFullscreenMode,
                 showControls: showControls)
 
-            // プレミア待機画面（インラインのみ）。
+            // プレミア待機画面（全画面でも出す）。
             // 背景のサムネイルが明るくても読めるよう暗幕を敷く
-            if !isFullscreenMode, controller.isUpcoming {
+            if controller.isUpcoming {
                 Color.black.opacity(0.45)
                     .allowsHitTesting(false)
                 VStack(spacing: 8) {
@@ -3216,8 +3559,7 @@ struct PlayerView: View {
 
             // メンバー限定で再生できない時の注意文。
             // 埋め込み確認は出さないため、理由だけここに出す
-            if !isFullscreenMode,
-               let error = controller.errorMessage,
+            if let error = controller.errorMessage,
                error.contains("メンバー")
                 || error.lowercased().contains("members") {
                 Color.black.opacity(0.45)
@@ -3237,8 +3579,7 @@ struct PlayerView: View {
 
             // オフラインモードで再生できない時の注意文。
             // メン限時と同じ形で、理由だけここに出す
-            if !isFullscreenMode,
-               let error = controller.errorMessage,
+            if let error = controller.errorMessage,
                error.contains("オフラインモード")
                 || error.lowercased().contains("offline mode") {
                 Color.black.opacity(0.45)
@@ -3257,8 +3598,7 @@ struct PlayerView: View {
             }
 
             // オフラインで再生できない時の注意文
-            if !isFullscreenMode,
-               let error = controller.errorMessage,
+            if let error = controller.errorMessage,
                !error.contains("オフラインモード"),
                !error.lowercased().contains("offline mode"),
                error.contains("オフライン")
@@ -3307,10 +3647,8 @@ struct PlayerView: View {
                     }
                     Spacer()
                 }
-                .padding(.leading, 8 + (isFullscreenMode
-                                         ? windowSafeInsets.left : 0))
-                .padding(.top, 8 + (isFullscreenMode
-                                     ? windowSafeInsets.top : 0))
+                .padding(.leading, 8 + fullscreenSafeSideInset)
+                .padding(.top, 8 + fullscreenSafeTopInset)
             }
 
             // シークバーはコントロール表示状態によらず同じものを
@@ -3334,12 +3672,9 @@ struct PlayerView: View {
                     Spacer()
                 }
                 .font(.title3)
-                .padding(.leading, 6 + (isFullscreenMode
-                                         ? windowSafeInsets.left : 0))
-                .padding(.trailing, 6 + (isFullscreenMode
-                                          ? windowSafeInsets.right : 0))
-                .padding(.top, 2 + (isFullscreenMode
-                                     ? windowSafeInsets.top : 0))
+                .padding(.leading, 6 + fullscreenSafeSideInset)
+                .padding(.trailing, 6 + fullscreenSafeSideInset)
+                .padding(.top, 2 + fullscreenSafeTopInset)
             }
 
             // 横全画面の「その他の動画」欄・保存結果・設定パネル。
@@ -3380,12 +3715,25 @@ struct PlayerView: View {
                     // 開いた位置までは戻れるが反対側へは行けない）
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 8)
+                            .updating($upNextTouchActive) {
+                                _, state, _ in
+                                state = true
+                            }
                             .onChanged { value in
                                 let down = value.translation.height
                                 if !upNextDragActive {
+                                    guard !upNextDragIgnored else {
+                                        return
+                                    }
                                     guard abs(down)
                                             > abs(value.translation.width)
-                                    else { return }
+                                    else {
+                                        // 最初の判定で横優勢なら
+                                        // このタッチでは閉じ追従に
+                                        // 移らない（斜めスクロール対策）
+                                        upNextDragIgnored = true
+                                        return
+                                    }
                                     upNextDragActive = true
                                 }
                                 let locked = lockedFullscreenDrag(down)
@@ -3394,6 +3742,7 @@ struct PlayerView: View {
                                     upNextPanelHeight)
                             }
                             .onEnded { value in
+                                upNextDragIgnored = false
                                 guard upNextDragActive else { return }
                                 upNextDragActive = false
                                 let locked = lockedFullscreenDrag(
@@ -3414,6 +3763,20 @@ struct PlayerView: View {
                     )
                 }
                 .ignoresSafeArea()
+                // キャンセルでonEndedが来ない場合の補完。
+                // 通常終了では後始末済みのため何もしない
+                .onChange(of: upNextTouchActive) { _, active in
+                    guard !active else { return }
+                    upNextDragIgnored = false
+                    guard upNextDragActive else { return }
+                    upNextDragActive = false
+                    resetFullscreenDragLock()
+                    withAnimation(.spring(response: 0.38,
+                                          dampingFraction: 0.86)) {
+                        fullscreenTransition.upNextReveal =
+                            showUpNext ? upNextPanelHeight : 0
+                    }
+                }
             }
             // その他の動画「…」メニューの保存結果
             if isFullscreenMode, let upNextNotice {
@@ -3542,25 +3905,8 @@ struct PlayerView: View {
         // 後半のミニボタン）は進行度を購読する外枠モディファイアに
         // 任せる。本体が進行度を購読すると、ドラッグのたびに
         // コントロールまで再評価されるため
-        .modifier(MiniTransitionTransformModifier(
-            drag: transition.drag,
-            flags: transition.flags,
-            miniOffset: transition.miniOffset,
-            fullscreenPull: fullscreenPull,
-            isScrubbing: isScrubbing,
-            isFullscreenMode: isFullscreenMode,
-            miniRestingFrame: session.miniRestingFrame,
-            safeTop: windowSafeInsets.top,
-            safeBottom: windowSafeInsets.bottom,
-            showMiniButtons: !isFullscreenMode
-                && session.isMinimizing && !session.miniRevealed,
-            isPlaying: controller.isPlaybackActive,
-            frameWidth: playerFrameWidth))
-        // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
-        // responseが長いと拡大が指から遅れて硬く感じる
-        .animation(.interactiveSpring(response: 0.07,
-                                      dampingFraction: 0.95),
-                   value: fullscreenPull)
+        // 倍速ピル・波紋は変換モディファイアの内側に置き、
+        // 最小化遷移の縮小・移動に追従させる
         .overlay(alignment: .top) {
             if isBoosting {
                 BoostPillView()
@@ -3574,6 +3920,27 @@ struct PlayerView: View {
                     .transition(.opacity)
             }
         }
+        .modifier(MiniTransitionTransformModifier(
+            drag: transition.drag,
+            flags: transition.flags,
+            miniOffset: transition.miniOffset,
+            fullscreenPull: fullscreenPull,
+            isScrubbing: isScrubbing,
+            isFullscreenMode: isFullscreenMode,
+            miniRestingFrame: session.miniRestingFrame,
+            safeTop: windowSafeInsets.top,
+            safeBottom: windowSafeInsets.bottom,
+            showMiniButtons: !isFullscreenMode
+                && session.isMinimizing && !session.miniRevealed,
+            // 公式埋め込みはミニ側ボタンで操作できないため出さない
+            showMiniPlayButton: session.embedVideoID == nil,
+            isPlaying: controller.isPlaybackActive,
+            frameWidth: playerFrameWidth))
+        // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
+        // responseが長いと拡大が指から遅れて硬く感じる
+        .animation(.interactiveSpring(response: 0.07,
+                                      dampingFraction: 0.95),
+                   value: fullscreenPull)
         // 公式埋め込み前の確認（プレーヤー中央）。
         // キャンセル時は埋め込みを出さず、歯車からエラー文の
         // 確認・再読み込みができる状態のままにする
@@ -3659,7 +4026,23 @@ struct PlayerView: View {
                 fetchUpNextIfNeeded()
             } else {
                 upNextFetchAttemptedID = nil
+                upNextFetchRetryAfter = nil
+                upNextFetchFailureCount = 0
             }
+        }
+        // 設定パネルを閉じたらコントロール自動非表示を
+        // 再スケジュールする（開いている間にタイマーが
+        // 尽きると、閉じた後も表示・字幕抑制が残っていた）
+        .onChange(of: showSettings) { _, shown in
+            if !shown { scheduleControlsHide() }
+        }
+        // 長押し倍速が終わったら自動非表示を再開する
+        .onChange(of: isBoosting) { _, boosting in
+            if !boosting { scheduleControlsHide() }
+        }
+        .onDisappear {
+            controlsHideTask?.cancel()
+            controlsHideTask = nil
         }
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
@@ -3765,19 +4148,38 @@ struct PlayerView: View {
             .first?.safeAreaInsets ?? .zero
     }
 
+    /// 全画面コントロールの左右余白。インターフェースが
+    /// 実際に横向きになってからだけ効かせる（遷移開始直後は
+    /// 縦向きのセーフエリアで余白が跳んでいた）。左右は
+    /// 大きい方に揃えて非対称にしない
+    private var fullscreenSafeSideInset: CGFloat {
+        guard isFullscreenMode, interfaceLandscape else { return 0 }
+        return max(windowSafeInsets.left, windowSafeInsets.right)
+    }
+
+    private var fullscreenSafeTopInset: CGFloat {
+        guard isFullscreenMode, interfaceLandscape else { return 0 }
+        return windowSafeInsets.top
+    }
+
     /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
-        // 縦ドラッグ中は自動非表示しない（配置変化で
-        // ドラッグがキャンセルされるのを防ぐ）。
-        // 終了時に改めて呼ばれる
-        guard showControls, !verticalDragInProgress else { return }
+        guard showControls else { return }
         controlsHideTask = Task {
             // 自動非表示は2秒（3秒だとタッチしてから閉じるまで遅く感じる）
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled, controller.isPlaying,
-                  !isScrubbing, !showSettings,
-                  !verticalDragInProgress else { return }
+            guard !Task.isCancelled, showControls else { return }
+            // 設定パネル・シーク・縦ドラッグ・長押し倍速の間は
+            // 非表示にしない。ただしタイマーを死なせず先送りし、
+            // 終わった後に自動で消えるようにする（設定パネルを
+            // 2秒以上開くと以後消えなくなっていた）
+            if isScrubbing || showSettings
+                || verticalDragInProgress || isBoosting {
+                scheduleControlsHide()
+                return
+            }
+            guard controller.isPlaying else { return }
             withAnimation(.easeInOut(duration: 0.08)) {
                 showControls = false
             }
@@ -3876,6 +4278,7 @@ struct PlayerView: View {
             centerControls(size: 48, spacing: 24, skipScale: 0.8)
                 .opacity(inlineControlsOpacity)
                 .allowsHitTesting(showControls)
+                .accessibilityHidden(!showControls)
 
             // spacing 0：下端のシークバーが枠から浮かないように
             VStack(spacing: 0) {
@@ -4072,6 +4475,7 @@ struct PlayerView: View {
                         .allowsHitTesting(
                             showControls
                                 && fullscreenOverlayPullOpacity >= 1)
+                        .accessibilityHidden(!showControls)
                     // ライブ人数（右下・すりガラス、シークバーと
                     // 同じ高さ）。オーバーレイ表示中は消える
                     if session.currentVideo?.isLive == true,
@@ -4152,6 +4556,7 @@ struct PlayerView: View {
                                 isScrubbing: isScrubbing)
                                 .opacity((showControls || isScrubbing)
                                          ? fullscreenOverlayPullOpacity : 0)
+                                .allowsHitTesting(false)
                         }
                         HStack(spacing: 8) {
                             PlaybackTimeLabelView(controller: controller,
@@ -4165,6 +4570,7 @@ struct PlayerView: View {
                                 .padding(.vertical, 5)
                                 .ytFrostedCapsule()
                                 .opacity(fullscreenControlsOpacity)
+                                .allowsHitTesting(false)
                             ObservedSeekBarView(controller: controller,
                                                 clock: controller.clock,
                                                 scrubState: scrubState,
@@ -4205,11 +4611,11 @@ struct PlayerView: View {
                     }
                     // 横向きインターフェースでは左右のセーフエリア
                     // （ダイナミックアイランド側）を避ける。
-                    // 暗幕まで縮めないようボタン列だけに付ける
-                    .padding(.leading,
-                             interfaceLandscape ? windowSafeInsets.left : 0)
-                    .padding(.trailing,
-                             interfaceLandscape ? windowSafeInsets.right : 0)
+                    // 暗幕まで縮めないようボタン列だけに付ける。
+                    // 左右は大きい方に揃え、横向きの左右反転で
+                    // 配置が非対称に跳ばないようにする
+                    .padding(.leading, fullscreenSafeSideInset)
+                    .padding(.trailing, fullscreenSafeSideInset)
             }
     }
 
@@ -4396,9 +4802,18 @@ struct PlayerView: View {
     private func fetchUpNextIfNeeded() {
         guard session.upNext.isEmpty,
               !session.isMusicTrack,
-              let video = session.currentVideo,
-              upNextFetchAttemptedID != video.id else { return }
-        upNextFetchAttemptedID = video.id
+              let video = session.currentVideo else { return }
+        if upNextFetchAttemptedID == video.id {
+            // 取得中／失敗直後は重ねない。失敗後は時刻を
+            // 過ぎていれば開いたままでも再試行できる
+            guard let retryAfter = upNextFetchRetryAfter,
+                  Date() >= retryAfter,
+                  upNextFetchFailureCount < 3 else { return }
+        } else {
+            upNextFetchAttemptedID = video.id
+            upNextFetchFailureCount = 0
+        }
+        upNextFetchRetryAfter = nil
         Task { @MainActor in
             let api = InnerTubeData()
             var page = try? await api.watch(videoID: video.id)
@@ -4406,11 +4821,29 @@ struct PlayerView: View {
                 page = try? await api.watch(videoID: video.id,
                                              forceRefresh: true)
             }
+            if session.currentVideo?.id == video.id,
+               session.upNext.isEmpty,
+               let upNext = page?.upNext, !upNext.isEmpty {
+                session.upNext = upNext
+                upNextFetchFailureCount = 0
+                upNextFetchRetryAfter = nil
+                return
+            }
+            // 失敗時は試行済み印を残したまま「読み込み中…」で
+            // 止まらないよう、時間を置いて再試行する
             guard session.currentVideo?.id == video.id,
                   session.upNext.isEmpty,
-                  let upNext = page?.upNext, !upNext.isEmpty
+                  upNextFetchAttemptedID == video.id else { return }
+            upNextFetchFailureCount += 1
+            guard upNextFetchFailureCount < 3 else { return }
+            upNextFetchRetryAfter =
+                Date().addingTimeInterval(3)
+            try? await Task.sleep(nanoseconds: 3_100_000_000)
+            guard !Task.isCancelled,
+                  showUpNext
+                    || fullscreenTransition.upNextReveal > 0
             else { return }
-            session.upNext = upNext
+            fetchUpNextIfNeeded()
         }
     }
 
@@ -4494,6 +4927,10 @@ struct MiniPlayerView: View {
     @ObservedObject private var transitionFlags: PageTransitionFlagsState
     @ObservedObject private var miniOffset: MiniOffsetState
     @State private var dragOffset: CGSize = .zero
+    /// ドラッグ中か。キャンセルでonEndedが来なくても
+    /// GestureStateは自動で戻るため、その変化で
+    /// dragOffsetの残りを戻す
+    @GestureState private var miniTouchActive = false
     /// 差し替え直後だけサムネイルを映像の下に敷く
     /// （レイヤーの初回フレーム待ちで黒く点滅しないため。
     /// 16:9でない動画の黒帯に残らないよう短時間で消す）
@@ -4551,6 +4988,12 @@ struct MiniPlayerView: View {
             Color.clear
                 .frame(width: 240, height: 240 * 9.0 / 16.0)
         } else if let video = session.currentVideo {
+            // 公式埋め込み表示中か。埋め込みはミニ側ボタンで
+            // 操作できず進捗も取れないため、再生ボタンと
+            // 進捗線は出さない（効かない表示を残さない）
+            let isEmbedActive = session.embedVideoID == video.id
+                && session.presentedVideo == nil
+                && controller.errorMessage != nil
             VStack(alignment: .leading, spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     ZStack {
@@ -4599,9 +5042,7 @@ struct MiniPlayerView: View {
                             // 同時に出すと音声が二重になる。ページ表示中
                             // （最小化遷移の着地直前含む）はミニ側に出さず、
                             // 通常再生の再読み込み中（エラー解消後）も出さない
-                            if session.embedVideoID == video.id,
-                               session.presentedVideo == nil,
-                               controller.errorMessage != nil {
+                            if isEmbedActive {
                                 EmbedPlayerView(videoID: video.id)
                                     .allowsHitTesting(false)
                             } else if session.presentedVideo == nil
@@ -4622,13 +5063,21 @@ struct MiniPlayerView: View {
                     .frame(width: 240, height: 240 * 9.0 / 16.0)
 
                     HStack {
-                        Button { controller.togglePlayPause() } label: {
-                            Image(systemName: controller.isPlaybackActive
-                                  ? "pause.fill" : "play.fill")
-                                .font(.footnote)
-                                .foregroundColor(.white)
-                                .frame(width: 30, height: 30)
-                                .ytFrostedCircle()
+                        if !isEmbedActive {
+                            Button {
+                                controller.togglePlayPause()
+                            } label: {
+                                Image(systemName:
+                                    controller.isPlaybackActive
+                                      ? "pause.fill" : "play.fill")
+                                    .font(.footnote)
+                                    .foregroundColor(.white)
+                                    .frame(width: 30, height: 30)
+                                    .ytFrostedCircle()
+                            }
+                            .accessibilityLabel(L(
+                                controller.isPlaybackActive
+                                    ? "一時停止" : "再生"))
                         }
                         Spacer()
                         Button { session.close() } label: {
@@ -4638,13 +5087,14 @@ struct MiniPlayerView: View {
                                 .frame(width: 30, height: 30)
                                 .ytFrostedCircle()
                         }
+                        .accessibilityLabel(L("閉じる"))
                     }
                     .padding(6)
                     // ドラッグ中はボタン無効（枠が指に追従し、離した時も
                     // ボタンが指の下に残って誤発火するため）
                     .allowsHitTesting(dragOffset == .zero)
 
-                    if controller.isBuffering {
+                    if controller.isBuffering, !isEmbedActive {
                         ProgressView().tint(.white)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -4654,11 +5104,13 @@ struct MiniPlayerView: View {
                 // 付いてきたシークバーと位置がずれ、差し替えの
                 // 瞬間にガクっと少し下へ跳んで見えていた
                 .overlay(alignment: .bottom) {
-                    MiniProgressLineView(
-                        controller: controller,
-                        clock: controller.clock,
-                        isLive: video.isLive)
-                        .frame(height: 2.5)
+                    if !isEmbedActive {
+                        MiniProgressLineView(
+                            controller: controller,
+                            clock: controller.clock,
+                            isLive: video.isLive)
+                            .frame(height: 2.5)
+                    }
                 }
                 .contentShape(Rectangle())
                 // タップ拡大はonTapGestureではなくドラッグのonEndedで
@@ -4735,6 +5187,9 @@ struct MiniPlayerView: View {
             // タップ拡大判定はドラッグonEnded側のまま
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($miniTouchActive) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         // タップ判定用に触れた時刻と最大移動量を記録。
                         // 前回が終了済みなら新しいタッチとして取り直す
@@ -4861,6 +5316,27 @@ struct MiniPlayerView: View {
                         }
                     }
             )
+            // キャンセルでonEndedが来ない場合の補完。
+            // 通常終了ではdragOffsetが戻っているか、
+            // 閉じるフェード中（miniClosing）なので何もしない
+            .onChange(of: miniTouchActive) { _, active in
+                guard !active, dragOffset != .zero,
+                      !session.miniClosing else { return }
+                miniTouchEnded = true
+                withAnimation(.spring(response: 0.35,
+                                      dampingFraction: 0.8)) {
+                    dragOffset = .zero
+                }
+            }
+            // 曲・動画が切り替わったら前のドラッグ量を残さない
+            .onChange(of: session.currentVideo?.id) { _, _ in
+                dragOffset = .zero
+                miniTouchEnded = true
+            }
+            .onDisappear {
+                dragOffset = .zero
+                miniTouchEnded = true
+            }
         }
     }
 
