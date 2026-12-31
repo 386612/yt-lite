@@ -68,6 +68,7 @@ struct HomeView: View {
                     // （Theme.swiftのYTFrostedBackground）。
                     // Liquid Glass／公式風／既存で同じ質感
                     YTFrostedBackground()
+                        .opacity(chromeHidden ? 0 : 1)
                         .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 }
             }

@@ -4185,35 +4185,30 @@ private struct MusicViewContent: View {
 
     // MARK: - プレイリスト／アルバム詳細
 
-    /// 横画面の左欄下に並べるプレイリスト（省略版）。
-    /// 順番・表示／非表示はライブラリタブと同じ
+    /// 横画面の左欄に並べるプレイリスト（省略版）。
+    /// 順番・表示／非表示はライブラリタブと同じ。
+    /// 選択中の前／後だけを返し、詳細ヘッダーと
+    /// 一緒にスクロールさせる
     @ViewBuilder
     private func otherPlaylistsCompact(
-        current: MusicItem) -> some View {
+        current: MusicItem, before: Bool) -> some View {
         let ids = libraryPlaylistIDs(includeHidden: false)
-        if !ids.isEmpty {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(ids, id: \.self) { id in
-                        if id == current.id
-                            || "VL" + id == current.browseID
-                            || (id == Self.likedPlaylistID
-                                && current.browseID
-                                    == MusicCacheStore
-                                        .likedBrowseID) {
-                            Color.clear.frame(height: 138)
-                        } else {
-                            compactPlaylistRow(
-                                id: id, current: current)
-                        }
-                    }
-                }
+        let currentIndex = ids.firstIndex {
+            $0 == current.id || "VL" + $0 == current.browseID
+                || ($0 == Self.likedPlaylistID
+                    && current.browseID
+                        == MusicCacheStore.likedBrowseID)
+        } ?? 0
+        let shown = before
+            ? Array(ids.prefix(currentIndex))
+            : Array(ids.dropFirst(currentIndex + 1))
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(shown, id: \.self) { id in
+                compactPlaylistRow(id: id, current: current)
             }
-            .frame(width: 332)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .padding(.leading, 14)
-            .padding(.bottom, 72)
         }
+        .frame(width: 332, alignment: .leading)
+        .padding(.leading, 14)
     }
 
     @ViewBuilder
@@ -4337,6 +4332,12 @@ private struct MusicViewContent: View {
         return (verticalSizeClass == .compact
                 ? AnyLayout(HStackLayout(spacing: 0))
                 : AnyLayout(VStackLayout(spacing: 0))) {
+          ScrollView {
+           VStack(alignment: .leading, spacing: 8) {
+            if verticalSizeClass == .compact {
+                otherPlaylistsCompact(
+                    current: list, before: true)
+            }
             HStack(alignment: .top, spacing: 14) {
                 CachedImage(url: artwork(
                                 isCachedList
@@ -4518,27 +4519,25 @@ private struct MusicViewContent: View {
                 }
             }
             .padding(14)
-            .padding(.top, verticalSizeClass == .compact
-                     ? CGFloat(libraryPlaylistIDs(
-                        includeHidden: false).firstIndex {
-                            $0 == list.id
-                                || "VL" + $0 == list.browseID
-                                || ($0 == Self.likedPlaylistID
-                                    && list.browseID
-                                        == MusicCacheStore
-                                            .likedBrowseID)
-                        } ?? 0) * 38 : 0)
             .frame(width: verticalSizeClass == .compact
                    ? 360 : nil,
                    alignment: .topLeading)
             .frame(maxHeight: verticalSizeClass == .compact
                    ? .infinity : nil,
                    alignment: .top)
-            .overlay(alignment: .topLeading) {
-                if verticalSizeClass == .compact {
-                    otherPlaylistsCompact(current: list)
-                }
+            if verticalSizeClass == .compact {
+                otherPlaylistsCompact(
+                    current: list, before: false)
             }
+           }
+           .padding(.bottom, 72)
+          }
+          .scrollDisabled(verticalSizeClass != .compact)
+          .frame(height: verticalSizeClass == .compact
+                 ? nil : 138)
+          .animation(.spring(response: 0.4,
+                             dampingFraction: 0.85),
+                     value: list.id)
             .alert(L("名前を変更"),
                    isPresented: $showPlaylistRename) {
                 TextField(L("新しい再生リスト名"),
