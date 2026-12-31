@@ -814,6 +814,12 @@ enum Settings {
     /// 細かく決められる。音量バーON時のみ設定に出る
     static let musicVolumeCurveKey = "ytlite.musicVolumeCurve"
 
+    /// 音量バーの細かい音量（デフォルトOFF）。ONの間は
+    /// アプリ側ゲインを掛け合わせて、イヤホンの刻みより
+    /// 細かく・最低音量より下まで決められる。
+    /// 音量バーON時のみ設定に出る
+    static let musicFineVolumeKey = "ytlite.musicFineVolume"
+
     /// Musicシークバーの相対ドラッグ（デフォルトOFF）。
     /// ONの間は置いた位置へ飛ばず、移動量だけ
     /// 再生位置が前後する。タップでは動かない

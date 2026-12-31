@@ -196,6 +196,18 @@ final class PlayerController: ObservableObject {
     /// プレーヤーがこちらへ昇格するため差し替え可能にする
     /// （映像レイヤー側は更新のたびに読み直す）
     private(set) var player = AVPlayer()
+
+    /// 細かい音量のアプリ側ゲイン（0〜1）。
+    /// 実効音量＝システム音量×この値。クロスフェード中は
+    /// フェードの音量に掛け合わせる
+    private(set) var appVolumeGain: Float = 1
+
+    func setAppVolumeGain(_ gain: Float) {
+        appVolumeGain = min(max(gain, 0), 1)
+        if !musicCrossfadeActive {
+            player.volume = appVolumeGain
+        }
+    }
     /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
     /// isPlayingは実rate由来で、読み込み中・stall中はrate=0になり
     /// falseへ落ちるため、再開判定にisPlayingを使うと開始要求が
@@ -3958,8 +3970,8 @@ final class PlayerController: ObservableObject {
                 let progress = min(elapsed / fade, 1)
                 // 等パワーカーブ（重なりで音量が落ち込まない）
                 let angle = progress * Double.pi / 2
-                self.player.volume = Float(cos(angle))
-                self.standbyPlayer?.volume = Float(sin(angle))
+                self.player.volume = Float(cos(angle)) * self.appVolumeGain
+                self.standbyPlayer?.volume = Float(sin(angle)) * self.appVolumeGain
             }
             guard let self, !Task.isCancelled,
                   self.musicCrossfadeActive else { return }
@@ -3985,7 +3997,7 @@ final class PlayerController: ObservableObject {
         // 解析対象を次曲へ切り替えてから鳴らす。タップは
         // 待機中に先付け済みなのでaudioMixには触らない
         WaveformAnalyzer.shared.itemChanged(standby.item)
-        standbyPlayer?.volume = 1
+        standbyPlayer?.volume = appVolumeGain
         standbyPlayer?.playImmediately(atRate: rate)
         promoteStandby()
         return true
@@ -4000,7 +4012,7 @@ final class PlayerController: ObservableObject {
         if musicCrossfadeActive {
             musicCrossfadeActive = false
             fadingOutItem = nil
-            player.volume = 1
+            player.volume = appVolumeGain
             standbyPlayer?.pause()
             standbyPlayer?.volume = 0
             standbyPlayer?.seek(to: .zero)
@@ -4016,7 +4028,7 @@ final class PlayerController: ObservableObject {
     private func promoteStandby() {
         guard let standby, let standbyPlayer else {
             musicCrossfadeActive = false
-            player.volume = 1
+            player.volume = appVolumeGain
             return
         }
         crossfadeTask = nil
@@ -4067,7 +4079,7 @@ final class PlayerController: ObservableObject {
         oldPlayer.replaceCurrentItem(with: nil)
         oldPlayer.volume = 0
         player = standbyPlayer
-        player.volume = 1
+        player.volume = appVolumeGain
         self.standbyPlayer = oldPlayer
         self.standby = nil
         attachTimeObserver()

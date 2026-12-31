@@ -53,6 +53,11 @@ final class MusicCacheStore: ObservableObject {
         /// 保存した音声形式のビットレート（kbps）。
         /// 旧キャッシュはnilで、容量÷長さの逆算で表示する
         var audioBitrateKbps: Int? = nil
+        /// 保存した音声形式のコーディックと
+        /// サンプリングレート（オフライン音質表示用。
+        /// 旧キャッシュはnilで、再生時に補う）
+        var audioCodec: String? = nil
+        var audioSampleRate: Int? = nil
     }
 
     @Published private(set) var items: [Item] = [] {
@@ -762,11 +767,15 @@ final class MusicCacheStore: ObservableObject {
         guard let rate = candidate.audioBitrateKbps, rate > 0,
               let index = items.firstIndex(where: {
                   $0.id == videoID
-              }), items[index].audioBitrateKbps == nil,
+              }), items[index].audioBitrateKbps == nil
+                || items[index].audioCodec == nil
+                || items[index].audioSampleRate == nil,
               let estimated = audioBitrateKbps(for: items[index]),
               abs(Double(estimated - rate)) <= Double(rate) * 0.15
         else { return }
         items[index].audioBitrateKbps = rate
+        items[index].audioCodec = candidate.audioCodec
+        items[index].audioSampleRate = candidate.audioSampleRate
         persistItems()
     }
 
@@ -1785,7 +1794,10 @@ final class MusicCacheStore: ObservableObject {
                           artworkQuality: artworkFileName == nil
                               ? nil : artworkQuality,
                           audioBitrateKbps:
-                              fetchCandidate.audioBitrateKbps),
+                              fetchCandidate.audioBitrateKbps,
+                          audioCodec: fetchCandidate.audioCodec,
+                          audioSampleRate:
+                              fetchCandidate.audioSampleRate),
                      at: 0)
         persistItems()
         enforceLimit()

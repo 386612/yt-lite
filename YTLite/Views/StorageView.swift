@@ -1635,6 +1635,15 @@ struct MusicCacheListView: View {
     private func qualityText(
         _ item: MusicCacheStore.Item) -> String {
         var parts: [String] = []
+        if let codec = item.audioCodec {
+            parts.append(codec)
+        }
+        if let rate = item.audioSampleRate, rate > 0 {
+            let khz = Double(rate) / 1000
+            parts.append(khz == khz.rounded()
+                         ? "\(Int(khz))kHz"
+                         : String(format: "%.1fkHz", khz))
+        }
         if let kbps = musicCache.audioBitrateKbps(for: item) {
             // 直接記録した値はそのまま、逆算分だけ「約」を付ける
             parts.append(item.audioBitrateKbps != nil

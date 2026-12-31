@@ -4831,9 +4831,20 @@ private struct MusicViewContent: View {
         if parts.isEmpty, let track = currentTrack,
            let item = musicCache.items.first(where: {
                $0.id == track.id
-           }), let kbps = musicCache.audioBitrateKbps(for: item) {
-            parts.append(item.audioBitrateKbps != nil
-                         ? "\(kbps)kbps" : "約\(kbps)kbps")
+           }) {
+            if let codec = item.audioCodec {
+                parts.append(codec)
+            }
+            if let rate = item.audioSampleRate, rate > 0 {
+                let khz = Double(rate) / 1000
+                parts.append(khz == khz.rounded()
+                             ? "\(Int(khz))kHz"
+                             : String(format: "%.1fkHz", khz))
+            }
+            if let kbps = musicCache.audioBitrateKbps(for: item) {
+                parts.append(item.audioBitrateKbps != nil
+                             ? "\(kbps)kbps" : "約\(kbps)kbps")
+            }
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -5070,7 +5081,7 @@ private struct MusicViewContent: View {
             // 歌詞・コメント・アートワークのスペースは
             // 変えない
             if musicVolumeBar {
-                MusicVolumeBar()
+                MusicVolumeBar(player: player)
                     .padding(.horizontal, 28)
                     .padding(.bottom, 6)
             }
@@ -8434,6 +8445,7 @@ struct SkipTrianglesView: View {
 /// スライダー経由（公式APIに音量設定が無いため。
 /// AirPlay先の音量にも追従する）
 private struct MusicVolumeBar: View {
+    @ObservedObject var player: PlayerController
     @State private var volume: Double =
         Double(AVAudioSession.sharedInstance().outputVolume)
     @State private var scrubbing: Double?
@@ -8441,6 +8453,28 @@ private struct MusicVolumeBar: View {
     @State private var setter = VolumeSetter()
     @AppStorage(Settings.musicVolumeCurveKey)
     private var curve = false
+    @AppStorage(Settings.musicFineVolumeKey)
+    private var fine = false
+
+    /// 実効音量を反映する。細かい音量ON時はシステム音量を
+    /// 刻み（16段階）の上側へ合わせ、残りをアプリ側
+    /// ゲインで下げる。OFF時はシステム音量だけを動かす
+    private func apply(_ effective: Double) {
+        let value = min(max(effective, 0), 1)
+        guard fine else {
+            player.setAppVolumeGain(1)
+            setter.set(Float(value))
+            return
+        }
+        if value <= 0 {
+            player.setAppVolumeGain(0)
+            setter.set(0)
+            return
+        }
+        let step = (value * 16).rounded(.up) / 16
+        setter.set(Float(step))
+        player.setAppVolumeGain(Float(value / step))
+    }
 
     /// 音量→バー位置。曲線ON時は左半分で0〜25%
     private func barFraction(for volume: Double) -> Double {
@@ -8492,8 +8526,7 @@ private struct MusicVolumeBar: View {
                                         / width),
                                 0), 1)
                             scrubbing = target
-                            setter.set(Float(
-                                volumeValue(for: target)))
+                            apply(volumeValue(for: target))
                         }
                         .onEnded { _ in
                             // 反映待ちで戻らないよう
@@ -8517,13 +8550,35 @@ private struct MusicVolumeBar: View {
             // 音量が書けないため、実寸で置いて
             // ほぼ透明にする
             HiddenVolumeView(setter: setter)
-                .opacity(0.01)
+                // 透明度が低すぎると「表示されていない」と
+                // 判定され、標準の音量表示が出てしまう
+                .opacity(0.06)
                 .allowsHitTesting(false)
         }
         .onReceive(AVAudioSession.sharedInstance()
             .publisher(for: \.outputVolume)) { value in
             if scrubbing == nil {
+                // 細かい音量ON時は実効音量で表示する
                 volume = Double(value)
+                    * (fine
+                        ? Double(player.appVolumeGain) : 1)
+            }
+        }
+        .onChange(of: fine) { _, enabled in
+            if !enabled {
+                player.setAppVolumeGain(1)
+                volume = Double(AVAudioSession
+                    .sharedInstance().outputVolume)
+            }
+        }
+        .onAppear {
+            if !fine {
+                player.setAppVolumeGain(1)
+            }
+            if fine {
+                volume = Double(AVAudioSession
+                    .sharedInstance().outputVolume)
+                    * Double(player.appVolumeGain)
             }
         }
     }
@@ -8567,6 +8622,10 @@ private struct HiddenVolumeView: UIViewRepresentable {
                 guard let view, setter.slider == nil
                 else { return }
                 setter.slider = Self.findSlider(in: view)
+                // 見た目は消す（透明度だけ残す）
+                setter.slider?.minimumTrackTintColor = .clear
+                setter.slider?.maximumTrackTintColor = .clear
+                setter.slider?.thumbTintColor = .clear
             }
         }
     }

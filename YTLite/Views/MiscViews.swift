@@ -3823,6 +3823,8 @@ struct SettingsSheetView: View {
     private var musicVolumeCurve = false
     @AppStorage(Settings.musicRelativeSeekKey)
     private var musicRelativeSeek = false
+    @AppStorage(Settings.musicFineVolumeKey)
+    private var musicFineVolume = false
     @AppStorage(Settings.appLanguageKey)
     private var appLanguage = Settings.defaultAppLanguage
     @AppStorage(Settings.commentTranslationLanguageKey)
@@ -4136,6 +4138,7 @@ struct SettingsSheetView: View {
     fileprivate var musicPage: some View {
         Form {
             musicSection
+            volumeSection
             Section {
                 NavigationLink(L("リンクから追加したプレイリスト")) {
                     SettingsLinkedPlaylistsPage(sheet: self)
@@ -5296,15 +5299,30 @@ struct SettingsSheetView: View {
             }
             Toggle(LK("音質表示"), isOn: $musicAudioInfo)
             Toggle(LK("相対シーク"), isOn: $musicRelativeSeek)
-            Toggle(LK("音量バー"), isOn: $musicVolumeBar)
-            if musicVolumeBar {
-                Toggle(LK("曲線音量"), isOn: $musicVolumeCurve)
-            }
             Picker(LK("Music音質"), selection: $musicAudioQuality) {
                 Text(verbatim: L("最高")).tag(0)
                 Text(verbatim: L("256kbps以下")).tag(256)
                 Text(verbatim: L("128kbps以下")).tag(128)
                 Text(verbatim: L("64kbps以下")).tag(64)
+            }
+        }
+    }
+
+    private var volumeSection: some View {
+        Section(LK("音量")) {
+            Toggle(LK("音量バー"), isOn: $musicVolumeBar)
+            if musicVolumeBar {
+                Toggle(LK("曲線音量"), isOn: $musicVolumeCurve)
+                Toggle(isOn: $musicFineVolume) {
+                    HStack(spacing: 2) {
+                        Text(verbatim: L("細かい音量"))
+                        SettingsInfoButton {
+                            settingsInfo = SettingsInfo(
+                                title: L("細かい音量"),
+                                message: L("ONにするとアプリ側の音量も掛け合わせて、イヤホンの刻みより細かく、最低音量より下まで決められます。他のアプリへ切り替えるとシステム音量のままになるため、急に大きく聞こえることがあります。"))
+                        }
+                    }
+                }
             }
         }
     }
