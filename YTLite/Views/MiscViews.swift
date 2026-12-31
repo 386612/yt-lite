@@ -731,6 +731,9 @@ struct SubscriptionsView: View {
                     // 再描画のたびに作り直さないため。絞り込み後の
                     // 末尾で判定する点は従来通り）
                     let tailIDs = Set(filtered.suffix(5).map(\.id))
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
+                                                 spacing: 12)],
+                              spacing: 6) {
                     ForEach(filtered) { video in
                         VideoCardView(video: video,
                                       onVideoTap: { session.open(video) },
@@ -742,6 +745,7 @@ struct SubscriptionsView: View {
                                 Task { await loadMore() }
                             }
                         }
+                    }
                     }
                     if filtered.isEmpty && !hasMoreToLoad
                         && !isLiveSweeping
@@ -2377,6 +2381,8 @@ struct MyPageView: View {
                     }
                     settingsSection
                 }
+                .frame(maxWidth: 640)
+                .frame(maxWidth: .infinity)
                 .padding(.bottom, 24 + bottomInset)
                 // 公式同様、アカウントアイコン周りに色が集まり
                 // 放射状に溶けるグラデーション。スクロールと一緒に
@@ -4035,6 +4041,8 @@ struct SettingsSheetView: View {
                     NavigationLink(L("診断")) { SettingsDiagnosticsPage(sheet: self) }
                 }
             }
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
             .scrollContentBackground(.hidden)
             .listRowBackground(YTColor.surface)
             .background(YTColor.background)
@@ -4097,6 +4105,8 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: danmakuDefault)
         .animation(.easeInOut(duration: 0.2), value: backgroundPlayback)
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4113,6 +4123,8 @@ struct SettingsSheetView: View {
         }
         .animation(.easeInOut(duration: 0.2), value: sponsorBlock)
         .animation(.easeInOut(duration: 0.2), value: liquidGlass)
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4126,6 +4138,8 @@ struct SettingsSheetView: View {
         Form {
             shortsSection
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4147,6 +4161,8 @@ struct SettingsSheetView: View {
             lyricsSection
             musicArtworkSection
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4164,6 +4180,8 @@ struct SettingsSheetView: View {
             widgetSection(slot: 2, config: $widgetConfig2,
                           sizeKey: $widgetSizeKey2)
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4305,6 +4323,8 @@ struct SettingsSheetView: View {
             historySection
             otherSection
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4337,6 +4357,8 @@ struct SettingsSheetView: View {
             }
             diagnosticsSection
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4431,6 +4453,8 @@ struct SettingsSheetView: View {
                 }
             }
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4533,6 +4557,8 @@ struct SettingsSheetView: View {
                 }
             }
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -4882,6 +4908,8 @@ struct SettingsSheetView: View {
                 }
             }
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -5140,6 +5168,8 @@ struct SettingsSheetView: View {
         Form {
             accountSection
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)
@@ -6322,6 +6352,8 @@ struct LyricsProviderSettingsView: View {
                 }
             }
         }
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
         .scrollContentBackground(.hidden)
         .listRowBackground(YTColor.surface)
         .background(YTColor.background)

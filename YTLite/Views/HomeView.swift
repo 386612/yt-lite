@@ -192,8 +192,10 @@ struct HomeView: View {
         } else {
             ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 6) {
-                    Color.clear.frame(height: 1).id("home-top")
+                Color.clear.frame(height: 1).id("home-top")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
+                                             spacing: 12)],
+                          spacing: 6) {
                     ForEach(videos) { video in
                         VideoCardView(video: video,
                                       onVideoTap: { session.open(video) },

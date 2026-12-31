@@ -240,7 +240,9 @@ struct SearchView: View {
                     // 開く操作はVideoCardView側のサムネイル／情報行
                     // ボタンに任せ、ここでは外側に判定を足さない。
                     // サムネイル判定は表示枠（16:9）に一致済み
-                    LazyVStack(spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
+                                                 spacing: 12)],
+                              spacing: 6) {
                         ForEach(results) { video in
                             VideoCardView(video: video,
                                           onVideoTap: {

@@ -385,8 +385,8 @@ struct ChannelView: View {
                         }
                 }
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4),
-                                         count: 3),
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140),
+                                         spacing: 4)],
                           spacing: 4) {
                     ForEach(videos) { short in
                         ZStack(alignment: .bottomLeading) {
@@ -439,7 +439,9 @@ struct ChannelView: View {
             if videos.isEmpty {
                 emptyText(L("動画がありません"))
             } else {
-                LazyVStack(spacing: 6) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
+                                             spacing: 12)],
+                          spacing: 6) {
                     ForEach(videos) { video in
                         VideoCardView(
                             video: video,

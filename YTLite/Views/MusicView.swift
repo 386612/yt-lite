@@ -893,6 +893,7 @@ private struct MusicViewContent: View {
     /// バックグラウンドでは波形FFT解析を止める
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -1863,7 +1864,11 @@ private struct MusicViewContent: View {
         }
         .sheet(isPresented: Binding(
             get: { showQueue },
-            set: { showQueue = $0 })) { queueView }
+            set: { showQueue = $0 })) {
+            queueView
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
+        }
     }
 
     private func chromeSheetModifiersB<Content: View>(
@@ -1881,6 +1886,8 @@ private struct MusicViewContent: View {
                    state.lyricsState.lyricsPickerPendingTrackID = nil
                }) {
             lyricsProviderPickerView
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
         }
     }
 
@@ -1891,6 +1898,8 @@ private struct MusicViewContent: View {
             get: { saveTarget },
             set: { saveTarget = $0 })) { target in
             SaveToPlaylistSheet(video: target)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity)
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -4214,7 +4223,9 @@ private struct MusicViewContent: View {
             return myPlaylists.contains { $0.id == playlistID }
                 ? playlistID : nil
         }()
-        return VStack(spacing: 0) {
+        return (verticalSizeClass == .compact
+                ? AnyLayout(HStackLayout(spacing: 0))
+                : AnyLayout(VStackLayout(spacing: 0))) {
             HStack(spacing: 14) {
                 CachedImage(url: artwork(
                                 isCachedList
@@ -4375,6 +4386,9 @@ private struct MusicViewContent: View {
                 }
             }
             .padding(14)
+            .frame(width: verticalSizeClass == .compact
+                   ? 320 : nil,
+                   alignment: .topLeading)
             .alert(L("名前を変更"),
                    isPresented: $showPlaylistRename) {
                 TextField(L("新しい再生リスト名"),
@@ -5030,6 +5044,9 @@ private struct MusicViewContent: View {
     }
 
     private func nowPlayingView(_ track: VideoItem) -> some View {
+        // 横画面では高さが足りないためスクロールできる形にする
+        GeometryReader { geo in
+        ScrollView(showsIndicators: false) {
         VStack(spacing: 0) {
             HStack {
                 Button {
@@ -5057,6 +5074,12 @@ private struct MusicViewContent: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
 
+            // 横画面は左にアートワーク／歌詞／コメント、
+            // 右に操作系。縦画面は従来の縦並び
+            (verticalSizeClass == .compact
+             ? AnyLayout(HStackLayout(spacing: 24))
+             : AnyLayout(VStackLayout(spacing: 0))) {
+            VStack(spacing: 0) {
             if showLyrics, nowPlayingProgress > 0.01 {
                 lyricsView(track)
             } else if showMusicComments,
@@ -5137,8 +5160,12 @@ private struct MusicViewContent: View {
                 // 従来の正方形（310／268）の中に比率枠を
                 // 収める。横長は横幅いっぱい・縦は短く、
                 // 縦長は高さいっぱい・横は狭くなる
-                .frame(maxWidth: waveformStyle == .off ? 310 : 268,
-                       maxHeight: waveformStyle == .off ? 310 : 268)
+                .frame(maxWidth: verticalSizeClass == .compact
+                       ? 260
+                       : waveformStyle == .off ? 310 : 268,
+                       maxHeight: verticalSizeClass == .compact
+                       ? 260
+                       : waveformStyle == .off ? 310 : 268)
                 .animation(.easeInOut(duration: 0.3),
                            value: waveformStyle)
                 .animation(.easeInOut(duration: 0.3),
@@ -5174,7 +5201,11 @@ private struct MusicViewContent: View {
             }
             Spacer()
             }
+            }
+            .frame(maxWidth: verticalSizeClass == .compact
+                   ? geo.size.width * 0.42 : .infinity)
 
+            VStack(spacing: 0) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(track.title)
@@ -5372,6 +5403,14 @@ private struct MusicViewContent: View {
             }
             .padding(.horizontal, 24)
             .padding(.bottom, musicVolumeBar ? 12 : 18)
+            }
+            .frame(maxWidth: .infinity)
+            }
+            .padding(.horizontal, verticalSizeClass == .compact
+                     ? 24 : 0)
+        }
+        .frame(minHeight: geo.size.height)
+        }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは

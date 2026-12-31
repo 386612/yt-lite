@@ -1040,7 +1040,7 @@ final class PlaybackSession: NSObject, ObservableObject,
             upNextReveal = 0
             fullscreenStartPull = 0
             fullscreenEntering = false
-            OrientationController.apply(mask: .portrait, request: .portrait)
+            OrientationController.setMask([.portrait, .landscape])
         }
         minimizeTask?.cancel()
         isMinimizing = false
@@ -1234,7 +1234,13 @@ final class PlaybackSession: NSObject, ObservableObject,
         // マスクも縦単体にする。両方許可のまま回転要求だけ出すと
         // 二段回転の余地が残る。解除完了後にupdateOrientationMaskで
         // 動画ページ用の両方許可へ戻す
-        OrientationController.apply(mask: .portrait, request: .portrait)
+        if UIDevice.current.orientation.isLandscape {
+            // 横向きのまま解除したら横向きの動画ページへ戻る
+            OrientationController.setMask([.portrait, .landscape])
+        } else {
+            OrientationController.apply(mask: [.portrait, .landscape],
+                                        request: .portrait)
+        }
         // 戻りもインターフェース回転一本（手動の逆回転補間はしない）。
         // 枠の高さ・位置だけ進行度でインライン位置へ連続して戻し、
         // プルでずれた分も回転と同時に吸収する。進行度0の枠は
@@ -1255,7 +1261,10 @@ final class PlaybackSession: NSObject, ObservableObject,
                 guard !Task.isCancelled, fullscreenExiting else { return }
                 // 自動解除ではインターフェースは既に縦向きのため、
                 // 回転＋着地補間（0.35秒）が終わるまで最低限残す
-                if index >= 8, !interfaceIsLandscape { break }
+                if index >= 8,
+                   !interfaceIsLandscape || suppressAutoFullscreen {
+                    break
+                }
             }
             guard !Task.isCancelled, fullscreenExiting else { return }
             fullscreenExiting = false
@@ -1275,10 +1284,9 @@ final class PlaybackSession: NSObject, ObservableObject,
         if isFullscreen {
             mask = fullscreenIsAuto
                 ? [.portrait, .landscape] : manualLandscapeMask
-        } else if presentedVideo != nil, !suppressAutoFullscreen {
-            mask = [.portrait, .landscape]
         } else {
-            mask = .portrait
+            // アプリ全体で縦・横どちらも許可する
+            mask = [.portrait, .landscape]
         }
         OrientationController.setMask(mask)
     }

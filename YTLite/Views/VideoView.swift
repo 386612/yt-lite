@@ -430,6 +430,7 @@ struct VideoView: View {
                                           session.commentReplyBox.binding,
                                       externalRetained:
                                           session.commentsRetained)
+                    .frame(maxWidth: 560)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     // 最小化ドラッグに連動してコンテンツと同じくフェードする。
                     // 残したままだとミニプレーヤー遷移中もコメントが残り、

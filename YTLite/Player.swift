@@ -4380,7 +4380,8 @@ final class PlayerController: ObservableObject {
 /// iPadは従来通り全向き許可のままにする。
 @MainActor
 enum OrientationController {
-    static var mask: UIInterfaceOrientationMask = .portrait
+    static var mask: UIInterfaceOrientationMask =
+        [.portrait, .landscape]
 
     /// 対応向きマスクだけ切り替える（回転要求はしない）。
     /// 動画ページ表示中は縦・横両方を許可しておき、端末を横にしたら
