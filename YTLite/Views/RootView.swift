@@ -75,6 +75,9 @@ struct RootView: View {
     /// 縮んだセーフエリアに追従してキーボード上へ浮く。
     /// 表示中はバーを隠す（検索・コメント入力時）
     @State private var keyboardVisible = false
+    /// ホームヘッダーがスクロールで隠れているか。
+    /// ヘッダーミニも一緒に隠す（右下には戻さない）
+    @State private var homeChromeHidden = false
     @State private var playerRateWarning: String?
 
     /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
@@ -120,6 +123,31 @@ struct RootView: View {
         return 0
     }
 
+
+    /// 横画面YTLiteでMusicの曲をヘッダー中央の
+    /// ミニで出すか。縦画面はヘッダー中央が狭いため
+    /// 従来の右下ミニのまま。ショートはヘッダーが
+    /// 無いため対象外
+    private var showsLandscapeMusicHeaderMini: Bool {
+        !musicMode
+            && verticalSizeClass == .compact
+            && selectedTab != 1
+            && session.isMusicTrack
+            && session.showsMiniPlayer
+            && !keyboardVisible
+            && !(selectedTab == 0 && homeChromeHidden)
+    }
+
+    /// 右下ミニを抑えるか。ホームヘッダーが隠れて
+    /// ヘッダーミニも消えている間も、右下には戻さない
+    private var suppressesBottomMiniForHeader: Bool {
+        !musicMode
+            && verticalSizeClass == .compact
+            && selectedTab != 1
+            && session.isMusicTrack
+            && session.showsMiniPlayer
+            && !keyboardVisible
+    }
 
     /// 各画面の末尾余白用タブバー占有高さ。下げた分だけ
     /// 占有も減るため差し引く（YTLiteApp側の初期値を
@@ -901,6 +929,31 @@ struct RootView: View {
                     .zIndex(5)
             }
 
+            // 横画面YTLiteのヘッダーミニ（Musicの曲のみ）。
+            // Music側ヘッダーミニと同じ寸法で、背景は
+            // 各タブのヘッダーのすりガラスに任せる
+            if showsLandscapeMusicHeaderMini,
+               let video = session.currentVideo {
+                LandscapeMusicHeaderMini(
+                    session: session, video: video,
+                    onTap: {
+                        musicOpened = true
+                        withAnimation(
+                            .easeInOut(duration: 0.25)) {
+                            musicMode = true
+                        }
+                        session.requestMusicNowPlaying()
+                    })
+                    .frame(maxWidth: 380)
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity,
+                           alignment: .top)
+                    .padding(.horizontal, 8)
+                    .offset(y: 2)
+                    .transition(.opacity)
+                    .zIndex(6)
+            }
+
             // ミニプレーヤーは動画ページ表示中も階層に残す（表示中は
             // 透明＋操作無効）。最小化・拡大は動画ページ側プレーヤー自体が
             // 進行度補間で実位置まで移動し、着地でこちらへ差し替わる。
@@ -955,7 +1008,8 @@ struct RootView: View {
                     .modifier(MiniTransitionFadeModifier(
                         transition: session.transition,
                         isMiniPlayer: true,
-                        suppressed: session.miniClosing || musicMode,
+                        suppressed: session.miniClosing || musicMode
+                            || suppressesBottomMiniForHeader,
                         // キーボード表示中は検索結果等を覆わない
                         // よう隠す（定位置自体は変えない）
                         restingOpacity:
@@ -968,7 +1022,8 @@ struct RootView: View {
                                value: session.miniClosing)
                     .allowsHitTesting(session.showsMiniPlayer
                                       && !keyboardVisible
-                                      && !session.miniClosing && !musicMode)
+                                      && !session.miniClosing && !musicMode
+                                      && !suppressesBottomMiniForHeader)
                     .transition(.identity)
                     .zIndex(20)
             }
@@ -1129,6 +1184,11 @@ struct RootView: View {
                session.currentVideo != nil {
                 session.requestMusicNowPlaying()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytChromeHiddenChanged)) { note in
+            homeChromeHidden =
+                note.userInfo?["hidden"] as? Bool ?? false
         }
         .onChange(of: musicMode) { _, toMusic in
             if !toMusic { ytliteOpened = true }
@@ -2113,5 +2173,97 @@ struct ModeLogoTextView: View {
             .tracking(-0.5)
             .foregroundColor(color)
             .lineLimit(1)
+    }
+}
+
+/// 横画面YTLiteのヘッダー中央に出すMusic曲ミニ。
+/// Music側ヘッダーミニと同じ寸法（高さ40pt・
+/// アートワーク32pt・最大幅380pt）で、進捗線は
+/// ヘッダー44ptの下端内側に合わせる
+private struct LandscapeMusicHeaderMini: View {
+    @ObservedObject var session: PlaybackSession
+    @ObservedObject private var controller: PlayerController
+    let video: VideoItem
+    let onTap: () -> Void
+
+    init(session: PlaybackSession, video: VideoItem,
+         onTap: @escaping () -> Void) {
+        self.session = session
+        _controller = ObservedObject(
+            wrappedValue: session.player)
+        self.video = video
+        self.onTap = onTap
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            CachedImage(
+                url: session.currentThumbnailURL
+                    ?? video.thumbnailURL,
+                maxPixelSize: 256, fadesIn: false)
+                .frame(width: 32, height: 32)
+                .clipped()
+                .clipShape(RoundedRectangle(
+                    cornerRadius: 5, style: .circular))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(video.title)
+                    .font(.footnote.bold())
+                    .foregroundColor(YTColor.primaryText)
+                    .lineLimit(1)
+                Text(video.channelTitle)
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                controller.togglePlayPause()
+            } label: {
+                Image(systemName:
+                    controller.isPlaybackActive
+                    ? "pause.fill" : "play.fill")
+                    .font(.title3)
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 36, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L(
+                controller.isPlaybackActive
+                ? "一時停止" : "再生"))
+            Button {
+                session.musicNextHandler?()
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.title3)
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 36, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("次の曲"))
+            Button {
+                session.close()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.bold())
+                    .foregroundColor(YTColor.primaryText)
+                    .frame(width: 30, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L("閉じる"))
+        }
+        .padding(.horizontal, 4)
+        .overlay(alignment: .bottom) {
+            MiniProgressLineView(
+                controller: controller,
+                clock: controller.clock,
+                isLive: video.isLive)
+                .frame(height: 2.5)
+                .offset(y: 2)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { onTap() }
     }
 }
