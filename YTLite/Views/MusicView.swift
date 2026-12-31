@@ -5076,6 +5076,9 @@ private struct MusicViewContent: View {
             .padding(.horizontal, 24)
             .padding(.top, musicVolumeBar ? 8 : 18)
             .padding(.bottom, musicVolumeBar ? 2 : 18)
+            // 音量バーON時は再生ボタン類を14pt上げ、
+            // シークバーと音量バーとの距離を揃える
+            .offset(y: musicVolumeBar ? -14 : 0)
 
             // 音量バー分の高さは下側の余白を詰めて捻出し、
             // 歌詞・コメント・アートワークのスペースは
@@ -8552,7 +8555,7 @@ private struct MusicVolumeBar: View {
             HiddenVolumeView(setter: setter)
                 // 透明度が低すぎると「表示されていない」と
                 // 判定され、標準の音量表示が出てしまう
-                .opacity(0.06)
+                .opacity(0.1)
                 .allowsHitTesting(false)
         }
         .onReceive(AVAudioSession.sharedInstance()
@@ -8603,6 +8606,15 @@ private struct HiddenVolumeView: UIViewRepresentable {
         view.showsRouteButton = false
         view.isUserInteractionEnabled = false
         captureSlider(in: view)
+        // 配置直後に表示判定をやり直させ、標準の
+        // 音量表示を抑える（配置時は親がまだ
+        // 表示されていないことがある）
+        DispatchQueue.main.async { [weak view] in
+            guard let view, let parent = view.superview
+            else { return }
+            view.willMove(toSuperview: parent)
+            view.didMoveToSuperview()
+        }
         return view
     }
 

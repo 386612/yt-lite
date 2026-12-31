@@ -5312,7 +5312,16 @@ struct SettingsSheetView: View {
         Section(LK("音量")) {
             Toggle(LK("音量バー"), isOn: $musicVolumeBar)
             if musicVolumeBar {
-                Toggle(LK("曲線音量"), isOn: $musicVolumeCurve)
+                Toggle(isOn: $musicVolumeCurve) {
+                    HStack(spacing: 2) {
+                        Text(verbatim: L("曲線音量"))
+                        SettingsInfoButton {
+                            settingsInfo = SettingsInfo(
+                                title: L("曲線音量"),
+                                message: L("ONにすると音量バーの左半分で音量0〜25%になる曲線になり、低音量側を細かく決められます。細かい音量と併用できます。"))
+                        }
+                    }
+                }
                 Toggle(isOn: $musicFineVolume) {
                     HStack(spacing: 2) {
                         Text(verbatim: L("細かい音量"))

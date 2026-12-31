@@ -1482,8 +1482,21 @@ struct MusicCacheListView: View {
                 ForEach(musicCache.items) { item in
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title).lineLimit(2)
-                                .foregroundColor(YTColor.primaryText)
+                            HStack(alignment: .firstTextBaseline,
+                                   spacing: 8) {
+                                Text(item.title).lineLimit(2)
+                                    .foregroundColor(
+                                        YTColor.primaryText)
+                                if let lyrics = lyricsLabel(item) {
+                                    Spacer(minLength: 0)
+                                    Text(lyrics)
+                                        .font(.caption)
+                                        .foregroundColor(
+                                            YTColor.secondaryText)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
+                            }
                             Text(subtitle(item))
                                 .font(.caption)
                                 .foregroundColor(YTColor.secondaryText)
@@ -1655,19 +1668,20 @@ struct MusicCacheListView: View {
         } else if let size = artworkSizes[artworkKey(item)] {
             parts.append(size)
         }
-        // 歌詞が無い曲は区切りごと出さない。ある曲は
-        // 提供元名（不明な旧キャッシュは「歌詞あり」）
-        if let provider = rowLyricsProvider[item.id] {
-            if provider.isEmpty {
-                parts.append(L("歌詞あり"))
-            } else if let known = LyricsProvider(
-                rawValue: provider) {
-                parts.append(known.displayName)
-            } else {
-                parts.append(provider)
-            }
-        }
         return parts.joined(separator: " / ")
+    }
+
+    /// 曲名の横に出す歌詞提供元。歌詞が無い曲は出さない
+    private func lyricsLabel(
+        _ item: MusicCacheStore.Item) -> String? {
+        guard let provider = rowLyricsProvider[item.id]
+        else { return nil }
+        if provider.isEmpty {
+            return L("歌詞あり")
+        }
+        let name = LyricsProvider(rawValue: provider)?
+            .displayName ?? provider
+        return Lf("歌詞: %@", name)
     }
 }
 
