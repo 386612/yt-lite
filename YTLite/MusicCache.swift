@@ -2330,7 +2330,7 @@ final class MusicCacheStore: ObservableObject {
     /// 10秒後にまとめて書く。前面を離れる時も書き切る
     /// 永続化キューに溜まった書き込みの完了を待つ。
     /// 削除直後の照合が古い保存件数を読まないため
-    func flushPersistedItems() {
+    nonisolated func flushPersistedItems() {
         Self.persistQueue.sync {}
     }
 
