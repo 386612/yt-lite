@@ -1508,6 +1508,12 @@ private struct MusicViewContent: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        // 初回再生時は単色背景・黒幕・グラデーションの
+        // 出入りも、ぼかし画像のフェード（0.6秒）に
+        // 合わせてゆっくり替える（即時切替だと
+        // 背景だけ先に跳ねて見えるため）
+        .animation(.easeInOut(duration: 0.6),
+                   value: ambient)
         // アートワーク背景の時だけダーク配色に固定し、
         // それ以外はテーマ（ライト含む）に追従する
         .environment(\.colorScheme,
@@ -2459,6 +2465,14 @@ private struct MusicViewContent: View {
                        !derived.picks.isEmpty,
                        !officialPicksVisible {
                         quickPicksSection(derived.picks)
+                    } else if isLoadingHome,
+                              shelves.isEmpty,
+                              !musicCache.isOffline {
+                        // 起動直後は棚取得までクイック
+                        // ピックが出ず、下が押し下げ
+                        // られるため、同じ高さの
+                        // スケルトンを先に置く
+                        quickPicksSkeletonSection
                     }
                     if hasHomeLocalContentValue {
                         myPlaylistsShelf(
@@ -2723,6 +2737,48 @@ private struct MusicViewContent: View {
                 trackRow(item, siblings: quickPicks)
             }
         }
+    }
+
+    /// クイックピックのスケルトン。本物と同じ高さ
+    /// （見出し34＋間隔6＋曲行66×6＋行間6×5）にし、
+    /// 差し替え時に下の棚が動かないようにする
+    private var quickPicksSkeletonSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text(verbatim: L("クイックピック"))
+                    .font(.title3.bold())
+                    .foregroundColor(
+                        YTColor.primaryText.opacity(0.35))
+                Spacer()
+                Circle()
+                    .fill(YTColor.musicOverlay(0.12))
+                    .frame(width: 34, height: 34)
+                Circle()
+                    .fill(YTColor.musicOverlay(0.12))
+                    .frame(width: 34, height: 34)
+            }
+            .padding(.horizontal, 14)
+            ForEach(0..<6, id: \.self) { _ in
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(YTColor.musicOverlay(0.10))
+                        .frame(width: 52, height: 52)
+                    VStack(alignment: .leading,
+                           spacing: 6) {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(YTColor.musicOverlay(0.10))
+                            .frame(width: 180, height: 14)
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(YTColor.musicOverlay(0.08))
+                            .frame(width: 110, height: 12)
+                    }
+                    Spacer()
+                }
+                .padding(.leading, 14)
+                .padding(.vertical, 7)
+            }
+        }
+        .accessibilityHidden(true)
     }
 
     /// ホーム棚の先頭に出すオフライン／いいねした曲カード
@@ -4317,7 +4373,10 @@ private struct MusicViewContent: View {
     @ViewBuilder
     private func specialPlaylistArtwork(
         id: String, dimension: CGFloat,
-        cornerRadius: CGFloat) -> some View {
+        cornerRadius: CGFloat,
+        showsPlayingBadge: Bool = true,
+        symbolHiddenWhenPlaying: Bool = false)
+        -> some View {
         let thumbnailURL: URL? = id == Self.cachedPlaylistID
             ? musicCache.items.first.flatMap {
                 musicCache.displayThumbnailURL(for: $0)
@@ -4332,9 +4391,10 @@ private struct MusicViewContent: View {
             size: 544, dimension: dimension,
             cornerRadius: cornerRadius)
             .overlay(alignment: .bottomTrailing) {
-                if isPlayingFrom(id) {
+                if isPlayingFrom(id), showsPlayingBadge {
                     playingBarsBadge
-                } else {
+                } else if !isPlayingFrom(id)
+                    || !symbolHiddenWhenPlaying {
                     Image(systemName:
                           id == Self.cachedPlaylistID
                           ? "arrow.down.circle.fill"
@@ -4392,7 +4452,22 @@ private struct MusicViewContent: View {
                 } else {
                     specialPlaylistArtwork(
                         id: id, dimension: dimension,
-                        cornerRadius: expanded ? 8 : 7)
+                        cornerRadius: expanded ? 8 : 7,
+                        showsPlayingBadge: false,
+                        // 未選択は外側のイコライザーが
+                        // 記号と置き換わり、選択中は
+                        // 記号に戻る
+                        symbolHiddenWhenPlaying: !expanded)
+                }
+            }
+            // 未選択はアートワークも名前も薄くし、
+            // 選択中（展開行）との差を出す
+            .opacity(expanded ? 1 : 0.55)
+            // イコライザーは未選択かつ再生元の行だけ。
+            // 選択中は右欄の曲側に出るため重ねない
+            .overlay(alignment: .bottomTrailing) {
+                if !expanded, isPlayingFrom(id) {
+                    playingBarsBadge
                 }
             }
             .onTapGesture {
@@ -4417,7 +4492,8 @@ private struct MusicViewContent: View {
                         Text(title)
                             .font(.callout)
                             .foregroundColor(
-                                YTColor.primaryText)
+                                YTColor.primaryText
+                                    .opacity(0.55))
                             .lineLimit(1)
                             .frame(maxWidth: 274,
                                    alignment: .leading)
@@ -4536,20 +4612,35 @@ private struct MusicViewContent: View {
                         .matchedGeometryEffect(
                             id: "art-" + id, in: playlistMorph,
                             anchor: .topLeading)
+                        .opacity(0.55)
+                        .overlay(alignment: .bottomTrailing) {
+                            if isPlayingFrom(id) {
+                                playingBarsBadge
+                            }
+                        }
                 } else {
                     // オフライン／いいねはライブラリと同じ
                     // アートワーク＋右下記号で、ヘッダー側と
                     // そのまま遷移させる
                     specialPlaylistArtwork(
                         id: id, dimension: 48,
-                        cornerRadius: 7)
+                        cornerRadius: 7,
+                        showsPlayingBadge: false,
+                        symbolHiddenWhenPlaying: true)
                         .matchedGeometryEffect(
                             id: "art-" + id, in: playlistMorph,
                             anchor: .topLeading)
+                        .opacity(0.55)
+                        .overlay(alignment: .bottomTrailing) {
+                            if isPlayingFrom(id) {
+                                playingBarsBadge
+                            }
+                        }
                 }
                 Text(title)
                     .font(.callout)
-                    .foregroundColor(YTColor.primaryText)
+                    .foregroundColor(
+                        YTColor.primaryText.opacity(0.55))
                     .lineLimit(1)
                     // 欄幅332−アイコン48−間隔10＝274ptを
                     // 上限に省略する。幅は固定上限なので
@@ -4965,7 +5056,7 @@ private struct MusicViewContent: View {
 
             if isLoadingList {
                 Spacer()
-                ProgressView().tint(YTColor.primaryText)
+                YTDelayedProgressView()
                 Spacer()
             } else if tracks.isEmpty {
                 Spacer()

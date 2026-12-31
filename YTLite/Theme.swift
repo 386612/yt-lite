@@ -297,6 +297,31 @@ func ytEffectiveLiquidGlass(_ liquidGlass: Bool) -> Bool {
     return false
 }
 
+/// 一瞬で終わる読み込みでスピナーがちらつかないよう、
+/// 表示を少し遅らせる。遅延内に読み込みが終われば
+/// 何も出ないまま中身に替わる
+struct YTDelayedProgressView: View {
+    var delay: Duration = .milliseconds(350)
+    @State private var shown = false
+    var body: some View {
+        Group {
+            if shown {
+                ProgressView().tint(YTColor.primaryText)
+                    .transition(.opacity)
+            } else {
+                Color.clear.frame(width: 20, height: 20)
+            }
+        }
+        .task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.15)) {
+                shown = true
+            }
+        }
+    }
+}
+
 /// ホーム／Music上部バー用のすりガラス背景。既存デザインの
 /// タブバー（RootViewのclassicTabBar、通常表示時）と
 /// 同じ素材・同じ被せ濃さにする。clearガラス＋薄い
