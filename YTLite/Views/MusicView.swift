@@ -1653,7 +1653,7 @@ private struct MusicViewContent: View {
         .animation(.easeInOut(duration: 0.3),
                    value: artworkPosition)
         .animation(.easeInOut(duration: 0.2), value: toast)
-        .animation(.easeOut(duration: 0.35),
+        .animation(.easeOut(duration: 0.2),
                    value: currentTrack == nil)
     }
 
@@ -1677,10 +1677,8 @@ private struct MusicViewContent: View {
                     // オーバーレイで残って大きくなっていく）
                     .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
                     .allowsHitTesting(nowPlayingProgress < 0.5)
-                    // 初めて出る時は下から上がって
-                    // フェードイン（行き過ぎなし）
-                    .transition(.move(edge: .bottom)
-                        .combined(with: .opacity))
+                    // 初めて出る時はフェードインだけ
+                    .transition(.opacity)
             }
             if let track = currentTrack {
                 // 常駐させてアートワーク枠を実測しておく。
@@ -5274,7 +5272,7 @@ private struct MusicViewContent: View {
             .padding(.bottom, musicVolumeBar ? 2 : 18)
             // 音量バーON時は再生ボタン類を14pt上げ、
             // シークバーと音量バーとの距離を揃える
-            .offset(y: musicVolumeBar ? -20 : 0)
+            .offset(y: musicVolumeBar ? -18 : 0)
 
             // 音量バー分の高さは下側の余白を詰めて捻出し、
             // 歌詞・コメント・アートワークのスペースは
