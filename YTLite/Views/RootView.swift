@@ -71,6 +71,7 @@ struct RootView: View {
     /// 小さく滑らせて離すと両方が同じタブで発火し得る
     @State private var lastCustomTabTapIndex = -1
     @State private var lastCustomTabTapAt = Date.distantPast
+    @State private var chromeHidden = false
     @State private var playerRateWarning: String?
 
     /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
@@ -324,6 +325,11 @@ struct RootView: View {
             displaySelected: displaySelected,
             accountAvatarURL: accountAvatarURL,
             onTap: { customTabBarTap($0) })
+            // 横画面は少し下げ、短くして中央に寄せる
+            .frame(maxWidth: verticalSizeClass == .compact
+                   ? 393 : .infinity)
+            .frame(maxWidth: .infinity)
+            .offset(y: verticalSizeClass == .compact ? 5 : 0)
     }
 
     /// 横画面用に右端へ縦置きするタブバー。
@@ -822,6 +828,17 @@ struct RootView: View {
                             enabled: musicMode
                                 && session.isMusicTrack
                                 && session.currentVideo != nil))
+                        .offset(y: chromeHidden ? 90 : 0)
+                        .opacity(chromeHidden ? 0 : 1)
+                        .allowsHitTesting(!chromeHidden)
+                        .animation(.easeOut(duration: 0.25),
+                                   value: chromeHidden)
+                        .onReceive(NotificationCenter.default
+                            .publisher(
+                                for: .ytChromeHiddenChanged)) {
+                            chromeHidden = $0.userInfo?["hidden"]
+                                as? Bool ?? false
+                        }
                         .background {
                             GeometryReader { geo in
                                 Color.clear

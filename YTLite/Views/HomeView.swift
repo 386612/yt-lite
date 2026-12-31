@@ -16,6 +16,8 @@ struct HomeView: View {
     /// スライドさせるための名前空間
     @Namespace private var chipGlassNamespace
     @State private var showSearch = false
+    @State private var chromeHidden = false
+    @State private var lastScrollY: CGFloat = 0
     @State private var path: [Route] = []
 
     private let api = InnerTubeData()
@@ -56,6 +58,14 @@ struct HomeView: View {
                     topBar
                     chipsRow
                 }
+                .frame(height: chromeHidden ? 0 : nil,
+                       alignment: .top)
+                .clipped()
+                .offset(y: chromeHidden ? -110 : 0)
+                .opacity(chromeHidden ? 0 : 1)
+                .allowsHitTesting(!chromeHidden)
+                .animation(.easeOut(duration: 0.25),
+                           value: chromeHidden)
                 .background {
                     // 既存タブバーと同じすりガラス
                     // （Theme.swiftのYTFrostedBackground）。
@@ -194,7 +204,7 @@ struct HomeView: View {
             ScrollView {
                 Color.clear.frame(height: 1).id("home-top")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
-                                             spacing: 12)],
+                                             spacing: 12, alignment: .top)],
                           spacing: 6) {
                     ForEach(videos) { video in
                         VideoCardView(video: video,
@@ -216,6 +226,22 @@ struct HomeView: View {
                     }
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
+            }
+            .onScrollGeometryChange(for: CGFloat.self) {
+                $0.contentOffset.y + $0.contentInsets.top
+            } action: { _, y in
+                let delta = y - lastScrollY
+                lastScrollY = y
+                let hidden = y > 120 && delta > 2
+                    ? true : (delta < -2 || y <= 120
+                              ? false : chromeHidden)
+                if hidden != chromeHidden {
+                    chromeHidden = hidden
+                    NotificationCenter.default.post(
+                        name: .ytChromeHiddenChanged,
+                        object: nil,
+                        userInfo: ["hidden": hidden])
+                }
             }
             .refreshable { await load(forceReplace: true, forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in

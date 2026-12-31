@@ -241,7 +241,7 @@ struct SearchView: View {
                     // ボタンに任せ、ここでは外側に判定を足さない。
                     // サムネイル判定は表示枠（16:9）に一致済み
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
-                                                 spacing: 12)],
+                                                 spacing: 12, alignment: .top)],
                               spacing: 6) {
                         ForEach(results) { video in
                             VideoCardView(video: video,

@@ -732,7 +732,7 @@ struct SubscriptionsView: View {
                     // 末尾で判定する点は従来通り）
                     let tailIDs = Set(filtered.suffix(5).map(\.id))
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
-                                                 spacing: 12)],
+                                                 spacing: 12, alignment: .top)],
                               spacing: 6) {
                     ForEach(filtered) { video in
                         VideoCardView(video: video,

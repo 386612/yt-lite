@@ -4189,6 +4189,62 @@ private struct MusicViewContent: View {
 
     // MARK: - プレイリスト／アルバム詳細
 
+    /// 横画面の左欄下に並べる他のプレイリスト（省略版）
+    @ViewBuilder
+    private func otherPlaylistsCompact(
+        current: MusicItem) -> some View {
+        let others = orderedMyPlaylists
+        if !others.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(others) { playlist in
+                        Button {
+                            withAnimation(.spring(
+                                response: 0.4,
+                                dampingFraction: 0.85)) {
+                            open(MusicItem(
+                                id: playlist.id,
+                                title: playlist.title,
+                                subtitle: playlist.videoCountText ?? "",
+                                thumbnailURL: playlist.thumbnailURL,
+                                videoID: nil,
+                                browseID: "VL" + playlist.id),
+                                 siblings: [])
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                CachedImage(
+                                    url: playlist.thumbnailURL)
+                                    .frame(
+                                        width: "VL" + playlist.id
+                                            == current.browseID
+                                            ? 48 : 36,
+                                        height: "VL" + playlist.id
+                                            == current.browseID
+                                            ? 48 : 36)
+                                    .cornerRadius(6)
+                                    .clipped()
+                                Text(playlist.title)
+                                    .font("VL" + playlist.id
+                                          == current.browseID
+                                          ? .headline : .subheadline)
+                                    .foregroundColor(
+                                        YTColor.primaryText)
+                                    .lineLimit(1)
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .frame(width: 332, height: 150)
+            .padding(.leading, 14)
+            .padding(.bottom, 64)
+        }
+    }
+
     private func listView(_ list: MusicItem) -> some View {
         // キャッシュ済み自動プレイリストは開いた時点の
         // 一覧ではなく今のキャッシュ内容をそのまま出す
@@ -4231,7 +4287,7 @@ private struct MusicViewContent: View {
         return (verticalSizeClass == .compact
                 ? AnyLayout(HStackLayout(spacing: 0))
                 : AnyLayout(VStackLayout(spacing: 0))) {
-            HStack(spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
                 CachedImage(url: artwork(
                                 isCachedList
                                     ? tracks.first?.thumbnailURL
@@ -4274,6 +4330,8 @@ private struct MusicViewContent: View {
                             } label: {
                                 Label(L("再生"), systemImage: "play.fill")
                                     .font(.subheadline.bold())
+                                    .fixedSize(horizontal: true,
+                                               vertical: false)
                                     .foregroundColor(YTColor.background)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 8)
@@ -4294,6 +4352,8 @@ private struct MusicViewContent: View {
                                     Label(L("シャッフル"),
                                           systemImage: "shuffle")
                                         .font(.subheadline.bold())
+                                        .fixedSize(horizontal: true,
+                                                   vertical: false)
                                         .foregroundColor(YTColor.primaryText)
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 8)
@@ -4317,11 +4377,6 @@ private struct MusicViewContent: View {
                             }
                             .accessibilityLabel(L("シャッフル再生"))
                         }
-                        // 横画面はアートワーク行の下へ
-                        .offset(x: verticalSizeClass == .compact
-                                ? -124 : 0,
-                                y: verticalSizeClass == .compact
-                                ? 58 : 0)
                     }
                 }
                 Spacer()
@@ -4406,7 +4461,9 @@ private struct MusicViewContent: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .foregroundColor(YTColor.primaryText)
-                        .frame(width: 36, height: 44)
+                        .frame(width: 36,
+                               height: verticalSizeClass == .compact
+                               ? 22 : 44)
                         .contentShape(Rectangle())
                 }
             }
@@ -4417,6 +4474,11 @@ private struct MusicViewContent: View {
             .frame(maxHeight: verticalSizeClass == .compact
                    ? .infinity : nil,
                    alignment: .top)
+            .overlay(alignment: .bottomLeading) {
+                if verticalSizeClass == .compact {
+                    otherPlaylistsCompact(current: list)
+                }
+            }
             .alert(L("名前を変更"),
                    isPresented: $showPlaylistRename) {
                 TextField(L("新しい再生リスト名"),

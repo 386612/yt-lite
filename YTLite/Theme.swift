@@ -180,8 +180,8 @@ enum YTExperimentDefaults {
     static let myPageGradientMiddleLocation = 0.45
     static let myPageGradientOuterLocation = 0.65
     static let myPageGradientRadius = 450.0
-    static let myPageGradientHeight = 600.0
-    static let myPageGradientTopOverflow = 100.0
+    static let myPageGradientHeight = 800.0
+    static let myPageGradientTopOverflow = 300.0
     static let myPageGradientCenterX = 45.0
     static let myPageGradientCenterY = 49.0
     static let myPageGradientSaturation = 2.0

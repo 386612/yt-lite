@@ -1322,7 +1322,7 @@ private struct ShortAudioView: View {
                         } else {
                             LazyVGrid(
                                 columns: [GridItem(.adaptive(minimum: 140),
-                                                   spacing: 4)],
+                                                   spacing: 4, alignment: .top)],
                                 spacing: 12) {
                                 ForEach(videos) { video in
                                     Button {
@@ -1739,7 +1739,7 @@ private struct CreatorChannelPageView: View {
         } else {
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 140),
-                                   spacing: 3)],
+                                   spacing: 3, alignment: .top)],
                 spacing: 3) {
                 ForEach(sortedVideos) { video in
                     Button {

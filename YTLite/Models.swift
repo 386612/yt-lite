@@ -58,6 +58,9 @@ extension Notification.Name {
     /// 元のタイトル／サムネイルへ戻るために使う
     static let ytDeArrowSettingChanged =
         Notification.Name("ytlite.dearrowSettingChanged")
+    /// フィードスクロールでヘッダー／タブバーを隠す
+    static let ytChromeHiddenChanged =
+        Notification.Name("ytlite.chromeHiddenChanged")
     static let ytPlayerRateWarning =
         Notification.Name("ytlite.playerRateWarning")
 }
