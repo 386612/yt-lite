@@ -91,14 +91,16 @@ struct YTLiteApp: App {
     @AppStorage(Settings.appLanguageKey) private var appLanguage = "ja"
     @Environment(\.scenePhase) private var scenePhase
 
-    /// 公式風タブバー（自前浮遊カプセル）の占有高さ。
-    /// safeAreaInsetはTabView内へ伝わらないため、各スクロール
-    /// 画面の末尾余白用にEnvironmentで配る。旧iOSでは自前
-    /// バーにならないため0
+    /// 自前タブバーの占有高さ。safeAreaInsetはTabView内へ
+    /// 伝わらないため、各スクロール画面の末尾余白用に
+    /// Environmentで配る。公式風（浮遊カプセル）は54pt、
+    /// 既存デザインの従来型バーは約42pt。既存デザインで
+    /// 0にするとフィード末尾がバーの後ろに隠れて
+    /// 出し切れない。旧iOSでは自前バーにならないため0
     private var customTabBarBottomInset: CGFloat {
         #if compiler(>=6.2)
-        if liquidGlass, #available(iOS 26.0, *) {
-            return 54
+        if #available(iOS 26.0, *) {
+            return liquidGlass ? 54 : 42
         }
         #endif
         return 0

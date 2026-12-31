@@ -365,27 +365,32 @@ private struct InfoButton: View {
 private extension View {
     func storageInfoSheet(_ info: Binding<StorageInfo?>) -> some View {
         sheet(item: info) { item in
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(item.title)
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    Spacer()
-                    Button(L("閉じる")) { info.wrappedValue = nil }
+            // 横画面のmediumでは長文が切れるためスクロール
+            // 可能にし、largeへも広げられるようにする
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text(item.title)
+                            .font(.headline)
+                            .foregroundColor(YTColor.primaryText)
+                        Spacer()
+                        Button(L("閉じる")) {
+                            info.wrappedValue = nil
+                        }
                         .font(.subheadline.weight(.semibold))
+                    }
+                    Text(item.message)
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(item.message)
-                    .font(.subheadline)
-                    .foregroundColor(YTColor.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .background(YTColor.background)
             .ytSheetContentWidth()
             .ytSheetBackground()
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
     }

@@ -666,7 +666,25 @@ private struct ShortPageView: View {
     /// 音源が本当に無い動画で毎回取り直さないよう試行を覚える
     @State private var audioFetchAttempted = false
     @ObservedObject private var avatarStore = AvatarStore.shared
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let api = InnerTubeData()
+
+    /// 横画面か。縦動画は中央表示で左右が空く形にし、
+    /// レールもページ高さに収まるよう詰める
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
+
+    /// 下部UIの左右余白。ページは左右セーフエリアを
+    /// 無視して全幅に広がるため、横画面ではノッチ分を
+    /// 足してタイトル・レールをセーフエリア内へ入れる
+    private var sidePadding: CGFloat {
+        guard isLandscape else { return 12 }
+        let safe = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+            .first?.safeAreaInsets ?? .zero
+        return max(safe.left, safe.right) + 12
+    }
 
     /// ショート項目自体はチャンネル情報を持たないため、解決済みの値を使う
     private var resolvedChannelID: String {
@@ -692,10 +710,17 @@ private struct ShortPageView: View {
             // （別々に配置すると差し替え時に中心がずれて
             // 再生開始の瞬間にガタッと動いて見える）
             GeometryReader { geo in
+                // 横画面は高さ基準の9:16枠を中央に置く。
+                // 幅いっぱいにfillすると上下が大幅に切れて
+                // 全体の約2割しか見えなくなる
+                let videoWidth = isLandscape
+                    ? min(geo.size.width,
+                          geo.size.height * 9.0 / 16.0)
+                    : geo.size.width
                 CachedImage(url: ITParse.shortsFirstFrameURL(
                                 videoID: short.id)
                             ?? short.thumbnailURL)
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: videoWidth, height: geo.size.height)
                     .clipped()
                     .overlay {
                         // 現在ページ判定では出さない。スクロール途中は
@@ -709,15 +734,20 @@ private struct ShortPageView: View {
                             // 枠はサムネイルと寸法を明示的に一致させる
                             // （overlay任せだと映像側の寸法がずれ、
                             // 再生開始の瞬間に位置が跳んで見える）
+                            // 横画面は枠内にfit（上下左右を
+                            // 切らない）。縦画面は従来通りfill
                             PlayerLayerView(player: player.player,
-                                            zoomed: true)
-                                .frame(width: geo.size.width,
+                                            zoomed: !isLandscape)
+                                .frame(width: videoWidth,
                                        height: geo.size.height)
                         }
                     }
                     // 差し替えにアニメーションを付けない
                     // （スクロールのスナップと干渉して跳ねる）
                     .transaction { $0.animation = nil }
+                    .frame(width: geo.size.width,
+                           height: geo.size.height,
+                           alignment: .center)
             }
             // 既存デザインでは映像・サムネイルもタブバー直上で止める。
             // Liquid Glass時も隙間を空けるためタブバー手前で止める
@@ -811,7 +841,7 @@ private struct ShortPageView: View {
                     Spacer(minLength: 0)
                     actionRail
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, sidePadding)
                 .padding(.bottom, 10)
                 .background(
                     LinearGradient(colors: [.clear, .black.opacity(0.55)],
@@ -961,7 +991,9 @@ private struct ShortPageView: View {
     }
 
     private var actionRail: some View {
-        VStack(spacing: 16) {
+        // 横画面はページ高さ（公式風バー時約308pt）に
+        // 収まるよう間隔を詰める（通常約311ptで上部が切れる）
+        VStack(spacing: isLandscape ? 8 : 16) {
             railButton(icon: likeState == 1 ? "heart.fill" : "heart",
                        label: Format.normalizeCountText(
                            shortLikeCountText ?? short.likeCountText)
@@ -1019,7 +1051,8 @@ private struct ShortPageView: View {
                                     ?? channelAvatarURL,
                                 maxPixelSize: 128)
                 }
-                .frame(width: 36, height: 36)
+                .frame(width: isLandscape ? 32 : 36,
+                       height: isLandscape ? 32 : 36)
                 .clipShape(RoundedRectangle(cornerRadius: 9))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
@@ -1145,11 +1178,12 @@ private struct ShortPageView: View {
     }
 
     private func railLabel(icon: String, label: String) -> some View {
-        VStack(spacing: 4) {
+        VStack(spacing: isLandscape ? 2 : 4) {
             Image(systemName: icon)
-                .font(.system(size: 20))
+                .font(.system(size: isLandscape ? 17 : 20))
                 .foregroundColor(.white)
-                .frame(width: 40, height: 40)
+                .frame(width: isLandscape ? 34 : 40,
+                       height: isLandscape ? 34 : 40)
                 .ytFrostedCircle(fallback: Color.black.opacity(0.45))
             if !label.isEmpty {
                 Text(label)
@@ -1488,7 +1522,12 @@ private struct CreatorChannelPageView: View {
     /// 閉じて別のクリエイターを開き直した時に、前の取得結果が
     /// 新しいページへ書き込まれないようにする世代
     @State private var loadGeneration = 0
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let api = InnerTubeData()
+
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
 
     private enum SortOrder: String, CaseIterable {
         case newest = "新しい順"
@@ -1528,7 +1567,7 @@ private struct CreatorChannelPageView: View {
                 colors: [Color(red: 0.23, green: 0.04, blue: 0.04),
                          YTColor.background],
                 startPoint: .top, endPoint: .bottom)
-                .frame(height: 420)
+                .frame(height: isLandscape ? 240 : 420)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 .allowsHitTesting(false)
@@ -1658,14 +1697,17 @@ private struct CreatorChannelPageView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 10) {
-            AvatarView(url: displayAvatarURL, size: 96,
+        // 横画面はヘッダーが画面高を超えてグリッドが
+        // 見えなくなるため、アバター・余白を小さくする
+        VStack(spacing: isLandscape ? 6 : 10) {
+            AvatarView(url: displayAvatarURL,
+                       size: isLandscape ? 56 : 96,
                        initial: displayTitle)
-                .padding(.top, 56)
+                .padding(.top, isLandscape ? 20 : 56)
 
             Text(displayTitle.isEmpty
                     ? L("このクリエイターのショート") : displayTitle)
-                .font(.title.bold())
+                .font(isLandscape ? .title3.bold() : .title.bold())
                 .foregroundColor(YTColor.primaryText)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
@@ -1694,10 +1736,12 @@ private struct CreatorChannelPageView: View {
                             fullWidth: true) {
                 Task { await toggleSubscribe() }
             }
+            // 横画面で全幅（約700pt）の横長ボタンにしない
+            .frame(maxWidth: isLandscape ? 320 : .infinity)
             .padding(.horizontal, 16)
             .padding(.top, 4)
         }
-        .padding(.bottom, 16)
+        .padding(.bottom, isLandscape ? 10 : 16)
     }
 
     private var sortChips: some View {

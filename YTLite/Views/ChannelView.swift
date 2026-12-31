@@ -8,6 +8,13 @@ struct ChannelView: View {
     @EnvironmentObject private var session: PlaybackSession
     @Environment(\.ytCustomTabBarBottomInset)
     private var tabBarBottomInset
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// 横画面か。ヘッダーが画面高を埋めて動画が見えなく
+    /// なるため、バナー・アバター等を小さくする
+    private var isLandscape: Bool {
+        verticalSizeClass == .compact
+    }
 
     @State private var channel: ChannelItem?
     @State private var selectedTab: ChannelTab = .videos
@@ -169,17 +176,19 @@ struct ChannelView: View {
     /// （collapsibleHeader）と同じ寸法で高さを確保し、
     /// 取得完了時の跳ねを無くす
     private var channelHeaderSkeleton: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading,
+               spacing: isLandscape ? 6 : 10) {
             Rectangle()
                 .fill(YTColor.placeholder)
-                .frame(height: 90)
+                .frame(height: isLandscape ? 36 : 90)
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .padding(.horizontal, 12)
             HStack(alignment: .top, spacing: 14) {
                 Circle()
                     .fill(YTColor.placeholder)
-                    .frame(width: 72, height: 72)
+                    .frame(width: isLandscape ? 44 : 72,
+                           height: isLandscape ? 44 : 72)
                 VStack(alignment: .leading, spacing: 8) {
                     RoundedRectangle(cornerRadius: 4)
                         .fill(YTColor.placeholder)
@@ -198,9 +207,10 @@ struct ChannelView: View {
             RoundedRectangle(cornerRadius: 20)
                 .fill(YTColor.placeholder)
                 .frame(height: 38)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: isLandscape ? 280 : .infinity,
+                       alignment: .leading)
                 .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                .padding(.bottom, isLandscape ? 8 : 10)
         }
     }
 
@@ -222,12 +232,13 @@ struct ChannelView: View {
     /// バナー〜登録ボタン。内側は自然な高さのまま固定し、
     /// 畳みはchannelHeader側で一体に行う
     private func collapsibleHeader(_ channel: ChannelItem) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading,
+               spacing: isLandscape ? 6 : 10) {
             // バナー（AsyncImageのfillは画像の実寸で横に広がり、
             // ページ全体が画面幅を超えて左右が切れるため固定枠＋オーバーレイ）
             Rectangle()
                 .fill(YTColor.placeholder)
-                .frame(height: 90)
+                .frame(height: isLandscape ? 36 : 90)
                 .frame(maxWidth: .infinity)
                 .overlay {
                     CachedImage(url: channel.bannerURL)
@@ -236,12 +247,14 @@ struct ChannelView: View {
                 .padding(.horizontal, 12)
 
             HStack(alignment: .top, spacing: 14) {
-                AvatarView(url: channel.avatarURL, size: 72,
+                AvatarView(url: channel.avatarURL,
+                           size: isLandscape ? 44 : 72,
                            channelID: channel.id)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(channel.title)
-                        .font(.title3.bold())
+                        .font(isLandscape
+                              ? .headline.bold() : .title3.bold())
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(2)
                     if let handle = channel.customURL {
@@ -268,7 +281,7 @@ struct ChannelView: View {
                 Text(channel.descriptionText)
                     .font(.footnote)
                     .foregroundColor(YTColor.secondaryText)
-                    .lineLimit(2)
+                    .lineLimit(isLandscape ? 1 : 2)
                     .padding(.horizontal, 12)
             }
 
@@ -277,8 +290,11 @@ struct ChannelView: View {
                             fullWidth: true) {
                 Task { await toggleSubscribe() }
             }
+            // 横画面で全幅の横長ボタンにしない
+            .frame(maxWidth: isLandscape ? 280 : .infinity,
+                   alignment: .leading)
             .padding(.horizontal, 12)
-            .padding(.bottom, 10)
+            .padding(.bottom, isLandscape ? 8 : 10)
         }
         .fixedSize(horizontal: false, vertical: true)
     }

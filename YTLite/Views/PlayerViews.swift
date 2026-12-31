@@ -2273,6 +2273,15 @@ struct SeekBarView: View {
                     }
             )
             .animation(.easeOut(duration: 0.15), value: isScrubbing)
+            // ジェスチャーがキャンセルされてonEndedが来ない
+            // 場合にスクラブ状態が残らないよう、消える時に戻す
+            .onDisappear {
+                dragActive = false
+                dragIgnored = false
+                dragBaseTime = nil
+                scrubChapterIndex = nil
+                isScrubbing = false
+            }
         }
         // 枠沿いでも指判定は上に18pt取る（バー自体は下端）。
         // 以前は24ptで、その分だけ時間・矢印の列が上に浮いていた
@@ -2555,6 +2564,9 @@ private struct MiniTransitionTransformModifier: ViewModifier {
     var safeBottom: CGFloat
     var showMiniButtons: Bool
     var isPlaying: Bool
+    /// プレーヤー枠の実幅。横画面インラインは画面幅より
+    /// 狭いため、画面幅基準だと着地幅がミニ幅240とずれる
+    var frameWidth: CGFloat = 0
 
     /// ミニプレーヤーの寸法（幅240の16:9）
     private var miniSize: CGSize {
@@ -2574,8 +2586,9 @@ private struct MiniTransitionTransformModifier: ViewModifier {
         // 下は変えずに上と左右に大きくなる）。倍率はRootViewの
         // 全画面オーバーレイ開始倍率と揃え、切り替えで跳ばない
         if progress > 0 {
-            let screenW = UIScreen.main.bounds.width
-            let target = miniSize.width / screenW
+            let baseW = frameWidth > 0
+                ? frameWidth : UIScreen.main.bounds.width
+            let target = miniSize.width / baseW
             return CGFloat(1.0) - progress * (1.0 - target)
         }
         return 1.0 + fullscreenPull * 0.27
@@ -2803,6 +2816,8 @@ struct PlayerView: View {
     /// 原点を越えて反対側の動作には移らない
     @State private var portraitDragDirection: CGFloat = 0
     @State private var showSettings = false
+    /// プレーヤー枠の実幅（最小化遷移の倍率計算用）
+    @State private var playerFrameWidth: CGFloat = 0
     @State private var seekIndicator: String? = nil
     @State private var seekIndicatorRight = true
     @State private var isBoosting = false
@@ -3292,7 +3307,10 @@ struct PlayerView: View {
                     }
                     Spacer()
                 }
-                .padding(8)
+                .padding(.leading, 8 + (isFullscreenMode
+                                         ? windowSafeInsets.left : 0))
+                .padding(.top, 8 + (isFullscreenMode
+                                     ? windowSafeInsets.top : 0))
             }
 
             // シークバーはコントロール表示状態によらず同じものを
@@ -3316,8 +3334,12 @@ struct PlayerView: View {
                     Spacer()
                 }
                 .font(.title3)
-                .padding(.horizontal, 6)
-                .padding(.top, 2)
+                .padding(.leading, 6 + (isFullscreenMode
+                                         ? windowSafeInsets.left : 0))
+                .padding(.trailing, 6 + (isFullscreenMode
+                                          ? windowSafeInsets.right : 0))
+                .padding(.top, 2 + (isFullscreenMode
+                                     ? windowSafeInsets.top : 0))
             }
 
             // 横全画面の「その他の動画」欄・保存結果・設定パネル。
@@ -3505,6 +3527,17 @@ struct PlayerView: View {
         // 最小化ドラッグ自体は途中で切れない
         .allowsHitTesting(session.presentedVideo != nil
                           && !session.isMinimizing)
+        // 枠の実幅を測る（変換モディファイアより前で測らないと
+        // 縮小後の幅を拾ってしまう）
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { playerFrameWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { _, width in
+                        playerFrameWidth = width
+                    }
+            }
+        }
         // 指追従遷移の変換（角丸・縁取り・拡大率・位置と、最小化
         // 後半のミニボタン）は進行度を購読する外枠モディファイアに
         // 任せる。本体が進行度を購読すると、ドラッグのたびに
@@ -3521,7 +3554,8 @@ struct PlayerView: View {
             safeBottom: windowSafeInsets.bottom,
             showMiniButtons: !isFullscreenMode
                 && session.isMinimizing && !session.miniRevealed,
-            isPlaying: controller.isPlaybackActive))
+            isPlaying: controller.isPlaybackActive,
+            frameWidth: playerFrameWidth))
         // 上プル拡大は指に素早く付いてくるよう補間はごく短くする。
         // responseが長いと拡大が指から遅れて硬く感じる
         .animation(.interactiveSpring(response: 0.07,
@@ -3609,6 +3643,13 @@ struct PlayerView: View {
             }
             // 回転と一緒にその他の動画欄も閉じる
             showUpNext = false
+            // 設定パネルも回転で残さない（縦のボトムパネルと
+            // 横の右パネルで表示先が切り替わり、開いたまま
+            // 形だけ変わってしまうため）
+            showSettings = false
+            // 回転でシークドラッグがキャンセルされても
+            // スクラブ状態を残さない
+            isScrubbing = false
         }
         // 横→縦の遷移完了（インライン配置へ復帰）でシークバーを
         // フェードインさせる。映像レイヤーは共通のため、
@@ -3623,6 +3664,7 @@ struct PlayerView: View {
         .onChange(of: session.isFullscreen) { _, fullscreen in
             if !fullscreen {
                 showUpNext = false
+                showSettings = false
                 fullscreenTransition.upNextReveal = 0
                 if seekBarOpacity < 1 {
                     withAnimation(.easeOut(duration: 0.3)) {
@@ -3940,6 +3982,13 @@ struct PlayerView: View {
     /// 回転して縦に戻る、上プルで「その他の動画」欄が出る。
     /// 方向固定で一度のタッチではどちらかだけ（公式方式）
     private func fullscreenDragChanged(_ rawDown: CGFloat) {
+        // 設定／ライブチャットパネル表示中は、パネル外の
+        // プルでその他の動画欄を開いたり解除したりしない
+        guard !showSettings, fullscreenChatPanel == nil else {
+            fullscreenTransition.upNextReveal = 0
+            session.updateFullscreenDrag(downAmount: 0)
+            return
+        }
         let down = lockedFullscreenDrag(rawDown)
         if showUpNext {
             // 欄表示中：下プルで閉じる方向にだけ追従
@@ -3961,6 +4010,11 @@ struct PlayerView: View {
 
     private func fullscreenDragEnded(_ rawDown: CGFloat,
                                      _ predicted: CGFloat) {
+        guard !showSettings, fullscreenChatPanel == nil else {
+            resetFullscreenDragLock()
+            session.updateFullscreenDrag(downAmount: 0)
+            return
+        }
         // 判定も方向固定後の実効量で行う（原点まで
         // 戻して離せばキャンセルになる）
         let down = lockedFullscreenDrag(rawDown)
@@ -4039,7 +4093,8 @@ struct PlayerView: View {
                         .frame(maxWidth: .infinity,
                                maxHeight: .infinity,
                                alignment: .bottomTrailing)
-                        .padding(.trailing, 56)
+                        .padding(.trailing, interfaceLandscape
+                                 ? windowSafeInsets.right + 16 : 56)
                         .padding(.bottom, 20)
                     }
                     VStack {
@@ -4184,15 +4239,19 @@ struct PlayerView: View {
                         .contentShape(Rectangle())
                 }
             }
-            .padding(.leading, 24)
-            .padding(.trailing, 12)
+            .padding(.leading, 24 + (interfaceLandscape
+                                     ? windowSafeInsets.left : 0))
+            .padding(.trailing, 12 + (interfaceLandscape
+                                       ? windowSafeInsets.right : 0))
             .padding(.top, 10)
 
             if session.upNext.isEmpty {
                 Text(verbatim: L("関連動画を読み込み中…"))
                     .font(.footnote)
                     .foregroundColor(.white.opacity(0.7))
-                    .padding(.horizontal, 24)
+                    .padding(.leading, 24 + (interfaceLandscape
+                                              ? windowSafeInsets.left : 0))
+                    .padding(.trailing, 24)
                 Spacer()
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -4203,13 +4262,19 @@ struct PlayerView: View {
                             upNextCard(next, width: cardWidth)
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.leading, 24 + (interfaceLandscape
+                                              ? windowSafeInsets.left : 0))
+                    .padding(.trailing, 24 + (interfaceLandscape
+                                               ? windowSafeInsets.right : 0))
                     .padding(.bottom, 16)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity,
                alignment: .topLeading)
+        // 文字サイズ拡大でカード下部が欄から切れないよう
+        // Dynamic Typeの上限を付ける（通常時は不変）
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
     /// その他の動画カード：大きなサムネ（右下に再生時間バッジ）＋
@@ -4917,8 +4982,12 @@ struct MiniPlayerView: View {
         let safe = UIApplication.shared.connectedScenes
             .compactMap { ($0 as? UIWindowScene)?.keyWindow }
             .first?.safeAreaInsets ?? .zero
-        let safeTop = session.portraitSafeTop > 0
-            ? session.portraitSafeTop : safe.top
+        // 横画面は上セーフエリア（0）基準。縦画面の値を
+        // 使うとその分だけ下に浮いて止まる
+        let safeTop = screen.width > screen.height
+            ? safe.top
+            : (session.portraitSafeTop > 0
+               ? session.portraitSafeTop : safe.top)
         let restingTop = session.miniRestingFrame.height > 0
             ? session.miniRestingFrame.minY
             : screen.height - safe.bottom - 58 - miniHeight

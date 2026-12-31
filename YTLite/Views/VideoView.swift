@@ -3,11 +3,23 @@ import UIKit
 import Combine
 import NaturalLanguage
 
+/// インラインプレーヤーの寸法。縦画面は全幅16:9。
+/// 横画面は全幅だと高さが画面高を超えてシークバーが
+/// 画面外に出るため、下にコメントパネル分（200pt）を
+/// 残せる高さまで縮め、幅も16:9で連動させる
+private func inlinePlayerSize(_ geoSize: CGSize) -> CGSize {
+    if geoSize.width > geoSize.height {
+        let height = min(geoSize.width * 9.0 / 16.0,
+                         max(geoSize.height - 200, 160))
+        return CGSize(width: height * 16.0 / 9.0, height: height)
+    }
+    return CGSize(width: geoSize.width,
+                  height: geoSize.width * 9.0 / 16.0)
+}
+
 /// 全画面回転・プルで枠を動かすプレーヤーだけを切り出したビュー。
 /// 進行度はFullscreenTransitionStateだけが持ち、このビューと
-/// PlayerViewだけが購読する。動画ページ下部・ホーム・Musicは
-/// ドラッグや回転補間のたびに再評価されず、枠・オフセット・
-/// 不透明度の補間はCore Animation側の変換で進む
+/// PlayerViewだけが購読する
 private struct UnifiedPlayerView: View {
     @EnvironmentObject private var session: PlaybackSession
     @ObservedObject var fullscreenTransition: FullscreenTransitionState
@@ -43,10 +55,12 @@ private struct UnifiedPlayerView: View {
         let fullscreenChatTrailingInset = max(
             0, fullSize.width - (origin.x + geo.size.width))
 
-        // インライン配置（セーフエリア下の16:9）
-        var frameWidth = geo.size.width
-        var frameHeight = geo.size.width * 9.0 / 16.0
-        var frameX: CGFloat = 0
+        // インライン配置（セーフエリア下の16:9。横画面は
+        // 画面内に収まる寸法で中央寄せ）
+        let inlineSize = inlinePlayerSize(geo.size)
+        var frameWidth = inlineSize.width
+        var frameHeight = inlineSize.height
+        var frameX: CGFloat = (geo.size.width - inlineSize.width) / 2
         var frameY: CGFloat = 0
         var backdropOpacity: Double = 0
         var dragScale: CGFloat = 1
@@ -61,7 +75,10 @@ private struct UnifiedPlayerView: View {
             // インライン高さは短辺基準で固定する。現在の幅基準だと
             // 回転途中で幅と高さが入れ替わる瞬間に高さが跳ぶ
             let shortSide = min(fullSize.width, fullSize.height)
-            let inlineHeight = shortSide * 9.0 / 16.0
+            // 解除時は横画面のインライン寸法へ着地させる。
+            // 入る時は回転途中の跳ね防止で従来通り短辺基準
+            let inlineHeight = fullscreenTransition.entering
+                ? shortSide * 9.0 / 16.0 : inlineSize.height
             let baseHeight = inlineHeight
                 + (fullSize.height - inlineHeight) * progress
             // 上プルで入った時の開始倍率（インライン側の下端固定拡大
@@ -72,7 +89,8 @@ private struct UnifiedPlayerView: View {
             // それを超えた分だけ広げることで、縮む区間を無くす
             frameWidth = fullscreenTransition.entering
                 ? max(fullSize.width, shortSide * pullScale)
-                : fullSize.width
+                : inlineSize.width
+                    + (fullSize.width - inlineSize.width) * progress
             frameHeight = max(
                 fullscreenTransition.entering
                     ? min(frameWidth * 9.0 / 16.0,
@@ -81,7 +99,13 @@ private struct UnifiedPlayerView: View {
             // 着地位置はステータスバー表示中に記録したセーフエリアを
             // 使う。全画面中はステータスバー非表示でその場の値が
             // 変わり、インライン位置とずれてワープするため
-            let topInset = max(windowTopInset, session.portraitSafeTop)
+            // 横のまま解除する時はインライン上端（geo原点）へ
+            // 着地させる。縦画面のセーフエリアを使うと
+            // その分下へずれて跳ねる
+            let topInset = !fullscreenTransition.entering
+                    && fullSize.width > fullSize.height
+                ? origin.y
+                : max(windowTopInset, session.portraitSafeTop)
             // 縦→横では下端をインラインの下端に固定したまま枠を
             // 広げる（上プル拡大と同じ下端固定）
             let portraitTop = topInset
@@ -333,7 +357,7 @@ struct VideoView: View {
         // ZStackの兄弟＋zIndexでは下ドラッグで滑り降りたプレーヤーの上に
         // UIKit層のScrollViewコンテンツが被って隠れることがあった）
         GeometryReader { geo in
-            let playerHeight = geo.size.width * 9.0 / 16.0
+            let playerHeight = inlinePlayerSize(geo.size).height
             VStack(spacing: 0) {
                 // プレーヤーの高さ分の余白（16:9）。この下だけがスクロール領域
                 Color.clear
@@ -538,6 +562,11 @@ struct VideoView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .ignoresSafeArea(.keyboard, edges: .bottom)
         .navigationBarHidden(true)
+        // 全画面を解除したら横全画面チャット欄も閉じる
+        // （再び横にしても開いたまま復活させない）
+        .onChange(of: session.isFullscreen) { _, fullscreen in
+            if !fullscreen { fullscreenChatOpen = false }
+        }
         .onAppear {
             // 別動画ならコメント状態・下書きを初期化する
             // （パネル復元より前に行う）
@@ -3974,17 +4003,32 @@ private struct CommentPanelFrameModifier: ViewModifier {
     /// キーボード高さをそのまま持ち上げ量にすると、その分だけ
     /// 入力欄がキーボードより上へ行きすぎる
     let panelBottomOffset: CGFloat
+    /// 埋め込み表示（横全画面チャット欄）で下端に空ける量。
+    /// ホームインジケーターと入力欄が重ならないようにする
+    var bottomSafePadding: CGFloat = 0
 
     func body(content: Content) -> some View {
-        let currentHeight = layout.height ?? defaultHeight
+        // 回転前に決めた高さが残っていても現在の上限で丸める
+        // （縦で高くしたパネルが横画面で画面外へ出て
+        // 閉じられなくなるのを防ぐ）
+        let currentHeight = min(layout.height ?? defaultHeight ?? 0,
+                                maxHeight ?? defaultHeight ?? 0)
         let keyboardLift = max(0, keyboardHeight - panelBottomOffset)
+        // 横画面の小さいパネル（下限200pt）は、入力欄を
+        // 持ち上げるだけだと一覧がほぼ消えるため、
+        // キーボード分だけパネル自体を上へ伸ばす
+        let keyboardExpand = keyboardHeight > 0
+            && defaultHeight != nil && currentHeight < 320
+            ? keyboardLift : 0
         content
             // パネル表示時：キーボードが出たら入力欄だけをその高さ分
             // 持ち上げる（パネル自体は動かさず、下に背景を見せない）。
             // キーボードが無い時はホームインジケータ分を空ける
-            .padding(.bottom, defaultHeight == nil ? 0
-                     : (keyboardHeight > 0 ? keyboardLift : 24))
-            .frame(height: defaultHeight == nil ? nil : currentHeight)
+            .padding(.bottom, keyboardHeight > 0 ? keyboardLift
+                     : (defaultHeight == nil
+                        ? bottomSafePadding : 24))
+            .frame(height: defaultHeight == nil ? nil
+                   : currentHeight + keyboardExpand)
             .background(alignment: .top) {
                 if let defaultHeight {
                     // 角丸は上だけ。下まで丸めると画面下端の角に隙間が
@@ -3997,7 +4041,8 @@ private struct CommentPanelFrameModifier: ViewModifier {
                                            topTrailingRadius: 16,
                                            style: .continuous)
                         .fill(YTColor.background)
-                        .frame(height: (maxHeight ?? defaultHeight) + 80)
+                        .frame(height: (maxHeight ?? defaultHeight)
+                               + 80 + keyboardExpand)
                         .shadow(color: .black.opacity(0.35),
                                 radius: 12, y: -2)
                 } else if transparentBackground {
@@ -5002,7 +5047,9 @@ struct CommentsSheetView: View {
             .onChanged { value in
                 guard let defaultHeight else { return }
                 if dragStartHeight == nil {
-                    dragStartHeight = panelLayout.height ?? defaultHeight
+                    dragStartHeight = min(
+                        panelLayout.height ?? defaultHeight,
+                        maxHeight ?? defaultHeight)
                     dragStartOffset = panelLayout.offset
                 }
                 let base = dragStartHeight ?? defaultHeight
@@ -5202,7 +5249,9 @@ struct SaveToPlaylistSheet: View {
             }
             .ytSheetContentWidth()
             .ytSheetBackground()
-            .presentationDetents([.height(220)])
+            // 横画面＋キーボードで固定220ptだと画面いっぱいに
+            // なり公開範囲等が隠れるため、medium/largeにする
+            .presentationDetents([.medium, .large])
         }
     }
 
@@ -6062,6 +6111,10 @@ struct LiveChatView: View {
     @State private var panelLayout = CommentPanelLayoutState()
     @State private var dragStartHeight: CGFloat? = nil
     @State private var dragStartOffset: CGFloat = 0
+    /// キーボード高さ（コメントパネルと同じ実測方式。
+    /// 横全画面では画面の約半分を占めるため、入力欄を
+    /// 持ち上げないとキーボードに完全に隠れる）
+    @State private var keyboardHeight: CGFloat = 0
         @State private var messages: [InnerTubeData.LiveChatMessage] = []
     @State private var dismissedPinnedID: String? = nil
     /// 開いた瞬間から固定コメントが出ていると遷移が効かないため、
@@ -6552,8 +6605,23 @@ struct LiveChatView: View {
             layout: panelLayout,
             defaultHeight: defaultHeight,
             maxHeight: maxHeight,
-            keyboardHeight: 0,
-            panelBottomOffset: 0))
+            keyboardHeight: keyboardHeight,
+            panelBottomOffset: 0,
+            bottomSafePadding: 24))
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[
+                    UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            else { return }
+            let screenHeight = UIScreen.main.bounds.height
+            let height = max(0, screenHeight - frame.minY)
+            let duration = note.userInfo?[
+                UIResponder.keyboardAnimationDurationUserInfoKey]
+                as? Double ?? 0.25
+            withAnimation(.easeOut(duration: duration)) {
+                keyboardHeight = height
+            }
+        }
         .task(id: (modeToken ?? initialContinuation) + "\(chatRefreshCounter)") {
             if isReplay {
                 await pollReplay(from: modeToken ?? initialContinuation)
@@ -6725,7 +6793,9 @@ struct LiveChatView: View {
             .onChanged { value in
                 guard let defaultHeight else { return }
                 if dragStartHeight == nil {
-                    dragStartHeight = panelLayout.height ?? defaultHeight
+                    dragStartHeight = min(
+                        panelLayout.height ?? defaultHeight,
+                        maxHeight ?? defaultHeight)
                     dragStartOffset = panelLayout.offset
                 }
                 let base = dragStartHeight ?? defaultHeight

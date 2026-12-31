@@ -779,7 +779,8 @@ private struct MusicListBackSwipe<Content: View>: View {
             }
     }
 
-    /// 左端28pt以内から始まった横優勢のドラッグだけ
+    /// 左端（セーフエリア内側28pt以内）から始まった
+    /// 横優勢のドラッグだけ
     /// 追従する（縦スクロールや曲行タップと競合させない
     /// ため同時ジェスチャにする）。90pt以上、または
     /// 勢いよく離したら閉じる
@@ -788,8 +789,16 @@ private struct MusicListBackSwipe<Content: View>: View {
             .onChanged { value in
                 tapSuppressor.noteDragChanged()
                 if lockedHorizontal == nil {
+                    // 横画面は左セーフエリア約59ptの中身が
+                    // 始まる位置を基準にする（縦画面は0＋28）
+                    let safeLeft = UIApplication.shared
+                        .connectedScenes
+                        .compactMap {
+                            ($0 as? UIWindowScene)?.keyWindow
+                        }
+                        .first?.safeAreaInsets.left ?? 0
                     lockedHorizontal =
-                        value.startLocation.x <= 28
+                        value.startLocation.x <= safeLeft + 28
                         && value.translation.width > 0
                         && abs(value.translation.width)
                             > abs(value.translation.height)
@@ -877,6 +886,10 @@ private struct MusicDetailScrollLockConfigurator:
     }
 }
 
+/// 横画面の再生画面右欄だけをスクロール可能にする。
+/// 中身が欄高さに収まる通常時は中央寄せで動かず、
+/// エラー表示・音量バー・Dynamic Type拡大で溢れた
+/// 時だけスクロールで下端へ届く。縦画面は素通し
 private struct MusicViewContent: View {
     @Binding var isPresented: Bool
     /// 再生状態（isPlaying／ended等）はPlayerController側で
@@ -1673,18 +1686,20 @@ private struct MusicViewContent: View {
                          : smoothStep(nowPlayingProgress / 0.9))
             if currentTrack != nil {
                 nowPlayingBar
-                    .frame(maxWidth: verticalSizeClass == .compact
+                    .frame(maxWidth: miniBarBesideTabBar
                            ? max(geo.size.width - 425, 200)
                            : .infinity)
                     .frame(maxWidth: .infinity,
-                           alignment: verticalSizeClass == .compact
+                           alignment: miniBarBesideTabBar
                            ? (leftHanded ? .trailing : .leading)
                            : .center)
                     .padding(.horizontal, 8)
-                    // 横画面はタブバーの左の空きに入れる
+                    // 横画面・公式風はタブバー横の空きへ。
+                    // 既存デザインは全幅タブバーを覆わない
+                    // よう縦画面と同じくタブバーの上へ置く
                     .padding(.bottom,
-                             verticalSizeClass == .compact
-                             ? 8 : tabBarFootprint + 8)
+                             miniBarBesideTabBar
+                             ? 8 - 15 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
                     .opacity(1 - smoothStep(nowPlayingProgress / 0.6))
@@ -1816,6 +1831,9 @@ private struct MusicViewContent: View {
                                  / 0.4, 0), 1))
                 .animation(.easeInOut(duration: 0.3),
                            value: nowPlayingExpandedSettled)
+                // 回転で枠が移ったら中心も滑らかに追従する
+                .animation(.easeInOut(duration: 0.3),
+                           value: fullArtworkFrame)
                 // 曲が変わる／抽出が終わると波形の色も
                 // 背景と同じ速さで滑らかに移る
                 .animation(.easeInOut(duration: 0.6),
@@ -2241,12 +2259,31 @@ private struct MusicViewContent: View {
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
         if useFloatingTabBar { return 44 }
+        // タブバーの下げ分（公式風は縦10pt・横15pt、既存は
+        // 横15ptのみ）を引く。ミニバー・トースト・末尾余白
+        // がタブバー上端に追従する
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
             return 54
+                - (verticalSizeClass == .compact ? 15 : 10)
         }
         #endif
         return 42
+            - (verticalSizeClass == .compact ? 15 : 0)
+    }
+
+    /// 横画面でミニバーをタブバー横の空きに入れられるか。
+    /// 公式風カプセル（Liquid Glass・iOS 26）だけ空きが
+    /// あり、既存デザイン／旧iOSの全幅タブバーでは
+    /// ミニバーがタブを覆ってしまうため対象外
+    private var miniBarBesideTabBar: Bool {
+        guard verticalSizeClass == .compact else { return false }
+        #if compiler(>=6.2)
+        if liquidGlass, #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
     }
 
     /// スクロール末尾の余白。システム型はタブバー分の
@@ -2255,7 +2292,15 @@ private struct MusicViewContent: View {
     /// タブ中身へ伝わらないため、バー高さ分を足す
     /// （最下部がバーの後ろに隠れて出し切れなくなるため）
     private func contentBottomPadding(_ base: CGFloat) -> CGFloat {
-        useFloatingTabBar
+        // 横画面・公式風ではミニバーが下端から64pt
+        // （高さ56＋余白8）までしか覆わないため、
+        // 末尾余白は72ptあれば足りる。既存デザインは
+        // ミニバーがタブバーの上に全幅で乗る分
+        // （42＋8＋56＝106pt）が必要なので従来通り
+        if miniBarBesideTabBar, base >= 72 {
+            return 72
+        }
+        return useFloatingTabBar
             ? base : base + tabBarFootprint
     }
 
@@ -4289,9 +4334,13 @@ private struct MusicViewContent: View {
                 }
                 Text(title)
                     .font(.subheadline)
-                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
+                    // 欄幅332−アイコン40−間隔10＝282ptを
+                    // 上限に省略する。幅は固定上限なので
+                    // 伸縮アニメーション中に狭まって
+                    // 一時的に…になることはない
+                    .frame(maxWidth: 282, alignment: .leading)
                 Spacer()
             }
             .contentShape(Rectangle())
@@ -5065,8 +5114,13 @@ private struct MusicViewContent: View {
                         value.translation.height > 0
                         && abs(value.translation.height)
                             > abs(value.translation.width) * 1.2
-                        && ((!showLyrics && !showMusicComments)
-                            || value.startLocation.y < 120)
+                        && (verticalSizeClass == .compact
+                            // 横画面はヘッダー（48pt）付近だけ。
+                            // 本文ドラッグで画面が動くと
+                            // スクロールしたように見えるため
+                            ? value.startLocation.y < 56
+                            : (!showLyrics && !showMusicComments)
+                                || value.startLocation.y < 120)
                 }
                 guard nowPlayingPullLocked == true else { return }
                 if isFirst {
@@ -5198,7 +5252,7 @@ private struct MusicViewContent: View {
     }
 
     private func nowPlayingView(_ track: VideoItem) -> some View {
-        // 横画面では高さが足りないためスクロールできる形にする
+        // 横画面ではスクロールさせず高さ内に収める
         GeometryReader { geo in
         ScrollView(showsIndicators: false) {
         VStack(spacing: 0) {
@@ -5314,11 +5368,14 @@ private struct MusicViewContent: View {
                 // 従来の正方形（310／268）の中に比率枠を
                 // 収める。横長は横幅いっぱい・縦は短く、
                 // 縦長は高さいっぱい・横は狭くなる
+                // 横画面で波形ONの時は、波形枠（長辺×1.42）が
+                // 左欄高さ（画面372−ヘッダー48＝324pt）に
+                // 収まるよう上限を210pt（枠約298pt）へ下げる
                 .frame(maxWidth: verticalSizeClass == .compact
-                       ? 260
+                       ? (waveformStyle == .off ? 260 : 210)
                        : waveformStyle == .off ? 310 : 268,
                        maxHeight: verticalSizeClass == .compact
-                       ? 260
+                       ? (waveformStyle == .off ? 260 : 210)
                        : waveformStyle == .off ? 310 : 268)
                 .animation(.easeInOut(duration: 0.3),
                            value: waveformStyle)
@@ -5396,7 +5453,8 @@ private struct MusicViewContent: View {
                 // 曲切替時に前曲の位置で伸びないよう作り直す
                 .id(track.id)
                 .padding(.horizontal, 24)
-                .padding(.top, musicVolumeBar ? 10 : 18)
+                .padding(.top, musicVolumeBar ? 10
+                         : verticalSizeClass == .compact ? 8 : 18)
 
             HStack(spacing: 0) {
                 Button {
@@ -5453,8 +5511,10 @@ private struct MusicViewContent: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 24)
-            .padding(.top, musicVolumeBar ? 8 : 18)
-            .padding(.bottom, musicVolumeBar ? 2 : 18)
+            .padding(.top, musicVolumeBar ? 8
+                     : verticalSizeClass == .compact ? 8 : 18)
+            .padding(.bottom, musicVolumeBar ? 2
+                     : verticalSizeClass == .compact ? 8 : 18)
             // 音量バーON時は再生ボタン類を14pt上げ、
             // シークバーと音量バーとの距離を揃える
             .offset(y: musicVolumeBar ? -18 : 0)
@@ -5556,23 +5616,25 @@ private struct MusicViewContent: View {
                 .accessibilityLabel(L("キュー"))
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, musicVolumeBar ? 12 : 18)
+            .padding(.bottom, musicVolumeBar ? 12
+                     : verticalSizeClass == .compact ? 8 : 18)
             }
             .frame(maxWidth: .infinity)
             }
-            .frame(maxHeight: verticalSizeClass == .compact
-                   ? .infinity : nil)
+            .frame(maxHeight: .infinity)
             .padding(.horizontal, verticalSizeClass == .compact
                      ? 24 : 0)
         }
-        // 横画面は高さを画面内に固定する。minHeightだけだと
+        // 縦横とも高さを画面内に固定する。minHeightだけだと
         // ScrollView内では高さ提案が無制限になり、歌詞・
-        // コメント欄（maxHeight: .infinity）が無限に伸びる
-        .frame(minHeight: geo.size.height,
-               maxHeight: verticalSizeClass == .compact
-                   ? geo.size.height : .infinity)
+        // コメント欄（maxHeight: .infinity）が無限に伸びて
+        // 操作系が画面外へ押し出される。横で歌詞を出して
+        // 縦に戻した時に顕著だった
+        .frame(height: geo.size.height)
         }
-        .scrollDisabled(verticalSizeClass == .compact)
+        // 縦横とも再生画面自体はスクロールさせない
+        .scrollDisabled(true)
+        .scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 背景はchromeBody側の1枚が担う（256pxは
@@ -5833,6 +5895,13 @@ private struct MusicViewContent: View {
         }
         .simultaneousGesture(nowPlayingPullGesture)
         .position(x: centerX, y: centerY)
+        // 回転で実測枠が移ったら旧位置に残らず追従する。
+        // 展開度（progress）の変化では発火しないため、
+        // 開閉・プルの指追従は従来通り
+        .animation(.easeInOut(duration: 0.3),
+                   value: fullArtworkFrame)
+        .animation(.easeInOut(duration: 0.3),
+                   value: barArtworkFrame)
         // allowsHitTestingは最後に付ける。ジェスチャより前に
         // 付けると外側のタップ／ドラッグ判定が残り、歌詞表示中も
         // 見えないアートワークがタッチを奪っていた
@@ -9194,13 +9263,9 @@ private struct MusicSeekBar: View {
 /// 下に出し、タップで出力先変更シートが開く
 private struct AirPlayRouteView: View {
     @State private var routeName = ""
-    @State private var pipelineText = ""
-    @State private var routeIcon = "airplayaudio"
-    @State private var showSheet = false
 
     var body: some View {
-        // タップで直接標準ピッカー、長押しで
-        // Audio Pipelineシート
+        // タップで直接標準ピッカー
         // デバイス名はレイアウト外（overlay）に置く。
         // 出入りで下段ボタンの高さと位置が変わらない
         RoutePickerRepresentable(tint: .white)
@@ -9217,70 +9282,12 @@ private struct AirPlayRouteView: View {
                 }
             }
         .contentShape(Rectangle())
-        .onLongPressGesture { showSheet = true }
         .onAppear { updateRoute() }
         .onReceive(NotificationCenter.default.publisher(
             for: AVAudioSession.routeChangeNotification)) { _ in
             updateRoute()
         }
         .accessibilityLabel(L("AirPlay"))
-        .sheet(isPresented: $showSheet) {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(L("オーディオ出力先"))
-                    .font(.headline)
-                HStack {
-                    Image(systemName: routeIcon)
-                        .foregroundColor(.secondary)
-                    Text(routeName.isEmpty
-                         ? L("スピーカー") : routeName)
-                    Spacer()
-                    RoutePickerRepresentable()
-                        .frame(width: 44, height: 36)
-                }
-                Divider()
-                DisclosureGroup {
-
-                    VStack(spacing: 6) {
-                        pipelineNode(L("音源"))
-                        pipelineArrow
-                        pipelineNode(L("デコード"))
-                        pipelineArrow
-                        pipelineNode(pipelineText.isEmpty
-                                     ? L("セッション")
-                                     : pipelineText)
-                        pipelineArrow
-                        pipelineNode(routeName.isEmpty
-                                     ? L("スピーカー") : routeName)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 8)
-                } label: {
-                    Label("Audio Pipeline",
-                          systemImage: "waveform")
-                }
-                Spacer()
-            }
-            .padding(24)
-            .ytSheetContentWidth()
-            .ytSheetBackground()
-            .presentationDetents([.medium])
-        }
-    }
-
-    private func pipelineNode(_ text: String) -> some View {
-        Text(text)
-            .font(.caption2)
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(Color.white.opacity(0.12))
-            .clipShape(Capsule())
-    }
-
-    private var pipelineArrow: some View {
-        Image(systemName: "arrow.down")
-            .font(.caption2)
-            .foregroundColor(.secondary)
     }
 
     private func updateRoute() {
@@ -9288,33 +9295,10 @@ private struct AirPlayRouteView: View {
             .currentRoute.outputs
         guard let output = outputs.first else {
             routeName = ""
-            pipelineText = ""
             return
         }
         routeName = output.portType == .builtInSpeaker
             ? "" : output.portName
-        switch output.portType {
-        case .headphones, .bluetoothA2DP, .bluetoothLE,
-             .bluetoothHFP:
-            routeIcon = "headphones"
-        case .builtInSpeaker:
-            routeIcon = "speaker.wave.2"
-        case .airPlay:
-            routeIcon = "airplayaudio"
-        case .carAudio:
-            routeIcon = "car"
-        case .HDMI, .displayPort:
-            routeIcon = "tv"
-        default:
-            routeIcon = "airplayaudio"
-        }
-        let session = AVAudioSession.sharedInstance()
-        let rate = session.sampleRate
-        let channels = session.outputNumberOfChannels
-        pipelineText = rate > 0 && channels > 0
-            ? String(format: "%.1fkHz · %dch",
-                     rate / 1000, channels)
-            : ""
     }
 
     private struct RoutePickerRepresentable: UIViewRepresentable {

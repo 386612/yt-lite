@@ -71,6 +71,11 @@ struct RootView: View {
     @State private var lastCustomTabTapIndex = -1
     @State private var lastCustomTabTapAt = Date.distantPast
     @State private var chromeHidden = false
+    /// ソフトウェアキーボード表示中か。自前タブバーは
+    /// safeAreaInsetに置くため、そのままだとキーボードで
+    /// 縮んだセーフエリアに追従してキーボード上へ浮く。
+    /// 表示中はバーを隠す（検索・コメント入力時）
+    @State private var keyboardVisible = false
     @State private var playerRateWarning: String?
 
     /// 公式風タブバーが実際に使えるか（Liquid Glass設定で
@@ -100,6 +105,20 @@ struct RootView: View {
     /// 自前タブバーを敷くか（既存／公式風）
     private var showCustomBar: Bool {
         useCustomTabBar
+    }
+
+    /// タブバーを下げている量（公式風は縦10pt・横15pt、
+    /// 既存は横15ptのみ）。ミニプレーヤーも同じだけ下げて
+    /// タブバーとの隙間を保つ。消えるゾーンは定位置基準
+    /// のため一緒に下がる
+    private var tabBarLowering: CGFloat {
+        if useOfficialTabBar {
+            return verticalSizeClass == .compact ? 15 : 10
+        }
+        if useCustomTabBar {
+            return verticalSizeClass == .compact ? 15 : 0
+        }
+        return 0
     }
 
 
@@ -436,11 +455,28 @@ struct RootView: View {
                     }
                 }
             }
-            // 横画面では左右セーフエリア分も伸ばし、
-            // すりガラスと区切り線が端で切れないようにする
-            .ignoresSafeArea(edges: [.bottom, .leading, .trailing])
+            // 縦画面では左右セーフエリア分も伸ばし、
+            // すりガラスと区切り線が端で切れないようにする。
+            // 横画面は公式風と揃えて393ptに短くするため、
+            // 背景もバーの幅だけにし、左右へは伸ばさない
+            .ignoresSafeArea(edges: verticalSizeClass == .compact
+                             ? [.bottom]
+                             : [.bottom, .leading, .trailing])
             .animation(.easeInOut(duration: 0.2), value: dark)
         }
+        // 横画面は公式風タブバーと同じく最大幅393ptで
+        // 右寄せ（左利き時は左寄せ）にし、少し下げる。
+        // 全幅のままだと項目が大きく離れ、Musicミニバー側の
+        // 空き配置とも揃わない
+        .frame(maxWidth: verticalSizeClass == .compact
+               ? 393 : .infinity)
+        .frame(maxWidth: .infinity,
+               alignment: verticalSizeClass == .compact
+               ? (leftHanded ? .leading : .trailing)
+               : .center)
+        .padding(.horizontal,
+                 verticalSizeClass == .compact ? 16 : 0)
+        .offset(y: verticalSizeClass == .compact ? 15 : 0)
     }
 
     /// ショートカットの再生コマンドが来ていたら、Musicの
@@ -479,16 +515,24 @@ struct RootView: View {
             // ミニプレーヤーを新しい隅へ吸い付け直す。オフセットは
             // 回転前の画面寸法で決まっているため、そのままだと
             // 横画面でセーフエリア外へ出たり中央に残ったりする
-            let safe = UIApplication.shared.connectedScenes
+            let window = UIApplication.shared.connectedScenes
                 .compactMap { ($0 as? UIWindowScene)?.keyWindow }
-                .first?.safeAreaInsets ?? .zero
+                .first
+            let safe = window?.safeAreaInsets ?? .zero
             var offset = session.miniBaseOffset
             if offset.width < 0 {
                 offset.width = (safe.left + 10) - frame.minX
             }
             if offset.height < 0 {
-                let safeTop = session.portraitSafeTop > 0
-                    ? session.portraitSafeTop : safe.top
+                // 横画面の上セーフエリアは0のため、縦画面の
+                // 値を流用すると上隅から約69pt下に浮く。
+                // 横画面では現在の上セーフエリアを基準にする
+                let landscape = (window?.bounds.width ?? 0)
+                    > (window?.bounds.height ?? 0)
+                let safeTop = landscape
+                    ? safe.top
+                    : (session.portraitSafeTop > 0
+                       ? session.portraitSafeTop : safe.top)
                 offset.height = (safeTop + 10) - frame.minY
             }
             if offset != session.miniBaseOffset {
@@ -791,7 +835,7 @@ struct RootView: View {
             // 各画面側で足す。Music表示中は同じバーのボタン
             // だけが切り替わる
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showCustomBar {
+                if showCustomBar, !keyboardVisible {
                     Group {
                         if useOfficialTabBar {
                             officialTabBar
@@ -878,7 +922,9 @@ struct RootView: View {
                     }
                     .padding(.trailing, 10)
                     .padding(.bottom, showCustomBar
-                             ? customTabBarHeight + 7 : 58) // タブバーの上
+                             ? customTabBarHeight + 7
+                                 - tabBarLowering
+                             : 58) // タブバーの上（下げ分も追従）
                     // 差し替え直前（miniRevealed）から先に表示して
                     // 動画ページ側プレーヤーに重ねる。差し替えと同時に
                     // 出すと初回フレーム待ちで黒く点滅する。
@@ -978,6 +1024,18 @@ struct RootView: View {
 
         }
         .statusBarHidden(session.isFullscreen)
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillShowNotification)) { note in
+            let height = (note.userInfo?[
+                UIResponder.keyboardFrameEndUserInfoKey]
+                as? CGRect)?.height ?? 0
+            // ハードウェアキーボードの小さなバーでは隠さない
+            if height > 100 { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
+        }
         // インターフェースが実際に横向きかを実寸でセッションへ伝える
         // （ジェスチャー座標変換と全画面解除の完了判定に使う）
         .background {
@@ -1126,7 +1184,7 @@ struct RootView: View {
             CreateSheetView()
                 .ytSheetContentWidth()
                 .ytSheetBackground()
-                .presentationDetents([.height(280)])
+                .presentationDetents([.height(340)])
                 .presentationDragIndicator(.visible)
         }
     }
@@ -1363,9 +1421,17 @@ struct OpenFromThumbnail: ViewModifier {
     func body(content: Content) -> some View {
         if let frame = session.openSourceFrame, flags.openProgress < 1 {
             let screen = UIScreen.main.bounds
+            // ページ実幅はセーフエリア内幅。横画面で画面幅
+            // （852pt）基準にすると倍率も重ねる画像も
+            // 大きくなり、着地位置とずれる
+            let safe = UIApplication.shared.connectedScenes
+                .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+                .first?.safeAreaInsets ?? .zero
+            let pageWidth = max(screen.width - safe.left
+                                - safe.right, 1)
             let progress = flags.openProgress
             // サムネイル幅＝ページ幅×倍率になる倍率から1へ
-            let startScale = frame.width / screen.width
+            let startScale = frame.width / pageWidth
             let scale = startScale + (1 - startScale) * progress
             // 縮小したページ上端がサムネイル上端に来るオフセットから0へ
             let startOffsetX = frame.midX - screen.width / 2
@@ -1376,8 +1442,8 @@ struct OpenFromThumbnail: ViewModifier {
                 .overlay(alignment: .top) {
                     CachedImage(url: session.currentThumbnailURL,
                                 usesCachedImageOnly: true)
-                        .frame(width: screen.width,
-                               height: screen.width * 9.0 / 16.0)
+                        .frame(width: pageWidth,
+                               height: pageWidth * 9.0 / 16.0)
                         .clipped()
                         .opacity(Double(1.0 - progress))
                         .allowsHitTesting(false)

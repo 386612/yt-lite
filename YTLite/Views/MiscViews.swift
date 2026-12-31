@@ -64,26 +64,29 @@ struct LyricsProviderInfoSheet: View {
     var provider: LyricsProvider
     var onClose: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(provider.displayName)
-                    .font(.headline)
-                    .foregroundColor(YTColor.primaryText)
-                Spacer()
-                Button(L("閉じる")) { onClose() }
-                    .font(.subheadline.weight(.semibold))
+        // 横画面のmedium（約196pt）では本文が切れるため
+        // スクロール可能にし、largeへも広げられるようにする
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(provider.displayName)
+                        .font(.headline)
+                        .foregroundColor(YTColor.primaryText)
+                    Spacer()
+                    Button(L("閉じる")) { onClose() }
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(provider.detail)
+                    .font(.caption)
+                    .foregroundColor(.gray)
+                Text(verbatim: provider.infoText)
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.secondaryText)
             }
-            Text(provider.detail)
-                .font(.caption)
-                .foregroundColor(.gray)
-            Text(verbatim: provider.infoText)
-                .font(.subheadline)
-                .foregroundColor(YTColor.secondaryText)
-            Spacer()
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .ytSheetBackground()
     }
 }
@@ -163,7 +166,9 @@ struct CreateSheetView: View {
             }
             .ytSheetContentWidth()
             .ytSheetBackground()
-            .presentationDetents([.height(220)])
+            // 横画面＋キーボードで固定220ptだと画面いっぱいに
+            // なり公開範囲等が隠れるため、medium/largeにする
+            .presentationDetents([.medium, .large])
         }
         .alert("YTLite", isPresented: Binding(
             get: { alertMessage != nil },
@@ -2413,6 +2418,11 @@ struct MyPageView: View {
                                 center: UnitPoint(
                                     x: geo.size.width > 0
                                         ? (gradientCenterXValue
+                                           // 640ptカラムの中央寄せ分。
+                                           // これが無いと横画面で中心が
+                                           // アイコンから約47pt左へずれる
+                                           + max(0, (geo.size.width
+                                                      - 640) / 2)
                                            + geo.size.width / 2)
                                             / (geo.size.width * 2)
                                         : 0.12,
@@ -4074,24 +4084,27 @@ struct SettingsSheetView: View {
             loginTask = nil
         }
         .sheet(item: $settingsInfo) { info in
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(info.title)
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    Spacer()
-                    Button(L("閉じる")) { settingsInfo = nil }
-                        .font(.subheadline.weight(.semibold))
+            // 横画面のmediumでは長文が切れるためスクロール
+            // 可能にし、largeへも広げられるようにする
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text(info.title)
+                            .font(.headline)
+                            .foregroundColor(YTColor.primaryText)
+                        Spacer()
+                        Button(L("閉じる")) { settingsInfo = nil }
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text(info.message)
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.secondaryText)
                 }
-                Text(info.message)
-                    .font(.subheadline)
-                    .foregroundColor(YTColor.secondaryText)
-                Spacer()
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .ytSheetContentWidth()
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .ytSheetBackground()
         }
     }
@@ -6381,24 +6394,25 @@ struct LyricsProviderSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(YTColor.background, for: .navigationBar)
         .sheet(isPresented: $showInfo) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(verbatim: L("歌詞の取得順"))
-                        .font(.headline)
-                        .foregroundColor(YTColor.primaryText)
-                    Spacer()
-                    Button(L("閉じる")) { showInfo = false }
-                        .font(.subheadline.weight(.semibold))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text(verbatim: L("歌詞の取得順"))
+                            .font(.headline)
+                            .foregroundColor(YTColor.primaryText)
+                        Spacer()
+                        Button(L("閉じる")) { showInfo = false }
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text(verbatim: L("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。"))
+                        .font(.subheadline)
+                        .foregroundColor(YTColor.secondaryText)
                 }
-                Text(verbatim: L("上から順に取得する。同期歌詞が見つかればプレーン（同期なし）より優先し、同種内では上の提供元を採用する。OFFの提供元は取得しない。"))
-                    .font(.subheadline)
-                    .foregroundColor(YTColor.secondaryText)
-                Spacer()
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
             .ytSheetContentWidth()
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
             .ytSheetBackground()
         }
         .sheet(item: $infoProvider) { provider in
