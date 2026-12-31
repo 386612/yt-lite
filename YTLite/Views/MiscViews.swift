@@ -3780,8 +3780,6 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
-    @AppStorage(Settings.sideTabBarLandscapeKey)
-    private var sideTabBarLandscape = false
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.tapDelayKey) private var tapDelay = false
     @AppStorage(Settings.miniTransitionAnimationKey)
@@ -5559,8 +5557,6 @@ struct SettingsSheetView: View {
                         Text("clear").tag("clear")
                     }
                 }
-                Toggle(LK("横画面でタブバーを右端に置く"),
-                       isOn: $sideTabBarLandscape)
                 HStack {
                     Text(verbatim: L("左上ロゴ文字"))
                     Spacer()

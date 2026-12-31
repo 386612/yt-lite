@@ -894,8 +894,7 @@ private struct MusicViewContent: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @AppStorage(Settings.sideTabBarLandscapeKey)
-    private var sideTabBarLandscape = false
+    @Namespace private var playlistMorph
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -2230,9 +2229,6 @@ private struct MusicViewContent: View {
     /// システム型は浮遊カプセル／従来型とも上端まで
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
-        // 右端タブバー時は下端にバーが無い
-        if sideTabBarLandscape,
-           verticalSizeClass == .compact { return 0 }
         if useFloatingTabBar { return 44 }
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
@@ -4189,60 +4185,114 @@ private struct MusicViewContent: View {
 
     // MARK: - プレイリスト／アルバム詳細
 
-    /// 横画面の左欄下に並べる他のプレイリスト（省略版）
+    /// 横画面の左欄下に並べるプレイリスト（省略版）。
+    /// 順番・表示／非表示はライブラリタブと同じ
     @ViewBuilder
     private func otherPlaylistsCompact(
         current: MusicItem) -> some View {
-        let others = orderedMyPlaylists
-        if !others.isEmpty {
+        let ids = libraryPlaylistIDs(includeHidden: false)
+        if !ids.isEmpty {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(others) { playlist in
-                        Button {
-                            withAnimation(.spring(
-                                response: 0.4,
-                                dampingFraction: 0.85)) {
-                            open(MusicItem(
-                                id: playlist.id,
-                                title: playlist.title,
-                                subtitle: playlist.videoCountText ?? "",
-                                thumbnailURL: playlist.thumbnailURL,
-                                videoID: nil,
-                                browseID: "VL" + playlist.id),
-                                 siblings: [])
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                CachedImage(
-                                    url: playlist.thumbnailURL)
-                                    .frame(
-                                        width: "VL" + playlist.id
-                                            == current.browseID
-                                            ? 48 : 36,
-                                        height: "VL" + playlist.id
-                                            == current.browseID
-                                            ? 48 : 36)
-                                    .cornerRadius(6)
-                                    .clipped()
-                                Text(playlist.title)
-                                    .font("VL" + playlist.id
-                                          == current.browseID
-                                          ? .headline : .subheadline)
-                                    .foregroundColor(
-                                        YTColor.primaryText)
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
+                    ForEach(ids, id: \.self) { id in
+                        if id == current.id
+                            || "VL" + id == current.browseID
+                            || (id == Self.likedPlaylistID
+                                && current.browseID
+                                    == MusicCacheStore
+                                        .likedBrowseID) {
+                            Color.clear.frame(height: 138)
+                        } else {
+                            compactPlaylistRow(
+                                id: id, current: current)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
-            .frame(width: 332, height: 150)
+            .frame(width: 332)
+            .frame(maxHeight: .infinity, alignment: .top)
             .padding(.leading, 14)
-            .padding(.bottom, 64)
+            .padding(.bottom, 72)
         }
+    }
+
+    @ViewBuilder
+    private func compactPlaylistRow(
+        id: String, current: MusicItem) -> some View {
+        let playlist = visibleMyPlaylists.first { $0.id == id }
+        let title = id == Self.cachedPlaylistID
+            ? L("オフライン")
+            : id == Self.likedPlaylistID
+            ? L("いいねした曲") : playlist?.title ?? ""
+        let isCurrent = id == current.id
+            || "VL" + id == current.browseID
+            || (id == Self.likedPlaylistID
+                && current.browseID
+                    == MusicCacheStore.likedBrowseID)
+        Button {
+            withAnimation(.spring(
+                response: 0.4, dampingFraction: 0.85)) {
+                if id == Self.cachedPlaylistID {
+                    openedList = MusicItem(
+                        id: Self.cachedPlaylistID,
+                        title: L("オフライン"),
+                        subtitle: Lf(
+                            "%@曲", "\(musicCache.items.count)"),
+                        thumbnailURL: musicCache.items.first
+                            .flatMap {
+                                musicCache.displayThumbnailURL(
+                                    for: $0)
+                            },
+                        videoID: nil, browseID: nil)
+                    openedTracks = cachedTracks
+                    isLoadingList = false
+                } else if id == Self.likedPlaylistID {
+                    open(MusicItem(
+                        id: MusicCacheStore.likedBrowseID,
+                        title: L("いいねした曲"),
+                        subtitle: "", thumbnailURL: nil,
+                        videoID: nil,
+                        browseID: MusicCacheStore.likedBrowseID),
+                         siblings: [])
+                } else if let playlist {
+                    open(MusicItem(
+                        id: playlist.id, title: playlist.title,
+                        subtitle: playlist.videoCountText ?? "",
+                        thumbnailURL: playlist.thumbnailURL,
+                        videoID: nil,
+                        browseID: "VL" + playlist.id),
+                         siblings: [])
+                }
+            }
+        } label: {
+            HStack(spacing: 10) {
+                if let playlist {
+                    CachedImage(url: playlist.thumbnailURL)
+                        .matchedGeometryEffect(
+                            id: "art-" + id, in: playlistMorph)
+                        .frame(width: 36, height: 36)
+                        .cornerRadius(6)
+                        .clipped()
+                } else {
+                    Image(systemName: id == Self.cachedPlaylistID
+                          ? "arrow.down.circle.fill" : "heart.fill")
+                        .frame(width: isCurrent ? 48 : 36,
+                               height: isCurrent ? 48 : 36)
+                        .background(YTColor.musicSurface(
+                            darkWhite: 0.18))
+                        .cornerRadius(6)
+                }
+                Text(title)
+                    .matchedGeometryEffect(
+                        id: "title-" + id, in: playlistMorph)
+                    .font(.subheadline)
+                    .foregroundColor(YTColor.primaryText)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func listView(_ list: MusicItem) -> some View {
@@ -4303,15 +4353,29 @@ private struct MusicViewContent: View {
                         videoID: isCachedList
                             ? tracks.first?.videoID : nil,
                         url: list.thumbnailURL))
+                    .matchedGeometryEffect(
+                        id: "art-" + (list.browseID.map {
+                            $0.hasPrefix("VL")
+                                ? String($0.dropFirst(2)) : $0
+                        } ?? list.id),
+                        in: playlistMorph)
                     .frame(width: 110, height: 110)
                     .background(YTColor.musicSurface(darkWhite: 0.15))
                     .cornerRadius(8)
                     .clipped()
                 VStack(alignment: .leading, spacing: 6) {
                     Text(list.title)
+                        .matchedGeometryEffect(
+                            id: "title-" + (list.browseID.map {
+                                $0.hasPrefix("VL")
+                                    ? String($0.dropFirst(2)) : $0
+                            } ?? list.id),
+                            in: playlistMorph)
                         .font(.headline)
                         .foregroundColor(YTColor.primaryText)
                         .lineLimit(3)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
                     if isCachedList || showsOfflineCount
                         || !list.subtitle.isEmpty {
                         Text(isCachedList || showsOfflineCount
@@ -4348,32 +4412,15 @@ private struct MusicViewContent: View {
                                           sourceBrowseID: listSourceBrowseID,
                                           shuffle: true)
                             } label: {
-                                if verticalSizeClass == .compact {
-                                    Label(L("シャッフル"),
-                                          systemImage: "shuffle")
-                                        .font(.subheadline.bold())
-                                        .fixedSize(horizontal: true,
-                                                   vertical: false)
-                                        .foregroundColor(YTColor.primaryText)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 8)
-                                        .background(
-                                        musicAmbientBackground
-                                            && currentTrack != nil
-                                            ? YTColor.musicOverlay(0.14)
-                                            : YTColor.musicSurface(darkWhite: 0.18))
-                                        .cornerRadius(18)
-                                } else {
-                                    Image(systemName: "shuffle")
-                                        .foregroundColor(YTColor.primaryText)
-                                        .frame(width: 36, height: 36)
-                                        .background(
-                                        musicAmbientBackground
-                                            && currentTrack != nil
-                                            ? YTColor.musicOverlay(0.14)
-                                            : YTColor.musicSurface(darkWhite: 0.18))
-                                        .clipShape(Circle())
-                                }
+                                Image(systemName: "shuffle")
+                                    .foregroundColor(YTColor.primaryText)
+                                    .frame(width: 36, height: 36)
+                                    .background(
+                                    musicAmbientBackground
+                                        && currentTrack != nil
+                                        ? YTColor.musicOverlay(0.14)
+                                        : YTColor.musicSurface(darkWhite: 0.18))
+                                    .clipShape(Circle())
                             }
                             .accessibilityLabel(L("シャッフル再生"))
                         }
@@ -4464,17 +4511,30 @@ private struct MusicViewContent: View {
                         .frame(width: 36,
                                height: verticalSizeClass == .compact
                                ? 22 : 44)
+                        .padding(.trailing,
+                                 verticalSizeClass == .compact
+                                 ? 14 : 0)
                         .contentShape(Rectangle())
                 }
             }
             .padding(14)
+            .padding(.top, verticalSizeClass == .compact
+                     ? CGFloat(libraryPlaylistIDs(
+                        includeHidden: false).firstIndex {
+                            $0 == list.id
+                                || "VL" + $0 == list.browseID
+                                || ($0 == Self.likedPlaylistID
+                                    && list.browseID
+                                        == MusicCacheStore
+                                            .likedBrowseID)
+                        } ?? 0) * 38 : 0)
             .frame(width: verticalSizeClass == .compact
                    ? 360 : nil,
                    alignment: .topLeading)
             .frame(maxHeight: verticalSizeClass == .compact
                    ? .infinity : nil,
                    alignment: .top)
-            .overlay(alignment: .bottomLeading) {
+            .overlay(alignment: .topLeading) {
                 if verticalSizeClass == .compact {
                     otherPlaylistsCompact(current: list)
                 }

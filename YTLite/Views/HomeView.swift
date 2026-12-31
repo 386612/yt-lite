@@ -58,9 +58,6 @@ struct HomeView: View {
                     topBar
                     chipsRow
                 }
-                .frame(height: chromeHidden ? 0 : nil,
-                       alignment: .top)
-                .clipped()
                 .offset(y: chromeHidden ? -110 : 0)
                 .opacity(chromeHidden ? 0 : 1)
                 .allowsHitTesting(!chromeHidden)
