@@ -599,7 +599,7 @@ struct SubscriptionsView: View {
                 })
                 .background {
                     YTFrostedBackground()
-                        .ignoresSafeArea(edges: .top)
+                        .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 }
             }
             // 検索はホームと同じ同一階層オーバーレイ
@@ -2410,16 +2410,22 @@ struct MyPageView: View {
                                 ],
                                 center: UnitPoint(
                                     x: geo.size.width > 0
-                                        ? gradientCenterXValue
-                                            / geo.size.width : 0.12,
+                                        ? (gradientCenterXValue
+                                           + geo.size.width / 2)
+                                            / (geo.size.width * 2)
+                                        : 0.12,
                                     y: (gradientCenterYValue
                                         + gradientTopOverflowValue)
                                         / gradientHeightValue),
                                 startRadius: 0,
                                 endRadius: gradientRadiusValue)
-                            .frame(width: geo.size.width,
+                            // 横画面で最大幅の外や左右
+                            // セーフエリアで途切れないよう
+                            // 左右へ広げて敷く
+                            .frame(width: geo.size.width * 2,
                                    height: gradientHeightValue)
-                            .offset(y: -gradientTopOverflowValue)
+                            .offset(x: -geo.size.width / 2,
+                                    y: -gradientTopOverflowValue)
                             .saturation(gradientSaturationValue)
                         }
                         .allowsHitTesting(false)
@@ -3774,6 +3780,8 @@ struct SettingsSheetView: View {
     // 表示
     @AppStorage(Settings.themeModeKey) private var themeMode = "dark"
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.sideTabBarLandscapeKey)
+    private var sideTabBarLandscape = false
     @AppStorage(Settings.skipDurationKey) private var skipDuration = 0.45
     @AppStorage(Settings.tapDelayKey) private var tapDelay = false
     @AppStorage(Settings.miniTransitionAnimationKey)
@@ -5551,6 +5559,8 @@ struct SettingsSheetView: View {
                         Text("clear").tag("clear")
                     }
                 }
+                Toggle(LK("横画面でタブバーを右端に置く"),
+                       isOn: $sideTabBarLandscape)
                 HStack {
                     Text(verbatim: L("左上ロゴ文字"))
                     Spacer()

@@ -40,6 +40,9 @@ struct RootView: View {
     @State private var scrollTopSignals = [0, 0, 0, 0, 0]
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Settings.liquidGlassKey) private var liquidGlass = true
+    @AppStorage(Settings.sideTabBarLandscapeKey)
+    private var sideTabBarLandscape = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// Music⇔YTLite切替アニメーション（設定→表示→フィードと起動）
     @AppStorage(Settings.modeSwitchAnimationKey)
     private var modeSwitchAnimation = "fade"
@@ -97,6 +100,12 @@ struct RootView: View {
     /// 自前タブバーを敷くか（既存／公式風）
     private var showCustomBar: Bool {
         useCustomTabBar
+    }
+
+    /// 横画面でタブバーを右端に縦置きするか
+    private var useSideTabBar: Bool {
+        sideTabBarLandscape && verticalSizeClass == .compact
+            && showCustomBar
     }
 
     /// 通常Liquid Glassのシステムタブバーが実際に表示されるか
@@ -317,6 +326,45 @@ struct RootView: View {
             onTap: { customTabBarTap($0) })
     }
 
+    /// 横画面用に右端へ縦置きするタブバー。
+    /// アイコンは横画面に合わせて正しい向きで並べる
+    private var sideTabBar: some View {
+        let items = customTabBarItems
+        let selected = customTabBarSelected
+        return VStack(spacing: 2) {
+            ForEach(Array(items.enumerated()), id: \.offset) {
+                index, item in
+                Button {
+                    customTabBarTap(index)
+                } label: {
+                    customTabIcon(
+                        index: index, icon: item.icon,
+                        iconSize: !musicMode && index == 2 ? 25 : 20,
+                        avatarSize: 24,
+                        selected: selected == index)
+                        .frame(width: 44, height: 44)
+                        .background(selected == index
+                                    ? YTColor.primaryText.opacity(0.16)
+                                    : Color.clear)
+                        .clipShape(Capsule())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.label.isEmpty
+                                    ? L("作成") : item.label)
+                .accessibilityAddTraits(selected == index
+                                        ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 4)
+        .background {
+            Capsule().fill(.ultraThinMaterial)
+            Capsule().fill(YTColor.background.opacity(0.65))
+        }
+        .padding(.trailing, 8)
+    }
+
     /// 既存デザイン用の従来型タブバー（全幅）。
     /// 常にすりガラスで、後ろのコンテンツがぼけて透ける。
     /// ショート表示中だけ、すりガラスの後ろは黒にする
@@ -333,9 +381,10 @@ struct RootView: View {
         let selected = customTabBarSelected
         return VStack(spacing: 0) {
             if !musicMode {
-                Divider().overlay(isShorts
-                                  ? Color.white.opacity(0.18)
-                                  : YTColor.divider)
+                // 区切り線は背景側で左右端まで引く（横画面で
+                // セーフエリア分だけ短く切れないように）。
+                // ここは高さだけ確保する
+                Divider().opacity(0)
             }
             HStack(spacing: 0) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -410,8 +459,20 @@ struct RootView: View {
                     Rectangle().fill(.ultraThinMaterial)
                     YTColor.background.opacity(0.65)
                 }
+                if !musicMode {
+                    VStack(spacing: 0) {
+                        Rectangle()
+                            .fill(isShorts
+                                  ? Color.white.opacity(0.18)
+                                  : YTColor.divider)
+                            .frame(height: 0.5)
+                        Spacer()
+                    }
+                }
             }
-            .ignoresSafeArea(edges: .bottom)
+            // 横画面では左右セーフエリア分も伸ばし、
+            // すりガラスと区切り線が端で切れないようにする
+            .ignoresSafeArea(edges: [.bottom, .leading, .trailing])
             .animation(.easeInOut(duration: 0.2), value: dark)
         }
     }
@@ -745,7 +806,7 @@ struct RootView: View {
             // 各画面側で足す。Music表示中は同じバーのボタン
             // だけが切り替わる
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showCustomBar {
+                if showCustomBar, !useSideTabBar {
                     Group {
                         if useOfficialTabBar {
                             officialTabBar
@@ -772,6 +833,16 @@ struct RootView: View {
                                     }
                             }
                         }
+                }
+            }
+            .safeAreaInset(edge: .trailing, spacing: 0) {
+                if useSideTabBar {
+                    sideTabBar
+                        .modifier(MusicPlayerExpansionFadeModifier(
+                            nowPlaying: musicState.nowPlaying,
+                            enabled: musicMode
+                                && session.isMusicTrack
+                                && session.currentVideo != nil))
                 }
             }
 

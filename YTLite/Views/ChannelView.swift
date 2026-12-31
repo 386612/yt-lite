@@ -111,7 +111,7 @@ struct ChannelView: View {
             headerBar
                 .background {
                     YTFrostedBackground()
-                        .ignoresSafeArea(edges: .top)
+                        .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 }
         }
         .toolbar(.hidden, for: .navigationBar)

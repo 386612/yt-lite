@@ -373,6 +373,7 @@ enum L10n {
         "中間の濃さ": "Middle opacity",
         "外観": "Appearance",
         "左上ロゴ文字": "Top-left logo text",
+        "横画面でタブバーを右端に置く": "Put tab bar on the right in landscape",
         "外側の濃さ": "Outer opacity",
         "中間位置": "Middle position",
         "外側位置": "Outer position",

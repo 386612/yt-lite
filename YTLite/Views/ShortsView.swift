@@ -443,7 +443,7 @@ private struct ShortsFeedView: View {
                     else { return }
                     onPlayRequest(id, videos)
                 }
-                .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 .onAppear {
                     if scrollsToCurrentOnAppear, let id = currentID {
                         proxy.scrollTo(id, anchor: .center)
@@ -1527,7 +1527,7 @@ private struct CreatorChannelPageView: View {
                 startPoint: .top, endPoint: .bottom)
                 .frame(height: 420)
                 .frame(maxHeight: .infinity, alignment: .top)
-                .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 .allowsHitTesting(false)
 
             ScrollView {

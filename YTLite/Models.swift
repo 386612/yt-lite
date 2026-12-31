@@ -334,6 +334,7 @@ enum Settings {
     /// デザイン（true=Liquid Glass / false=既存、デフォルトはLiquid Glass。
     /// iOS 26未満ではONでも従来の半透明黒フォールバックになる）
     static let liquidGlassKey = "ytlite.liquidGlass"
+    static let sideTabBarLandscapeKey = "ytlite.sideTabBarLandscape"
     /// 間奏表示（"off" / "dots" / "bar"、デフォルトはドット）
     static let interludeStyleKey = "ytlite.interludeStyle"
     /// オフラインモード（デフォルトOFF）。ONの間は

@@ -894,6 +894,8 @@ private struct MusicViewContent: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @AppStorage(Settings.sideTabBarLandscapeKey)
+    private var sideTabBarLandscape = false
     /// 再生画面アートワークの画質（設定→表示、長辺px）
     @AppStorage(Settings.musicCacheEnabledKey)
     private var musicCacheEnabled = true
@@ -1530,7 +1532,7 @@ private struct MusicViewContent: View {
                 YTFrostedBackground(
                     overlayOpacity: musicAmbientBackground
                         && currentTrack != nil ? 0.08 : 0.65)
-                    .ignoresSafeArea(edges: .top)
+                    .ignoresSafeArea(edges: [.top, .leading, .trailing])
             }
         }
         // 背景は上の.backgroundで敷く
@@ -2228,6 +2230,9 @@ private struct MusicViewContent: View {
     /// システム型は浮遊カプセル／従来型とも上端まで
     /// おおよそ44〜49ptのため、隙間を見て44ptとする
     private var tabBarFootprint: CGFloat {
+        // 右端タブバー時は下端にバーが無い
+        if sideTabBarLandscape,
+           verticalSizeClass == .compact { return 0 }
         if useFloatingTabBar { return 44 }
         #if compiler(>=6.2)
         if liquidGlass, #available(iOS 26.0, *) {
@@ -4285,18 +4290,38 @@ private struct MusicViewContent: View {
                                           sourceBrowseID: listSourceBrowseID,
                                           shuffle: true)
                             } label: {
-                                Image(systemName: "shuffle")
-                                    .foregroundColor(YTColor.primaryText)
-                                    .frame(width: 36, height: 36)
-                                    .background(
-                                    musicAmbientBackground
-                                        && currentTrack != nil
-                                        ? YTColor.musicOverlay(0.14)
-                                        : YTColor.musicSurface(darkWhite: 0.18))
-                                    .clipShape(Circle())
+                                if verticalSizeClass == .compact {
+                                    Label(L("シャッフル"),
+                                          systemImage: "shuffle")
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(YTColor.primaryText)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                        musicAmbientBackground
+                                            && currentTrack != nil
+                                            ? YTColor.musicOverlay(0.14)
+                                            : YTColor.musicSurface(darkWhite: 0.18))
+                                        .cornerRadius(18)
+                                } else {
+                                    Image(systemName: "shuffle")
+                                        .foregroundColor(YTColor.primaryText)
+                                        .frame(width: 36, height: 36)
+                                        .background(
+                                        musicAmbientBackground
+                                            && currentTrack != nil
+                                            ? YTColor.musicOverlay(0.14)
+                                            : YTColor.musicSurface(darkWhite: 0.18))
+                                        .clipShape(Circle())
+                                }
                             }
                             .accessibilityLabel(L("シャッフル再生"))
                         }
+                        // 横画面はアートワーク行の下へ
+                        .offset(x: verticalSizeClass == .compact
+                                ? -124 : 0,
+                                y: verticalSizeClass == .compact
+                                ? 58 : 0)
                     }
                 }
                 Spacer()
@@ -4387,8 +4412,11 @@ private struct MusicViewContent: View {
             }
             .padding(14)
             .frame(width: verticalSizeClass == .compact
-                   ? 320 : nil,
+                   ? 360 : nil,
                    alignment: .topLeading)
+            .frame(maxHeight: verticalSizeClass == .compact
+                   ? .infinity : nil,
+                   alignment: .top)
             .alert(L("名前を変更"),
                    isPresented: $showPlaylistRename) {
                 TextField(L("新しい再生リスト名"),
