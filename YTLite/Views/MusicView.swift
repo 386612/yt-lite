@@ -1736,7 +1736,9 @@ private struct MusicViewContent: View {
                            alignment: miniBarInHeader
                            ? .top : .center)
                     .padding(.horizontal, 8)
-                    .padding(.top, miniBarInHeader ? 2 : 0)
+                    // ヘッダーのロゴ・検索アイコンの中心に
+                    // 合わせる（実機写真で約3.5pt下だった）
+                    .offset(y: miniBarInHeader ? -2 : 0)
                     .padding(.bottom, miniBarInHeader
                              ? 0 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
@@ -4308,6 +4310,47 @@ private struct MusicViewContent: View {
         return "art-" + raw
     }
 
+    /// オフライン／いいねのアイコン。ライブラリの行と
+    /// 同じく、先頭曲のアートワーク＋右下に小さい記号
+    /// （再生元なら再生中バー）。左欄の行（48pt）と
+    /// 展開ヘッダー（110pt）で共用し、そのまま遷移させる
+    @ViewBuilder
+    private func specialPlaylistArtwork(
+        id: String, dimension: CGFloat,
+        cornerRadius: CGFloat) -> some View {
+        let thumbnailURL: URL? = id == Self.cachedPlaylistID
+            ? musicCache.items.first.flatMap {
+                musicCache.displayThumbnailURL(for: $0)
+            }
+            : (likedShelf?.items.first?.thumbnailURL
+               ?? cachedTracks(
+                   forPlaylistBrowseID: Self.likedPlaylistID)
+                   .first?.thumbnailURL)
+        playlistArtwork(
+            baseURL: thumbnailURL,
+            isPlayingSource: isPlayingFrom(id),
+            size: 544, dimension: dimension,
+            cornerRadius: cornerRadius)
+            .overlay(alignment: .bottomTrailing) {
+                if isPlayingFrom(id) {
+                    playingBarsBadge
+                } else {
+                    Image(systemName:
+                          id == Self.cachedPlaylistID
+                          ? "arrow.down.circle.fill"
+                          : "heart.fill")
+                        .transition(.opacity)
+                        .font(.system(
+                            size: dimension * 0.25))
+                        .foregroundColor(
+                            YTColor.primaryText)
+                        .shadow(color: .black.opacity(0.6),
+                                radius: 2)
+                        .padding(dimension * 0.0625)
+                }
+            }
+    }
+
     @ViewBuilder
     private func compactPlaylistRow(
         id: String, current: MusicItem) -> some View {
@@ -4317,8 +4360,7 @@ private struct MusicViewContent: View {
             : id == Self.likedPlaylistID
             ? L("いいねした曲") : playlist?.title ?? ""
         Button {
-            withAnimation(.spring(
-                response: 0.4, dampingFraction: 0.92)) {
+            withAnimation(.smooth(duration: 0.35)) {
                 if id == Self.cachedPlaylistID {
                     openedList = MusicItem(
                         id: Self.cachedPlaylistID,
@@ -4366,34 +4408,34 @@ private struct MusicViewContent: View {
                         .id(cropsBlackBars(
                             videoID: nil,
                             url: playlist.thumbnailURL))
-                        .frame(width: 40, height: 40)
+                        .frame(width: 48, height: 48)
                         .background(YTColor.musicSurface(
                             darkWhite: 0.15))
-                        .cornerRadius(6)
+                        .cornerRadius(7)
                         .clipped()
                         .matchedGeometryEffect(
-                            id: "art-" + id, in: playlistMorph)
+                            id: "art-" + id, in: playlistMorph,
+                            anchor: .topLeading)
                 } else {
-                    // オフライン／いいねもヘッダー側の
-                    // アイコンタイルと遷移させる
-                    Image(systemName: id == Self.cachedPlaylistID
-                          ? "arrow.down.circle.fill" : "heart.fill")
-                        .frame(width: 40, height: 40)
-                        .background(YTColor.musicSurface(
-                            darkWhite: 0.18))
-                        .cornerRadius(6)
+                    // オフライン／いいねはライブラリと同じ
+                    // アートワーク＋右下記号で、ヘッダー側と
+                    // そのまま遷移させる
+                    specialPlaylistArtwork(
+                        id: id, dimension: 48,
+                        cornerRadius: 7)
                         .matchedGeometryEffect(
-                            id: "art-" + id, in: playlistMorph)
+                            id: "art-" + id, in: playlistMorph,
+                            anchor: .topLeading)
                 }
                 Text(title)
-                    .font(.subheadline)
+                    .font(.callout)
                     .foregroundColor(YTColor.primaryText)
                     .lineLimit(1)
-                    // 欄幅332−アイコン40−間隔10＝282ptを
+                    // 欄幅332−アイコン48−間隔10＝274ptを
                     // 上限に省略する。幅は固定上限なので
                     // 伸縮アニメーション中に狭まって
                     // 一時的に…になることはない
-                    .frame(maxWidth: 282, alignment: .leading)
+                    .frame(maxWidth: 274, alignment: .leading)
                     .transition(.opacity)
                 Spacer()
             }
@@ -4418,19 +4460,14 @@ private struct MusicViewContent: View {
                    isCachedList
                     || list.browseID
                         == MusicCacheStore.likedBrowseID {
-                    // 横画面は左欄のアイコンタイルと
-                    // そのまま遷移させる（縦画面は
-                    // 従来通り画像）
-                    Image(systemName: isCachedList
-                          ? "arrow.down.circle.fill"
-                          : "heart.fill")
-                        .font(.system(size: 44))
-                        .foregroundColor(
-                            YTColor.primaryText)
-                        .frame(width: 110, height: 110)
-                        .background(YTColor.musicSurface(
-                            darkWhite: 0.18))
-                        .cornerRadius(8)
+                    // 横画面はライブラリと同じアートワーク＋
+                    // 右下記号で、左欄の行とそのまま
+                    // 遷移させる（縦画面は従来通り画像）
+                    specialPlaylistArtwork(
+                        id: isCachedList
+                            ? Self.cachedPlaylistID
+                            : Self.likedPlaylistID,
+                        dimension: 110, cornerRadius: 8)
                 } else {
                     CachedImage(url: artwork(
                                     isCachedList
@@ -4461,7 +4498,7 @@ private struct MusicViewContent: View {
             }
             .matchedGeometryEffect(
                 id: playlistMorphID(for: list),
-                in: playlistMorph)
+                in: playlistMorph, anchor: .topLeading)
             VStack(alignment: .leading, spacing: 6) {
                 Text(list.title)
                     .font(.headline)
@@ -4616,7 +4653,9 @@ private struct MusicViewContent: View {
             .transition(verticalSizeClass == .compact
                         ? .opacity : .identity)
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical,
+                 verticalSizeClass == .compact ? 0 : 14)
         .frame(width: verticalSizeClass == .compact
                ? 360 : nil,
                alignment: .topLeading)
@@ -4673,7 +4712,7 @@ private struct MusicViewContent: View {
           ScrollView {
            VStack(alignment: .leading,
                   spacing: verticalSizeClass == .compact
-                      ? 4 : 8) {
+                      ? 6 : 8) {
             if verticalSizeClass == .compact {
                 // 左欄は1つの一覧。選択中の行だけが
                 // その場でヘッダーに展開し、前の行は
@@ -4721,12 +4760,19 @@ private struct MusicViewContent: View {
                     removablePlaylistID: removablePlaylistID)
             }
            }
-           .padding(.bottom, 72)
+           // 末尾余白は横画面の左欄スクロール用。
+           // 縦画面に付けるとヘッダーの下に空白が残る
+           .padding(.bottom, verticalSizeClass == .compact
+                    ? contentBottomPadding(72) : 0)
           }
           .scrollDisabled(verticalSizeClass != .compact)
-          // 縦画面は最低138pt。長いタイトルで中身が
-          // 伸びた分はヘッダー自体を高くし、再生ボタン
-          // 等が切れないようにする
+          // 縦画面は中身の高さちょうど（最低138pt）。
+          // ScrollViewはそのままだと縦に伸びて曲一覧と
+          // 高さを分け合い、ヘッダーの下に大きな空白が
+          // できる。長いタイトルで中身が伸びた分は
+          // ヘッダー自体が高くなり、再生ボタン等は切れない
+          .fixedSize(horizontal: false,
+                     vertical: verticalSizeClass != .compact)
           .frame(minHeight: verticalSizeClass == .compact
                  ? nil : 138)
           .animation(.spring(response: 0.4,
@@ -5249,10 +5295,12 @@ private struct MusicViewContent: View {
             }
         }
         .overlay(alignment: .bottom) {
-            // ヘッダー用は進捗線をヘッダー下端に合わせる
+            // ヘッダー用は進捗線をヘッダー下端の内側に
+            // ぴったり合わせる（ミニ本体は中心合わせで
+            // 2pt上へずらしてある分、下へ6pt）
             MusicBarProgress(player: player)
                 .padding(.horizontal, compact ? 0 : 14)
-                .offset(y: compact ? 2 : 0)
+                .offset(y: compact ? 6 : 0)
         }
         .contentShape(Rectangle())
         .onTapGesture { openNowPlaying() }
