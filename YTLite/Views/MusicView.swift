@@ -1326,6 +1326,13 @@ private struct MusicViewContent: View {
 
     private let api = MusicAPI()
     private let dataAPI = InnerTubeData()
+    // 自分のプレイリスト編集（詳細画面の「…」）
+    @State private var playlistEditID: String?
+    @State private var showPlaylistRename = false
+    @State private var playlistRenameTitle = ""
+    @State private var showPlaylistDescription = false
+    @State private var playlistDescription = ""
+    @State private var showPlaylistDelete = false
     @AppStorage(Settings.musicAmbientBackgroundKey)
     private var musicAmbientBackground = true
     // プレイリストアイコンの再生中曲への追従（デフォルトOFF）
@@ -2141,45 +2148,31 @@ private struct MusicViewContent: View {
             }
             .buttonStyle(.plain)
             Spacer()
-            if openedList == nil {
-                Button {
-                    if tab == 1 {
-                        searchFocusToggleRequest += 1
-                    } else {
-                        tab = 1
-                        // 検索欄は探すタブ側のMusicViewにあるため、
-                        // 信号でフォーカスを依頼する
-                        searchFocusRequest += 1
-                    }
-                } label: {
-                    // オフライン時は検索が通信できないため、
-                    // 虫眼鏡の位置にwifi.slashを出して無効化する
-                    // （無効化で薄くなる濃さに詳細画面側を寄せる。
-                    // YTLiteヘッダーと同じ）
-                    Image(systemName: musicCache.isOffline
-                          ? "wifi.slash" : "magnifyingglass")
-                        .font(.title3)
-                        .foregroundColor(.white)
+            Button {
+                // 詳細表示中は閉じてから探すタブへ移る
+                openedList = nil
+                if tab == 1 {
+                    searchFocusToggleRequest += 1
+                } else {
+                    tab = 1
+                    // 検索欄は探すタブ側のMusicViewにあるため、
+                    // 信号でフォーカスを依頼する
+                    searchFocusRequest += 1
                 }
-                .buttonStyle(.plain)
-                .disabled(musicCache.isOffline)
-                .accessibilityLabel(musicCache.isOffline
-                    ? L(Settings.offlineModeEnabled
-                        ? "オフラインモードです" : "オフラインです")
-                    : L("検索"))
-            } else if musicCache.isOffline {
-                // 詳細画面では虫眼鏡を出さないが、オフライン表示
-                // だけは同じ位置に残す（検索ボタンにはしない）。
-                // 濃さはタブ側の無効化ボタンに寄せて薄くする
-                Image(systemName: "wifi.slash")
+            } label: {
+                // オフライン時は検索が通信できないため、
+                // 虫眼鏡の位置にwifi.slashを出して無効化する
+                Image(systemName: musicCache.isOffline
+                      ? "wifi.slash" : "magnifyingglass")
                     .font(.title3)
                     .foregroundColor(.white)
-                    .opacity(0.5)
-                    .accessibilityLabel(
-                        L(Settings.offlineModeEnabled
-                            ? "オフラインモードです"
-                            : "オフラインです"))
             }
+            .buttonStyle(.plain)
+            .disabled(musicCache.isOffline)
+            .accessibilityLabel(musicCache.isOffline
+                ? L(Settings.offlineModeEnabled
+                    ? "オフラインモードです" : "オフラインです")
+                : L("検索"))
             // 旧「YTLiteへ」の場所に歯車（設定）
             Button {
                 // 閉じた時にログイン変更があったか比べるため、
@@ -4288,8 +4281,103 @@ private struct MusicViewContent: View {
                     }
                 }
                 Spacer()
+                // プレイリスト単位のメニュー。曲ごとの
+                // 「…」と同じ列（右端36pt）に揃える
+                Menu {
+                    if let browseID = list.browseID,
+                       browseID.hasPrefix("VL"),
+                       let url = URL(string:
+                           "https://music.youtube.com/playlist?list="
+                           + String(browseID.dropFirst(2))) {
+                        ShareLink(item: url) {
+                            Label(L("共有"),
+                                  systemImage:
+                                      "square.and.arrow.up")
+                        }
+                    }
+                    if !tracks.isEmpty {
+                        Button {
+                            for track in tracks {
+                                addToQueue(track)
+                            }
+                        } label: {
+                            Label(L("全曲をキューに追加"),
+                                  systemImage: "text.append")
+                        }
+                    }
+                    if let removablePlaylistID {
+                        Divider()
+                        Button(L("説明文を編集")) {
+                            playlistEditID = removablePlaylistID
+                            playlistDescription = ""
+                            showPlaylistDescription = true
+                        }
+                        Button(L("名前を変更")) {
+                            playlistEditID = removablePlaylistID
+                            playlistRenameTitle = list.title
+                            showPlaylistRename = true
+                        }
+                        Menu(L("公開範囲")) {
+                            Button(L("公開")) {
+                                setPlaylistPrivacy(
+                                    removablePlaylistID, "PUBLIC")
+                            }
+                            Button(L("限定公開")) {
+                                setPlaylistPrivacy(
+                                    removablePlaylistID, "UNLISTED")
+                            }
+                            Button(L("非公開")) {
+                                setPlaylistPrivacy(
+                                    removablePlaylistID, "PRIVATE")
+                            }
+                        }
+                        Button(L("再生リストを削除"),
+                               role: .destructive) {
+                            playlistEditID = removablePlaylistID
+                            showPlaylistDelete = true
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .foregroundColor(.white)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
             }
             .padding(14)
+            .alert(L("名前を変更"),
+                   isPresented: $showPlaylistRename) {
+                TextField(L("新しい再生リスト名"),
+                          text: $playlistRenameTitle)
+                Button(L("キャンセル"), role: .cancel) {}
+                Button(L("保存")) {
+                    if let playlistEditID {
+                        renamePlaylist(playlistEditID)
+                    }
+                }
+            }
+            .alert(L("説明文を編集"),
+                   isPresented: $showPlaylistDescription) {
+                TextField(L("説明文"),
+                          text: $playlistDescription)
+                Button(L("キャンセル"), role: .cancel) {}
+                Button(L("保存")) {
+                    if let playlistEditID {
+                        savePlaylistDescription(playlistEditID)
+                    }
+                }
+            }
+            .confirmationDialog(
+                L("再生リストを削除しますか？"),
+                isPresented: $showPlaylistDelete,
+                titleVisibility: .visible) {
+                Button(L("削除"), role: .destructive) {
+                    if let playlistEditID {
+                        deletePlaylist(playlistEditID)
+                    }
+                }
+                Button(L("キャンセル"), role: .cancel) {}
+            }
 
             if isLoadingList {
                 Spacer()
@@ -4549,6 +4637,50 @@ private struct MusicViewContent: View {
                 .foregroundColor(.gray)
                 .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
+        }
+    }
+
+    private func renamePlaylist(_ playlistID: String) {
+        let title = playlistRenameTitle
+            .trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty else { return }
+        Task {
+            let ok = await dataAPI.renamePlaylist(
+                playlistID: playlistID, title: title)
+            showToast(ok ? L("名前を変更しました")
+                         : L("名前を変更できませんでした。"))
+        }
+    }
+
+    private func savePlaylistDescription(_ playlistID: String) {
+        let value = playlistDescription
+        Task {
+            let ok = await dataAPI.setPlaylistDescription(
+                playlistID: playlistID, description: value)
+            showToast(ok ? L("説明文を変更しました")
+                         : L("説明文を変更できませんでした。"))
+        }
+    }
+
+    private func setPlaylistPrivacy(_ playlistID: String,
+                                    _ privacy: String) {
+        Task {
+            let ok = await dataAPI.setPlaylistPrivacy(
+                playlistID: playlistID, privacy: privacy)
+            showToast(ok ? L("公開範囲を変更しました")
+                         : L("公開範囲を変更できませんでした。"))
+        }
+    }
+
+    private func deletePlaylist(_ playlistID: String) {
+        Task {
+            let ok = await dataAPI.deletePlaylist(
+                playlistID: playlistID)
+            if ok {
+                openedList = nil
+            }
+            showToast(ok ? L("再生リストを削除しました")
+                         : L("再生リストを削除できませんでした。"))
         }
     }
 
