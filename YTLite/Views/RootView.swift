@@ -2196,6 +2196,8 @@ enum ModeSwitchTracker {
 /// 円28）から自分の形へモーフする。三角の中心は固定
 struct ModeLogoView: View {
     var isMusic: Bool
+    @AppStorage(Settings.modeSwitchAnimationKey)
+    private var modeSwitchAnimation = "none"
     @State private var phase: CGFloat = 1
 
     private func lerp(_ from: CGFloat, _ to: CGFloat) -> CGFloat {
@@ -2217,7 +2219,8 @@ struct ModeLogoView: View {
         }
         .frame(width: 34, height: 28)
         .onAppear {
-            guard ModeSwitchTracker.justSwitched else {
+            guard modeSwitchAnimation != "none",
+                  ModeSwitchTracker.justSwitched else {
                 phase = 1
                 return
             }
@@ -2235,10 +2238,13 @@ struct ModeLogoTextView: View {
     var text: String
     var previousText: String
     var color: Color
+    @AppStorage(Settings.modeSwitchAnimationKey)
+    private var modeSwitchAnimation = "none"
     @State private var phase: Double = 1
 
     private func crossfadeIfJustSwitched() {
-        guard ModeSwitchTracker.justSwitched else {
+        guard modeSwitchAnimation != "none",
+              ModeSwitchTracker.justSwitched else {
             phase = 1
             return
         }

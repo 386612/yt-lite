@@ -229,7 +229,11 @@ private struct LongPressObserver: UIViewRepresentable {
 
         @objc private func handleLongPress(
             _ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began else { return }
+            // 長く押し続けても期限切れにならないよう、
+            // 押している間と離した時点で期限を延ばす
+            guard gesture.state == .began
+                || gesture.state == .changed
+                || gesture.state == .ended else { return }
             let location = gesture.location(in: self)
             guard bounds.contains(location) else { return }
             onLongPress?()

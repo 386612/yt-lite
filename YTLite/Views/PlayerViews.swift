@@ -4674,6 +4674,9 @@ struct PlayerView: View {
                                                ? windowSafeInsets.right : 0))
                     .padding(.bottom, 16)
                 }
+                // ScrollViewが縦に伸びると下詰めが効かない
+                // ため、カードの高さ分に固定する
+                .frame(height: cardWidth * 9.0 / 16.0 + 86)
             }
         }
         // 下詰めにして上を空ける（映像が見える）

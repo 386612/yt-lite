@@ -1434,7 +1434,6 @@ private struct MusicViewContent: View {
         switch part {
         case .tab(let index):
             tabBody(index)
-                .ytModeSwitchContentFade()
         case .chrome:
             chromeBody
         }
@@ -1589,6 +1588,7 @@ private struct MusicViewContent: View {
         // 同じく全デザインですりガラス（被せも他と同じ
         // 背景色。黒被せだと他より暗く見えたため揃えた）
         tabChangeModifiers(index, tabContent(index)
+            .ytModeSwitchContentFade()
         // 背景はタブ中身自身が持つ（TabViewの背面に置くと
         // TabViewの不透明描画に隠れて見えない）
         .background {

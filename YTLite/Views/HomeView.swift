@@ -24,6 +24,9 @@ struct HomeView: View {
     /// 保持だけして購読しない（スクロールで全体が
     /// 再評価されないように）
     @State private var headerState = CollapsingHeaderState()
+    /// 上限なしのプル量。チップ行の相殺用
+    /// （headerStateのプル量は80ptで止まるため）
+    @State private var rawPull: CGFloat = 0
 
     private let api = InnerTubeData()
     @State private var continuation: String?
@@ -224,12 +227,11 @@ struct HomeView: View {
         } else {
             ScrollViewReader { proxy in
             ScrollView {
-                // ロゴ行44pt分の固定余白。チップ行は
+                // ロゴ行分の固定余白（隙間分12pt詰める）。チップ行は
                 // フィードと一緒にスクロールする
-                Color.clear.frame(height: 44).id("home-top")
-                HomeChipsPullOffset(state: headerState) {
-                    chipsRow
-                }
+                Color.clear.frame(height: 32).id("home-top")
+                chipsRow
+                    .offset(y: -rawPull)
                 .zIndex(1)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
                                              spacing: 12, alignment: .top)],
@@ -254,6 +256,12 @@ struct HomeView: View {
                     }
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentOffset.y
+                    + geometry.contentInsets.top
+            } action: { _, amount in
+                rawPull = min(0, amount)
             }
             .collapsingHeaderScroll(headerState) {
                 await load(forceReplace: true,
@@ -585,17 +593,6 @@ struct ErrorStateView: View {
     }
 }
 
-
-/// プル中だけチップ行をロゴ行のすぐ下に残す。
-/// 通常スクロールではフィードと一緒に置いていかれる
-private struct HomeChipsPullOffset<Content: View>: View {
-    @ObservedObject var state: CollapsingHeaderState
-    @ViewBuilder var content: () -> Content
-    var body: some View {
-        content()
-            .offset(y: -state.pullDistance)
-    }
-}
 
 /// チップ行の下に出るプル更新スピナー
 private struct HomePullSpinner: View {
