@@ -3,6 +3,7 @@ import Combine
 import AVFoundation
 import AVKit
 import UIKit
+import WebKit
 
 /// 購読なしでセッション参照だけ渡すためのキー。
 /// タップで開くだけの画面がEnvironmentObjectで購読すると、
@@ -100,7 +101,27 @@ final class PlaybackSession: NSObject, ObservableObject,
         }
     }
     /// 公式埋め込み再生中の動画ID（ミニプレーヤーでも表示する）
-    @Published var embedVideoID: String? = nil
+    @Published var embedVideoID: String? = nil {
+        didSet {
+            // 埋め込み終了（通常再生復活・別動画・Music・閉じる等で
+            // nilに戻る）では共有WKWebViewを止めて捨て、承認／
+            // 辞退の記録も消す。残すと画面外で音だけ鳴り続けたり、
+            // 後で同じ動画・同じエラーになった時に確認なしで
+            // 埋め込みが自動再生したりする
+            if embedVideoID == nil {
+                SharedEmbedPlayer.shared.release()
+                embedApprovedKey = nil
+                embedDeclinedKey = nil
+            }
+        }
+    }
+    /// 公式埋め込み確認の回答（動画ID＋エラー文がキー）。
+    /// PlayerView側の@Stateに置くと最小化で動画ページごと
+    /// 破棄されて承認が消え、拡大のたび確認ダイアログから
+    /// やり直し（＝最初から再生）になっていたため、
+    /// セッション側で保持する
+    @Published var embedApprovedKey: String? = nil
+    @Published var embedDeclinedKey: String? = nil
     private var embedCancellables: Set<AnyCancellable> = []
     /// ミニプレーヤータップでMusic再生画面を開く信号
     /// （MusicViewが受けて展開する）
@@ -1990,6 +2011,96 @@ struct PlayerLayerView: UIViewRepresentable {
 }
 
 
+/// 公式埋め込みのWKWebViewを動画ページ側とミニ側で共有する。
+/// 別々にEmbedPlayerViewを作ると最小化／拡大のたびWKWebViewが
+/// 作り直されて最初から再生されていたため、同一実体を
+/// 付け替えて再生位置を引き継ぐ。終了時は
+/// PlaybackSession.embedVideoIDがnilになる所でreleaseする
+private final class SharedEmbedPlayer {
+    static let shared = SharedEmbedPlayer()
+    private var webView: WKWebView? = nil
+    private var videoID: String? = nil
+
+    func view(for videoID: String) -> WKWebView {
+        if let webView {
+            if self.videoID != videoID {
+                self.videoID = videoID
+                load(webView, videoID: videoID)
+            }
+            return webView
+        }
+        let config = WKWebViewConfiguration()
+        // ログイン状態を残さずアカウントと結び付けない
+        config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.isOpaque = false
+        view.backgroundColor = .black
+        view.scrollView.isScrollEnabled = false
+        webView = view
+        self.videoID = videoID
+        load(view, videoID: videoID)
+        return view
+    }
+
+    /// 埋め込み終了時に止めて捨てる（保持したままだと
+    /// 画面外で音だけ鳴り続ける）
+    func release() {
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
+        webView = nil
+        videoID = nil
+    }
+
+    /// ホスト（ページ側／ミニ側）から外れた時の後始末。
+    /// 最小化／拡大では同じ更新の中で付け替え先のホストが
+    /// 同一WKWebViewを受け取るため、即時ではなく次の
+    /// メインループで「どこにも付いていない」場合だけ捨てる
+    /// （再読み込みでエラーが消えた時など、付け替え先が
+    /// 無いまま外れた場合に音を残さないため）
+    func releaseIfDetached(_ view: WKWebView) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.webView === view,
+                  view.superview == nil else { return }
+            self.release()
+        }
+    }
+
+    private func load(_ view: WKWebView, videoID: String) {
+        let html = """
+        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0;background:#000}iframe{width:100%;height:100%;border:0}</style>
+        </head><body>
+        <iframe src="https://www.youtube-nocookie.com/embed/\(videoID)?autoplay=1&playsinline=1&rel=0"
+          allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+        </body></html>
+        """
+        view.loadHTMLString(
+            html,
+            baseURL: URL(string: "https://www.youtube-nocookie.com/"))
+    }
+}
+
+/// SharedEmbedPlayerの同一WKWebViewを載せるだけのビュー
+private struct SharedEmbedPlayerView: UIViewRepresentable {
+    let videoID: String
+
+    func makeUIView(context: Context) -> WKWebView {
+        SharedEmbedPlayer.shared.view(for: videoID)
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {
+        // 動画が替わっていたら同一WKWebViewへ読み直す
+        _ = SharedEmbedPlayer.shared.view(for: videoID)
+    }
+
+    static func dismantleUIView(_ uiView: WKWebView,
+                                coordinator: ()) {
+        SharedEmbedPlayer.shared.releaseIfDetached(uiView)
+    }
+}
+
 /// サムネイル下敷きを、行き先レイヤーの初回フレームが
 /// 準備できるまで保持する。固定時間で外すと、停止中など
 /// フレーム未着の時にサムネイルが黒へ溶けて点滅していた。
@@ -3204,11 +3315,8 @@ struct PlayerView: View {
     /// 横→縦の遷移でインライン配置に戻った直後、シークバーが
     /// いきなり現れないようフェードインさせるための不透明度
     @State private var seekBarOpacity: Double = 1
-    /// 公式埋め込み確認の回答。動画ID＋エラー文をキーにし、
-    /// 同じエラーでは再表示せず、別の動画・別のエラーでは
-    /// 改めて確認する
-    @State private var embedApprovedKey: String? = nil
-    @State private var embedDeclinedKey: String? = nil
+    /// 公式埋め込み確認の回答はセッション側で保持する
+    /// （最小化でこのビューが破棄されても承認を失わないため）
     @EnvironmentObject private var session: PlaybackSession
 
     /// 方向固定を適用した実効ドラッグ量（下方向が正）。
@@ -3254,13 +3362,14 @@ struct PlayerView: View {
             return false
         }
         guard let key = embedConfirmationKey else { return false }
-        return embedApprovedKey != key && embedDeclinedKey != key
+        return session.embedApprovedKey != key
+            && session.embedDeclinedKey != key
     }
 
     /// 公式埋め込みを実際に表示してよいか（「再生」選択後だけ）
     private var showsEmbedPlayer: Bool {
         guard let key = embedConfirmationKey else { return false }
-        return embedApprovedKey == key
+        return session.embedApprovedKey == key
     }
 
     /// 方向固定を適用した横全画面の実効ドラッグ量（下方向が正）
@@ -3623,7 +3732,7 @@ struct PlayerView: View {
                 // 公式埋め込みへ勝手に切り替えず、確認ダイアログで
                 // 「再生」を選んだ場合だけ表示する（エラー文は
                 // プレーヤー上に被せず、歯車メニュー内に表示する）
-                EmbedPlayerView(videoID: videoID)
+                SharedEmbedPlayerView(videoID: videoID)
                     .onAppear {
                         // 通常再生の復活でクリアされた後に同じ
                         // エラーで再表示された場合も、最小化先の
@@ -3633,10 +3742,20 @@ struct PlayerView: View {
                         }
                     }
                 // 埋め込みが全面を覆いドラッグ・コントロールが
-                // 届かないため、縮小ボタンだけ上に重ねる
+                // 届かないため、縮小ボタンだけ上に重ねる。
+                // 全画面中はエラー状態で通常コントロールが出ず
+                // 全画面解除の手段が無くなる（回転ロック中は
+                // 回しても戻れない）ため、通常全画面の左上
+                // chevronと同じく全画面解除に切り替える
                 VStack {
                     HStack {
-                        Button { onMinimize?(2.5) } label: {
+                        Button {
+                            if isFullscreenMode {
+                                session.exitFullscreen()
+                            } else {
+                                onMinimize?(2.5)
+                            }
+                        } label: {
                             Image(systemName: "chevron.down")
                                 .font(.footnote.bold())
                                 .foregroundColor(.white)
@@ -3956,12 +4075,17 @@ struct PlayerView: View {
                             .multilineTextAlignment(.center)
                         HStack(spacing: 28) {
                             Button {
-                                embedDeclinedKey = key
+                                // 先にembedVideoIDを消す（残すと
+                                // 最小化先のミニで辞退した埋め込みが
+                                // 自動再生する）。didSetで回答記録も
+                                // 消えるため、辞退の記録は後に書く
+                                session.embedVideoID = nil
+                                session.embedDeclinedKey = key
                             } label: {
                                 Text(verbatim: L("キャンセル"))
                             }
                             Button {
-                                embedApprovedKey = key
+                                session.embedApprovedKey = key
                                 session.embedVideoID =
                                     controller.currentVideoID
                             } label: {
@@ -5027,7 +5151,7 @@ struct MiniPlayerView: View {
                             // （最小化遷移の着地直前含む）はミニ側に出さず、
                             // 通常再生の再読み込み中（エラー解消後）も出さない
                             if isEmbedActive {
-                                EmbedPlayerView(videoID: video.id)
+                                SharedEmbedPlayerView(videoID: video.id)
                                     .allowsHitTesting(false)
                             } else if session.presentedVideo == nil
                                 || session.miniRevealed

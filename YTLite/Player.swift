@@ -1789,23 +1789,40 @@ final class PlayerController: ObservableObject {
         // タイムアウト（15秒）に合わせて長く待ってから
         // エラー化する（無限ローディング防止）
         let hasNext = candidateIndex + 1 < attempts.count
+        let timeout: TimeInterval = hasNext
+            ? (attempt.candidate.isFilteredHLS ? 6 : 4)
+            : 15
         candidateTimeoutTask?.cancel()
         candidateTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(
-                nanoseconds: hasNext
-                    ? (attempt.candidate.isFilteredHLS
-                        ? 6_000_000_000 : 4_000_000_000)
-                    : 15_000_000_000)
-            guard let self, !Task.isCancelled,
-                  generation == loadGeneration,
-                  currentAttemptGeneration == attemptGeneration,
-                  attemptIndex == candidateIndex,
-                  item === player.currentItem,
-                  item.status != .readyToPlay,
-                  wantsToPlay else { return }
-            advanceAfterFailure(attempt: attempt, autoplay: autoplay,
-                                generation: generation,
-                                reason: "準備タイムアウト")
+            // 一時停止中は数えない。固定sleepで待つと、読み込み中に
+            // 一時停止→タイムアウト経過→再開の順で発火時の
+            // wantsToPlay判定に落ちて監視自体が消え、readyに
+            // ならない候補で無限ローディングになっていた
+            var waited: TimeInterval = 0
+            var lastTick = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(
+                    nanoseconds: self?.wantsToPlay == true
+                        ? 250_000_000 : 500_000_000)
+                guard let self, !Task.isCancelled,
+                      generation == self.loadGeneration,
+                      currentAttemptGeneration
+                        == self.attemptGeneration,
+                      attemptIndex == self.candidateIndex,
+                      item === self.player.currentItem,
+                      item.status != .readyToPlay else { return }
+                let now = Date()
+                if self.wantsToPlay {
+                    waited += now.timeIntervalSince(lastTick)
+                }
+                lastTick = now
+                guard waited >= timeout else { continue }
+                self.advanceAfterFailure(
+                    attempt: attempt, autoplay: autoplay,
+                    generation: generation,
+                    reason: "準備タイムアウト")
+                return
+            }
         }
     }
 
@@ -2102,14 +2119,23 @@ final class PlayerController: ObservableObject {
             if attempt.candidate.isVP9HLS {
                 vp9Failed = true
             }
+            let nsError = item.error as NSError?
+            // メディア基盤リセットの自動再試行が控えている間は
+            // 再生意図を消さない。消すとreloadCurrentPlaybackが
+            // shouldPlay=falseで読み直し、再生中だったのに
+            // 一時停止で戻ってしまう。再試行までの間にユーザーが
+            // 一時停止すればpause()側で意図が消え、そちらが勝つ
+            let willRetryMediaReset = nsError?.code == -11819
+                && mediaResetRetryCount < 2
             isLoading = false
             isBuffering = false
             isPlaying = false
-            wantsToPlay = false
+            if !willRetryMediaReset {
+                wantsToPlay = false
+            }
             allAttemptsFailed = true
             stallWatchdogTask?.cancel()
             stallWatchdogTask = nil
-            let nsError = item.error as NSError?
             recordStallDiag(
                 event: "最終失敗（アイテム失敗）",
                 attempt: attempt, item: item,
@@ -2122,8 +2148,7 @@ final class PlayerController: ObservableObject {
                     + " 試行列=[\(attemptsDiagText())]")
             // メディア基盤リセットはアイテム作り直しで
             // 直ることが多いため、2回まで自動で再試行する
-            if nsError?.code == -11819,
-               mediaResetRetryCount < 2 {
+            if willRetryMediaReset {
                 mediaResetRetryCount += 1
                 errorMessage = nil
                 mediaResetTask?.cancel()

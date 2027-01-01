@@ -479,13 +479,21 @@ extension MusicAPI {
         for line in rawLines.sorted(by: { $0.time < $1.time }) {
             let text = line.text
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard line.time >= 0 else { continue }
+            // 異常な時刻値（inf・巨大値）は捨てる。
+            // Int変換でトラップするため上限も見る
+            guard line.time.isFinite, line.time >= 0,
+                  line.time < 86_400 else { continue }
             let key = "\(Int(line.time * 10))|\(text)"
             guard seen.insert(key).inserted else { continue }
-            lines.append(SyncedLyricLine(id: lines.count,
-                                         time: line.time,
-                                         text: text,
-                                         words: line.words))
+            lines.append(SyncedLyricLine(
+                id: lines.count,
+                time: line.time,
+                text: text,
+                words: line.words.filter {
+                    $0.time.isFinite && $0.end.isFinite
+                        && $0.time >= 0 && $0.time < 86_400
+                        && $0.end >= 0 && $0.end < 86_400
+                }))
         }
         guard lines.count >= 3 else {
             LyricsDiagLog.noteReject("parse")
@@ -1138,13 +1146,15 @@ extension MusicAPI {
             // 1000超を一律msにすると、1000秒超の曲の秒表記を
             // 潰してしまう。曲長が分かれば、秒として収まる
             // 値は秒、収まらずmsとして収まる値はmsとみなす
+            let seconds: Double
             if query.duration > 0 {
                 let limit = query.duration * 1.5 + 60
-                if value <= limit { return value }
-                if value / 1000 <= limit { return value / 1000 }
-                return value / 1000
+                seconds = value <= limit ? value : value / 1000
+            } else {
+                seconds = value > 1000 ? value / 1000 : value
             }
-            return value > 1000 ? value / 1000 : value
+            // 異常な巨大値は時刻として採用しない
+            if seconds < 86_400 { return seconds }
         }
         return nil
     }

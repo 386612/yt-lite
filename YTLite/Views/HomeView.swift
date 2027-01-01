@@ -127,6 +127,16 @@ struct HomeView: View {
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
                 await load()
             }
+            // マイページ経由でログイン状態が変わった時も
+            // 個人向け表示を取り直す（歯車経由と同じ扱い。
+            // これが無いと旧アカウントのフィードが残る）
+            .onReceive(NotificationCenter.default.publisher(
+                for: .ytLoginScopeChanged)) { _ in
+                Task {
+                    await load(forceReplace: true,
+                               forceRefresh: true)
+                }
+            }
         }
     }
 
@@ -468,13 +478,11 @@ struct YTLogoSearchBar: View {
                         previousText: "Music",
                         color: YTColor.primaryText)
                 }
-                // 横画面だけ上の余白8ptも当たり判定に
-                // する（見た目は変えず、下は従来通り）
+                // 横画面はすりガラス44pt全体を当たり判定に
+                // する（見た目は中心のまま）
                 .frame(height: verticalSizeClass == .compact
-                       ? 36 : 28, alignment: .bottom)
+                       ? 44 : 28)
                 .contentShape(Rectangle())
-                .offset(y: verticalSizeClass == .compact
-                        ? -4 : 0)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("Musicへ切り替え"))
@@ -488,6 +496,11 @@ struct YTLogoSearchBar: View {
                 Image(systemName: offlineState.isOffline
                       ? "wifi.slash" : "magnifyingglass")
                     .foregroundColor(YTColor.primaryText)
+                    // ロゴと同じく横画面は44pt全体、縦は28ptを
+                    // 当たり判定にする（見た目は中心のまま）
+                    .frame(height: verticalSizeClass == .compact
+                           ? 44 : 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(offlineState.isOffline)
@@ -506,18 +519,19 @@ struct YTLogoSearchBar: View {
             } label: {
                 Image(systemName: "gearshape")
                     .foregroundColor(YTColor.primaryText)
+                    .frame(height: verticalSizeClass == .compact
+                           ? 44 : 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("設定"))
         }
         .font(.title3)
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        // 横画面は高さ44ptにし、すりガラスの中心に揃える
+        // 横画面はロゴ枠44ptがそのまま高さになる
         // （ホーム・登録チャンネル共通）
-        .offset(y: verticalSizeClass == .compact ? -4 : 0)
-        .frame(height: verticalSizeClass == .compact
-               ? 44 : nil, alignment: .top)
+        .padding(.vertical, verticalSizeClass == .compact
+                 ? 0 : 8)
         .sheet(isPresented: $showSettings, onDismiss: {
             // 設定を開いた時からログイン状態が変わった時だけ
             // 呼び出し側へ知らせる（Music側と同じ扱い）

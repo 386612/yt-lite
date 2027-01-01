@@ -1,4 +1,5 @@
 import AppIntents
+import CryptoKit
 import Foundation
 import ImageIO
 import UIKit
@@ -241,12 +242,17 @@ enum MusicWidgetPlaylistPublisher {
     @MainActor private static var generation = 0
 
     /// 呼び出し側のactorを問わないよう、数え上げは
-    /// MainActorへ寄せて非同期に行う
+    /// MainActorへ寄せて非同期に行う。
+    /// 公開は非同期に遅れるため、呼び出し時点のアカウント
+    /// 識別子を持ち回り、実行時点で切り替わっていたら
+    /// 前アカウントの一覧をウィジェットへ書かない
     static func publish(playlists: [PlaylistItem],
-                        includeLiked: Bool) {
+                        includeLiked: Bool,
+                        scope: String = Auth.loginScope) {
         Task { @MainActor in
             await publishOnMain(playlists: playlists,
-                                includeLiked: includeLiked)
+                                includeLiked: includeLiked,
+                                scope: scope)
         }
     }
 
@@ -283,8 +289,13 @@ enum MusicWidgetPlaylistPublisher {
     @MainActor
     private static func publishOnMain(
         playlists: [PlaylistItem],
-        includeLiked: Bool) async {
+        includeLiked: Bool,
+        scope: String) async {
+        // アカウント切替前に積まれた公開は捨てる。
+        // generationも進め、実行中の古い公開の
+        // 後追い保存も止める
         generation += 1
+        guard Auth.loginScope == scope else { return }
         let current = generation
         let cache = MusicCacheStore.shared
         var entries: [MusicWidgetPlaylist] = []
@@ -403,7 +414,8 @@ enum MusicWidgetPlaylistPublisher {
                     pending.fileName
             }
         }
-        guard generation == current, fetched else { return }
+        guard generation == current, fetched,
+              Auth.loginScope == scope else { return }
         _ = MusicWidgetStore.savePlaylists(entries)
         WidgetCenter.shared.reloadAllTimelines()
     }
@@ -572,7 +584,9 @@ struct MusicPlaylistQuery: EntityStringQuery {
     /// 従来通りその場で取得する（初回・切替直後）。
     /// 未ログイン時はmyPlaylistsがリンク追加分だけを
     /// ローカルで返すため、そのまま呼ぶ
-    private func allPlaylists() async -> [MusicPlaylistEntity] {
+    private func allPlaylists(retrying: Bool = false) async
+        -> [MusicPlaylistEntity] {
+        let scope = Auth.loginScope
         let cachedCount = await MainActor.run {
             MusicCacheStore.shared.items.count
         }
@@ -608,6 +622,27 @@ struct MusicPlaylistQuery: EntityStringQuery {
                         + "（オフライン／いいねした曲のみ候補"
                         + " cached=\(cachedCount)"
                         + " loggedIn=\(Settings.isLoggedIn)）")
+                // 保存済みが無い／別アカウント分しか無い
+                // 状態で一覧が空なら、ウィジェットに
+                // 前アカウントの一覧が残っている可能性が
+                // あるため、オフライン／いいねだけの
+                // 一覧で上書きして消す。取得成功で本当に
+                // 空の場合も同じ結果になる
+                MusicWidgetPlaylistPublisher.publish(
+                    playlists: [],
+                    includeLiked: Settings.isLoggedIn)
+            }
+        }
+        // 取得・保存分読み込みの間にアカウントが
+        // 切り替わっていたら、前アカウントの候補を
+        // 返さず今のアカウントで取り直す（1回だけ。
+        // 再度切り替わっていたらオフラインだけ返す）
+        if Auth.loginScope != scope {
+            if !retrying {
+                return await allPlaylists(retrying: true)
+            }
+            return entities.filter {
+                $0.id == MusicPlaylistEntity.offlineID
             }
         }
         entities += playlists.map {
@@ -627,25 +662,53 @@ struct MusicPlaylistQuery: EntityStringQuery {
         "ytlite.musicMyPlaylistsSavedAt"
     private static let savedScopeKey =
         "ytlite.musicMyPlaylistsSavedScope"
+    /// こちらの取得で保存した一覧データの指紋。
+    /// 保存キー自体はMusicViewと共通で、MusicView側は
+    /// アカウント識別子を書かずに一覧だけ上書きするため、
+    /// 識別子の一致だけでは「中身が今のアカウントの分」
+    /// と言えない（別アカウントでMusicViewが上書きした
+    /// 後、元のアカウントへ戻ると識別子だけ一致する）
+    private static let savedFingerprintKey =
+        "ytlite.musicMyPlaylistsSavedFingerprint"
+    /// MusicView側が保存分のアカウントとして記録する
+    /// 識別子（MusicView.loadPersisted）。これが今の
+    /// アカウントと一致する間は、共通キーへMusicViewが
+    /// 書いた一覧も今のアカウントの分として使える
+    private static let persistedScopeKey =
+        "ytlite.musicPersistedScope"
     /// 保存済み一覧をそのまま使う期間。これを過ぎたら
     /// 裏で取り直す（候補表示自体は待たせない）
     private static let savedTTL: TimeInterval = 6 * 3600
 
     /// 同じアカウントで保存された一覧だけ返す。
-    /// MusicView側の保存にはアカウント識別子が無いため、
     /// 識別子はこちらの取得時に書き、切替後は一致せず
     /// その場取得へ落ちる（前アカウントの一覧を候補に
-    /// 出さない）。未ログイン時は保存済みを使わない
+    /// 出さない）。ただし共通キーの中身はMusicViewも
+    /// 識別子なしで上書きするため、識別子が一致しても
+    /// 中身が別アカウントの分であり得る。そのため
+    /// 「こちらが保存したデータそのまま（指紋一致）」か
+    /// 「MusicViewの保存分識別子が今のアカウントと一致」
+    /// のどちらかで裏付けられた時だけ使う。
+    /// 未ログイン時は保存済みを使わない
     private static func savedPlaylists() -> [PlaylistItem]? {
+        let defaults = UserDefaults.standard
         guard Settings.isLoggedIn,
-              UserDefaults.standard.string(forKey: savedScopeKey)
+              defaults.string(forKey: savedScopeKey)
                 == Auth.loginScope,
-              let data = UserDefaults.standard.data(
-                  forKey: savedKey),
+              let data = defaults.data(forKey: savedKey),
+              defaults.string(forKey: savedFingerprintKey)
+                == fingerprint(data)
+                || defaults.string(forKey: persistedScopeKey)
+                    == Auth.loginScope,
               let decoded = try? JSONDecoder().decode(
                   [PlaylistItem].self, from: data)
         else { return nil }
         return decoded
+    }
+
+    private static func fingerprint(_ data: Data) -> String {
+        SHA256.hash(data: data)
+            .map { String(format: "%02x", $0) }.joined()
     }
 
     private static var savedPlaylistsStale: Bool {
@@ -666,23 +729,26 @@ struct MusicPlaylistQuery: EntityStringQuery {
         let scope = Auth.loginScope
         guard let fetched = await InnerTubeData().myPlaylists()
         else { return nil }
-        if Settings.isLoggedIn, Auth.loginScope == scope,
+        // 取得中にアカウントが切り替わっていたら、
+        // 前アカウントの一覧を保存・公開・候補返却の
+        // どれにも使わず捨てる。ログアウト直後も同じ
+        // （以前は未ログインだと公開だけ通っていた）
+        guard Auth.loginScope == scope else { return nil }
+        if Settings.isLoggedIn,
            let data = try? JSONEncoder().encode(fetched) {
             UserDefaults.standard.set(data, forKey: savedKey)
             UserDefaults.standard.set(
                 Date().timeIntervalSince1970, forKey: savedAtKey)
             UserDefaults.standard.set(scope, forKey: savedScopeKey)
+            UserDefaults.standard.set(
+                fingerprint(data),
+                forKey: savedFingerprintKey)
         }
-        // ウィジェットの一覧・編集候補へも公開する。
-        // アカウント切替直後の古い結果は公開しない
-        if !Settings.isLoggedIn || Auth.loginScope == scope {
-            let includeLiked = Settings.isLoggedIn
-            await MainActor.run {
-                MusicWidgetPlaylistPublisher.publish(
-                    playlists: fetched,
-                    includeLiked: includeLiked)
-            }
-        }
+        // ウィジェットの一覧・編集候補へも公開する
+        MusicWidgetPlaylistPublisher.publish(
+            playlists: fetched,
+            includeLiked: Settings.isLoggedIn,
+            scope: scope)
         return fetched
     }
 

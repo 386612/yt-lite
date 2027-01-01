@@ -771,7 +771,32 @@ struct VideoView: View {
                       session.presentedVideo?.id == video.id,
                       !session.isMinimizing,
                       !session.isMusicTrack,
-                      Settings.autoplayNext else { return }
+                      Settings.autoplayNext,
+                      // チャンネル等の遷移先を見ている間、
+                      // コメント／チャット入力中（下書き・
+                      // 返信先が残っている場合含む）、保存
+                      // シート・保存確認・アラート表示中は
+                      // 割り込まない。この回は自動再生せず、
+                      // 下書きを消さない（次は手動で開く）
+                      path.isEmpty,
+                      !showCommentsSheet,
+                      !showLiveChatSheet,
+                      !chatReplayShown,
+                      !fullscreenChatOpen,
+                      !showSaveSheet,
+                      downloadPlan == nil,
+                      !preparingDownload,
+                      alertMessage == nil,
+                      session.commentDraftBox.text
+                          .trimmingCharacters(
+                              in: .whitespacesAndNewlines)
+                          .isEmpty,
+                      session.chatDraftBox.text
+                          .trimmingCharacters(
+                              in: .whitespacesAndNewlines)
+                          .isEmpty,
+                      session.commentReplyBox.target == nil
+                else { return }
                 session.open(next)
             }
         }

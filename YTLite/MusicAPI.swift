@@ -570,7 +570,8 @@ struct MusicAPI {
                 let tag = rest[rest.index(after: rest.startIndex)..<close]
                 if tag.hasPrefix("offset:"),
                    let ms = Double(tag.dropFirst(7)
-                       .trimmingCharacters(in: .whitespaces)) {
+                       .trimmingCharacters(in: .whitespaces)),
+                   ms.isFinite, abs(ms) < 86_400_000 {
                     offset = ms / 1000
                     rest = rest[rest.index(after: close)...]
                     continue
@@ -614,7 +615,10 @@ struct MusicAPI {
                 let parts = tag.split(separator: ":")
                 if parts.count == 2,
                    let minutes = Double(parts[0]),
-                   let seconds = Double(parts[1]) {
+                   let seconds = Double(parts[1]),
+                   minutes.isFinite, seconds.isFinite,
+                   minutes >= 0, seconds >= 0,
+                   minutes * 60 + seconds < 86_400 {
                     pendingTime = minutes * 60 + seconds
                 }
                 remaining = String(
@@ -871,7 +875,12 @@ struct MusicAPI {
             Settings.musicLikedDebug =
                 "route=WEB_REMIX+Cookie items="
                 + "\(followed.items.count)"
-            return (followed.items, followed.exhausted)
+            // LMが空だった時のフォールバックは中身が
+            // ずれる上、認証が通っていない応答でも
+            // おすすめ等の棚が返り得る。表示・再生には
+            // 使うが、全件取得（complete）とは断定せず
+            // ハート記録の置き換え同期には使わせない
+            return (followed.items, false)
         } catch {
             Settings.musicLikedDebug =
                 "route=WEB_REMIX+Cookie error="
@@ -880,8 +889,65 @@ struct MusicAPI {
         }
     }
 
+    /// いいね全件取得の入口。complete=trueはハート記録・
+    /// 所属記録を置き換える破壊的同期の合図なので、
+    /// ここで最後に検証する:
+    /// - 取得中にアカウントが切り替わっていたら結果ごと
+    ///   捨てる（前アカウントの曲・空で今のアカウントの
+    ///   記録を置き換えない）
+    /// - 空でcompleteの場合は、認証が通っている証拠が
+    ///   別途取れた時だけ認める。認証失効時の空応答
+    ///   （空の本体コンテナ等）を「本当に0件」と誤判定
+    ///   してハート記録を空で置き換えないため。
+    ///   myPlaylistsの空判定（guideのWL／LLで認証証拠を
+    ///   確認し、証拠の無い空はnil）と同じ考え方
     private func tvLikedFetch(maxPages: Int = 100) async
         -> (items: [MusicItem], complete: Bool) {
+        let scope = Auth.loginScope
+        let result = await tvLikedFetchUnchecked(
+            maxPages: maxPages)
+        guard Auth.loginScope == scope else {
+            Settings.musicLikedDebug +=
+                "\nemptyComplete=discarded"
+                + " reason=account-changed"
+            return ([], false)
+        }
+        guard result.complete, result.items.isEmpty else {
+            return result
+        }
+        guard await Self.likedEmptyAuthProven(scope: scope)
+        else {
+            Settings.musicLikedDebug +=
+                "\nemptyComplete=unproven"
+                + " (auth evidence missing)"
+            return ([], false)
+        }
+        return result
+    }
+
+    /// 空のいいねが本当に0件と言える認証証拠。
+    /// myPlaylistsがnilでないこと自体は証拠にしない:
+    /// Cookieのみで認証が通っていない場合、リンク追加分
+    /// だけが返るため。サーバー由来のプレイリストが
+    /// 1件でもあるか、空一覧が返った場合（証拠の無い空は
+    /// myPlaylistsがnilを返す）だけ証拠とする。
+    /// リンク追加分しか無いアカウントでは証拠不足として
+    /// completeを認めない（置き換え同期が止まるだけで、
+    /// 記録が消えることはない）
+    private static func likedEmptyAuthProven(
+        scope: String) async -> Bool {
+        guard let playlists = await InnerTubeData()
+            .myPlaylists() else { return false }
+        guard Auth.loginScope == scope else { return false }
+        if playlists.isEmpty { return true }
+        let linkedIDs = LinkedPlaylists.ids
+        return playlists.contains {
+            !linkedIDs.contains($0.id)
+        }
+    }
+
+    private func tvLikedFetchUnchecked(maxPages: Int = 100)
+        async -> (items: [MusicItem], complete: Bool) {
         guard OAuth.isLoggedIn || CookieAuth.isLoggedIn else {
             // 対象外（未ログイン）も毎回
             // 記録し、前回のTV結果が残らないようにする

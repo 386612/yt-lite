@@ -1,6 +1,14 @@
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    /// マイページの設定でログイン状態（アカウント）が
+    /// 変わった。ホーム／登録タブが個人向け表示を
+    /// 取り直すための通知（歯車経由は各タブが直接受ける）
+    static let ytLoginScopeChanged =
+        Notification.Name("ytlite.loginScopeChanged")
+}
+
 /// 公式アプリの配色（ライト/ダーク両対応、システム追従）
 enum YTColor {
     /// QLEDテーマ（有機EL向けの純黒基調で、黒い画素を
@@ -519,17 +527,37 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
         // pop完了後はnavigationControllerがnilになるため保持しておく
         private weak var capturedNav: UINavigationController?
 
+        /// 戻すべき元のdelegate。別のEnablerを掴んでいたら
+        /// その先の元まで辿る（Enabler同士が重なると、
+        /// 戻る時に下のページが上のEnablerを「元」として
+        /// 覚えてしまい、破棄後にdelegateがnilになって
+        /// 戻るジェスチャーが効かなくなるため）
+        private var restoredDelegate:
+            UIGestureRecognizerDelegate? {
+            var candidate = originalDelegate
+            while let enabler =
+                    candidate as? EnablerViewController {
+                guard enabler !== self else { return nil }
+                candidate = enabler.originalDelegate
+            }
+            return candidate as? UIGestureRecognizerDelegate
+        }
+
+        private func restoreDelegate(
+            in nav: UINavigationController?) {
+            if let gesture = nav?
+                .interactivePopGestureRecognizer,
+               (gesture.delegate as AnyObject?) === self {
+                gesture.delegate = restoredDelegate
+            }
+        }
+
         deinit {
             // viewDidDisappearを通らずに破棄された場合も、
             // 差し替えたdelegateを元へ戻す（delegateはweak
             // なので放置するとnilになり、元のdelegateが
             // 復活しないままになる）
-            if let gesture = capturedNav?
-                .interactivePopGestureRecognizer,
-               (gesture.delegate as AnyObject?) === self {
-                gesture.delegate =
-                    originalDelegate as? UIGestureRecognizerDelegate
-            }
+            restoreDelegate(in: capturedNav)
         }
 
         override func viewWillAppear(_ animated: Bool) {
@@ -545,12 +573,8 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
             // 影響を持ち越さないよう元に戻す。スライドを
             // キャンセルした場合はviewDidDisappearが呼ばれず、
             // viewWillAppearで再度有効化される
-            if let gesture = (capturedNav ?? navigationController)?
-                .interactivePopGestureRecognizer,
-               (gesture.delegate as AnyObject?) === self {
-                gesture.delegate =
-                    originalDelegate as? UIGestureRecognizerDelegate
-            }
+            restoreDelegate(
+                in: capturedNav ?? navigationController)
         }
 
         func enableIfVisible() {
@@ -560,7 +584,17 @@ struct InteractivePopEnabler: UIViewControllerRepresentable {
                       .interactivePopGestureRecognizer else { return }
             capturedNav = nav
             if (gesture.delegate as AnyObject?) !== self {
-                originalDelegate = gesture.delegate as AnyObject?
+                // 現在のdelegateが別のEnablerなら、それ自体は
+                // 「元」として覚えず、そのEnablerが覚えている
+                // 本来のdelegateを引き継ぐ
+                if let other = gesture.delegate
+                    as? EnablerViewController {
+                    originalDelegate =
+                        other.restoredDelegate as AnyObject?
+                } else {
+                    originalDelegate =
+                        gesture.delegate as AnyObject?
+                }
                 gesture.delegate = self
             }
             gesture.isEnabled = true

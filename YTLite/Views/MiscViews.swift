@@ -312,6 +312,9 @@ struct SubscriptionsView: View {
     @State private var videos: [VideoItem] = FeedCache.load("subscriptions")
     @State private var continuation: String?
     @State private var isLoading = false
+    /// 取得世代。アカウント切替等で新しい取得が始まったら、
+    /// 古い取得の結果で一覧を書き戻さない
+    @State private var loadGeneration = 0
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
     /// オフライン時は脚注の生エラー文を出さない
@@ -670,24 +673,7 @@ struct SubscriptionsView: View {
                 YTLogoSearchBar(onLogoTap: onLogoTap,
                                 onSearchTap: { showSearch = true },
                                 onLoginScopeChanged: {
-                    // 設定でログイン状態が変わったら、旧アカウントの
-                    // 保持分（チャンネル別動画・ライブ確認等）を捨てて
-                    // 取り直す（Music側の歯車と同じ扱い）
-                    selectedChannelID = nil
-                    channelVideos = [:]
-                    channelLiveVideos = [:]
-                    channelContinuations = [:]
-                    channelCacheOrder = []
-                    allLiveVideos = []
-                    liveSweepAt = nil
-                    if Settings.isLoggedIn {
-                        Task { @MainActor in await load(forceRefresh: true) }
-                    } else {
-                        videos = []
-                        allChannels = []
-                        allChannelsLoaded = false
-                        continuation = nil
-                    }
+                    handleLoginScopeChanged()
                 })
                 .background {
                     YTFrostedBackground()
@@ -748,6 +734,40 @@ struct SubscriptionsView: View {
                     await sweepAllLive()
                 }
             }
+            // マイページ経由でログイン状態が変わった時も
+            // 取り直す（歯車経由と同じ扱い。これが無いと
+            // 旧アカウントの登録一覧が残る）
+            .onReceive(NotificationCenter.default.publisher(
+                for: .ytLoginScopeChanged)) { _ in
+                handleLoginScopeChanged()
+            }
+        }
+    }
+
+    /// ログイン状態が変わったら、旧アカウントの保持分
+    /// （チャンネル別動画・ライブ確認等）を捨てて取り直す
+    /// （Music側の歯車と同じ扱い）。実行中の取得は
+    /// スコープ照合で結果を捨てる
+    private func handleLoginScopeChanged() {
+        selectedChannelID = nil
+        channelVideos = [:]
+        channelLiveVideos = [:]
+        channelContinuations = [:]
+        channelCacheOrder = []
+        channelLoadFailed = []
+        allLiveVideos = []
+        cookieLiveIDs = []
+        liveSweepAt = nil
+        if Settings.isLoggedIn {
+            Task { @MainActor in await load(forceRefresh: true) }
+        } else {
+            // 実行中の取得が後から書き戻さないよう世代を進める
+            loadGeneration += 1
+            videos = []
+            allChannels = []
+            allChannelsLoaded = false
+            continuation = nil
+            isLoading = false
         }
     }
 
@@ -1139,6 +1159,8 @@ struct SubscriptionsView: View {
         // 取得中にアカウントが切り替わっても、旧アカウントの
         // 登録フィードを新アカウントのキャッシュへ保存しない
         let scope = Auth.loginScope
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
         continuation = nil
@@ -1156,6 +1178,12 @@ struct SubscriptionsView: View {
         do {
             let page = try await api.subscriptions(
                 forceRefresh: forceRefresh)
+            // 新しい取得が始まっていたらそちらに任せる
+            // （アカウント切替時の取り直し等）
+            guard generation == loadGeneration else {
+                channelsTask.cancel()
+                return
+            }
             // 取得中にアカウントが切り替わっていたら、通信は
             // 新アカウントで送られた可能性もあるため、表示も
             // 保存もせずに現在の状態で取り直す
@@ -1174,6 +1202,10 @@ struct SubscriptionsView: View {
             avatarStore.seedFromVideos(page.videos)
             avatarStore.requestAll(feedChannels.map(\.id))
         } catch {
+            guard generation == loadGeneration else {
+                channelsTask.cancel()
+                return
+            }
             if Auth.loginScope != scope {
                 channelsTask.cancel()
                 await load(forceRefresh: forceRefresh)
@@ -1182,7 +1214,9 @@ struct SubscriptionsView: View {
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? error.localizedDescription
         }
-        if let channels = await channelsTask.value {
+        let fetchedChannels = await channelsTask.value
+        guard generation == loadGeneration else { return }
+        if let channels = fetchedChannels {
             // 登録一覧の取得中に切り替わっていた場合も、
             // 旧アカウントの一覧を表示へ反映しない
             guard Auth.loginScope == scope else {
@@ -1236,8 +1270,9 @@ struct SubscriptionsView: View {
             await loadChannelVideos(selectedChannelID, force: true)
         }
         // プル更新時はライブ全確認のキャッシュも捨てて
-        // 確認し直す（赤丸を最新にするため絞り込みによらない）
-        if forceRefresh {
+        // 確認し直す（赤丸を最新にするため絞り込みによらない）。
+        // 途中で新しい取得が始まっていたらそちらに任せる
+        if forceRefresh, generation == loadGeneration {
             liveSweepAt = nil
             await sweepAllLive()
         }
@@ -1267,6 +1302,9 @@ struct SubscriptionsView: View {
     /// 表示を壊さず飛ばし、1件も成功しなければ前回結果を保持する
     private func sweepAllLive() async {
         guard !isLiveSweeping else { return }
+        // 取得中にアカウントが切り替わったら、旧アカウントの
+        // 登録チャンネル分を書き戻さない
+        let scope = Auth.loginScope
         // Cookieのguideバッジは1回1通信で軽いので
         // 抑制を60秒にし、ライブ開始直後でも
         // 赤丸が遅れないようにする。全確認は600秒
@@ -1292,8 +1330,9 @@ struct SubscriptionsView: View {
         // 失敗しても全チャンネル確認には落とさず、
         // 60秒後の再確認に任せる
         if CookieAuth.isLoggedIn {
-            if let badgeIDs =
-                await api.cookieGuideLiveIDs() {
+            let badgeIDs = await api.cookieGuideLiveIDs()
+            guard Auth.loginScope == scope else { return }
+            if let badgeIDs {
                 cookieLiveIDs = badgeIDs
             }
             liveSweepAt = Date()
@@ -1334,6 +1373,9 @@ struct SubscriptionsView: View {
                 }
             }
         }
+        // 取得中にアカウントが切り替わっていたら捨てる
+        // （liveSweepAtも進めず、新アカウント側で確認し直す）
+        guard Auth.loginScope == scope else { return }
         // 全滅時は前回結果とキャッシュ時刻を保持し、
         // 次のタブ表示・チップ押下で再試行できるようにする
         guard succeeded > 0 else { return }
@@ -1364,6 +1406,8 @@ struct SubscriptionsView: View {
             return
         }
         if loadingChannelIDs.contains(channelID) { return }
+        // 取得中にアカウントが切り替わったら書き戻さない
+        let scope = Auth.loginScope
         loadingChannelIDs.insert(channelID)
         channelLoadFailed.remove(channelID)
         let videosTask = Task {
@@ -1376,6 +1420,7 @@ struct SubscriptionsView: View {
         let page = await videosTask.value
         let livePage = await liveTask.value
         loadingChannelIDs.remove(channelID)
+        guard Auth.loginScope == scope else { return }
         guard let page else {
             channelLoadFailed.insert(channelID)
             return
@@ -1420,14 +1465,22 @@ struct SubscriptionsView: View {
 
     private func loadMore(fromBottom: Bool = false) async {
         guard !isLoadingMore, !isLoading else { return }
+        // 取得中にアカウントが切り替わったら、旧アカウントの
+        // 続きを書き戻さない（失敗時のトークン破棄もしない）
+        let scope = Auth.loginScope
         // チャンネル選択中はそのチャンネルの続きを先に読み込む
         // （「ライブ」絞り込み時はフィード側でライブを探す）
         if let selectedChannelID, selectedFilter != "ライブ",
            let token = channelContinuations[selectedChannelID] {
             isLoadingMore = true
             let filteredCountBefore = filteredVideos.count
-            if let page = try? await api.channel(
-                id: selectedChannelID, continuation: token) {
+            let fetched = try? await api.channel(
+                id: selectedChannelID, continuation: token)
+            guard Auth.loginScope == scope else {
+                isLoadingMore = false
+                return
+            }
+            if let page = fetched {
                 let known = Set((channelVideos[selectedChannelID] ?? [])
                     .map(\.id))
                 let fresh = page.videos.filter { !known.contains($0.id) }
@@ -1454,7 +1507,13 @@ struct SubscriptionsView: View {
         guard let token = continuation else { return }
         isLoadingMore = true
         let filteredCountBefore = filteredVideos.count
-        if let page = try? await api.subscriptions(continuation: token) {
+        let fetched = try? await api.subscriptions(
+            continuation: token)
+        guard Auth.loginScope == scope else {
+            isLoadingMore = false
+            return
+        }
+        if let page = fetched {
             let known = Set(videos.map(\.id))
             let fresh = page.videos.filter { !known.contains($0.id) }
             videos += fresh
@@ -2362,6 +2421,9 @@ struct MyPageView: View {
     @State private var myPlaylists: [PlaylistItem] = []
     @State private var playlistsLoading = true
     @State private var showSettings = false
+    /// 設定を開いた時点のログイン状態。閉じた時に
+    /// 変わっていたらホーム／登録タブへ知らせる
+    @State private var settingsLoginScope: String?
     @State private var alertMessage = ""
     @State private var showAlert = false
     /// アカウントアイコン由来の代表色（公式のマイページ上部
@@ -2580,7 +2642,25 @@ struct MyPageView: View {
             }
             .task { await loadAccount() }
             .task(id: headerAvatarURL) { await updateHeaderTint() }
-            .sheet(isPresented: $showSettings) {
+            .onChange(of: showSettings) { _, shown in
+                // 開く直前のログイン状態を覚えておく
+                // （歯車・ログイン誘導のどちらから開いても同じ）
+                if shown {
+                    settingsLoginScope = Auth.loginScope
+                }
+            }
+            .sheet(isPresented: $showSettings, onDismiss: {
+                // ログイン状態が変わっていたら、ホーム／
+                // 登録タブにも取り直しを知らせる（マイページ
+                // 自身は設定内の変更ごとにloadAccount済み）
+                let scopeAtOpen = settingsLoginScope
+                settingsLoginScope = nil
+                guard scopeAtOpen != Auth.loginScope else {
+                    return
+                }
+                NotificationCenter.default.post(
+                    name: .ytLoginScopeChanged, object: nil)
+            }) {
                 SettingsSheetView {
                     Task { @MainActor in await loadAccount() }
                 }

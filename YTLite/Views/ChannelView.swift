@@ -52,6 +52,9 @@ struct ChannelView: View {
         var seenContinuationTokens: Set<String> = []
     }
     @State private var tabCaches: [ChannelTab: TabCache] = [:]
+    /// 取得に成功したタブ。取得中・失敗したタブの一覧
+    /// （空のまま）を「取得済み」として保持しないための印
+    @State private var loadedTabs: Set<ChannelTab> = []
     /// プロフィール＋タブ行の一体畳み用（共通部品）。
     /// 境目はタブ行と一覧の間で、プル時は一覧だけ
     /// 下がり、くるくるがタブと動画の間に出る
@@ -693,9 +696,15 @@ struct ChannelView: View {
         actionBusy = false
     }
 
-    /// 現在タブの一覧を保持する（ライブ以外）
+    /// 現在タブの一覧を保持する（ライブ以外）。
+    /// 取得中・失敗直後・未取得のタブは保持しない
+    /// （空一覧を「取得済み」として固定し、戻ってきても
+    /// 取り直さなくなるため。失敗したタブは戻った時に
+    /// 再取得される）
     private func saveCurrentTabCache() {
-        guard selectedTab != .live else { return }
+        guard selectedTab != .live, !isLoading,
+              errorMessage == nil,
+              loadedTabs.contains(selectedTab) else { return }
         tabCaches[selectedTab] = TabCache(
             videos: videos,
             playlists: playlists,
@@ -805,11 +814,16 @@ struct ChannelView: View {
             seedAvatarStore(from: page)
             continuation = page.continuation
             playlistContinuations = page.playlistContinuations
-            if tab == selectedTab {
-                saveCurrentTabCache()
-            }
             if channel == nil {
+                // チャンネル情報が取れていない応答は成功扱いに
+                // せず、保持もしない（戻った時に取り直す）
                 errorMessage = L("チャンネル情報を取得できませんでした。")
+            } else if tab == selectedTab {
+                loadedTabs.insert(tab)
+                // saveCurrentTabCacheは取得中を弾くため、
+                // 保持の前に読み込み表示を下ろす
+                isLoading = false
+                saveCurrentTabCache()
             }
         } catch {
             guard generation == loadGeneration else { return }

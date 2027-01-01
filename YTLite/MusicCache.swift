@@ -180,6 +180,19 @@ final class MusicCacheStore: ObservableObject {
     /// 再生中の曲（上限超過の自動削除で消さない）
     var protectedID: String?
 
+    /// クロスフェード／ギャップレスの待機側（次曲）に
+    /// 載せた曲。再生中と同様、ファイルが消えると昇格
+    /// 時に再生が壊れるため削除保護の対象にする。
+    /// 設定・解除はMusicView側（プリロード・昇格・
+    /// 新規再生開始・設定オフ）が行う
+    var standbyProtectedID: String?
+
+    /// 再生中または待機側で、削除してはいけない曲か
+    private func isProtected(_ videoID: String) -> Bool {
+        videoID == protectedID
+            || videoID == standbyProtectedID
+    }
+
     /// プレイリストID→曲ID一覧。プレイリストを開く／
     /// シャッフル再生するたびにマージして覚える。
     /// 一覧取得は続き（continuation）を取っていないため
@@ -1160,8 +1173,13 @@ final class MusicCacheStore: ObservableObject {
     }
 
     /// スキップ・停止・候補落下でキャプチャを捨てる。
-    /// 確認済みで全区間取得済みの分は登録を続ける
-    func cancelPlaybackCapture(videoID: String) {
+    /// 確認済みで全区間取得済みの分は登録を続ける。
+    /// 手動追加の待ちがある場合は、キャプチャ未完了でも
+    /// 失敗で終わらせず通常ダウンロードへ切り替える
+    /// （fallbackManual=falseは削除・全削除からの取消で、
+    /// その場合は復活させない）
+    func cancelPlaybackCapture(videoID: String,
+                               fallbackManual: Bool = true) {
         guard let capture = playbackCaptures[videoID] else {
             return
         }
@@ -1174,8 +1192,39 @@ final class MusicCacheStore: ObservableObject {
             activeTokens[videoID] = nil
             downloadingIDs.remove(videoID)
         }
-        for waiter in capture.manualWaiters {
-            waiter.resume(returning: false)
+        resumeManualWaiters(of: capture,
+                            fallback: fallbackManual)
+    }
+
+    /// 手動追加の待ちを終わらせる。fallback時は
+    /// キャプチャの候補を使って通常の手動ダウンロードを
+    /// 開始し、その結果で待ちを解く。削除・全削除で
+    /// 世代が進んでいたら復活させず失敗にする
+    private func resumeManualWaiters(
+        of capture: PlaybackCapture, fallback: Bool) {
+        let waiters = capture.manualWaiters
+        guard !waiters.isEmpty else { return }
+        guard fallback, capture.manual,
+              capture.generation == generation,
+              capture.itemGeneration
+                  == (itemGenerations[capture.video.id] ?? 0)
+        else {
+            for waiter in waiters {
+                waiter.resume(returning: false)
+            }
+            return
+        }
+        // 開始処理（取得中登録）は同期で行い、待ちの解除
+        // だけを完了後に回す（開始前に再度手動追加されても
+        // 二重取得にならないように）
+        let task = startManualDownload(
+            video: capture.video,
+            candidate: capture.candidate)
+        Task {
+            let ok = await task.value
+            for waiter in waiters {
+                waiter.resume(returning: ok)
+            }
         }
     }
 
@@ -1203,9 +1252,9 @@ final class MusicCacheStore: ObservableObject {
         if status == 403 {
             noteFailureSuppression(videoID: videoID)
         }
-        for waiter in capture.manualWaiters {
-            waiter.resume(returning: false)
-        }
+        // 手動追加の待ちは失敗で終わらせず、通常
+        // ダウンロード（403時は再解決も含む）へ切り替える
+        resumeManualWaiters(of: capture, fallback: true)
     }
 
     /// 確認済み・完了済みキャプチャを直列キューで登録する。
@@ -1249,18 +1298,28 @@ final class MusicCacheStore: ObservableObject {
             } catch {
                 current.writer.discard()
             }
-            let waiters = self.playbackCaptures[videoID]?
-                .manualWaiters ?? current.manualWaiters
-            if self.playbackCaptures[videoID]?.token
-                == current.token {
+            // 登録待ちの間に手動追加された分も拾う
+            var finished = current
+            if let live = self.playbackCaptures[videoID],
+               live.token == current.token {
+                finished.manual = live.manual
+                finished.manualWaiters = live.manualWaiters
                 self.playbackCaptures[videoID] = nil
             }
             if self.activeTokens[videoID] == current.token {
                 self.activeTokens[videoID] = nil
                 self.downloadingIDs.remove(videoID)
             }
-            for waiter in waiters {
-                waiter.resume(returning: saved)
+            if saved {
+                for waiter in finished.manualWaiters {
+                    waiter.resume(returning: true)
+                }
+            } else {
+                // 登録に失敗しても手動追加は通常
+                // ダウンロードへ切り替える（削除・全削除で
+                // 世代が進んでいたら切り替えない）
+                self.resumeManualWaiters(
+                    of: finished, fallback: true)
             }
         }
     }
@@ -1297,6 +1356,19 @@ final class MusicCacheStore: ObservableObject {
                     ? "playlist" : "non-playlist"
             } else {
                 sourceKind = "none"
+            }
+            // 手動追加済みのキャプチャは自動保存の除外より
+            // 優先する。取消して別途取得し直すのではなく、
+            // そのまま確認扱いにして完了を待つ
+            if var capture = playbackCaptures[video.id],
+               capture.manual {
+                capture.confirmed = true
+                playbackCaptures[video.id] = capture
+                if capture.complete {
+                    enqueueCaptureRegistration(
+                        videoID: video.id)
+                }
+                return
             }
             cancelPlaybackCapture(videoID: video.id)
             return
@@ -1408,18 +1480,38 @@ final class MusicCacheStore: ObservableObject {
                     .manualWaiters.append(waiter)
             }
         }
+        return await startManualDownload(
+            video: video, candidate: candidate).value
+    }
+
+    /// 手動ダウンロードを開始し、直列キューへ並べる。
+    /// 取得中登録までの開始処理は同期で行う（キャプチャ
+    /// 取消からの切替でも、開始前に再度手動追加されて
+    /// 二重取得にならないように）。結果はタスクで返す
+    private func startManualDownload(
+        video: VideoItem,
+        candidate: InnerTube.StreamCandidate?)
+        -> Task<Bool, Never> {
+        guard Settings.musicCacheEnabled else {
+            Settings.musicCacheDebug =
+                "stage=manual reason=cache-off"
+            return Task { false }
+        }
+        if isCached(video.id) {
+            return Task { true }
+        }
         guard !downloadingIDs.contains(video.id) else {
             Settings.musicCacheDebug =
                 "stage=manual reason=already-queued"
                 + " queued=\(downloadingIDs.count)"
-            return false
+            return Task { false }
         }
         guard downloadingIDs.count < Self.maxQueuedDownloads
         else {
             Settings.musicCacheDebug =
                 "stage=manual reason=queue-full"
                 + " queued=\(downloadingIDs.count)"
-            return false
+            return Task { false }
         }
         // 手動追加は403抑制を無視して試す
         failureSuppression[video.id] = nil
@@ -1488,7 +1580,7 @@ final class MusicCacheStore: ObservableObject {
                 itemGeneration: startItemGeneration)
         }
         downloadChain = Task { _ = await task.value }
-        return await task.value
+        return task
     }
 
     /// 取得・登録の再判定（世代切替等の無効化と、
@@ -2116,8 +2208,8 @@ final class MusicCacheStore: ObservableObject {
         var removedIDs = Set<String>()
         // 1曲だけで上限を超える曲は、他曲を全部消しても
         // 上限内に収まらないため、その曲自体を先に消す
-        // （再生中の曲は消さず、他曲も巻き添えにしない）
-        for item in items where item.id != protectedID {
+        // （再生中・待機側の曲は消さず、他曲も巻き添えにしない）
+        for item in items where !isProtected(item.id) {
             let bytes = evictableBytes(of: item)
             guard bytes > limit else { continue }
             if removeFiles(of: item) {
@@ -2131,16 +2223,16 @@ final class MusicCacheStore: ObservableObject {
             removedIDs = []
         }
         if total > limit {
-            // 再生中の曲だけで上限を超えている場合は、
+            // 保護中の曲だけで上限を超えている場合は、
             // 他曲を消しても収まらないため何も消さない
             let protectedBytes = items
-                .filter { $0.id == protectedID }
+                .filter { isProtected($0.id) }
                 .reduce(Int64(0)) {
                     $0 + evictableBytes(of: $1)
                 }
             if protectedBytes <= limit {
                 let evictable = items
-                    .filter { $0.id != protectedID }
+                    .filter { !isProtected($0.id) }
                     .sorted { $0.lastPlayedAt < $1.lastPlayedAt }
                 for item in evictable where total > limit {
                     let bytes = evictableBytes(of: item)
@@ -2194,38 +2286,51 @@ final class MusicCacheStore: ObservableObject {
         return ok
     }
 
-    func delete(_ item: Item) {
+    @discardableResult
+    func delete(_ item: Item) -> Bool {
+        // 再生中・待機側（次曲）のファイルは消さない
+        // （再生・昇格が壊れるため）。終わってから
+        // 改めて削除してもらう
+        guard !isProtected(item.id) else {
+            lastError = item.id == protectedID
+                ? L("再生中の曲は削除できません。")
+                : L("次に再生する曲は削除できません。")
+            return false
+        }
         // 取得中の同IDタスクが完了しても復活させない
         itemGenerations[item.id, default: 0] += 1
-        // 再生中の曲のファイルは消さない（再生が壊れる
-        // ため）。停止後に改めて削除してもらう
-        guard item.id != protectedID else {
-            lastError = L("再生中の曲は削除できません。")
-            return
-        }
         guard removeFiles(of: item) else {
             lastError = L("削除できませんでした。")
-            return
+            return false
         }
         items.removeAll { $0.id == item.id }
         persistItems()
+        return true
     }
 
     /// 曲行「…」からの手動削除。まだ保存されておらず
-    /// 取得中の場合も、完了後に復活しないよう無効化する
-    func delete(videoID: String) {
+    /// 取得中の場合も、完了後に復活しないよう無効化する。
+    /// 再生中・待機側は拒否してfalseを返す
+    @discardableResult
+    func delete(videoID: String) -> Bool {
+        guard !isProtected(videoID) else {
+            lastError = videoID == protectedID
+                ? L("再生中の曲は削除できません。")
+                : L("次に再生する曲は削除できません。")
+            return false
+        }
         itemGenerations[videoID, default: 0] += 1
-        cancelPlaybackCapture(videoID: videoID)
+        // 削除による取消では手動追加を復活させない
+        cancelPlaybackCapture(videoID: videoID,
+                              fallbackManual: false)
         guard let item = items.first(where: { $0.id == videoID })
         else {
-            if videoID != protectedID {
-                _ = removeLyricsCache(videoID: videoID)
-            }
-            return
+            _ = removeLyricsCache(videoID: videoID)
+            return true
         }
         // delete(_:)側でも世代を進めるが、二重に進んでも
         // 取得中タスクが無効になるだけで問題ない
-        delete(item)
+        return delete(item)
     }
 
     func deleteAll() {
@@ -2233,11 +2338,13 @@ final class MusicCacheStore: ObservableObject {
         // 記録・ファイルが復活しないようにする
         generation += 1
         for videoID in Array(playbackCaptures.keys) {
-            cancelPlaybackCapture(videoID: videoID)
+            // 全削除による取消では手動追加を復活させない
+            cancelPlaybackCapture(videoID: videoID,
+                                  fallbackManual: false)
         }
         var remaining: [Item] = []
         for item in items {
-            if item.id == protectedID || !removeFiles(of: item) {
+            if isProtected(item.id) || !removeFiles(of: item) {
                 remaining.append(item)
             }
         }
@@ -2261,12 +2368,15 @@ final class MusicCacheStore: ObservableObject {
         invalidateLyricsCacheBytes()
         if remaining.contains(where: { $0.id == protectedID }) {
             lastError = L("再生中の曲は削除できません。")
+        } else if remaining.contains(
+            where: { $0.id == standbyProtectedID }) {
+            lastError = L("次に再生する曲は削除できません。")
         } else if !remaining.isEmpty {
             lastError = L("削除できませんでした。")
         }
         PersistedDataGuard.removeBackup(key: itemsKey)
         persistItems()
-        // 部分取得等の残骸も掃除する（再生中の曲の
+        // 部分取得等の残骸も掃除する（保護中の曲の
         // ファイルは記録が残るため掃除対象にならない）。
         // 対象の洗い出しは今この時点で済ませ、削除だけ
         // 裏で行う。洗い出しまで裏に回すと、掃除が始まる

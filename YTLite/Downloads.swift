@@ -94,6 +94,20 @@ final class DownloadManager: ObservableObject {
     @Published private(set) var downloadingIDs: Set<String> = []
     @Published var lastError: String?
 
+    /// 共有プレーヤー（MusicViewのchrome表示時に登録）。
+    /// 再生中のダウンロード動画を削除させない判定に使う
+    weak var playbackPlayer: PlayerController?
+
+    /// この項目のファイルを今まさに再生中か。同じ動画を
+    /// ストリーム再生中（候補あり）やMusicの音声のみ再生中は
+    /// ローカルファイルを使っていないため対象外にする
+    private func isPlayingLocalFile(_ item: Item) -> Bool {
+        guard let player = playbackPlayer else { return false }
+        return player.currentVideoID == item.id
+            && !player.currentAudioOnly
+            && player.currentStreamCandidate == nil
+    }
+
     private let defaultsKey = "ytlite.downloads"
 
     /// 取得中タスクの有効フラグ。削除・全削除で無効化し、
@@ -455,6 +469,12 @@ final class DownloadManager: ObservableObject {
     }
 
     func delete(_ item: Item) {
+        // 再生中のファイルは消さない（シーク・再読み込みで
+        // 再生が壊れるため）。停止後に改めて削除してもらう
+        guard !isPlayingLocalFile(item) else {
+            lastError = L("再生中の動画は削除できません。")
+            return
+        }
         // 取得中の同IDタスクが完了しても復活させない
         activeBoxes[item.id]?.invalidate()
         let url = fileURL(for: item)
@@ -485,6 +505,11 @@ final class DownloadManager: ObservableObject {
         for box in activeBoxes.values { box.invalidate() }
         var remaining: [Item] = []
         for item in items {
+            // 再生中のファイルは残す（単体削除と同じ保護）
+            if isPlayingLocalFile(item) {
+                remaining.append(item)
+                continue
+            }
             let url = fileURL(for: item)
             do {
                 try FileManager.default.removeItem(at: url)
@@ -496,7 +521,9 @@ final class DownloadManager: ObservableObject {
             }
         }
         items = remaining
-        if !remaining.isEmpty {
+        if remaining.contains(where: isPlayingLocalFile) {
+            lastError = L("再生中の動画は削除できません。")
+        } else if !remaining.isEmpty {
             lastError = L("削除できませんでした。")
         }
         PersistedDataGuard.removeBackup(key: defaultsKey)
