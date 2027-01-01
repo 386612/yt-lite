@@ -4025,7 +4025,7 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.initialMusicTabIsLibraryKey)
     private var initialMusicTabIsLibrary = false
     @AppStorage(Settings.modeSwitchAnimationKey)
-    private var modeSwitchAnimation = "fade"
+    private var modeSwitchAnimation = "none"
     @AppStorage(Settings.musicArtworkQualityKey)
     private var musicArtworkQuality = 720
     @AppStorage(Settings.musicArtworkMatchAspectKey)

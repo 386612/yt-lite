@@ -44,7 +44,7 @@ struct RootView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     /// Music⇔YTLite切替アニメーション（設定→表示→フィードと起動）
     @AppStorage(Settings.modeSwitchAnimationKey)
-    private var modeSwitchAnimation = "fade"
+    private var modeSwitchAnimation = "none"
     /// 切替アニメーションの進行度（0→1）と方向
     /// （Musicへ=+1、YTLiteへ=-1）
     @State private var modeSwitchPhase: CGFloat = 1
@@ -538,12 +538,30 @@ struct RootView: View {
         shortcutCenter.deferTabContent
     }
 
+    /// モード切替。フェード時は切替前にphaseを0にして、
+    /// 切替先が一瞬見えてから消える点滅を防ぐ
+    private func switchMusicMode(_ toMusic: Bool) {
+        if modeSwitchAnimation != "none" {
+            var transaction = Transaction()
+            transaction.animation = nil
+            withTransaction(transaction) {
+                modeSwitchPhase = 0
+            }
+        }
+        musicMode = toMusic
+    }
+
+    private var musicModeBinding: Binding<Bool> {
+        Binding(get: { musicMode },
+                set: { switchMusicMode($0) })
+    }
+
     private func openMusicForShortcutIfNeeded() {
         guard let command = shortcutCenter.pending,
               command.needsMusicExecution else { return }
         musicOpened = true
         guard command.opensMusic else { return }
-        musicMode = true
+        switchMusicMode(true)
     }
 
     private func updateMiniRestingFrame(_ frame: CGRect) {
@@ -593,7 +611,7 @@ struct RootView: View {
         if ytliteOpened, !tabContentDeferred {
             HomeView(onLogoTap: {
                      musicOpened = true
-                     musicMode = true
+                     switchMusicMode(true)
                  },
                  scrollTopSignal: scrollTopSignals[0])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
@@ -635,7 +653,7 @@ struct RootView: View {
             SubscriptionsView(selectedTab: $selectedTab,
                           onLogoTap: {
                               musicOpened = true
-                              musicMode = true
+                              switchMusicMode(true)
                           },
                           scrollTopSignal: scrollTopSignals[3])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
@@ -671,7 +689,7 @@ struct RootView: View {
                     nowPlaying: musicState.nowPlaying,
                     baseHidden: showCustomBar))
         } else {
-            MusicView(isPresented: $musicMode,
+            MusicView(isPresented: musicModeBinding,
                       player: session.player,
                       state: musicState, part: .tab(index))
                 // 再生画面の展開中はタブバーも隠す（再生画面の
@@ -919,7 +937,7 @@ struct RootView: View {
             // 通常UIへ戻ってもキュー再生を続ける。
             // 動画ページ（zIndex 10）より下、タブより上に置く
             if musicOpened {
-                MusicView(isPresented: $musicMode,
+                MusicView(isPresented: musicModeBinding,
                           player: session.player,
                           state: musicState,
                           part: .chrome)
@@ -940,7 +958,7 @@ struct RootView: View {
                     session: session, video: video,
                     onTap: {
                         musicOpened = true
-                        musicMode = true
+                        switchMusicMode(true)
                         session.requestMusicNowPlaying()
                     })
                     .frame(maxWidth: 380)
@@ -969,7 +987,7 @@ struct RootView: View {
                     // Musicの曲のミニタップ: Musicへ切り替えて
                     // 再生画面を開く（展開はMusicView側が信号で受ける）
                     musicOpened = true
-                    musicMode = true
+                    switchMusicMode(true)
                     session.requestMusicNowPlaying()
                 })
                     // 定位置の実測フレームをセッションへ渡す。
@@ -1023,7 +1041,12 @@ struct RootView: View {
                     .animation(nil, value: session.miniRevealed)
                     .animation(.easeOut(duration: 0.25),
                                value: session.miniClosing)
-                    .allowsHitTesting(session.showsMiniPlayer
+                    // miniRevealedで見えているのに
+                    // presentedVideoが残ると、表示だけされて
+                    // 操作が貫通し続けるため、その場合も受ける
+                    .allowsHitTesting((session.showsMiniPlayer
+                                       || (session.miniRevealed
+                                           && !session.isMinimizing))
                                       && !keyboardVisible
                                       && !session.miniClosing && !musicMode
                                       && !suppressesBottomMiniForHeader)
@@ -1180,7 +1203,7 @@ struct RootView: View {
             guard url.scheme == "ytlite",
                   url.host == "music" else { return }
             musicOpened = true
-            musicMode = true
+            switchMusicMode(true)
             if session.isMusicTrack,
                session.currentVideo != nil {
                 session.requestMusicNowPlaying()
@@ -1201,10 +1224,8 @@ struct RootView: View {
                 modeSwitchPhase = 1
                 return
             }
-            var transaction = Transaction()
-            transaction.animation = nil
-            withTransaction(transaction) { modeSwitchPhase = 0 }
-            // phase=0が1フレーム描画されてから戻す。
+            // phase=0は切替前に設定済み。1フレーム
+            // 描画されてから戻す。
             // すぐ戻すと0が描画されず、フェードが
             // ほぼ見えなくなる
             DispatchQueue.main.asyncAfter(
@@ -2174,7 +2195,7 @@ struct ModeLogoView: View {
                 return
             }
             phase = 0
-            withAnimation(.easeInOut(duration: 0.35)) {
+            withAnimation(.easeInOut(duration: 0.2)) {
                 phase = 1
             }
         }
@@ -2185,6 +2206,20 @@ struct ModeLogoView: View {
 struct ModeLogoTextView: View {
     var text: String
     var color: Color
+    @State private var opacity: Double = 1
+
+    private func fadeInIfJustSwitched() {
+        guard ModeSwitchTracker.justSwitched else {
+            opacity = 1
+            return
+        }
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) { opacity = 0 }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            opacity = 1
+        }
+    }
 
     var body: some View {
         Text(verbatim: text)
@@ -2192,6 +2227,13 @@ struct ModeLogoTextView: View {
             .tracking(-0.5)
             .foregroundColor(color)
             .lineLimit(1)
+            .opacity(opacity)
+            // 切替アニメーションがオフでも、ロゴ文字だけは
+            // フェードで切り替える
+            .onAppear { fadeInIfJustSwitched() }
+            .onChange(of: text) { _, _ in
+                fadeInIfJustSwitched()
+            }
     }
 }
 

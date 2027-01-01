@@ -18,8 +18,6 @@ struct HomeView: View {
     /// スライドさせるための名前空間
     @Namespace private var chipGlassNamespace
     @State private var showSearch = false
-    @State private var chromeHidden = false
-    @State private var lastScrollY: CGFloat = 0
     @State private var path: [Route] = []
 
     private let api = InnerTubeData()
@@ -69,41 +67,18 @@ struct HomeView: View {
             // フィードの上端余白も変わってガクッと跳ねるため、
             // ヘッダーは重ねて置き、フィード側の余白は固定する
             .overlay(alignment: .top) {
-                // 横画面スクロール時はチップ行だけ畳み、
-                // ロゴ・検索・歯車の行（ヘッダーミニの
-                // 置き場所）は残す
-                VStack(spacing: 0) {
-                    topBar
-                    chipsRow
-                        .frame(height: chromeHidden ? 0 : nil)
-                        .opacity(chromeHidden ? 0 : 1)
-                        .clipped()
-                        .allowsHitTesting(!chromeHidden)
-                }
-                // 高さを明示して、すりガラス背景も
-                // チップ行と同じアニメーションで畳む
-                .frame(height: chromeHidden ? 44 : 92,
-                       alignment: .top)
-                .animation(.easeOut(duration: 0.25),
-                           value: chromeHidden)
-                .background(alignment: .top) {
-                    // 既存タブバーと同じすりガラス
-                    // （Theme.swiftのYTFrostedBackground）。
-                    // Liquid Glass／公式風／既存で同じ質感。
-                    // 高さを明示してチップ行と一緒に畳む
-                    // （ignoresSafeAreaだと高さが即時に
-                    // 切り替わり一瞬で隠れる）。上へ100pt
-                    // 伸ばしてステータスバー側も覆う
-                    GeometryReader { geo in
-                        YTFrostedBackground()
-                            .frame(width: geo.size.width + 200,
-                                   height: (chromeHidden
-                                            ? 44 : 92) + 100)
-                            .offset(x: -100, y: -100)
-                            .animation(.easeOut(duration: 0.25),
-                                       value: chromeHidden)
+                // ロゴ行だけ固定し、チップ行はフィードの
+                // 上端に置いてスクロールで置いていかれる形
+                topBar
+                    .frame(height: 44, alignment: .top)
+                    .background(alignment: .top) {
+                        GeometryReader { geo in
+                            YTFrostedBackground()
+                                .frame(width: geo.size.width + 200,
+                                       height: 144)
+                                .offset(x: -100, y: -100)
+                        }
                     }
-                }
             }
             .background(YTColor.background)
             .navigationBarHidden(true)
@@ -141,15 +116,6 @@ struct HomeView: View {
             }
             .onChange(of: path) { _, _ in
                 reportHeaderMiniContext()
-            }
-            .onChange(of: verticalSizeClass) { _, sizeClass in
-                if sizeClass != .compact, chromeHidden {
-                    chromeHidden = false
-                    NotificationCenter.default.post(
-                        name: .ytChromeHiddenChanged,
-                        object: nil,
-                        userInfo: ["hidden": false])
-                }
             }
             .task {
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
@@ -193,6 +159,9 @@ struct HomeView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
+        // ロゴ行と同じすりガラス。フィードと一緒に
+        // スクロールして置いていかれる
+        .background { YTFrostedBackground() }
     }
 
     /// カテゴリチップ（公式ホーム寄せ）。文字は大きめで、
@@ -249,8 +218,10 @@ struct HomeView: View {
         } else {
             ScrollViewReader { proxy in
             ScrollView {
-                // ヘッダー（ロゴ行44＋チップ行48）分の固定余白
-                Color.clear.frame(height: 92).id("home-top")
+                // ロゴ行44pt分の固定余白。チップ行は
+                // フィードと一緒にスクロールする
+                Color.clear.frame(height: 44).id("home-top")
+                chipsRow
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
                                              spacing: 12, alignment: .top)],
                           spacing: 6) {
@@ -274,26 +245,6 @@ struct HomeView: View {
                     }
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
-            }
-            .onScrollGeometryChange(for: CGFloat.self) {
-                $0.contentOffset.y + $0.contentInsets.top
-            } action: { _, y in
-                let delta = y - lastScrollY
-                lastScrollY = y
-                // 縦画面はヘッダーを固定し、隠すのは
-                // 高さの少ない横画面だけ
-                let hidden = verticalSizeClass != .compact
-                    ? false
-                    : (y > 120 && delta > 2
-                       ? true : (delta < -2 || y <= 120
-                                 ? false : chromeHidden))
-                if hidden != chromeHidden {
-                    chromeHidden = hidden
-                    NotificationCenter.default.post(
-                        name: .ytChromeHiddenChanged,
-                        object: nil,
-                        userInfo: ["hidden": hidden])
-                }
             }
             .refreshable { await load(forceReplace: true, forceRefresh: true) }
             .onChange(of: scrollTopSignal) { _, _ in

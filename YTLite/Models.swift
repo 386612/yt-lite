@@ -58,9 +58,6 @@ extension Notification.Name {
     /// 元のタイトル／サムネイルへ戻るために使う
     static let ytDeArrowSettingChanged =
         Notification.Name("ytlite.dearrowSettingChanged")
-    /// フィードスクロールでヘッダー／タブバーを隠す
-    static let ytChromeHiddenChanged =
-        Notification.Name("ytlite.chromeHiddenChanged")
     /// 横画面ヘッダーミニを出せる画面か（タブ番号と可否）。
     /// 検索・遷移先では右下ミニに戻すためRootViewが使う
     static let ytHeaderMiniContextChanged =
@@ -777,7 +774,7 @@ enum Settings {
     }
 
     /// Music⇔YTLite切替アニメーション
-    /// （"fade" / "none"、デフォルトfade）
+    /// （"fade" / "none"、デフォルトnone）
     static let modeSwitchAnimationKey = "ytlite.modeSwitchAnimation"
 
     /// Musicタブ背景に再生中アートワークのぼかしを使う

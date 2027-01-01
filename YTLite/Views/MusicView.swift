@@ -9862,8 +9862,6 @@ private struct MusicSeekBar: View {
 /// 下に出し、タップで出力先変更シートが開く
 private struct AirPlayRouteView: View {
     @State private var routeName = ""
-    @Environment(\.verticalSizeClass)
-    private var verticalSizeClass
 
     var body: some View {
         // タップで直接標準ピッカー
@@ -9879,11 +9877,9 @@ private struct AirPlayRouteView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                         // 横へ溢れないよう幅を区切って省略。
-                        // 横画面は下余白が8ptしかなく下に
-                        // 出すと画面外へはみ出すため上に出す
+                        // 縦横ともアイコンの下に出す
                         .frame(width: 96)
-                        .offset(y: verticalSizeClass == .compact
-                                ? -18 : 34)
+                        .offset(y: 34)
                 }
             }
         .contentShape(Rectangle())
