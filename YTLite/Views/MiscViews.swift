@@ -4145,10 +4145,18 @@ struct SettingsSheetView: View {
     @AppStorage(Settings.commentPretranslateKey)
     private var commentPretranslate = true
     @State private var dataSaver = Settings.dataSaverEnabled
-    // アプリアイコン（"default" / "circle"。実状態はシステム側が持つ）
-    @State private var appIcon =
-        UIApplication.shared.alternateIconName == "AppIconCircle"
-        ? "circle" : "default"
+    // アプリアイコン（実状態はシステム側が持つ）
+    @State private var appIcon: String = {
+        switch UIApplication.shared.alternateIconName {
+        case "AppIconCircle": return "circle"
+        case "AppIconLite": return "lite"
+        case "AppIconCrystal": return "crystal"
+        case "AppIconFrost": return "frost"
+        case "AppIconPrism": return "prism"
+        case "AppIconMinimal": return "minimal"
+        default: return "default"
+        }
+    }()
     @State private var appIconError: String?
     // ショート
     @State private var shortsAutoScroll = Settings.shortsAutoScroll
@@ -5952,10 +5960,24 @@ struct SettingsSheetView: View {
                 Picker(LK("アプリアイコン"), selection: $appIcon) {
                     Text(verbatim: L("デフォルト")).tag("default")
                     Text(verbatim: L("赤丸")).tag("circle")
+                    Text("lite").tag("lite")
+                    Text(verbatim: L("クリスタル")).tag("crystal")
+                    Text(verbatim: L("フロスト")).tag("frost")
+                    Text(verbatim: L("プリズム")).tag("prism")
+                    Text(verbatim: L("ミニマル")).tag("minimal")
                 }
                 .disabled(!UIApplication.shared.supportsAlternateIcons)
                 .onChange(of: appIcon) { oldValue, value in
-                    let name: String? = value == "circle" ? "AppIconCircle" : nil
+                    let name: String?
+                    switch value {
+                    case "circle": name = "AppIconCircle"
+                    case "lite": name = "AppIconLite"
+                    case "crystal": name = "AppIconCrystal"
+                    case "frost": name = "AppIconFrost"
+                    case "prism": name = "AppIconPrism"
+                    case "minimal": name = "AppIconMinimal"
+                    default: name = nil
+                    }
                     // 失敗時の巻き戻しで再発火しても実状態と一致していれば何もしない
                     guard name != UIApplication.shared.alternateIconName else { return }
                     UIApplication.shared.setAlternateIconName(name) { error in

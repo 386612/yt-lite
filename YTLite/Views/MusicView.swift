@@ -1763,14 +1763,21 @@ private struct MusicViewContent: View {
                             state.nav.openedTracks = []
                         },
                         tapSuppressor: state.nav.detailTapSuppressor) {
-                        listView(openedList)
-                            .background {
-                                detailBackground(tabIndex: index)
-                            }
+                        ZStack {
+                            // 背景を先に不透明にして下のタブの
+                            // アートワークが透ける残像を消す。
+                            // 閉じる時は中身が消えてから背景を消す
+                            detailBackground(tabIndex: index)
+                                .transition(.asymmetric(
+                                    insertion: .opacity.animation(
+                                        .easeOut(duration: 0.1)),
+                                    removal: .opacity.animation(
+                                        .easeOut(duration: 0.1)
+                                            .delay(0.15))))
+                            listView(openedList)
+                                .transition(.opacity)
+                        }
                     }
-                    // 開く／閉じる時はフェード（スワイプ戻りは
-                    // 画面外まで滑ってから閉じるため不変）
-                    .transition(.opacity)
                 }
         }
         .animation(.easeOut(duration: 0.25),
