@@ -3244,6 +3244,8 @@ private struct MusicViewContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        // 横画面はすりガラス44ptの中心に揃える
+        .offset(y: verticalSizeClass == .compact ? -4 : 0)
     }
 
     /// タブバーがシステム製（YTLite側と共有）かどうか。

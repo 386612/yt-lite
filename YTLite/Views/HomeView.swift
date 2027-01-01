@@ -513,6 +513,11 @@ struct YTLogoSearchBar: View {
         .font(.title3)
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        // 横画面は高さ44ptにし、すりガラスの中心に揃える
+        // （ホーム・登録チャンネル共通）
+        .offset(y: verticalSizeClass == .compact ? -4 : 0)
+        .frame(height: verticalSizeClass == .compact
+               ? 44 : nil, alignment: .top)
         .sheet(isPresented: $showSettings, onDismiss: {
             // 設定を開いた時からログイン状態が変わった時だけ
             // 呼び出し側へ知らせる（Music側と同じ扱い）
