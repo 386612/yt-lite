@@ -128,6 +128,31 @@ extension VideoItem {
     }
 }
 
+/// 長押し（0.45秒以上）した後のタップを1回だけ無効化する。
+/// ボタンは長押しして離しても通常タップとして発火するため、
+/// 長押し成立時点で期限を記録し、開く側が期限内なら捨てる。
+/// 外へずらして離した場合は期限切れで次のタップに影響しない
+struct LongPressTapSuppressor: ViewModifier {
+    @Binding var suppressUntil: Date
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onChanged { _ in
+                    suppressUntil =
+                        Date().addingTimeInterval(1)
+                })
+    }
+}
+
+extension View {
+    func suppressTapAfterLongPress(
+        _ suppressUntil: Binding<Date>) -> some View {
+        modifier(LongPressTapSuppressor(
+            suppressUntil: suppressUntil))
+    }
+}
+
 /// 公式アプリの動画カード（サムネイル16:9＋下に情報行）
 struct VideoCardView: View {
     let video: VideoItem
@@ -146,6 +171,7 @@ struct VideoCardView: View {
     @State private var resolvedChannelID: String
     @State private var avatarURL: URL?
     @State private var showSaveSheet = false
+    @State private var suppressTapUntil = Date.distantPast
 
     init(video: VideoItem, onVideoTap: (() -> Void)? = nil,
          onLiveVideoTap: ((VideoItem) -> Void)? = nil,
@@ -194,12 +220,17 @@ struct VideoCardView: View {
             // 反応しなくなるため、開く操作はサムネイルと情報行の
             // ボタンに分け、メニューはその外に置く
             Button {
+                guard Date() >= suppressTapUntil else {
+                    suppressTapUntil = .distantPast
+                    return
+                }
                 recordThumbnailFrame()
                 onVideoTap?()
             } label: {
                 thumbnail
             }
             .buttonStyle(.plain)
+            .suppressTapAfterLongPress($suppressTapUntil)
             infoRow
         }
         .sheet(isPresented: $showSaveSheet) {
@@ -255,6 +286,10 @@ struct VideoCardView: View {
             .disabled(onChannelTap == nil && onLiveVideoTap == nil)
 
             Button {
+                guard Date() >= suppressTapUntil else {
+                    suppressTapUntil = .distantPast
+                    return
+                }
                 recordThumbnailFrame()
                 onVideoTap?()
             } label: {
@@ -276,6 +311,7 @@ struct VideoCardView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .suppressTapAfterLongPress($suppressTapUntil)
 
             Menu {
                 Button {
@@ -326,6 +362,7 @@ struct VideoRowView: View {
     @StateObject private var frameBox = ThumbnailFrameBox()
     @State private var dearrowTitle: String?
     @State private var dearrowThumbnail: URL?
+    @State private var suppressTapUntil = Date.distantPast
 
     init(video: VideoItem, onTap: (() -> Void)? = nil) {
         self.video = video
@@ -382,11 +419,16 @@ struct VideoRowView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
+            guard Date() >= suppressTapUntil else {
+                suppressTapUntil = .distantPast
+                return
+            }
             if let frame = frameBox.frame {
                 ThumbnailFrameStore.shared.record(frame, for: video.id)
             }
             onTap?()
         }
+        .suppressTapAfterLongPress($suppressTapUntil)
         .onReceive(NotificationCenter.default.publisher(
             for: .ytDeArrowSettingChanged)) { _ in
             dearrowTitle = DeArrowStore.shared.title(for: video.id)

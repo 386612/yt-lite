@@ -1405,6 +1405,22 @@ private struct MusicViewContent: View {
     /// onEndedが来ないがGestureStateは必ず戻るため、
     /// 戻った時点でロックが残っていれば掃除する
     @GestureState private var pullGestureActive = false
+    /// YTLiteからMusicへ切り替えた直後は、アートワーク枠の
+    /// 実測が回転前の位置から追いつく過程で一度だけ
+    /// 右上へ寄って戻る動きになるため、その間だけ
+    /// 枠追従アニメーションを切る
+    @State private var suppressArtworkFrameAnimation = false
+
+    /// 枠追従アニメーションを短時間だけ切る。切り替え直後や
+    /// 再生開始直後は実測枠が前の位置（ヘッダー等）から
+    /// 追いつくため、アートワークが降ってくる動きになる
+    private func suppressArtworkFrameAnimationBriefly() {
+        suppressArtworkFrameAnimation = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            suppressArtworkFrameAnimation = false
+        }
+    }
 
     private var currentTrack: VideoItem? {
         guard queue.indices.contains(queueIndex),
@@ -1883,7 +1899,8 @@ private struct MusicViewContent: View {
                 .animation(.easeInOut(duration: 0.3),
                            value: nowPlayingExpandedSettled)
                 // 回転で枠が移ったら中心も滑らかに追従する
-                .animation(.easeInOut(duration: 0.3),
+                .animation(suppressArtworkFrameAnimation
+                           ? nil : .easeInOut(duration: 0.3),
                            value: fullArtworkFrame)
                 // 曲が変わる／抽出が終わると波形の色も
                 // 背景と同じ速さで滑らかに移る
@@ -1998,6 +2015,9 @@ private struct MusicViewContent: View {
         _ content: Content) -> some View {
         content
         .onChange(of: isPresented) { _, presented in
+            if presented {
+                suppressArtworkFrameAnimationBriefly()
+            }
             updateWaveformAnalyzer()
             // ショートカットのコールド起動では再生開始まで
             // 初期タブの取得を後回しにする（解放時に下で拾う）
@@ -2028,6 +2048,9 @@ private struct MusicViewContent: View {
             Task { await loadLibrary() }
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
+            // 再生開始でミニバーが出る時、枠がヘッダー位置から
+            // 追いついてアートワークが降ってこないようにする
+            suppressArtworkFrameAnimationBriefly()
             if let track = currentTrack {
                 // コメントを閉じたまま曲が変わっても、前の曲の
                 // スクロール位置等を持ち越さない
@@ -6403,9 +6426,11 @@ private struct MusicViewContent: View {
         // 回転で実測枠が移ったら旧位置に残らず追従する。
         // 展開度（progress）の変化では発火しないため、
         // 開閉・プルの指追従は従来通り
-        .animation(.easeInOut(duration: 0.3),
+        .animation(suppressArtworkFrameAnimation
+                   ? nil : .easeInOut(duration: 0.3),
                    value: fullArtworkFrame)
-        .animation(.easeInOut(duration: 0.3),
+        .animation(suppressArtworkFrameAnimation
+                   ? nil : .easeInOut(duration: 0.3),
                    value: barArtworkFrame)
         // allowsHitTestingは最後に付ける。ジェスチャより前に
         // 付けると外側のタップ／ドラッグ判定が残り、歌詞表示中も
@@ -10958,8 +10983,28 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 Self.sharedShownTrackID = nil
             }
             view.pendingFade = false
-            view.frontImageView.image = nil
-            view.backImageView.image = nil
+            // 曲を閉じた時は即座に消さず、背景フェード
+            // （0.6秒）に合わせて薄れて黒へ戻す
+            if view.frontImageView.image != nil
+                || view.backImageView.image != nil {
+                DispatchQueue.main.async { [weak view] in
+                    guard let view,
+                          coordinator.generation == generation
+                    else { return }
+                    UIView.animate(
+                        withDuration: 0.6, delay: 0,
+                        options: [.curveEaseInOut,
+                                  .beginFromCurrentState]) {
+                        view.frontImageView.alpha = 0
+                        view.backImageView.alpha = 0
+                    } completion: { _ in
+                        guard coordinator.generation
+                                == generation else { return }
+                        view.frontImageView.image = nil
+                        view.backImageView.image = nil
+                    }
+                }
+            }
             return
         }
         if let image = ImageCache.shared.cached(

@@ -66,13 +66,17 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
+                // 横画面スクロール時はチップ行だけ畳み、
+                // ロゴ・検索・歯車の行（ヘッダーミニの
+                // 置き場所）は残す
                 VStack(spacing: 0) {
                     topBar
                     chipsRow
+                        .frame(height: chromeHidden ? 0 : nil)
+                        .opacity(chromeHidden ? 0 : 1)
+                        .clipped()
+                        .allowsHitTesting(!chromeHidden)
                 }
-                .offset(y: chromeHidden ? -110 : 0)
-                .opacity(chromeHidden ? 0 : 1)
-                .allowsHitTesting(!chromeHidden)
                 .animation(.easeOut(duration: 0.25),
                            value: chromeHidden)
                 .background {
@@ -80,7 +84,6 @@ struct HomeView: View {
                     // （Theme.swiftのYTFrostedBackground）。
                     // Liquid Glass／公式風／既存で同じ質感
                     YTFrostedBackground()
-                        .opacity(chromeHidden ? 0 : 1)
                         .ignoresSafeArea(edges: [.top, .leading, .trailing])
                 }
             }

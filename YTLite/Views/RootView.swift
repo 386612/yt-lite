@@ -75,9 +75,6 @@ struct RootView: View {
     /// 縮んだセーフエリアに追従してキーボード上へ浮く。
     /// 表示中はバーを隠す（検索・コメント入力時）
     @State private var keyboardVisible = false
-    /// ホームヘッダーがスクロールで隠れているか。
-    /// ヘッダーミニも一緒に隠す（右下には戻さない）
-    @State private var homeChromeHidden = false
     /// タブごとのヘッダーミニ可否。ホーム・登録の
     /// ルートだけ可で、検索・遷移先では右下に戻す。
     /// マイページ・ショートはヘッダーが無いため常に不可
@@ -136,12 +133,10 @@ struct RootView: View {
     private var showsLandscapeMusicHeaderMini: Bool {
         suppressesBottomMiniForHeader
             && !session.miniClosing
-            && !(selectedTab == 0 && homeChromeHidden)
     }
 
-    /// 右下ミニを抑えるか。ホームヘッダーが隠れて
-    /// ヘッダーミニも消えている間も、右下には戻さない。
-    /// マイページ・検索・遷移先では抑えず右下に戻す
+    /// 右下ミニを抑えるか。マイページ・検索・遷移先では
+    /// 抑えず右下に戻す
     private var suppressesBottomMiniForHeader: Bool {
         !musicMode
             && verticalSizeClass == .compact
@@ -1186,11 +1181,6 @@ struct RootView: View {
                session.currentVideo != nil {
                 session.requestMusicNowPlaying()
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(
-            for: .ytChromeHiddenChanged)) { note in
-            homeChromeHidden =
-                note.userInfo?["hidden"] as? Bool ?? false
         }
         .onReceive(NotificationCenter.default.publisher(
             for: .ytHeaderMiniContextChanged)) { note in
