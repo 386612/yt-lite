@@ -2104,12 +2104,10 @@ private struct ModeSwitchModifier: ViewModifier {
         case "none":
             content
         default:
-            // 縮小で浮いた端から背後が見えて黒帯にならないよう、
-            // 切替先の背景色を下敷きに敷いてから縮小する
+            // フェードのみ。拡大を付けると、回転後の初回
+            // 切り替えで旧画面寸法の中心を基準に拡大され、
+            // 画面全体が右上へ寄って戻る動きになる
             content
-                // 少し大きい状態から等倍へ戻す。縮小側だと
-                // 上下端が浮いて黒帯になるため
-                .scaleEffect(1.02 - 0.02 * phase)
                 .opacity(phase)
                 .background(isMusic ? Color.black
                             : YTColor.background)

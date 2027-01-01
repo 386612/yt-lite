@@ -128,7 +128,7 @@ extension VideoItem {
     }
 }
 
-/// 長押し（0.45秒以上）した後のタップを1回だけ無効化する。
+/// 長押し（0.3秒以上）した後のタップを1回だけ無効化する。
 /// ボタンは長押しして離しても通常タップとして発火するため、
 /// 長押し成立時点で期限を記録し、開く側が期限内なら捨てる。
 /// 外へずらして離した場合は期限切れで次のタップに影響しない
@@ -136,12 +136,99 @@ struct LongPressTapSuppressor: ViewModifier {
     @Binding var suppressUntil: Date
 
     func body(content: Content) -> some View {
-        content.simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45)
-                .onChanged { _ in
-                    suppressUntil =
-                        Date().addingTimeInterval(1)
-                })
+        // SwiftUIのLongPressGestureを付けるとサムネから
+        // スクロールを始められなくなるため、タッチを
+        // 奪わないUIKitの長押し判定で観測だけする
+        content.background {
+            LongPressObserver {
+                suppressUntil =
+                    Date().addingTimeInterval(1)
+            }
+        }
+    }
+}
+
+/// 祖先ビューに長押し判定を付け、自分の枠内での
+/// 長押しだけを知らせる。cancelsTouchesInViewを切って
+/// スクロールやボタンのタッチを奪わない
+private struct LongPressObserver: UIViewRepresentable {
+    var onLongPress: () -> Void
+
+    func makeUIView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.onLongPress = onLongPress
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: ObserverView,
+                      context: Context) {
+        view.onLongPress = onLongPress
+    }
+
+    static func dismantleUIView(_ view: ObserverView,
+                                coordinator: ()) {
+        view.detach()
+    }
+
+    final class ObserverView: UIView,
+        UIGestureRecognizerDelegate {
+        var onLongPress: (() -> Void)?
+        private var recognizer: UILongPressGestureRecognizer?
+        private weak var hostView: UIView?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            attach()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            attach()
+        }
+
+        private func attach() {
+            guard let host = superview else { return }
+            if hostView === host, recognizer != nil {
+                return
+            }
+            detach()
+            let gesture = UILongPressGestureRecognizer(
+                target: self,
+                action: #selector(handleLongPress(_:)))
+            gesture.minimumPressDuration = 0.3
+            gesture.cancelsTouchesInView = false
+            gesture.delaysTouchesBegan = false
+            gesture.delaysTouchesEnded = false
+            gesture.delegate = self
+            host.addGestureRecognizer(gesture)
+            recognizer = gesture
+            hostView = host
+        }
+
+        func detach() {
+            if let recognizer, let hostView {
+                hostView.removeGestureRecognizer(recognizer)
+            }
+            recognizer = nil
+            hostView = nil
+        }
+
+        @objc private func handleLongPress(
+            _ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began else { return }
+            let location = gesture.location(in: self)
+            guard bounds.contains(location) else { return }
+            onLongPress?()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith
+                otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
     }
 }
 

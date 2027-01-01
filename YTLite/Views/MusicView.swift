@@ -1507,14 +1507,16 @@ private struct MusicViewContent: View {
                 },
                 isVisible: sharedBackgroundVisibility(),
                 fadesWhileHidden: true)
-            if ambient {
-                Color.black.opacity(0.45 * (1 - factor))
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.7)],
-                    startPoint: .center,
-                    endPoint: .bottom)
-                    .opacity(1 - factor)
-            }
+            // 黒幕・グラデーションは常駐させて不透明度で
+            // 出し入れする。条件で外すと取り外しが即時になり、
+            // ぼかしが一瞬明るく見えてから黒へ戻る
+            Color.black.opacity(
+                ambient ? 0.45 * (1 - factor) : 0)
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.7)],
+                startPoint: .center,
+                endPoint: .bottom)
+                .opacity(ambient ? 1 - factor : 0)
             // 設定OFF・曲なしのタブ側は単色固定。展開時は
             // 再生画面側のぼかし背景が上に出る
             // （再生画面の背景は設定によらず従来通り）
