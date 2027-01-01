@@ -26,6 +26,8 @@ SwiftUI 製、サードパーティ依存なし。バージョンは 0.4.\<CI �
 - ゲスト：visitorDataによる未ログイン取得
 - 再生：InnerTubeで候補解決し、HLS／直接ストリームをAVPlayerで再生
 
+更新履歴は [CHANGELOG.md](CHANGELOG.md) にまとめています。
+
 ## ビルド
 
 GitHub Actions で未署名 IPA をビルドし、固定リリース `ytlite-latest` に上書き公開する。

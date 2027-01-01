@@ -179,6 +179,7 @@ jobs:
             fi
           fi
           export NOTES
+          printf '%s' "$NOTES" > /tmp/ytlite-notes.txt
           python3 - <<'PY'
           import json, os, re
           from datetime import datetime, timezone
@@ -234,10 +235,20 @@ jobs:
 
           data["sourceURL"] = source_url
           app = data["apps"][0]
-          if not app.get("versions"):
-              app["versions"] = [{}]
-          latest = app["versions"][0]
-          latest.update({
+          # 前回公開したapps.jsonから過去バージョン履歴を引き継ぐ
+          # （固定リリースのIPAは最新版に上書きされるため、
+          # 過去分は説明文の履歴として残る）
+          previous_versions = []
+          try:
+              import urllib.request
+              with urllib.request.urlopen(source_url,
+                                          timeout=30) as response:
+                  previous = json.load(response)
+              previous_versions = previous["apps"][0].get(
+                  "versions", [])
+          except Exception as error:
+              print(f"previous apps.json unavailable: {error}")
+          latest = {
               "version": version,
               "buildVersion": os.environ["RUN_NUMBER"],
               "date": date,
@@ -245,7 +256,17 @@ jobs:
               "downloadURL": download_url,
               "size": size,
               "minOSVersion": "18.0",
-          })
+          }
+          seen = {(latest["version"], latest["buildVersion"])}
+          versions = [latest]
+          for entry in previous_versions:
+              key = (entry.get("version"),
+                     entry.get("buildVersion"))
+              if key in seen:
+                  continue
+              seen.add(key)
+              versions.append(entry)
+          app["versions"] = versions[:50]
           # 旧AltStore形式の併記フィールドも揃える
           app.update({
               "version": version,
@@ -293,6 +314,76 @@ jobs:
             echo "YTLite.ipa missing after upload, retrying"
             gh release upload "$TAG" YTLite.ipa --clobber
           fi
+
+      # 更新履歴をCHANGELOG.mdへ積んでリポジトリへ戻す。
+      # .mdのみの変更はpaths-ignoreでビルドを再発火させない
+      - name: Update changelog
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from datetime import datetime, timedelta, timezone
+
+          version = f"0.4.{os.environ['RUN_NUMBER']}"
+          try:
+              with open("project.yml", encoding="utf-8") as f:
+                  m = re.search(
+                      r'MARKETING_VERSION:\s*"?(\d+)\.(\d+)',
+                      f.read())
+                  if m:
+                      version = (f"{m.group(1)}.{m.group(2)}."
+                                 f"{os.environ['RUN_NUMBER']}")
+          except OSError:
+              pass
+          try:
+              with open("/tmp/ytlite-notes.txt",
+                        encoding="utf-8") as f:
+                  notes = f.read().strip()
+          except OSError:
+              notes = ""
+          date = datetime.now(
+              timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+          entry = f"## {version}（{date}）\n\n{notes}\n"
+          try:
+              with open("CHANGELOG.md", encoding="utf-8") as f:
+                  current = f.read()
+          except OSError:
+              current = ("# 更新履歴\n\n"
+                         "ビルドのたびに自動で追加されます"
+                         "（新しい順）。\n")
+          if f"## {version}（" in current:
+              print("changelog already has this version")
+          else:
+              marker = "（新しい順）。\n"
+              if marker in current:
+                  head, tail = current.split(marker, 1)
+                  updated = head + marker + "\n" + entry
+                  if tail.strip():
+                      updated += "\n" + tail.lstrip("\n")
+              else:
+                  updated = current.rstrip() + "\n\n" + entry
+              with open("CHANGELOG.md", "w",
+                        encoding="utf-8") as f:
+                  f.write(updated)
+              print(f"changelog: added {version}")
+          PY
+          if git diff --quiet -- CHANGELOG.md; then
+            echo "changelog unchanged"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md
+          git commit -m "更新履歴を追加"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            git pull --rebase origin main || exit 1
+          done
+          exit 1
 
       # 公開後に残りのレースrunを止める
       - name: Cancel remaining race runs
