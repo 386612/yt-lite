@@ -2166,8 +2166,19 @@ private struct ModeSwitchModifier: ViewModifier {
             // フェードさせず、中身だけが環境値で
             // フェードする
             content
-                .background(isMusic ? Color.black
-                            : YTColor.background)
+                .background {
+                    // 背景もフェードさせる。即時切替だと
+                    // YTLite→Musicで中身が透明な間だけ
+                    // 真っ黒な画面が一瞬見える
+                    ZStack {
+                        YTColor.background
+                        Color.black
+                            .opacity(isMusic ? phase : 1 - phase)
+                    }
+                    .animation(.easeOut(duration: 0.35),
+                               value: phase)
+                    .ignoresSafeArea()
+                }
                 .environment(\.ytModeSwitchFadePhase, phase)
         }
     }

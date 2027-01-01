@@ -4658,7 +4658,7 @@ struct PlayerView: View {
                     .padding(.leading, 24 + (interfaceLandscape
                                               ? windowSafeInsets.left : 0))
                     .padding(.trailing, 24)
-                Spacer()
+                    .padding(.bottom, 16)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     // 全カード（1024pxサムネイル含む）を一度に
@@ -4676,8 +4676,9 @@ struct PlayerView: View {
                 }
             }
         }
+        // 下詰めにして上を空ける（映像が見える）
         .frame(maxWidth: .infinity, maxHeight: .infinity,
-               alignment: .topLeading)
+               alignment: .bottomLeading)
         // 文字サイズ拡大でカード下部が欄から切れないよう
         // Dynamic Typeの上限を付ける（通常時は不変）
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)

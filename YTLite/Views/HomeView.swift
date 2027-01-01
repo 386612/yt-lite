@@ -19,6 +19,11 @@ struct HomeView: View {
     @Namespace private var chipGlassNamespace
     @State private var showSearch = false
     @State private var path: [Route] = []
+    /// 自前プル更新（登録タブと同じ）。標準refreshableの
+    /// スピナーはヘッダーの裏に出るため使わない。
+    /// 保持だけして購読しない（スクロールで全体が
+    /// 再評価されないように）
+    @State private var headerState = CollapsingHeaderState()
 
     private let api = InnerTubeData()
     @State private var continuation: String?
@@ -222,7 +227,10 @@ struct HomeView: View {
                 // ロゴ行44pt分の固定余白。チップ行は
                 // フィードと一緒にスクロールする
                 Color.clear.frame(height: 44).id("home-top")
-                chipsRow
+                HomeChipsPullOffset(state: headerState) {
+                    chipsRow
+                }
+                .zIndex(1)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
                                              spacing: 12, alignment: .top)],
                           spacing: 6) {
@@ -247,7 +255,13 @@ struct HomeView: View {
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
             }
-            .refreshable { await load(forceReplace: true, forceRefresh: true) }
+            .collapsingHeaderScroll(headerState) {
+                await load(forceReplace: true,
+                           forceRefresh: true)
+            }
+            .overlay(alignment: .top) {
+                HomePullSpinner(state: headerState)
+            }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
                 // 戻る（マイページと同じ公式方式）
@@ -567,6 +581,34 @@ struct ErrorStateView: View {
                     .background(YTColor.primaryText)
                     .cornerRadius(20)
             }
+        }
+    }
+}
+
+
+/// プル中だけチップ行をロゴ行のすぐ下に残す。
+/// 通常スクロールではフィードと一緒に置いていかれる
+private struct HomeChipsPullOffset<Content: View>: View {
+    @ObservedObject var state: CollapsingHeaderState
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        content()
+            .offset(y: -state.pullDistance)
+    }
+}
+
+/// チップ行の下に出るプル更新スピナー
+private struct HomePullSpinner: View {
+    @ObservedObject var state: CollapsingHeaderState
+    var body: some View {
+        if state.pullDistance > 14 || state.isRefreshing {
+            PullSpinner(progress: state.pullDistance / 64,
+                        isRefreshing: state.isRefreshing)
+                .opacity(state.isRefreshing
+                    ? 1
+                    : min(state.pullDistance / 64, 1))
+                .offset(y: 92 + max(state.pullDistance / 2, 16))
+                .allowsHitTesting(false)
         }
     }
 }

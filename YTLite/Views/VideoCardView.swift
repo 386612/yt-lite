@@ -188,7 +188,20 @@ private struct LongPressObserver: UIViewRepresentable {
         }
 
         private func attach() {
-            guard let host = superview else { return }
+            // backgroundの直接の親はボタンのタッチを
+            // 受けない場合があるため、スクロールビュー
+            // （無ければ最上位の祖先）へ付ける
+            var host = superview
+            var ancestor = superview
+            while let current = ancestor {
+                if current is UIScrollView {
+                    host = current
+                    break
+                }
+                host = current
+                ancestor = current.superview
+            }
+            guard let host else { return }
             if hostView === host, recognizer != nil {
                 return
             }

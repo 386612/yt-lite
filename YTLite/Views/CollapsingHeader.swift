@@ -171,7 +171,7 @@ extension View {
 
 /// iOS標準風スピナー。引く量に合わせて回り、
 /// 更新中は一定速度で回り続ける
-private struct PullSpinner: View {
+struct PullSpinner: View {
     var progress: CGFloat
     var isRefreshing: Bool
     @State private var spinning = false
