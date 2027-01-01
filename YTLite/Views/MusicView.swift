@@ -1423,6 +1423,9 @@ private struct MusicViewContent: View {
     /// onEndedが来ないがGestureStateは必ず戻るため、
     /// 戻った時点でロックが残っていれば掃除する
     @GestureState private var pullGestureActive = false
+    /// 歌詞・コメント枠の実測位置（全体座標）。横画面の
+    /// 下プルでこの枠内だけを除くために記録する
+    @State private var lyricsCommentsFrame: CGRect = .zero
     /// YTLiteからMusicへ切り替えた直後は、アートワーク枠の
     /// 実測が回転前の位置から追いつく過程で一度だけ
     /// 右上へ寄って戻る動きになるため、その間だけ
@@ -1697,6 +1700,10 @@ private struct MusicViewContent: View {
             VStack(spacing: 0) {
                 header
             }
+            // 横画面はYTLite側ロゴ行と同じ44ptにし、
+            // すりガラスも44ptで終わらせる
+            .frame(height: verticalSizeClass == .compact
+                   ? 44 : nil, alignment: .top)
             .background {
                 // アートワーク背景時は被せを薄くして浮かせない
                 YTFrostedBackground(
@@ -2024,15 +2031,15 @@ private struct MusicViewContent: View {
             ZStack {
                 HStack(spacing: 0) {
                     Text("YTL")
-                        .font(.system(size: 72, weight: .black,
-                                      design: .rounded))
+                        .font(.system(size: 72, weight: .black))
                         .italic()
-                        .tracking(2)
+                        .fontWidth(.condensed)
+                        .tracking(-2)
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.45),
                                 radius: 12, y: 4)
                         // 左欄の中心より少し右へ寄せる
-                        .offset(x: 44)
+                        .offset(x: 56)
                     .frame(width: geo.size.width * 0.42)
                     Color.clear
                         .frame(maxWidth: .infinity)
@@ -2685,14 +2692,14 @@ private struct MusicViewContent: View {
                 // 膜は展開しきって静止した時だけ挿入
                 // されるので常時描画。ただしシート表示中は
                 // 裏でMetal描画を続けても見えない分が
-                // 無駄なので止める（棒は軽いので続ける）。
+                // 無駄なので止める（棒は軽いので続ける。
+                // 全画面の歯車メニューは膜が見えるので続ける）。
                 // 棒は展開途中から描き、閉じている間は
                 // 60fps描画を止める
                 isActive: waveformStyle == .membrane
                     ? nowPlayingExpandedSettled
                         && nowPlayingProgress >= 0.999
                         && !showWaveformSettings
-                        && !showMembraneQualitySettings
                         && !showQueue
                     : nowPlayingProgress > 0.55)
                 // アートワークを小さくした分、波形の
@@ -6507,6 +6514,19 @@ private struct MusicViewContent: View {
         .onTapGesture { openNowPlaying() }
     }
 
+    /// 歌詞・コメント枠の実測位置を記録する背景
+    private var lyricsCommentsFrameReporter: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear {
+                    lyricsCommentsFrame = geo.frame(in: .global)
+                }
+                .onChange(of: geo.frame(in: .global)) { _, frame in
+                    lyricsCommentsFrame = frame
+                }
+        }
+    }
+
     /// 再生画面の下プルで閉じる。指に追従し、一定量下げるか
     /// 下向きに弾いて離したら閉じ、それ以外は元の位置へ戻る。
     /// グローバル座標で測る（ローカル座標だと画面自体が下がる分だけ
@@ -6526,17 +6546,14 @@ private struct MusicViewContent: View {
                         && abs(value.translation.height)
                             > abs(value.translation.width) * 1.2
                         && (verticalSizeClass == .compact
-                            // 横画面は上端80pt以内。ただし
-                            // 歌詞・コメント表示中は左欄
-                            // （画面幅の42%）だけ56ptに抑え、
+                            // 横画面は全範囲。ただし歌詞・
+                            // コメント表示中は実測した枠内
+                            // （周囲12ptの余裕込み）だけ除き、
                             // 欄のスクロールを優先する
-                            ? value.startLocation.y
-                                < ((showLyrics
-                                    || showMusicComments)
-                                   && value.startLocation.x
-                                       < UIScreen.main.bounds
-                                           .width * 0.42
-                                   ? 56 : 80)
+                            ? !(showLyrics || showMusicComments)
+                                || !lyricsCommentsFrame
+                                    .insetBy(dx: -12, dy: -12)
+                                    .contains(value.startLocation)
                             : (!showLyrics && !showMusicComments)
                                 || value.startLocation.y < 120)
                 }
@@ -6708,9 +6725,11 @@ private struct MusicViewContent: View {
             VStack(spacing: 0) {
             if showLyrics, nowPlayingProgress > 0.01 {
                 lyricsView(track)
+                    .background { lyricsCommentsFrameReporter }
             } else if showMusicComments,
                       nowPlayingProgress > 0.01 {
                 musicCommentsView(track)
+                    .background { lyricsCommentsFrameReporter }
             } else if showLyrics || showMusicComments {
                 Spacer()
             } else {
@@ -6808,7 +6827,10 @@ private struct MusicViewContent: View {
                     }
                 }
                 .padding(.horizontal, 28)
-            if musicAudioInfo, let info = audioInfoText {
+            // 膜／棒の時はアートワーク下に出さない
+            // （歯車メニュー内では出す）
+            if musicAudioInfo, waveformStyle == .off,
+               let info = audioInfoText {
                 HStack(spacing: 4) {
                     // キャッシュ済みの曲だけ左に記号を出す。
                     // 再生中に保存が完了したらフェードインする
