@@ -1428,6 +1428,33 @@ private struct MusicViewContent: View {
     /// 右上へ寄って戻る動きになるため、その間だけ
     /// 枠追従アニメーションを切る
     @State private var suppressArtworkFrameAnimation = false
+    /// 膜の全画面表示でタップした時に出す操作オーバーレイ
+    /// （YTLiteプレーヤーの横全画面と同じ出し入れ）
+    @State private var membraneControlsVisible = false
+    @State private var membraneControlsHideTask:
+        Task<Void, Never>?
+    @State private var membraneScrubState = ScrubState()
+    @State private var membraneScrubbing = false
+    /// ダブルタップ±10秒の累積表示（プレーヤーと同じ）
+    @State private var membraneSeekIndicator: String?
+    @State private var membraneSeekIndicatorRight = true
+    @State private var membraneAccumulatedSeek: Double = 0
+    @State private var membraneSeekResetTask: Task<Void, Never>?
+    @State private var membraneLastTapDate: Date?
+    @State private var membraneControlsBeforeTapSequence: Bool?
+    @State private var membraneTapSequenceStart: Date?
+    /// 設定「タップ遅延表示」用の保留タスク
+    @State private var membranePendingControlsTask:
+        Task<Void, Never>?
+    /// 長押し2倍速（プレーヤーと同じ）
+    @State private var membraneBoosting = false
+    @State private var membraneBoostTask: Task<Void, Never>?
+    @GestureState private var membraneBoostTouchActive = false
+    /// 全画面の歯車から開く膜の画質設定
+    /// （解像度・fps・粒子数だけ）
+    @State private var showMembraneQualitySettings = false
+    /// 画質パネルのページ（0=一覧、1=解像度、2=fps、3=粒子数）
+    @State private var membraneQualityPage = 0
 
     /// 枠追従アニメーションを短時間だけ切る。切り替え直後や
     /// 再生開始直後は実測枠が前の位置（ヘッダー等）から
@@ -1557,20 +1584,26 @@ private struct MusicViewContent: View {
             // させる（画質はアートワーク設定のまま、
             // 黒25%で「YTL」と膜を見やすくする）
             if membraneClear, let track {
-                GeometryReader { geo in
-                    CachedImage(
-                        url: artwork(track.thumbnailURL,
-                                     size: expandedArtworkSize),
-                        maxPixelSize: expandedArtworkSize,
-                        fallbackURL: expandedArtworkSize != 256
-                            ? artwork(track.thumbnailURL,
-                                      size: 256) : nil,
-                        cropsBlackBars: !keepBlackBarIDs
-                            .contains(track.id))
-                        .scaledToFill()
-                        .frame(width: geo.size.width,
-                               height: geo.size.height)
-                        .clipped()
+                ZStack {
+                    // 曲替わりは前曲とクロスフェードする
+                    // （黒25%は二重にならないよう外に置く）
+                    GeometryReader { geo in
+                        CachedImage(
+                            url: artwork(track.thumbnailURL,
+                                         size: expandedArtworkSize),
+                            maxPixelSize: expandedArtworkSize,
+                            fallbackURL: expandedArtworkSize != 256
+                                ? artwork(track.thumbnailURL,
+                                          size: 256) : nil,
+                            cropsBlackBars: !keepBlackBarIDs
+                                .contains(track.id))
+                            .scaledToFill()
+                            .frame(width: geo.size.width,
+                                   height: geo.size.height)
+                            .clipped()
+                    }
+                    .id(track.id)
+                    .transition(.opacity)
                     Color.black.opacity(0.25)
                 }
                 .transition(.opacity)
@@ -1581,6 +1614,9 @@ private struct MusicViewContent: View {
         // 膜のスライド・操作系のフェードと同じ0.45秒
         .animation(.easeInOut(duration: 0.45),
                    value: membraneClear)
+        // 全画面中の曲替わりクロスフェードも同じ0.45秒
+        .animation(.easeInOut(duration: 0.45),
+                   value: track?.id)
         // 初回再生時は単色背景・黒幕・グラデーションの
         // 出入りも、ぼかし画像のフェード（0.6秒）に
         // 合わせてゆっくり替える（即時切替だと
@@ -1860,7 +1896,7 @@ private struct MusicViewContent: View {
                     .zIndex(2)
                 chromeWaveform(track)
                 if membraneFullscreenActive {
-                    membraneFullscreenView()
+                    membraneFullscreenView(track)
                         .zIndex(4)
                         .transition(.opacity)
                 }
@@ -1905,13 +1941,58 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// 膜の全画面表示の操作オーバーレイの出し入れ。
+    /// YTLiteプレーヤーの横全画面と同じく、表示は0.15秒、
+    /// 非表示は0.08秒で、再生中は2秒で自動で消える
+    private func setMembraneControls(_ visible: Bool) {
+        withAnimation(.easeInOut(duration: visible
+                                 ? 0.15 : 0.08)) {
+            membraneControlsVisible = visible
+        }
+        scheduleMembraneControlsHide()
+    }
+
+    private func scheduleMembraneControlsHide() {
+        membraneControlsHideTask?.cancel()
+        guard membraneControlsVisible else { return }
+        membraneControlsHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled,
+                  membraneControlsVisible else { return }
+            // シーク中・シート表示中は消さず先送りする
+            if membraneScrubbing || membraneBoosting
+                || showQueue || showMembraneQualitySettings
+                || showSettings || showWaveformSettings {
+                scheduleMembraneControlsHide()
+                return
+            }
+            guard player.isPlaying else { return }
+            withAnimation(.easeInOut(duration: 0.08)) {
+                membraneControlsVisible = false
+            }
+        }
+    }
+
+    /// 長押し倍速の後始末（キャンセルで終了を取りこぼしても
+    /// 倍速が残らないようにする）
+    private func finishMembraneBoost() {
+        membraneBoostTask?.cancel()
+        membraneBoostTask = nil
+        if membraneBoosting {
+            membraneBoosting = false
+            player.setBoosting(false)
+        }
+    }
+
     /// 横画面・膜の全画面表示の前面分だけ。背景は
     /// sharedBackground側でぼかしからくっきりへ切り替わり、
     /// 膜はchromeWaveform側がスライドする。ここは左の
-    /// 「YTL」と左下ボタン（下スワイプでも戻る）だけ
-    private func membraneFullscreenView() -> some View {
+    /// 「YTL」と、タップで出る操作オーバーレイ
+    /// （YTLiteプレーヤーの横全画面と同じ部品・配置）
+    private func membraneFullscreenView(
+        _ track: VideoItem) -> some View {
         GeometryReader { geo in
-            ZStack(alignment: .bottomLeading) {
+            ZStack {
                 HStack(spacing: 0) {
                     Text("YTL")
                         .font(.system(size: 72, weight: .black,
@@ -1921,42 +2002,445 @@ private struct MusicViewContent: View {
                         .foregroundColor(.white)
                         .shadow(color: .black.opacity(0.45),
                                 radius: 12, y: 4)
+                        // 左欄の中心より少し右へ寄せる
+                        .offset(x: 28)
                     .frame(width: geo.size.width * 0.42)
                     Color.clear
                         .frame(maxWidth: .infinity)
                 }
                 .frame(maxWidth: .infinity,
                        maxHeight: .infinity)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.45)) {
-                        membraneFullscreen = false
+                .allowsHitTesting(false)
+
+                // タップでオーバーレイを出し入れする層。
+                // 表示中はプレーヤーと同じ黒30%の暗幕になる。
+                // シングルは即時反応し、ダブルタップ±10秒の
+                // 2回目では表示状態を変えない（プレーヤーと同じ）
+                Color.black.opacity(
+                    membraneControlsVisible ? 0.3 : 0)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(
+                        SpatialTapGesture(count: 1)
+                            .onEnded { _ in
+                                let now = Date()
+                                if let last =
+                                    membraneLastTapDate,
+                                   now.timeIntervalSince(last)
+                                    < 0.12 {
+                                    membranePendingControlsTask?
+                                        .cancel()
+                                    membranePendingControlsTask =
+                                        nil
+                                    membraneLastTapDate = nil
+                                    return
+                                }
+                                membraneLastTapDate = now
+                                if membraneSeekIndicator != nil {
+                                    membranePendingControlsTask?
+                                        .cancel()
+                                    membranePendingControlsTask =
+                                        nil
+                                    if membraneControlsVisible {
+                                        setMembraneControls(true)
+                                    }
+                                    return
+                                }
+                                // 設定「タップ遅延表示」：250ms
+                                // 待ってから出し入れし、その間に
+                                // ダブルタップが来たら取り消す
+                                if UserDefaults.standard.bool(
+                                    forKey: Settings.tapDelayKey) {
+                                    membranePendingControlsTask?
+                                        .cancel()
+                                    let show =
+                                        !membraneControlsVisible
+                                    membranePendingControlsTask =
+                                        Task { @MainActor in
+                                            try? await Task.sleep(
+                                                nanoseconds:
+                                                    250_000_000)
+                                            guard !Task.isCancelled
+                                            else { return }
+                                            setMembraneControls(show)
+                                        }
+                                    return
+                                }
+                                if membraneTapSequenceStart
+                                    .map({
+                                        now.timeIntervalSince($0)
+                                            > 0.4
+                                    }) ?? true {
+                                    membraneControlsBeforeTapSequence =
+                                        membraneControlsVisible
+                                    membraneTapSequenceStart = now
+                                }
+                                setMembraneControls(
+                                    !membraneControlsVisible)
+                            })
+                    .simultaneousGesture(
+                        SpatialTapGesture(count: 2)
+                            .onEnded { value in
+                                let delta: Double =
+                                    value.location.x
+                                        < geo.size.width / 2
+                                    ? -10 : 10
+                                if (membraneAccumulatedSeek > 0)
+                                    != (delta > 0) {
+                                    membraneAccumulatedSeek = 0
+                                }
+                                membranePendingControlsTask?
+                                    .cancel()
+                                membranePendingControlsTask = nil
+                                // 最初のダブルタップで切り替わった
+                                // 表示状態を開始時点へ戻す
+                                // （遅延表示時は保留の取り消しで
+                                // 済むため戻さない）
+                                if membraneSeekIndicator == nil,
+                                   !UserDefaults.standard.bool(
+                                       forKey:
+                                           Settings.tapDelayKey) {
+                                    if let before =
+                                        membraneControlsBeforeTapSequence,
+                                       membraneTapSequenceStart
+                                        .map({
+                                            Date()
+                                                .timeIntervalSince($0)
+                                                < 0.6
+                                        }) ?? false {
+                                        setMembraneControls(before)
+                                    } else {
+                                        setMembraneControls(
+                                            !membraneControlsVisible)
+                                    }
+                                    membraneControlsBeforeTapSequence =
+                                        nil
+                                    membraneTapSequenceStart = nil
+                                }
+                                membraneAccumulatedSeek += delta
+                                membraneSeekIndicatorRight =
+                                    delta > 0
+                                player.seekBy(delta)
+                                membraneSeekIndicator = Lf(
+                                    "%@秒",
+                                    "\(abs(Int(membraneAccumulatedSeek)))")
+                                membraneSeekResetTask?.cancel()
+                                membraneSeekResetTask =
+                                    Task { @MainActor in
+                                        try? await Task.sleep(
+                                            nanoseconds:
+                                                800_000_000)
+                                        guard !Task.isCancelled
+                                        else { return }
+                                        membraneAccumulatedSeek = 0
+                                        membraneSeekIndicator = nil
+                                    }
+                            })
+                    // 長押しで2倍速（離すと戻る。判定100ms、
+                    // 開始前の移動12pt超で取り消し、開始後は
+                    // 移動で解除しない。プレーヤーと同じ）
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0,
+                                    coordinateSpace: .global)
+                            .updating(
+                                $membraneBoostTouchActive) {
+                                _, state, _ in
+                                state = true
+                            }
+                            .onChanged { value in
+                                guard !membraneBoosting
+                                else { return }
+                                guard player.isPlaybackActive
+                                else {
+                                    membraneBoostTask?.cancel()
+                                    membraneBoostTask = nil
+                                    return
+                                }
+                                if abs(value.translation.width)
+                                    > 12
+                                    || abs(
+                                        value.translation.height)
+                                        > 12 {
+                                    membraneBoostTask?.cancel()
+                                    membraneBoostTask = nil
+                                    return
+                                }
+                                guard membraneBoostTask == nil,
+                                      !membraneScrubbing
+                                else { return }
+                                membraneBoostTask =
+                                    Task { @MainActor in
+                                        try? await Task.sleep(
+                                            nanoseconds:
+                                                100_000_000)
+                                        guard !Task.isCancelled,
+                                              !membraneScrubbing,
+                                              player
+                                                .isPlaybackActive
+                                        else { return }
+                                        membraneBoosting = true
+                                        player.setBoosting(true)
+                                    }
+                            }
+                            .onEnded { _ in
+                                finishMembraneBoost()
+                            })
+
+                // 中央：前へ／再生・一時停止／次へ
+                // （横全画面プレーヤーと同じ寸法・間隔）
+                HStack(spacing: 56) {
+                    Button {
+                        state.nowPlaying
+                            .skipPreviousTrigger += 1
+                        playPrevious()
+                        scheduleMembraneControlsHide()
+                    } label: {
+                        SkipTrianglesView(
+                            direction: -1,
+                            trigger: state.nowPlaying
+                                .skipPreviousTrigger)
+                            .shadow(color: .black.opacity(0.4),
+                                    radius: 6)
+                            .scaleEffect(0.95)
+                            .frame(width: 56, height: 56)
+                            .contentShape(Rectangle())
                     }
-                } label: {
-                    Image(systemName:
-                        "arrow.down.right.and.arrow.up.left")
-                        .foregroundColor(.white)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("前の曲"))
+                    CenterPlayButton(
+                        isPlaying: player.isPlaybackActive,
+                        isEnded: player.ended, size: 56) {
+                        player.togglePlayPause()
+                        scheduleMembraneControlsHide()
+                    }
+                    Button {
+                        state.nowPlaying.skipNextTrigger += 1
+                        playNext(auto: false)
+                        scheduleMembraneControlsHide()
+                    } label: {
+                        SkipTrianglesView(
+                            direction: 1,
+                            trigger: state.nowPlaying
+                                .skipNextTrigger)
+                            .shadow(color: .black.opacity(0.4),
+                                    radius: 6)
+                            .scaleEffect(0.95)
+                            .frame(width: 56, height: 56)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L("次の曲"))
                 }
-                // 入る前のボタン（セーフエリア基準）と
-                // 同じ位置に置く。ここは画面全体基準のため
-                // セーフエリア分を足す
-                .padding(.leading,
-                         16 + geo.safeAreaInsets.leading)
-                .padding(.bottom,
-                         12 + geo.safeAreaInsets.bottom)
-                .accessibilityLabel(L("全画面を閉じる"))
+                .opacity(membraneControlsVisible ? 1 : 0)
+                .allowsHitTesting(membraneControlsVisible)
+                .accessibilityHidden(!membraneControlsVisible)
+
+                VStack(spacing: 0) {
+                    // 上段：閉じる／キュー／設定
+                    // （横全画面プレーヤーと同じ並び）
+                    HStack(spacing: 2) {
+                        Button {
+                            withAnimation(
+                                .easeInOut(duration: 0.45)) {
+                                membraneFullscreen = false
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .foregroundColor(.white)
+                                .font(.title3)
+                                .frame(width: 48, height: 48)
+                                .ytFrostedCircleOnly(size: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L("全画面を閉じる"))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text(track.channelTitle)
+                                .font(.subheadline)
+                                .foregroundColor(
+                                    .white.opacity(0.75))
+                                .lineLimit(1)
+                        }
+                        .padding(.leading, 8)
+                        Spacer()
+                        Button {
+                            showQueue = true
+                            scheduleMembraneControlsHide()
+                        } label: {
+                            Image(systemName: "list.bullet")
+                                .foregroundColor(.white)
+                                .font(.title3)
+                                .frame(width: 40, height: 40)
+                                .ytFrostedCircle()
+                                .contentShape(Circle())
+                        }
+                        .accessibilityLabel(L("キュー"))
+                        Button {
+                            membraneQualityPage = 0
+                            withAnimation(
+                                .easeInOut(duration: 0.25)) {
+                                showMembraneQualitySettings = true
+                            }
+                            scheduleMembraneControlsHide()
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .foregroundColor(.white)
+                                .font(.title3)
+                                .frame(width: 48, height: 48)
+                                .ytFrostedCircleOnly(size: 40)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L("設定"))
+                    }
+                    .padding(.leading,
+                             12 + geo.safeAreaInsets.leading)
+                    .padding(.trailing,
+                             12 + geo.safeAreaInsets.trailing)
+                    .padding(.top, 8)
+
+                    Spacer()
+
+                    // 下段：時間／シークバー／戻る矢印
+                    // （横全画面プレーヤーと同じ並び・見た目）
+                    HStack(spacing: 8) {
+                        PlaybackTimeLabelView(
+                            controller: player,
+                            clock: player.clock,
+                            scrubState: membraneScrubState,
+                            isScrubbing: membraneScrubbing)
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .ytFrostedCapsule()
+                            .allowsHitTesting(false)
+                        ObservedSeekBarView(
+                            controller: player,
+                            clock: player.clock,
+                            scrubState: membraneScrubState,
+                            isScrubbing: $membraneScrubbing) {
+                            target in
+                            player.seek(to: target)
+                            scheduleMembraneControlsHide()
+                        } onScrubStart: {
+                            if !membraneControlsVisible {
+                                setMembraneControls(true)
+                            }
+                        }
+                        Button {
+                            withAnimation(
+                                .easeInOut(duration: 0.45)) {
+                                membraneFullscreen = false
+                            }
+                        } label: {
+                            Image(systemName:
+                                "arrow.down.right.and.arrow.up.left")
+                                .foregroundColor(.white)
+                                .frame(width: 48, height: 48)
+                                .ytFrostedCircleOnly(
+                                    size: 40,
+                                    fallback:
+                                        Color.black.opacity(0.65))
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(L("全画面を閉じる"))
+                    }
+                    .frame(height: 48)
+                    .padding(.leading,
+                             16 + geo.safeAreaInsets.leading)
+                    .padding(.trailing,
+                             6 + geo.safeAreaInsets.trailing)
+                    .padding(.bottom,
+                             8 + geo.safeAreaInsets.bottom)
+                }
+                .opacity(membraneControlsVisible ? 1 : 0)
+                .allowsHitTesting(membraneControlsVisible)
+                .accessibilityHidden(!membraneControlsVisible)
+
+                if let membraneSeekIndicator {
+                    SeekRippleView(
+                        text: membraneSeekIndicator,
+                        rightSide: membraneSeekIndicatorRight)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                }
+
+                if membraneBoosting {
+                    BoostPillView()
+                        .padding(.top, 16)
+                        .frame(maxWidth: .infinity,
+                               maxHeight: .infinity,
+                               alignment: .top)
+                        .allowsHitTesting(false)
+                }
+
+                // 歯車メニュー：動画プレーヤーの横全画面と
+                // 同じ右側パネル（暗幕なし、外側タップで閉じる）
+                if showMembraneQualitySettings {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(
+                                .easeInOut(duration: 0.25)) {
+                                showMembraneQualitySettings =
+                                    false
+                            }
+                        }
+                }
+                if showMembraneQualitySettings {
+                    HStack(spacing: 0) {
+                        Spacer()
+                        membraneQualitySettingsView
+                            .frame(width: 340)
+                            .frame(maxHeight: .infinity)
+                            .padding(
+                                .trailing,
+                                geo.safeAreaInsets.trailing)
+                            .padding(.top,
+                                     geo.safeAreaInsets.top)
+                            .padding(
+                                .bottom,
+                                geo.safeAreaInsets.bottom)
+                            .background(YTColor.background)
+                    }
+                    .transition(.offset(
+                        x: 340
+                            + geo.safeAreaInsets.trailing))
+                }
             }
+            .animation(.easeOut(duration: 0.15),
+                       value: membraneSeekIndicator)
         }
         .ignoresSafeArea()
-        // 背景が透明なため、全面でタッチを受ける
-        .contentShape(Rectangle())
+        .onAppear {
+            membraneControlsVisible = false
+        }
+        .onChange(of: player.isPlaybackActive) { _, active in
+            if !active { finishMembraneBoost() }
+        }
+        .onChange(of: membraneBoostTouchActive) { _, active in
+            if !active { finishMembraneBoost() }
+        }
+        .onDisappear {
+            finishMembraneBoost()
+            membraneControlsHideTask?.cancel()
+            membraneSeekResetTask?.cancel()
+            membranePendingControlsTask?.cancel()
+            membraneControlsVisible = false
+            membraneScrubbing = false
+            membraneSeekIndicator = nil
+            membraneAccumulatedSeek = 0
+        }
         // 下スワイプでも全画面を抜ける（再生画面自体は
         // 閉じない）
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
-                    guard value.translation.height > 60,
+                    // 倍速中は下スワイプで抜けない
+                    guard !membraneBoosting,
+                          value.translation.height > 60,
                           value.translation.height
                             > abs(value.translation.width)
                     else { return }
@@ -1964,6 +2448,189 @@ private struct MusicViewContent: View {
                         membraneFullscreen = false
                     }
                 })
+    }
+
+    /// 全画面の歯車から開く膜の画質設定。
+    /// 動画プレーヤーの設定シートと同じ作りで、
+    /// 解像度・fps・粒子数だけ（波形設定と同じ保存先）。
+    /// 選択したらパネルを閉じるのもプレーヤーと同じ
+    private var membraneQualitySettingsView: some View {
+        NavigationStack {
+            Group {
+                switch membraneQualityPage {
+                case 1:
+                    List {
+                        ForEach(
+                            MembraneResolutionLevel.allCases,
+                            id: \.self) { level in
+                            membraneQualityRow(
+                                label: level.label,
+                                selected:
+                                    membraneResolution == level) {
+                                setMembraneResolution(level)
+                                closeMembraneQualitySettings()
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                case 2:
+                    List {
+                        ForEach(MembraneFPSLevel.allCases,
+                                id: \.self) { level in
+                            membraneQualityRow(
+                                label: level.label,
+                                selected: membraneFPS == level) {
+                                setMembraneFPS(level)
+                                closeMembraneQualitySettings()
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                case 3:
+                    List {
+                        ForEach(
+                            MembraneParticleLevel.allCases,
+                            id: \.self) { level in
+                            membraneQualityRow(
+                                label: level.label,
+                                selected:
+                                    membraneParticles == level) {
+                                setMembraneParticles(level)
+                                closeMembraneQualitySettings()
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                default:
+                    List {
+                        membraneQualityMenuRow(
+                            icon: "slider.horizontal.3",
+                            label: L("膜の解像度"),
+                            value: membraneResolution.label) {
+                            membraneQualityPage = 1
+                        }
+                        membraneQualityMenuRow(
+                            icon:
+                                "gauge.with.dots.needle.50percent",
+                            label: L("膜のfps"),
+                            value: membraneFPS.label) {
+                            membraneQualityPage = 2
+                        }
+                        membraneQualityMenuRow(
+                            icon: "sparkles",
+                            label: L("膜の粒子数"),
+                            value: membraneParticles.label) {
+                            membraneQualityPage = 3
+                        }
+                        // 音質表示（アートワーク下と同じ内容。
+                        // 設定で非表示にしていてもここでは出す）
+                        HStack(spacing: 16) {
+                            Image(systemName: "speaker.wave.2")
+                                .font(.body)
+                                .foregroundColor(.primary)
+                                .frame(width: 24)
+                            Text(L("音質"))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            if let track = currentTrack,
+                               musicCache.isCached(track.id) {
+                                Image(systemName:
+                                        "arrow.down.circle")
+                                    .foregroundColor(.secondary)
+                                    .accessibilityLabel(
+                                        LK("キャッシュ済み"))
+                            }
+                            Text(audioInfoText ?? "—")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle(membraneQualityPage == 1
+                             ? L("膜の解像度")
+                             : membraneQualityPage == 2
+                             ? L("膜のfps")
+                             : membraneQualityPage == 3
+                             ? L("膜の粒子数") : L("設定"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if membraneQualityPage != 0 {
+                    ToolbarItem(
+                        placement: .topBarLeading) {
+                        Button {
+                            withAnimation(
+                                .easeInOut(duration: 0.2)) {
+                                membraneQualityPage = 0
+                            }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                    }
+                    .ytToolbarGlass(liquidGlass)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        closeMembraneQualitySettings()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L("閉じる"))
+                }
+                .ytToolbarGlass(liquidGlass)
+            }
+        }
+    }
+
+    private func closeMembraneQualitySettings() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            showMembraneQualitySettings = false
+        }
+    }
+
+    private func membraneQualityMenuRow(
+        icon: String, label: String, value: String,
+        action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                action()
+            }
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: icon)
+                    .font(.body)
+                    .foregroundColor(.primary)
+                    .frame(width: 24)
+                Text(label).foregroundColor(.primary)
+                Spacer()
+                Text(value).foregroundColor(.secondary)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.bold())
+                    .foregroundColor(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func membraneQualityRow(
+        label: String, selected: Bool,
+        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Text(label)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundColor(.primary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -2017,6 +2684,7 @@ private struct MusicViewContent: View {
                     ? nowPlayingExpandedSettled
                         && nowPlayingProgress >= 0.999
                         && !showWaveformSettings
+                        && !showMembraneQualitySettings
                         && !showQueue
                     : nowPlayingProgress > 0.55)
                 // アートワークを小さくした分、波形の
