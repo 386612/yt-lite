@@ -2266,9 +2266,7 @@ private struct MusicViewContent: View {
                 // Musicへ戻った時に詳細画面のままにする
                 // （詳細を閉じるのは左端スワイプ等）。
                 // 入る時（RootView側）と同じ0.25秒でフェードアウト
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isPresented = false
-                }
+                isPresented = false
             } label: {
                 HStack(spacing: 5) {
                     ModeLogoView(isMusic: true)

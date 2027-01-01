@@ -534,9 +534,7 @@ struct RootView: View {
               command.needsMusicExecution else { return }
         musicOpened = true
         guard command.opensMusic else { return }
-        withAnimation(.easeInOut(duration: 0.25)) {
-            musicMode = true
-        }
+        musicMode = true
     }
 
     private func updateMiniRestingFrame(_ frame: CGRect) {
@@ -586,9 +584,7 @@ struct RootView: View {
         if ytliteOpened, !tabContentDeferred {
             HomeView(onLogoTap: {
                      musicOpened = true
-                     withAnimation(.easeInOut(duration: 0.25)) {
-                         musicMode = true
-                     }
+                     musicMode = true
                  },
                  scrollTopSignal: scrollTopSignals[0])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
@@ -630,9 +626,7 @@ struct RootView: View {
             SubscriptionsView(selectedTab: $selectedTab,
                           onLogoTap: {
                               musicOpened = true
-                              withAnimation(.easeInOut(duration: 0.25)) {
-                                  musicMode = true
-                              }
+                              musicMode = true
                           },
                           scrollTopSignal: scrollTopSignals[3])
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
@@ -922,6 +916,8 @@ struct RootView: View {
                           part: .chrome)
                     .environmentObject(session)
                     .opacity(musicMode ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.25),
+                               value: musicMode)
                     .allowsHitTesting(musicMode)
                     .zIndex(5)
             }
@@ -935,10 +931,7 @@ struct RootView: View {
                     session: session, video: video,
                     onTap: {
                         musicOpened = true
-                        withAnimation(
-                            .easeInOut(duration: 0.25)) {
-                            musicMode = true
-                        }
+                        musicMode = true
                         session.requestMusicNowPlaying()
                     })
                     .frame(maxWidth: 380)
@@ -961,9 +954,7 @@ struct RootView: View {
                     // Musicの曲のミニタップ: Musicへ切り替えて
                     // 再生画面を開く（展開はMusicView側が信号で受ける）
                     musicOpened = true
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        musicMode = true
-                    }
+                    musicMode = true
                     session.requestMusicNowPlaying()
                 })
                     // 定位置の実測フレームをセッションへ渡す。
@@ -1174,9 +1165,7 @@ struct RootView: View {
             guard url.scheme == "ytlite",
                   url.host == "music" else { return }
             musicOpened = true
-            withAnimation(.easeInOut(duration: 0.25)) {
-                musicMode = true
-            }
+            musicMode = true
             if session.isMusicTrack,
                session.currentVideo != nil {
                 session.requestMusicNowPlaying()
@@ -1201,11 +1190,12 @@ struct RootView: View {
             transaction.animation = nil
             withTransaction(transaction) { modeSwitchPhase = 0 }
             DispatchQueue.main.async {
-                withAnimation(.easeOut(
-                    duration: modeSwitchAnimation == "circle"
-                        ? 0.45 : 0.35)) {
-                    modeSwitchPhase = 1
-                }
+                // フェードだけをModeSwitchModifier側の
+                // .animation(value:)で効かせる。ここで
+                // withAnimationすると、回転後に初めて表示される
+                // 側の寸法修正までアニメーションされ、
+                // 画面全体が寄って戻る
+                modeSwitchPhase = 1
             }
         }
         .onReceive(NotificationCenter.default.publisher(
@@ -2101,6 +2091,8 @@ private struct ModeSwitchModifier: ViewModifier {
                             .position(x: 56, y: 70)
                     }
                 }
+                .animation(.easeOut(duration: 0.45),
+                           value: phase)
         case "none":
             content
         default:
@@ -2111,6 +2103,8 @@ private struct ModeSwitchModifier: ViewModifier {
                 .opacity(phase)
                 .background(isMusic ? Color.black
                             : YTColor.background)
+                .animation(.easeOut(duration: 0.35),
+                           value: phase)
         }
     }
 }

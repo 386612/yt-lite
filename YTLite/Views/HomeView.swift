@@ -65,7 +65,10 @@ struct HomeView: View {
                 content
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .safeAreaInset(edge: .top, spacing: 0) {
+            // safeAreaInsetだとチップ行を畳む時に
+            // フィードの上端余白も変わってガクッと跳ねるため、
+            // ヘッダーは重ねて置き、フィード側の余白は固定する
+            .overlay(alignment: .top) {
                 // 横画面スクロール時はチップ行だけ畳み、
                 // ロゴ・検索・歯車の行（ヘッダーミニの
                 // 置き場所）は残す
@@ -77,6 +80,10 @@ struct HomeView: View {
                         .clipped()
                         .allowsHitTesting(!chromeHidden)
                 }
+                // 高さを明示して、すりガラス背景も
+                // チップ行と同じアニメーションで畳む
+                .frame(height: chromeHidden ? 44 : 92,
+                       alignment: .top)
                 .animation(.easeOut(duration: 0.25),
                            value: chromeHidden)
                 .background {
@@ -231,7 +238,8 @@ struct HomeView: View {
         } else {
             ScrollViewReader { proxy in
             ScrollView {
-                Color.clear.frame(height: 1).id("home-top")
+                // ヘッダー（ロゴ行44＋チップ行48）分の固定余白
+                Color.clear.frame(height: 92).id("home-top")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
                                              spacing: 12, alignment: .top)],
                           spacing: 6) {
