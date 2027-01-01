@@ -3647,8 +3647,8 @@ struct PlayerView: View {
                     }
                     Spacer()
                 }
-                .padding(.leading, 8 + fullscreenSafeSideInset)
-                .padding(.top, 8 + fullscreenSafeTopInset)
+                .padding(.leading, 8)
+                .padding(.top, 8)
             }
 
             // シークバーはコントロール表示状態によらず同じものを
@@ -3672,9 +3672,8 @@ struct PlayerView: View {
                     Spacer()
                 }
                 .font(.title3)
-                .padding(.leading, 6 + fullscreenSafeSideInset)
-                .padding(.trailing, 6 + fullscreenSafeSideInset)
-                .padding(.top, 2 + fullscreenSafeTopInset)
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
             }
 
             // 横全画面の「その他の動画」欄・保存結果・設定パネル。
@@ -4148,20 +4147,6 @@ struct PlayerView: View {
             .first?.safeAreaInsets ?? .zero
     }
 
-    /// 全画面コントロールの左右余白。インターフェースが
-    /// 実際に横向きになってからだけ効かせる（遷移開始直後は
-    /// 縦向きのセーフエリアで余白が跳んでいた）。左右は
-    /// 大きい方に揃えて非対称にしない
-    private var fullscreenSafeSideInset: CGFloat {
-        guard isFullscreenMode, interfaceLandscape else { return 0 }
-        return max(windowSafeInsets.left, windowSafeInsets.right)
-    }
-
-    private var fullscreenSafeTopInset: CGFloat {
-        guard isFullscreenMode, interfaceLandscape else { return 0 }
-        return windowSafeInsets.top
-    }
-
     /// 表示中コントロールは再生中なら2秒で自動非表示（公式方式）
     private func scheduleControlsHide() {
         controlsHideTask?.cancel()
@@ -4498,7 +4483,7 @@ struct PlayerView: View {
                                maxHeight: .infinity,
                                alignment: .bottomTrailing)
                         .padding(.trailing, interfaceLandscape
-                                 ? windowSafeInsets.right + 16 : 56)
+                                 ? 16 : 56)
                         .padding(.bottom, 20)
                     }
                     VStack {
@@ -4609,13 +4594,8 @@ struct PlayerView: View {
                         .padding(.trailing, 6)
                         .padding(.bottom, 8)
                     }
-                    // 横向きインターフェースでは左右のセーフエリア
-                    // （ダイナミックアイランド側）を避ける。
-                    // 暗幕まで縮めないようボタン列だけに付ける。
-                    // 左右は大きい方に揃え、横向きの左右反転で
-                    // 配置が非対称に跳ばないようにする
-                    .padding(.leading, fullscreenSafeSideInset)
-                    .padding(.trailing, fullscreenSafeSideInset)
+                    // セーフエリアは足さず画面端寄りに置く
+                    // （膜の全画面オーバーレイと同じ）
             }
     }
 

@@ -1455,6 +1455,13 @@ private struct MusicViewContent: View {
     @State private var showMembraneQualitySettings = false
     /// 画質パネルのページ（0=一覧、1=解像度、2=fps、3=粒子数）
     @State private var membraneQualityPage = 0
+    /// 全画面のままバックグラウンドへ行ったか。
+    /// 縦向きで復帰したらアニメーションなしで即時解除する
+    @State private var membraneWasBackgrounded = false
+    @State private var suppressMembraneFullscreenAnimation =
+        false
+    /// 波形（膜・棒）の枠追従を復帰時だけ即時にするため
+    @State private var waveformWasBackgrounded = false
 
     /// 枠追従アニメーションを短時間だけ切る。切り替え直後や
     /// 再生開始直後は実測枠が前の位置（ヘッダー等）から
@@ -1612,7 +1619,8 @@ private struct MusicViewContent: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         // 膜のスライド・操作系のフェードと同じ0.45秒
-        .animation(.easeInOut(duration: 0.45),
+        .animation(suppressMembraneFullscreenAnimation
+                   ? nil : .easeInOut(duration: 0.45),
                    value: membraneClear)
         // 全画面中の曲替わりクロスフェードも同じ0.45秒
         .animation(.easeInOut(duration: 0.45),
@@ -1886,8 +1894,10 @@ private struct MusicViewContent: View {
                     .opacity(smoothStep(nowPlayingProgress / 0.9)
                              * (membraneFullscreenActive
                                 ? 0 : 1))
-                    .animation(.easeInOut(duration: 0.45),
-                               value: membraneFullscreenActive)
+                    .animation(
+                        suppressMembraneFullscreenAnimation
+                        ? nil : .easeInOut(duration: 0.45),
+                        value: membraneFullscreenActive)
                     .allowsHitTesting(!membraneFullscreenActive
                                       && nowPlayingProgress > 0.5)
                     // 全画面中は覆われている操作系を
@@ -1984,6 +1994,25 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// バックグラウンドから縦向きで復帰した時の即時解除。
+    /// 回転アニメーションと重なって中途半端に滑らないよう、
+    /// 全画面まわりのアニメーションを切って完成形を出す
+    private func exitMembraneFullscreenInstantly() {
+        suppressMembraneFullscreenAnimation = true
+        suppressArtworkFrameAnimationBriefly()
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            membraneFullscreen = false
+            membraneControlsVisible = false
+            showMembraneQualitySettings = false
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            suppressMembraneFullscreenAnimation = false
+        }
+    }
+
     /// 横画面・膜の全画面表示の前面分だけ。背景は
     /// sharedBackground側でぼかしからくっきりへ切り替わり、
     /// 膜はchromeWaveform側がスライドする。ここは左の
@@ -2003,7 +2032,7 @@ private struct MusicViewContent: View {
                         .shadow(color: .black.opacity(0.45),
                                 radius: 12, y: 4)
                         // 左欄の中心より少し右へ寄せる
-                        .offset(x: 28)
+                        .offset(x: 44)
                     .frame(width: geo.size.width * 0.42)
                     Color.clear
                         .frame(maxWidth: .infinity)
@@ -2294,10 +2323,8 @@ private struct MusicViewContent: View {
                         }
                         .accessibilityLabel(L("設定"))
                     }
-                    .padding(.leading,
-                             12 + geo.safeAreaInsets.leading)
-                    .padding(.trailing,
-                             12 + geo.safeAreaInsets.trailing)
+                    // セーフエリアは足さず画面端寄りに置く
+                    .padding(.horizontal, 12)
                     .padding(.top, 8)
 
                     Spacer()
@@ -2348,12 +2375,9 @@ private struct MusicViewContent: View {
                         .accessibilityLabel(L("全画面を閉じる"))
                     }
                     .frame(height: 48)
-                    .padding(.leading,
-                             16 + geo.safeAreaInsets.leading)
-                    .padding(.trailing,
-                             6 + geo.safeAreaInsets.trailing)
-                    .padding(.bottom,
-                             8 + geo.safeAreaInsets.bottom)
+                    .padding(.leading, 16)
+                    .padding(.trailing, 6)
+                    .padding(.bottom, 8)
                 }
                 .opacity(membraneControlsVisible ? 1 : 0)
                 .allowsHitTesting(membraneControlsVisible)
@@ -2395,19 +2419,9 @@ private struct MusicViewContent: View {
                         membraneQualitySettingsView
                             .frame(width: 340)
                             .frame(maxHeight: .infinity)
-                            .padding(
-                                .trailing,
-                                geo.safeAreaInsets.trailing)
-                            .padding(.top,
-                                     geo.safeAreaInsets.top)
-                            .padding(
-                                .bottom,
-                                geo.safeAreaInsets.bottom)
                             .background(YTColor.background)
                     }
-                    .transition(.offset(
-                        x: 340
-                            + geo.safeAreaInsets.trailing))
+                    .transition(.offset(x: 340))
                 }
             }
             .animation(.easeOut(duration: 0.15),
@@ -2522,27 +2536,21 @@ private struct MusicViewContent: View {
                             value: membraneParticles.label) {
                             membraneQualityPage = 3
                         }
-                        // 音質表示（アートワーク下と同じ内容。
-                        // 設定で非表示にしていてもここでは出す）
-                        HStack(spacing: 16) {
-                            Image(systemName: "speaker.wave.2")
-                                .font(.body)
-                                .foregroundColor(.primary)
-                                .frame(width: 24)
-                            Text(L("音質"))
-                                .foregroundColor(.primary)
-                            Spacer()
-                            if let track = currentTrack,
-                               musicCache.isCached(track.id) {
-                                Image(systemName:
-                                        "arrow.down.circle")
-                                    .foregroundColor(.secondary)
-                                    .accessibilityLabel(
-                                        LK("キャッシュ済み"))
+                        Toggle(isOn: Binding(
+                            get: { membraneRainbowOn },
+                            set: { setMembraneRainbowOn($0) })) {
+                            Label {
+                                Text(LK("膜レインボー"))
+                            } icon: {
+                                Image(systemName: "rainbow")
+                                    .foregroundColor(.primary)
                             }
-                            Text(audioInfoText ?? "—")
-                                .foregroundColor(.secondary)
                         }
+                        // 音質表示（アートワーク下と同じ内容を
+                        // そのまま。設定で非表示にしていても
+                        // ここでは出す）
+                        Text(audioInfoText ?? "—")
+                            .foregroundColor(.secondary)
                     }
                     .listStyle(.plain)
                 }
@@ -2716,8 +2724,10 @@ private struct MusicViewContent: View {
                            + geo.safeAreaInsets.bottom) / 2
                             - geo.safeAreaInsets.top
                         : fullArtworkFrame.midY)
-                .animation(.easeInOut(duration: 0.45),
-                           value: membraneFullscreen)
+                .animation(
+                    suppressMembraneFullscreenAnimation
+                    ? nil : .easeInOut(duration: 0.45),
+                    value: membraneFullscreen)
                 // 膜は取り外し遷移だと描画停止と同時に
                 // 消えてしまうため、常駐させて透明度で
                 // フェードする
@@ -2937,11 +2947,53 @@ private struct MusicViewContent: View {
             updateWaveformAnalyzer()
         }
         .onChange(of: verticalSizeClass) { _, sizeClass in
+            // バックグラウンド中に向きが変わっていたら、
+            // 波形（膜・棒）の枠追従は即時にする
+            if waveformWasBackgrounded {
+                suppressArtworkFrameAnimationBriefly()
+            }
             // 縦画面へ回したら膜の全画面を抜ける。残すと
             // アートワークが消え、膜だけずれたまま戻る
-            // ボタンも出なくなる
+            // ボタンも出なくなる。バックグラウンド復帰で
+            // 縦向きになっていた場合は即時解除する
             if sizeClass != .compact {
-                membraneFullscreen = false
+                if membraneWasBackgrounded {
+                    membraneWasBackgrounded = false
+                    exitMembraneFullscreenInstantly()
+                } else {
+                    membraneFullscreen = false
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                waveformWasBackgrounded = true
+                if membraneFullscreen {
+                    membraneWasBackgrounded = true
+                }
+            } else if phase == .active {
+                if waveformWasBackgrounded {
+                    suppressArtworkFrameAnimationBriefly()
+                    Task { @MainActor in
+                        try? await Task.sleep(
+                            nanoseconds: 1_000_000_000)
+                        waveformWasBackgrounded = false
+                    }
+                }
+                if membraneWasBackgrounded {
+                    if verticalSizeClass != .compact {
+                        membraneWasBackgrounded = false
+                        exitMembraneFullscreenInstantly()
+                    } else {
+                        // 横向き復帰。直後の回転まで即時解除に
+                        // ならないよう少しだけ待って旗を下ろす
+                        Task { @MainActor in
+                            try? await Task.sleep(
+                                nanoseconds: 1_000_000_000)
+                            membraneWasBackgrounded = false
+                        }
+                    }
+                }
             }
         }
         .onChange(of: waveformStyle) { _, style in
