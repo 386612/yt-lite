@@ -1231,6 +1231,18 @@ private struct MusicViewContent: View {
         get { state.chrome.membraneFullscreen }
         nonmutating set { state.chrome.membraneFullscreen = newValue }
     }
+    /// 膜の全画面表示が実際に効いているか。状態だけ残って
+    /// 縦画面・歌詞表示中などでも膜の位置やアートワーク
+    /// 非表示が効き続けないよう、表示側は全てこちらで判定する。
+    /// 条件を外れたらchromeChangeModifiers側で状態自体も戻す
+    private var membraneFullscreenActive: Bool {
+        membraneFullscreen
+            && verticalSizeClass == .compact
+            && waveformStyle == .membrane
+            && !showLyrics && !showMusicComments
+            && nowPlayingProgress > 0.5
+            && currentTrack != nil
+    }
     private var saveTarget: VideoItem? {
         get { state.chrome.saveTarget }
         nonmutating set { state.chrome.saveTarget = newValue }
@@ -1493,7 +1505,12 @@ private struct MusicViewContent: View {
     /// 見た目の差は被せで出す：タブ側は暗い膜＋下部
     /// グラデーション（設定OFF・曲なしは単色）、再生画面
     /// 側（undimmed）は被せなしで、展開度で薄れて出る
-    private func sharedBackground(undimmed: Bool = false)
+    /// membraneClearは膜の全画面表示用（再生画面側だけ）。
+    /// 別レイヤーを被せるのではなく、この背景のぼかしの
+    /// 上へ同じ構図のくっきりしたアートワークをフェード
+    /// インさせ、ぼかしが消えてピントが合うように見せる
+    private func sharedBackground(undimmed: Bool = false,
+                                  membraneClear: Bool = false)
         -> some View {
         let track = currentTrack
         // タブ側の黒幕は展開度に連動させず0.45固定。
@@ -1512,7 +1529,13 @@ private struct MusicViewContent: View {
                     artwork($0.thumbnailURL, size: 256)
                 },
                 isVisible: sharedBackgroundVisibility(),
-                fadesWhileHidden: true)
+                fadesWhileHidden: true,
+                // 再生画面側だけ「黒帯を残す」を背景にも
+                // 効かせ、全画面のくっきり背景と構図を揃える
+                cropsBlackBars: undimmed
+                    ? track.map {
+                        !keepBlackBarIDs.contains($0.id)
+                    } : nil)
             // 黒幕・グラデーションは常駐させて不透明度で
             // 出し入れする。条件で外すと取り外しが即時になり、
             // ぼかしが一瞬明るく見えてから黒へ戻る
@@ -1529,9 +1552,35 @@ private struct MusicViewContent: View {
             YTColor.background
                 .opacity(track == nil ? 1
                          : ambient ? 0 : 1 - factor)
+            // 膜の全画面表示では、ぼかし背景と同じ構図の
+            // アートワークをくっきり重ねてフェードイン
+            // させる（画質はアートワーク設定のまま、
+            // 黒25%で「YTL」と膜を見やすくする）
+            if membraneClear, let track {
+                GeometryReader { geo in
+                    CachedImage(
+                        url: artwork(track.thumbnailURL,
+                                     size: expandedArtworkSize),
+                        maxPixelSize: expandedArtworkSize,
+                        fallbackURL: expandedArtworkSize != 256
+                            ? artwork(track.thumbnailURL,
+                                      size: 256) : nil,
+                        cropsBlackBars: !keepBlackBarIDs
+                            .contains(track.id))
+                        .scaledToFill()
+                        .frame(width: geo.size.width,
+                               height: geo.size.height)
+                        .clipped()
+                    Color.black.opacity(0.25)
+                }
+                .transition(.opacity)
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        // 膜のスライド・操作系のフェードと同じ0.45秒
+        .animation(.easeInOut(duration: 0.45),
+                   value: membraneClear)
         // 初回再生時は単色背景・黒幕・グラデーションの
         // 出入りも、ぼかし画像のフェード（0.6秒）に
         // 合わせてゆっくり替える（即時切替だと
@@ -1746,7 +1795,9 @@ private struct MusicViewContent: View {
             // 裏でフェードしておくため常駐させ、表示だけ
             // 展開度で切り替える（開いた時に二重に
             // フェードしない）。曲が無い時は出さない
-            sharedBackground(undimmed: true)
+            sharedBackground(
+                undimmed: true,
+                membraneClear: membraneFullscreenActive)
                 .opacity(currentTrack == nil ? 0
                          : smoothStep(nowPlayingProgress / 0.9))
             if currentTrack != nil {
@@ -1793,15 +1844,23 @@ private struct MusicViewContent: View {
                 // 表示は展開度でフェードし、閉じている間は
                 // タッチを受けない
                 nowPlayingView(track)
-                    .opacity(smoothStep(nowPlayingProgress / 0.9))
-                    .allowsHitTesting(nowPlayingProgress > 0.5)
+                    // 膜の全画面表示では操作系をフェード
+                    // アウトさせ、背景のぼかしが消えるのと
+                    // 同時に画面が切り替わるようにする
+                    .opacity(smoothStep(nowPlayingProgress / 0.9)
+                             * (membraneFullscreenActive
+                                ? 0 : 1))
+                    .animation(.easeInOut(duration: 0.45),
+                               value: membraneFullscreenActive)
+                    .allowsHitTesting(!membraneFullscreenActive
+                                      && nowPlayingProgress > 0.5)
+                    // 全画面中は覆われている操作系を
+                    // VoiceOverからも触れないようにする
+                    .accessibilityHidden(membraneFullscreenActive)
                     .zIndex(2)
                 chromeWaveform(track)
-                if membraneFullscreen,
-                   verticalSizeClass == .compact,
-                   waveformStyle == .membrane,
-                   nowPlayingProgress > 0.5 {
-                    membraneFullscreenView(track)
+                if membraneFullscreenActive {
+                    membraneFullscreenView()
                         .zIndex(4)
                         .transition(.opacity)
                 }
@@ -1810,7 +1869,7 @@ private struct MusicViewContent: View {
                 // 出さない。ミニ画像は再生バーの枠に常時
                 // 残るため、遷移はプレーヤーのフェードだけ
                 // になる
-                if !hidesArtworkLayer, !membraneFullscreen {
+                if !hidesArtworkLayer, !membraneFullscreenActive {
                     artworkOverlay(track)
                         .transition(.opacity)
                         .zIndex(3)
@@ -1846,25 +1905,13 @@ private struct MusicViewContent: View {
         }
     }
 
-    /// 横画面・膜の全画面表示。左にアートワークと
-    /// 曲名、右に大きな膜。左下ボタンで戻る
-    private func membraneFullscreenView(
-        _ track: VideoItem) -> some View {
+    /// 横画面・膜の全画面表示の前面分だけ。背景は
+    /// sharedBackground側でぼかしからくっきりへ切り替わり、
+    /// 膜はchromeWaveform側がスライドする。ここは左の
+    /// 「YTL」と左下ボタン（下スワイプでも戻る）だけ
+    private func membraneFullscreenView() -> some View {
         GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
-                // 全画面の時だけぼかしではなく
-                // アートワークをくっきり全面に敷く
-                CachedImage(
-                    url: artwork(track.thumbnailURL,
-                                 size: expandedArtworkSize),
-                    maxPixelSize: expandedArtworkSize)
-                    .scaledToFill()
-                    .frame(width: geo.size.width,
-                           height: geo.size.height)
-                    .clipped()
-                    .ignoresSafeArea()
-                Color.black.opacity(0.25)
-                    .ignoresSafeArea()
                 HStack(spacing: 0) {
                     Text("YTL")
                         .font(.system(size: 72, weight: .black,
@@ -1889,15 +1936,34 @@ private struct MusicViewContent: View {
                         "arrow.down.right.and.arrow.up.left")
                         .foregroundColor(.white)
                         .frame(width: 40, height: 40)
-                        .background(.white.opacity(0.14))
-                        .clipShape(Circle())
+                        .contentShape(Rectangle())
                 }
-                .padding(.leading, 16)
-                .padding(.bottom, 12)
+                // 入る前のボタン（セーフエリア基準）と
+                // 同じ位置に置く。ここは画面全体基準のため
+                // セーフエリア分を足す
+                .padding(.leading,
+                         16 + geo.safeAreaInsets.leading)
+                .padding(.bottom,
+                         12 + geo.safeAreaInsets.bottom)
                 .accessibilityLabel(L("全画面を閉じる"))
             }
         }
         .ignoresSafeArea()
+        // 背景が透明なため、全面でタッチを受ける
+        .contentShape(Rectangle())
+        // 下スワイプでも全画面を抜ける（再生画面自体は
+        // 閉じない）
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard value.translation.height > 60,
+                          value.translation.height
+                            > abs(value.translation.width)
+                    else { return }
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        membraneFullscreen = false
+                    }
+                })
     }
 
     @ViewBuilder
@@ -1925,14 +1991,14 @@ private struct MusicViewContent: View {
                 color: waveformColor(track),
                 // アートワークを消すと膜の中心の
                 // 粒子まで見える
-                showsArtwork: membraneFullscreen
+                showsArtwork: membraneFullscreenActive
                     ? false : waveformArtworkOn,
                 artworkPosition: artworkPosition,
                 // 膜の円形消し込みは、比率枠では
                 // 枠に内接する円までに抑える
                 // （円全体を消すと横長枠の上下に
                 // 粒の無い円形の穴が残るため）
-                artworkScale: membraneFullscreen ? 0
+                artworkScale: membraneFullscreenActive ? 0
                     : (!artworkPaused ? 1 : 0.94)
                     * min(artworkAspect(track),
                           1 / artworkAspect(track)),
@@ -1963,13 +2029,24 @@ private struct MusicViewContent: View {
                        height: max(fullArtworkFrame.width,
                                    fullArtworkFrame.height)
                            * 1.42)
-                // 全画面では同じ膜が右側へスライドする
+                // 全画面では同じ膜が右側へスライドする。
+                // 背景・「YTL」は画面全体基準、ここの座標は
+                // セーフエリア基準のため、全画面側の中心
+                // （幅の71%・高さの中央）をセーフエリア
+                // 基準へ換算する
                 .position(
-                    x: membraneFullscreen
-                        ? geo.size.width * 0.71
+                    x: membraneFullscreenActive
+                        ? (geo.size.width
+                           + geo.safeAreaInsets.leading
+                           + geo.safeAreaInsets.trailing)
+                            * 0.71
+                            - geo.safeAreaInsets.leading
                         : fullArtworkFrame.midX,
-                    y: membraneFullscreen
-                        ? geo.size.height / 2
+                    y: membraneFullscreenActive
+                        ? (geo.size.height
+                           + geo.safeAreaInsets.top
+                           + geo.safeAreaInsets.bottom) / 2
+                            - geo.safeAreaInsets.top
                         : fullArtworkFrame.midY)
                 .animation(.easeInOut(duration: 0.45),
                            value: membraneFullscreen)
@@ -2002,7 +2079,7 @@ private struct MusicViewContent: View {
                 // ションオフ時の静止アートワークは
                 // 再生画面内（zIndex 2）にあるため、
                 // 最前面でも円内はシェーダーで消す
-                .zIndex(membraneFullscreen ? 5
+                .zIndex(membraneFullscreenActive ? 5
                         : artworkPosition == .front
                         ? 2.5 : 3.5)
             }
@@ -2181,11 +2258,35 @@ private struct MusicViewContent: View {
     private func chromeChangeModifiersB<Content: View>(
         _ content: Content) -> some View {
         content
-        .onChange(of: showLyrics) { _, _ in
+        .onChange(of: showLyrics) { _, shown in
+            // 歌詞・コメント表示中は膜の全画面を抜ける
+            // （状態が残ると戻った時に勝手に全画面になる）
+            if shown { membraneFullscreen = false }
             updateWaveformAnalyzer()
         }
-        .onChange(of: showMusicComments) { _, _ in
+        .onChange(of: showMusicComments) { _, shown in
+            if shown { membraneFullscreen = false }
             updateWaveformAnalyzer()
+        }
+        .onChange(of: verticalSizeClass) { _, sizeClass in
+            // 縦画面へ回したら膜の全画面を抜ける。残すと
+            // アートワークが消え、膜だけずれたまま戻る
+            // ボタンも出なくなる
+            if sizeClass != .compact {
+                membraneFullscreen = false
+            }
+        }
+        .onChange(of: waveformStyle) { _, style in
+            if style != .membrane {
+                membraneFullscreen = false
+            }
+        }
+        .onChange(of: currentTrack?.id) { _, trackID in
+            // 曲が無くなったら全画面状態を持ち越さない
+            // （曲替わりでは全画面のまま続ける）
+            if trackID == nil {
+                membraneFullscreen = false
+            }
         }
         .onChange(of: musicVolumeBar) { _, enabled in
             // 音量バーを切るとバー自体が消え、細かい
@@ -2365,11 +2466,13 @@ private struct MusicViewContent: View {
                         color: YTColor.primaryText)
 
                 }
-                // 上の余白8ptも当たり判定にする（見た目は
-                // 変えず、下は従来通り）
-                .frame(height: 36, alignment: .bottom)
+                // 横画面だけ上の余白8ptも当たり判定に
+                // する（見た目は変えず、下は従来通り）
+                .frame(height: verticalSizeClass == .compact
+                       ? 36 : 28, alignment: .bottom)
                 .contentShape(Rectangle())
-                .offset(y: -4)
+                .offset(y: verticalSizeClass == .compact
+                        ? -4 : 0)
             }
             .buttonStyle(.plain)
             Spacer()
@@ -6245,11 +6348,16 @@ private struct MusicViewContent: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .bottomLeading) {
-            // 横画面で膜の時だけ左下に全画面ボタン
+            // 横画面で膜の時だけ左下に全画面ボタン。
+            // 膜レイヤーは展開完了後にしか挿入されないため、
+            // 展開中に出すと押してもスライドせず後から
+            // フェードインしてしまう。静止してから出す
             if verticalSizeClass == .compact,
                waveformStyle == .membrane,
                !showLyrics, !showMusicComments,
-               !membraneFullscreen {
+               !membraneFullscreen,
+               nowPlayingExpandedSettled,
+               nowPlayingProgress >= 0.999 {
                 Button {
                     withAnimation(.easeInOut(duration: 0.45)) {
                         membraneFullscreen = true
@@ -6259,8 +6367,7 @@ private struct MusicViewContent: View {
                         "arrow.up.left.and.arrow.down.right")
                         .foregroundColor(.white)
                         .frame(width: 40, height: 40)
-                        .background(.white.opacity(0.14))
-                        .clipShape(Circle())
+                        .contentShape(Rectangle())
                 }
                 .padding(.leading, 16)
                 .padding(.bottom, 12)
@@ -6375,6 +6482,9 @@ private struct MusicViewContent: View {
 
     private func closeNowPlaying(
         initialVelocity: Double? = nil) {
+        // 閉じたら膜の全画面状態は持ち越さない
+        // （次に開いた時に勝手に全画面にならない）
+        membraneFullscreen = false
         // プルから離して閉じる時は指速度を初速度にする。
         // ボタン等から閉じる時は通常バネに戻す
         if musicArtworkAnimation, let initialVelocity {
@@ -11042,6 +11152,10 @@ private struct MusicPlayerBackground: UIViewRepresentable {
     /// この画面自体が見えていなくても同時にフェード
     /// させるか（各タブ・再生画面の背景用）
     var fadesWhileHidden = false
+    /// 上下黒帯の切り抜き。nilなら従来通りMusic寸法は
+    /// 切り抜く。再生画面側は「黒帯を残す」曲でfalseを
+    /// 渡し、全画面のくっきり背景と構図を揃える
+    var cropsBlackBars: Bool? = nil
 
     /// どこかの画面で表示（フェード開始）済みの曲。
     /// 後から生成された画面（未訪問タブ等）が同じ曲を
@@ -11052,6 +11166,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
 
     final class Coordinator {
         var shownID: String?
+        var shownCropsBlackBars: Bool?
         var generation = 0
     }
 
@@ -11077,7 +11192,10 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         view.fadeVisibilityCheck = isVisible
         view.fadesWhileHidden = fadesWhileHidden
         let coordinator = context.coordinator
-        guard coordinator.shownID != trackID else {
+        // 同じ曲でも黒帯の扱いが変わったら作り直す
+        guard coordinator.shownID != trackID
+                || coordinator.shownCropsBlackBars
+                    != cropsBlackBars else {
             // 非表示中に保留したフェードは、表示されて
             // 更新が来た時点で始める
             if view.pendingFade {
@@ -11090,6 +11208,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                 || (!trackID.isEmpty
                     && Self.sharedShownTrackID == trackID))
         coordinator.shownID = trackID
+        coordinator.shownCropsBlackBars = cropsBlackBars
         coordinator.generation += 1
         let generation = coordinator.generation
         guard let url else {
@@ -11122,7 +11241,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             return
         }
         if let image = ImageCache.shared.cached(
-            url, maxPixelSize: 256, allowSmaller: true) {
+            url, maxPixelSize: 256, allowSmaller: true,
+            cropsBlackBars: cropsBlackBars) {
             apply(image, to: view, instant: instant,
                   coordinator: coordinator,
                   generation: generation)
@@ -11132,7 +11252,8 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         // 先に消すと後ろが透けて点滅する
         Task { @MainActor in
             guard let image = await ImageCache.shared.image(
-                for: url, maxPixelSize: 256),
+                for: url, maxPixelSize: 256,
+                cropsBlackBars: cropsBlackBars),
                   coordinator.generation == generation
             else { return }
             apply(image, to: view, instant: instant,
@@ -11173,8 +11294,10 @@ private struct MusicPlayerBackground: UIViewRepresentable {
                        instant: Bool,
                        coordinator: Coordinator,
                        generation: Int) {
+        // 黒帯の扱いが違うぼかしを混ぜない
+        let cacheKey = "\(trackID)|\(cropsBlackBars == false ? "keep" : "crop")" as NSString
         if let cached = Self.blurredCache.object(
-            forKey: trackID as NSString) {
+            forKey: cacheKey) {
             // キャッシュ命中でもSwiftUI更新の中で同期に
             // presentしない。alpha=0の描画とフェード開始が
             // 同じトランザクションへ合体し、透明→不透明が
@@ -11199,7 +11322,7 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             let cost = Int(image.size.width * image.scale)
                 * Int(image.size.height * image.scale) * 4
             Self.blurredCache.setObject(
-                image, forKey: trackID as NSString,
+                image, forKey: cacheKey,
                 cost: cost)
             await MainActor.run {
                 guard coordinator.generation == generation,

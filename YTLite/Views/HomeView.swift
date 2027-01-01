@@ -237,7 +237,7 @@ struct HomeView: View {
             ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
-                // ロゴ行分（隙間分12pt詰める）＋チップ行分
+                // ロゴ行分＋チップ行分
                 CollapsingHeaderSpacer(state: headerState)
                     .id("home-top")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
@@ -295,7 +295,7 @@ struct HomeView: View {
             }
             CollapsingHeader(state: headerState) {
                 chipsRow
-                    .padding(.top, 32)
+                    .padding(.top, 44)
             }
             }
         }
@@ -448,6 +448,8 @@ struct YTLogoSearchBar: View {
     /// オフライン時（圏外／オフラインモード）は虫眼鏡を
     /// wifi.slashに替えて知らせる（Musicヘッダーと同じ）
     @ObservedObject private var offlineState = OfflineState.shared
+    @Environment(\.verticalSizeClass)
+    private var verticalSizeClass
     @State private var showSettings = false
     @State private var settingsLoginScope: String?
 
@@ -466,11 +468,13 @@ struct YTLogoSearchBar: View {
                         previousText: "Music",
                         color: YTColor.primaryText)
                 }
-                // 上の余白8ptも当たり判定にする（見た目は
-                // 変えず、下は従来通り）
-                .frame(height: 36, alignment: .bottom)
+                // 横画面だけ上の余白8ptも当たり判定に
+                // する（見た目は変えず、下は従来通り）
+                .frame(height: verticalSizeClass == .compact
+                       ? 36 : 28, alignment: .bottom)
                 .contentShape(Rectangle())
-                .offset(y: -4)
+                .offset(y: verticalSizeClass == .compact
+                        ? -4 : 0)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("Musicへ切り替え"))
