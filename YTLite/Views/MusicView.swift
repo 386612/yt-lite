@@ -1767,12 +1767,17 @@ private struct MusicViewContent: View {
                              ? 0 : tabBarFootprint + 8)
                     // 展開に合わせて早めに消す（アートワークだけが
                     // オーバーレイで残って大きくなっていく）
-                    .opacity(session.miniClosing ? 0
+                    // 横画面のヘッダーミニはRoot側の共通
+                    // 実物が出すため、こちらはアートワーク枠の
+                    // 実測だけに使って見せない
+                    .opacity(miniBarInHeader ? 0
+                             : session.miniClosing ? 0
                              : 1 - smoothStep(
                                 nowPlayingProgress / 0.6))
                     .animation(.easeOut(duration: 0.25),
                                value: session.miniClosing)
-                    .allowsHitTesting(nowPlayingProgress < 0.5)
+                    .allowsHitTesting(!miniBarInHeader
+                                      && nowPlayingProgress < 0.5)
                     // 初めて出る時はフェードインだけ
                     .transition(.opacity)
             }

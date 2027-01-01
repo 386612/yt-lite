@@ -131,7 +131,16 @@ struct RootView: View {
     /// 従来の右下ミニのまま。ショートはヘッダーが
     /// 無いため対象外
     private var showsLandscapeMusicHeaderMini: Bool {
-        suppressesBottomMiniForHeader
+        // YTLite／Music共通のヘッダーミニ。切り替えで
+        // 消して出し直す意味が無いため、両モードで
+        // 同じ実物を出し続ける。YTLite側は対象タブの
+        // ルートだけ（他は右下ミニ）
+        verticalSizeClass == .compact
+            && (musicMode
+                || headerMiniEligibleByTab[selectedTab] == true)
+            && session.isMusicTrack
+            && session.showsMiniPlayer
+            && !keyboardVisible
             && !session.miniClosing
     }
 
@@ -940,7 +949,13 @@ struct RootView: View {
                            alignment: .top)
                     .padding(.horizontal, 8)
                     .offset(y: 2)
+                    .modifier(HeaderMiniExpansionFadeModifier(
+                        nowPlaying: musicState.nowPlaying))
                     .transition(.opacity)
+                    // 復帰時の回転で横画面位置から
+                    // 移動して見えないよう即時に切り替える
+                    .animation(nil,
+                               value: showsLandscapeMusicHeaderMini)
                     .zIndex(6)
             }
 
@@ -1189,7 +1204,11 @@ struct RootView: View {
             var transaction = Transaction()
             transaction.animation = nil
             withTransaction(transaction) { modeSwitchPhase = 0 }
-            DispatchQueue.main.async {
+            // phase=0が1フレーム描画されてから戻す。
+            // すぐ戻すと0が描画されず、フェードが
+            // ほぼ見えなくなる
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.05) {
                 // フェードだけをModeSwitchModifier側の
                 // .animation(value:)で効かせる。ここで
                 // withAnimationすると、回転後に初めて表示される
@@ -1477,6 +1496,29 @@ private struct BackgroundTouchAbsorber: View {
 /// pageDragProgress（0=動画ページ 1=ミニ）を反転して
 /// Music側の進捗に合わせる。進行度だけを購読し、
 /// RootView全体は再評価しない
+/// 共通ヘッダーミニを再生画面の展開に合わせて消す。
+/// 展開度だけを購読し、RootView全体は再評価しない
+private struct HeaderMiniExpansionFadeModifier: ViewModifier {
+    @ObservedObject private var nowPlaying: MusicNowPlayingState
+
+    init(nowPlaying: MusicNowPlayingState) {
+        _nowPlaying = ObservedObject(
+            wrappedValue: nowPlaying)
+    }
+
+    func body(content: Content) -> some View {
+        let t = min(max(
+            nowPlaying.nowPlayingProgress / 0.6, 0), 1)
+        content
+            .opacity(1 - t * t * (3 - 2 * t))
+            .animation(.spring(response: 0.55,
+                               dampingFraction: 0.92),
+                       value: nowPlaying.nowPlayingProgress)
+            .allowsHitTesting(
+                nowPlaying.nowPlayingProgress < 0.5)
+    }
+}
+
 private struct MiniTransitionFadeModifier: ViewModifier {
     @ObservedObject private var drag: PageDragProgressState
     @ObservedObject private var flags: PageTransitionFlagsState
@@ -1938,13 +1980,15 @@ private struct OfficialTabBarView: View {
                         x: officialTabDragging ? 1.03 : 1,
                         y: officialTabDragging ? 1.05 : 1)
                     .offset(x: pillCenterX - geo.size.width / 2)
+                    // 回転や復帰でバー幅が変わった時は
+                    // ピルを滑らせず、選択が変わった時だけ滑らせる
                     .animation(
                         officialTabDragging
                             ? Animation?.none
                             : Animation.spring(
                                 response: 0.35,
                                 dampingFraction: 0.85),
-                        value: pillCenterX)
+                        value: pillIndex)
                     .allowsHitTesting(false)
                 HStack(spacing: spacing) {
                     ForEach(Array(items.enumerated()),
@@ -2066,8 +2110,7 @@ private struct OfficialTabBarView: View {
 }
 
 /// Music⇔YTLite切替アニメーション。切替先の画面が
-/// フェード＋少し拡大／ロゴ位置からの
-/// 円形リビールのいずれかで現れる（設定で選択）。
+/// フェードで現れる（設定でなしも選択可）。
 /// タブ中身は.hiddenで即時差し替えのため、旧画面との
 /// クロスフェードではなく新画面の出現アニメーション
 private struct ModeSwitchModifier: ViewModifier {
@@ -2077,22 +2120,6 @@ private struct ModeSwitchModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         switch style {
-        case "circle":
-            content
-                .opacity(phase)
-                .mask {
-                    GeometryReader { geo in
-                        let diameter = max(phase, 0.001)
-                            * hypot(geo.size.width,
-                                    geo.size.height) * 2
-                        Circle()
-                            .frame(width: diameter,
-                                   height: diameter)
-                            .position(x: 56, y: 70)
-                    }
-                }
-                .animation(.easeOut(duration: 0.45),
-                           value: phase)
         case "none":
             content
         default:

@@ -86,12 +86,23 @@ struct HomeView: View {
                        alignment: .top)
                 .animation(.easeOut(duration: 0.25),
                            value: chromeHidden)
-                .background {
+                .background(alignment: .top) {
                     // 既存タブバーと同じすりガラス
                     // （Theme.swiftのYTFrostedBackground）。
-                    // Liquid Glass／公式風／既存で同じ質感
-                    YTFrostedBackground()
-                        .ignoresSafeArea(edges: [.top, .leading, .trailing])
+                    // Liquid Glass／公式風／既存で同じ質感。
+                    // 高さを明示してチップ行と一緒に畳む
+                    // （ignoresSafeAreaだと高さが即時に
+                    // 切り替わり一瞬で隠れる）。上へ100pt
+                    // 伸ばしてステータスバー側も覆う
+                    GeometryReader { geo in
+                        YTFrostedBackground()
+                            .frame(width: geo.size.width + 200,
+                                   height: (chromeHidden
+                                            ? 44 : 92) + 100)
+                            .offset(x: -100, y: -100)
+                            .animation(.easeOut(duration: 0.25),
+                                       value: chromeHidden)
+                    }
                 }
             }
             .background(YTColor.background)

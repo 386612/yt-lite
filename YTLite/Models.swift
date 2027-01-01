@@ -777,7 +777,7 @@ enum Settings {
     }
 
     /// Music⇔YTLite切替アニメーション
-    /// （"fade" / "slide" / "circle" / "none"、デフォルトfade）
+    /// （"fade" / "none"、デフォルトfade）
     static let modeSwitchAnimationKey = "ytlite.modeSwitchAnimation"
 
     /// Musicタブ背景に再生中アートワークのぼかしを使う
