@@ -285,6 +285,8 @@ final class MusicChromeState: ObservableObject {
     var settingsLoginScope: String?
     @Published var showQueue: Bool = false
     @Published var showWaveformSettings: Bool = false
+    /// 横画面・膜の全画面表示（左ロゴ・右膜）
+    @Published var membraneFullscreen: Bool = false
     @Published var saveTarget: VideoItem?
     @Published var toast: String?
     /// キャッシュ予約タスク（表示には使わないため購読対象外）
@@ -1225,6 +1227,10 @@ private struct MusicViewContent: View {
         get { state.chrome.showWaveformSettings }
         nonmutating set { state.chrome.showWaveformSettings = newValue }
     }
+    private var membraneFullscreen: Bool {
+        get { state.chrome.membraneFullscreen }
+        nonmutating set { state.chrome.membraneFullscreen = newValue }
+    }
     private var saveTarget: VideoItem? {
         get { state.chrome.saveTarget }
         nonmutating set { state.chrome.saveTarget = newValue }
@@ -1791,12 +1797,20 @@ private struct MusicViewContent: View {
                     .allowsHitTesting(nowPlayingProgress > 0.5)
                     .zIndex(2)
                 chromeWaveform(track)
+                if membraneFullscreen,
+                   verticalSizeClass == .compact,
+                   waveformStyle == .membrane,
+                   nowPlayingProgress > 0.5 {
+                    membraneFullscreenView(track)
+                        .zIndex(4)
+                        .transition(.opacity)
+                }
                 // アートワークオフ時・歌詞表示中・
                 // アニメーションオフ時は移動レイヤー自体を
                 // 出さない。ミニ画像は再生バーの枠に常時
                 // 残るため、遷移はプレーヤーのフェードだけ
                 // になる
-                if !hidesArtworkLayer {
+                if !hidesArtworkLayer, !membraneFullscreen {
                     artworkOverlay(track)
                         .transition(.opacity)
                         .zIndex(3)
@@ -1832,6 +1846,60 @@ private struct MusicViewContent: View {
         }
     }
 
+    /// 横画面・膜の全画面表示。左にアートワークと
+    /// 曲名、右に大きな膜。左下ボタンで戻る
+    private func membraneFullscreenView(
+        _ track: VideoItem) -> some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                // 全画面の時だけぼかしではなく
+                // アートワークをくっきり全面に敷く
+                CachedImage(
+                    url: artwork(track.thumbnailURL,
+                                 size: expandedArtworkSize),
+                    maxPixelSize: expandedArtworkSize)
+                    .scaledToFill()
+                    .frame(width: geo.size.width,
+                           height: geo.size.height)
+                    .clipped()
+                    .ignoresSafeArea()
+                Color.black.opacity(0.25)
+                    .ignoresSafeArea()
+                HStack(spacing: 0) {
+                    Text("YTL")
+                        .font(.system(size: 72, weight: .black,
+                                      design: .rounded))
+                        .italic()
+                        .tracking(2)
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45),
+                                radius: 12, y: 4)
+                    .frame(width: geo.size.width * 0.42)
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(maxWidth: .infinity,
+                       maxHeight: .infinity)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        membraneFullscreen = false
+                    }
+                } label: {
+                    Image(systemName:
+                        "arrow.down.right.and.arrow.up.left")
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.white.opacity(0.14))
+                        .clipShape(Circle())
+                }
+                .padding(.leading, 16)
+                .padding(.bottom, 12)
+                .accessibilityLabel(L("全画面を閉じる"))
+            }
+        }
+        .ignoresSafeArea()
+    }
+
     @ViewBuilder
     private func chromeWaveform(_ track: VideoItem)
         -> some View {
@@ -1851,19 +1919,21 @@ private struct MusicViewContent: View {
         if waveformStyle != .off, !showLyrics,
            !showMusicComments,
            fullArtworkFrame != .zero {
+            GeometryReader { geo in
             CircularWaveformView(
                 style: waveformStyle,
                 color: waveformColor(track),
                 // アートワークを消すと膜の中心の
                 // 粒子まで見える
-                showsArtwork: waveformArtworkOn,
+                showsArtwork: membraneFullscreen
+                    ? false : waveformArtworkOn,
                 artworkPosition: artworkPosition,
                 // 膜の円形消し込みは、比率枠では
                 // 枠に内接する円までに抑える
                 // （円全体を消すと横長枠の上下に
                 // 粒の無い円形の穴が残るため）
-                artworkScale: (!artworkPaused
-                    ? 1 : 0.94)
+                artworkScale: membraneFullscreen ? 0
+                    : (!artworkPaused ? 1 : 0.94)
                     * min(artworkAspect(track),
                           1 / artworkAspect(track)),
                 rainbow: waveformRainbowOn,
@@ -1893,8 +1963,16 @@ private struct MusicViewContent: View {
                        height: max(fullArtworkFrame.width,
                                    fullArtworkFrame.height)
                            * 1.42)
-                .position(x: fullArtworkFrame.midX,
-                          y: fullArtworkFrame.midY)
+                // 全画面では同じ膜が右側へスライドする
+                .position(
+                    x: membraneFullscreen
+                        ? geo.size.width * 0.71
+                        : fullArtworkFrame.midX,
+                    y: membraneFullscreen
+                        ? geo.size.height / 2
+                        : fullArtworkFrame.midY)
+                .animation(.easeInOut(duration: 0.45),
+                           value: membraneFullscreen)
                 // 膜は取り外し遷移だと描画停止と同時に
                 // 消えてしまうため、常駐させて透明度で
                 // フェードする
@@ -1924,8 +2002,10 @@ private struct MusicViewContent: View {
                 // ションオフ時の静止アートワークは
                 // 再生画面内（zIndex 2）にあるため、
                 // 最前面でも円内はシェーダーで消す
-                .zIndex(artworkPosition == .front
+                .zIndex(membraneFullscreen ? 5
+                        : artworkPosition == .front
                         ? 2.5 : 3.5)
+            }
         }
     }
 
@@ -2285,7 +2365,11 @@ private struct MusicViewContent: View {
                         color: YTColor.primaryText)
 
                 }
+                // 上の余白8ptも当たり判定にする（見た目は
+                // 変えず、下は従来通り）
+                .frame(height: 36, alignment: .bottom)
                 .contentShape(Rectangle())
+                .offset(y: -4)
             }
             .buttonStyle(.plain)
             Spacer()
@@ -6160,6 +6244,29 @@ private struct MusicViewContent: View {
         .scrollBounceBehavior(.basedOnSize)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottomLeading) {
+            // 横画面で膜の時だけ左下に全画面ボタン
+            if verticalSizeClass == .compact,
+               waveformStyle == .membrane,
+               !showLyrics, !showMusicComments,
+               !membraneFullscreen {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.45)) {
+                        membraneFullscreen = true
+                    }
+                } label: {
+                    Image(systemName:
+                        "arrow.up.left.and.arrow.down.right")
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.white.opacity(0.14))
+                        .clipShape(Circle())
+                }
+                .padding(.leading, 16)
+                .padding(.bottom, 12)
+                .accessibilityLabel(L("膜を全画面表示"))
+            }
+        }
         // 背景はchromeBody側の1枚が担う（256pxは
         // アートワーク本体とキャッシュを共有できる）
         // 曲が変わる／抽出が終わると背景色が滑らかに移る

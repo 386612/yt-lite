@@ -49,6 +49,10 @@ struct RootView: View {
     /// （Musicへ=+1、YTLiteへ=-1）
     @State private var modeSwitchPhase: CGFloat = 1
     @State private var modeSwitchGeneration = 0
+    /// 切替直前の画面スナップショット。旧画面を
+    /// フェードアウトさせてクロスフェードにする
+    @State private var modeSwitchSnapshot: UIImage?
+    @State private var modeSwitchSnapshotOpacity: Double = 0
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -548,13 +552,30 @@ struct RootView: View {
         // ウィジェットやショートカットから開いた時など）
         guard toMusic != musicMode else { return }
         if modeSwitchAnimation != "none" {
-            var transaction = Transaction()
-            transaction.animation = nil
-            withTransaction(transaction) {
-                modeSwitchPhase = 0
-            }
+            // 旧画面を撮って重ね、新画面の上で
+            // フェードアウトさせる（クロスフェード）。
+            // 新画面を透明から出す方式だと、背景が黒い
+            // 間だけ画面全体が黒く見える
+            modeSwitchSnapshot = Self.captureWindowSnapshot()
+            modeSwitchSnapshotOpacity = 1
+            modeSwitchPhase = 1
         }
         musicMode = toMusic
+    }
+
+    private static func captureWindowSnapshot() -> UIImage? {
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }),
+              let window = scene.windows.first(where: { $0.isKeyWindow })
+                ?? scene.windows.first
+        else { return nil }
+        let renderer = UIGraphicsImageRenderer(
+            bounds: window.bounds)
+        return renderer.image { _ in
+            window.drawHierarchy(in: window.bounds,
+                                 afterScreenUpdates: false)
+        }
     }
 
     private var musicModeBinding: Binding<Bool> {
@@ -903,6 +924,15 @@ struct RootView: View {
             // コンテンツはバーの後ろをスクロールし、末尾余白は
             // 各画面側で足す。Music表示中は同じバーのボタン
             // だけが切り替わる
+            .overlay {
+                if let modeSwitchSnapshot {
+                    Image(uiImage: modeSwitchSnapshot)
+                        .resizable()
+                        .ignoresSafeArea()
+                        .opacity(modeSwitchSnapshotOpacity)
+                        .allowsHitTesting(false)
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showCustomBar {
                     Group {
@@ -1232,24 +1262,23 @@ struct RootView: View {
                 modeSwitchPhase = 1
                 return
             }
-            // phase=0は切替前に設定済み。1フレーム
-            // 描画されてから戻す。
-            // すぐ戻すと0が描画されず、フェードが
-            // ほぼ見えなくなる
             modeSwitchGeneration += 1
             let generation = modeSwitchGeneration
+            // 新画面が1フレーム描画されてから旧画面の
+            // スナップショットをフェードアウトさせる
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.05) {
-                // 素早く往復した時、前の切替の戻しが
-                // 新しいフェードを途中で終わらせない
                 guard generation == modeSwitchGeneration
                 else { return }
-                // フェードだけをModeSwitchModifier側の
-                // .animation(value:)で効かせる。ここで
-                // withAnimationすると、回転後に初めて表示される
-                // 側の寸法修正までアニメーションされ、
-                // 画面全体が寄って戻る
-                modeSwitchPhase = 1
+                withAnimation(.easeOut(duration: 0.35)) {
+                    modeSwitchSnapshotOpacity = 0
+                }
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4) {
+                    guard generation == modeSwitchGeneration
+                    else { return }
+                    modeSwitchSnapshot = nil
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(

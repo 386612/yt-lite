@@ -24,9 +24,6 @@ struct HomeView: View {
     /// 保持だけして購読しない（スクロールで全体が
     /// 再評価されないように）
     @State private var headerState = CollapsingHeaderState()
-    /// 上限なしのプル量。チップ行の相殺用
-    /// （headerStateのプル量は80ptで止まるため）
-    @State private var rawPull: CGFloat = 0
 
     private let api = InnerTubeData()
     @State private var continuation: String?
@@ -168,9 +165,16 @@ struct HomeView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
         }
-        // ロゴ行と同じすりガラス。フィードと一緒に
-        // スクロールして置いていかれる
-        .background { YTFrostedBackground() }
+        // ロゴ行と同じすりガラス。左右セーフエリアまで
+        // 伸ばす（実測幅＋200pt）
+        .background {
+            GeometryReader { geo in
+                YTFrostedBackground()
+                    .frame(width: geo.size.width + 200,
+                           height: geo.size.height)
+                    .offset(x: -100)
+            }
+        }
     }
 
     /// カテゴリチップ（公式ホーム寄せ）。文字は大きめで、
@@ -225,14 +229,17 @@ struct HomeView: View {
             }
             Spacer()
         } else {
+            // 登録タブと同じ畳むヘッダー方式。チップ行は
+            // 一覧の上に重ね、スクロールで一緒に上がって
+            // 置いていかれ、プル時は固定されて境目に
+            // スピナーが出る
+            ZStack(alignment: .top) {
             ScrollViewReader { proxy in
             ScrollView {
-                // ロゴ行分の固定余白（隙間分12pt詰める）。チップ行は
-                // フィードと一緒にスクロールする
-                Color.clear.frame(height: 32).id("home-top")
-                chipsRow
-                    .offset(y: -rawPull)
-                .zIndex(1)
+                VStack(spacing: 0) {
+                // ロゴ行分（隙間分12pt詰める）＋チップ行分
+                CollapsingHeaderSpacer(state: headerState)
+                    .id("home-top")
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 320),
                                              spacing: 12, alignment: .top)],
                           spacing: 6) {
@@ -256,19 +263,11 @@ struct HomeView: View {
                     }
                 }
                 .padding(.bottom, 16 + tabBarBottomInset)
-            }
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.contentOffset.y
-                    + geometry.contentInsets.top
-            } action: { _, amount in
-                rawPull = min(0, amount)
+                }
             }
             .collapsingHeaderScroll(headerState) {
                 await load(forceReplace: true,
                            forceRefresh: true)
-            }
-            .overlay(alignment: .top) {
-                HomePullSpinner(state: headerState)
             }
             .onChange(of: scrollTopSignal) { _, _ in
                 // 別ページを開いた状態でタブを押したらまずルートへ
@@ -292,6 +291,11 @@ struct HomeView: View {
                         }
                     }
                 }
+            }
+            }
+            CollapsingHeader(state: headerState) {
+                chipsRow
+                    .padding(.top, 32)
             }
             }
         }
@@ -462,7 +466,11 @@ struct YTLogoSearchBar: View {
                         previousText: "Music",
                         color: YTColor.primaryText)
                 }
+                // 上の余白8ptも当たり判定にする（見た目は
+                // 変えず、下は従来通り）
+                .frame(height: 36, alignment: .bottom)
                 .contentShape(Rectangle())
+                .offset(y: -4)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(L("Musicへ切り替え"))
@@ -589,23 +597,6 @@ struct ErrorStateView: View {
                     .background(YTColor.primaryText)
                     .cornerRadius(20)
             }
-        }
-    }
-}
-
-
-/// チップ行の下に出るプル更新スピナー
-private struct HomePullSpinner: View {
-    @ObservedObject var state: CollapsingHeaderState
-    var body: some View {
-        if state.pullDistance > 14 || state.isRefreshing {
-            PullSpinner(progress: state.pullDistance / 64,
-                        isRefreshing: state.isRefreshing)
-                .opacity(state.isRefreshing
-                    ? 1
-                    : min(state.pullDistance / 64, 1))
-                .offset(y: 92 + max(state.pullDistance / 2, 16))
-                .allowsHitTesting(false)
         }
     }
 }
