@@ -1768,8 +1768,13 @@ private struct MusicViewContent: View {
                                 detailBackground(tabIndex: index)
                             }
                     }
+                    // 開く／閉じる時はフェード（スワイプ戻りは
+                    // 画面外まで滑ってから閉じるため不変）
+                    .transition(.opacity)
                 }
         }
+        .animation(.easeOut(duration: 0.25),
+                   value: state.nav.openedListGeneration)
     }
 
     private func tabChangeModifiers<Content: View>(
@@ -3712,15 +3717,28 @@ private struct MusicViewContent: View {
                 .accessibilityLabel(L("シャッフル再生"))
             }
             .padding(.horizontal, 14)
-            ForEach(quickPicks) { item in
-                trackRow(item, siblings: quickPicks)
+            // 横画面は2列にして高さを半分にする
+            if verticalSizeClass == .compact {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 0),
+                              GridItem(.flexible(), spacing: 0)],
+                    spacing: 6) {
+                    ForEach(quickPicks) { item in
+                        trackRow(item, siblings: quickPicks)
+                    }
+                }
+            } else {
+                ForEach(quickPicks) { item in
+                    trackRow(item, siblings: quickPicks)
+                }
             }
         }
     }
 
     /// クイックピックのスケルトン。本物と同じ高さ
-    /// （見出し34＋間隔6＋曲行66×6＋行間6×5）にし、
-    /// 差し替え時に下の棚が動かないようにする
+    /// （縦は見出し34＋間隔6＋曲行66×6＋行間6×5、
+    /// 横は2列で3行分）にし、差し替え時に下の棚が
+    /// 動かないようにする
     private var quickPicksSkeletonSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -3737,27 +3755,41 @@ private struct MusicViewContent: View {
                     .frame(width: 34, height: 34)
             }
             .padding(.horizontal, 14)
-            ForEach(0..<6, id: \.self) { _ in
-                HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(YTColor.musicOverlay(0.10))
-                        .frame(width: 52, height: 52)
-                    VStack(alignment: .leading,
-                           spacing: 6) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(YTColor.musicOverlay(0.10))
-                            .frame(width: 180, height: 14)
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(YTColor.musicOverlay(0.08))
-                            .frame(width: 110, height: 12)
+            if verticalSizeClass == .compact {
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 0),
+                              GridItem(.flexible(), spacing: 0)],
+                    spacing: 6) {
+                    ForEach(0..<6, id: \.self) { _ in
+                        quickPickSkeletonRow
                     }
-                    Spacer()
                 }
-                .padding(.leading, 14)
-                .padding(.vertical, 7)
+            } else {
+                ForEach(0..<6, id: \.self) { _ in
+                    quickPickSkeletonRow
+                }
             }
         }
         .accessibilityHidden(true)
+    }
+
+    private var quickPickSkeletonRow: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(YTColor.musicOverlay(0.10))
+                .frame(width: 52, height: 52)
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(YTColor.musicOverlay(0.10))
+                    .frame(width: 180, height: 14)
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(YTColor.musicOverlay(0.08))
+                    .frame(width: 110, height: 12)
+            }
+            Spacer()
+        }
+        .padding(.leading, 14)
+        .padding(.vertical, 7)
     }
 
     /// ホーム棚の先頭に出すオフライン／いいねした曲カード
