@@ -664,6 +664,7 @@ struct SubscriptionsView: View {
             VStack(spacing: 0) {
                 content
             }
+            .ytModeSwitchContentFade()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
                 YTLogoSearchBar(onLogoTap: onLogoTap,

@@ -1434,6 +1434,7 @@ private struct MusicViewContent: View {
         switch part {
         case .tab(let index):
             tabBody(index)
+                .ytModeSwitchContentFade()
         case .chrome:
             chromeBody
         }
@@ -2275,8 +2276,13 @@ private struct MusicViewContent: View {
             } label: {
                 HStack(spacing: 5) {
                     ModeLogoView(isMusic: true)
-                    ModeLogoTextView(text: "Music",
-                                     color: YTColor.primaryText)
+                    ModeLogoTextView(
+                        text: "Music",
+                        previousText: Settings.logoText(
+                            UserDefaults.standard.string(
+                                forKey: Settings.logoTextKey)
+                                ?? ""),
+                        color: YTColor.primaryText)
 
                 }
                 .contentShape(Rectangle())

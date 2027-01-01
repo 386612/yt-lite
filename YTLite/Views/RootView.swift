@@ -48,6 +48,7 @@ struct RootView: View {
     /// 切替アニメーションの進行度（0→1）と方向
     /// （Musicへ=+1、YTLiteへ=-1）
     @State private var modeSwitchPhase: CGFloat = 1
+    @State private var modeSwitchGeneration = 0
     /// マイページタブのアカウントアイコンURL（全デザイン共通。
     /// アカウント取得時に更新され、次回起動時も保持分を出す）
     @AppStorage(Settings.accountAvatarURLKey)
@@ -541,6 +542,11 @@ struct RootView: View {
     /// モード切替。フェード時は切替前にphaseを0にして、
     /// 切替先が一瞬見えてから消える点滅を防ぐ
     private func switchMusicMode(_ toMusic: Bool) {
+        // 既にそのモードなら何もしない。phaseを0にすると
+        // musicModeが変わらずonChangeが来ないため、
+        // 画面が透明なまま戻らなくなる（Music表示中に
+        // ウィジェットやショートカットから開いた時など）
+        guard toMusic != musicMode else { return }
         if modeSwitchAnimation != "none" {
             var transaction = Transaction()
             transaction.animation = nil
@@ -634,6 +640,7 @@ struct RootView: View {
                        ? max(0, customTabBarHeight
                              - tabBarLowering) : 0,
                    tabBarGap: shortsTabBarGap)
+            .ytModeSwitchContentFade()
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
         } else {
             Color.clear
@@ -671,6 +678,7 @@ struct RootView: View {
                    bottomInset: useCustomTabBar
                        ? max(0, customTabBarHeight
                              - tabBarLowering) : 0)
+            .ytModeSwitchContentFade()
             .modifier(YTHideSystemTabBar(hidden: showCustomBar))
         } else {
             Color.clear
@@ -1228,8 +1236,14 @@ struct RootView: View {
             // 描画されてから戻す。
             // すぐ戻すと0が描画されず、フェードが
             // ほぼ見えなくなる
+            modeSwitchGeneration += 1
+            let generation = modeSwitchGeneration
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + 0.05) {
+                // 素早く往復した時、前の切替の戻しが
+                // 新しいフェードを途中で終わらせない
+                guard generation == modeSwitchGeneration
+                else { return }
                 // フェードだけをModeSwitchModifier側の
                 // .animation(value:)で効かせる。ここで
                 // withAnimationすると、回転後に初めて表示される
@@ -2143,16 +2157,18 @@ private struct ModeSwitchModifier: ViewModifier {
         switch style {
         case "none":
             content
+                .environment(\.ytModeSwitchFadePhase, 1)
         default:
             // フェードのみ。拡大を付けると、回転後の初回
             // 切り替えで旧画面寸法の中心を基準に拡大され、
             // 画面全体が右上へ寄って戻る動きになる
+            // ヘッダー行・タブバー・ヘッダーミニは
+            // フェードさせず、中身だけが環境値で
+            // フェードする
             content
-                .opacity(phase)
                 .background(isMusic ? Color.black
                             : YTColor.background)
-                .animation(.easeOut(duration: 0.35),
-                           value: phase)
+                .environment(\.ytModeSwitchFadePhase, phase)
         }
     }
 }
@@ -2195,45 +2211,52 @@ struct ModeLogoView: View {
                 return
             }
             phase = 0
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.easeInOut(duration: 0.35)) {
                 phase = 1
             }
         }
     }
 }
 
-/// 左上ロゴの文字（両モードで書体・位置を揃える）
+/// 左上ロゴの文字（両モードで書体・位置を揃える）。
+/// 切替時は前の文字とクロスフェードする
 struct ModeLogoTextView: View {
     var text: String
+    var previousText: String
     var color: Color
-    @State private var opacity: Double = 1
+    @State private var phase: Double = 1
 
-    private func fadeInIfJustSwitched() {
+    private func crossfadeIfJustSwitched() {
         guard ModeSwitchTracker.justSwitched else {
-            opacity = 1
+            phase = 1
             return
         }
         var transaction = Transaction()
         transaction.animation = nil
-        withTransaction(transaction) { opacity = 0 }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            opacity = 1
+        withTransaction(transaction) { phase = 0 }
+        withAnimation(.easeInOut(duration: 0.35)) {
+            phase = 1
         }
     }
 
-    var body: some View {
-        Text(verbatim: text)
+    private func label(_ value: String) -> some View {
+        Text(verbatim: value)
             .font(.system(size: 22, weight: .bold))
             .tracking(-0.5)
             .foregroundColor(color)
             .lineLimit(1)
-            .opacity(opacity)
-            // 切替アニメーションがオフでも、ロゴ文字だけは
-            // フェードで切り替える
-            .onAppear { fadeInIfJustSwitched() }
-            .onChange(of: text) { _, _ in
-                fadeInIfJustSwitched()
-            }
+    }
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            label(text).opacity(0)
+            label(previousText).opacity(1 - phase)
+            label(text).opacity(phase)
+        }
+        .onAppear { crossfadeIfJustSwitched() }
+        .onChange(of: text) { _, _ in
+            crossfadeIfJustSwitched()
+        }
     }
 }
 

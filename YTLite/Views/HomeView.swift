@@ -62,6 +62,7 @@ struct HomeView: View {
             VStack(spacing: 0) {
                 content
             }
+            .ytModeSwitchContentFade()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // safeAreaInsetだとチップ行を畳む時に
             // フィードの上端余白も変わってガクッと跳ねるため、
@@ -436,6 +437,7 @@ struct YTLogoSearchBar: View {
                     ModeLogoView(isMusic: false)
                     ModeLogoTextView(
                         text: Settings.logoText(logoText),
+                        previousText: "Music",
                         color: YTColor.primaryText)
                 }
                 .contentShape(Rectangle())

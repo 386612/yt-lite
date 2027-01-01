@@ -1078,3 +1078,32 @@ struct SubscribeButton: View {
         .disabled(isBusy)
     }
 }
+
+
+/// モード切替フェードの進行度（0→1）。ヘッダー行は
+/// フェードさせず、中身だけに適用するため環境で渡す
+private struct YTModeSwitchFadePhaseKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 1
+}
+
+extension EnvironmentValues {
+    var ytModeSwitchFadePhase: CGFloat {
+        get { self[YTModeSwitchFadePhaseKey.self] }
+        set { self[YTModeSwitchFadePhaseKey.self] = newValue }
+    }
+}
+
+private struct YTModeSwitchContentFade: ViewModifier {
+    @Environment(\.ytModeSwitchFadePhase) private var phase
+    func body(content: Content) -> some View {
+        content
+            .opacity(phase)
+            .animation(.easeOut(duration: 0.35), value: phase)
+    }
+}
+
+extension View {
+    func ytModeSwitchContentFade() -> some View {
+        modifier(YTModeSwitchContentFade())
+    }
+}
