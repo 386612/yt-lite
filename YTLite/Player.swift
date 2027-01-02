@@ -2815,7 +2815,9 @@ final class PlayerController: ObservableObject {
         selectedAudioTrackID = option.id
         item.select(mediaOption, in: group)
         if wasPlaying {
-            player.play()
+            // play()はrateを1.0へ戻すため、選択中の速度
+            // （長押し2倍速中はその速度）で再開する
+            player.playImmediately(atRate: effectiveRate)
         }
     }
 

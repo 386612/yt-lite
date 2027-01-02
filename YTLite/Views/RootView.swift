@@ -994,6 +994,10 @@ struct RootView: View {
                let video = session.currentVideo {
                 LandscapeMusicHeaderMini(
                     session: session, video: video,
+                    musicMode: musicMode,
+                    waveform: musicState.waveform,
+                    lyricsState: musicState.lyricsState,
+                    commentsState: musicState.commentsState,
                     onTap: {
                         musicOpened = true
                         switchMusicMode(true)
@@ -2344,28 +2348,65 @@ struct ModeLogoTextView: View {
 private struct LandscapeMusicHeaderMini: View {
     @ObservedObject var session: PlaybackSession
     @ObservedObject private var controller: PlayerController
+    @ObservedObject private var waveform: MusicWaveformState
+    @ObservedObject private var lyricsState: MusicLyricsState
+    @ObservedObject private var commentsState:
+        MusicCommentsState
+    @AppStorage(Settings.musicArtworkAnimationKey)
+    private var musicArtworkAnimation = true
     let video: VideoItem
+    let musicMode: Bool
     let onTap: () -> Void
 
     init(session: PlaybackSession, video: VideoItem,
+         musicMode: Bool,
+         waveform: MusicWaveformState,
+         lyricsState: MusicLyricsState,
+         commentsState: MusicCommentsState,
          onTap: @escaping () -> Void) {
         self.session = session
         _controller = ObservedObject(
             wrappedValue: session.player)
+        _waveform = ObservedObject(wrappedValue: waveform)
+        _lyricsState = ObservedObject(
+            wrappedValue: lyricsState)
+        _commentsState = ObservedObject(
+            wrappedValue: commentsState)
         self.video = video
+        self.musicMode = musicMode
         self.onTap = onTap
+    }
+
+    /// 左枠に静止画像を出すか。タブバーミニと同じ条件で、
+    /// 移動レイヤーが出ている間は透明枠だけにして
+    /// 遷移中に二重表示しない。YTLite側では移動レイヤーが
+    /// Music側にあって見えないため静止画像を残す
+    private var showsStaticArtwork: Bool {
+        !musicMode
+            || !musicArtworkAnimation
+            || lyricsState.showLyrics
+            || commentsState.showComments
+            || (waveform.waveformStyle != .off
+                && !waveform.waveformArtworkOn)
     }
 
     var body: some View {
         HStack(spacing: 10) {
-            CachedImage(
-                url: session.currentThumbnailURL
-                    ?? video.thumbnailURL,
-                maxPixelSize: 256, fadesIn: false)
+            Color.clear
                 .frame(width: 32, height: 32)
-                .clipped()
-                .clipShape(RoundedRectangle(
-                    cornerRadius: 5, style: .circular))
+                .overlay {
+                    if showsStaticArtwork {
+                        CachedImage(
+                            url: session.currentThumbnailURL
+                                ?? video.thumbnailURL,
+                            maxPixelSize: 256, fadesIn: false)
+                            .frame(width: 32, height: 32)
+                            .clipped()
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 5,
+                                style: .circular))
+                    }
+                }
             VStack(alignment: .leading, spacing: 2) {
                 Text(video.title)
                     .font(.footnote.bold())

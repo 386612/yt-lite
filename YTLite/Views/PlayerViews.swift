@@ -948,8 +948,12 @@ final class PlaybackSession: NSObject, ObservableObject,
         miniLayerWarmed = false
         cancelExpandDeferral()
         let expandGenerationAtOpen = expandGeneration
-        if fromMini, !wasPresented,
-           !Settings.miniTransitionAnimationEnabled {
+        // OFF時はミニタップ以外（サムネイルタップ、最小化
+        // フェード中のミニタップ）でも拡大アニメーションに
+        // ならないよう、動画ページが閉じている開き方と
+        // ミニ起点の開き直しは全てフェードにする
+        if !Settings.miniTransitionAnimationEnabled,
+           !wasPresented || fromMini {
             // 遷移アニメーションOFF：位置・大きさは補間せず、
             // Musicプレーヤーの進捗と同じく進行度で
             // 不透明度だけを変えるフェードで拡大する
@@ -3298,6 +3302,15 @@ struct PlayerView: View {
     /// 横優勢と判定して無視中のタッチか（斜めスクロールで
     /// 途中で縦成分が勝っても閉じ追従を始めない）
     @State private var upNextDragIgnored = false
+    /// カード列がこのタッチで横スクロールしたか。
+    /// 横スクロール中に縦へ切り替えても欄を動かさない
+    /// ための方向ロック（ドラッグ判定だけでは、横
+    /// スクロール中は判定が届かず縦に切り替えた時点で
+    /// 初めて縦優勢と判定されてしまうことがある）
+    @State private var upNextListScrolledHorizontally = false
+    @State private var upNextListOffsetX: CGFloat = 0
+    @State private var upNextListTouchStartOffsetX:
+        CGFloat? = nil
     @GestureState private var upNextTouchActive = false
     /// 横全画面プルの方向固定（公式方式）：一度のタッチで
     /// 画面回転（下プル解除）かその他の動画表示（上プル）の
@@ -3839,6 +3852,24 @@ struct PlayerView: View {
                             }
                             .onChanged { value in
                                 let down = value.translation.height
+                                // カード列を横スクロールした
+                                // タッチでは縦に切り替えても
+                                // 欄を動かさない
+                                if upNextListScrolledHorizontally {
+                                    if upNextDragActive {
+                                        upNextDragActive = false
+                                        resetFullscreenDragLock()
+                                        withAnimation(.spring(
+                                            response: 0.38,
+                                            dampingFraction: 0.86)) {
+                                            fullscreenTransition
+                                                .upNextReveal =
+                                                upNextPanelHeight
+                                        }
+                                    }
+                                    upNextDragIgnored = true
+                                    return
+                                }
                                 if !upNextDragActive {
                                     guard !upNextDragIgnored else {
                                         return
@@ -4781,6 +4812,34 @@ struct PlayerView: View {
                 // ScrollViewが縦に伸びると下詰めが効かない
                 // ため、カードの高さ分に固定する
                 .frame(height: cardWidth * 9.0 / 16.0 + 86)
+                // 横スクロールしたタッチでは、途中で縦に
+                // 切り替えても欄の閉じ追従を始めない
+                .onScrollGeometryChange(for: CGFloat.self) {
+                    $0.contentOffset.x
+                } action: { _, offsetX in
+                    upNextListOffsetX = offsetX
+                    if let start =
+                        upNextListTouchStartOffsetX,
+                       abs(offsetX - start) > 4 {
+                        upNextListScrolledHorizontally = true
+                    }
+                }
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .tracking:
+                        // 減速中に触れて止めた場合は
+                        // 横スクロール扱いを続ける
+                        if !upNextListScrolledHorizontally {
+                            upNextListTouchStartOffsetX =
+                                upNextListOffsetX
+                        }
+                    case .idle:
+                        upNextListScrolledHorizontally = false
+                        upNextListTouchStartOffsetX = nil
+                    default:
+                        break
+                    }
+                }
             }
         }
         // 下詰めにして上を空ける（映像が見える）
