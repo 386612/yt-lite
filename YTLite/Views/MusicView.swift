@@ -101,6 +101,8 @@ final class MusicSearchState: ObservableObject {
     @Published var suggestionsActive: Bool = false
     /// 候補取得タスク（表示には使わないため購読対象外）
     var suggestionTask: Task<Void, Never>?
+    /// 検索タスク。新しい検索で前の通信を止める
+    var searchTask: Task<Void, Never>?
     @Published var musicSearchHistory: [String] = []
     @Published var searchFocusRequest: Int = 0
     @Published var searchFocusToggleRequest: Int = 0
@@ -114,6 +116,8 @@ final class MusicSearchState: ObservableObject {
         searchGeneration += 1
         suggestionTask?.cancel()
         suggestionTask = nil
+        searchTask?.cancel()
+        searchTask = nil
         query = ""
         searchResults = []
         isSearching = false
@@ -4581,7 +4585,7 @@ private struct MusicViewContent: View {
                             in: .whitespaces).isEmpty,
                            !searchResults.isEmpty
                             || searchError != nil {
-                            Task { await runSearch() }
+                            startSearch(debounceMs: 300)
                         }
                     } label: {
                         Text(verbatim: L(filterLabel(filter)))
@@ -4629,7 +4633,7 @@ private struct MusicViewContent: View {
                     .submitLabel(.search)
                     .focused($searchFocused)
                     .autocorrectionDisabled()
-                    .onSubmit { Task { await runSearch() } }
+                    .onSubmit { startSearch() }
                     .onChange(of: query) { _, newValue in
                         // 履歴／候補タップ等のプログラム的な代入では
                         // 候補を出さない（フォーカス中＝入力中だけ）
@@ -4710,7 +4714,7 @@ private struct MusicViewContent: View {
                             ForEach(musicSearchHistory, id: \.self) { term in
                                 Button {
                                     query = term
-                                    Task { await runSearch() }
+                                    startSearch()
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: "clock.arrow.circlepath")
@@ -10408,7 +10412,7 @@ private struct MusicViewContent: View {
         .contentShape(Rectangle())
         .onTapGesture {
             query = term
-            Task { await runSearch() }
+            startSearch()
         }
     }
 
@@ -10439,6 +10443,21 @@ private struct MusicViewContent: View {
                 searchSuggestions = fetched.terms
                 suggestionItems = fetched.items
             }
+        }
+    }
+
+    /// 検索開始。前の検索通信は止めてから始める。
+    /// チップ連打切り替えはdebounceで最後の1回だけ送る
+    private func startSearch(debounceMs: Int = 0) {
+        state.search.searchTask?.cancel()
+        state.search.searchTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(debounceMs)
+                        * 1_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            await runSearch()
         }
     }
 

@@ -145,7 +145,8 @@ struct RootView: View {
                 || headerMiniEligibleByTab[selectedTab] == true)
             && session.isMusicTrack
             && session.showsMiniPlayer
-            && !keyboardVisible
+            // Music側はキーボード表示中も出す
+            && (!keyboardVisible || musicMode)
             && !session.miniClosing
     }
 
@@ -945,11 +946,8 @@ struct RootView: View {
                         // 再生画面の展開中は自前タブバーも消す
                         // （再生画面の背景の上にバーだけ
                         // 残らないように）
-                        // キーボード表示中はバーだけ隠し、
-                        // insetの高さは保つ。insetごと消すと
-                        // タブ中身の高さがバー分跳ねる
-                        .opacity(keyboardVisible ? 0 : 1)
-                        .allowsHitTesting(!keyboardVisible)
+                        // キーボード表示中もタブバーは見せ、
+                        // ミニと一緒にキーボード上へ上がる
                         .modifier(MusicPlayerExpansionFadeModifier(
                             nowPlaying: musicState.nowPlaying,
                             enabled: musicMode
@@ -1008,7 +1006,12 @@ struct RootView: View {
                            maxHeight: .infinity,
                            alignment: .top)
                     .padding(.horizontal, 8)
-                    .offset(y: 2)
+                    // キーボード表示中はヘッダーが約6pt
+                    // 上がるため、Music側ではミニも追従する
+                    .offset(y: keyboardVisible && musicMode
+                            ? -4 : 2)
+                    .animation(.easeInOut(duration: 0.25),
+                               value: keyboardVisible)
                     .modifier(HeaderMiniExpansionFadeModifier(
                         nowPlaying: musicState.nowPlaying))
                     .transition(.opacity)

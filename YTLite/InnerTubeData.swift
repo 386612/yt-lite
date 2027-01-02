@@ -2630,6 +2630,49 @@ enum ITParse {
         return (result, continuation ?? fallback)
     }
 
+    /// プレイリスト詳細の中身だけ。応答全体を走査すると
+    /// サーバーが一緒に返す候補／おすすめ欄まで混ざるため、
+    /// playlistVideoRenderer だけを拾い、続きトークンも
+    /// プレイリスト一覧（playlistVideoListRenderer）の
+    /// 中からだけ取る。中身形式が違う応答（1件も取れない）
+    /// では従来の全体走査へ落とす
+    static func playlistVideos(in json: JDict)
+        -> (videos: [VideoItem], continuation: String?) {
+        var result: [VideoItem] = []
+        var seen = Set<String>()
+        var continuation: String?
+        var fallback: String?
+        func walk(_ node: Any?, inList: Bool) {
+            if let d = dict(node) {
+                let inList = inList
+                    || d["playlistVideoListRenderer"] != nil
+                if inList {
+                    captureContinuation(
+                        d, continuation: &continuation,
+                        fallback: &fallback)
+                }
+                if let renderer = dict(
+                    d["playlistVideoRenderer"]),
+                   let video = parseVideoRenderer(renderer),
+                   !seen.contains(video.id) {
+                    seen.insert(video.id)
+                    result.append(video)
+                    return
+                }
+                for value in d.values {
+                    walk(value, inList: inList)
+                }
+            } else if let a = node as? [Any] {
+                for value in a { walk(value, inList: inList) }
+            }
+        }
+        walk(json, inList: false)
+        if result.isEmpty {
+            return feedVideos(in: json)
+        }
+        return (result, continuation ?? fallback)
+    }
+
     /// continuation トークンの拾い方（feedContinuation と同じ優先順位:
     /// 標準形式の最後のもの、無ければ変形形式の最初のもの）
     private static func captureContinuation(_ d: JDict,
@@ -4935,7 +4978,7 @@ extension InnerTubeData {
                     forceRefresh: forceRefresh,
                     diagName: diagName,
                     cacheScope: "playlist:\(bareID)")
-                let parsed = ITParse.feedVideos(in: json)
+                let parsed = ITParse.playlistVideos(in: json)
                 if !parsed.videos.isEmpty {
                     Self.recordEmptyFallback(
                         "playlistRoute:\(bareID)",
@@ -4959,7 +5002,7 @@ extension InnerTubeData {
                     forceRefresh: forceRefresh,
                     diagName: diagName,
                     cacheScope: "playlist:\(bareID)")
-                let parsed = ITParse.feedVideos(in: json)
+                let parsed = ITParse.playlistVideos(in: json)
                 if !skipGuest {
                     Self.recordEmptyFallback(
                         "playlistRoute:\(bareID)",
@@ -4986,7 +5029,7 @@ extension InnerTubeData {
             forceRefresh: forceRefresh,
             diagName: diagName,
             cacheScope: "playlist:\(bareID)")
-        let parsed = ITParse.feedVideos(in: json)
+        let parsed = ITParse.playlistVideos(in: json)
         if parsed.videos.isEmpty {
             Self.recordDataZero(
                 label: "playlist:\(kind)", json: json,
