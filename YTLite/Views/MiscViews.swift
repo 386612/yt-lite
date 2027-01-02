@@ -4154,8 +4154,6 @@ struct SettingsSheetView: View {
     // アプリアイコン（実状態はシステム側が持つ）
     @State private var appIcon: String = {
         switch UIApplication.shared.alternateIconName {
-        case "AppIconStream": return "stream"
-        case "AppIconOrigami": return "origami"
         case "AppIconPulse": return "pulse"
         default: return "default"
         }
@@ -5962,16 +5960,12 @@ struct SettingsSheetView: View {
                 }
                 Picker(LK("アプリアイコン"), selection: $appIcon) {
                     Text(verbatim: L("デフォルト")).tag("default")
-                    Text(verbatim: L("ストリーム")).tag("stream")
-                    Text(verbatim: L("折り紙")).tag("origami")
                     Text(verbatim: L("パルス")).tag("pulse")
                 }
                 .disabled(!UIApplication.shared.supportsAlternateIcons)
                 .onChange(of: appIcon) { oldValue, value in
                     let name: String?
                     switch value {
-                    case "stream": name = "AppIconStream"
-                    case "origami": name = "AppIconOrigami"
                     case "pulse": name = "AppIconPulse"
                     default: name = nil
                     }
