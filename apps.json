@@ -9,7 +9,7 @@
       "developerName": "386612",
       "subtitle": "軽量なYouTube / YouTube Musicクライアント",
       "localizedDescription": "軽量な iOS 向け YouTube / YouTube Music クライアント（非公式・無料・非商用）。SwiftUI 製、サードパーティ依存なし。\n\n非公式アプリです。YouTube / Google とは無関係で、承認・提携も受けていません。データ取得・再生には非公式の InnerTube を使用しているため、仕様変更により予告なく動作しなくなる場合があります。利用は自己責任です。",
-      "iconURL": "https://raw.githubusercontent.com/386612/yt-lite/main/YTLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+      "iconURL": "https://raw.githubusercontent.com/386612/yt-lite/main/icon.png",
       "tintColor": "#FD0132",
       "category": "entertainment",
       "beta": true,

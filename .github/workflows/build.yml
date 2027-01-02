@@ -218,7 +218,7 @@ jobs:
                       "bundleIdentifier": "com.386612.ytlite",
                       "developerName": "386612",
                       "subtitle": "軽量なYouTube / YouTube Musicクライアント",
-                      "iconURL": f"https://raw.githubusercontent.com/{repo}/main/YTLite/Assets.xcassets/AppIcon.appiconset/icon-1024.png",
+                      "iconURL": f"https://raw.githubusercontent.com/{repo}/main/icon.png",
                       "tintColor": "#FD0132",
                       "category": "entertainment",
                       "beta": True,
