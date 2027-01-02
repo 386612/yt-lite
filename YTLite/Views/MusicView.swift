@@ -92,6 +92,7 @@ final class MusicShelfExpansionState: ObservableObject {
 /// 探すタブの検索
 final class MusicSearchState: ObservableObject {
     @Published var query: String = ""
+    @Published var searchFilter: MusicAPI.SearchFilter = .all
     @Published var searchResults: [MusicItem] = []
     @Published var isSearching: Bool = false
     @Published var searchError: String?
@@ -1015,6 +1016,10 @@ private struct MusicViewContent: View {
     private var query: String {
         get { state.search.query }
         nonmutating set { state.search.query = newValue }
+    }
+    private var searchFilter: MusicAPI.SearchFilter {
+        get { state.search.searchFilter }
+        nonmutating set { state.search.searchFilter = newValue }
     }
     private var searchResults: [MusicItem] {
         get { state.search.searchResults }
@@ -4561,6 +4566,59 @@ private struct MusicViewContent: View {
             .frame(maxWidth: .infinity)
     }
 
+    /// 検索カテゴリのチップ（すべて／曲／動画／
+    /// アルバム／アーティスト／プレイリスト）
+    private var searchFilterChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(MusicAPI.SearchFilter.allCases,
+                        id: \.self) { filter in
+                    Button {
+                        guard searchFilter != filter
+                        else { return }
+                        searchFilter = filter
+                        if !query.trimmingCharacters(
+                            in: .whitespaces).isEmpty,
+                           !searchResults.isEmpty
+                            || searchError != nil {
+                            Task { await runSearch() }
+                        }
+                    } label: {
+                        Text(verbatim: L(filterLabel(filter)))
+                            .font(.subheadline)
+                            .foregroundColor(
+                                searchFilter == filter
+                                    ? .black
+                                    : YTColor.primaryText)
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(
+                                searchFilter == filter
+                                    ? Color.white
+                                    : YTColor.musicSurface(
+                                        darkWhite: 0.15))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .padding(.bottom, 10)
+    }
+
+    private func filterLabel(
+        _ filter: MusicAPI.SearchFilter) -> String {
+        switch filter {
+        case .all: return "すべて"
+        case .songs: return "曲"
+        case .videos: return "動画"
+        case .albums: return "アルバム"
+        case .artists: return "アーティスト"
+        case .playlists: return "プレイリスト"
+        }
+    }
+
     private var searchView: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -4597,6 +4655,8 @@ private struct MusicViewContent: View {
             .cornerRadius(10)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+
+            searchFilterChips
 
             if isSearching {
                 Spacer()
@@ -5822,6 +5882,22 @@ private struct MusicViewContent: View {
                                   systemImage: "text.append")
                         }
                     }
+                    // 自分のプレイリスト以外は、リンク追加
+                    // なしでその場でコピーできる
+                    if removablePlaylistID == nil,
+                       Settings.isLoggedIn,
+                       let browseID = list.browseID,
+                       browseID.hasPrefix("VL"),
+                       !tracks.isEmpty {
+                        Button {
+                            copyCurrentPlaylist(
+                                title: list.title,
+                                tracks: tracks)
+                        } label: {
+                            Label(L("自分のものにコピー"),
+                                  systemImage: "doc.on.doc")
+                        }
+                    }
                     if let removablePlaylistID {
                         Divider()
                         Button(L("説明文を編集")) {
@@ -6443,6 +6519,24 @@ private struct MusicViewContent: View {
             }
             showToast(ok ? L("公開範囲を変更しました")
                          : L("公開範囲を変更できませんでした。"))
+        }
+    }
+
+    private func copyCurrentPlaylist(
+        title: String, tracks: [MusicItem]) {
+        let videoIDs = tracks.compactMap(\.videoID)
+        guard !videoIDs.isEmpty else { return }
+        showToast(L("コピーしています"))
+        Task { @MainActor in
+            let result = await dataAPI.copyPlaylist(
+                title: title, videoIDs: videoIDs)
+            if let result {
+                showToast(Lf("コピーしました（%@/%@件）",
+                             "\(result.added)",
+                             "\(result.total)"))
+            } else {
+                showToast(L("コピーできませんでした"))
+            }
         }
     }
 
@@ -10366,7 +10460,8 @@ private struct MusicViewContent: View {
                                   forKey: Self.searchHistoryKey)
         searchFocused = false
         do {
-            let results = try await api.search(text)
+            let results = try await api.search(
+                text, filter: searchFilter)
             // 取得中にリセット／再検索されていたら捨てる
             guard generation == state.search.searchGeneration else { return }
             searchResults = results
@@ -11112,8 +11207,11 @@ private struct AirPlayRouteView: View {
                         // 縦横ともアイコンの下に出す
                         .frame(width: 96)
                         .offset(y: 34)
+                        .transition(.opacity)
                 }
             }
+            .animation(.easeInOut(duration: 0.25),
+                       value: routeName)
         .contentShape(Rectangle())
         .onAppear { updateRoute() }
         .onReceive(NotificationCenter.default.publisher(

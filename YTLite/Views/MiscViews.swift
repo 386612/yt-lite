@@ -4849,6 +4849,24 @@ struct SettingsSheetView: View {
                         .trimmingCharacters(
                             in: .whitespacesAndNewlines)
                         .isEmpty)
+                // 追加せず、URLから直接自分のものにコピー
+                Button {
+                    copyLinkedPlaylistFromInput()
+                } label: {
+                    HStack {
+                        Text(verbatim:
+                            L("自分のものにコピー"))
+                        if linkedPlaylistCopyingID == "input" {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(linkedPlaylistCopyingID != nil
+                    || !Settings.isLoggedIn
+                    || linkedPlaylistInput
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty)
                 if let linkedPlaylistError {
                     Text(linkedPlaylistError)
                         .font(.caption)
@@ -4981,6 +4999,36 @@ struct SettingsSheetView: View {
                 linkedPlaylistInput = ""
             }
             onChange()
+        }
+    }
+
+    private func copyLinkedPlaylistFromInput() {
+        guard linkedPlaylistCopyingID == nil else { return }
+        guard let id = LinkedPlaylists.playlistID(
+            from: linkedPlaylistInput) else {
+            linkedPlaylistError =
+                L("リンクからプレイリストIDを読み取れませんでした。")
+            return
+        }
+        linkedPlaylistCopyingID = "input"
+        linkedPlaylistError = nil
+        linkedPlaylistMessage = nil
+        Task { @MainActor in
+            let api = InnerTubeData()
+            let title = await api.playlistMetadata(
+                id: id)?.title ?? L("プレイリスト")
+            let result = await api.copyPlaylist(
+                id: id, title: title)
+            linkedPlaylistCopyingID = nil
+            if let result {
+                linkedPlaylistMessage = Lf(
+                    "コピーしました（%@/%@件）",
+                    "\(result.added)", "\(result.total)")
+                onChange()
+            } else {
+                linkedPlaylistError =
+                    L("コピーできませんでした。ログイン状態と中身を確認してください。")
+            }
         }
     }
 

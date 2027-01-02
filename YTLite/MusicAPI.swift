@@ -73,12 +73,43 @@ struct MusicAPI {
         return shelves
     }
 
-    func search(_ query: String) async throws -> [MusicItem] {
-        let json = try await post("search", body: ["query": query])
+    /// 検索カテゴリ。paramsは公式YouTube Musicの
+    /// フィルタチップと同じ値
+    enum SearchFilter: String, CaseIterable {
+        case all, songs, videos, albums, artists, playlists
+        var params: String? {
+            switch self {
+            case .all: return nil
+            case .songs:
+                return "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+            case .videos:
+                return "EgWKAQIQAWoMEA4QChADEAQQCRAF"
+            case .albums:
+                return "EgWKAQIYAWoMEA4QChADEAQQCRAF"
+            case .artists:
+                return "EgWKAQIgAWoMEA4QChADEAQQCRAF"
+            case .playlists:
+                return "EgWKAQIoAWoMEA4QChADEAQQCRAF"
+            }
+        }
+    }
+
+    func search(_ query: String,
+                filter: SearchFilter = .all)
+        async throws -> [MusicItem] {
+        var body: [String: Any] = ["query": query]
+        if let params = filter.params {
+            body["params"] = params
+        }
+        let json = try await post("search", body: body)
         var items: [MusicItem] = []
         var seen = Set<String>()
         Self.walk(json) { dict in
-            if let item = Self.listItem(dict), !seen.contains(item.id) {
+            // 検索では動画項目も拾う（playlistItemData側の
+            // videoId）。プレイリスト詳細等では従来通り除外
+            if let item = Self.listItem(
+                dict, includeVideoItems: true),
+               !seen.contains(item.id) {
                 seen.insert(item.id)
                 items.append(item)
             }
@@ -834,7 +865,33 @@ struct MusicAPI {
             + " items=\(followed.items.count)"
             + " exhausted=\(followed.exhausted)"
             + " liked=false auth=false"
-        return followed.items
+        if !followed.items.isEmpty
+            || !CookieAuth.isLoggedIn {
+            return followed.items
+        }
+        // 非公開・共同作業者・別垢の限定公開等は
+        // ゲスト取得で空になるため、Cookie付きで
+        // 取り直す
+        guard let cookieJSON = try? await post(
+            "browse", body: ["browseId": browseID],
+            cached: true, forceRefresh: forceRefresh,
+            cookie: true) else { return followed.items }
+        let cookieFollowed = await followTrackContinuation(
+            firstJSON: cookieJSON,
+            extractPage: { Self.trackPage(in: $0) }
+        ) { token in
+            try? await self.post(
+                "browse", body: ["continuation": token],
+                cached: true, forceRefresh: forceRefresh,
+                cookie: true)
+        }
+        if Task.isCancelled { return [] }
+        Settings.musicTracksDebug =
+            "route=WEB_REMIX+Cookie"
+            + " pages=\(cookieFollowed.pages)"
+            + " items=\(cookieFollowed.items.count)"
+            + " exhausted=\(cookieFollowed.exhausted)"
+        return cookieFollowed.items
     }
 
     /// デバイスコードログイン時の「いいねした曲」取得。
@@ -1810,6 +1867,7 @@ struct MusicAPI {
             withJSONObject: body, options: [.sortedKeys]))
             ?? Data()
         let key = "music|WEB_REMIX|\(endpoint)"
+            + (cookie ? "|cookie" : "")
             + "|gen=\(Self.currentDetailCacheGeneration)|"
             + (String(data: bodyData, encoding: .utf8)
                 ?? bodyData.base64EncodedString())
@@ -1819,7 +1877,8 @@ struct MusicAPI {
                 Task<[String: Any], Error> {
                     do {
                         let json = try await performPost(
-                            endpoint, body: body)
+                            endpoint, body: body,
+                            cookie: cookie)
                         // HTTP 200でもerror形状の応答は
                         // キャッシュしない（次回取り直す）
                         guard json["error"] == nil else {
@@ -1961,7 +2020,9 @@ struct MusicAPI {
 
     /// navigationEndpointからvideoId／browseIdを取り出す
     private static func endpointIDs(
-        in renderer: [String: Any]) -> (videoID: String?, browseID: String?) {
+        in renderer: [String: Any],
+        includeVideoItems: Bool = false)
+        -> (videoID: String?, browseID: String?) {
         var videoID: String?
         var browseID: String?
         if let endpoint = renderer["navigationEndpoint"] as? [String: Any] {
@@ -1984,9 +2045,13 @@ struct MusicAPI {
         // 通常動画（曲でない長編等）の項目は
         // navigationEndpoint が無く、videoId は
         // playlistItemData 側にだけ入る（VM実測2026-12-17）。
-        // ここでは拾わず項目ごと除外する（曲として取れる
-        // 項目が1件も無いプレイリストはライブラリで
+        // 検索以外では拾わず項目ごと除外する（曲として
+        // 取れる項目が1件も無いプレイリストはライブラリで
         // 非表示になる）
+        if videoID == nil, includeVideoItems {
+            videoID = (renderer["playlistItemData"]
+                as? [String: Any])?["videoId"] as? String
+        }
         return (videoID, browseID)
     }
 
@@ -2053,7 +2118,8 @@ struct MusicAPI {
     }
 
     private static func listItem(
-        _ dict: [String: Any]) -> MusicItem? {
+        _ dict: [String: Any],
+        includeVideoItems: Bool = false) -> MusicItem? {
         guard let renderer = dict["musicResponsiveListItemRenderer"]
                 as? [String: Any] else { return nil }
         // flexColumns: 0=タイトル 1=アーティスト等 2=長さ等
@@ -2067,7 +2133,9 @@ struct MusicAPI {
             return text(column["text"])
         }
         guard let title = columnText(0) else { return nil }
-        let ids = endpointIDs(in: renderer)
+        let ids = endpointIDs(
+            in: renderer,
+            includeVideoItems: includeVideoItems)
         guard ids.videoID != nil || ids.browseID != nil else { return nil }
         // 長さはfixedColumns側にあることが多い
         var duration: String?

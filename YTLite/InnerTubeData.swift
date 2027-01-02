@@ -5844,7 +5844,15 @@ extension InnerTubeData {
             else { break }
             continuation = next
         }
-        guard let first = videoIDs.first,
+        return await copyPlaylist(
+            title: title, videoIDs: videoIDs)
+    }
+
+    /// 曲ID一覧から自分のプレイリストとしてコピーする
+    func copyPlaylist(title: String, videoIDs: [String])
+        async -> (added: Int, total: Int)? {
+        guard Settings.isLoggedIn,
+              let first = videoIDs.first,
               let newID = await createPlaylist(
                   title: title, videoID: first)
         else { return nil }

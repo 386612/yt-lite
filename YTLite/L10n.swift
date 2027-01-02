@@ -242,6 +242,8 @@ enum L10n {
         "キャッシュを削除": "Delete cache",
         "書き出し": "Export",
         "自分のものにコピー": "Copy to mine",
+        "コピーしています": "Copying",
+        "コピーできませんでした": "Could not copy",
         "コピーしました（%@/%@件）": "Copied (%@/%@)",
         "コピーできませんでした。ログイン状態と中身を確認してください。": "Could not copy. Check your sign-in and the playlist contents.",
         "書き出せませんでした": "Could not export",
