@@ -1,1 +1,0 @@
-{"fill-specializations":[{"value":{"solid":"srgb:1.00000,1.00000,1.00000,1.00000"}},{"appearance":"dark","value":"automatic"}],"groups":[{"layers":[{"glass":true,"image-name":"foreground.png","name":"Foreground"}],"shadow":{"kind":"neutral","opacity":0.3},"specular":true,"translucency":{"enabled":false,"value":0.5}}],"supported-platforms":{"squares":["iOS"]}}
