@@ -3477,13 +3477,24 @@ private struct MusicViewContent: View {
                        !derived.picks.isEmpty,
                        !officialPicksVisible {
                         quickPicksSection(derived.picks)
-                    } else if isLoadingHome,
-                              shelves.isEmpty,
-                              !musicCache.isOffline {
+                    } else if !musicCache.isOffline,
+                              isLoadingHome
+                                || (!shelves.isEmpty
+                                    && extraShelfSpecs.contains {
+                                        spec in
+                                        !extraShelves.contains {
+                                            $0.title == spec.title
+                                        } && extraShelfErrors[
+                                            spec.title] == nil
+                                    }) {
                         // 起動直後は棚取得までクイック
                         // ピックが出ず、下が押し下げ
                         // られるため、同じ高さの
-                        // スケルトンを先に置く
+                        // スケルトンを先に置く。棚が
+                        // 取れても元曲が足りず追加棚の
+                        // 裏読み込み待ちの間は、本物が
+                        // 出るまでスケルトンを残す
+                        // （消えてから出ると跳ねるため）
                         quickPicksSkeletonSection
                     }
                     if hasHomeLocalContentValue {

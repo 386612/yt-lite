@@ -2221,8 +2221,36 @@ enum ModeSwitchTracker {
     }
 }
 
-/// 左上ロゴ。切替直後だけ、相手側の形（角丸長方形34×24⇔
-/// 円28）から自分の形へモーフする。三角の中心は固定
+/// 超楕円（辺も少し膨らむ角丸）。指数2で楕円・円、
+/// 大きいほど長方形に近づく
+struct Superellipse: Shape {
+    var exponent: CGFloat
+    var animatableData: CGFloat {
+        get { exponent }
+        set { exponent = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let a = rect.width / 2
+        let b = rect.height / 2
+        let steps = 72
+        for i in 0...steps {
+            let t = 2 * CGFloat.pi * CGFloat(i) / CGFloat(steps)
+            let c = cos(t)
+            let s = sin(t)
+            let x = a * pow(abs(c), 2 / exponent) * (c >= 0 ? 1 : -1)
+            let y = b * pow(abs(s), 2 / exponent) * (s >= 0 ? 1 : -1)
+            let point = CGPoint(x: rect.midX + x, y: rect.midY + y)
+            if i == 0 { path.move(to: point) }
+            else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// 左上ロゴ。切替直後だけ、相手側の形（超楕円34×24⇔
+/// 円28）から自分の形へモーフする。ウィングの中心は固定
 struct ModeLogoView: View {
     var isMusic: Bool
     @AppStorage(Settings.modeSwitchAnimationKey)
@@ -2236,15 +2264,18 @@ struct ModeLogoView: View {
     var body: some View {
         let width = isMusic ? lerp(34, 28) : lerp(28, 34)
         let height = isMusic ? lerp(24, 28) : lerp(28, 24)
-        let radius = isMusic ? lerp(6, 14) : lerp(14, 6)
+        // YTLite側は指数4.4の超楕円（辺も少し膨らむ）、
+        // Music側は指数2＝正円
+        let exponent = isMusic ? lerp(4.4, 2) : lerp(2, 4.4)
         ZStack {
-            RoundedRectangle(cornerRadius: radius)
+            Superellipse(exponent: exponent)
                 .fill(Color(red: 1.0, green: 0.0, blue: 0.0))
                 .frame(width: width, height: height)
-            Image(systemName: "play.fill")
-                .font(.system(size: 12))
+            Image("WingLogo")
+                .resizable()
+                .scaledToFit()
+                .frame(height: 18)
                 .foregroundColor(.white)
-                .offset(x: 1)
         }
         .frame(width: 34, height: 28)
         .onAppear {

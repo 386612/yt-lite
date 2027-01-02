@@ -471,8 +471,8 @@ struct YTLogoSearchBar: View {
                 onLogoTap()
             } label: {
                 HStack(spacing: 5) {
-                    // 公式ロゴ形状: 赤い角丸長方形（比率約1.43:1）＋
-                    // 中央やや右の白い三角。SFシンボルだと比率が違う
+                    // 赤い超楕円（34×24、辺も少し膨らむ）＋
+                    // 中央に白塗りのウィング
                     ModeLogoView(isMusic: false)
                     ModeLogoTextView(
                         text: Settings.logoText(logoText),
