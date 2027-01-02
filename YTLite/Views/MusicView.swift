@@ -6112,11 +6112,16 @@ private struct MusicViewContent: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(tracks) { item in
+                        // 同じ曲が複数入っている一覧では
+                        // id（動画ID）が重なるため、位置で
+                        // 識別してタップ位置も渡す
+                        ForEach(Array(tracks.enumerated()),
+                                id: \.offset) { index, item in
                             trackRow(item, siblings: tracks,
-                                         playlistID: removablePlaylistID,
-                                         sourceBrowseID: listSourceBrowseID,
-                                         inDetail: true)
+                                     index: index,
+                                     playlistID: removablePlaylistID,
+                                     sourceBrowseID: listSourceBrowseID,
+                                     inDetail: true)
                         }
                     }
                     // ヘッダーと並ぶVStack内のScrollViewのため
@@ -6150,6 +6155,7 @@ private struct MusicViewContent: View {
 
     private func trackRow(_ item: MusicItem,
                           siblings: [MusicItem],
+                          index: Int? = nil,
                           playlistID: String? = nil,
                           sourceBrowseID: String? = nil,
                           inDetail: Bool = false)
@@ -6165,7 +6171,7 @@ private struct MusicViewContent: View {
             guard !inDetail
                     || !state.nav.detailTapSuppressor.shouldSuppressTap
             else { return }
-            open(item, siblings: siblings,
+            open(item, siblings: siblings, index: index,
                  sourceBrowseID: sourceBrowseID)
           } label: {
             HStack(spacing: 12) {
@@ -9267,11 +9273,21 @@ private struct MusicViewContent: View {
     // MARK: - 操作
 
     private func open(_ item: MusicItem, siblings: [MusicItem],
+                      index: Int? = nil,
                       sourceBrowseID: String? = nil) {
         if item.videoID != nil {
-            // 同じ棚・一覧の曲をキューにして、選んだ曲から再生
+            // 同じ棚・一覧の曲をキューにして、選んだ曲から再生。
+            // 同じ曲が複数ある一覧ではid検索だと1つ目に
+            // 寄ってしまうため、タップ位置が分かればそれを使う
             let songs = siblings.filter { $0.videoID != nil }
-            let start = songs.firstIndex { $0.id == item.id } ?? 0
+            let start: Int
+            if let index, siblings.indices.contains(index),
+               siblings[index].id == item.id {
+                start = siblings[..<index]
+                    .filter { $0.videoID != nil }.count
+            } else {
+                start = songs.firstIndex { $0.id == item.id } ?? 0
+            }
             playQueue(songs.isEmpty ? [item] : songs,
                       startAt: start,
                       sourceBrowseID: sourceBrowseID)
@@ -9722,6 +9738,9 @@ private struct MusicViewContent: View {
             // ランダムなキャッシュ済み曲、それ以外は
             // 最初のキャッシュ済み曲から始める
             let startID = videos[startAt].id
+            // 同じ曲が複数ある場合は何番目かを保つ
+            let startOccurrence = videos[..<startAt]
+                .filter { $0.id == startID }.count
             videos = videos.filter {
                 musicCache.fileURL(for: $0.id) != nil
             }
@@ -9733,8 +9752,9 @@ private struct MusicViewContent: View {
                 showToast(L("オフラインではキャッシュ済みの曲だけ再生できます"))
                 return
             }
-            if let index = videos.firstIndex(
-                where: { $0.id == startID }) {
+            if let index = videos.indices.filter(
+                { videos[$0].id == startID })
+                .dropFirst(startOccurrence).first {
                 start = index
             } else {
                 // 選んだ曲が未キャッシュで再生できない
