@@ -1423,6 +1423,8 @@ private struct MusicViewContent: View {
     // 音量バー（デフォルトOFF）
     @AppStorage(Settings.musicVolumeBarKey)
     private var musicVolumeBar = false
+    @AppStorage(Settings.musicLoudnessKey)
+    private var musicLoudness = true
     /// プルジェスチャ実行中フラグ。キャンセル時は
     /// onEndedが来ないがGestureStateは必ず戻るため、
     /// 戻った時点でロックが残っていれば掃除する
@@ -3058,6 +3060,10 @@ private struct MusicViewContent: View {
                     membraneFullscreen = false
                 }
             }
+        }
+        .onChange(of: musicLoudness) { _, _ in
+            // 再生中でも即反映する
+            player.refreshVolumeGain()
         }
         .onChange(of: musicVolumeBar) { _, enabled in
             // 音量バーを切るとバー自体が消え、細かい
@@ -11916,16 +11922,19 @@ private final class PlayerBackgroundUIView: UIView {
 
     func runFade() {
         pendingFade = false
+        // 背面は不透明のまま残し、前面だけをフェードイン
+        // させる。両方を同時に薄くすると中間で黒い下地が
+        // 透けて、切り替わりが一瞬暗く見える
         UIView.animate(
             withDuration: 0.6, delay: 0,
             options: [.curveEaseInOut, .allowUserInteraction,
                       .beginFromCurrentState]) {
             self.frontImageView.alpha = 1
-            self.backImageView.alpha = 0
         } completion: { finished in
             // 完了したら背面の残像を消す（割り込み時は
             // 新しいフェードの背面を消さないよう触らない）
             if finished {
+                self.backImageView.alpha = 0
                 self.backImageView.image = nil
             }
         }

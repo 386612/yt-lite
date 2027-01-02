@@ -58,6 +58,9 @@ final class MusicCacheStore: ObservableObject {
         /// 旧キャッシュはnilで、再生時に補う）
         var audioCodec: String? = nil
         var audioSampleRate: Int? = nil
+        /// 音量均一化用のloudnessDb（旧キャッシュはnilで、
+        /// 再生時に補う）
+        var loudnessDb: Double? = nil
     }
 
     @Published private(set) var items: [Item] = [] {
@@ -782,13 +785,15 @@ final class MusicCacheStore: ObservableObject {
                   $0.id == videoID
               }), items[index].audioBitrateKbps == nil
                 || items[index].audioCodec == nil
-                || items[index].audioSampleRate == nil,
+                || items[index].audioSampleRate == nil
+                || items[index].loudnessDb == nil,
               let estimated = audioBitrateKbps(for: items[index]),
               abs(Double(estimated - rate)) <= Double(rate) * 0.15
         else { return }
         items[index].audioBitrateKbps = rate
         items[index].audioCodec = candidate.audioCodec
         items[index].audioSampleRate = candidate.audioSampleRate
+        items[index].loudnessDb = candidate.loudnessDb
         persistItems()
     }
 
@@ -1889,7 +1894,9 @@ final class MusicCacheStore: ObservableObject {
                               fetchCandidate.audioBitrateKbps,
                           audioCodec: fetchCandidate.audioCodec,
                           audioSampleRate:
-                              fetchCandidate.audioSampleRate),
+                              fetchCandidate.audioSampleRate,
+                          loudnessDb:
+                              fetchCandidate.loudnessDb),
                      at: 0)
         persistItems()
         enforceLimit()

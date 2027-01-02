@@ -825,6 +825,23 @@ enum Settings {
     /// 音量バーON時のみ設定に出る
     static let musicFineVolumeKey = "ytlite.musicFineVolume"
 
+    /// 音量の均一化（デフォルトON）。ONの間はplayer応答の
+    /// loudnessDbで大きい曲だけ下げて、曲ごとの音量差を
+    /// 揃える（公式と同じく小さい曲は上げない）
+    static let musicLoudnessKey = "ytlite.musicLoudness"
+    /// イコライザ（デフォルトOFF）。5バンドのゲインと
+    /// プリセット名を保存する
+    static let musicEqualizerKey = "ytlite.musicEqualizer"
+    static let musicEqualizerGainsKey =
+        "ytlite.musicEqualizerGains"
+    static let musicEqualizerPresetKey =
+        "ytlite.musicEqualizerPreset"
+
+    static var musicLoudnessEnabled: Bool {
+        UserDefaults.standard.object(forKey: musicLoudnessKey)
+            as? Bool ?? true
+    }
+
     /// Musicシークバーの相対ドラッグ（デフォルトOFF）。
     /// ONの間は置いた位置へ飛ばず、移動量だけ
     /// 再生位置が前後する。タップでは動かない

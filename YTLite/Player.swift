@@ -205,7 +205,43 @@ final class PlayerController: ObservableObject {
     func setAppVolumeGain(_ gain: Float) {
         appVolumeGain = min(max(gain, 0), 1)
         if !musicCrossfadeActive {
-            player.volume = appVolumeGain
+            player.volume = effectiveVolumeGain
+        }
+    }
+
+    /// 音量均一化のゲイン。目標より大きい分だけ下げる
+    /// （小さい曲は上げない。公式と同じ方式）。
+    /// 候補に値が無いキャッシュ再生は保存済みの値を使う
+    private func loudnessGain(
+        candidate: InnerTube.StreamCandidate?,
+        videoID: String?) -> Float {
+        guard Settings.musicLoudnessEnabled else { return 1 }
+        let db = candidate?.loudnessDb ?? videoID.flatMap { id in
+            MusicCacheStore.shared.items
+                .first { $0.id == id }?.loudnessDb
+        }
+        guard let db, db > 0 else { return 1 }
+        return Float(pow(10, -min(db, 24) / 20))
+    }
+
+    /// 細かい音量×音量均一化の実効ゲイン（本線用）
+    var effectiveVolumeGain: Float {
+        appVolumeGain * loudnessGain(
+            candidate: currentStreamCandidate,
+            videoID: currentVideoID)
+    }
+
+    /// 待機側（クロスフェード先）の実効ゲイン
+    private var standbyVolumeGain: Float {
+        appVolumeGain * loudnessGain(
+            candidate: standby?.candidate,
+            videoID: standby?.video.id)
+    }
+
+    /// 設定変更・候補切替時に本線の音量へ反映する
+    func refreshVolumeGain() {
+        if !musicCrossfadeActive {
+            player.volume = effectiveVolumeGain
         }
     }
     /// 再生したい意図（ユーザーの再生/一時停止操作とautoplayで決まる）。
@@ -1599,6 +1635,7 @@ final class PlayerController: ObservableObject {
         let attempt = attempts[candidateIndex]
         currentAttemptProxied = effectiveProxied(attempt)
         currentStreamCandidate = attempt.candidate
+        refreshVolumeGain()
         // 音声のみ形式だけ実長で補正する（HLS等は誤認しない）。
         // 候補側で実長が取れなければ曲情報側の値を使う
         // VP9 HLSのHDR variant経路をHDR再生として表示する
@@ -3997,8 +4034,10 @@ final class PlayerController: ObservableObject {
                 let progress = min(elapsed / fade, 1)
                 // 等パワーカーブ（重なりで音量が落ち込まない）
                 let angle = progress * Double.pi / 2
-                self.player.volume = Float(cos(angle)) * self.appVolumeGain
-                self.standbyPlayer?.volume = Float(sin(angle)) * self.appVolumeGain
+                self.player.volume = Float(cos(angle))
+                    * self.effectiveVolumeGain
+                self.standbyPlayer?.volume = Float(sin(angle))
+                    * self.standbyVolumeGain
             }
             guard let self, !Task.isCancelled,
                   self.musicCrossfadeActive else { return }
@@ -4024,7 +4063,7 @@ final class PlayerController: ObservableObject {
         // 解析対象を次曲へ切り替えてから鳴らす。タップは
         // 待機中に先付け済みなのでaudioMixには触らない
         WaveformAnalyzer.shared.itemChanged(standby.item)
-        standbyPlayer?.volume = appVolumeGain
+        standbyPlayer?.volume = standbyVolumeGain
         standbyPlayer?.playImmediately(atRate: rate)
         promoteStandby()
         return true
@@ -4039,7 +4078,7 @@ final class PlayerController: ObservableObject {
         if musicCrossfadeActive {
             musicCrossfadeActive = false
             fadingOutItem = nil
-            player.volume = appVolumeGain
+            player.volume = effectiveVolumeGain
             standbyPlayer?.pause()
             standbyPlayer?.volume = 0
             standbyPlayer?.seek(to: .zero)
@@ -4055,7 +4094,7 @@ final class PlayerController: ObservableObject {
     private func promoteStandby() {
         guard let standby, let standbyPlayer else {
             musicCrossfadeActive = false
-            player.volume = appVolumeGain
+            player.volume = effectiveVolumeGain
             return
         }
         crossfadeTask = nil
@@ -4106,7 +4145,7 @@ final class PlayerController: ObservableObject {
         oldPlayer.replaceCurrentItem(with: nil)
         oldPlayer.volume = 0
         player = standbyPlayer
-        player.volume = appVolumeGain
+        player.volume = effectiveVolumeGain
         self.standbyPlayer = oldPlayer
         self.standby = nil
         attachTimeObserver()
@@ -4116,6 +4155,7 @@ final class PlayerController: ObservableObject {
         currentAudioOnly = true
         currentFileURL = standby.fileURL
         currentStreamCandidate = standby.candidate
+        refreshVolumeGain()
         streamLoader = standby.loader
         musicCacheContext = standby.fileURL == nil
             ? (video: standby.video,

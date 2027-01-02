@@ -155,6 +155,8 @@ final class WaveformAnalyzer: ObservableObject {
         /// Float前提だけだと整数形式の経路で波形が平らになる）
         var integerBits = 0
         var isInterleaved = true
+        /// イコライザのフィルター状態（アイテム単位）
+        let equalizerState = EqualizerState()
         init(analyzer: WaveformAnalyzer,
              itemID: ObjectIdentifier) {
             self.analyzer = analyzer
@@ -447,6 +449,18 @@ final class WaveformAnalyzer: ObservableObject {
     private func process(
         bufferList: UnsafeMutablePointer<AudioBufferList>,
         frames: Int, context: TapContext) {
+        // イコライザは解析対象・可視性に関わらず掛ける
+        // （クロスフェードの待機側・波形オフでも効く）。
+        // 解析lockの外でやるので、解析が詰まっても
+        // 音声処理は止まらない
+        EqualizerProcessor.process(
+            bufferList: bufferList, frames: frames,
+            sampleRate: context.sampleRate,
+            channels: context.channels,
+            isFloat: context.isFloat,
+            integerBits: context.integerBits,
+            isInterleaved: context.isInterleaved,
+            state: context.equalizerState)
         // オーディオスレッドを止めない。lockが取れなければ
         // この塊の解析だけ捨てる（音声自体は既に通っている）
         guard lock.try() else { return }

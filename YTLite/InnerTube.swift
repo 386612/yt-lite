@@ -290,6 +290,9 @@ enum InnerTube {
         /// サンプリングレート（Hz）。再生画面の音質表示用
         var audioCodec: String? = nil
         var audioSampleRate: Int? = nil
+        /// 音量均一化用。目標（-14 LUFS）よりどれだけ
+        /// 大きいか（dB）。正の値だけ下げて揃える
+        var loudnessDb: Double? = nil
         /// 音声のみ／プログレッシブ形式の全体長
         /// （contentLength）。Musicキャッシュ取得の区切りを
         /// 共通Fetcherと同じ時間換算（約25秒分）で
@@ -732,6 +735,21 @@ enum InnerTube {
                     let routeSource = StreamCandidate.RouteSource(
                         clientName: pair.0.clientName,
                         auth: authApplied ? pair.1 : .guest)
+                    // 音量均一化の値。旧形式loudnessDbが
+                    // 無い応答ではperceptualLoudnessDbと
+                    // 目標値の差から求める
+                    let audioConfig = (json["playerConfig"]
+                        as? [String: Any])?["audioConfig"]
+                        as? [String: Any]
+                    func configDouble(_ key: String) -> Double? {
+                        (audioConfig?[key] as? NSNumber)?.doubleValue
+                    }
+                    let loudnessDb = audioOnly
+                        ? (configDouble("loudnessDb")
+                           ?? configDouble("perceptualLoudnessDb")
+                               .map { $0 - (configDouble(
+                                   "loudnessTargetLkfs") ?? -14) })
+                        : nil
                     resolution.candidates.append(StreamCandidate(
                         url: stream.url, userAgent: pair.0.userAgent,
                         routeSource: routeSource,
@@ -741,6 +759,7 @@ enum InnerTube {
                         audioBitrateKbps: stream.audioBitrateKbps,
                         audioCodec: stream.audioCodec,
                         audioSampleRate: stream.audioSampleRate,
+                        loudnessDb: loudnessDb,
                         contentLength: stream.contentLength))
                     // MusicはAAC→HLSの順。AAC候補が再生で
                     // 失敗したら、同じ応答のHLSへ落とす
@@ -756,7 +775,8 @@ enum InnerTube {
                                 url: hlsURL,
                                 userAgent: pair.0.userAgent,
                                 routeSource: routeSource,
-                                streamKind: .hls))
+                                streamKind: .hls,
+                                loudnessDb: loudnessDb))
                     }
                     if audioOnly {
                         // 診断は先頭候補（AAC）を見る。以前は
@@ -770,6 +790,10 @@ enum InnerTube {
                             + " audioOnlyFormat="
                             + "\(candidate.audioOnlyFormat)"
                             + " prefetch=\(isPrefetch)"
+                            + " loudnessDb="
+                            + (loudnessDb.map {
+                                String(format: "%.2f", $0)
+                            } ?? "無")
                     }
                     return
                 } catch is CancellationError {

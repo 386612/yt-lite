@@ -4141,6 +4141,10 @@ struct SettingsSheetView: View {
     private var musicRelativeSeek = false
     @AppStorage(Settings.musicFineVolumeKey)
     private var musicFineVolume = false
+    @AppStorage(Settings.musicLoudnessKey)
+    private var musicLoudness = true
+    @AppStorage(Settings.musicEqualizerPresetKey)
+    private var musicEqualizerPreset = "フラット"
     @AppStorage(Settings.appLanguageKey)
     // YTLiteApp側のデフォルト（"ja"）と揃える。
     // 端末依存にすると未保存時に表示と実言語がずれる
@@ -5737,6 +5741,26 @@ struct SettingsSheetView: View {
 
     private var volumeSection: some View {
         Section(LK("音量")) {
+            Toggle(isOn: $musicLoudness) {
+                HStack(spacing: 2) {
+                    Text(verbatim: L("音量の均一化"))
+                    SettingsInfoButton {
+                        settingsInfo = SettingsInfo(
+                            title: L("音量の均一化"),
+                            message: L("ONにすると、音量が大きい曲だけ少し下げて、曲ごとの音量差を揃えます。小さい曲は上げません。公式YouTubeと同じ方式です。"))
+                    }
+                }
+            }
+            NavigationLink {
+                EqualizerSettingsView()
+            } label: {
+                HStack {
+                    Text(verbatim: L("イコライザ"))
+                    Spacer()
+                    Text(verbatim: L(musicEqualizerPreset))
+                        .foregroundColor(.secondary)
+                }
+            }
             Toggle(LK("音量バー"), isOn: $musicVolumeBar)
             if musicVolumeBar {
                 Toggle(isOn: $musicVolumeCurve) {
