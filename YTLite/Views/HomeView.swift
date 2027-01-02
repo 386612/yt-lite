@@ -127,9 +127,10 @@ struct HomeView: View {
                 // キャッシュ表示中でも裏で更新する（初回のみ全画面ローディング）
                 await load()
             }
-            // マイページ経由でログイン状態が変わった時も
-            // 個人向け表示を取り直す（歯車経由と同じ扱い。
-            // これが無いと旧アカウントのフィードが残る）
+            // どの画面の設定でログイン状態が変わっても
+            // 個人向け表示を取り直す（自分の歯車経由も
+            // この通知で受ける。これが無いと旧アカウントの
+            // フィードが残る）
             .onReceive(NotificationCenter.default.publisher(
                 for: .ytLoginScopeChanged)) { _ in
                 Task {
@@ -146,12 +147,12 @@ struct HomeView: View {
         YTLogoSearchBar(onLogoTap: onLogoTap,
                         onSearchTap: { showSearch = true },
                         onLoginScopeChanged: {
-            // 設定でログイン状態が変わったら個人向け表示を
-            // 取り直す（Music側の歯車と同じ扱い）
-            Task {
-                await load(forceReplace: true,
-                           forceRefresh: true)
-            }
+            // 設定でログイン状態が変わったら全画面へ
+            // 知らせる（ホーム自身も通知で取り直す。
+            // 直接取り直すだけだと登録タブとMusicに
+            // 旧アカウントの表示が残る）
+            NotificationCenter.default.post(
+                name: .ytLoginScopeChanged, object: nil)
         })
     }
 

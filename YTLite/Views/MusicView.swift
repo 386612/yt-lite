@@ -2794,6 +2794,25 @@ private struct MusicViewContent: View {
                 chromeSheetModifiersA(content)))
     }
 
+    /// ログイン状態が変わったら、前アカウント分を
+    /// 消してから個人向け表示を取り直す。ホーム未表示
+    /// （初期タブがライブラリ等）の間はホーム取得を
+    /// 始めず、ホームタブを開いた時に新しい
+    /// アカウントで取る
+    private func handleLoginScopeChanged() {
+        loadPersisted()
+        let shouldLoadHome = tab == 0
+        if !shouldLoadHome {
+            didLoadHome = false
+        }
+        Task {
+            if shouldLoadHome {
+                await loadHome()
+            }
+            await loadLibrary()
+        }
+    }
+
     private func chromeSheetModifiersA<Content: View>(
         _ content: Content) -> some View {
         content
@@ -2806,21 +2825,13 @@ private struct MusicViewContent: View {
             let scopeAtOpen = settingsLoginScope
             settingsLoginScope = nil
             guard scopeAtOpen != Auth.loginScope else { return }
-            // アカウントが変わっていたら前アカウント分を
-            // 消してから取り直す。ホーム未表示（初期タブが
-            // ライブラリ等）の間はホーム取得を始めず、
-            // ホームタブを開いた時に新しいアカウントで取る
-            loadPersisted()
-            let shouldLoadHome = tab == 0
-            if !shouldLoadHome {
-                didLoadHome = false
-            }
-            Task {
-                if shouldLoadHome {
-                    await loadHome()
-                }
-                await loadLibrary()
-            }
+            handleLoginScopeChanged()
+            // ホーム／登録タブにも取り直しを知らせる
+            // （Music自身は上で取り直し済みなので、
+            // sourceで見分けて通知側では受けない）
+            NotificationCenter.default.post(
+                name: .ytLoginScopeChanged, object: nil,
+                userInfo: ["source": "music"])
         }) {
             SettingsSheetView { }
                 .ytSheetContentWidth()
@@ -2912,6 +2923,16 @@ private struct MusicViewContent: View {
         }
         .onChange(of: libraryLoadRequest) { _, _ in
             Task { await loadLibrary() }
+        }
+        // YTLite側の設定でログイン状態が変わった時も
+        // 取り直す（これが無いと旧アカウントの棚・
+        // ライブラリが残る）。自分の歯車経由は閉じた
+        // 時点で取り直し済みなので除く
+        .onReceive(NotificationCenter.default.publisher(
+            for: .ytLoginScopeChanged)) { notification in
+            guard notification.userInfo?["source"]
+                    as? String != "music" else { return }
+            handleLoginScopeChanged()
         }
         .onChange(of: session.currentVideo?.id) { _, _ in
             // 再生開始でミニバーが出る時、枠がヘッダー位置から

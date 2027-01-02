@@ -673,7 +673,12 @@ struct SubscriptionsView: View {
                 YTLogoSearchBar(onLogoTap: onLogoTap,
                                 onSearchTap: { showSearch = true },
                                 onLoginScopeChanged: {
-                    handleLoginScopeChanged()
+                    // 全画面へ知らせる（登録タブ自身も
+                    // 通知で取り直す。直接取り直すだけだと
+                    // ホームとMusicに旧アカウントの表示が残る）
+                    NotificationCenter.default.post(
+                        name: .ytLoginScopeChanged,
+                        object: nil)
                 })
                 .background {
                     YTFrostedBackground()
@@ -734,9 +739,9 @@ struct SubscriptionsView: View {
                     await sweepAllLive()
                 }
             }
-            // マイページ経由でログイン状態が変わった時も
-            // 取り直す（歯車経由と同じ扱い。これが無いと
-            // 旧アカウントの登録一覧が残る）
+            // どの画面の設定でログイン状態が変わっても
+            // 取り直す（自分の歯車経由もこの通知で受ける。
+            // これが無いと旧アカウントの登録一覧が残る）
             .onReceive(NotificationCenter.default.publisher(
                 for: .ytLoginScopeChanged)) { _ in
                 handleLoginScopeChanged()
@@ -2651,8 +2656,9 @@ struct MyPageView: View {
             }
             .sheet(isPresented: $showSettings, onDismiss: {
                 // ログイン状態が変わっていたら、ホーム／
-                // 登録タブにも取り直しを知らせる（マイページ
-                // 自身は設定内の変更ごとにloadAccount済み）
+                // 登録タブ／Musicにも取り直しを知らせる
+                // （マイページ自身は設定内の変更ごとに
+                // loadAccount済み）
                 let scopeAtOpen = settingsLoginScope
                 settingsLoginScope = nil
                 guard scopeAtOpen != Auth.loginScope else {
@@ -4148,12 +4154,9 @@ struct SettingsSheetView: View {
     // アプリアイコン（実状態はシステム側が持つ）
     @State private var appIcon: String = {
         switch UIApplication.shared.alternateIconName {
-        case "AppIconCircle": return "circle"
-        case "AppIconLite": return "lite"
-        case "AppIconCrystal": return "crystal"
-        case "AppIconFrost": return "frost"
-        case "AppIconPrism": return "prism"
-        case "AppIconMinimal": return "minimal"
+        case "AppIconStream": return "stream"
+        case "AppIconOrigami": return "origami"
+        case "AppIconPulse": return "pulse"
         default: return "default"
         }
     }()
@@ -5959,23 +5962,17 @@ struct SettingsSheetView: View {
                 }
                 Picker(LK("アプリアイコン"), selection: $appIcon) {
                     Text(verbatim: L("デフォルト")).tag("default")
-                    Text(verbatim: L("赤丸")).tag("circle")
-                    Text("lite").tag("lite")
-                    Text(verbatim: L("クリスタル")).tag("crystal")
-                    Text(verbatim: L("フロスト")).tag("frost")
-                    Text(verbatim: L("プリズム")).tag("prism")
-                    Text(verbatim: L("ミニマル")).tag("minimal")
+                    Text(verbatim: L("ストリーム")).tag("stream")
+                    Text(verbatim: L("折り紙")).tag("origami")
+                    Text(verbatim: L("パルス")).tag("pulse")
                 }
                 .disabled(!UIApplication.shared.supportsAlternateIcons)
                 .onChange(of: appIcon) { oldValue, value in
                     let name: String?
                     switch value {
-                    case "circle": name = "AppIconCircle"
-                    case "lite": name = "AppIconLite"
-                    case "crystal": name = "AppIconCrystal"
-                    case "frost": name = "AppIconFrost"
-                    case "prism": name = "AppIconPrism"
-                    case "minimal": name = "AppIconMinimal"
+                    case "stream": name = "AppIconStream"
+                    case "origami": name = "AppIconOrigami"
+                    case "pulse": name = "AppIconPulse"
                     default: name = nil
                     }
                     // 失敗時の巻き戻しで再発火しても実状態と一致していれば何もしない

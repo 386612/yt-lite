@@ -2,9 +2,11 @@ import SwiftUI
 import UIKit
 
 extension Notification.Name {
-    /// マイページの設定でログイン状態（アカウント）が
-    /// 変わった。ホーム／登録タブが個人向け表示を
-    /// 取り直すための通知（歯車経由は各タブが直接受ける）
+    /// 設定でログイン状態（アカウント）が変わった。
+    /// ホーム／登録タブ／Musicが個人向け表示を
+    /// 取り直すための通知。開いた画面自身もこの通知で
+    /// 取り直す（Musicの歯車だけは直接取り直すため、
+    /// 自分発の通知をuserInfoのsourceで見分けて除く）
     static let ytLoginScopeChanged =
         Notification.Name("ytlite.loginScopeChanged")
 }
