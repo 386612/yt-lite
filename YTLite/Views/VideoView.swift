@@ -5566,6 +5566,8 @@ struct SaveToPlaylistSheet: View {
         // 入らないことがあるため、自分のプレイリスト一覧も
         // 並行に取り、欠けた分を保存済み不明で足す
         async let mineTask = api.myPlaylists()
+        async let musicTask = MusicAPI()
+            .savePlaylistOptions(videoID: video.id)
         if let fetched = await api.savePlaylistOptions(
             videoID: video.id) {
             // 後で見るを先頭に
@@ -5578,6 +5580,18 @@ struct SaveToPlaylistSheet: View {
                 known.insert(playlist.id)
                 merged.append(SavePlaylistOption(
                     playlist: playlist, contains: nil))
+            }
+            // Music側応答で保存済みが分かる分を埋める
+            for music in await musicTask {
+                if let index = merged.firstIndex(
+                    where: { $0.id == music.id }) {
+                    if merged[index].contains == nil {
+                        merged[index].contains = music.contains
+                    }
+                } else {
+                    known.insert(music.id)
+                    merged.append(music)
+                }
             }
             for linked in LinkedPlaylists.all()
             where !known.contains(linked.id) {
@@ -5597,6 +5611,51 @@ struct SaveToPlaylistSheet: View {
                 }
         }
         isLoading = false
+        await fillUnknownContains()
+    }
+
+    /// 保存済み不明（contains=nil）の分を、プレイリスト
+    /// 中身と照合して埋める。曲用プレイリスト等は
+    /// get_add_to_playlist応答に入らず、チェックが
+    /// 付かないままになっていたため。続きページも
+    /// 辿るが、際限なく取らないよう10ページまで
+    private func fillUnknownContains() async {
+        let unknown = options.filter { $0.contains == nil }
+        guard !unknown.isEmpty else { return }
+        let api = self.api
+        let videoID = video.id
+        await withTaskGroup(
+            of: (String, Bool?).self
+        ) { group in
+            for option in unknown {
+                group.addTask {
+                    var continuation: String?
+                    for _ in 0..<10 {
+                        guard let page = try? await api
+                            .playlist(
+                                id: option.id,
+                                continuation: continuation)
+                        else { return (option.id, nil) }
+                        if page.videos.contains(
+                            where: { $0.id == videoID }) {
+                            return (option.id, true)
+                        }
+                        guard let next = page.continuation
+                        else { return (option.id, false) }
+                        continuation = next
+                    }
+                    return (option.id, nil)
+                }
+            }
+            for await (id, contains) in group {
+                guard let contains,
+                      let index = options.firstIndex(
+                          where: { $0.id == id }),
+                      options[index].contains == nil
+                else { continue }
+                options[index].contains = contains
+            }
+        }
     }
 
     private func optionRow(

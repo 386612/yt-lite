@@ -292,6 +292,8 @@ final class MusicChromeState: ObservableObject {
     /// 横画面・膜の全画面表示（左ロゴ・右膜）
     @Published var membraneFullscreen: Bool = false
     @Published var saveTarget: VideoItem?
+    /// キャッシュ曲の書き出し共有シート用
+    @Published var exportURL: URL?
     @Published var toast: String?
     /// キャッシュ予約タスク（表示には使わないため購読対象外）
     var cacheScheduleTask: Task<Void, Never>?
@@ -1660,7 +1662,6 @@ private struct MusicViewContent: View {
                 MusicPlayerBackground(
                     trackID: track.id,
                     url: artwork(track.thumbnailURL, size: 256),
-                    instantInitial: true,
                     isVisible: detailBackgroundVisibility(
                         tabIndex: tabIndex))
                 Color.black.opacity(0.45)
@@ -2880,6 +2881,16 @@ private struct MusicViewContent: View {
                 .ytSheetBackground()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: Binding(
+            get: { state.chrome.exportURL != nil },
+            set: { if !$0 { state.chrome.exportURL = nil } }
+        )) {
+            if let url = state.chrome.exportURL {
+                ExportShareSheet(url: url) {
+                    state.chrome.exportURL = nil
+                }
+            }
         }
     }
 
@@ -6332,6 +6343,12 @@ private struct MusicViewContent: View {
             }
             if let videoID = item.videoID {
                 if musicCache.isCached(videoID) {
+                    Button {
+                        exportCachedTrack(videoID)
+                    } label: {
+                        Label(L("書き出し"),
+                              systemImage: "square.and.arrow.up")
+                    }
                     Button(role: .destructive) {
                         // 再生中・次曲（待機側）は削除が
                         // 拒否されるため、結果で文言を分ける
@@ -8796,6 +8813,18 @@ private struct MusicViewContent: View {
 
     /// 曲行「…」からの手動キャッシュ追加。プレイリスト外の
     /// 曲も対象。再生中の曲は解決済み候補を再利用する
+    /// キャッシュ済み曲を書き出して共有シートを出す
+    private func exportCachedTrack(_ videoID: String) {
+        Task { @MainActor in
+            if let url = await musicCache.exportFile(
+                for: videoID) {
+                state.chrome.exportURL = url
+            } else {
+                showToast(L("書き出せませんでした"))
+            }
+        }
+    }
+
     private func cacheManually(_ item: MusicItem) {
         guard let video = item.asVideoItem else {
             return
@@ -10637,10 +10666,12 @@ private struct MusicVolumeBar: View {
     @State private var scrubbing: Double?
     @State private var dragStartFraction: Double?
     @State private var setter = VolumeSetter()
-    @AppStorage(Settings.musicVolumeCurveKey)
-    private var curve = false
     @AppStorage(Settings.musicFineVolumeKey)
     private var fine = false
+    @AppStorage(Settings.musicAppVolumeKey)
+    private var appOnly = false
+    @AppStorage(Settings.musicAppVolumeValueKey)
+    private var appVolumeValue = 1.0
     @GestureState private var volumeGestureActive = false
 
     /// 実効音量を反映する。細かい音量ON時はシステム音量を
@@ -10648,6 +10679,13 @@ private struct MusicVolumeBar: View {
     /// ゲインで下げる。OFF時はシステム音量だけを動かす
     private func apply(_ effective: Double) {
         let value = min(max(effective, 0), 1)
+        // アプリ内音量の間はシステム音量に触らず、
+        // アプリ側ゲインだけを動かして値を覚える
+        if appOnly {
+            appVolumeValue = value
+            player.setAppVolumeGain(Float(value))
+            return
+        }
         guard fine else {
             player.setAppVolumeGain(1)
             setter.set(Float(value))
@@ -10663,15 +10701,14 @@ private struct MusicVolumeBar: View {
         player.setAppVolumeGain(Float(value / step))
     }
 
-    /// 音量→バー位置。曲線ON時は左半分で0〜25%
+    /// 音量→バー位置
     private func barFraction(for volume: Double) -> Double {
-        curve ? sqrt(min(max(volume, 0), 1)) : volume
+        volume
     }
 
     /// バー位置→音量
     private func volumeValue(for fraction: Double) -> Double {
-        let f = min(max(fraction, 0), 1)
-        return curve ? f * f : f
+        min(max(fraction, 0), 1)
     }
 
     var body: some View {
@@ -10747,7 +10784,9 @@ private struct MusicVolumeBar: View {
         }
         .onReceive(AVAudioSession.sharedInstance()
             .publisher(for: \.outputVolume)) { value in
-            if scrubbing == nil {
+            // アプリ内音量の間はバーの位置はシステム
+            // 音量に追従しない
+            if scrubbing == nil, !appOnly {
                 // 細かい音量ON時は実効音量で表示する
                 volume = Double(value)
                     * (fine
@@ -10760,22 +10799,46 @@ private struct MusicVolumeBar: View {
             guard !active, scrubbing != nil else { return }
             scrubbing = nil
             dragStartFraction = nil
-            volume = Double(AVAudioSession
-                .sharedInstance().outputVolume)
-                * (fine ? Double(player.appVolumeGain) : 1)
+            volume = appOnly
+                ? appVolumeValue
+                : Double(AVAudioSession
+                    .sharedInstance().outputVolume)
+                    * (fine ? Double(player.appVolumeGain) : 1)
+        }
+        .onChange(of: appOnly) { _, enabled in
+            // 切替で音量が跳ねないよう、実効音量を保つ。
+            // ON時は現在のアプリ側ゲインをバーの値にし、
+            // OFF時は実効音量をシステム音量へ移してから
+            // ゲインを1へ戻す
+            if enabled {
+                appVolumeValue =
+                    Double(player.appVolumeGain)
+                volume = appVolumeValue
+            } else {
+                let effective = Double(AVAudioSession
+                    .sharedInstance().outputVolume)
+                    * Double(player.appVolumeGain)
+                setter.set(Float(effective))
+                player.setAppVolumeGain(1)
+                volume = effective
+            }
         }
         .onChange(of: fine) { _, enabled in
-            if !enabled {
+            if !enabled, !appOnly {
                 player.setAppVolumeGain(1)
                 volume = Double(AVAudioSession
                     .sharedInstance().outputVolume)
             }
         }
         .onAppear {
-            if !fine {
+            if appOnly {
+                volume = appVolumeValue
+                player.setAppVolumeGain(
+                    Float(appVolumeValue))
+            } else if !fine {
                 player.setAppVolumeGain(1)
             }
-            if fine {
+            if fine, !appOnly {
                 volume = Double(AVAudioSession
                     .sharedInstance().outputVolume)
                     * Double(player.appVolumeGain)
@@ -10795,6 +10858,12 @@ private final class VolumeSetter {
 
 private struct HiddenVolumeView: UIViewRepresentable {
     let setter: VolumeSetter
+
+    final class Coordinator {
+        weak var window: UIWindow?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MPVolumeView {
         let view = MPVolumeView(
@@ -10819,6 +10888,20 @@ private struct HiddenVolumeView: UIViewRepresentable {
                       context: Context) {
         if setter.slider == nil {
             captureSlider(in: view)
+        }
+        // 階層へ入り直すたびに表示判定をやり直させる。
+        // 配置直後だけだと、遷移や再生成の後に標準の
+        // 音量表示が復活することがある
+        if let window = view.window,
+           context.coordinator.window !== window {
+            context.coordinator.window = window
+            DispatchQueue.main.async { [weak view] in
+                guard let view,
+                      let parent = view.superview
+                else { return }
+                view.willMove(toSuperview: parent)
+                view.didMoveToSuperview()
+            }
         }
     }
 
@@ -12072,9 +12155,6 @@ private struct EqualizerBarsView: View {
 private struct MusicPlayerBackground: UIViewRepresentable {
     let trackID: String
     let url: URL?
-    /// プレイリスト詳細用。開くたび新規生成されるため、
-    /// 初回だけ前曲からのフェードを再生せず即時表示する
-    var instantInitial = false
     /// 実際に見えているかの判定。覆われている間は
     /// フェードを保留し、表示されてから始める
     var isVisible: () -> Bool = { true }
@@ -12132,10 +12212,12 @@ private struct MusicPlayerBackground: UIViewRepresentable {
             }
             return
         }
+        // 初回だけ、他の画面で表示済みの曲なら即時出す。
+        // まだどこでも出ていない曲（詳細を開いたまま
+        // 初回再生した時など）は通常通りフェードさせる
         let instant = coordinator.shownID == nil
-            && (instantInitial
-                || (!trackID.isEmpty
-                    && Self.sharedShownTrackID == trackID))
+            && !trackID.isEmpty
+            && Self.sharedShownTrackID == trackID
         coordinator.shownID = trackID
         coordinator.shownCropsBlackBars = cropsBlackBars
         coordinator.generation += 1
@@ -12227,6 +12309,13 @@ private struct MusicPlayerBackground: UIViewRepresentable {
         let cacheKey = "\(trackID)|\(cropsBlackBars == false ? "keep" : "crop")" as NSString
         if let cached = Self.blurredCache.object(
             forKey: cacheKey) {
+            // 即時表示の時は同期に出す。asyncにすると
+            // 最初の1フレームだけ黒地＋黒幕が見えて、
+            // 詳細を開く時に背景が一瞬暗くなる
+            if instant {
+                present(cached, to: view, instant: true)
+                return
+            }
             // キャッシュ命中でもSwiftUI更新の中で同期に
             // presentしない。alpha=0の描画とフェード開始が
             // 同じトランザクションへ合体し、透明→不透明が

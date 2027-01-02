@@ -92,6 +92,27 @@ enum Diag {
         return "\(version) (\(build))"
     }()
 
+    /// アプリ版が変わったら前版の記録を全部消す。
+    /// 古い記録を今回の結果と見間違えないため。
+    /// 診断への最初のアクセス時に1回だけ判定する
+    private static let versionCheckLock = NSLock()
+    private static var versionChecked = false
+
+    private static func checkVersionOnce() {
+        versionCheckLock.lock()
+        let done = versionChecked
+        versionChecked = true
+        versionCheckLock.unlock()
+        guard !done else { return }
+        let defaults = UserDefaults.standard
+        let key = "ytlite.diagVersion"
+        guard defaults.string(forKey: key) != appVersion else {
+            return
+        }
+        clearAll()
+        defaults.set(appVersion, forKey: key)
+    }
+
     /// 認証形態（値は含めない）。Settings.isLoggedInは
     /// キャッシュ済み判定のため、記録のたびにKeychainを
     /// 読まない（OAuth.isLoggedInと同義）
@@ -176,6 +197,7 @@ enum Diag {
     }
 
     static func record(_ key: String, _ value: String) {
+        checkVersionOnce()
         recordLock.lock()
         defer { recordLock.unlock() }
         let stamp = currentStamp()
@@ -223,6 +245,7 @@ enum Diag {
     /// 前置なしの本文（読み戻して再記録する経路用）。
     /// 未記録はnil
     static func body(_ key: String) -> String? {
+        checkVersionOnce()
         // 未書き込み分があればそれが最新。読み戻しのために
         // バッチ書き込みを即時化しない（連続記録のたびに
         // UserDefaults書き込みが起きるのを防ぐ）
@@ -241,6 +264,7 @@ enum Diag {
     /// 時刻だけ、違う分だけ版・認証形態を添える
     /// （現在状態スナップショットと重複するため）
     static func value(_ key: String) -> String {
+        checkVersionOnce()
         // 未書き込み分があればそれが最新（bodyと同じく
         // バッチ書き込みを即時化しない）
         recordLock.lock()

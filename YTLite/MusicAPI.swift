@@ -743,6 +743,51 @@ struct MusicAPI {
         }
     }
 
+    /// 保存シート用にWEB_REMIX（Music側）でも
+    /// get_add_to_playlistを取る。WEB側応答には曲用
+    /// プレイリストが入らないため。cookieログイン時のみ。
+    /// 取れなければ空配列（呼び出し側の中身照合に任せる）
+    func savePlaylistOptions(videoID: String)
+        async -> [SavePlaylistOption] {
+        guard CookieAuth.isLoggedIn,
+              let json = try? await post(
+                  "playlist/get_add_to_playlist",
+                  body: ["videoIds": [videoID],
+                         "excludeWatchLater": false],
+                  cookie: true)
+        else { return [] }
+        var options: [SavePlaylistOption] = []
+        var seenIDs = Set<String>()
+        ITParse.walkPruning(json) { dict in
+            guard let renderer = ITParse.dict(
+                dict["playlistAddToOptionRenderer"]),
+                  let playlistID = ITParse.string(
+                    renderer["playlistId"]),
+                  !playlistID.isEmpty,
+                  seenIDs.insert(playlistID).inserted
+            else { return false }
+            let containsText = ITParse.string(
+                renderer["containsSelectedVideos"])
+            let contains = containsText == "ALL"
+                || containsText == "SOME"
+                || containsText == "true"
+                || (renderer["isSelected"] as? Bool) == true
+            options.append(SavePlaylistOption(
+                playlist: PlaylistItem(
+                    id: playlistID,
+                    title: ITParse.text(renderer["title"])
+                        ?? "",
+                    videoCountText: ITParse.text(
+                        renderer["subtitle"]),
+                    thumbnailURL: ITParse.imageURL(
+                        renderer["thumbnailRenderer"],
+                        maxWidth: 320)),
+                contains: contains))
+            return true
+        }
+        return options
+    }
+
     func tracks(browseID: String,
                 forceRefresh: Bool = false) async -> [MusicItem] {
         let isLiked = browseID == MusicCacheStore.likedBrowseID

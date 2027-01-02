@@ -758,6 +758,85 @@ final class MusicCacheStore: ObservableObject {
             ? (url, quality) : nil
     }
 
+    /// キャッシュ済み曲を、曲名・アーティスト・
+    /// アートワークを埋め込んだm4aとして書き出す。
+    /// 音声自体は変換しない（パススルー）。
+    /// 失敗時はそのままコピーしたファイルを返す
+    func exportFile(for videoID: String) async -> URL? {
+        guard let index = itemIndexByID[videoID],
+              items.indices.contains(index)
+        else { return nil }
+        let item = items[index]
+        let source = directory
+            .appendingPathComponent(item.fileName)
+        guard FileManager.default.fileExists(
+            atPath: source.path) else { return nil }
+        // ファイル名に使えない文字を落とす
+        let safeTitle = item.title
+            .components(separatedBy:
+                CharacterSet(charactersIn: "/:\\?%*|\"<>"))
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let name = (safeTitle.isEmpty ? item.id : safeTitle)
+            + ".m4a"
+        let destination = FileManager.default
+            .temporaryDirectory
+            .appendingPathComponent(name)
+        try? FileManager.default.removeItem(at: destination)
+        let asset = AVURLAsset(url: source)
+        if let session = AVAssetExportSession(
+            asset: asset,
+            presetName: AVAssetExportPresetPassthrough) {
+            session.outputURL = destination
+            session.outputFileType = .m4a
+            var metadata: [AVMetadataItem] = []
+            func textItem(
+                _ identifier: AVMetadataIdentifier,
+                _ value: String
+            ) -> AVMutableMetadataItem {
+                let entry = AVMutableMetadataItem()
+                entry.identifier = identifier
+                entry.value = value as NSString
+                entry.extendedLanguageTag = "und"
+                return entry
+            }
+            metadata.append(textItem(
+                .commonIdentifierTitle, item.title))
+            if !item.artist.isEmpty {
+                metadata.append(textItem(
+                    .commonIdentifierArtist, item.artist))
+            }
+            if let artwork = artworkFileURL(for: item),
+               let data = try? Data(
+                   contentsOf: artwork.url) {
+                let entry = AVMutableMetadataItem()
+                entry.identifier = .commonIdentifierArtwork
+                entry.value = data as NSData
+                // 保存形式はJPEG／PNGのどちらか
+                entry.dataType = (data.starts(
+                    with: [0x89, 0x50, 0x4E, 0x47])
+                    ? kCMMetadataBaseDataType_PNG
+                    : kCMMetadataBaseDataType_JPEG) as String
+                metadata.append(entry)
+            }
+            session.metadata = metadata
+            await session.export()
+            if session.status == .completed {
+                return destination
+            }
+            try? FileManager.default.removeItem(
+                at: destination)
+        }
+        // 埋め込みに失敗したら素のコピーを出す
+        do {
+            try FileManager.default.copyItem(
+                at: source, to: destination)
+            return destination
+        } catch {
+            return nil
+        }
+    }
+
     /// 保存済み音声の平均ビットレート（kbps）。
     /// 候補の申告値ではなく実ファイル容量÷実長で出すため、
     /// 旧キャッシュでも表示できる。実長が未補完の間はnil

@@ -26,7 +26,7 @@ private struct KeyboardDoneToolbar: ToolbarContent {
 /// 共有シートをそのまま出し、共有／キャンセルが
 /// 終わったら onComplete で元のシートも閉じる
 /// （小さい中継シートが残らないようにする）
-private struct ExportShareSheet: UIViewControllerRepresentable {
+struct ExportShareSheet: UIViewControllerRepresentable {
     var url: URL
     var onComplete: () -> Void
 
@@ -4135,14 +4135,16 @@ struct SettingsSheetView: View {
     private var musicAudioInfo = true
     @AppStorage(Settings.musicVolumeBarKey)
     private var musicVolumeBar = false
-    @AppStorage(Settings.musicVolumeCurveKey)
-    private var musicVolumeCurve = false
     @AppStorage(Settings.musicRelativeSeekKey)
     private var musicRelativeSeek = false
     @AppStorage(Settings.musicFineVolumeKey)
     private var musicFineVolume = false
+    @AppStorage(Settings.musicAppVolumeKey)
+    private var musicAppVolume = false
     @AppStorage(Settings.musicLoudnessKey)
     private var musicLoudness = true
+    @AppStorage(Settings.musicEqualizerKey)
+    private var musicEqualizerEnabled = false
     @AppStorage(Settings.musicEqualizerPresetKey)
     private var musicEqualizerPreset = "フラット"
     @AppStorage(Settings.appLanguageKey)
@@ -4311,8 +4313,6 @@ struct SettingsSheetView: View {
     @State private var settingsInfo: SettingsInfo?
     @State private var playlistDebug = Settings.playlistDebug
     @State private var playlistDebugLoading = false
-    // 診断クリア後の再描画用
-    @State private var diagRevision = 0
     // 診断／通信で共有すると提示が競合するため分ける
     @State private var diagExportURL: URL? = nil
     @State private var diagExportError: String?
@@ -4323,6 +4323,8 @@ struct SettingsSheetView: View {
     @State private var linkedPlaylistInput = ""
     @State private var linkedPlaylistError: String?
     @State private var linkedPlaylistAdding = false
+    @State private var linkedPlaylistCopyingID: String?
+    @State private var linkedPlaylistMessage: String?
     @State private var experimentCopied = false
     @State private var skipPreviewTrigger = 0
     // その他（更新確認）
@@ -4357,9 +4359,7 @@ struct SettingsSheetView: View {
                     NavigationLink(L("アカウント")) { SettingsAccountPage(sheet: self) }
                     NavigationLink(L("再生")) { SettingsPlaybackPage(sheet: self) }
                     NavigationLink(L("表示")) { SettingsDisplayPage(sheet: self) }
-                    NavigationLink(L("ショート")) { SettingsShortsPage(sheet: self) }
                     NavigationLink(L("音楽")) { SettingsMusicPage(sheet: self) }
-                    NavigationLink(L("ウィジェット")) { SettingsWidgetPage(sheet: self) }
                     NavigationLink(L("その他")) { SettingsOtherPage(sheet: self) }
                 }
                 Section {
@@ -4430,6 +4430,7 @@ struct SettingsSheetView: View {
     fileprivate var playbackPage: some View {
         Form {
             playbackSection
+            shortsSection
             danmakuSection
             botSection
         }
@@ -4476,20 +4477,6 @@ struct SettingsSheetView: View {
         .toolbar { KeyboardDoneToolbar() }
     }
 
-    fileprivate var shortsPage: some View {
-        Form {
-            shortsSection
-        }
-        .frame(maxWidth: 393)
-        .frame(maxWidth: .infinity)
-        .scrollContentBackground(.hidden)
-        .listRowBackground(YTColor.surface)
-        .ytSheetInnerBackground()
-        .tint(YTColor.blue)
-        .navigationTitle(LK("ショート"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(YTColor.background, for: .navigationBar)
-    }
 
     fileprivate var musicPage: some View {
         Form {
@@ -4662,6 +4649,7 @@ struct SettingsSheetView: View {
         Form {
             Section {
                 NavigationLink(L("実験")) { SettingsExperimentPage(sheet: self) }
+                NavigationLink(L("ウィジェット")) { SettingsWidgetPage(sheet: self) }
             }
             downloadSection
             historySection
@@ -4694,12 +4682,17 @@ struct SettingsSheetView: View {
     /// 診断。設定トップのストレージ管理の下に置く
     /// （その他の中だと階層が深く、実機確認のたびに
     /// 掘ることになるため）
-    fileprivate var diagnosticsPage: some View {
+    // 再描画用の版数はページ側の@StateからBindingで受ける。
+    // sheet構造体をコピーして渡す形では、コピー側の@Stateを
+    // 増やしてもページが再描画されないため
+    fileprivate func diagnosticsPage(
+        revision: Binding<Int>
+    ) -> some View {
         Form {
             Section {
                 NavigationLink(L("通信")) { SettingsNetworkPage(sheet: self) }
             }
-            diagnosticsSection
+            diagnosticsSection(revision: revision)
         }
         .frame(maxWidth: 393)
         .frame(maxWidth: .infinity)
@@ -4712,14 +4705,16 @@ struct SettingsSheetView: View {
         .toolbarBackground(YTColor.background, for: .navigationBar)
         // 開いた時点で最新診断を読む
         .onAppear {
-            diagRevision += 1
+            revision.wrappedValue += 1
             playlistDebug = Settings.playlistDebug
         }
     }
 
     /// 通信。HUD・リクエスト履歴とそのプレビュー
-    fileprivate var networkPage: some View {
-        let _ = diagRevision
+    fileprivate func networkPage(
+        revision: Binding<Int>
+    ) -> some View {
+        let _ = revision.wrappedValue
         // 未書き出し分も含むメモリ側の現在値を見る
         let snapshot = RequestHistory.snapshot()
         let history = snapshot.lines
@@ -4743,7 +4738,7 @@ struct SettingsSheetView: View {
                         .foregroundColor(.gray)
                     Spacer()
                     Button {
-                        diagRevision += 1
+                        revision.wrappedValue += 1
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .accessibilityLabel(L("再読み込み"))
@@ -4789,7 +4784,7 @@ struct SettingsSheetView: View {
                 }
                 Button(L("履歴をクリア"), role: .destructive) {
                     RequestHistory.clear()
-                    diagRevision += 1
+                    revision.wrappedValue += 1
                 }
             }
             Section(LK("プレビュー")) {
@@ -4859,6 +4854,11 @@ struct SettingsSheetView: View {
                         .font(.caption)
                         .foregroundColor(.red)
                 }
+                if let linkedPlaylistMessage {
+                    Text(linkedPlaylistMessage)
+                        .font(.caption)
+                        .foregroundColor(.gray)
+                }
             } header: {
                 infoHeader(L("リンクから追加したプレイリスト"),
                            L("共有リンクのlist=のIDだけを覚えます。追加したプレイリストはマイページとMusicライブラリの一覧に並びます。"))
@@ -4894,9 +4894,23 @@ struct SettingsSheetView: View {
                                 }
                             }
                             Spacer(minLength: 0)
+                            if linkedPlaylistCopyingID
+                                == playlist.id {
+                                ProgressView()
+                            }
                         }
                         .swipeActions(edge: .trailing,
-                                      allowsFullSwipe: true) {
+                                      allowsFullSwipe: false) {
+                            Button {
+                                copyLinkedPlaylist(playlist)
+                            } label: {
+                                Label(L("自分のものにコピー"),
+                                      systemImage: "doc.on.doc")
+                            }
+                            .tint(YTColor.blue)
+                            .disabled(
+                                linkedPlaylistCopyingID != nil
+                                || !Settings.isLoggedIn)
                             Button(role: .destructive) {
                                 LinkedPlaylists.remove(
                                     id: playlist.id)
@@ -4967,6 +4981,28 @@ struct SettingsSheetView: View {
                 linkedPlaylistInput = ""
             }
             onChange()
+        }
+    }
+
+    private func copyLinkedPlaylist(
+        _ playlist: PlaylistItem) {
+        guard linkedPlaylistCopyingID == nil else { return }
+        linkedPlaylistCopyingID = playlist.id
+        linkedPlaylistError = nil
+        linkedPlaylistMessage = nil
+        Task { @MainActor in
+            let result = await InnerTubeData().copyPlaylist(
+                id: playlist.id, title: playlist.title)
+            linkedPlaylistCopyingID = nil
+            if let result {
+                linkedPlaylistMessage = Lf(
+                    "コピーしました（%@/%@件）",
+                    "\(result.added)", "\(result.total)")
+                onChange()
+            } else {
+                linkedPlaylistError =
+                    L("コピーできませんでした。ログイン状態と中身を確認してください。")
+            }
         }
     }
 
@@ -5757,19 +5793,20 @@ struct SettingsSheetView: View {
                 HStack {
                     Text(verbatim: L("イコライザ"))
                     Spacer()
-                    Text(verbatim: L(musicEqualizerPreset))
+                    Text(verbatim: musicEqualizerEnabled
+                        ? L(musicEqualizerPreset) : L("オフ"))
                         .foregroundColor(.secondary)
                 }
             }
             Toggle(LK("音量バー"), isOn: $musicVolumeBar)
             if musicVolumeBar {
-                Toggle(isOn: $musicVolumeCurve) {
+                Toggle(isOn: $musicAppVolume) {
                     HStack(spacing: 2) {
-                        Text(verbatim: L("曲線音量"))
+                        Text(verbatim: L("アプリ内音量として使う"))
                         SettingsInfoButton {
                             settingsInfo = SettingsInfo(
-                                title: L("曲線音量"),
-                                message: L("ONにすると音量バーの左半分で音量0〜25%になる曲線になり、低音量側を細かく決められます。細かい音量と併用できます。"))
+                                title: L("アプリ内音量として使う"),
+                                message: L("ONにすると音量バーはシステム音量ではなく、このアプリの音量だけを動かします。実際の音量はシステム音量との掛け算になります。"))
                         }
                     }
                 }
@@ -5783,6 +5820,7 @@ struct SettingsSheetView: View {
                         }
                     }
                 }
+                .disabled(musicAppVolume)
             }
         }
     }
@@ -6220,9 +6258,11 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var diagnosticsSection: some View {
+    private func diagnosticsSection(
+        revision: Binding<Int>
+    ) -> some View {
         // クリア後の再描画を促す
-        let _ = diagRevision
+        let _ = revision.wrappedValue
         return Section {
             Toggle("Metal HUD", isOn: $metalHUD)
             // 現在状態（抑制・クールダウン残り等は記録ではなく
@@ -6268,7 +6308,7 @@ struct SettingsSheetView: View {
                 Diag.clearAll()
                 InnerTubeData.clearDiagLines()
                 playlistDebug = Settings.playlistDebug
-                diagRevision += 1
+                revision.wrappedValue += 1
             }
             // 全項目を常に出す。未記録は「未取得」と表示し、
             // 未実行・対象外・失敗を区別できるようにする。
@@ -6720,10 +6760,6 @@ private struct SettingsDisplayPage: View {
     var body: some View { sheet.displayPage }
 }
 
-private struct SettingsShortsPage: View {
-    let sheet: SettingsSheetView
-    var body: some View { sheet.shortsPage }
-}
 
 private struct SettingsMusicPage: View {
     let sheet: SettingsSheetView
@@ -6742,7 +6778,10 @@ private struct SettingsOtherPage: View {
 
 private struct SettingsDiagnosticsPage: View {
     let sheet: SettingsSheetView
-    var body: some View { sheet.diagnosticsPage }
+    @State private var revision = 0
+    var body: some View {
+        sheet.diagnosticsPage(revision: $revision)
+    }
 }
 
 private struct SettingsLinkedPlaylistsPage: View {
@@ -6757,7 +6796,10 @@ private struct SettingsExperimentPage: View {
 
 private struct SettingsNetworkPage: View {
     let sheet: SettingsSheetView
-    var body: some View { sheet.networkPage }
+    @State private var revision = 0
+    var body: some View {
+        sheet.networkPage(revision: $revision)
+    }
 }
 
 private struct SettingsLicensePage: View {

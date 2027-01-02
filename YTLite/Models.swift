@@ -697,12 +697,9 @@ enum Settings {
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.defaultRate") }
     }
 
-    /// 動画終了後に次の動画を自動再生（デフォルトON、公式方式）
+    /// 動画終了後に次の動画を自動再生（デフォルトOFF）
     static var autoplayNext: Bool {
-        get {
-            UserDefaults.standard.object(forKey: "ytlite.autoplayNext") == nil
-                || UserDefaults.standard.bool(forKey: "ytlite.autoplayNext")
-        }
+        get { UserDefaults.standard.bool(forKey: "ytlite.autoplayNext") }
         set { UserDefaults.standard.set(newValue, forKey: "ytlite.autoplayNext") }
     }
 
@@ -814,16 +811,21 @@ enum Settings {
     /// Music再生画面の音量バー（デフォルトOFF）
     static let musicVolumeBarKey = "ytlite.musicVolumeBar"
 
-    /// 音量バーの曲線音量（デフォルトOFF）。ONの間は
-    /// バー左半分で音量0〜25%になる曲線で、低音量を
-    /// 細かく決められる。音量バーON時のみ設定に出る
-    static let musicVolumeCurveKey = "ytlite.musicVolumeCurve"
 
     /// 音量バーの細かい音量（デフォルトOFF）。ONの間は
     /// アプリ側ゲインを掛け合わせて、イヤホンの刻みより
     /// 細かく・最低音量より下まで決められる。
     /// 音量バーON時のみ設定に出る
     static let musicFineVolumeKey = "ytlite.musicFineVolume"
+
+    /// 音量バーをアプリ内音量として使う（デフォルトOFF）。
+    /// ONの間はバーがシステム音量ではなくアプリ側
+    /// ゲインだけを動かす。細かい音量とは併用しない
+    static let musicAppVolumeKey = "ytlite.musicAppVolume"
+
+    /// アプリ内音量の値（0〜1、デフォルト1）
+    static let musicAppVolumeValueKey =
+        "ytlite.musicAppVolumeValue"
 
     /// 音量の均一化（デフォルトON）。ONの間はplayer応答の
     /// loudnessDbで大きい曲だけ下げて、曲ごとの音量差を

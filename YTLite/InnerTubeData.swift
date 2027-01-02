@@ -5825,6 +5825,48 @@ extension InnerTubeData {
         }
     }
 
+    /// 別アカウント等のプレイリストを、自分の
+    /// プレイリストとしてコピーする。中身を全部取り、
+    /// 同じ名前で新規作成して曲を入れる（50件ずつ）。
+    /// 戻り値は (入った件数, 全件数)。作成自体に
+    /// 失敗したらnil
+    func copyPlaylist(id: String, title: String)
+        async -> (added: Int, total: Int)? {
+        guard Settings.isLoggedIn else { return nil }
+        var videoIDs: [String] = []
+        var continuation: String?
+        for _ in 0..<100 {
+            guard let page = try? await playlist(
+                id: id, continuation: continuation)
+            else { break }
+            videoIDs += page.videos.map(\.id)
+            guard let next = page.continuation
+            else { break }
+            continuation = next
+        }
+        guard let first = videoIDs.first,
+              let newID = await createPlaylist(
+                  title: title, videoID: first)
+        else { return nil }
+        var added = 1
+        let rest = Array(videoIDs.dropFirst())
+        for start in stride(from: 0, to: rest.count,
+                            by: 50) {
+            let chunk = rest[start..<min(
+                start + 50, rest.count)]
+            let actions: [[String: Any]] = chunk.map {
+                ["action": "ACTION_ADD_VIDEO",
+                 "addedVideoId": $0]
+            }
+            let ok = await editPlaylist(
+                body: ["playlistId": newID,
+                       "actions": actions],
+                action: "copyPlaylist")
+            if ok { added += chunk.count }
+        }
+        return (added, videoIDs.count)
+    }
+
     /// 公開範囲を変更（PUBLIC／UNLISTED／PRIVATE）
     func setPlaylistPrivacy(playlistID: String,
                             privacy: String) async -> Bool {
