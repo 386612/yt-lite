@@ -2408,6 +2408,8 @@ private struct LandscapeMusicHeaderMini: View {
                             .clipShape(RoundedRectangle(
                                 cornerRadius: 5,
                                 style: .circular))
+                            .id(video.id)
+                            .transition(.opacity)
                     }
                 }
             VStack(alignment: .leading, spacing: 2) {
@@ -2420,6 +2422,8 @@ private struct LandscapeMusicHeaderMini: View {
                     .foregroundColor(.gray)
                     .lineLimit(1)
             }
+            .id(video.id)
+            .transition(.opacity)
             Spacer()
             Button {
                 controller.togglePlayPause()
@@ -2460,11 +2464,14 @@ private struct LandscapeMusicHeaderMini: View {
             .accessibilityLabel(L("閉じる"))
         }
         .padding(.horizontal, 4)
+        // 曲替わりはアートワークと曲名を0.3秒クロスフェード
+        .animation(.easeInOut(duration: 0.3), value: video.id)
         .overlay(alignment: .bottom) {
             MiniProgressLineView(
                 controller: controller,
                 clock: controller.clock,
-                isLive: video.isLive)
+                isLive: video.isLive,
+                showsBuffer: false)
                 .frame(height: 2.5)
                 .offset(y: 2)
         }

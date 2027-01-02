@@ -2804,6 +2804,7 @@ struct MiniProgressLineView: View {
     @ObservedObject var clock: PlaybackClock
     var isCurrent: Bool = true
     var isLive: Bool = false
+    var showsBuffer: Bool = true
 
     var body: some View {
         GeometryReader { geo in
@@ -2813,9 +2814,11 @@ struct MiniProgressLineView: View {
                 // 見えていた）
                 Rectangle()
                     .fill(Color.white.opacity(0.35))
-                Rectangle()
-                    .fill(Color.white.opacity(0.6))
-                    .frame(width: geo.size.width * buffered)
+                if showsBuffer {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.6))
+                        .frame(width: geo.size.width * buffered)
+                }
                 Rectangle()
                     .fill(YTColor.red)
                     .frame(width: geo.size.width * progress)

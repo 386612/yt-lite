@@ -6641,6 +6641,8 @@ private struct MusicViewContent: View {
                             .clipShape(RoundedRectangle(
                                 cornerRadius: 5,
                                 style: .circular))
+                            .id(track.id)
+                            .transition(.opacity)
                     }
                 }
                 .background {
@@ -6661,6 +6663,8 @@ private struct MusicViewContent: View {
                     .foregroundColor(.gray)
                     .lineLimit(1)
             }
+            .id(track?.id)
+            .transition(.opacity)
             Spacer()
             Button {
                 player.togglePlayPause()
@@ -6721,6 +6725,8 @@ private struct MusicViewContent: View {
                 .buttonStyle(.plain)
             }
         }
+        // 曲替わりはアートワークと曲名を0.3秒クロスフェード
+        .animation(.easeInOut(duration: 0.3), value: track?.id)
         .padding(.horizontal, compact ? 4 : 10)
         // compactはボタン高さ40ptちょうどにする
         // （余白を付けると48ptになり、ヘッダー44ptから
