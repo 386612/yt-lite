@@ -17,9 +17,10 @@ on:
           - macos-26
           - macos-15-intel
           - macos-26-intel
+          - xcode-27
         default: macos-15
       race:
-        description: "4ランナー同時レース分（push時の自動dispatch用）"
+        description: "5ランナー同時レース分（push時の自動dispatch用）"
         type: boolean
         default: false
 
@@ -36,7 +37,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # push時は4ランナーを同時にdispatchしてレースさせる。
+  # push時は5ランナーを同時にdispatchしてレースさせる。
   # ARMが始まってもIntelは止めず、公開後に残りのレースrunを止める
   starter:
     if: github.event_name == 'push'
@@ -49,7 +50,7 @@ jobs:
           REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
         run: |
-          for RUNNER in macos-15 macos-26 macos-15-intel macos-26-intel; do
+          for RUNNER in macos-15 macos-26 macos-15-intel macos-26-intel xcode-27; do
             gh workflow run build.yml -R "$REPO" --ref "$REF" \
               -f runner="$RUNNER" -f race=true
           done
@@ -62,7 +63,8 @@ jobs:
 
       # Liquid Glass（glassEffect）はXcode 26 SDKでビルドした時だけ入る。
       # ランナーにXcode 26があれば選び、無ければ既定のまま
-      # （その場合は従来表示でビルドが通る）
+      # （xcode-27ランナーはXcode 27が既定で、26は入っていない。
+      #  macos-15で26が無い場合は従来表示でビルドが通る）
       - name: Select Xcode 26 if available
         run: |
           XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
